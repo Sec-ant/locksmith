@@ -87,7 +87,7 @@ if (gnu) {
 }
 
 if (!process.env.npm_execpath) {
-  throw new Error('npm_execpath is not set; run this script via npm (e.g. npm --prefix npm run pack)');
+  throw new Error('npm_execpath is not set; run this script via npm (e.g. npm --prefix npm run build)');
 }
 execFileSync(process.execPath, [
   process.env.npm_execpath, 'pack', root, native, '--ignore-scripts', '--pack-destination', output, '--silent',

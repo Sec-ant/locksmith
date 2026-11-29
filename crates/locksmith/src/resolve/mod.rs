@@ -563,7 +563,13 @@ fn resolve_sources(
             }
         }
         let mut conflicts = Vec::new();
-        graph::complete(&mut output, DocumentKind::Project, None, &mut conflicts)?;
+        graph::complete(
+            &mut output,
+            DocumentKind::Project,
+            None,
+            None,
+            &mut conflicts,
+        )?;
         if let Some(times) = metadata::publication_times(
             &output,
             branch_order.map(|i| docs[i]),

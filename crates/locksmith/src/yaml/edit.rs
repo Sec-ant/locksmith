@@ -283,7 +283,8 @@ fn edit_entry<'a>(
         }
         out.truncate(offset);
     }
-    if let Some((start, _)) = source.match_indices(FLOW_MAP_OPEN).next()
+    if header_end(source).is_none()
+        && let Some((start, _)) = source.match_indices(FLOW_MAP_OPEN).next()
         && let (Some(old), Some(new)) = (before.as_object(), value.as_object())
     {
         let saved = out.len();
@@ -330,7 +331,7 @@ fn edit_flow(
             .trim_start();
         entries.push((key.value, range.start, raw.len() - rest.len()));
     }
-    if entries.len() != old.len() {
+    if entries.len() != old.len() || entries.iter().any(|(name, _, _)| !old.contains_key(name)) {
         return None;
     }
     let mut result = String::new();

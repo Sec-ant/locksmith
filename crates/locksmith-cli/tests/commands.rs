@@ -107,7 +107,13 @@ fn report(out: &Output) -> String {
 }
 
 fn output_with_timeout(command: &mut Command) -> Output {
-    use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
+    use std::{
+        io::Read,
+        process::Stdio,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     let mut process = command
         .stdout(Stdio::piped())
@@ -126,18 +132,23 @@ fn output_with_timeout(command: &mut Command) -> Output {
         let _ = stderr.read_to_end(&mut buf);
         buf
     });
-    let (tx, rx) = mpsc::channel();
-    let waiter = thread::spawn(move || {
-        let status = process.wait();
-        let _ = tx.send(());
-        (process, status)
-    });
-    if rx.recv_timeout(Duration::from_secs(5)).is_err() {
-        panic!("command did not finish: {command:?}");
-    }
-    let (_, status) = waiter.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (_tx, rx) = mpsc::channel::<()>();
+    let status = loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            break status;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = process.kill();
+            let _ = process.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            panic!("command did not finish: {command:?}");
+        };
+        let _ = rx.recv_timeout(remaining.min(Duration::from_millis(20)));
+    };
     Output {
-        status: status.unwrap(),
+        status,
         stdout: out_reader.join().unwrap(),
         stderr: err_reader.join().unwrap(),
     }

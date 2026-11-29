@@ -12,7 +12,6 @@ use std::{
 const MAX_PACKUMENT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 5;
-const MAX_RESOLVE_PASSES: usize = 64;
 
 enum FetchError {
     Permanent(String),
@@ -131,8 +130,13 @@ fn extend(rc: &mut BTreeMap<String, String>, text: &str, accept: impl Fn(&str) -
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
             if accept(key) {
+                let normalized = if credential(key) {
+                    normalize_credential_key(key)
+                } else {
+                    key.to_owned()
+                };
                 rc.insert(
-                    key.to_owned(),
+                    normalized,
                     value.trim().trim_matches(['"', '\'']).to_owned(),
                 );
             }
@@ -144,6 +148,54 @@ fn credential(k: &str) -> bool {
     k.starts_with("//")
         && k.rsplit_once(':')
             .is_some_and(|(_, k)| matches!(k, "_authToken" | "_auth" | "_password" | "username"))
+}
+
+fn normalize_authority(
+    authority: &ureq::http::uri::Authority,
+    default_port: Option<u16>,
+) -> String {
+    let host = authority.host().to_ascii_lowercase();
+    match authority.port_u16() {
+        Some(port) if default_port.map_or(!matches!(port, 80 | 443), |def| port != def) => {
+            format!("{host}:{port}")
+        }
+        _ => host,
+    }
+}
+
+pub(super) fn normalize_registry_root(url: &str) -> Result<String> {
+    let uri: Uri = url.parse().map_err(|_| "invalid registry URL in _auth")?;
+    let authority = uri.authority().ok_or("invalid registry URL in _auth")?;
+    let default_port = match uri.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => return Err("invalid registry URL in _auth".into()),
+    };
+    let host = normalize_authority(authority, default_port);
+    let path = uri.path().trim_end_matches('/');
+    Ok(format!("//{host}{path}/"))
+}
+
+fn normalize_credential_key(key: &str) -> String {
+    let Some(rest) = key.strip_prefix("//") else {
+        return key.to_owned();
+    };
+    let Some((before_field, field)) = rest.rsplit_once(':') else {
+        return key.to_owned();
+    };
+    let (target, suffix) = match before_field.rsplit_once(':') {
+        Some((prefix, org)) if org.starts_with('@') && !org.contains('/') => {
+            (prefix, format!(":{org}:{field}"))
+        }
+        _ => (before_field, format!(":{field}")),
+    };
+    let (authority_str, path) = target
+        .find('/')
+        .map_or((target, ""), |i| (&target[..i], &target[i..]));
+    let Ok(authority) = authority_str.parse::<ureq::http::uri::Authority>() else {
+        return key.to_owned();
+    };
+    format!("//{}{path}{suffix}", normalize_authority(&authority, None))
 }
 
 fn expand_env(value: &str) -> Result<String> {
@@ -188,12 +240,7 @@ pub fn resolve(
     let mut data = RegistryMetadata::default();
     let mut registry = None;
     let mut attempts = BTreeMap::new();
-    let mut passes = 0usize;
     let outcome = loop {
-        passes += 1;
-        if passes > MAX_RESOLVE_PASSES {
-            break Err("registry resolution exceeded maximum iteration limit".into());
-        }
         let errors = match solve(Some(&data)) {
             Ok(lock) => break Ok(lock),
             Err(errors) => errors,
@@ -459,10 +506,7 @@ impl RegistrySettings {
             Some("http") => Some(80),
             _ => None,
         };
-        let normalized_authority = match authority.port_u16() {
-            Some(port) if Some(port) != default_port => format!("{host}:{port}"),
-            _ => host,
-        };
+        let normalized_authority = normalize_authority(authority, default_port);
         let mut scope = format!("//{normalized_authority}{}", uri.path());
         while let Some(end) = scope.rfind('/') {
             if end < 2 {
@@ -675,11 +719,26 @@ impl Registry {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
         let mut bytes = Vec::new();
-        res.body_mut()
+        if let Err(e) = res
+            .body_mut()
             .as_reader()
             .take(MAX_PACKUMENT_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| FetchError::Permanent(format!("registry metadata for {name}: {e}")))?;
+        {
+            let is_timeout = e.kind() == ErrorKind::TimedOut
+                || e.get_ref()
+                    .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+                    .is_some_and(|ue| matches!(ue, ureq::Error::Timeout(_)));
+            if is_timeout {
+                return Err(FetchError::Transient {
+                    message: format!("registry metadata for {name}: response timed out"),
+                    retry_after: None,
+                });
+            }
+            return Err(FetchError::Permanent(format!(
+                "registry metadata for {name}: {e}"
+            )));
+        }
         if bytes.len() as u64 > MAX_PACKUMENT_BYTES {
             return Err(FetchError::Permanent(format!(
                 "registry metadata for {name}: response exceeds {MAX_PACKUMENT_BYTES} byte limit"

@@ -236,32 +236,54 @@ pub fn plural(count: usize, singular: &'static str, plural: &'static str) -> &'s
     if count == 1 { singular } else { plural }
 }
 
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let target = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
-            Ok(resolved) => std::borrow::Cow::Owned(resolved),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let link_target =
-                    fs::read_link(path).map_err(|err| format!("{}: {err}", path.display()))?;
-                let resolved = if link_target.is_absolute() {
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+fn resolve_write_target(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {}
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("{}: is a directory", path.display()).into());
+        }
+        Ok(_) => return Ok(std::borrow::Cow::Borrowed(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(std::borrow::Cow::Borrowed(path));
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    }
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Ok(std::borrow::Cow::Owned(resolved));
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&current)
+                    .map_err(|err| format!("{}: {err}", current.display()))?;
+                current = if link_target.is_absolute() {
                     link_target
                 } else {
-                    path.parent()
+                    current
+                        .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new("."))
                         .join(link_target)
                 };
-                std::borrow::Cow::Owned(resolved)
             }
-            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
-        },
-        Ok(meta) if meta.is_dir() => {
-            return Err(format!("{}: is a directory", path.display()).into());
+            Ok(meta) if meta.is_dir() => {
+                return Err(format!("{}: is a directory", current.display()).into());
+            }
+            Ok(_) => return Ok(std::borrow::Cow::Owned(current)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(std::borrow::Cow::Owned(current));
+            }
+            Err(e) => return Err(format!("{}: {e}", current.display()).into()),
         }
-        Ok(_) => std::borrow::Cow::Borrowed(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => std::borrow::Cow::Borrowed(path),
-        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
-    };
+    }
+    Err(format!("{}: too many levels of symbolic links", path.display()).into())
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let target = resolve_write_target(path)?;
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -352,5 +374,42 @@ fn resolve_color(choice: ColorChoice, is_tty: bool, dumb: bool) -> bool {
             }
             is_tty
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn write_atomic_follows_dangling_symlink_chains_and_rejects_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let final_target = dir.path().join("real.yaml");
+        let hop2 = dir.path().join("hop2.yaml");
+        let hop1 = dir.path().join("hop1.yaml");
+        symlink(&final_target, &hop2).unwrap();
+        symlink(&hop2, &hop1).unwrap();
+
+        write_atomic(&hop1, b"ok\n").unwrap();
+        assert!(
+            fs::symlink_metadata(&hop1)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&hop2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&final_target).unwrap(), "ok\n");
+
+        let a = dir.path().join("cycle-a");
+        let b = dir.path().join("cycle-b");
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+        assert!(write_atomic(&a, b"nope\n").is_err());
     }
 }

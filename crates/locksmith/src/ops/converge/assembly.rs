@@ -91,7 +91,8 @@ pub(super) fn from_edges(
     graph::complete(
         output,
         DocumentKind::Project,
-        (!options.no_orphans).then_some((original, options.configuration)),
+        (!options.no_orphans).then_some(original),
+        options.configuration,
         &mut conflicts,
     )?;
     if options.no_orphans {

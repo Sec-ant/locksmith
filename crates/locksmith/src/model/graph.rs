@@ -660,16 +660,17 @@ pub(crate) fn orphan_issues(document: &Value, kind: DocumentKind) -> Vec<Validat
 pub(crate) fn complete(
     document: &mut Value,
     kind: DocumentKind,
-    baseline: Option<(&Value, Option<&crate::WorkspaceConfig>)>,
+    baseline: Option<&Value>,
+    config: Option<&crate::WorkspaceConfig>,
     conflicts: &mut Vec<crate::Conflict>,
 ) -> Result<(), LockfileError> {
     if conflicts.iter().all(|conflict| {
         conflict.path.len() == 2 && ["packages", "snapshots"].contains(&conflict.path[0].as_str())
     }) {
-        if let Some((baseline, config)) = baseline {
+        if let Some(baseline) = baseline {
             prune_scoped(document, kind, baseline, config)?;
         } else {
-            prune(document, kind)?;
+            prune(document, kind, config)?;
         }
         conflicts.retain(|conflict| {
             document
@@ -681,9 +682,13 @@ pub(crate) fn complete(
     Ok(())
 }
 
-pub(crate) fn prune(document: &mut Value, kind: DocumentKind) -> Result<(), LockfileError> {
+pub(crate) fn prune(
+    document: &mut Value,
+    kind: DocumentKind,
+    config: Option<&crate::WorkspaceConfig>,
+) -> Result<(), LockfileError> {
     let reached = closure(document, kind, &keys(document, "importers"))?;
-    retain(document, kind, reached, None)
+    retain(document, kind, reached, config)
 }
 
 /// Prune all unreachable `snapshots` and `packages` from `importers`, refreshing

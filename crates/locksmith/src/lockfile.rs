@@ -718,4 +718,35 @@ snapshots:
             Err(LockfileError::InvalidDocument(_))
         ));
     }
+
+    #[test]
+    fn repair_no_orphans_emptying_block_sections_with_flow_entries_succeeds() {
+        let orphan_yaml = "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n  orphan@1.0.0: {resolution: {integrity: sha512-orphan}}\nsnapshots:\n  orphan@1.0.0: {}\n";
+        let mut manifests = BTreeMap::new();
+        manifests.insert(".".into(), json!({}));
+        let config = WorkspaceConfig::default();
+        let patches = BTreeMap::new();
+        let repaired = crate::repair(
+            orphan_yaml,
+            &crate::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        let canonical = repaired.to_yaml(FormatOptions { canonical: true }).unwrap();
+        let parsed = Lockfile::parse(&canonical).unwrap();
+        parsed
+            .validate(ValidateOptions {
+                no_orphans: true,
+                canonical: true,
+            })
+            .unwrap();
+        assert_eq!(parsed.project().unwrap()["packages"], json!({}));
+        assert_eq!(parsed.project().unwrap()["snapshots"], json!({}));
+    }
 }
