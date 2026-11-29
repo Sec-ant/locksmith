@@ -63,12 +63,36 @@ pub(crate) const LEXICOGRAPHIC_SECTIONS: [&str; 7] = [
     "patchedDependencies",
 ];
 
-/// Compare two keys in JavaScript / UTF-16 code-unit order.
+/// Parse an ECMA-262 array index key (`0` through `2^32 - 2`, canonical decimal).
+fn array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let value = key.parse::<u32>().ok()?;
+    (value < u32::MAX).then_some(value)
+}
+
+/// Compare two keys matching JavaScript `Object.keys` enumeration after UTF-16
+/// code-unit sorting: array-index keys first in numeric order, then UTF-16 order.
 pub(crate) fn code_unit_cmp(left: &str, right: &str) -> Ordering {
-    if left.is_ascii() && right.is_ascii() {
-        left.cmp(right)
-    } else {
-        left.encode_utf16().cmp(right.encode_utf16())
+    match (array_index(left), array_index(right)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => {
+            if left.is_ascii() && right.is_ascii() {
+                left.cmp(right)
+            } else {
+                left.encode_utf16().cmp(right.encode_utf16())
+            }
+        }
     }
 }
 
@@ -229,9 +253,15 @@ fn write_entries<'a>(
     }
 }
 
-/// Prioritized keys come first in priority order, the rest follow in
-/// plain code-unit order.
+/// Array-index keys come first in numeric order (matching JavaScript `Object.keys`),
+/// then prioritized keys in priority order, then the rest in UTF-16 code-unit order.
 fn priority_cmp(priority: &[&str], left: &str, right: &str) -> Ordering {
+    match (array_index(left), array_index(right)) {
+        (Some(a), Some(b)) => return a.cmp(&b),
+        (Some(_), None) => return Ordering::Less,
+        (None, Some(_)) => return Ordering::Greater,
+        (None, None) => {}
+    }
     let rank = |key: &str| priority.iter().position(|entry| *entry == key);
     match (rank(left), rank(right)) {
         (Some(left), Some(right)) => left.cmp(&right),

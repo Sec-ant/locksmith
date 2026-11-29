@@ -141,7 +141,11 @@ pub fn converge(
     if let Some((before, after)) = options.baseline_configuration.zip(options.configuration)
         && before.requires_bootstrap_reconciliation(after, baseline, candidate)
     {
-        return converge_migration(baseline, candidate, [before, after], inputs, options);
+        let mut result = converge_migration(baseline, candidate, [before, after], inputs, options)?;
+        if options.no_orphans {
+            prune_lockfile_orphans(&mut result, Some(after))?;
+        }
+        return Ok(result);
     }
     let stale_bootstrap = options
         .configuration
@@ -226,20 +230,7 @@ fn finish_converged_project(
         }
     }
     if no_orphans {
-        for kind in [
-            crate::DocumentKind::Environment,
-            crate::DocumentKind::Project,
-        ] {
-            let needs_prune = result
-                .document(kind)
-                .is_some_and(|doc| !graph::orphan_issues(doc, kind).is_empty());
-            if needs_prune {
-                let doc = std::sync::Arc::make_mut(
-                    result.documents.get_mut(&kind).expect("checked document"),
-                );
-                graph::prune_orphans(doc, kind, configuration)?;
-            }
-        }
+        prune_lockfile_orphans(result, configuration)?;
     }
     let project = result
         .documents
@@ -259,6 +250,27 @@ fn finish_converged_project(
         && project.get("time") != Some(&times)
     {
         std::sync::Arc::make_mut(project)["time"] = times;
+    }
+    Ok(())
+}
+
+fn prune_lockfile_orphans(
+    result: &mut Lockfile,
+    configuration: Option<&crate::WorkspaceConfig>,
+) -> Result<(), LockfileError> {
+    for kind in [
+        crate::DocumentKind::Environment,
+        crate::DocumentKind::Project,
+    ] {
+        let needs_prune = result
+            .document(kind)
+            .is_some_and(|doc| !graph::orphan_issues(doc, kind).is_empty());
+        if needs_prune {
+            let doc = std::sync::Arc::make_mut(
+                result.documents.get_mut(&kind).expect("checked document"),
+            );
+            graph::prune_orphans(doc, kind, configuration)?;
+        }
     }
     Ok(())
 }

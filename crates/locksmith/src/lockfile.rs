@@ -404,36 +404,26 @@ impl Lockfile {
             }
             let has_order_issues = !order_issues.is_empty();
             issues.extend(order_issues);
-            if let Some(source) = self.sources.first().filter(|source| {
-                self.sources.len() == 1
-                    && source.documents.len() == self.documents.len()
-                    && self.documents.iter().all(|(kind, doc)| {
-                        source
-                            .documents
-                            .get(kind)
-                            .is_some_and(|orig| Arc::ptr_eq(doc, orig))
-                    })
-            }) {
-                let canonical = self.to_yaml(FormatOptions { canonical: true })?;
-                if source.text.as_str() != canonical {
-                    let first_kind = *self
-                        .documents
-                        .keys()
-                        .next()
-                        .unwrap_or(&DocumentKind::Project);
-                    if source.text.replace("\r\n", "\n") == canonical {
-                        issues.push(crate::model::error::issue(
-                            first_kind,
-                            &[],
-                            "non-canonical line endings (expected LF)",
-                        ));
-                    } else if !has_order_issues {
-                        issues.push(crate::model::error::issue(
-                            first_kind,
-                            &[],
-                            "YAML formatting is not canonical",
-                        ));
-                    }
+            let current = self.to_yaml(FormatOptions::default())?;
+            let canonical = self.to_yaml(FormatOptions { canonical: true })?;
+            if current != canonical {
+                let first_kind = *self
+                    .documents
+                    .keys()
+                    .next()
+                    .unwrap_or(&DocumentKind::Project);
+                if current.replace("\r\n", "\n") == canonical {
+                    issues.push(crate::model::error::issue(
+                        first_kind,
+                        &[],
+                        "non-canonical line endings (expected LF)",
+                    ));
+                } else if !has_order_issues {
+                    issues.push(crate::model::error::issue(
+                        first_kind,
+                        &[],
+                        "YAML formatting is not canonical",
+                    ));
                 }
             }
         }

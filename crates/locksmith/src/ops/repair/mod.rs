@@ -132,6 +132,13 @@ impl RepairInput {
     /// # Errors
     /// Returns an error if the root manifest is missing or the bootstrap is invalid.
     pub fn validate_bootstrap(&self, context: &RepairContext<'_>) -> Result<(), LockfileError> {
+        self.prepare_bootstrap(context).map(|_| ())
+    }
+
+    fn prepare_bootstrap(
+        &self,
+        context: &RepairContext<'_>,
+    ) -> Result<Option<Value>, LockfileError> {
         let lock = &self.0;
         let root = context
             .manifests
@@ -146,9 +153,23 @@ impl RepairInput {
                 "bootstrap graph does not match the configuration dependencies",
             ));
         }
+        let mut env_pruned = None;
         if let Some(env) = lock.environment() {
+            let checked = if context.no_orphans {
+                let mut env_doc = env.clone();
+                if graph::prune_orphans(
+                    &mut env_doc,
+                    DocumentKind::Environment,
+                    Some(context.configuration),
+                )? {
+                    env_pruned = Some(env_doc);
+                }
+                env_pruned.as_ref().unwrap_or(env)
+            } else {
+                env
+            };
             let issues = graph::validate_with_config(
-                env,
+                checked,
                 DocumentKind::Environment,
                 Some(context.configuration),
             );
@@ -156,7 +177,8 @@ impl RepairInput {
                 return Err(LockfileError::InvalidGraph(issues));
             }
         }
-        lock.check_package_manager(root, Some(context.configuration))
+        lock.check_package_manager(root, Some(context.configuration))?;
+        Ok(env_pruned)
     }
 
     /// Repair the original source against this context.
@@ -168,7 +190,7 @@ impl RepairInput {
         let doc = lock
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
-        self.validate_bootstrap(context)?;
+        let env_pruned = self.prepare_bootstrap(context)?;
         let mut evidence = Evidence::new(lock, context);
         let current = (lock, context.configuration);
         let sources = [
@@ -219,7 +241,6 @@ impl RepairInput {
                 result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
             }
         }
-        let mut env_pruned = None;
         if context.no_orphans {
             let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
             let has_project_orphans = graph::section(&result, "snapshots")
@@ -235,16 +256,6 @@ impl RepairInput {
                     if let Some(map) = doc.get_mut(name).and_then(Value::as_object_mut) {
                         map.retain(|key, _| keep.contains(key));
                     }
-                }
-            }
-            if let Some(env) = lock.environment() {
-                let mut env_doc = env.clone();
-                if graph::prune_orphans(
-                    &mut env_doc,
-                    DocumentKind::Environment,
-                    Some(context.configuration),
-                )? {
-                    env_pruned = Some(env_doc);
                 }
             }
         }

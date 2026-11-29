@@ -445,3 +445,297 @@ importers: {.: {}}
         .collect();
     assert_eq!(override_keys, ["zeta", "alpha"]);
 }
+
+#[test]
+fn converge_migration_no_orphans_prunes_environment_orphans() {
+    let make = |pnpm_version: &str, with_orphan: bool| {
+        let mut env = json!({
+            "lockfileVersion": "9.0",
+            "importers": {
+                ".": {
+                    "packageManagerDependencies": {
+                        "pnpm": {"specifier": pnpm_version, "version": pnpm_version}
+                    }
+                }
+            },
+            "packages": {
+                format!("pnpm@{pnpm_version}"): {"resolution": {"integrity": "sha512-pnpm"}}
+            },
+            "snapshots": {
+                format!("pnpm@{pnpm_version}"): {}
+            }
+        });
+        if with_orphan {
+            env["packages"]["env-orphan@1.0.0"] =
+                json!({"resolution": {"integrity": "sha512-orphan"}});
+            env["snapshots"]["env-orphan@1.0.0"] = json!({});
+        }
+        let project = json!({
+            "lockfileVersion": "9.0",
+            "importers": {".": {}}
+        });
+        Lockfile::parse(&format!("---\n{env}\n---\n{project}\n")).unwrap()
+    };
+
+    let baseline = make("12.19.0", false);
+    let candidate = make("12.20.0", true);
+    let before_manifest = json!({"packageManager": "pnpm@12.19.0"});
+    let after_manifest = json!({"packageManager": "pnpm@12.20.0"});
+    let before_cfg =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.19.0".parse().unwrap()).unwrap();
+    let after_cfg =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.20.0".parse().unwrap()).unwrap();
+    let changes = [ManifestChange {
+        importer: ".",
+        before: Some(&before_manifest),
+        after: Some(&after_manifest),
+    }];
+
+    // Without no_orphans, the installed bootstrap orphan is preserved.
+    let kept = converge(
+        &baseline,
+        &candidate,
+        &changes,
+        ConvergeOptions {
+            baseline_configuration: Some(&before_cfg),
+            configuration: Some(&after_cfg),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        kept.environment().unwrap()["snapshots"]
+            .get("env-orphan@1.0.0")
+            .is_some()
+    );
+
+    // With no_orphans, the migration result prunes unreachable environment orphans.
+    let pruned = converge(
+        &baseline,
+        &candidate,
+        &changes,
+        ConvergeOptions {
+            baseline_configuration: Some(&before_cfg),
+            configuration: Some(&after_cfg),
+            no_orphans: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        pruned.environment().unwrap()["snapshots"]
+            .get("env-orphan@1.0.0")
+            .is_none()
+    );
+    assert!(
+        pruned.environment().unwrap()["packages"]
+            .get("env-orphan@1.0.0")
+            .is_none()
+    );
+    pruned
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: false,
+        })
+        .unwrap();
+}
+
+#[test]
+fn repair_no_orphans_prunes_broken_environment_orphans() {
+    let broken_env = "\
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      cfg:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  cfg@1.0.0:
+    resolution: {integrity: sha512-cfg}
+
+  env-orphan@1.0.0:
+    resolution: {integrity: sha512-orphan}
+
+snapshots:
+
+  cfg@1.0.0: {}
+
+  env-orphan@1.0.0:
+    dependencies:
+      missing-env-dep: 9.9.9
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+";
+    let manifests = BTreeMap::from([(".".into(), json!({}))]);
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"configDependencies": {"cfg": "1.0.0"}})).unwrap();
+
+    // Without no_orphans, the broken environment orphan fails bootstrap validation.
+    assert!(
+        repair(
+            broken_env,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .is_err()
+    );
+
+    // With no_orphans, the broken unreachable environment orphan is pruned before validation.
+    let repaired = repair(
+        broken_env,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let env = repaired.environment().unwrap();
+    assert!(env["snapshots"].get("env-orphan@1.0.0").is_none());
+    assert!(env["packages"].get("env-orphan@1.0.0").is_none());
+    assert!(env["snapshots"].get("cfg@1.0.0").is_some());
+    repaired
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: false,
+        })
+        .unwrap();
+}
+
+#[test]
+fn validate_canonical_checks_edited_in_memory_lockfiles() {
+    let baseline_yaml = "\
+# leading comment
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      live:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  live@1.0.0:
+    resolution: {integrity: sha512-live}
+
+snapshots:
+
+  live@1.0.0: {}
+";
+    let candidate_yaml = baseline_yaml.replace("^1.0.0", "'^1.0.0 || ^2.0.0'");
+    let baseline = Lockfile::parse(baseline_yaml).unwrap();
+    let candidate = Lockfile::parse(&candidate_yaml).unwrap();
+    let before = json!({"dependencies": {"live": "^1.0.0"}});
+    let after = json!({"dependencies": {"live": "^1.0.0 || ^2.0.0"}});
+
+    // Specifier-only convergence mutates the Project Arc while default rendering
+    // still reuses the leading comment prefix.
+    let edited = converge(
+        &baseline,
+        &candidate,
+        &[ManifestChange {
+            importer: ".",
+            before: Some(&before),
+            after: Some(&after),
+        }],
+        ConvergeOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        edited
+            .validate(ValidateOptions {
+                no_orphans: false,
+                canonical: true,
+            })
+            .is_err()
+    );
+
+    // Re-rendering with canonical: true produces a canonical lockfile.
+    let canonical = edited.to_yaml(FormatOptions { canonical: true }).unwrap();
+    Lockfile::parse(&canonical)
+        .unwrap()
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+        })
+        .unwrap();
+}
+
+#[test]
+fn canonical_matches_javascript_array_index_key_order() {
+    // Per ECMA-262 / V8 Object.keys (used by pnpm), array-index keys ("2", "10")
+    // enumerate numerically before non-index keys ("." and "apps/web").
+    let canonical_numeric = "\
+lockfileVersion: '9.0'
+
+importers:
+
+  '2': {}
+
+  '10': {}
+
+  .: {}
+
+  apps/web: {}
+";
+    let lock = Lockfile::parse(canonical_numeric).unwrap();
+    lock.validate(ValidateOptions {
+        no_orphans: true,
+        canonical: true,
+    })
+    .unwrap();
+    assert_eq!(
+        lock.to_yaml(FormatOptions { canonical: true }).unwrap(),
+        canonical_numeric
+    );
+
+    // Swapping "10" before "2" must fail canonical validation and canonicalize back.
+    let unsorted_numeric = "\
+lockfileVersion: '9.0'
+
+importers:
+
+  '10': {}
+
+  '2': {}
+
+  .: {}
+
+  apps/web: {}
+";
+    let unsorted = Lockfile::parse(unsorted_numeric).unwrap();
+    assert!(
+        unsorted
+            .validate(ValidateOptions {
+                no_orphans: false,
+                canonical: true,
+            })
+            .is_err()
+    );
+    assert_eq!(
+        unsorted.to_yaml(FormatOptions { canonical: true }).unwrap(),
+        canonical_numeric
+    );
+}
