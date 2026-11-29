@@ -13,6 +13,8 @@ For peer warnings or excess instances in an existing lockfile, run `locksmith in
 
 Run `locksmith validate "$lockfile"` for a read-only check of YAML and internal dependency references. Use `locksmith validate --workspace "$lockfile"` to also check workspace members, dependency declarations, and recorded settings and patches. Add `--no-orphans` to reject unreachable `snapshots` or `packages`, `--canonical` to enforce pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order), and `--json` (or `--format json`) for structured output. The file defaults to `pnpm-lock.yaml`. The workspace mode reads inputs beside that file, so place a scratch candidate beside the matching workspace inputs before using it.
 
+For a pnpm 9 lockfile, pass the project's exact version with `locksmith validate --canonical --pnpm-version 9.15.9 "$lockfile"`, replacing `9.15.9` with the project's version. Only `--workspace` reads the root `package.json`, so `locksmith validate --workspace --canonical "$lockfile"` can infer the pnpm version from the workspace.
+
 Both modes work offline. Exit `0` means the check passed, `1` means an invalid lockfile or workspace mismatch, and `2` means the check could not complete, for example when a pnpmfile may change the effective manifests. In a merge gate, check the lockfile from the final merge candidate. Package availability and artifact integrity are checked during installation.
 
 ## Workspace operations
