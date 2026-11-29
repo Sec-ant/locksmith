@@ -40,10 +40,11 @@ pub fn manifests_with_depth(
         BTreeMap::new()
     };
     if project.workspace {
-        let members = Members::new_with_depth(project, max_parent_depth)?;
+        let mut members = Members::new_with_depth(project, max_parent_depth)?;
         if members.include.is_empty() {
             return Ok(manifests);
         }
+        members.normalize_excludes(|p| normalize_importer_id(prefix, p))?;
         let mut paths = BTreeMap::new();
         for (parent_prefix, descend) in &members.descend {
             let parent_levels = if parent_prefix.is_empty() {
@@ -107,6 +108,7 @@ const GLOB_OPTIONS: MatchOptions = MatchOptions {
 pub struct Members {
     include: Vec<(Pattern, bool)>,
     exclude: Vec<Pattern>,
+    exclude_raw: Vec<String>,
     descend: BTreeMap<String, Vec<Pattern>>,
     excluded_trees: Vec<Pattern>,
     component_patterns: BTreeMap<String, Pattern>,
@@ -120,10 +122,22 @@ impl Members {
         Self::from_patterns(project, Some(max_parent_depth))
     }
 
+    fn normalize_excludes(&mut self, normalize: impl Fn(&str) -> String) -> Result<()> {
+        for raw in &self.exclude_raw {
+            let normalized = normalize(raw);
+            if !normalized.is_empty() && normalized != *raw {
+                self.exclude
+                    .push(Pattern::new(&format!("{normalized}/package.json"))?);
+            }
+        }
+        Ok(())
+    }
+
     fn from_patterns(project: &Project, max_parent_depth: Option<usize>) -> Result<Self> {
         let mut this = Self {
             include: vec![],
             exclude: vec![],
+            exclude_raw: vec![],
             descend: BTreeMap::new(),
             excluded_trees: Vec::new(),
             component_patterns: BTreeMap::new(),
@@ -131,6 +145,10 @@ impl Members {
         if !project.workspace {
             return Ok(this);
         }
+        let tinyglobby = project
+            .pnpm_version
+            .as_ref()
+            .is_some_and(|v| v >= &node_semver::Version::from((10, 6, 0)) && v.major() < 12);
         let patterns: Vec<String> = match project.config.get("packages") {
             None if project
                 .pnpm_version
@@ -162,10 +180,12 @@ impl Members {
                                 .insert(part.into(), Pattern::new(part)?);
                         }
                     }
-                    let compiled = Pattern::new(&format!("{}/package.json", parts.join("/")))?;
+                    let joined = parts.join("/");
+                    let compiled = Pattern::new(&format!("{joined}/package.json"))?;
                     if !excluded {
                         let parents = parts.iter().take_while(|&&p| p == "..").count();
-                        let sibling_wildcard = parents > 0
+                        let sibling_wildcard = tinyglobby
+                            && parents > 0
                             && parts[parents..(parents * 2).min(parts.len())]
                                 .iter()
                                 .any(|p| p.contains(['*', '?', '[']));
@@ -178,6 +198,7 @@ impl Members {
                         }
                     } else {
                         this.exclude.push(compiled);
+                        this.exclude_raw.push(joined);
                         if let Some(prefix) = parts.strip_suffix(&["**"]) {
                             let tree = if prefix.is_empty() {
                                 "**".to_owned()
@@ -193,7 +214,7 @@ impl Members {
         Ok(this)
     }
 
-    pub fn working_directories(&self, prefix: &str) -> Result<BTreeSet<String>> {
+    pub fn working_directories(&mut self, prefix: &str) -> Result<BTreeSet<String>> {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("worktree_member_discovery");
         let mut directories = BTreeSet::new();
@@ -222,6 +243,7 @@ impl Members {
             args.push(&exclude);
         }
         let root = std::env::current_dir()?.canonicalize()?;
+        self.normalize_excludes(|p| importer_id(&root, p))?;
         if let Some(descend) = self.descend.get("") {
             git::stream_paths(&args, |paths| {
                 // An indexed regular file may have become a directory symlink in the worktree.
@@ -337,7 +359,8 @@ impl Members {
             Some(ws) => Some(super::parent_depth(root, Some(ws))?),
             None => None,
         };
-        let members = Self::from_patterns(project, max_parent_depth)?;
+        let mut members = Self::from_patterns(project, max_parent_depth)?;
+        members.normalize_excludes(|p| importer_id(root, p))?;
         let mut found = BTreeMap::new();
         for (id, descend) in &members.descend {
             let path = root.join(id).canonicalize()?;

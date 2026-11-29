@@ -350,6 +350,23 @@ impl WorkspaceConfig {
         if decode::<bool>(value, "dedupeInjectedDeps")? == Some(false) {
             parameters.insert("dedupeInjectedDeps".into(), Value::Bool(false));
         }
+        let normalize_hook_path = |p: &str| p.strip_prefix("./").unwrap_or(p).to_owned();
+        let mut hook_paths: Vec<String> = match value.get("pnpmfile") {
+            Some(Value::String(s)) => vec![normalize_hook_path(s)],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(normalize_hook_path)
+                .collect(),
+            _ => match value.get("pnpmfileChecksum") {
+                Some(Value::Object(map)) => map.keys().map(|k| normalize_hook_path(k)).collect(),
+                _ => Vec::new(),
+            },
+        };
+        if !hook_paths.is_empty() {
+            hook_paths.sort_unstable();
+            parameters.insert("pnpmfile".into(), Value::from(hook_paths));
+        }
         let lockfile = &value["lockfile"];
         if decode::<bool>(lockfile, "includeResolutionSettings")? == Some(true) {
             parameters.insert(INCLUDE_RESOLUTION_SETTINGS.into(), Value::Bool(true));

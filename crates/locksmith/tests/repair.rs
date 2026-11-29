@@ -1016,6 +1016,7 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
         "npm:real-package@2-canary",
         "npm:real-package@_canary",
         "npm:real-package@-canary",
+        "npm:real-package@next!",
     ] {
         let tag_lock = json!({
             "lockfileVersion": "9.0",
@@ -1058,52 +1059,63 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
         );
     }
 
-    let url = "https://registry.example/tool(1).tgz";
-    let key = format!("tool@{url}");
-    let tarball_lock = json!({
-        "lockfileVersion": "9.0",
-        "catalogs": {
-            "default": {
-                "tool": {"specifier": url, "version": "1.2.3"}
-            }
-        },
-        "importers": {
-            ".": {
-                "dependencies": {
-                    "tool": {"specifier": "catalog:", "version": url}
+    for (url, pkg_key) in [
+        (
+            "https://registry.example/tool(1).tgz",
+            "tool@https://registry.example/tool(1).tgz",
+        ),
+        (
+            "https://registry.example/tool.tgz?build=(1)",
+            "tool@https://registry.example/tool.tgz?build=",
+        ),
+    ] {
+        let snap_key = format!("tool@{url}");
+        let tarball_lock = json!({
+            "lockfileVersion": "9.0",
+            "catalogs": {
+                "default": {
+                    "tool": {"specifier": url, "version": "1.2.3"}
                 }
+            },
+            "importers": {
+                ".": {
+                    "dependencies": {
+                        "tool": {"specifier": "catalog:", "version": url}
+                    }
+                }
+            },
+            "packages": {
+                pkg_key: {"resolution": {"tarball": url}, "version": "1.2.3"}
+            },
+            "snapshots": {
+                &snap_key: {}
             }
-        },
-        "packages": {
-            &key: {"resolution": {"tarball": url}, "version": "1.2.3"}
-        },
-        "snapshots": {
-            &key: {}
-        }
-    })
-    .to_string();
-    let cfg = WorkspaceConfig::from_pnpm(&json!({"catalog": {"tool": url}})).unwrap();
-    let tarball_out = repair(
-        &tarball_lock,
-        &RepairContext {
-            manifests: &BTreeMap::from([(
-                ".".into(),
-                json!({"dependencies": {"tool": "catalog:"}}),
-            )]),
-            configuration: &cfg,
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        tarball_out
-            .to_yaml(locksmith::FormatOptions::default())
-            .unwrap(),
-        tarball_lock
-    );
+        })
+        .to_string();
+        let cfg = WorkspaceConfig::from_pnpm(&json!({"catalog": {"tool": url}})).unwrap();
+        let tarball_out = repair(
+            &tarball_lock,
+            &RepairContext {
+                manifests: &BTreeMap::from([(
+                    ".".into(),
+                    json!({"dependencies": {"tool": "catalog:"}}),
+                )]),
+                configuration: &cfg,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tarball_out
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            tarball_lock,
+            "{url}"
+        );
+    }
 }
 
 #[test]
@@ -1115,8 +1127,17 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
         &"10.34.9".parse().unwrap(),
     )
     .unwrap();
-    let new_cfg = WorkspaceConfig::from_pnpm_version(
+    let new_script_cfg = WorkspaceConfig::from_pnpm_version(
         &json!({"pnpmfileChecksum": {"hooks/new/pnpmfile.cjs": script}}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    // Caller context provides the new hook path alongside a checksum string.
+    let new_checksum_cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({
+            "pnpmfile": "hooks/new/pnpmfile.cjs",
+            "pnpmfileChecksum": hook_checksum
+        }),
         &"10.34.9".parse().unwrap(),
     )
     .unwrap();
@@ -1160,19 +1181,21 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
     })
     .to_string();
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies": {"widget": "1.0.0"}}))]);
-    let result = repair(
-        &current,
-        &RepairContext {
-            manifests: &manifests,
-            configuration: &new_cfg,
-            patches: &BTreeMap::new(),
-            parents: &[(&parent_lock, &old_cfg)],
-            registry: None,
-            no_orphans: false,
-        },
-    );
-    assert!(matches!(
-        result,
-        Err(LockfileError::ResolutionRequired { .. })
-    ));
+    for new_cfg in [&new_script_cfg, &new_checksum_cfg] {
+        let result = repair(
+            &current,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: new_cfg,
+                patches: &BTreeMap::new(),
+                parents: &[(&parent_lock, &old_cfg)],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+    }
 }

@@ -7,7 +7,7 @@ fn is_suffix_token(token: &str) -> bool {
         || crate::model::checksum::HashStyle::recognize(token).is_some()
 }
 
-pub(crate) fn package_key(snapshot: &str) -> &str {
+fn strip_trailing_parens(snapshot: &str, only_suffix_tokens: bool) -> &str {
     let mut rest = snapshot;
     while let Some(before_close) = rest.strip_suffix(')') {
         let mut depth = 1usize;
@@ -26,13 +26,25 @@ pub(crate) fn package_key(snapshot: &str) -> &str {
             }
         }
         match open {
-            Some(i) if i > 0 && is_suffix_token(&before_close[i + 1..]) => {
+            Some(i)
+                if i > 0 && (!only_suffix_tokens || is_suffix_token(&before_close[i + 1..])) =>
+            {
                 rest = &before_close[..i];
             }
             _ => break,
         }
     }
     rest
+}
+
+/// Derive the `packages` key from a snapshot key, matching pnpm's trailing-parenthesis stripping.
+pub(crate) fn package_key(snapshot: &str) -> &str {
+    strip_trailing_parens(snapshot, false)
+}
+
+/// Strip only real pnpm peer/patch suffixes while keeping URLs ending in `)` intact.
+pub(crate) fn strip_peer_suffix(reference: &str) -> &str {
+    strip_trailing_parens(reference, true)
 }
 
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
@@ -72,7 +84,7 @@ pub(crate) fn is_dist_tag(selector: &str) -> bool {
         && selector.bytes().any(|c| c.is_ascii_alphanumeric())
         && selector
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b"._-!~*'()".contains(&c))
 }
 
 /// A recorded tag can witness its own importer pin, including a self-alias with a bare version.

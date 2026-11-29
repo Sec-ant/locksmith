@@ -662,20 +662,63 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
     aliased["packages"][&alias_key] = json!({"resolution":{"tarball":alias_url},"version":"1.2.3"});
     validate(aliased).unwrap();
 
-    // Tarball URL ending with `)` (both literal and percent-encoded in the package key).
+    // Tarball URL ending with `)` in pnpm 10's exact lockfile shape:
+    // `packages` strips the trailing `(1)` while `snapshots` and `resolution.tarball` keep it.
     let paren_url = "https://registry.example/tool.tgz?build=(1)";
-    for pin_url in [paren_url, "https://registry.example/tool.tgz?build=%281%29"] {
-        let paren_key = format!("tool@{pin_url}");
-        let mut paren_doc = graph(
-            json!({".":{"dependencies":{"tool":{"specifier":"catalog:", "version":pin_url}}}}),
-            json!({&paren_key:{}}),
-        );
-        paren_doc["catalogs"] =
-            json!({"default":{"tool":{"specifier":paren_url,"version":"1.2.3"}}});
-        paren_doc["packages"][&paren_key] =
-            json!({"resolution":{"tarball":paren_url},"version":"1.2.3"});
-        validate(paren_doc).unwrap();
-    }
+    let paren_doc = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": paren_url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": paren_url}
+                }
+            }
+        },
+        "packages": {
+            "tool@https://registry.example/tool.tgz?build=": {
+                "resolution": {"tarball": paren_url},
+                "version": "1.2.3"
+            }
+        },
+        "snapshots": {
+            format!("tool@{paren_url}"): {}
+        }
+    });
+    validate(paren_doc).unwrap();
+
+    // Percent-encoded parentheses in the importer pin and packages key also validate.
+    let encoded_url = "https://registry.example/tool.tgz?build=%281%29";
+    let encoded_key = format!("tool@{encoded_url}");
+    let encoded_doc = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": paren_url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": encoded_url}
+                }
+            }
+        },
+        "packages": {
+            &encoded_key: {
+                "resolution": {"tarball": paren_url},
+                "version": "1.2.3"
+            }
+        },
+        "snapshots": {
+            &encoded_key: {}
+        }
+    });
+    validate(encoded_doc).unwrap();
 
     let mut wrong_release = value.clone();
     wrong_release["catalogs"]["default"]["tool"]["version"] = json!("1.2.4");

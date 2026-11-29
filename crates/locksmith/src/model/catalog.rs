@@ -88,8 +88,8 @@ fn same_tarball_url(a: &str, b: &str) -> bool {
     decode(a) == decode(b)
 }
 
-fn tarball_package_key(name: &str, url: &str, reference: &str) -> Option<String> {
-    let pin = pin::package_key(reference);
+fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String> {
+    let pin = pin::strip_peer_suffix(reference);
     if same_tarball_url(pin, url) {
         return Some(format!("{name}@{pin}"));
     }
@@ -101,10 +101,10 @@ fn tarball_package_key(name: &str, url: &str, reference: &str) -> Option<String>
 }
 
 fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -> bool {
-    let pin = pin::package_key(reference);
     if let Some(url) = spec.filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
-        return tarball_package_key(name, url, reference).is_some();
+        return tarball_snapshot_key(name, url, reference).is_some();
     }
+    let pin = pin::package_key(reference);
     if let Some(request) = spec.and_then(|s| s.strip_prefix("workspace:"))
         && let Some(path) = version.strip_prefix("file:")
     {
@@ -118,7 +118,7 @@ fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -
 }
 
 /// A direct tarball is keyed by its URL (or `real-package@URL` for aliases),
-/// while the catalog records its manifest version.
+/// while the `packages` map key strips trailing `(...)` groups like pnpm does.
 pub(crate) fn tarball_matches(
     document: &Value,
     name: &str,
@@ -126,14 +126,20 @@ pub(crate) fn tarball_matches(
     reference: &str,
     entry: &Value,
 ) -> bool {
-    let Some(key) = tarball_package_key(name, url, reference) else {
+    let Some(snapshot_key) = tarball_snapshot_key(name, url, reference) else {
         return false;
     };
-    let package = &document["packages"][key];
-    package["resolution"]["tarball"]
-        .as_str()
-        .is_some_and(|tarball| same_tarball_url(tarball, url))
-        && package["version"]
+    let matches = |package: &Value| {
+        package["resolution"]["tarball"]
             .as_str()
-            .is_some_and(|v| entry["version"] == v)
+            .is_some_and(|tarball| same_tarball_url(tarball, url))
+            && package["version"]
+                .as_str()
+                .is_some_and(|v| entry["version"] == v)
+    };
+    let packages = &document["packages"];
+    packages
+        .get(pin::package_key(&snapshot_key))
+        .is_some_and(matches)
+        || packages.get(&snapshot_key).is_some_and(matches)
 }

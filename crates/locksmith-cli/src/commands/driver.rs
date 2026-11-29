@@ -239,16 +239,68 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
     }
 }
 
+struct HookDiff {
+    changed_importers: BTreeSet<String>,
+    external_changed: bool,
+}
+
+fn hook_tree_diff(
+    revision: &str,
+    merged_tree: &str,
+    lock_path: &str,
+    prefix: &str,
+) -> Result<HookDiff> {
+    let listing = git::output_bytes(&[
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        revision,
+        merged_tree,
+    ])?;
+    let mut changed_importers = BTreeSet::new();
+    let mut external_changed = false;
+    for raw in listing.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(file) = std::str::from_utf8(raw) else {
+            external_changed = true;
+            continue;
+        };
+        if file == lock_path {
+            continue;
+        }
+        if let Some(rel) = file.strip_prefix(prefix) {
+            if workspace::MANIFEST_NAMES.contains(&rel) {
+                changed_importers.insert(".".to_owned());
+                continue;
+            }
+            if let Some((dir, name)) = rel.rsplit_once('/')
+                && workspace::MANIFEST_NAMES.contains(&name)
+            {
+                changed_importers.insert(dir.to_owned());
+                continue;
+            }
+        }
+        external_changed = true;
+    }
+    Ok(HookDiff {
+        changed_importers,
+        external_changed,
+    })
+}
+
 /// The driver reads authored manifests. An active readPackage hook can add, remove or
-/// rewrite declarations based on any field of the package manifest (including `version`,
-/// `scripts`, or other dependency groups). Every importer in the merged lockfile therefore
-/// needs a single witness processed by the same hook whose authored manifest AND recorded
-/// dependency specifiers match across all groups.
+/// rewrite declarations based on any field of a package manifest or external repository
+/// files. Every importer in the merged lockfile therefore needs a single witness processed
+/// by the same hook whose repository inputs (non-manifest files), authored manifest, and
+/// recorded dependency specifiers all match.
 fn check_hook_declarations(
     result: &Lockfile,
     sources: &merge::Sources,
     context: &MergeContext<'_>,
-    source_manifests: &[std::collections::BTreeMap<String, Value>; 3],
+    diffs: &[Option<HookDiff>; 3],
 ) -> Result<()> {
     let Some(hook) = &context.configuration.resolution.pnpmfile_checksum else {
         return Ok(());
@@ -268,13 +320,21 @@ fn check_hook_declarations(
         .into_iter()
         .enumerate()
         .zip(context.configurations)
-        .filter(|((_, _), config)| config.resolution.pnpmfile_checksum.as_ref() == Some(hook))
+        .filter(|((side, _), config)| {
+            config.resolution.pnpmfile_checksum.as_ref() == Some(hook)
+                && diffs[*side]
+                    .as_ref()
+                    .is_some_and(|diff| !diff.external_changed)
+        })
         .filter_map(|((side, lock), _)| Some((side, lock?.project()?)))
         .filter(|(_, source)| source["pnpmfileChecksum"] == project["pnpmfileChecksum"])
         .collect();
     let groups = ["dependencies", "optionalDependencies", "devDependencies"];
     let importer_matches = |side: usize, witness: &Value, id: &str, selected: &Value| {
-        if source_manifests[side].get(id) != context.manifests.get(id) {
+        if diffs[side]
+            .as_ref()
+            .is_none_or(|diff| diff.changed_importers.contains(id))
+        {
             return false;
         }
         let Some(source_importer) = witness["importers"].get(id) else {
@@ -386,26 +446,16 @@ fn resolve(
         blobs.conflicts.clear();
         credentials = blobs.read(&revisions[side], &path)?;
     }
-    let mut source_manifests: [std::collections::BTreeMap<String, Value>; 3] = Default::default();
-    if config.resolution.pnpmfile_checksum.is_some() {
-        blobs.conflicts.clear();
-        for side in 0..3 {
-            if sources[side].has_root_manifest {
-                source_manifests[side].insert(".".into(), sources[side].root.clone());
-            }
-            for id in manifests.keys() {
-                if id == "." {
-                    continue;
-                }
-                if let Some(manifest) = workspace::read_manifest(id, |p| {
-                    blobs.read(&revisions[side], &format!("{prefix}{p}"))
-                })? {
-                    source_manifests[side].insert(id.clone(), manifest);
-                }
-            }
-        }
-    }
     drop(blobs);
+    let hook_diffs = if config.resolution.pnpmfile_checksum.is_some() {
+        [
+            Some(hook_tree_diff(&revisions[0], &tree, path, prefix)?),
+            Some(hook_tree_diff(&revisions[1], &tree, path, prefix)?),
+            Some(hook_tree_diff(&revisions[2], &tree, path, prefix)?),
+        ]
+    } else {
+        [None, None, None]
+    };
     let context = MergeContext {
         target,
         manifests: &manifests,
@@ -419,6 +469,6 @@ fn resolve(
         credentials: credentials.as_deref(),
     });
     let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
-    check_hook_declarations(&result, &locks, &context, &source_manifests)?;
+    check_hook_declarations(&result, &locks, &context, &hook_diffs)?;
     Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }
