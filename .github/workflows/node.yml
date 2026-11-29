@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: node-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.commit || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ inputs.commit && format('node-release-{0}', inputs.commit) || format('node-{0}', github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ !inputs.commit && github.event_name == 'pull_request' }}
 
 jobs:
   package:

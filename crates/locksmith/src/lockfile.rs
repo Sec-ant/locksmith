@@ -403,27 +403,62 @@ impl Lockfile {
                 order_issues.extend(crate::yaml::format::validate_order(document, kind));
             }
             let has_order_issues = !order_issues.is_empty();
+            let order_kinds: BTreeSet<_> = order_issues.iter().map(|i| i.document).collect();
             issues.extend(order_issues);
             let current = self.to_yaml(FormatOptions::default())?;
             let canonical = self.to_yaml(FormatOptions { canonical: true })?;
             if current != canonical {
-                let first_kind = *self
-                    .documents
-                    .keys()
-                    .next()
-                    .unwrap_or(&DocumentKind::Project);
-                if current.replace("\r\n", "\n") == canonical {
-                    issues.push(crate::model::error::issue(
-                        first_kind,
-                        &[],
-                        "non-canonical line endings (expected LF)",
-                    ));
-                } else if !has_order_issues {
-                    issues.push(crate::model::error::issue(
-                        first_kind,
-                        &[],
-                        "YAML formatting is not canonical",
-                    ));
+                let current_ranges = crate::yaml::source::document_ranges(&current);
+                let canonical_ranges = crate::yaml::source::document_ranges(&canonical);
+                let mut attributed = false;
+                if current_ranges.len() == self.documents.len()
+                    && canonical_ranges.len() == self.documents.len()
+                {
+                    for ((&kind, _), (cur_r, can_r)) in self
+                        .documents
+                        .iter()
+                        .zip(current_ranges.iter().zip(canonical_ranges.iter()))
+                    {
+                        let cur_doc = &current[cur_r.clone()];
+                        let can_doc = &canonical[can_r.clone()];
+                        if cur_doc != can_doc {
+                            if cur_doc.replace("\r\n", "\n") == can_doc {
+                                issues.push(crate::model::error::issue(
+                                    kind,
+                                    &[],
+                                    "non-canonical line endings (expected LF)",
+                                ));
+                                attributed = true;
+                            } else if !order_kinds.contains(&kind) {
+                                issues.push(crate::model::error::issue(
+                                    kind,
+                                    &[],
+                                    "YAML formatting is not canonical",
+                                ));
+                                attributed = true;
+                            }
+                        }
+                    }
+                }
+                if !attributed {
+                    let first_kind = *self
+                        .documents
+                        .keys()
+                        .next()
+                        .unwrap_or(&DocumentKind::Project);
+                    if current.replace("\r\n", "\n") == canonical {
+                        issues.push(crate::model::error::issue(
+                            first_kind,
+                            &[],
+                            "non-canonical line endings (expected LF)",
+                        ));
+                    } else if !has_order_issues {
+                        issues.push(crate::model::error::issue(
+                            first_kind,
+                            &[],
+                            "YAML formatting is not canonical",
+                        ));
+                    }
                 }
             }
         }
@@ -553,9 +588,11 @@ impl Lockfile {
 
     pub(crate) fn parse_with_alternatives(
         text: &str,
+        max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let documents = crate::yaml::source::parse_with_alternatives(text, alternative)?;
+        let documents =
+            crate::yaml::source::parse_with_alternatives(text, max_alternatives, alternative)?;
         Ok(Self {
             preserve_baseline: false,
             documents,

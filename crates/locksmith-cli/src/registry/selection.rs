@@ -89,7 +89,7 @@ impl Registry {
                 let raw = num
                     .as_i64()
                     .ok_or_else(|| format!("invalid publish time for {}@{version}", doc.name))?;
-                if raw.abs() >= 1_000_000_000_000 {
+                if !(-999_999_999_999..=999_999_999_999).contains(&raw) {
                     raw / 1000
                 } else {
                     raw

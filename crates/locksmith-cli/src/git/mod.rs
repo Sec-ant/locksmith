@@ -82,9 +82,11 @@ fn replay_commit() -> Result<String> {
             .unwrap_or_default()
             .split_whitespace();
         match fields.next() {
-            Some("pick" | "p" | "edit" | "e" | "reword" | "r" | "squash" | "s" | "fixup" | "f") => {
-                fields.next()
-            }
+            Some("pick" | "p" | "edit" | "e" | "reword" | "r" | "squash" | "s") => fields.next(),
+            Some("fixup" | "f") => match fields.next() {
+                Some("-C" | "-c") => fields.next(),
+                other => other,
+            },
             _ => None,
         }
         .ok_or("cannot identify the commit in this rebase step")?

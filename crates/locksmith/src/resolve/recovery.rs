@@ -46,6 +46,7 @@ pub(crate) fn resolve(
             Err(LockfileError::Parse(_)) => {
                 locks.push(Lockfile::parse_with_alternatives(
                     text,
+                    MAX_COMBINATIONS,
                     |kind, key, values| {
                         choices.push(Choice {
                             side,
@@ -144,11 +145,13 @@ pub(crate) fn bootstrap_lockfile(text: &str) -> Option<(Lockfile, Vec<String>)> 
 pub(crate) fn candidate(text: &str) -> Result<(Lockfile, Vec<String>), LockfileError> {
     let mut alternatives = Vec::new();
     let lock = match Lockfile::parse(text) {
-        Err(LockfileError::Parse(_)) => Lockfile::parse_with_alternatives(text, |kind, key, _| {
-            if kind == DocumentKind::Environment {
-                alternatives.push(key);
-            }
-        }),
+        Err(LockfileError::Parse(_)) => {
+            Lockfile::parse_with_alternatives(text, MAX_COMBINATIONS, |kind, key, _| {
+                if kind == DocumentKind::Environment {
+                    alternatives.push(key);
+                }
+            })
+        }
         result => result,
     }?;
     Ok((lock, alternatives))

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt, ops::Range, sync::Arc};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{self, MapAccess, SeqAccess, Visitor},
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::Map;
 use serde_saphyr::Spanned;
@@ -148,6 +148,7 @@ impl Source {
 
 pub(crate) fn parse_with_alternatives(
     text: &str,
+    max_alternatives: usize,
     mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
 ) -> Result<BTreeMap<DocumentKind, Arc<Value>>, LockfileError> {
     let mut opts = options(text.len());
@@ -160,8 +161,31 @@ pub(crate) fn parse_with_alternatives(
     };
     let mut documents = BTreeMap::new();
     for range in document_ranges(&normalized) {
-        let mut parsed: RecoveredDocument =
-            serde_saphyr::from_str_with_options(&normalized[range], opts.clone())?;
+        let mut overflow = None;
+        let parsed = serde_saphyr::with_deserializer_from_str_with_options(
+            &normalized[range],
+            opts.clone(),
+            |de| {
+                RecoveredDocumentSeed {
+                    max_alternatives,
+                    overflow: &mut overflow,
+                }
+                .deserialize(de)
+            },
+        );
+        let mut parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(_) if overflow.is_some() => {
+                return Err(LockfileError::ResolutionRequired {
+                    request: None,
+                    path: vec!["snapshots".into(), overflow.expect("checked overflow key")],
+                    message: format!(
+                        "duplicate snapshot recovery exceeds its {max_alternatives}-combination work budget"
+                    ),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
         let kind = document_kind(&mut parsed.value, &documents)?;
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
@@ -193,10 +217,19 @@ struct RecoveredDocument {
     alternatives: BTreeMap<String, Vec<Value>>,
 }
 
-impl<'de> Deserialize<'de> for RecoveredDocument {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Root;
-        impl<'de> Visitor<'de> for Root {
+struct RecoveredDocumentSeed<'a> {
+    max_alternatives: usize,
+    overflow: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
+    type Value = RecoveredDocument;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct Root<'a> {
+            max_alternatives: usize,
+            overflow: &'a mut Option<String>,
+        }
+        impl<'de> Visitor<'de> for Root<'_> {
             type Value = RecoveredDocument;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a lockfile mapping")
@@ -208,7 +241,10 @@ impl<'de> Deserialize<'de> for RecoveredDocument {
                         return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
                     }
                     let value = if key == "snapshots" {
-                        let snapshots = map.next_value::<Snapshots>()?;
+                        let snapshots = map.next_value_seed(SnapshotsSeed {
+                            max_alternatives: self.max_alternatives,
+                            overflow: self.overflow,
+                        })?;
                         result.alternatives = snapshots.alternatives;
                         Value::Object(snapshots.value)
                     } else {
@@ -219,7 +255,10 @@ impl<'de> Deserialize<'de> for RecoveredDocument {
                 Ok(result)
             }
         }
-        deserializer.deserialize_map(Root)
+        deserializer.deserialize_map(Root {
+            max_alternatives: self.max_alternatives,
+            overflow: self.overflow,
+        })
     }
 }
 
@@ -228,10 +267,20 @@ struct Snapshots {
     value: Map<String, Value>,
     alternatives: BTreeMap<String, Vec<Value>>,
 }
-impl<'de> Deserialize<'de> for Snapshots {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Entries;
-        impl<'de> Visitor<'de> for Entries {
+
+struct SnapshotsSeed<'a> {
+    max_alternatives: usize,
+    overflow: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for SnapshotsSeed<'_> {
+    type Value = Snapshots;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct Entries<'a> {
+            max_alternatives: usize,
+            overflow: &'a mut Option<String>,
+        }
+        impl<'de> Visitor<'de> for Entries<'_> {
             type Value = Snapshots;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a snapshot mapping")
@@ -244,9 +293,15 @@ impl<'de> Deserialize<'de> for Snapshots {
                         if first != &value {
                             let values = result
                                 .alternatives
-                                .entry(key)
+                                .entry(key.clone())
                                 .or_insert_with(|| vec![first.clone()]);
                             if !values.contains(&value) {
+                                if values.len() >= self.max_alternatives {
+                                    *self.overflow = Some(key);
+                                    return Err(de::Error::custom(
+                                        "duplicate snapshot work budget exceeded",
+                                    ));
+                                }
                                 values.push(value);
                             }
                         }
@@ -257,7 +312,10 @@ impl<'de> Deserialize<'de> for Snapshots {
                 Ok(result)
             }
         }
-        deserializer.deserialize_map(Entries)
+        deserializer.deserialize_map(Entries {
+            max_alternatives: self.max_alternatives,
+            overflow: self.overflow,
+        })
     }
 }
 

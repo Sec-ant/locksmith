@@ -260,7 +260,7 @@ impl Members {
         let mut found = BTreeMap::new();
         for (id, descend) in &members.descend {
             let path = root.join(id).canonicalize()?;
-            let mut ancestors: BTreeSet<_> = path.ancestors().map(Path::to_path_buf).collect();
+            let mut ancestors = BTreeSet::from([path.clone()]);
             members.visit(
                 &path,
                 id,
