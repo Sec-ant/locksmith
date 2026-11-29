@@ -4966,3 +4966,263 @@ fn workspace_root_supports_cross_directory_subspace_layouts_and_enforces_boundar
         report(&escape_ws)
     );
 }
+
+#[test]
+fn git_driver_keeps_conflict_when_two_branches_edit_same_importer_under_active_pnpmfile() {
+    let repo = Repo::new();
+    repo.write(
+        ".pnpmfile.cjs",
+        "module.exports = { hooks: { readPackage(pkg) { return pkg } } };\n",
+    );
+    let mut base_lock = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    let hook_checksum = "sha256-3X1aN7l8G7+v3B7o3kP9w0iQ0gR9F4zL3oH4+9f2e1w=";
+    base_lock["pnpmfileChecksum"] = json!(hook_checksum);
+    repo.write("pnpm-lock.yaml", &base_lock.to_string());
+    repo.commit("record active pnpmfile on base");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+
+    // Main changes runtime dependency `left`; topic changes dev dependency `right` on the same importer.
+    repo.branches(|r, _| {
+        let mut lock = graph(&fs::read(r.0.path().join("pnpm-lock.yaml")).unwrap());
+        lock["pnpmfileChecksum"] = json!(hook_checksum);
+        r.write("pnpm-lock.yaml", &lock.to_string());
+    });
+
+    let out = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+    assert!(
+        !out.status.success(),
+        "combined importer edits under an active pnpmfile must keep conflict: {}",
+        report(&out)
+    );
+    assert!(
+        report(&out).contains("effective workspace declarations"),
+        "{}",
+        report(&out)
+    );
+    assert!(
+        !repo
+            .git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
+            .is_empty()
+    );
+}
+
+#[test]
+fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
+    let repo = Repo::new();
+    repo.write("work/package.json", r#"{"private":true}"#);
+    repo.write(
+        "work/pnpm-workspace.yaml",
+        "packages:\n  - 'apps/*'\n  - '../work/apps/*'\n",
+    );
+    repo.write(
+        "work/apps/web/package.json",
+        r#"{"name":"web","dependencies":{"left":"1.0.0"}}"#,
+    );
+    let lock = json!({
+        "lockfileVersion": "9.0",
+        "importers": {
+            ".": {},
+            "apps/web": {
+                "dependencies": {
+                    "left": {"specifier": "1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "left@1.0.0": {"resolution": {"integrity": "sha512-left"}}
+        },
+        "snapshots": {
+            "left@1.0.0": {}
+        }
+    })
+    .to_string();
+    repo.write("work/pnpm-lock.yaml", &lock);
+    repo.commit("workspace with overlapping self-relative and parent-relative globs");
+
+    let validated = repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            ".",
+            "validate",
+            "--workspace",
+            "work/pnpm-lock.yaml",
+        ],
+    );
+    assert!(validated.status.success(), "{}", report(&validated));
+
+    let repaired = repo.cmd(
+        CLI,
+        &["--workspace-root", ".", "-C", "work", "repair", "HEAD"],
+    );
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(repaired.stdout, lock.as_bytes());
+    let repaired_importers = graph(&repaired.stdout)["importers"].clone();
+    assert!(repaired_importers.get("apps/web").is_some());
+    assert!(repaired_importers.get("../work/apps/web").is_none());
+
+    let converged = repo.cmd(
+        CLI,
+        &["--workspace-root", ".", "-C", "work", "converge", "HEAD"],
+    );
+    assert!(converged.status.success(), "{}", report(&converged));
+    assert_eq!(converged.stdout, lock.as_bytes());
+}
+
+#[test]
+fn repair_with_context_reuses_merge_recovery_workspace_root_and_commit_npmrc() {
+    // 1. Merge-commit duplicate snapshot recovery works with --context.
+    let repo = Repo::new();
+    repo.write("package.json", "{}");
+    repo.write("pnpm-workspace.yaml", "packages: ['apps/*']\n");
+    repo.write("apps/web/package.json", "{}");
+    repo.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  apps/web: {}\n",
+    );
+    repo.commit("start without widget");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+
+    let snapshot =
+        |version: &str| format!("  widget@1.0.0:\n    dependencies:\n      child: {version}\n");
+    let make_lock = |snapshots: &str| {
+        format!(
+            "lockfileVersion: '9.0'\n\
+importers:\n  .: {{}}\n  apps/web:\n    dependencies:\n      widget: {{specifier: 1.0.0, version: 1.0.0}}\n\
+packages:\n  child@1.0.0: {{resolution: {{integrity: sha512-child-one}}}}\n  child@2.0.0: {{resolution: {{integrity: sha512-child-two}}}}\n  widget@1.0.0: {{resolution: {{integrity: sha512-widget}}}}\n\
+snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
+        )
+    };
+    let ours = snapshot("1.0.0");
+    let theirs = snapshot("2.0.0");
+    for (branch, snap) in [("main", &ours), ("topic", &theirs)] {
+        repo.git(&["switch", branch]);
+        repo.write(
+            "apps/web/package.json",
+            r#"{"dependencies":{"widget":"1.0.0"}}"#,
+        );
+        repo.write("pnpm-lock.yaml", &make_lock(snap));
+        repo.commit(branch);
+    }
+    repo.git(&["switch", "main"]);
+    repo.git(&["merge", "-s", "ours", "--no-commit", "topic"]);
+    repo.write("pnpm-lock.yaml", &make_lock(&format!("{theirs}{ours}")));
+    repo.commit("merge with conflicting duplicate snapshot");
+
+    let merge_ctx = json!({
+        "manifests": {
+            ".": {},
+            "apps/web": {"dependencies": {"widget": "1.0.0"}}
+        },
+        "configuration": {}
+    });
+    repo.write("merge-ctx.json", &merge_ctx.to_string());
+    let recovered = repo.cmd(CLI, &["repair", "HEAD", "--context", "merge-ctx.json"]);
+    assert!(recovered.status.success(), "{}", report(&recovered));
+    assert_eq!(recovered.stdout, make_lock(&ours).as_bytes());
+
+    // 2. --context honors --workspace-root when loading parent commit configs with ../ hooks.
+    let sub_repo = Repo::new();
+    sub_repo.write("shared.cjs", "module.exports = {};\n");
+    sub_repo.write(
+        "sub/package.json",
+        r#"{"private":true,"packageManager":"pnpm@10.34.9"}"#,
+    );
+    sub_repo.write(
+        "sub/pnpm-workspace.yaml",
+        "packages: []\npnpmfile: '../shared.cjs'\n",
+    );
+    let good_lock = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E=",
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "left": {"specifier": "1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "left@1.0.0": {"resolution": {"integrity": "sha512-left"}}
+        },
+        "snapshots": {
+            "left@1.0.0": {}
+        }
+    });
+    sub_repo.write("sub/pnpm-lock.yaml", &good_lock.to_string());
+    sub_repo.commit("parent with intact snapshot and parent-relative pnpmfile");
+
+    let mut missing_snap = good_lock.clone();
+    missing_snap["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("left@1.0.0");
+    sub_repo.write("sub/pnpm-lock.yaml", &missing_snap.to_string());
+    sub_repo.commit("drop snapshot in child commit");
+
+    let sub_ctx = json!({
+        "manifests": {".": {"private": true, "packageManager": "pnpm@10.34.9", "dependencies": {"left": "1.0.0"}}},
+        "configuration": {"pnpmfileChecksum": "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E="}
+    });
+    sub_repo.write("sub/ctx.json", &sub_ctx.to_string());
+    let recovered_parent = sub_repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            ".",
+            "-C",
+            "sub",
+            "repair",
+            "HEAD",
+            "--context",
+            "ctx.json",
+        ],
+    );
+    assert!(
+        recovered_parent.status.success(),
+        "{}",
+        report(&recovered_parent)
+    );
+    assert_eq!(
+        graph(&recovered_parent.stdout)["snapshots"],
+        good_lock["snapshots"]
+    );
+
+    // 3. Git repair --context reads .npmrc from the target commit rather than uncommitted worktree .npmrc.
+    let rc_repo = Repo::new();
+    rc_repo.write("package.json", "{}");
+    rc_repo.write(
+        "pnpm-workspace.yaml",
+        "packages: []\nconfigDependencies:\n  tool:\n    integrity: 1.0.0+sha512-fixture\n    tarball: https://private.example/tool/-/tool-1.0.0.tgz\n",
+    );
+    rc_repo.write(".npmrc", "registry=https://private.example\n");
+    let boot = json!({
+        "lockfileVersion": "9.0",
+        "importers": {".": {"configDependencies": {"tool": {"specifier": "1.0.0", "version": "1.0.0"}}}},
+        "packages": {"tool@1.0.0": {"resolution": {"integrity": "sha512-fixture"}}},
+        "snapshots": {"tool@1.0.0": {}}
+    });
+    let rc_lock = format!("---\n{boot}\n---\nlockfileVersion: '9.0'\nimporters: {{.: {{}}}}\n");
+    rc_repo.write("pnpm-lock.yaml", &rc_lock);
+    rc_repo.commit("commit with private registry .npmrc");
+    // Dirty the working tree .npmrc to a different registry; commit repair must ignore it.
+    rc_repo.write(".npmrc", "registry=https://other.example\n");
+    let rc_ctx = json!({
+        "manifests": {".": {}},
+        "configuration": {
+            "configDependencies": {
+                "tool": {
+                    "integrity": "1.0.0+sha512-fixture",
+                    "tarball": "https://private.example/tool/-/tool-1.0.0.tgz"
+                }
+            }
+        }
+    });
+    rc_repo.write("rc-ctx.json", &rc_ctx.to_string());
+    let rc_out = registry_command(rc_repo.0.path())
+        .args(["repair", "HEAD", "--context", "rc-ctx.json"])
+        .output()
+        .unwrap();
+    assert!(rc_out.status.success(), "{}", report(&rc_out));
+    assert_eq!(rc_out.stdout, rc_lock.as_bytes());
+}

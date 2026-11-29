@@ -452,7 +452,7 @@ fn check_catalogs(
                     catalog::consumer_fits(name, spec, pin, entry, config)
                         && (!(spec.starts_with("https://") || spec.starts_with("http://"))
                             || entry.is_some_and(|entry| {
-                                catalog::tarball_matches(document, name, spec, entry)
+                                catalog::tarball_matches(document, name, spec, pin, entry)
                             }))
                 })
             };

@@ -640,7 +640,7 @@ fn schema_version_spelling_does_not_create_a_conflict() {
 
 #[test]
 fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_catalog() {
-    let url = "https://registry.example/tool.tgz";
+    let url = "https://registry.example/tool(1).tgz";
     let key = format!("tool@{url}");
     let mut value = graph(
         json!({".":{"dependencies":{"tool":{"specifier":"catalog:", "version":url}}}}),
@@ -650,6 +650,17 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
     value["packages"][&key] = json!({"resolution":{"tarball":url},"version":"1.2.3"});
     let validate = |doc| lock(doc).validate(locksmith::ValidateOptions::default());
     validate(value.clone()).unwrap();
+
+    // Aliased tarball URL recorded as `real-package@URL` in the importer and packages section.
+    let alias_url = "https://registry.example/real-package(1).tgz";
+    let alias_key = format!("real-package@{alias_url}");
+    let mut aliased = graph(
+        json!({".":{"dependencies":{"alias":{"specifier":"catalog:", "version":&alias_key}}}}),
+        json!({&alias_key:{}}),
+    );
+    aliased["catalogs"] = json!({"default":{"alias":{"specifier":alias_url,"version":"1.2.3"}}});
+    aliased["packages"][&alias_key] = json!({"resolution":{"tarball":alias_url},"version":"1.2.3"});
+    validate(aliased).unwrap();
 
     let mut wrong_release = value.clone();
     wrong_release["catalogs"]["default"]["tool"]["version"] = json!("1.2.4");

@@ -74,6 +74,7 @@ pub fn manifests_with_depth(
                 parent_prefix,
                 tree,
                 &base_prefix,
+                prefix,
                 descend,
                 &mut paths,
                 blobs,
@@ -482,6 +483,7 @@ impl Members {
         alias: &str,
         tree: &str,
         prefix: &str,
+        ws_prefix: &str,
         descend: &[Pattern],
         found: &mut BTreeMap<String, (String, String, String)>,
         blobs: &mut Blobs,
@@ -509,10 +511,14 @@ impl Members {
             let blob_path = format!("{prefix}{path}");
             let manifest = logical
                 .rsplit_once('/')
-                .filter(|(id, name)| MANIFEST_NAMES.contains(name) && self.contains(id));
+                .filter(|(id, name)| MANIFEST_NAMES.contains(name) && self.contains(id))
+                .and_then(|(id, name)| {
+                    let normalized = normalize_importer_id(ws_prefix, id);
+                    (!normalized.is_empty()).then_some((normalized, name))
+                });
             let manifest = manifest.filter(|(id, name)| {
                 found
-                    .get(*id)
+                    .get(id)
                     .is_none_or(|(_, preferred, _)| *name < preferred.as_str())
             });
             if kind == git::ObjectKind::Symlink {
@@ -553,6 +559,7 @@ impl Members {
                         &logical,
                         tree,
                         &next_prefix,
+                        ws_prefix,
                         descend,
                         found,
                         blobs,
@@ -563,10 +570,10 @@ impl Members {
                 } else if target.kind == git::ObjectKind::Blob
                     && let Some((id, name)) = manifest
                 {
-                    Self::record_manifest(found, id, &blob_path, name, &target.id);
+                    Self::record_manifest(found, &id, &blob_path, name, &target.id);
                 }
             } else if let Some((id, name)) = manifest {
-                Self::record_manifest(found, id, &blob_path, name, oid);
+                Self::record_manifest(found, &id, &blob_path, name, oid);
             }
         }
         Ok(())
@@ -626,6 +633,36 @@ fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
         Err(e) if e.raw_os_error() == Some(1921) => Ok(None), // ERROR_CANT_RESOLVE_FILENAME
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
+}
+
+/// Normalize a parent-relative glob match against a Git workspace prefix (same rules as `importer_id`).
+fn normalize_importer_id(ws_prefix: &str, path: &str) -> String {
+    let mut parts = path.split('/').peekable();
+    let mut parents = 0usize;
+    while parts.next_if_eq(&"..").is_some() {
+        parents += 1;
+    }
+    if parents == 0 {
+        return path.to_owned();
+    }
+    let prefix_parts: Vec<&str> = ws_prefix
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let start = prefix_parts.len().saturating_sub(parents);
+    let mut from = prefix_parts[start..].iter().copied().peekable();
+    while from
+        .peek()
+        .is_some_and(|part| parts.peek().is_some_and(|name| part == name))
+    {
+        from.next();
+        parts.next();
+    }
+    std::iter::repeat_n("..", from.count())
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Normalize a parent-relative glob match without resolving symlinks in its importer ID.

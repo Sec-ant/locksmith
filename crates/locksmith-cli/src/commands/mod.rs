@@ -94,6 +94,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                     context,
                     args.allow_network,
                     args.no_orphans,
+                    workspace_root,
                     ui,
                 )?,
                 None => repair::run(

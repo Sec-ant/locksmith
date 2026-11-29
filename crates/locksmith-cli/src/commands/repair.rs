@@ -165,6 +165,7 @@ pub fn from_file(
     context_path: &Path,
     allow_network: bool,
     no_orphans: bool,
+    workspace_root: Option<&Path>,
     ui: &Ui,
 ) -> Result<(String, Lockfile, Option<u64>)> {
     let FileContext {
@@ -174,28 +175,32 @@ pub fn from_file(
         parents: file_parents,
     } = serde_json::from_slice(&fs::read(context_path)?)?;
     let root = manifests.get(".");
-    let (text, git_source) = if Path::new(reference).is_file() {
+    let (text, mut git_source) = if Path::new(reference).is_file() {
         (
             fs::read_to_string(reference).map_err(|e| format!("{reference}: {e}"))?,
             None,
         )
     } else {
         let (commit, prefix) = git::revision_and_prefix(reference)?;
+        let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
         let file = format!("{prefix}pnpm-lock.yaml");
         let mut blobs = git::Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
         let text = blobs
             .read(&commit, &file)?
             .ok_or_else(|| format!("missing {reference}:{file}"))?;
-        (text, Some((commit, prefix, file, blobs)))
+        (text, Some((commit, prefix, max_depth, file, blobs)))
     };
     let version = RepairInput::recorded_pnpm_version(&text);
     let config = WorkspaceConfig::from_pnpm_context(&settings, root, version)?;
-    let config = workspace::bootstrap_configuration(
-        config,
-        &settings,
-        Some(text.as_str().into()),
-        registry::working_rc,
-    )?;
+    let config =
+        workspace::bootstrap_configuration(config, &settings, Some(text.as_str().into()), || {
+            match &mut git_source {
+                Some((commit, prefix, _, _, blobs)) => {
+                    blobs.read(commit, &format!("{prefix}.npmrc"))
+                }
+                None => registry::working_rc(),
+            }
+        })?;
     let explicit_parents: Vec<ParentEvidence> = file_parents
         .into_iter()
         .map(|parent| -> Result<_> {
@@ -220,30 +225,61 @@ pub fn from_file(
         registry: None,
         no_orphans,
     };
-    let input = RepairInput::parse(&text)?;
+    let mut merge_parents = None;
+    let input = match RepairInput::parse(&text) {
+        Err(error)
+            if matches!(&error, LockfileError::ResolutionRequired { path, .. }
+                if matches!(path.as_slice(), [section, _] if section == "snapshots")) =>
+        {
+            if let Some((commit, prefix, max_depth, _, blobs)) = &mut git_source {
+                let parents = parent_revisions(commit)?;
+                let recovered =
+                    recover_merge_snapshots(&text, prefix, *max_depth, &context, blobs, &parents)?
+                        .ok_or(error)?;
+                merge_parents = Some(recovered.parents);
+                recovered.input
+            } else {
+                return Err(error.into());
+            }
+        }
+        other => other?,
+    };
     let result = match input.apply_effective(&context) {
         Err(LockfileError::ResolutionRequired { .. }) => {
             input.validate_bootstrap(&context)?;
-            let git_parents = if explicit_parents.is_empty()
-                && let Some((commit, prefix, file, mut blobs)) = git_source
+            let mut git_rc = None;
+            let git_parents = if let Some((commit, prefix, max_depth, file, mut blobs)) = git_source
             {
-                let mut evidence = Vec::new();
-                for parent in parent_revisions(&commit)? {
-                    if let Some(source) = blobs.read(&parent, &file)?
-                        && source != text
-                    {
-                        let parent_evidence = (|| -> Result<_> {
-                            let lock = Lockfile::try_from(source)?;
-                            let cfg = parent_configuration(&mut blobs, &parent, &prefix, 0, &lock)?;
-                            Ok(ParentEvidence { lock, config: cfg })
-                        })();
-                        match parent_evidence {
-                            Ok(parent) => evidence.push(parent),
-                            Err(e) => {
-                                ui.warning(format!("skipping unusable parent {parent}: {e}"));
+                let evidence = if !explicit_parents.is_empty() {
+                    Vec::new()
+                } else if let Some(parents) = merge_parents {
+                    parents.into_iter().flatten().collect()
+                } else {
+                    let mut evidence = Vec::new();
+                    for parent in parent_revisions(&commit)? {
+                        if let Some(source) = blobs.read(&parent, &file)?
+                            && source != text
+                        {
+                            let parent_evidence = (|| -> Result<_> {
+                                let lock = Lockfile::try_from(source)?;
+                                let cfg = parent_configuration(
+                                    &mut blobs, &parent, &prefix, max_depth, &lock,
+                                )?;
+                                Ok(ParentEvidence { lock, config: cfg })
+                            })();
+                            match parent_evidence {
+                                Ok(parent) => evidence.push(parent),
+                                Err(e) => {
+                                    ui.warning(format!("skipping unusable parent {parent}: {e}"));
+                                }
                             }
                         }
                     }
+                    evidence
+                };
+                if allow_network {
+                    let rc = format!("{prefix}.npmrc");
+                    git_rc = Some((blobs.read(&commit, &rc)?, blobs.read("HEAD", &rc)?));
                 }
                 evidence
             } else {
@@ -254,9 +290,19 @@ pub fn from_file(
                 .chain(&git_parents)
                 .map(|p| (&p.lock, &p.config))
                 .collect();
+            let network = if !allow_network {
+                None
+            } else if let Some((settings, credentials)) = &git_rc {
+                Some(registry::ProjectRc::Git {
+                    settings: settings.as_deref(),
+                    credentials: credentials.as_deref(),
+                })
+            } else {
+                Some(registry::ProjectRc::Working)
+            };
             registry::resolve(
                 registry::Lookup::Merge,
-                allow_network.then_some(registry::ProjectRc::Working),
+                network,
                 &settings,
                 config.pnpm_version.as_ref().map(|v| v.major()),
                 ui,

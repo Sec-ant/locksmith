@@ -240,8 +240,9 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
 }
 
 /// The driver reads authored manifests. An active readPackage hook can add, remove or
-/// rewrite declarations before pnpm records them. Each selected declaration needs a
-/// witness from a source processed by the same hook, including a witness for removal.
+/// rewrite declarations based on the full package manifest. Every importer in the merged
+/// lockfile therefore needs a single witness processed by the same hook whose combined
+/// dependency specifiers match across all groups.
 fn check_hook_declarations(
     result: &Lockfile,
     sources: &merge::Sources,
@@ -268,26 +269,37 @@ fn check_hook_declarations(
         .filter_map(|(lock, _)| lock?.project())
         .filter(|source| source["pnpmfileChecksum"] == project["pnpmfileChecksum"])
         .collect();
-    for (id, importer) in project["importers"].as_object().into_iter().flatten() {
-        for group in ["dependencies", "optionalDependencies", "devDependencies"] {
-            let sources: Vec<_> = witnesses
-                .iter()
-                .map(|doc| &doc["importers"][id][group])
-                .collect();
-            let selected = &importer[group];
-            for name in std::iter::once(selected)
-                .chain(sources.iter().copied())
-                .filter_map(Value::as_object)
-                .flat_map(|deps| deps.keys())
-                .collect::<BTreeSet<_>>()
-            {
-                if !sources
-                    .iter()
-                    .any(|deps| deps[name].get("specifier") == selected[name].get("specifier"))
-                {
-                    return Err(format!("pnpmfile may transform {id} / {group} / {name}; merge with the effective workspace declarations").into());
+    let groups = ["dependencies", "optionalDependencies", "devDependencies"];
+    let importer_matches = |witness: &Value, id: &str, selected: &Value| {
+        let Some(source_importer) = witness["importers"].get(id) else {
+            return false;
+        };
+        groups.iter().all(|group| {
+            let lhs = selected.get(*group).and_then(Value::as_object);
+            let rhs = source_importer.get(*group).and_then(Value::as_object);
+            match (lhs, rhs) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.len() == b.len()
+                        && a.iter().all(|(name, dep)| {
+                            b.get(name)
+                                .is_some_and(|w| w.get("specifier") == dep.get("specifier"))
+                        })
                 }
+                (Some(a), None) => a.is_empty(),
+                (None, Some(b)) => b.is_empty(),
             }
+        })
+    };
+    for (id, importer) in project["importers"].as_object().into_iter().flatten() {
+        if !witnesses
+            .iter()
+            .any(|witness| importer_matches(witness, id, importer))
+        {
+            return Err(format!(
+                "pnpmfile may transform {id}; merge with the effective workspace declarations"
+            )
+            .into());
         }
     }
     Ok(())

@@ -1009,3 +1009,93 @@ fn repair_apply_effective_rewrites_importer_when_pnpmfile_is_active() {
         json!({"specifier": "2.0.0", "version": "2.0.0"})
     );
 }
+
+#[test]
+fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catalog() {
+    let tag_spec = "npm:real-package@2-canary";
+    let tag_lock = json!({
+        "lockfileVersion": "9.0",
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "alias": {"specifier": tag_spec, "version": "real-package@1.2.3"}
+                }
+            }
+        },
+        "packages": {
+            "real-package@1.2.3": {"resolution": {"integrity": "sha512-real"}}
+        },
+        "snapshots": {
+            "real-package@1.2.3": {}
+        }
+    })
+    .to_string();
+    let tag_out = repair(
+        &tag_lock,
+        &RepairContext {
+            manifests: &BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies": {"alias": tag_spec}}),
+            )]),
+            configuration: &WorkspaceConfig::default(),
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tag_out
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        tag_lock
+    );
+
+    let url = "https://registry.example/tool(1).tgz";
+    let key = format!("tool@{url}");
+    let tarball_lock = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": url}
+                }
+            }
+        },
+        "packages": {
+            &key: {"resolution": {"tarball": url}, "version": "1.2.3"}
+        },
+        "snapshots": {
+            &key: {}
+        }
+    })
+    .to_string();
+    let cfg = WorkspaceConfig::from_pnpm(&json!({"catalog": {"tool": url}})).unwrap();
+    let tarball_out = repair(
+        &tarball_lock,
+        &RepairContext {
+            manifests: &BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies": {"tool": "catalog:"}}),
+            )]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tarball_out
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        tarball_lock
+    );
+}

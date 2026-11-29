@@ -2,7 +2,29 @@
 use crate::WorkspaceConfig;
 
 pub(crate) fn package_key(snapshot: &str) -> &str {
-    snapshot.split_once('(').map_or(snapshot, |(key, _)| key)
+    let mut rest = snapshot;
+    while let Some(before_close) = rest.strip_suffix(')') {
+        let mut depth = 1usize;
+        let mut open = None;
+        for (i, b) in before_close.bytes().enumerate().rev() {
+            match b {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match open {
+            Some(i) if i > 0 => rest = &before_close[..i],
+            _ => break,
+        }
+    }
+    rest
 }
 
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
@@ -38,7 +60,7 @@ pub(crate) fn alias(specifier: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn is_dist_tag(selector: &str) -> bool {
-    selector.starts_with(|c: char| c.is_ascii_alphabetic())
+    selector.starts_with(|c: char| c.is_ascii_alphanumeric())
         && selector
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
