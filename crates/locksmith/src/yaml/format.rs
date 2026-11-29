@@ -52,13 +52,23 @@ const ROOT_KEYS: [&str; 10] = [
     "packages",
 ];
 
-/// Importer field priority in pnpm 9 (`ROOT_KEYS` in pnpm 9 included these four
-/// keys before pnpm 10.0.0 removed them).
-const PNPM9_IMPORTER_KEYS: [&str; 4] = [
+/// Importer field priority in pnpm 9 (`sortLockfileKeys` in pnpm 9 sorted
+/// `importers` deeply with its full `ROOT_KEYS`, which included the four
+/// dependency fields before pnpm 10.0.0 removed them).
+const PNPM9_IMPORTER_KEYS: [&str; 13] = [
+    "lockfileVersion",
+    "settings",
+    "catalogs",
+    "overrides",
+    "packageExtensionsChecksum",
+    "pnpmfileChecksum",
+    "patchedDependencies",
     "dependencies",
     "optionalDependencies",
     "devDependencies",
     "dependenciesMeta",
+    "importers",
+    "packages",
 ];
 
 /// Top-level sections whose direct keys are ordered in code-unit lexicographic order.

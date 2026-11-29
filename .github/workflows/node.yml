@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.commit && format('node-release-{0}', inputs.commit) || format('node-{0}', github.event.pull_request.number || github.ref) }}
+  group: ${{ inputs.commit && format('node-release-{0}-{1}-{2}', inputs.commit, github.run_id, github.run_attempt) || format('node-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ !inputs.commit && github.event_name == 'pull_request' }}
 
 jobs:
