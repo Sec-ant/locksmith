@@ -22,6 +22,8 @@ pub(super) struct Validate {
     pub no_orphans: bool,
     #[serde(default)]
     pub canonical: bool,
+    #[serde(default)]
+    pub pnpm_major: Option<u64>,
 }
 
 impl From<Validate> for locksmith::ValidateOptions {
@@ -29,7 +31,7 @@ impl From<Validate> for locksmith::ValidateOptions {
         Self {
             no_orphans: value.no_orphans,
             canonical: value.canonical,
-            pnpm_major: None,
+            pnpm_major: value.pnpm_major,
         }
     }
 }
@@ -39,13 +41,15 @@ impl From<Validate> for locksmith::ValidateOptions {
 pub(super) struct Format {
     #[serde(default)]
     pub canonical: bool,
+    #[serde(default)]
+    pub pnpm_major: Option<u64>,
 }
 
 impl From<Format> for locksmith::FormatOptions {
     fn from(value: Format) -> Self {
         Self {
             canonical: value.canonical,
-            pnpm_major: None,
+            pnpm_major: value.pnpm_major,
         }
     }
 }

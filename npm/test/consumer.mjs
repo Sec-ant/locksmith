@@ -200,6 +200,12 @@ await assert.rejects(validate(orphanYaml, { noOrphans: true }), { code: 'INVALID
 await assert.rejects(validate(orphanYaml, { canonical: true }), { code: 'INVALID_GRAPH' });
 const canonicalRepaired = await repair(orphanYaml, { manifests: { '.': {} }, configuration: {}, noOrphans: true, canonical: true });
 await validate(canonicalRepaired, { noOrphans: true, canonical: true });
+const pnpm9Yaml = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n    optionalDependencies:\n      opt:\n        specifier: 1.0.0\n        version: 1.0.0\n    devDependencies:\n      dev:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-a}\n\n  dev@1.0.0:\n    resolution: {integrity: sha512-dev}\n\n  opt@1.0.0:\n    resolution: {integrity: sha512-opt}\n\nsnapshots:\n\n  a@1.0.0: {}\n\n  dev@1.0.0: {}\n\n  opt@1.0.0:\n    optional: true\n";
+const pnpm9Lock = await parse(pnpm9Yaml);
+assert.equal(await pnpm9Lock.toYaml({ canonical: true, pnpmMajor: 9 }), pnpm9Yaml);
+await validate(pnpm9Lock, { noOrphans: true, canonical: true, pnpmMajor: 9 });
+await assert.rejects(validate(pnpm9Lock, { noOrphans: true, canonical: true }), { code: 'INVALID_GRAPH' });
+assert.equal(await merge(pnpm9Yaml, pnpm9Yaml, pnpm9Yaml, undefined, { canonical: true, pnpmMajor: 9 }), pnpm9Yaml);
 assert.throws(() => api.convergeWorkspace('', { cwd: repo }), TypeError);
 const preAborted = new AbortController();
 preAborted.abort();

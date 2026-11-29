@@ -9,12 +9,16 @@ export type LockInput = string | Lockfile
 export interface FormatOptions {
   /** Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order). */
   canonical?: boolean
+  /** Target pnpm major version for canonical key ordering (e.g. 9 for pnpm 9; defaults to 10-12). */
+  pnpmMajor?: number
 }
 export interface ValidateOptions {
   /** Fail if any snapshots or packages are unreachable from importers. */
   noOrphans?: boolean
   /** Fail if key order or YAML formatting diverges from pnpm 9-12 canonical output. */
   canonical?: boolean
+  /** Target pnpm major version for canonical key ordering (e.g. 9 for pnpm 9; defaults to 10-12). */
+  pnpmMajor?: number
 }
 
 export class Lockfile {

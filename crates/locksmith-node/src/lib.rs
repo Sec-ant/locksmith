@@ -199,7 +199,7 @@ pub fn merge(
         };
         lock.to_yaml(FormatOptions {
             canonical: format.canonical,
-            pnpm_major,
+            pnpm_major: format.pnpm_major.or(pnpm_major),
         })
     })
 }

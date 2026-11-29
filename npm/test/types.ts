@@ -19,9 +19,9 @@ import locksmith, {
 
 export async function resolve(yaml: string, context: MergeContext): Promise<string> {
   const parsed = await parse(yaml);
-  const validateOpts: ValidateOptions = { noOrphans: true, canonical: true };
+  const validateOpts: ValidateOptions = { noOrphans: true, canonical: true, pnpmMajor: 9 };
   await validate(parsed, validateOpts);
-  const formatOpts: FormatOptions = { canonical: true };
+  const formatOpts: FormatOptions = { canonical: true, pnpmMajor: 9 };
   const _formatted: string = await parsed.toYaml(formatOpts);
   const _closure = await dependencyClosure(parsed, '.');
   const _peers = await inspectPeers(parsed);
