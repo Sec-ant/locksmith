@@ -1191,21 +1191,44 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
     })
     .to_string();
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies": {"widget": "1.0.0"}}))]);
-    for new_cfg in [&new_script_cfg, &new_checksum_cfg] {
+    let checksum_config = |paths: serde_json::Value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"pnpmfile": paths, "pnpmfileChecksum": hook_checksum}),
+            &"10.34.9".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let old_checksum_cfg = checksum_config(json!("hooks/old/pnpmfile.cjs"));
+    let ordered = checksum_config(json!(["first.cjs", "second.cjs"]));
+    let reversed = checksum_config(json!(["second.cjs", "first.cjs"]));
+    for (parent, target, reusable) in [
+        (&old_cfg, &new_script_cfg, false),
+        (&old_cfg, &new_checksum_cfg, false),
+        (&old_checksum_cfg, &new_checksum_cfg, false),
+        (&ordered, &reversed, false),
+        (&ordered, &ordered, true),
+    ] {
         let result = repair(
             &current,
             &RepairContext {
                 manifests: &manifests,
-                configuration: new_cfg,
+                configuration: target,
                 patches: &BTreeMap::new(),
-                parents: &[(&parent_lock, &old_cfg)],
+                parents: &[(&parent_lock, parent)],
                 registry: None,
                 no_orphans: false,
             },
         );
-        assert!(matches!(
-            result,
-            Err(LockfileError::ResolutionRequired { .. })
-        ));
+        if reusable {
+            assert_eq!(
+                result.unwrap().project().unwrap()["snapshots"]["widget@1.0.0"]["dependencies"]["child"],
+                "1.0.0"
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
     }
 }

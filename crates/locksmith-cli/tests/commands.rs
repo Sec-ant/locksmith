@@ -5323,7 +5323,7 @@ function readPackage(manifest) {
   }
   return manifest
 }
-module.exports = {hooks: {readPackage}}
+module.exports = {hooks: {readPackage, preResolution}}
 "#;
     let checksum = format!(
         "sha256-{}",
