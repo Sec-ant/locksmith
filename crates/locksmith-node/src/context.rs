@@ -109,15 +109,8 @@ fn registry(entries: Vec<Evidence>) -> Result<Option<RegistryMetadata>> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Target {
-    Ours,
-    Theirs,
-}
-
-#[derive(Deserialize)]
 pub(super) struct Merge {
-    target: Target,
+    target: String,
     manifests: Manifests,
     configurations: [Value; 3],
     configuration: Value,
@@ -135,10 +128,7 @@ impl Merge {
         theirs: locksmith::MergeInput<'_>,
     ) -> Result<Lockfile> {
         let root = self.manifests.get(".");
-        let target = match self.target {
-            Target::Ours => locksmith::MergeTarget::Ours,
-            Target::Theirs => locksmith::MergeTarget::Theirs,
-        };
+        let target = locksmith::MergeTarget::parse(&self.target)?;
         let (branches, config, merge) = target.workspace_configurations(
             root,
             [base, ours, theirs],

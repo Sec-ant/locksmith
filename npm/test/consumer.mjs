@@ -192,6 +192,22 @@ assert.deepEqual((await api.inspectWorkspace({ cwd: repo })).peers, []);
 assert.equal(await api.convergeWorkspace('HEAD', { cwd: repo }), yaml);
 assert.equal(await api.repairWorkspace('HEAD', { cwd: repo }), yaml);
 await assert.rejects(api.convergeWorkspace('missing-ref', {cwd: repo}), { code: 'CLI_FAILED' });
+
+// Verify --no-orphans, --canonical, invalid ref validation, and pre-aborted AbortSignal.
+const orphanYaml = "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n  orphan@1.0.0: {resolution: {integrity: sha512-orphan}}\nsnapshots:\n  orphan@1.0.0: {}\n";
+await validate(orphanYaml);
+await assert.rejects(validate(orphanYaml, { noOrphans: true }), { code: 'INVALID_GRAPH' });
+await assert.rejects(validate(orphanYaml, { canonical: true }), { code: 'INVALID_GRAPH' });
+const canonicalRepaired = await repair(orphanYaml, { manifests: { '.': {} }, configuration: {}, noOrphans: true, canonical: true });
+await validate(canonicalRepaired, { noOrphans: true, canonical: true });
+assert.throws(() => api.convergeWorkspace('', { cwd: repo }), TypeError);
+const preAborted = new AbortController();
+preAborted.abort();
+await assert.rejects(api.inspectWorkspace({ cwd: repo, signal: preAborted.signal }), err => err.name === 'AbortError');
+assert.deepEqual(
+  Object.keys(require('es-locksmith')).filter(k => k !== 'default').sort(),
+  Object.keys(api).filter(k => k !== 'default').sort(),
+);
 if (process.platform !== 'win32') {
   // A separate process can exhaust its file descriptors without affecting other tests.
   execFileSync('sh', ['-c', 'ulimit -n 96 && exec "$@"', 'sh', process.execPath, '--input-type=module', '-e', `
