@@ -44,6 +44,7 @@ pub(super) fn expand(
     negative: bool,
     runner: Option<&Version>,
     max_parent_depth: Option<usize>,
+    root: &std::path::Path,
 ) -> Result<Vec<String>> {
     let overflow = || format!("too many alternatives in workspace glob {pattern:?}");
     let javascript = runner.is_some_and(|v| v.major() < 12);
@@ -51,7 +52,14 @@ pub(super) fn expand(
     let normalized;
     let source = if tinyglobby {
         // tinyglobby normalizes paths before expanding braces or parsing classes.
-        normalized = normalize(pattern, pattern.split('/'), max_parent_depth)?;
+        let path = normalize(pattern, pattern.split('/'), max_parent_depth)?;
+        // tinyglobby 0.2.14 also folds literal components that retrace the
+        // ascent. Brace expansion and wildcard matching happen afterwards.
+        normalized = if runner.is_some_and(|v| v >= &Version::from((10, 11, 1))) {
+            super::discovery::importer_id(root, &path)
+        } else {
+            path
+        };
         normalized.as_str()
     } else {
         pattern

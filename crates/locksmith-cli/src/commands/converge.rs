@@ -251,7 +251,9 @@ fn workspace_manifests(
         let after = (|| -> Result<_> {
             #[cfg(feature = "bench-profile")]
             let _span = locksmith::profile::span("worktree_manifests");
-            for id in Members::new_with_depth(working, max_depth)?.working_directories(prefix)? {
+            for id in Members::new_with_depth(working, max_depth, Path::new(prefix))?
+                .working_directories(prefix)?
+            {
                 if let Some(manifest) = workspace::read_manifest(&id, working_file)? {
                     after.insert(id, manifest);
                 }
@@ -302,9 +304,9 @@ fn include_generated_members(
         &std::env::current_dir()?.canonicalize()?,
         workspace_root,
     )?;
-    let patterns = Members::new_with_depth(project, max_depth)?;
+    let patterns = Members::new_with_depth(project, max_depth, &std::env::current_dir()?)?;
     for id in unknown {
-        if !patterns.contains(id) {
+        if !directories.contains_key(id) && !patterns.contains(id) {
             continue;
         }
         if !after.contains_key(id)

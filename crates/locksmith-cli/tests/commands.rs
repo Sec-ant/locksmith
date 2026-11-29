@@ -5457,177 +5457,110 @@ fn repair_only_recovers_a_hook_processed_snapshot_from_matching_git_inputs() {
 #[test]
 fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
     let repo = Repo::new();
-    repo.write(
-        "work/package.json",
-        r#"{"private":true,"packageManager":"pnpm@10.33.2"}"#,
-    );
-    repo.write(
-        "work/apps/web/package.json",
-        r#"{"name":"web","dependencies":{"left":"1.0.0"}}"#,
-    );
-    repo.write(
-        "work/apps/legacy/package.json",
-        r#"{"name":"legacy","dependencies":{"left":"1.0.0"}}"#,
-    );
-    let lock = json!({
-        "lockfileVersion": "9.0",
-        "importers": {
-            ".": {},
-            "apps/web": {
-                "dependencies": {
-                    "left": {"specifier": "1.0.0", "version": "1.0.0"}
-                }
-            }
-        },
-        "packages": {
-            "left@1.0.0": {"resolution": {"integrity": "sha512-left"}}
-        },
-        "snapshots": {
-            "left@1.0.0": {}
-        }
-    })
-    .to_string();
-    repo.write("work/pnpm-lock.yaml", &lock);
-
-    for exclude in ["!apps/legacy", "!../work/apps/legacy"] {
+    let web = "apps/web";
+    let legacy = "apps/legacy";
+    let sibling = "../sibling/apps/api";
+    let outer = "../../other/group/apps/lib";
+    for (path, name) in [
+        (web, "web"),
+        (legacy, "legacy"),
+        (sibling, "api"),
+        (outer, "lib"),
+    ] {
         repo.write(
-            "work/pnpm-workspace.yaml",
-            &format!("packages:\n  - 'apps/*'\n  - '../work/apps/*'\n  - '{exclude}'\n"),
+            &format!("level/work/{path}/package.json"),
+            &json!({"name":name,"dependencies":{"left":"1.0.0"}}).to_string(),
         );
-        repo.commit(&format!("workspace with overlapping globs and {exclude}"));
-
-        let validated = repo.cmd(
-            CLI,
-            &[
-                "--workspace-root",
-                ".",
-                "validate",
-                "--workspace",
-                "work/pnpm-lock.yaml",
-            ],
-        );
-        assert!(
-            validated.status.success(),
-            "{exclude}: {}",
-            report(&validated)
-        );
-
-        let repaired = repo.cmd(
-            CLI,
-            &["--workspace-root", ".", "-C", "work", "repair", "HEAD"],
-        );
-        assert!(
-            repaired.status.success(),
-            "{exclude}: {}",
-            report(&repaired)
-        );
-        assert_eq!(repaired.stdout, lock.as_bytes(), "{exclude}");
-        let repaired_importers = graph(&repaired.stdout)["importers"].clone();
-        assert!(repaired_importers.get("apps/web").is_some());
-        assert!(repaired_importers.get("../work/apps/web").is_none());
-        assert!(repaired_importers.get("apps/legacy").is_none());
-
-        let converged = repo.cmd(
-            CLI,
-            &["--workspace-root", ".", "-C", "work", "converge", "HEAD"],
-        );
-        assert!(
-            converged.status.success(),
-            "{exclude}: {}",
-            report(&converged)
-        );
-        assert_eq!(converged.stdout, lock.as_bytes(), "{exclude}");
     }
-
-    // Sibling wildcard `../*/apps/*` follows each pnpm version's glob engine:
-    // pnpm 10 (tinyglobby) skips self (`work/apps/*`), while pnpm 9 and 12 include it.
-    repo.git(&["rm", "work/apps/legacy/package.json"]);
-    repo.write(
-        "sibling/apps/api/package.json",
-        r#"{"name":"api","dependencies":{"left":"1.0.0"}}"#,
-    );
-    repo.write(
-        "work/pnpm-workspace.yaml",
-        "packages:\n  - '../*/apps/*'\npmOnFail: ignore\n",
-    );
-    for (version, includes_self) in [("9.15.2", true), ("10.33.2", false), ("12.15.0", true)] {
+    let check = |version: &str, patterns: &[&str], expected: &[&str]| {
+        let case = format!("pnpm {version} {patterns:?}");
         repo.write(
-            "work/package.json",
+            "level/work/package.json",
             &json!({"private":true,"packageManager":format!("pnpm@{version}")}).to_string(),
         );
-        let mut importers = json!({
-            ".": {},
-            "../sibling/apps/api": {
-                "dependencies": {
-                    "left": {"specifier": "1.0.0", "version": "1.0.0"}
-                }
-            }
-        });
-        if includes_self {
-            importers["apps/web"] = json!({
-                "dependencies": {
-                    "left": {"specifier": "1.0.0", "version": "1.0.0"}
-                }
-            });
+        repo.write(
+            "level/work/pnpm-workspace.yaml",
+            &json!({"packages":patterns,"pmOnFail":"ignore"}).to_string(),
+        );
+        let mut importers = json!({".": {}});
+        for id in expected {
+            importers[id] =
+                json!({"dependencies":{"left":{"specifier":"1.0.0","version":"1.0.0"}}});
         }
-        let sibling_lock = json!({
-            "lockfileVersion": "9.0",
-            "importers": importers,
-            "packages": {
-                "left@1.0.0": {"resolution": {"integrity": "sha512-left"}}
-            },
-            "snapshots": {
-                "left@1.0.0": {}
-            }
+        let lock = json!({
+            "lockfileVersion":"9.0", "importers":importers,
+            "packages":{"left@1.0.0":{"resolution":{"integrity":"sha512-left"}}},
+            "snapshots":{"left@1.0.0":{}}
         })
         .to_string();
-        repo.write("work/pnpm-lock.yaml", &sibling_lock);
-        repo.commit(&format!(
-            "sibling wildcard workspace glob on pnpm {version}"
-        ));
+        repo.write("level/work/pnpm-lock.yaml", &lock);
+        repo.commit(&case);
+        for args in [
+            ["validate", "--workspace"],
+            ["repair", "HEAD"],
+            ["converge", "HEAD"],
+        ] {
+            let out = repo.cmd(
+                CLI,
+                &[
+                    "--workspace-root",
+                    ".",
+                    "-C",
+                    "level/work",
+                    args[0],
+                    args[1],
+                ],
+            );
+            assert!(out.status.success(), "{case} {args:?}: {}", report(&out));
+            if args[0] != "validate" {
+                assert_eq!(out.stdout, lock.as_bytes(), "{case} {args:?}");
+            }
+        }
+    };
 
-        let validated_sibling = repo.cmd(
-            CLI,
-            &[
-                "--workspace-root",
-                ".",
-                "validate",
-                "--workspace",
-                "work/pnpm-lock.yaml",
-            ],
+    // These memberships come from lockfiles generated by each runner.
+    for version in ["9.15.2", "10.11.0", "10.11.1", "10.33.2", "12.15.0"] {
+        let fast_glob = version.starts_with('9');
+        let tinyglobby = version.starts_with("10.");
+        let folds_parents = matches!(version, "10.11.1" | "10.33.2");
+        let both = [web, legacy];
+        let just_web = [web];
+        let just_sibling = [sibling];
+        let just_outer = [outer];
+        let neighbors = [web, legacy, sibling];
+        let all = [web, legacy, sibling, outer];
+        check(
+            version,
+            &["apps/*", "../work/apps/*", "!apps/legacy"],
+            if fast_glob { &both } else { &just_web },
         );
-        assert!(
-            validated_sibling.status.success(),
-            "pnpm {version}: {}",
-            report(&validated_sibling)
+        check(
+            version,
+            &["apps/*", "../work/apps/*", "!../work/apps/legacy"],
+            if folds_parents { &just_web } else { &both },
         );
-        let repaired_sibling = repo.cmd(
-            CLI,
-            &["--workspace-root", ".", "-C", "work", "repair", "HEAD"],
+        check(
+            version,
+            &["../*/apps/*"],
+            if tinyglobby {
+                &just_sibling
+            } else {
+                &neighbors
+            },
         );
-        assert!(
-            repaired_sibling.status.success(),
-            "pnpm {version}: {}",
-            report(&repaired_sibling)
+        check(
+            version,
+            &["../../*/*/apps/*"],
+            if tinyglobby { &just_outer } else { &all },
         );
-        assert_eq!(
-            repaired_sibling.stdout,
-            sibling_lock.as_bytes(),
-            "pnpm {version}"
-        );
-        let converged_sibling = repo.cmd(
-            CLI,
-            &["--workspace-root", ".", "-C", "work", "converge", "HEAD"],
-        );
-        assert!(
-            converged_sibling.status.success(),
-            "pnpm {version}: {}",
-            report(&converged_sibling)
-        );
-        assert_eq!(
-            converged_sibling.stdout,
-            sibling_lock.as_bytes(),
-            "pnpm {version}"
+        check(
+            version,
+            &["../{work,sibling}/apps/*"],
+            if tinyglobby {
+                &just_sibling
+            } else {
+                &neighbors
+            },
         );
     }
 }

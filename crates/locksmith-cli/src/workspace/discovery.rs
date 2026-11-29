@@ -40,11 +40,10 @@ pub fn manifests_with_depth(
         BTreeMap::new()
     };
     if project.workspace {
-        let mut members = Members::new_with_depth(project, max_parent_depth)?;
+        let members = Members::new_with_depth(project, max_parent_depth, Path::new(prefix))?;
         if members.include.is_empty() {
             return Ok(manifests);
         }
-        members.normalize_excludes(|p| normalize_importer_id(prefix, p))?;
         let mut paths = BTreeMap::new();
         for (parent_prefix, descend) in &members.descend {
             let parent_levels = if parent_prefix.is_empty() {
@@ -75,7 +74,6 @@ pub fn manifests_with_depth(
                 parent_prefix,
                 tree,
                 &base_prefix,
-                prefix,
                 descend,
                 &mut paths,
                 blobs,
@@ -105,39 +103,46 @@ const GLOB_OPTIONS: MatchOptions = MatchOptions {
     require_literal_leading_dot: true,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walker {
+    FastGlob,
+    TinyGlobby,
+    Native,
+}
+
 pub struct Members {
-    include: Vec<(Pattern, bool)>,
+    walker: Walker,
+    root: PathBuf,
+    include: Vec<Pattern>,
     exclude: Vec<Pattern>,
-    exclude_raw: Vec<String>,
     descend: BTreeMap<String, Vec<Pattern>>,
     excluded_trees: Vec<Pattern>,
     component_patterns: BTreeMap<String, Pattern>,
 }
 impl Members {
     pub fn new(project: &Project) -> Result<Self> {
-        Self::new_with_depth(project, 0)
+        Self::new_with_depth(project, 0, Path::new(""))
     }
 
-    pub fn new_with_depth(project: &Project, max_parent_depth: usize) -> Result<Self> {
-        Self::from_patterns(project, Some(max_parent_depth))
+    pub fn new_with_depth(project: &Project, max_parent_depth: usize, root: &Path) -> Result<Self> {
+        Self::from_patterns(project, Some(max_parent_depth), root)
     }
 
-    fn normalize_excludes(&mut self, normalize: impl Fn(&str) -> String) -> Result<()> {
-        for raw in &self.exclude_raw {
-            let normalized = normalize(raw);
-            if !normalized.is_empty() && normalized != *raw {
-                self.exclude
-                    .push(Pattern::new(&format!("{normalized}/package.json"))?);
-            }
-        }
-        Ok(())
-    }
-
-    fn from_patterns(project: &Project, max_parent_depth: Option<usize>) -> Result<Self> {
+    fn from_patterns(
+        project: &Project,
+        max_parent_depth: Option<usize>,
+        root: &Path,
+    ) -> Result<Self> {
+        let walker = match project.pnpm_version.as_ref() {
+            Some(v) if v < &node_semver::Version::from((10, 6, 0)) => Walker::FastGlob,
+            Some(v) if v.major() < 12 => Walker::TinyGlobby,
+            _ => Walker::Native,
+        };
         let mut this = Self {
             include: vec![],
             exclude: vec![],
-            exclude_raw: vec![],
+            walker,
+            root: root.to_owned(),
             descend: BTreeMap::new(),
             excluded_trees: Vec::new(),
             component_patterns: BTreeMap::new(),
@@ -145,10 +150,6 @@ impl Members {
         if !project.workspace {
             return Ok(this);
         }
-        let tinyglobby = project
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v >= &node_semver::Version::from((10, 6, 0)) && v.major() < 12);
         let patterns: Vec<String> = match project.config.get("packages") {
             None if project
                 .pnpm_version
@@ -171,6 +172,7 @@ impl Members {
                 excluded,
                 project.pnpm_version.as_ref(),
                 max_parent_depth,
+                root,
             )? {
                 let parts = patterns::components(&alternative);
                 if !parts.is_empty() {
@@ -184,12 +186,7 @@ impl Members {
                     let compiled = Pattern::new(&format!("{joined}/package.json"))?;
                     if !excluded {
                         let parents = parts.iter().take_while(|&&p| p == "..").count();
-                        let sibling_wildcard = tinyglobby
-                            && parents > 0
-                            && parts[parents..(parents * 2).min(parts.len())]
-                                .iter()
-                                .any(|p| p.contains(['*', '?', '[']));
-                        this.include.push((compiled, !sibling_wildcard));
+                        this.include.push(compiled);
                         let descend = this.descend.entry(parts[..parents].join("/")).or_default();
                         for (index, part) in parts.iter().enumerate().skip(parents) {
                             if index + 1 < parts.len() || *part == "**" {
@@ -198,7 +195,6 @@ impl Members {
                         }
                     } else {
                         this.exclude.push(compiled);
-                        this.exclude_raw.push(joined);
                         if let Some(prefix) = parts.strip_suffix(&["**"]) {
                             let tree = if prefix.is_empty() {
                                 "**".to_owned()
@@ -214,7 +210,7 @@ impl Members {
         Ok(this)
     }
 
-    pub fn working_directories(&mut self, prefix: &str) -> Result<BTreeSet<String>> {
+    pub fn working_directories(&self, prefix: &str) -> Result<BTreeSet<String>> {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("worktree_member_discovery");
         let mut directories = BTreeSet::new();
@@ -229,11 +225,11 @@ impl Members {
             "--exclude-standard",
         ];
         let exclude;
-        if !self.include.iter().any(|(p, _)| p.as_str().contains("**"))
+        if !self.include.iter().any(|p| p.as_str().contains("**"))
             && let Some(depth) = self
                 .include
                 .iter()
-                .map(|(p, _)| p.as_str().matches('/').count())
+                .map(|p| p.as_str().matches('/').count())
                 .max()
         {
             // Patterns include the manifest filename. Git's exclude is rooted
@@ -243,7 +239,6 @@ impl Members {
             args.push(&exclude);
         }
         let root = std::env::current_dir()?.canonicalize()?;
-        self.normalize_excludes(|p| importer_id(&root, p))?;
         if let Some(descend) = self.descend.get("") {
             git::stream_paths(&args, |paths| {
                 // An indexed regular file may have become a directory symlink in the worktree.
@@ -337,10 +332,7 @@ impl Members {
                 &mut ancestors,
                 true,
                 &mut |raw_id, _| {
-                    let normalized = importer_id(&root, raw_id);
-                    if self.matches_normalized(raw_id, &normalized) {
-                        directories.insert(normalized);
-                    }
+                    directories.insert(importer_id(&root, raw_id));
                 },
             )?;
         }
@@ -359,8 +351,7 @@ impl Members {
             Some(ws) => Some(super::parent_depth(root, Some(ws))?),
             None => None,
         };
-        let mut members = Self::from_patterns(project, max_parent_depth)?;
-        members.normalize_excludes(|p| importer_id(root, p))?;
+        let members = Self::from_patterns(project, max_parent_depth, root)?;
         let mut found = BTreeMap::new();
         for (id, descend) in &members.descend {
             let path = root.join(id).canonicalize()?;
@@ -372,10 +363,7 @@ impl Members {
                 &mut ancestors,
                 true,
                 &mut |raw_id, directory| {
-                    let normalized = importer_id(root, raw_id);
-                    if members.matches_normalized(raw_id, &normalized) {
-                        found.insert(normalized, directory.to_owned());
-                    }
+                    found.insert(importer_id(root, raw_id), directory.to_owned());
                 },
             )?;
         }
@@ -512,7 +500,6 @@ impl Members {
         alias: &str,
         tree: &str,
         prefix: &str,
-        ws_prefix: &str,
         descend: &[Pattern],
         found: &mut BTreeMap<String, (String, String, String)>,
         blobs: &mut Blobs,
@@ -542,7 +529,7 @@ impl Members {
                 .rsplit_once('/')
                 .filter(|(_, name)| MANIFEST_NAMES.contains(name))
                 .and_then(|(id, name)| {
-                    let normalized = normalize_importer_id(ws_prefix, id);
+                    let normalized = importer_id(&self.root, id);
                     self.matches_normalized(id, &normalized)
                         .then_some((normalized, name))
                 });
@@ -589,7 +576,6 @@ impl Members {
                         &logical,
                         tree,
                         &next_prefix,
-                        ws_prefix,
                         descend,
                         found,
                         blobs,
@@ -625,36 +611,60 @@ impl Members {
     }
 
     fn may_visit(&self, path: &str, descend: &[Pattern]) -> bool {
-        let matches = |p: &Pattern| p.matches_with(path, GLOB_OPTIONS);
-        !excluded_directory(path)
-            && !self.excluded_trees.iter().any(matches)
-            && (descend.iter().any(matches) || self.contains(path))
+        if excluded_directory(path) {
+            return false;
+        }
+        // Parent-relative paths may re-enter the workspace. Prune a subtree only
+        // in the same coordinate system that the runner uses for exclusions.
+        let normalized;
+        let exclude_path = if self.walker != Walker::FastGlob && path.starts_with("../") {
+            normalized = importer_id(&self.root, path);
+            normalized.as_str()
+        } else {
+            path
+        };
+        !self
+            .excluded_trees
+            .iter()
+            .any(|p| p.matches_with(exclude_path, GLOB_OPTIONS))
+            && (descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path))
     }
 
     pub fn contains(&self, dir: &str) -> bool {
-        self.matches_normalized(dir, dir)
+        if dir.starts_with("../") || dir == ".." {
+            self.matches_normalized(dir, &importer_id(&self.root, dir))
+        } else {
+            self.matches_normalized(dir, dir)
+        }
     }
 
     fn matches_normalized(&self, raw_dir: &str, normalized_dir: &str) -> bool {
-        if normalized_dir.is_empty()
-            || excluded_directory(raw_dir)
-            || excluded_directory(normalized_dir)
-        {
+        if normalized_dir.is_empty() || excluded_directory(raw_dir) {
             return false;
         }
-        let raw_path = format!("{raw_dir}/package.json");
-        let norm_path = format!("{normalized_dir}/package.json");
-        if self.exclude.iter().any(|p| {
-            p.matches_with(&raw_path, GLOB_OPTIONS) || p.matches_with(&norm_path, GLOB_OPTIONS)
-        }) {
-            return false;
-        }
-        let wrapped_to_self = (raw_dir == ".." || raw_dir.starts_with("../"))
-            && normalized_dir != ".."
-            && !normalized_dir.starts_with("../");
-        self.include.iter().any(|(p, allows_self_wrap)| {
-            p.matches_with(&raw_path, GLOB_OPTIONS) && (!wrapped_to_self || *allows_self_wrap)
-        })
+        // fast-glob filters each pattern's traversal before deduplicating matches.
+        // tinyglobby matches cwd-relative paths. pnpm's native walker expands each
+        // include and then applies its excludes to the resulting importer IDs.
+        let raw = format!("{raw_dir}/package.json");
+        let normalized;
+        let relative = if raw_dir == normalized_dir || self.walker == Walker::FastGlob {
+            raw.as_str()
+        } else {
+            normalized = format!("{normalized_dir}/package.json");
+            normalized.as_str()
+        };
+        let include = if self.walker == Walker::TinyGlobby {
+            relative
+        } else {
+            &raw
+        };
+        self.include
+            .iter()
+            .any(|p| p.matches_with(include, GLOB_OPTIONS))
+            && !self
+                .exclude
+                .iter()
+                .any(|p| p.matches_with(relative, GLOB_OPTIONS))
     }
 }
 
@@ -682,38 +692,11 @@ fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Normalize a parent-relative glob match against a Git workspace prefix (same rules as `importer_id`).
-fn normalize_importer_id(ws_prefix: &str, path: &str) -> String {
-    let mut parts = path.split('/').peekable();
-    let mut parents = 0usize;
-    while parts.next_if_eq(&"..").is_some() {
-        parents += 1;
-    }
-    if parents == 0 {
+/// Normalize a parent-relative glob match without resolving symlinks in its importer ID.
+pub(super) fn importer_id(root: &Path, path: &str) -> String {
+    if !path.starts_with("../") && path != ".." {
         return path.to_owned();
     }
-    let prefix_parts: Vec<&str> = ws_prefix
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let start = prefix_parts.len().saturating_sub(parents);
-    let mut from = prefix_parts[start..].iter().copied().peekable();
-    while from
-        .peek()
-        .is_some_and(|part| parts.peek().is_some_and(|name| part == name))
-    {
-        from.next();
-        parts.next();
-    }
-    std::iter::repeat_n("..", from.count())
-        .chain(parts)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Normalize a parent-relative glob match without resolving symlinks in its importer ID.
-fn importer_id(root: &Path, path: &str) -> String {
     let mut parts = path.split('/').peekable();
     let mut base = root;
     while parts.next_if_eq(&"..").is_some() {
