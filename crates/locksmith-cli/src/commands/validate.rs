@@ -122,7 +122,13 @@ fn check(file: &Path, check_workspace: bool, options: locksmith::ValidateOptions
             .project()
             .is_some_and(|doc| doc.get("pnpmfileChecksum").is_some())
     {
-        lock.validate(options)?;
+        let precheck = locksmith::ValidateOptions {
+            pnpm_major: options
+                .pnpm_major
+                .or_else(|| project.pnpm_version.as_ref().map(|v| v.major())),
+            ..options
+        };
+        lock.validate(precheck)?;
         return Err("workspace validation requires effective manifests when a pnpmfile is active or recorded in the lock".into());
     }
     let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;

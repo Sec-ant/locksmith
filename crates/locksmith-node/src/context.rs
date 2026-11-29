@@ -29,6 +29,7 @@ impl From<Validate> for locksmith::ValidateOptions {
         Self {
             no_orphans: value.no_orphans,
             canonical: value.canonical,
+            pnpm_major: None,
         }
     }
 }
@@ -210,7 +211,7 @@ impl Converge {
                 WorkspaceConfig::from_pnpm_context(
                     raw,
                     root.and_then(|c| c.after.as_ref()),
-                    candidate_version,
+                    candidate_version.clone(),
                 )
             })
             .transpose()?;
@@ -226,7 +227,14 @@ impl Converge {
         let pnpm_major = after
             .as_ref()
             .and_then(|cfg| cfg.pnpm_version.as_ref())
-            .map(|v| v.major());
+            .map(|v| v.major())
+            .or_else(|| {
+                root.and_then(|c| c.after.as_ref())
+                    .and_then(|manifest| {
+                        WorkspaceConfig::project_pnpm_version(manifest, candidate_version)
+                    })
+                    .map(|v| v.major())
+            });
         let lock = locksmith::converge(
             baseline,
             candidate,

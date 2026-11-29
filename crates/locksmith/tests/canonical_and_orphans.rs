@@ -17,6 +17,7 @@ fn pnpm_9_to_12_fixtures_are_canonical_and_orphan_free() {
             lock.validate(ValidateOptions {
                 no_orphans: true,
                 canonical: true,
+                ..Default::default()
             })
             .unwrap_or_else(|err| panic!("{version}/{name} failed canonical validation: {err}"));
             assert_eq!(
@@ -64,6 +65,7 @@ snapshots:
     let Err(LockfileError::InvalidGraph(issues)) = lock.validate(ValidateOptions {
         no_orphans: true,
         canonical: false,
+        ..Default::default()
     }) else {
         panic!("expected orphan validation error");
     };
@@ -115,6 +117,7 @@ importers:
     let Err(LockfileError::InvalidGraph(issues)) = multi_lock.validate(ValidateOptions {
         no_orphans: true,
         canonical: false,
+        ..Default::default()
     }) else {
         panic!("expected environment orphan validation error");
     };
@@ -202,6 +205,7 @@ snapshots:
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: false,
+            ..Default::default()
         })
         .unwrap();
     let canonical = pruned
@@ -215,6 +219,7 @@ snapshots:
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: true,
+            ..Default::default()
         })
         .unwrap();
 }
@@ -287,6 +292,7 @@ snapshots:
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: false,
+            ..Default::default()
         })
         .unwrap();
 }
@@ -336,6 +342,7 @@ snapshots:
     lock.validate(ValidateOptions {
         no_orphans: true,
         canonical: true,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(
@@ -370,6 +377,7 @@ snapshots:
             .validate(ValidateOptions {
                 no_orphans: false,
                 canonical: true,
+                ..Default::default()
             })
     else {
         panic!("expected canonical order error for top-level keys");
@@ -400,6 +408,7 @@ snapshots:
             .validate(ValidateOptions {
                 no_orphans: false,
                 canonical: true,
+                ..Default::default()
             })
     else {
         panic!("expected canonical order error for package fields");
@@ -412,6 +421,7 @@ snapshots:
         Lockfile::parse(&crlf).unwrap().validate(ValidateOptions {
             no_orphans: false,
             canonical: true,
+            ..Default::default()
         })
     else {
         panic!("expected canonical error for CRLF");
@@ -434,6 +444,7 @@ importers: {.: {}}
             .validate(ValidateOptions {
                 no_orphans: false,
                 canonical: true,
+                ..Default::default()
             })
             .is_err()
     );
@@ -453,6 +464,7 @@ importers: {.: {}}
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: true,
+            ..Default::default()
         })
         .unwrap();
     let override_keys: Vec<_> = reparsed.project().unwrap()["overrides"]
@@ -554,6 +566,7 @@ fn converge_migration_no_orphans_prunes_environment_orphans() {
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: false,
+            ..Default::default()
         })
         .unwrap();
 }
@@ -635,6 +648,7 @@ importers:
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: false,
+            ..Default::default()
         })
         .unwrap();
 }
@@ -686,6 +700,7 @@ snapshots:
             .validate(ValidateOptions {
                 no_orphans: false,
                 canonical: true,
+                ..Default::default()
             })
             .is_err()
     );
@@ -702,6 +717,7 @@ snapshots:
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: true,
+            ..Default::default()
         })
         .unwrap();
 }
@@ -727,6 +743,7 @@ importers:
     lock.validate(ValidateOptions {
         no_orphans: true,
         canonical: true,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(
@@ -758,6 +775,7 @@ importers:
             .validate(ValidateOptions {
                 no_orphans: false,
                 canonical: true,
+                ..Default::default()
             })
             .is_err()
     );
@@ -793,6 +811,7 @@ importers:
     lock.validate(ValidateOptions {
         no_orphans: true,
         canonical: true,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(
@@ -999,6 +1018,7 @@ snapshots:
         ValidateOptions {
             no_orphans: true,
             canonical: true,
+            ..Default::default()
         },
         |_| Ok(None),
     )
@@ -1024,14 +1044,119 @@ snapshots:
         lock.validate(ValidateOptions {
             no_orphans: true,
             canonical: true,
+            ..Default::default()
         })
         .is_err()
     );
+    lock.validate(ValidateOptions {
+        no_orphans: true,
+        canonical: true,
+        pnpm_major: Some(9),
+    })
+    .unwrap();
     Lockfile::parse(&pnpm10_rendered)
         .unwrap()
         .validate(ValidateOptions {
             no_orphans: true,
             canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn canonical_enforces_known_settings_order_while_default_preserves_input() {
+    let swapped = "\
+lockfileVersion: '9.0'
+
+settings:
+  excludeLinksFromLockfile: false
+  autoInstallPeers: true
+
+importers:
+
+  .: {}
+";
+    let lock = Lockfile::parse(swapped).unwrap();
+    // Default rendering preserves the original settings order untouched.
+    assert_eq!(lock.to_yaml(FormatOptions::default()).unwrap(), swapped);
+    // Canonical validation rejects reversed known settings keys.
+    let Err(LockfileError::InvalidGraph(issues)) = lock.validate(ValidateOptions {
+        no_orphans: true,
+        canonical: true,
+        ..Default::default()
+    }) else {
+        panic!("expected settings order validation error");
+    };
+    assert!(issues.iter().any(|i| i.path == ["settings"]));
+    // Canonical rendering reorders known settings keys and passes canonical validation.
+    let canonical = lock
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        canonical.find("autoInstallPeers:").unwrap()
+            < canonical.find("excludeLinksFromLockfile:").unwrap()
+    );
+    Lockfile::parse(&canonical)
+        .unwrap()
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn canonical_preserves_trailing_newlines_in_keep_block_scalars() {
+    // At EOF: `zzNote: "hello\n\n"` renders as `|+` and must round-trip without OutputMismatch.
+    let at_eof =
+        Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}}\nzzNote: \"hello\\n\\n\"\n")
+            .unwrap();
+    let eof_canonical = at_eof
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let eof_reparsed = Lockfile::parse(&eof_canonical).unwrap();
+    assert_eq!(
+        eof_reparsed.project().unwrap()["zzNote"],
+        json!("hello\n\n")
+    );
+    eof_reparsed
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Before another top-level entry: `zzNote` followed by `zzOther`.
+    let before_entry = Lockfile::parse(
+        "lockfileVersion: '9.0'\nimporters: {'.': {}}\nzzNote: \"hello\\n\\n\"\nzzOther: 1\n",
+    )
+    .unwrap();
+    let mid_canonical = before_entry
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let mid_reparsed = Lockfile::parse(&mid_canonical).unwrap();
+    assert_eq!(
+        mid_reparsed.project().unwrap()["zzNote"],
+        json!("hello\n\n")
+    );
+    assert_eq!(mid_reparsed.project().unwrap()["zzOther"], json!(1));
+    mid_reparsed
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+            ..Default::default()
         })
         .unwrap();
 }

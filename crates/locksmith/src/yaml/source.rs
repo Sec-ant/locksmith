@@ -163,32 +163,28 @@ pub(crate) fn parse_with_alternatives(
     for range in document_ranges(&normalized) {
         let part = &normalized[range];
         let mut overflow = None;
+        let mut detected_kind = None;
         let parsed =
             serde_saphyr::with_deserializer_from_str_with_options(part, opts.clone(), |de| {
                 RecoveredDocumentSeed {
                     max_alternatives,
                     overflow: &mut overflow,
+                    detected_kind: &mut detected_kind,
                 }
                 .deserialize(de)
             });
         let mut parsed = match parsed {
             Ok(parsed) => parsed,
             Err(_) if overflow.is_some() => {
-                let kind = if documents.is_empty()
-                    && (part.contains("configDependencies")
-                        || part.contains("packageManagerDependencies"))
-                {
-                    DocumentKind::Environment
-                } else {
-                    DocumentKind::Project
-                };
+                let mut path = Vec::with_capacity(3);
+                if let Some(kind) = detected_kind {
+                    path.push(format!("{kind:?}"));
+                }
+                path.push("snapshots".into());
+                path.push(overflow.expect("checked overflow key"));
                 return Err(LockfileError::ResolutionRequired {
                     request: None,
-                    path: vec![
-                        format!("{kind:?}"),
-                        "snapshots".into(),
-                        overflow.expect("checked overflow key"),
-                    ],
+                    path,
                     message: format!(
                         "duplicate snapshot recovery exceeds its {max_alternatives}-combination work budget"
                     ),
@@ -230,6 +226,7 @@ struct RecoveredDocument {
 struct RecoveredDocumentSeed<'a> {
     max_alternatives: usize,
     overflow: &'a mut Option<String>,
+    detected_kind: &'a mut Option<DocumentKind>,
 }
 
 impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
@@ -238,6 +235,7 @@ impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
         struct Root<'a> {
             max_alternatives: usize,
             overflow: &'a mut Option<String>,
+            detected_kind: &'a mut Option<DocumentKind>,
         }
         impl<'de> Visitor<'de> for Root<'_> {
             type Value = RecoveredDocument;
@@ -260,6 +258,17 @@ impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
                     } else {
                         map.next_value::<StrictValue>()?.0
                     };
+                    if key == "importers" {
+                        let environment = value.get(".").is_some_and(|root| {
+                            root.get("configDependencies").is_some()
+                                || root.get("packageManagerDependencies").is_some()
+                        });
+                        *self.detected_kind = Some(if environment {
+                            DocumentKind::Environment
+                        } else {
+                            DocumentKind::Project
+                        });
+                    }
                     result.value.insert(key, value);
                 }
                 Ok(result)
@@ -268,6 +277,7 @@ impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
         deserializer.deserialize_map(Root {
             max_alternatives: self.max_alternatives,
             overflow: self.overflow,
+            detected_kind: self.detected_kind,
         })
     }
 }

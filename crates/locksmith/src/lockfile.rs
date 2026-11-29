@@ -16,13 +16,16 @@ pub struct ValidateOptions {
     /// Fail if key ordering or YAML formatting diverges from pnpm 9–12 canonical output
     /// (preserving `overrides` internal key order).
     pub canonical: bool,
+    /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
+    /// key order; `None` uses the workspace/bootstrap version or defaults to pnpm 10–12).
+    pub pnpm_major: Option<u64>,
 }
 
 /// Output formatting options for [`Lockfile::to_yaml`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
     /// Render in pnpm 9–12 canonical key order and YAML formatting
-    /// (preserving `overrides` and `settings` internal key order).
+    /// (preserving `overrides` internal key order).
     pub canonical: bool,
     /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
     /// key order; `None` defaults to pnpm 10–12 unless recorded in the bootstrap).
@@ -401,8 +404,9 @@ impl Lockfile {
             }
         }
         if options.canonical {
-            let pnpm_major = config
-                .and_then(|cfg| cfg.pnpm_version.as_ref().map(|v| v.major()))
+            let pnpm_major = options
+                .pnpm_major
+                .or_else(|| config.and_then(|cfg| cfg.pnpm_version.as_ref().map(|v| v.major())))
                 .or_else(|| self.recorded_pnpm_version().map(|v| v.major()));
             let pnpm9 = pnpm_major == Some(9);
             let mut order_issues = Vec::new();
@@ -800,6 +804,7 @@ snapshots:
             .validate(ValidateOptions {
                 no_orphans: true,
                 canonical: true,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(parsed.project().unwrap()["packages"], json!({}));

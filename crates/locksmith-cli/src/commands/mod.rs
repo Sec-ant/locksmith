@@ -109,6 +109,7 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
             let options = locksmith::ValidateOptions {
                 no_orphans: args.no_orphans,
                 canonical: args.canonical,
+                pnpm_major: args.pnpm_version.map(|v| v.major()),
             };
             validate::run(&args.file, args.workspace, options, json, ui)
         }

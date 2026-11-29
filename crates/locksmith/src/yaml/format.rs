@@ -71,8 +71,19 @@ const PNPM9_IMPORTER_KEYS: [&str; 13] = [
     "packages",
 ];
 
+/// Known `settings` key priority matching pnpm's lockfile writer (under `--canonical`).
+/// Unknown keys keep their original positions so newer pnpm settings are not rejected.
+const SETTINGS_KEYS: [&str; 6] = [
+    "autoInstallPeers",
+    "dedupePeers",
+    "projectScopedOptionalPeers",
+    "excludeLinksFromLockfile",
+    "peersSuffixMaxLength",
+    "injectWorkspacePackages",
+];
+
 /// Top-level sections whose direct keys are ordered in code-unit lexicographic order.
-/// `settings` and `overrides` preserve their original key order.
+/// `overrides` preserves its original key order.
 pub(crate) const LEXICOGRAPHIC_SECTIONS: [&str; 6] = [
     "importers",
     "packages",
@@ -118,6 +129,42 @@ fn importer_order_pnpm9(left: &str, right: &str) -> Ordering {
     priority_cmp(&PNPM9_IMPORTER_KEYS, left, right)
 }
 
+fn settings_rank(key: &str) -> Option<usize> {
+    SETTINGS_KEYS.iter().position(|entry| *entry == key)
+}
+
+fn is_settings_sorted(map: &serde_json::Map<String, Value>) -> bool {
+    let mut prev: Option<usize> = None;
+    for key in map.keys() {
+        if let Some(rank) = settings_rank(key) {
+            if prev.is_some_and(|p| p > rank) {
+                return false;
+            }
+            prev = Some(rank);
+        }
+    }
+    true
+}
+
+fn sort_settings_map(map: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut known: Vec<_> = map
+        .iter()
+        .filter_map(|(k, v)| settings_rank(k).map(|rank| (rank, k, v)))
+        .collect();
+    known.sort_by_key(|(rank, _, _)| *rank);
+    let mut known = known.into_iter();
+    let mut sorted = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if settings_rank(k).is_some() {
+            let (_, next_k, next_v) = known.next().expect("matching known key count");
+            sorted.insert(next_k.clone(), next_v.clone());
+        } else {
+            sorted.insert(k.clone(), v.clone());
+        }
+    }
+    sorted
+}
+
 pub(crate) fn validate_order(
     document: &Value,
     kind: crate::DocumentKind,
@@ -132,6 +179,15 @@ pub(crate) fn validate_order(
             kind,
             &[],
             "top-level keys are not in canonical order",
+        ));
+    }
+    if let Some(settings) = root.get("settings").and_then(Value::as_object)
+        && !is_settings_sorted(settings)
+    {
+        issues.push(crate::model::error::issue(
+            kind,
+            &["settings"],
+            "keys are not in canonical order",
         ));
     }
     for section in LEXICOGRAPHIC_SECTIONS {
@@ -201,7 +257,12 @@ pub(crate) fn render_document(document: &Value, output: &mut String, pnpm9: bool
         .iter()
         .collect();
     fields.sort_unstable_by(|(a, _), (b, _)| root_order(a, b));
+    let mut first_field = true;
     for (key, value) in fields {
+        if !first_field {
+            output.push_str(if output.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        first_field = false;
         if super::source::SECTIONS.contains(&key.as_str())
             && value.as_object().is_some_and(|map| !map.is_empty())
         {
@@ -210,17 +271,27 @@ pub(crate) fn render_document(document: &Value, output: &mut String, pnpm9: bool
             let map = value.as_object().expect("section is a mapping");
             let mut entries: Vec<_> = map.iter().collect();
             entries.sort_unstable_by(|(a, _), (b, _)| code_unit_cmp(a, b));
+            let mut first_entry = true;
             for (entry, value) in entries {
+                if !first_entry {
+                    output.push_str(if output.ends_with('\n') { "\n" } else { "\n\n" });
+                }
+                first_entry = false;
                 write_entry_with_version(output, Some(key), entry, value, pnpm9);
-                output.push_str("\n\n");
             }
+        } else if key == "settings"
+            && let Some(map) = value.as_object()
+            && !is_settings_sorted(map)
+        {
+            let sorted = sort_settings_map(map);
+            write_entry_with_version(output, None, key, &Value::Object(sorted), pnpm9);
         } else {
             write_entry_with_version(output, None, key, value, pnpm9);
-            output.push_str("\n\n");
         }
     }
-    output.truncate(output.trim_end_matches('\n').len());
-    output.push('\n');
+    if !output.is_empty() {
+        output.push('\n');
+    }
 }
 
 pub(super) fn write_entry(output: &mut String, section: Option<&str>, key: &str, value: &Value) {
