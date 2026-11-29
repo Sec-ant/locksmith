@@ -276,6 +276,8 @@ pub(super) struct Repair {
     #[serde(default)]
     no_orphans: bool,
     #[serde(default)]
+    effective_manifests: bool,
+    #[serde(default)]
     pub canonical: bool,
 }
 
@@ -303,17 +305,20 @@ impl Repair {
             locksmith::RepairInput::recorded_pnpm_version(yaml),
         )?;
         let pnpm_major = configuration.pnpm_version.as_ref().map(|v| v.major());
-        let lock = locksmith::repair(
-            yaml,
-            &locksmith::RepairContext {
-                manifests: &self.manifests,
-                configuration: &configuration,
-                patches: &self.patches,
-                parents: &parents,
-                registry: registry.as_ref(),
-                no_orphans: self.no_orphans,
-            },
-        )?;
+        let ctx = locksmith::RepairContext {
+            manifests: &self.manifests,
+            configuration: &configuration,
+            patches: &self.patches,
+            parents: &parents,
+            registry: registry.as_ref(),
+            no_orphans: self.no_orphans,
+        };
+        let input = locksmith::RepairInput::parse(yaml)?;
+        let lock = if self.effective_manifests {
+            input.apply_effective(&ctx)?
+        } else {
+            input.apply(&ctx)?
+        };
         Ok((lock, pnpm_major))
     }
 }

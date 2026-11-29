@@ -11,6 +11,7 @@ pub(super) fn repair<'a>(
     doc: &'a Value,
     metadata: &Value,
     evidence: &mut Evidence<'_>,
+    effective_manifests: bool,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
     let mut result = Cow::Borrowed(doc);
@@ -21,7 +22,7 @@ pub(super) fn repair<'a>(
     );
     let overrides = manifest::Overrides::new(metadata, context.configuration);
     let allow_importer_edit = |id: &str| {
-        if context.configuration.resolution.pnpmfile_checksum.is_some() {
+        if !effective_manifests && context.configuration.resolution.pnpmfile_checksum.is_some() {
             return Err(missing(
                 &["importers", id],
                 "pnpmfile may transform this manifest; repairing its importer requires the effective declarations",

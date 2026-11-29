@@ -82,8 +82,16 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
             )
         }
         Command::Repair(args) => {
-            let (original, result, pnpm_major) =
-                repair::run(&args.reference, args.allow_network, args.no_orphans, ui)?;
+            let (original, result, pnpm_major) = match &args.context {
+                Some(context) => repair::from_file(
+                    &args.reference,
+                    context,
+                    args.allow_network,
+                    args.no_orphans,
+                    ui,
+                )?,
+                None => repair::run(&args.reference, args.allow_network, args.no_orphans, ui)?,
+            };
             let yaml = result.to_yaml(locksmith::FormatOptions {
                 canonical: args.canonical,
                 pnpm_major,

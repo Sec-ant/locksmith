@@ -958,3 +958,54 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
             .is_some()
     );
 }
+
+#[test]
+fn repair_apply_effective_rewrites_importer_when_pnpmfile_is_active() {
+    use locksmith::RepairInput;
+
+    let hook_checksum = "sha256-hcrgxuD4yzd6wArCpuECMwsXbpMreZHhRY4a0MX/XXA=";
+    let lock = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": hook_checksum,
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "dep": {"specifier": "^1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "dep@1.0.0": {"resolution": {"integrity": "sha512-dep1"}},
+            "dep@2.0.0": {"resolution": {"integrity": "sha512-dep2"}}
+        },
+        "snapshots": {
+            "dep@1.0.0": {},
+            "dep@2.0.0": {}
+        }
+    })
+    .to_string();
+    let cfg = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum": hook_checksum})).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies": {"dep": "2.0.0"}}))]);
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let input = RepairInput::parse(&lock).unwrap();
+
+    // Default apply rejects rewriting an importer when a pnpmfile is active.
+    assert!(matches!(
+        input.apply(&ctx),
+        Err(LockfileError::ResolutionRequired { path, .. }) if path == ["importers", "."]
+    ));
+
+    // apply_effective accepts caller-supplied post-hook declarations and updates the importer.
+    let repaired = input.apply_effective(&ctx).unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["importers"]["."]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+}

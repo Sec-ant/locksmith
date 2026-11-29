@@ -4760,3 +4760,64 @@ snapshots:
     let conv_valid = repo.cmd(CLI, &["validate", "--no-orphans", "--canonical"]);
     assert_eq!(conv_valid.status.code(), Some(0), "{}", report(&conv_valid));
 }
+
+#[test]
+fn repair_with_context_repairs_importers_for_pnpmfile_workspaces_and_standalone_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let hook_checksum = "sha256-hcrgxuD4yzd6wArCpuECMwsXbpMreZHhRY4a0MX/XXA=";
+    let lock = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": hook_checksum,
+        "importers": {
+            ".": {},
+            "apps/web": {
+                "dependencies": {
+                    "dep": {"specifier": "^1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "dep@1.0.0": {"resolution": {"integrity": "sha512-dep1"}},
+            "dep@2.0.0": {"resolution": {"integrity": "sha512-dep2"}}
+        },
+        "snapshots": {
+            "dep@1.0.0": {},
+            "dep@2.0.0": {}
+        }
+    });
+    write_input(root, "pnpm-lock.yaml", &lock);
+    let context = json!({
+        "manifests": {
+            ".": {"private": true},
+            "apps/web": {"name": "web", "dependencies": {"dep": "2.0.0"}}
+        },
+        "configuration": {"pnpmfileChecksum": hook_checksum}
+    });
+    write_input(root, "repair-ctx.json", &context);
+
+    // Works outside Git on a standalone lockfile path with effective declarations.
+    let out = Command::new(CLI)
+        .current_dir(root)
+        .args(["repair", "pnpm-lock.yaml", "--context", "repair-ctx.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    let repaired = graph(&out.stdout);
+    assert_eq!(
+        repaired["importers"]["apps/web"]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+
+    // Also works against a Git commit when passed `HEAD --context`.
+    let repo = Repo::new();
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("lock with active pnpmfile");
+    repo.write("repair-ctx.json", &context.to_string());
+    let git_out = repo.cmd(CLI, &["repair", "HEAD", "--context", "repair-ctx.json"]);
+    assert!(git_out.status.success(), "{}", report(&git_out));
+    assert_eq!(
+        graph(&git_out.stdout)["importers"]["apps/web"]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+}

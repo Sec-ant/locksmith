@@ -1,3 +1,5 @@
+use std::{collections::BTreeMap, fs, path::Path};
+
 use crate::{
     Result, git,
     policy::Policy,
@@ -6,8 +8,10 @@ use crate::{
     workspace::{self, Project},
 };
 use locksmith::{
-    Lockfile, LockfileError, MergeContext, MergeTarget, RepairContext, RepairInput, WorkspaceConfig,
+    Lockfile, LockfileError, MergeContext, MergeTarget, RepairContext, RepairInput, Value,
+    WorkspaceConfig,
 };
+use serde::Deserialize;
 
 pub fn run(
     reference: &str,
@@ -124,6 +128,149 @@ pub fn run(
         text,
         result,
         project.pnpm_version.as_ref().map(|v| v.major()),
+    ))
+}
+
+#[derive(Deserialize)]
+struct FileParent {
+    yaml: String,
+    #[serde(default = "empty_object")]
+    configuration: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
+#[derive(Deserialize)]
+struct FileContext {
+    manifests: BTreeMap<String, Value>,
+    #[serde(default = "empty_object")]
+    configuration: Value,
+    #[serde(default)]
+    patches: BTreeMap<String, String>,
+    #[serde(default)]
+    parents: Vec<FileParent>,
+}
+
+pub fn from_file(
+    reference: &str,
+    context_path: &Path,
+    allow_network: bool,
+    no_orphans: bool,
+    ui: &Ui,
+) -> Result<(String, Lockfile, Option<u64>)> {
+    let FileContext {
+        manifests,
+        configuration: settings,
+        patches,
+        parents: file_parents,
+    } = serde_json::from_slice(&fs::read(context_path)?)?;
+    let root = manifests.get(".").ok_or("missing root manifest")?;
+    let (text, git_source) = if Path::new(reference).is_file() {
+        (
+            fs::read_to_string(reference).map_err(|e| format!("{reference}: {e}"))?,
+            None,
+        )
+    } else {
+        let (commit, prefix) = git::revision_and_prefix(reference)?;
+        let file = format!("{prefix}pnpm-lock.yaml");
+        let mut blobs = git::Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
+        let text = blobs
+            .read(&commit, &file)?
+            .ok_or_else(|| format!("missing {reference}:{file}"))?;
+        (text, Some((commit, prefix, file, blobs)))
+    };
+    let version = RepairInput::recorded_pnpm_version(&text);
+    let config = WorkspaceConfig::from_pnpm_context(&settings, Some(root), version)?;
+    let config = workspace::bootstrap_configuration(
+        config,
+        &settings,
+        Some(text.as_str().into()),
+        registry::working_rc,
+    )?;
+    let explicit_parents: Vec<ParentEvidence> = file_parents
+        .into_iter()
+        .map(|parent| -> Result<_> {
+            let lock = Lockfile::try_from(parent.yaml)?;
+            let cfg = WorkspaceConfig::from_pnpm_source(
+                &parent.configuration,
+                Some(root),
+                lock.recorded_pnpm_version(),
+            )?;
+            Ok(ParentEvidence { lock, config: cfg })
+        })
+        .collect::<Result<_>>()?;
+    let parent_refs: Vec<_> = explicit_parents
+        .iter()
+        .map(|p| (&p.lock, &p.config))
+        .collect();
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &patches,
+        parents: &parent_refs,
+        registry: None,
+        no_orphans,
+    };
+    let input = RepairInput::parse(&text)?;
+    let result = match input.apply_effective(&context) {
+        Err(LockfileError::ResolutionRequired { .. }) => {
+            input.validate_bootstrap(&context)?;
+            let git_parents = if explicit_parents.is_empty()
+                && let Some((commit, prefix, file, mut blobs)) = git_source
+            {
+                let mut evidence = Vec::new();
+                for parent in parent_revisions(&commit)? {
+                    if let Some(source) = blobs.read(&parent, &file)?
+                        && source != text
+                    {
+                        let parent_evidence = (|| -> Result<_> {
+                            let lock = Lockfile::try_from(source)?;
+                            let cfg = parent_configuration(&mut blobs, &parent, &prefix, &lock)?;
+                            Ok(ParentEvidence { lock, config: cfg })
+                        })();
+                        match parent_evidence {
+                            Ok(parent) => evidence.push(parent),
+                            Err(e) => {
+                                ui.warning(format!("skipping unusable parent {parent}: {e}"));
+                            }
+                        }
+                    }
+                }
+                evidence
+            } else {
+                Vec::new()
+            };
+            let all_parents: Vec<_> = explicit_parents
+                .iter()
+                .chain(&git_parents)
+                .map(|p| (&p.lock, &p.config))
+                .collect();
+            registry::resolve(
+                registry::Lookup::Merge,
+                allow_network.then_some(registry::ProjectRc::Working),
+                &settings,
+                config.pnpm_version.as_ref().map(|v| v.major()),
+                ui,
+                |registry| {
+                    input
+                        .apply_effective(&RepairContext {
+                            parents: &all_parents,
+                            registry,
+                            ..context
+                        })
+                        .map_err(|e| vec![e])
+                },
+            )?
+        }
+        other => other?,
+    };
+    Policy::from_configuration(&config).check_peers(&settings, &result, &manifests, ui)?;
+    Ok((
+        text,
+        result,
+        config.pnpm_version.as_ref().map(|v| v.major()),
     ))
 }
 

@@ -254,9 +254,13 @@ pub struct ConvergeArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct RepairArgs {
-    /// Commit to repair
+    /// Commit or lockfile path (with --context) to repair
     #[arg(value_name = "REF", default_value = "HEAD")]
     pub reference: String,
+
+    /// Read effective workspace manifests, configuration, and patches from JSON
+    #[arg(long, value_name = "FILE")]
+    pub context: Option<PathBuf>,
 
     /// Query the configured registry for missing release metadata
     #[arg(long)]

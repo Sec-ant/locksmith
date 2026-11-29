@@ -64,6 +64,7 @@ export interface RepairContext {
   patches?: Patches
   registry?: RegistryEvidence[]
   noOrphans?: boolean
+  effectiveManifests?: boolean
   canonical?: boolean
 }
 export interface DependencyClosure {

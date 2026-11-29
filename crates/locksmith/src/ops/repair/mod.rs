@@ -186,6 +186,23 @@ impl RepairInput {
     /// # Errors
     /// Returns the workspace, graph and resolution errors described by [`repair`].
     pub fn apply(&self, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
+        self.apply_inner(context, false)
+    }
+
+    /// Repair the original source using caller-supplied effective manifests
+    /// (for example after running a pnpmfile hook).
+    ///
+    /// # Errors
+    /// Returns the workspace, graph and resolution errors described by [`repair`].
+    pub fn apply_effective(&self, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
+        self.apply_inner(context, true)
+    }
+
+    fn apply_inner(
+        &self,
+        context: &RepairContext<'_>,
+        effective_manifests: bool,
+    ) -> Result<Lockfile, LockfileError> {
         let lock = &self.0;
         let doc = lock
             .project()
@@ -210,7 +227,7 @@ impl RepairInput {
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
         )?;
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
-        let mut result = importers::repair(doc, &metadata, &mut evidence)?;
+        let mut result = importers::repair(doc, &metadata, &mut evidence, effective_manifests)?;
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         loop {
