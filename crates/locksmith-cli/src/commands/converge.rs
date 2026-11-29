@@ -24,7 +24,12 @@ fn working_file(path: &str) -> Result<Option<String>> {
     }
 }
 
-pub fn run(reference: &str, allow_network: bool, ui: &Ui) -> Result<(String, Lockfile)> {
+pub fn run(
+    reference: &str,
+    allow_network: bool,
+    no_orphans: bool,
+    ui: &Ui,
+) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
     let (tree, prefix) = git::revision_and_prefix(reference)?;
@@ -161,13 +166,18 @@ pub fn run(reference: &str, allow_network: bool, ui: &Ui) -> Result<(String, Loc
                     patches: Some(&patches),
                     recorded_baselines: Some(&recorded),
                     registry,
+                    no_orphans,
                 },
             )
             .map_err(|e| vec![e])
         },
     )?;
     policy.check_peers(&working.config, &result, &after, ui)?;
-    Ok((original_working, result))
+    Ok((
+        original_working,
+        result,
+        working.pnpm_version.as_ref().map(|v| v.major()),
+    ))
 }
 
 fn workspace_manifests(

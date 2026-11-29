@@ -73,10 +73,7 @@ pub(super) fn apply_auth(
         .as_object()
         .ok_or("_auth must map registries to scopes")?
     {
-        let (_, host) = url
-            .split_once("://")
-            .ok_or("invalid registry URL in _auth")?;
-        let root = format!("//{}/", host.trim_end_matches('/'));
+        let root = super::normalize_registry_root(url)?;
         for (scope, entry) in scopes
             .as_object()
             .ok_or("invalid registry scopes in _auth")?

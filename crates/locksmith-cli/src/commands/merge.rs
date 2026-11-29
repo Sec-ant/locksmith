@@ -130,7 +130,7 @@ pub fn from_file<P: AsRef<Path>>(
     path: &P,
     allow_network: bool,
     ui: &Ui,
-) -> Result<Lockfile> {
+) -> Result<(Lockfile, Option<u64>)> {
     let FileContext {
         target,
         manifests,
@@ -175,11 +175,13 @@ pub fn from_file<P: AsRef<Path>>(
         patches: &patches,
         registry: None,
     };
-    with_context(
+    let pnpm_major = config.pnpm_version.as_ref().map(|v| v.major());
+    let lock = with_context(
         &merge,
         &context,
         &settings,
         allow_network.then_some(ProjectRc::Working),
         ui,
-    )
+    )?;
+    Ok((lock, pnpm_major))
 }

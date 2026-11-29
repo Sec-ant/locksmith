@@ -99,7 +99,7 @@ fn three_way(
                     snapshots.insert(key, value);
                 }
             }
-            graph::complete(&mut document, kind, None, &mut context.conflicts)?;
+            graph::complete(&mut document, kind, None, None, &mut context.conflicts)?;
             if kind == DocumentKind::Project && context.conflicts.is_empty() {
                 graph::refresh_merged_optional(
                     &mut document,

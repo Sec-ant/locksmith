@@ -59,7 +59,9 @@ fn a_peer_consumer_keeps_its_providers_repaired_dependency_context() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = result.project().unwrap();
     assert_eq!(
         data["importers"]["."]["dependencies"]["lib"]["version"],
@@ -135,7 +137,9 @@ fn new_peer_requirements_preserve_other_peers_existing_policy() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = result.project().unwrap();
     assert_eq!(
         data["importers"]["."]["dependencies"]["wrapper"]["version"],
@@ -213,7 +217,9 @@ fn new_peer_providers_preserve_or_rebind_their_nested_contexts() {
             }),
         )
         .unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let data = output.project().unwrap();
         assert_eq!(
             data["snapshots"]["runtime@2.0.0(b@1.0.0)"]["dependencies"]["b"],
@@ -261,7 +267,9 @@ fn new_peer_providers_preserve_or_rebind_their_nested_contexts() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = output.project().unwrap();
     for (id, c) in [(".", 1), ("app", 2)] {
         let suffix = format!("(b@1.0.0(c@{c}.0.0(d@1.0.0)))");
@@ -329,7 +337,9 @@ fn shared_peer_instances_rebind_independently_across_workspace_roots() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = output.project().unwrap();
     assert_eq!(
         data["importers"]["."]["dependencies"]["lib"]["version"],
@@ -503,7 +513,9 @@ fn competing_new_peer_providers_use_the_consumers_declared_range() {
             );
             if let Some(a) = explicit.then_some(first).or(expected) {
                 let result = result.unwrap();
-                result.validate().unwrap();
+                result
+                    .validate(locksmith::ValidateOptions::default())
+                    .unwrap();
                 let data = result.project().unwrap();
                 let wrapper = data["importers"]["."]["dependencies"]["wrapper"]["version"]
                     .as_str()
@@ -616,7 +628,9 @@ fn new_transitive_peer_releases_preserve_independent_descendant_contexts() {
             }),
         )
         .unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let data = output.project().unwrap();
         assert_eq!(
             data["importers"]["."]["dependencies"]["wrapper"]["version"],
@@ -746,6 +760,8 @@ fn added_local_providers_retire_only_obsolete_ancestor_peer_bindings() {
                 "1.0.0(a@1.0.0)"
             );
         }
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
     }
 }

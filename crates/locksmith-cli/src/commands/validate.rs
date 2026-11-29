@@ -14,8 +14,14 @@ use crate::{
     workspace::{self, Members, Project},
 };
 
-pub fn run(file: &Path, check_workspace: bool, json_output: bool, _ui: &Ui) -> Result<()> {
-    let outcome = check(file, check_workspace);
+pub fn run(
+    file: &Path,
+    check_workspace: bool,
+    options: locksmith::ValidateOptions,
+    json_output: bool,
+    _ui: &Ui,
+) -> Result<()> {
+    let outcome = check(file, check_workspace, options);
     if !json_output {
         return outcome;
     }
@@ -73,11 +79,11 @@ pub fn run(file: &Path, check_workspace: bool, json_output: bool, _ui: &Ui) -> R
     }
 }
 
-fn check(file: &Path, check_workspace: bool) -> Result<()> {
+fn check(file: &Path, check_workspace: bool, options: locksmith::ValidateOptions) -> Result<()> {
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let lock = Lockfile::try_from(text)?;
     if !check_workspace {
-        return Ok(lock.validate()?);
+        return Ok(lock.validate(options)?);
     }
 
     let root = file
@@ -116,7 +122,13 @@ fn check(file: &Path, check_workspace: bool) -> Result<()> {
             .project()
             .is_some_and(|doc| doc.get("pnpmfileChecksum").is_some())
     {
-        lock.validate()?;
+        let precheck = locksmith::ValidateOptions {
+            pnpm_major: options
+                .pnpm_major
+                .or_else(|| project.pnpm_version.as_ref().map(|v| v.major())),
+            ..options
+        };
+        lock.validate(precheck)?;
         return Err("workspace validation requires effective manifests when a pnpmfile is active or recorded in the lock".into());
     }
     let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;
@@ -222,6 +234,7 @@ fn check(file: &Path, check_workspace: bool) -> Result<()> {
         &external_members,
         &config,
         &patches,
+        options,
         read_linked,
     )?)
 }

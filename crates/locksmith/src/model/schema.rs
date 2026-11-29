@@ -15,24 +15,119 @@ pub enum DocumentKind {
     Project,
 }
 
-impl fmt::Display for DocumentKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl DocumentKind {
+    /// Canonical lowercase identifier for machine-readable diagnostics and bindings.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Environment => "environment",
             Self::Project => "project",
-        })
+        }
+    }
+
+    /// Parse a canonical document kind string (`"project"` or `"environment"`).
+    ///
+    /// # Errors
+    /// Returns [`LockfileError::InvalidDocument`] for unknown names.
+    pub fn parse(kind: &str) -> Result<Self, LockfileError> {
+        match kind {
+            "project" => Ok(Self::Project),
+            "environment" => Ok(Self::Environment),
+            _ => Err(LockfileError::InvalidDocument(format!(
+                "unknown document kind: {kind}"
+            ))),
+        }
     }
 }
 
-/// Peer declarations are input data. Silently skipping an ill-shaped entry
-/// would turn a corrupt declaration into a successful empty inspection.
-pub(crate) fn check_peer_declarations(
+impl fmt::Display for DocumentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Parse an ECMA-262 array index key (`0` through `2^32 - 2`, canonical decimal).
+pub(crate) fn array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let value = key.parse::<u32>().ok()?;
+    (value < u32::MAX).then_some(value)
+}
+
+/// Compare two keys matching JavaScript `Object.keys` enumeration after UTF-16
+/// code-unit sorting: array-index keys first in numeric order, then UTF-16 order.
+pub(crate) fn code_unit_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    match (array_index(left), array_index(right)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => {
+            if left.is_ascii() && right.is_ascii() {
+                left.cmp(right)
+            } else {
+                left.encode_utf16().cmp(right.encode_utf16())
+            }
+        }
+    }
+}
+
+/// Validate `transitivePeerDependencies` on a single snapshot record.
+pub(crate) fn check_snapshot_transitive_peers(
     kind: DocumentKind,
-    packages: &Map<String, Value>,
+    key: &str,
+    snapshot: &Value,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let Some(value) = snapshot.get("transitivePeerDependencies") else {
+        return;
+    };
+    let Some(entries) = value.as_array() else {
+        issues.push(issue(
+            kind,
+            &["snapshots", key, "transitivePeerDependencies"],
+            "expected an array of strings",
+        ));
+        return;
+    };
+    for (index, item) in entries.iter().enumerate() {
+        if !item.is_string() {
+            issues.push(issue(
+                kind,
+                &[
+                    "snapshots",
+                    key,
+                    "transitivePeerDependencies",
+                    &index.to_string(),
+                ],
+                "expected a peer dependency name string",
+            ));
+        }
+    }
+}
+
+/// Validate peer declarations in `packages` and `transitivePeerDependencies` in `snapshots`.
+pub(crate) fn check_document_declarations(
+    kind: DocumentKind,
+    document: &Map<String, Value>,
 ) -> Result<(), LockfileError> {
     let mut issues = Vec::new();
-    for (key, package) in packages {
-        check_package_peers(kind, key, package, &mut issues);
+    if let Some(packages) = document.get("packages").and_then(Value::as_object) {
+        for (key, package) in packages {
+            check_package_peers(kind, key, package, &mut issues);
+        }
+    }
+    if let Some(snapshots) = document.get("snapshots").and_then(Value::as_object) {
+        for (key, snapshot) in snapshots {
+            check_snapshot_transitive_peers(kind, key, snapshot, &mut issues);
+        }
     }
     if issues.is_empty() {
         Ok(())

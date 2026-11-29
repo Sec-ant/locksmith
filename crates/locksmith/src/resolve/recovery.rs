@@ -1,17 +1,7 @@
 //! Resolve duplicated snapshot records only when every interpretation agrees.
-use std::{
-    cell::OnceCell,
-    collections::BTreeMap,
-    fmt::{self, Display},
-    sync::Arc,
-};
+use std::{cell::OnceCell, collections::BTreeMap, fmt::Display};
 
 use node_semver::Version;
-use serde::{
-    Deserialize, Deserializer,
-    de::{self, MapAccess, SeqAccess, Visitor},
-};
-use serde_json::Map;
 
 use crate::{
     ContextualMerge, DocumentKind, Lockfile, LockfileError, MergeContext, MergeInput, MergeTarget,
@@ -54,15 +44,27 @@ pub(crate) fn resolve(
         match Lockfile::parse(text) {
             Ok(lock) => locks.push(lock),
             Err(LockfileError::Parse(_)) => {
-                locks.push(parse_with_alternatives(text, |kind, key, values| {
-                    choices.push(Choice {
-                        side,
-                        kind,
-                        key,
-                        values,
-                        index: 0,
-                    });
-                })?);
+                locks.push(
+                    Lockfile::parse_with_alternatives(
+                        text,
+                        MAX_COMBINATIONS,
+                        |kind, key, values| {
+                            choices.push(Choice {
+                                side,
+                                kind,
+                                key,
+                                values,
+                                index: 0,
+                            });
+                        },
+                    )
+                    .map_err(|mut error| {
+                        if let LockfileError::ResolutionRequired { path, .. } = &mut error {
+                            path.insert(0, ["base", "ours", "theirs"][side].into());
+                        }
+                        error
+                    })?,
+                );
             }
             Err(error) => return Err(error),
         }
@@ -103,19 +105,8 @@ pub(crate) fn resolve(
                 )
             })?;
         if reference.is_empty() {
-            for (&kind, document) in &result.documents {
-                let mut text = String::new();
-                crate::yaml::source::render(kind, document, &result.sources, false, &mut text);
-                crate::yaml::verify::verify(&text, document)?;
-                reference.insert(kind, text);
-            }
-        } else if result.documents.len() != reference.len()
-            || result.documents.iter().any(|(kind, document)| {
-                reference
-                    .get(kind)
-                    .is_none_or(|text| crate::yaml::verify::verify(text, document).is_err())
-            })
-        {
+            reference = result.render_verified_documents()?;
+        } else if !result.matches_rendered_documents(&reference) {
             return Err(ambiguity(
                 &choices,
                 "duplicate snapshot interpretations produce different graphs".into(),
@@ -153,10 +144,8 @@ pub(crate) fn bootstrap_lockfile(text: &str) -> Option<(Lockfile, Vec<String>)> 
     {
         return None;
     }
-    let text = text.trim_start_matches('\u{feff}');
-    let ranges = crate::yaml::source::document_ranges(text);
-    let bootstrap = ranges.first()?;
-    let (lock, alternatives) = candidate(&text[bootstrap.clone()]).ok()?;
+    let bootstrap = Lockfile::first_document_slice(text)?;
+    let (lock, alternatives) = candidate(bootstrap).ok()?;
     lock.environment().is_some().then_some((lock, alternatives))
 }
 
@@ -164,11 +153,13 @@ pub(crate) fn bootstrap_lockfile(text: &str) -> Option<(Lockfile, Vec<String>)> 
 pub(crate) fn candidate(text: &str) -> Result<(Lockfile, Vec<String>), LockfileError> {
     let mut alternatives = Vec::new();
     let lock = match Lockfile::parse(text) {
-        Err(LockfileError::Parse(_)) => parse_with_alternatives(text, |kind, key, _| {
-            if kind == DocumentKind::Environment {
-                alternatives.push(key);
-            }
-        }),
+        Err(LockfileError::Parse(_)) => {
+            Lockfile::parse_with_alternatives(text, MAX_COMBINATIONS, |kind, key, _| {
+                if kind == DocumentKind::Environment {
+                    alternatives.push(key);
+                }
+            })
+        }
         result => result,
     }?;
     Ok((lock, alternatives))
@@ -334,39 +325,6 @@ fn select_workspace<T, E: From<LockfileError> + Display>(
     Ok((project, config, side))
 }
 
-fn parse_with_alternatives(
-    text: &str,
-    mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
-) -> Result<Lockfile, LockfileError> {
-    let mut options = crate::yaml::source::options(text.len());
-    options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
-    options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
-    let normalized = if text.contains("\r\n") || text.starts_with('\u{feff}') {
-        std::borrow::Cow::Owned(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
-    let mut documents = BTreeMap::new();
-    for range in crate::yaml::source::document_ranges(&normalized) {
-        let mut parsed: RecoveredDocument =
-            serde_saphyr::from_str_with_options(&normalized[range], options.clone())?;
-        let kind = crate::yaml::source::document_kind(&mut parsed.value, &documents)?;
-        for (key, values) in parsed.alternatives {
-            alternative(kind, key, values);
-        }
-        documents.insert(kind, Arc::new(Value::Object(parsed.value)));
-    }
-    if documents.is_empty() {
-        return Err(LockfileError::InvalidDocument("empty lockfile".into()));
-    }
-    // The serializer must not reuse source text that contains duplicate keys.
-    Ok(Lockfile {
-        preserve_baseline: false,
-        documents,
-        sources: Vec::new(),
-    })
-}
-
 struct Choice {
     side: usize,
     kind: DocumentKind,
@@ -399,169 +357,14 @@ fn advance(choices: &mut [Choice], locks: &mut [Lockfile]) -> bool {
         if carry {
             choice.index = 0;
         }
-        let document = Arc::get_mut(
-            locks[choice.side]
-                .documents
-                .get_mut(&choice.kind)
-                .expect("candidate document"),
-        )
-        .expect("recovery owns candidate documents");
-        document["snapshots"][&choice.key] = choice.values[choice.index].clone();
+        locks[choice.side].set_snapshot_alternative(
+            choice.kind,
+            &choice.key,
+            choice.values[choice.index].clone(),
+        );
         if !carry {
             return true;
         }
     }
     false
-}
-
-#[derive(Default)]
-struct RecoveredDocument {
-    value: Map<String, Value>,
-    alternatives: BTreeMap<String, Vec<Value>>,
-}
-
-impl<'de> Deserialize<'de> for RecoveredDocument {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Root;
-        impl<'de> Visitor<'de> for Root {
-            type Value = RecoveredDocument;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a lockfile mapping")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut result = RecoveredDocument::default();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    if result.value.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
-                    }
-                    let value = if key == "snapshots" {
-                        let snapshots = map.next_value::<Snapshots>()?;
-                        result.alternatives = snapshots.alternatives;
-                        Value::Object(snapshots.value)
-                    } else {
-                        map.next_value::<StrictValue>()?.0
-                    };
-                    result.value.insert(key, value);
-                }
-                Ok(result)
-            }
-        }
-        deserializer.deserialize_map(Root)
-    }
-}
-
-#[derive(Default)]
-struct Snapshots {
-    value: Map<String, Value>,
-    alternatives: BTreeMap<String, Vec<Value>>,
-}
-impl<'de> Deserialize<'de> for Snapshots {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Entries;
-        impl<'de> Visitor<'de> for Entries {
-            type Value = Snapshots;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a snapshot mapping")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut result = Snapshots::default();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    let value = map.next_value::<StrictValue>()?.0;
-                    if let Some(first) = result.value.get(&key) {
-                        if first != &value {
-                            let values = result
-                                .alternatives
-                                .entry(key)
-                                .or_insert_with(|| vec![first.clone()]);
-                            if !values.contains(&value) {
-                                values.push(value);
-                            }
-                        }
-                    } else {
-                        result.value.insert(key, value);
-                    }
-                }
-                Ok(result)
-            }
-        }
-        deserializer.deserialize_map(Entries)
-    }
-}
-
-/// PassThrough is needed for snapshot alternatives. Every other mapping still
-/// enforces unique keys, including maps nested inside a snapshot record.
-struct StrictValue(Value);
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Strict;
-        impl<'de> Visitor<'de> for Strict {
-            type Value = StrictValue;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a value with unique mapping keys")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::Null))
-            }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value)
-                    .map(|value| StrictValue(Value::Number(value)))
-                    .ok_or_else(|| de::Error::custom("non-finite number"))
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<StrictValue>()? {
-                    values.push(value.0);
-                }
-                Ok(StrictValue(Value::Array(values)))
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut values = Map::new();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    if values.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
-                    }
-                    values.insert(key, map.next_value::<StrictValue>()?.0);
-                }
-                Ok(StrictValue(Value::Object(values)))
-            }
-        }
-        deserializer.deserialize_any(Strict)
-    }
-}
-
-/// YAML integer-equivalent keys (such as 0xB and 11) must not become two
-/// distinct strings when the YAML parser forwards duplicates to our visitor.
-struct TextKey(String);
-impl<'de> Deserialize<'de> for TextKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Key;
-        impl<'de> Visitor<'de> for Key {
-            type Value = TextKey;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a string mapping key for snapshot recovery")
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(TextKey(value.into()))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(TextKey(value))
-            }
-        }
-        deserializer.deserialize_any(Key)
-    }
 }

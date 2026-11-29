@@ -33,6 +33,8 @@ pub struct RepairContext<'a> {
     pub parents: &'a [(&'a Lockfile, &'a WorkspaceConfig)],
     /// Optional published metadata supplied by the caller for missing resolutions.
     pub registry: Option<&'a RegistryMetadata>,
+    /// Prune all `snapshots` and `packages` unreachable from workspace `importers`.
+    pub no_orphans: bool,
 }
 
 /// A parsed repair source that can be reused when more evidence becomes available.
@@ -58,6 +60,7 @@ pub struct RepairInput(Lockfile);
 ///     patches: &BTreeMap::new(),
 ///     parents: &[],
 ///     registry: None,
+///     no_orphans: false,
 /// };
 /// let repaired = repair("lockfileVersion: '9.0'\nimporters:\n  .: {}\n", &context)?;
 /// assert!(repaired.project().is_some());
@@ -129,6 +132,13 @@ impl RepairInput {
     /// # Errors
     /// Returns an error if the root manifest is missing or the bootstrap is invalid.
     pub fn validate_bootstrap(&self, context: &RepairContext<'_>) -> Result<(), LockfileError> {
+        self.prepare_bootstrap(context).map(|_| ())
+    }
+
+    fn prepare_bootstrap(
+        &self,
+        context: &RepairContext<'_>,
+    ) -> Result<Option<Value>, LockfileError> {
         let lock = &self.0;
         let root = context
             .manifests
@@ -143,9 +153,23 @@ impl RepairInput {
                 "bootstrap graph does not match the configuration dependencies",
             ));
         }
+        let mut env_pruned = None;
         if let Some(env) = lock.environment() {
+            let checked = if context.no_orphans {
+                let mut env_doc = env.clone();
+                if graph::prune_orphans(
+                    &mut env_doc,
+                    DocumentKind::Environment,
+                    Some(context.configuration),
+                )? {
+                    env_pruned = Some(env_doc);
+                }
+                env_pruned.as_ref().unwrap_or(env)
+            } else {
+                env
+            };
             let issues = graph::validate_with_config(
-                env,
+                checked,
                 DocumentKind::Environment,
                 Some(context.configuration),
             );
@@ -153,7 +177,8 @@ impl RepairInput {
                 return Err(LockfileError::InvalidGraph(issues));
             }
         }
-        lock.check_package_manager(root, Some(context.configuration))
+        lock.check_package_manager(root, Some(context.configuration))?;
+        Ok(env_pruned)
     }
 
     /// Repair the original source against this context.
@@ -165,7 +190,7 @@ impl RepairInput {
         let doc = lock
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
-        self.validate_bootstrap(context)?;
+        let env_pruned = self.prepare_bootstrap(context)?;
         let mut evidence = Evidence::new(lock, context);
         let current = (lock, context.configuration);
         let sources = [
@@ -187,6 +212,7 @@ impl RepairInput {
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
         let mut result = importers::repair(doc, &metadata, &mut evidence)?;
         let roots = context.manifests.keys().cloned().collect();
+        let mut seen = BTreeSet::new();
         loop {
             let closure = match graph::closure(&result, DocumentKind::Project, &roots) {
                 Ok(closure) => closure,
@@ -203,6 +229,12 @@ impl RepairInput {
             )?;
             if !plan.is_empty() {
                 plan.apply(result.to_mut());
+                if !seen.insert(crate::model::checksum::json_sha256(&result)) {
+                    return Err(missing(
+                        &["snapshots"],
+                        "repair did not reach a stable dependency graph",
+                    ));
+                }
                 continue;
             }
             if matches!(result, Cow::Borrowed(_)) {
@@ -215,12 +247,40 @@ impl RepairInput {
             for (id, group, name, pin) in edits {
                 result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
             }
+            if !seen.insert(crate::model::checksum::json_sha256(&result)) {
+                return Err(missing(
+                    &["snapshots"],
+                    "repair did not reach a stable dependency graph",
+                ));
+            }
+        }
+        if context.no_orphans {
+            let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
+            let has_project_orphans = graph::section(&result, "snapshots")
+                .is_some_and(|map| map.keys().any(|k| !closure.snapshots.contains(k)))
+                || graph::section(&result, "packages")
+                    .is_some_and(|map| map.keys().any(|k| !closure.packages.contains(k)));
+            if has_project_orphans {
+                let doc = result.to_mut();
+                for (name, keep) in [
+                    ("snapshots", &closure.snapshots),
+                    ("packages", &closure.packages),
+                ] {
+                    if let Some(map) = doc.get_mut(name).and_then(Value::as_object_mut) {
+                        map.retain(|key, _| keep.contains(key));
+                    }
+                }
+            }
         }
         drop(evidence);
-        match result {
-            Cow::Borrowed(_) => Ok(lock.clone()),
-            Cow::Owned(doc) => lock.edit_project(&doc),
+        let mut repaired = match result {
+            Cow::Borrowed(_) => lock.clone(),
+            Cow::Owned(doc) => lock.edit_project(&doc)?,
+        };
+        if let Some(env_doc) = env_pruned {
+            repaired = repaired.with_environment(Some(std::sync::Arc::new(env_doc)), lock);
         }
+        Ok(repaired)
     }
 }
 

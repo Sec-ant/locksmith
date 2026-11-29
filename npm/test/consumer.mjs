@@ -192,6 +192,28 @@ assert.deepEqual((await api.inspectWorkspace({ cwd: repo })).peers, []);
 assert.equal(await api.convergeWorkspace('HEAD', { cwd: repo }), yaml);
 assert.equal(await api.repairWorkspace('HEAD', { cwd: repo }), yaml);
 await assert.rejects(api.convergeWorkspace('missing-ref', {cwd: repo}), { code: 'CLI_FAILED' });
+
+// Verify --no-orphans, --canonical, invalid ref validation, and pre-aborted AbortSignal.
+const orphanYaml = "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n  orphan@1.0.0: {resolution: {integrity: sha512-orphan}}\nsnapshots:\n  orphan@1.0.0: {}\n";
+await validate(orphanYaml);
+await assert.rejects(validate(orphanYaml, { noOrphans: true }), { code: 'INVALID_GRAPH' });
+await assert.rejects(validate(orphanYaml, { canonical: true }), { code: 'INVALID_GRAPH' });
+const canonicalRepaired = await repair(orphanYaml, { manifests: { '.': {} }, configuration: {}, noOrphans: true, canonical: true });
+await validate(canonicalRepaired, { noOrphans: true, canonical: true });
+const pnpm9Yaml = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n    optionalDependencies:\n      opt:\n        specifier: 1.0.0\n        version: 1.0.0\n    devDependencies:\n      dev:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-a}\n\n  dev@1.0.0:\n    resolution: {integrity: sha512-dev}\n\n  opt@1.0.0:\n    resolution: {integrity: sha512-opt}\n\nsnapshots:\n\n  a@1.0.0: {}\n\n  dev@1.0.0: {}\n\n  opt@1.0.0:\n    optional: true\n";
+const pnpm9Lock = await parse(pnpm9Yaml);
+assert.equal(await pnpm9Lock.toYaml({ canonical: true, pnpmMajor: 9 }), pnpm9Yaml);
+await validate(pnpm9Lock, { noOrphans: true, canonical: true, pnpmMajor: 9 });
+await assert.rejects(validate(pnpm9Lock, { noOrphans: true, canonical: true }), { code: 'INVALID_GRAPH' });
+assert.equal(await merge(pnpm9Yaml, pnpm9Yaml, pnpm9Yaml, undefined, { canonical: true, pnpmMajor: 9 }), pnpm9Yaml);
+assert.throws(() => api.convergeWorkspace('', { cwd: repo }), TypeError);
+const preAborted = new AbortController();
+preAborted.abort();
+await assert.rejects(api.inspectWorkspace({ cwd: repo, signal: preAborted.signal }), err => err.name === 'AbortError');
+assert.deepEqual(
+  Object.keys(require('es-locksmith')).filter(k => k !== 'default').sort(),
+  Object.keys(api).filter(k => k !== 'default').sort(),
+);
 if (process.platform !== 'win32') {
   // A separate process can exhaust its file descriptors without affecting other tests.
   execFileSync('sh', ['-c', 'ulimit -n 96 && exec "$@"', 'sh', process.execPath, '--input-type=module', '-e', `

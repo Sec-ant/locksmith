@@ -11,7 +11,9 @@ For peer warnings or excess instances in an existing lockfile, run `locksmith in
 
 ## Validate a lockfile
 
-Run `locksmith validate "$lockfile"` for a read-only check of YAML and internal dependency references. Use `locksmith validate --workspace "$lockfile"` to also check workspace members, dependency declarations, and recorded settings and patches. Add `--json` (or `--format json`) for structured output. The file defaults to `pnpm-lock.yaml`. The workspace mode reads inputs beside that file, so place a scratch candidate beside the matching workspace inputs before using it.
+Run `locksmith validate "$lockfile"` for a read-only check of YAML and internal dependency references. Use `locksmith validate --workspace "$lockfile"` to also check workspace members, dependency declarations, and recorded settings and patches. Add `--no-orphans` to reject unreachable `snapshots` or `packages`, `--canonical` to enforce pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order), and `--json` (or `--format json`) for structured output. The file defaults to `pnpm-lock.yaml`. The workspace mode reads inputs beside that file, so place a scratch candidate beside the matching workspace inputs before using it.
+
+For a pnpm 9 lockfile, pass the project's exact version with `locksmith validate --canonical --pnpm-version 9.15.9 "$lockfile"`, replacing `9.15.9` with the project's version. Only `--workspace` reads the root `package.json`, so `locksmith validate --workspace --canonical "$lockfile"` can infer the pnpm version from the workspace.
 
 Both modes work offline. Exit `0` means the check passed, `1` means an invalid lockfile or workspace mismatch, and `2` means the check could not complete, for example when a pnpmfile may change the effective manifests. In a merge gate, check the lockfile from the final merge candidate. Package availability and artifact integrity are checked during installation.
 
@@ -59,7 +61,7 @@ From the workspace root, choose the commit that contains the lockfile and declar
 locksmith converge --allow-network "$baseline_ref" -o "$scratch/candidate.yaml"
 ```
 
-Use `--diff` to preview changes directly, `--check` in CI, or `--write` to update `pnpm-lock.yaml` in place. Each lockfile must match its own declarations. For a pnpm major upgrade, use the pre-upgrade baseline and the lock installed with the new version. Keep the exact `packageManager` in both root manifests. If overlapping overrides select a different release, check their order under the new pnpm version. If convergence rejects a workspace setting, membership, `.npmrc`, or patch change, check the baseline and merge parent. Keep and verify the pnpm-generated lock when the rejected change is intentional.
+Use `--diff` to preview changes directly, `--check` in CI, or `--write` to update `pnpm-lock.yaml` in place. Add `--no-orphans` to prune pre-existing unreachable records and `--canonical` to emit pnpm 9–12 canonical formatting. Each lockfile must match its own declarations. For a pnpm major upgrade, use the pre-upgrade baseline and the lock installed with the new version. Keep the exact `packageManager` in both root manifests. If overlapping overrides select a different release, check their order under the new pnpm version. If convergence rejects a workspace setting, membership, `.npmrc`, or patch change, check the baseline and merge parent. Keep and verify the pnpm-generated lock when the rejected change is intentional.
 
 ## Repair a committed lockfile
 
@@ -69,7 +71,7 @@ From the workspace root, run this for stale, duplicate, or missing records after
 locksmith repair --allow-network "$ref" -o "$scratch/candidate.yaml"
 ```
 
-Repair reads the lockfile, manifests, and settings from the selected commit (`HEAD` by default), and can recover records from its parents. Verify against that same commit for a review-only repair. Use `validate --workspace` to check an uncommitted lock against its worktree inputs.
+Repair reads the lockfile, manifests, and settings from the selected commit (`HEAD` by default), and can recover records from its parents. Add `--no-orphans` to prune unreachable `snapshots` and `packages` (including broken orphans that would otherwise fail `validate`), and `--canonical` to emit pnpm 9–12 canonical formatting (`merge` also accepts `--canonical`). Verify against that same commit for a review-only repair. Use `validate --workspace` to check an uncommitted lock against its worktree inputs.
 
 ## Review and verify
 

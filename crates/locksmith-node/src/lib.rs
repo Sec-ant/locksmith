@@ -4,8 +4,8 @@
 mod context;
 mod diagnostic;
 
-use context::{Changes, Converge, Merge, PeerOptions, Repair, decode};
-use locksmith::{Lockfile, LockfileError, Value};
+use context::{Changes, Converge, Format, Merge, PeerOptions, Repair, Validate, decode};
+use locksmith::{FormatOptions, Lockfile, LockfileError, Value};
 use napi::{
     Env, Task,
     bindgen_prelude::{AsyncTask, Either, ToNapiValue, TypeName},
@@ -48,11 +48,15 @@ pub struct ParsedLockfile(Lockfile);
 
 #[napi]
 impl ParsedLockfile {
-    /// Render the lock as YAML, reusing original source blocks when possible.
+    /// Render the lock as YAML, reusing original source blocks by default or
+    /// emitting pnpm 9-12 canonical YAML when `{ canonical: true }` is passed.
     #[napi]
-    pub fn to_yaml(&self) -> AsyncTask<Job<String>> {
+    pub fn to_yaml(&self, options: Option<Value>) -> AsyncTask<Job<String>> {
         let lock = self.0.clone();
-        job(move || lock.to_yaml())
+        job(move || {
+            let options: Format = decode(options.unwrap_or_else(|| json!({})))?;
+            lock.to_yaml(options.into())
+        })
     }
 
     /// Return the project or environment mapping, or null when the selected document is absent.
@@ -60,15 +64,7 @@ impl ParsedLockfile {
     pub fn document(&self, kind: String) -> AsyncTask<Job<Option<BTreeMap<String, Value>>>> {
         let lock = self.0.clone();
         job(move || {
-            let kind = match kind.as_str() {
-                "project" => locksmith::DocumentKind::Project,
-                "environment" => locksmith::DocumentKind::Environment,
-                _ => {
-                    return Err(LockfileError::InvalidDocument(format!(
-                        "unknown document kind: {kind}"
-                    )));
-                }
-            };
+            let kind = locksmith::DocumentKind::parse(&kind)?;
             Ok(lock.document(kind).map(|doc| {
                 doc.as_object()
                     .expect("parsed document")
@@ -116,11 +112,17 @@ pub fn parse(yaml: String) -> AsyncTask<Job<ParsedLockfile>> {
     job(move || Lockfile::try_from(yaml).map(ParsedLockfile))
 }
 
-/// Check every recorded dependency reference, including unreachable snapshots.
+/// Check every recorded dependency reference, and optionally forbid orphans or non-canonical output.
 #[napi]
-pub fn validate(lock: Either<String, &ParsedLockfile>) -> AsyncTask<Job<()>> {
+pub fn validate(
+    lock: Either<String, &ParsedLockfile>,
+    options: Option<Value>,
+) -> AsyncTask<Job<()>> {
     let input = Input::from(lock);
-    job(move || input.parse()?.validate())
+    job(move || {
+        let options: Validate = decode(options.unwrap_or_else(|| json!({})))?;
+        input.parse()?.validate(options.into())
+    })
 }
 
 /// Workspace projects, package metadata and instances reachable from one importer.
@@ -185,15 +187,20 @@ pub fn merge(
     ours: Either<String, &ParsedLockfile>,
     theirs: Either<String, &ParsedLockfile>,
     context: Option<Value>,
+    options: Option<Value>,
 ) -> AsyncTask<Job<String>> {
     let inputs = [base, ours, theirs].map(Input::from);
     job(move || {
+        let format: Format = decode(options.unwrap_or_else(|| json!({})))?;
         let [b, o, t] = inputs.each_ref().map(Input::merge_input);
-        let lock = match context {
+        let (lock, pnpm_major) = match context {
             Some(raw) => decode::<Merge>(raw)?.apply(b, o, t)?,
-            None => locksmith::merge(b, o, t, None)?,
+            None => (locksmith::merge(b, o, t, None)?, None),
         };
-        lock.to_yaml()
+        lock.to_yaml(FormatOptions {
+            canonical: format.canonical,
+            pnpm_major: format.pnpm_major.or(pnpm_major),
+        })
     })
 }
 
@@ -209,14 +216,26 @@ pub fn converge(
     job(move || {
         let changes: Changes = decode(changes)?;
         let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
-        options
-            .apply(&baseline.parse()?, &candidate.parse()?, &changes)?
-            .to_yaml()
+        let canonical = options.canonical;
+        let (lock, pnpm_major) =
+            options.apply(&baseline.parse()?, &candidate.parse()?, &changes)?;
+        lock.to_yaml(FormatOptions {
+            canonical,
+            pnpm_major,
+        })
     })
 }
 
-/// Repair the reachable workspace graph and preserve unrelated source records.
+/// Repair the reachable workspace graph and optionally prune orphans or format canonically.
 #[napi]
 pub fn repair(yaml: String, context: Value) -> AsyncTask<Job<String>> {
-    job(move || decode::<Repair>(context)?.apply(&yaml)?.to_yaml())
+    job(move || {
+        let repair = decode::<Repair>(context)?;
+        let canonical = repair.canonical;
+        let (lock, pnpm_major) = repair.apply(&yaml)?;
+        lock.to_yaml(FormatOptions {
+            canonical,
+            pnpm_major,
+        })
+    })
 }

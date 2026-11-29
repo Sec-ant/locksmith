@@ -25,27 +25,50 @@ mod validate;
 pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
     match command {
         Command::Merge(args) => match args.into_mode().map_err(UsageError)? {
-            MergeMode::Files { files, output } => {
+            MergeMode::Files {
+                files,
+                canonical,
+                output,
+            } => {
                 let refs = [&files[0], &files[1], &files[2]];
                 let [base, ours, theirs] =
                     merge::read_three(refs).map_err(|e| e as Box<dyn Error>)?;
                 let result = locksmith::merge(&base, &ours, &theirs, None)?;
-                emit_yaml(&result.to_yaml()?, output.as_deref(), ui)
+                emit_yaml(
+                    &result.to_yaml(locksmith::FormatOptions {
+                        canonical,
+                        pnpm_major: None,
+                    })?,
+                    output.as_deref(),
+                    ui,
+                )
             }
             MergeMode::Workspace {
                 files,
                 context,
                 allow_network,
+                canonical,
                 output,
             } => {
                 let refs = [&files[0], &files[1], &files[2]];
-                let result = merge::from_file(refs, &context, allow_network, ui)?;
-                emit_yaml(&result.to_yaml()?, output.as_deref(), ui)
+                let (result, pnpm_major) = merge::from_file(refs, &context, allow_network, ui)?;
+                emit_yaml(
+                    &result.to_yaml(locksmith::FormatOptions {
+                        canonical,
+                        pnpm_major,
+                    })?,
+                    output.as_deref(),
+                    ui,
+                )
             }
         },
         Command::Converge(args) => {
-            let (original, result) = converge::run(&args.reference, args.allow_network, ui)?;
-            let yaml = result.to_yaml()?;
+            let (original, result, pnpm_major) =
+                converge::run(&args.reference, args.allow_network, args.no_orphans, ui)?;
+            let yaml = result.to_yaml(locksmith::FormatOptions {
+                canonical: args.canonical,
+                pnpm_major,
+            })?;
             emit_transformed(
                 &original,
                 &yaml,
@@ -59,8 +82,12 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
             )
         }
         Command::Repair(args) => {
-            let (original, result) = repair::run(&args.reference, args.allow_network, ui)?;
-            let yaml = result.to_yaml()?;
+            let (original, result, pnpm_major) =
+                repair::run(&args.reference, args.allow_network, args.no_orphans, ui)?;
+            let yaml = result.to_yaml(locksmith::FormatOptions {
+                canonical: args.canonical,
+                pnpm_major,
+            })?;
             let check_msg = format!(
                 "{}:pnpm-lock.yaml needs repair (re-run with --diff to inspect, then write and commit the repaired lockfile)",
                 args.reference
@@ -79,7 +106,12 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
         }
         Command::Validate(args) => {
             let json = args.is_json();
-            validate::run(&args.file, args.workspace, json, ui)
+            let options = locksmith::ValidateOptions {
+                no_orphans: args.no_orphans,
+                canonical: args.canonical,
+                pnpm_major: args.pnpm_version.map(|v| v.major()),
+            };
+            validate::run(&args.file, args.workspace, options, json, ui)
         }
         Command::Inspect(args) => {
             let json = args.is_json();
@@ -155,19 +187,20 @@ fn emit_transformed(
         return Ok(());
     }
     if mode.write {
-        if let Some(reference) = repair_ref {
-            match fs::read_to_string(default_target) {
-                Ok(worktree) if worktree != original => {
-                    return Err(format!(
-                        "{} differs from {reference}:pnpm-lock.yaml; use --output FILE instead of --write to avoid overwriting worktree changes",
-                        default_target.display()
-                    )
-                    .into());
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
+        match fs::read_to_string(default_target) {
+            Ok(worktree) if worktree != original => {
+                let source = repair_ref
+                    .map(|reference| format!("{reference}:pnpm-lock.yaml"))
+                    .unwrap_or_else(|| "the initial worktree lockfile".into());
+                return Err(format!(
+                    "{} changed on disk (differs from {source}); use --output FILE instead of --write to avoid overwriting worktree changes",
+                    default_target.display()
+                )
+                .into());
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
         }
         write_atomic(default_target, yaml.as_bytes())?;
         ui.verbose(format!("updated {}", default_target.display()));

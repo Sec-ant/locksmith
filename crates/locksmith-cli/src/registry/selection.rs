@@ -83,14 +83,27 @@ impl Registry {
         if self.min_age == 0 || self.age_exclusions.matches(&doc.name, version)? {
             return Ok(true);
         }
-        let Some(date) = doc.time.get(version).and_then(Value::as_str) else {
-            if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == true {
-                return Ok(true);
+        let published_secs = match doc.time.get(version) {
+            Some(Value::String(date)) => date.parse::<Timestamp>()?.as_second(),
+            Some(Value::Number(num)) => {
+                let raw = num
+                    .as_i64()
+                    .ok_or_else(|| format!("invalid publish time for {}@{version}", doc.name))?;
+                if !(-999_999_999_999..=999_999_999_999).contains(&raw) {
+                    raw / 1000
+                } else {
+                    raw
+                }
             }
-            return Err(format!("missing publish time for {}@{version}", doc.name).into());
+            _ => {
+                if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == true {
+                    return Ok(true);
+                }
+                return Err(format!("missing publish time for {}@{version}", doc.name).into());
+            }
         };
         let seconds = i64::try_from(self.min_age.saturating_mul(60)).unwrap_or(i64::MAX);
-        Ok(date.parse::<Timestamp>()?.as_second() <= self.now.saturating_sub(seconds))
+        Ok(published_secs <= self.now.saturating_sub(seconds))
     }
 
     pub(super) fn select<'p>(
@@ -116,11 +129,13 @@ impl Registry {
             let tag = if range.is_some() { "latest" } else { specifier };
             if !lowest
                 && let Some(version) = doc.tags.get(tag)
-                && doc.versions.contains_key(version)
-                && (specifier == "*"
-                    || range
-                        .as_ref()
-                        .is_none_or(|r| version.parse::<Version>().is_ok_and(|v| v.satisfies(r))))
+                && let Some(manifest) = doc.versions.get(version)
+                && range.as_ref().is_none_or(|r| {
+                    version
+                        .parse::<Version>()
+                        .is_ok_and(|v| specifier == "*" || v.satisfies(r))
+                })
+                && (range.is_none() || !deprecated(manifest)?)
                 && eligible(version)?
             {
                 return Ok(Some(version));

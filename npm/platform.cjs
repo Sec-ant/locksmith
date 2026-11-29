@@ -9,7 +9,7 @@ function platformDirectory() {
   const { platform, arch } = process;
   let suffix = '';
   if (platform === 'linux') {
-    suffix = process.report.getReport().header.glibcVersionRuntime ? '-gnu' : '-musl';
+    suffix = process.report?.getReport?.()?.header?.glibcVersionRuntime ? '-gnu' : '-musl';
   } else if (platform === 'win32') {
     suffix = '-msvc';
   }

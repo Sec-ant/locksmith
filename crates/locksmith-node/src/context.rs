@@ -15,6 +15,45 @@ pub(super) fn decode<T: DeserializeOwned>(raw: Value) -> Result<T> {
     serde_json::from_value(raw).map_err(|error| LockfileError::InvalidDocument(error.to_string()))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Validate {
+    #[serde(default)]
+    pub no_orphans: bool,
+    #[serde(default)]
+    pub canonical: bool,
+    #[serde(default)]
+    pub pnpm_major: Option<u64>,
+}
+
+impl From<Validate> for locksmith::ValidateOptions {
+    fn from(value: Validate) -> Self {
+        Self {
+            no_orphans: value.no_orphans,
+            canonical: value.canonical,
+            pnpm_major: value.pnpm_major,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Format {
+    #[serde(default)]
+    pub canonical: bool,
+    #[serde(default)]
+    pub pnpm_major: Option<u64>,
+}
+
+impl From<Format> for locksmith::FormatOptions {
+    fn from(value: Format) -> Self {
+        Self {
+            canonical: value.canonical,
+            pnpm_major: value.pnpm_major,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Request {
@@ -76,15 +115,8 @@ fn registry(entries: Vec<Evidence>) -> Result<Option<RegistryMetadata>> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Target {
-    Ours,
-    Theirs,
-}
-
-#[derive(Deserialize)]
 pub(super) struct Merge {
-    target: Target,
+    target: String,
     manifests: Manifests,
     configurations: [Value; 3],
     configuration: Value,
@@ -100,27 +132,26 @@ impl Merge {
         base: locksmith::MergeInput<'_>,
         ours: locksmith::MergeInput<'_>,
         theirs: locksmith::MergeInput<'_>,
-    ) -> Result<Lockfile> {
+    ) -> Result<(Lockfile, Option<u64>)> {
         let root = self.manifests.get(".");
-        let target = match self.target {
-            Target::Ours => locksmith::MergeTarget::Ours,
-            Target::Theirs => locksmith::MergeTarget::Theirs,
-        };
+        let target = locksmith::MergeTarget::parse(&self.target)?;
         let (branches, config, merge) = target.workspace_configurations(
             root,
             [base, ours, theirs],
             self.configurations.each_ref(),
             &self.configuration,
         )?;
+        let pnpm_major = config.pnpm_version.as_ref().map(|v| v.major());
         let registry = registry(self.registry)?;
-        merge.merge(&locksmith::MergeContext {
+        let lock = merge.merge(&locksmith::MergeContext {
             target,
             manifests: &self.manifests,
             configurations: branches.each_ref(),
             configuration: &config,
             patches: &self.patches,
             registry: registry.as_ref(),
-        })
+        })?;
+        Ok((lock, pnpm_major))
     }
 }
 
@@ -141,6 +172,10 @@ pub(super) struct Converge {
     patches: Patches,
     #[serde(default)]
     registry: Vec<Evidence>,
+    #[serde(default)]
+    no_orphans: bool,
+    #[serde(default)]
+    pub canonical: bool,
 }
 
 impl Converge {
@@ -149,7 +184,7 @@ impl Converge {
         baseline: &Lockfile,
         candidate: &Lockfile,
         changes: &[Change],
-    ) -> Result<Lockfile> {
+    ) -> Result<(Lockfile, Option<u64>)> {
         let root = changes.iter().find(|c| c.importer == ".");
         let baseline_version = baseline.recorded_pnpm_version();
         let candidate_version = candidate.recorded_pnpm_version();
@@ -180,7 +215,7 @@ impl Converge {
                 WorkspaceConfig::from_pnpm_context(
                     raw,
                     root.and_then(|c| c.after.as_ref()),
-                    candidate_version,
+                    candidate_version.clone(),
                 )
             })
             .transpose()?;
@@ -193,7 +228,18 @@ impl Converge {
                 after: c.after.as_ref(),
             })
             .collect();
-        locksmith::converge(
+        let pnpm_major = after
+            .as_ref()
+            .and_then(|cfg| cfg.pnpm_version.as_ref())
+            .map(|v| v.major())
+            .or_else(|| {
+                root.and_then(|c| c.after.as_ref())
+                    .and_then(|manifest| {
+                        WorkspaceConfig::project_pnpm_version(manifest, candidate_version)
+                    })
+                    .map(|v| v.major())
+            });
+        let lock = locksmith::converge(
             baseline,
             candidate,
             &changes,
@@ -202,9 +248,11 @@ impl Converge {
                 configuration: after.as_ref(),
                 patches: Some(&self.patches),
                 registry: registry.as_ref(),
+                no_orphans: self.no_orphans,
                 ..Default::default()
             },
-        )
+        )?;
+        Ok((lock, pnpm_major))
     }
 }
 
@@ -215,6 +263,7 @@ struct Parent {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Repair {
     manifests: Manifests,
     configuration: Value,
@@ -224,10 +273,14 @@ pub(super) struct Repair {
     registry: Vec<Evidence>,
     #[serde(default)]
     patches: Patches,
+    #[serde(default)]
+    no_orphans: bool,
+    #[serde(default)]
+    pub canonical: bool,
 }
 
 impl Repair {
-    pub(super) fn apply(self, yaml: &str) -> Result<Lockfile> {
+    pub(super) fn apply(self, yaml: &str) -> Result<(Lockfile, Option<u64>)> {
         let root = self.manifests.get(".");
         let parents = self
             .parents
@@ -244,20 +297,24 @@ impl Repair {
             .collect::<Result<Vec<_>>>()?;
         let parents: Vec<_> = parents.iter().map(|(lock, cfg)| (lock, cfg)).collect();
         let registry = registry(self.registry)?;
-        locksmith::repair(
+        let configuration = WorkspaceConfig::from_pnpm_context(
+            &self.configuration,
+            root,
+            locksmith::RepairInput::recorded_pnpm_version(yaml),
+        )?;
+        let pnpm_major = configuration.pnpm_version.as_ref().map(|v| v.major());
+        let lock = locksmith::repair(
             yaml,
             &locksmith::RepairContext {
                 manifests: &self.manifests,
-                configuration: &WorkspaceConfig::from_pnpm_context(
-                    &self.configuration,
-                    root,
-                    locksmith::RepairInput::recorded_pnpm_version(yaml),
-                )?,
+                configuration: &configuration,
                 patches: &self.patches,
                 parents: &parents,
                 registry: registry.as_ref(),
+                no_orphans: self.no_orphans,
             },
-        )
+        )?;
+        Ok((lock, pnpm_major))
     }
 }
 
@@ -281,7 +338,7 @@ impl PeerOptions {
     }
 
     pub(super) fn peers(self, lock: &Lockfile) -> Result<Vec<Value>> {
-        lock.validate()?;
+        lock.validate(locksmith::ValidateOptions::default())?;
         let rules = self.rules(lock)?;
         Ok(super::diagnostic::peers(locksmith::inspect_peers(
             lock,

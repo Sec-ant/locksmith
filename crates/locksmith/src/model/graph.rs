@@ -518,6 +518,7 @@ pub(crate) fn validate_with_unresolved_snapshots(
     // not need a reachability walk or a per-edge diagnostic allocation on success.
     for (key, snapshot) in section(document, "snapshots").into_iter().flatten() {
         check_snapshot(document, kind, key, &patches, &mut issues);
+        schema::check_snapshot_transitive_peers(kind, key, snapshot, &mut issues);
         if !unresolved.contains(key) {
             check_references(document, snapshot, kind, "snapshots", key, &mut issues);
         }
@@ -564,21 +565,112 @@ fn check_references(
     }
 }
 
+/// Non-failing reachability walk from all `importers` keys for orphan checks.
+pub(crate) fn reachable(document: &Value) -> DependencyClosure {
+    let mut reached = DependencyClosure::default();
+    let importer_records = document.get("importers");
+    let roots = keys(document, "importers");
+    let mut importers: VecDeque<_> = roots.iter().cloned().collect();
+    let mut queued_importers = roots.clone();
+    let links = LinkedProjects::new(importer_records);
+    let snapshots = section(document, "snapshots");
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<(&str, &Value)> = Vec::new();
+    let mut named = String::new();
+    let mut ignored_issues = Vec::new();
+    loop {
+        let importer_id = importers.pop_front();
+        let (source, key, record, include_dev, link_base) = if let Some(key) = &importer_id {
+            reached.importers.insert(key.clone());
+            let Some(record) = importer_records.and_then(|map| map.get(key)) else {
+                continue;
+            };
+            (
+                "importers",
+                key.as_str(),
+                record,
+                roots.contains(key),
+                key.as_str(),
+            )
+        } else if let Some((key, snapshot)) = pending.pop() {
+            reached.packages.insert(pin::package_key(key).to_owned());
+            ("snapshots", key, snapshot, false, ".")
+        } else {
+            break;
+        };
+        for (_, name, reference) in references(
+            record,
+            DocumentKind::Project,
+            source,
+            key,
+            include_dev,
+            &mut ignored_issues,
+        ) {
+            if let Some(target) = reference.strip_prefix("link:") {
+                let target = links.resolve(link_base, target);
+                if importer_records.and_then(|map| map.get(&target)).is_some()
+                    && queued_importers.insert(target.clone())
+                {
+                    importers.push_back(target);
+                }
+            } else {
+                named.clear();
+                named.push_str(name);
+                named.push('@');
+                named.push_str(reference);
+                if let Some((snap_key, snap_record)) = snapshots.and_then(|entries| {
+                    entries
+                        .get_key_value(&named)
+                        .or_else(|| entries.get_key_value(reference))
+                }) && visited.insert(snap_key)
+                {
+                    pending.push((snap_key, snap_record));
+                }
+            }
+        }
+    }
+    reached.snapshots = visited.into_iter().map(str::to_owned).collect();
+    reached
+}
+
+pub(crate) fn orphan_issues(document: &Value, kind: DocumentKind) -> Vec<ValidationIssue> {
+    let reached = reachable(document);
+    let mut issues = Vec::new();
+    for key in section(document, "snapshots")
+        .into_iter()
+        .flat_map(|m| m.keys())
+    {
+        if !reached.snapshots.contains(key) {
+            issues.push(issue(kind, &["snapshots", key], "unreachable snapshot"));
+        }
+    }
+    for key in section(document, "packages")
+        .into_iter()
+        .flat_map(|m| m.keys())
+    {
+        if !reached.packages.contains(key) {
+            issues.push(issue(kind, &["packages", key], "unreachable package"));
+        }
+    }
+    issues
+}
+
 /// Shared completion policy for convergence and merges.
 /// Only reachable graph conflicts survive pruning; other conflicts remain atomic.
 pub(crate) fn complete(
     document: &mut Value,
     kind: DocumentKind,
-    baseline: Option<(&Value, Option<&crate::WorkspaceConfig>)>,
+    baseline: Option<&Value>,
+    config: Option<&crate::WorkspaceConfig>,
     conflicts: &mut Vec<crate::Conflict>,
 ) -> Result<(), LockfileError> {
     if conflicts.iter().all(|conflict| {
         conflict.path.len() == 2 && ["packages", "snapshots"].contains(&conflict.path[0].as_str())
     }) {
-        if let Some((baseline, config)) = baseline {
+        if let Some(baseline) = baseline {
             prune_scoped(document, kind, baseline, config)?;
         } else {
-            prune(document, kind)?;
+            prune(document, kind, config)?;
         }
         conflicts.retain(|conflict| {
             document
@@ -590,9 +682,32 @@ pub(crate) fn complete(
     Ok(())
 }
 
-pub(crate) fn prune(document: &mut Value, kind: DocumentKind) -> Result<(), LockfileError> {
+pub(crate) fn prune(
+    document: &mut Value,
+    kind: DocumentKind,
+    config: Option<&crate::WorkspaceConfig>,
+) -> Result<(), LockfileError> {
     let reached = closure(document, kind, &keys(document, "importers"))?;
-    retain(document, kind, reached, None)
+    retain(document, kind, reached, config)
+}
+
+/// Prune all unreachable `snapshots` and `packages` from `importers`, refreshing
+/// optional flags on `Project` documents. Returns whether any record was removed.
+pub(crate) fn prune_orphans(
+    document: &mut Value,
+    kind: DocumentKind,
+    config: Option<&crate::WorkspaceConfig>,
+) -> Result<bool, LockfileError> {
+    let reached = closure(document, kind, &keys(document, "importers"))?;
+    let has_orphans = section(document, "snapshots")
+        .is_some_and(|map| map.keys().any(|k| !reached.snapshots.contains(k)))
+        || section(document, "packages")
+            .is_some_and(|map| map.keys().any(|k| !reached.packages.contains(k)));
+    if kind == DocumentKind::Project {
+        refresh_optional_in(document, Some(&reached.snapshots))?;
+    }
+    retain(document, kind, reached, config)?;
+    Ok(has_orphans)
 }
 
 /// A parent's optional flags remain valid while its roots and snapshot edges are intact.

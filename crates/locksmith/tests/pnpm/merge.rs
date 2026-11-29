@@ -52,7 +52,7 @@ fn independent_changes_match_pnpm_conflict_repair_and_frozen_install() {
     let theirs = Lockfile::parse(THEIRS).unwrap();
     let start = Instant::now();
     let result = locksmith::merge(&base, &ours, &theirs, None).unwrap();
-    let rendered = result.to_yaml().unwrap();
+    let rendered = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
     let merge_time = start.elapsed();
     let native = root.path().join("native");
     let pnpm = root.path().join("pnpm");
@@ -69,7 +69,9 @@ fn independent_changes_match_pnpm_conflict_repair_and_frozen_install() {
     );
     let repaired =
         Lockfile::parse(&fs::read_to_string(pnpm.join("pnpm-lock.yaml")).unwrap()).unwrap();
-    repaired.validate().unwrap();
+    repaired
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     for section in ["importers", "packages", "snapshots"] {
         assert_eq!(
             result.project().unwrap()[section],
@@ -196,7 +198,11 @@ fn duplicate_snapshots_converge_to_the_installed_peer_graph() {
             "{section}"
         );
     }
-    fs::write(dir.join("pnpm-lock.yaml"), result.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let parent = fs::canonicalize(dir.join("node_modules/is-number")).unwrap();
     let dom = fs::canonicalize(parent.parent().unwrap().join("react-dom")).unwrap();

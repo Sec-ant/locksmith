@@ -760,7 +760,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|value| value.as_str().expect("peer name"))
+            .filter_map(Value::as_str)
             .collect();
         transitive.extend(
             self.required

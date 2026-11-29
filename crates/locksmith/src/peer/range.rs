@@ -13,7 +13,6 @@ pub enum PeerVersionMatching {
     #[default]
     Semver,
     /// Yarn-compatible peer comparison used by the pnpm 10 resolver.
-    #[serde(rename = "pnpm10")]
     Pnpm10,
     /// pnpm 9 applies configured exceptions to displayed warnings only.
     Pnpm9,

@@ -9,7 +9,6 @@ use std::{
 };
 
 use locksmith::MergeContext;
-use tempfile::NamedTempFile;
 
 use crate::{
     ExitStatus, Result,
@@ -154,7 +153,13 @@ pub fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
             return Err("failed to write merge.locksmith.name to git config".into());
         }
         let driver_status = Command::new("git")
-            .args(["config", scope_flag, "merge.locksmith.driver", &driver_cmd])
+            .args([
+                "config",
+                scope_flag,
+                "--",
+                "merge.locksmith.driver",
+                &driver_cmd,
+            ])
             .status()?;
         if !driver_status.success() {
             return Err("failed to write merge.locksmith.driver to git config".into());
@@ -198,11 +203,6 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
         }
         Err(reason) => {
             ui.print_error(&*reason);
-            let dir = destination
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let temp = NamedTempFile::new_in(dir)?;
             let [base, ours, theirs] = files;
             let result = Command::new("git")
                 .args([
@@ -217,7 +217,6 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
                     "--",
                 ])
                 .args([ours, base, theirs])
-                .stdout(temp.reopen()?)
                 .output()?;
             let message = match result.status.code() {
                 Some(0) => {
@@ -232,7 +231,7 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
                     .into());
                 }
             };
-            temp.persist(destination).map_err(|e| e.error)?;
+            write_atomic(destination, &result.stdout)?;
             ui.hint(format!("{path}: {message}"));
             Err(Box::new(ExitStatus(1)))
         }
@@ -328,5 +327,5 @@ fn resolve(
         credentials: credentials.as_deref(),
     });
     let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
-    Ok(result.to_yaml()?)
+    Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }

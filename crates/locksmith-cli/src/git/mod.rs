@@ -74,9 +74,19 @@ fn replay_commit() -> Result<String> {
     let dir = std::path::Path::new(dir.trim_end());
     let saved = if dir.join("rebase-merge").is_dir() {
         let done = std::fs::read_to_string(dir.join("rebase-merge/done"))?;
-        let mut fields = done.lines().last().unwrap_or_default().split_whitespace();
+        let mut fields = done
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .unwrap_or_default()
+            .split_whitespace();
         match fields.next() {
-            Some("pick" | "p" | "edit" | "e" | "reword" | "r") => fields.next(),
+            Some("pick" | "p" | "edit" | "e" | "reword" | "r" | "squash" | "s") => fields.next(),
+            Some("fixup" | "f") => match fields.next() {
+                Some("-C" | "-c") => fields.next(),
+                other => other,
+            },
             _ => None,
         }
         .ok_or("cannot identify the commit in this rebase step")?
@@ -297,10 +307,12 @@ pub fn stream_paths(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut paths = BufReader::new(child.stdout.take().expect("piped Git stdout"));
+    let stdout = child.stdout.take().expect("piped Git stdout");
     std::thread::scope(|scope| {
-        // Drain stderr while the caller consumes stdout.
+        // Drain stderr while the caller consumes stdout; keep BufReader inside the
+        // scope so an unwinding panic drops stdout before joining the child thread.
         let child = scope.spawn(move || child.wait_with_output());
+        let mut paths = BufReader::new(stdout);
         let visited = visit(&mut paths);
         if visited.is_err() {
             // Keep Git's exit status meaningful if the caller stops reading early.
@@ -308,10 +320,11 @@ pub fn stream_paths(
         }
         drop(paths);
         let output = child.join().expect("Git output reader panicked")?;
+        visited?;
         if !output.status.success() {
             return Err(failure(&output).into());
         }
-        visited
+        Ok(())
     })
 }
 
@@ -441,6 +454,7 @@ pub struct Blobs {
     child: Child,
     input: Option<ChildStdin>,
     output: Option<BufReader<ChildStdout>>,
+    poisoned: bool,
 }
 impl Blobs {
     pub fn open(
@@ -459,6 +473,7 @@ impl Blobs {
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()?;
         let input = Some(child.stdin.take().expect("piped git stdin"));
         let output = Some(BufReader::new(
@@ -473,6 +488,7 @@ impl Blobs {
             child,
             input,
             output,
+            poisoned: false,
         })
     }
 
@@ -483,12 +499,23 @@ impl Blobs {
     }
 
     fn bytes(&mut self, object: &str) -> Result<Option<Vec<u8>>> {
+        if self.poisoned {
+            return Err("git cat-file stream is no longer synchronized".into());
+        }
+        if object.contains(['\n', '\r']) {
+            return Err(format!("invalid git object name: {object:?}").into());
+        }
         let input = self.input.as_mut().expect("cat-file stdin open");
-        writeln!(input, "{object}")?;
-        input.flush()?;
+        if let Err(err) = writeln!(input, "{object}").and_then(|()| input.flush()) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         let output = self.output.as_mut().expect("cat-file stdout open");
         let mut header = String::new();
-        output.read_line(&mut header)?;
+        if let Err(err) = output.read_line(&mut header) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         if header.trim_end() == format!("{object} missing") {
             return Ok(None);
         }
@@ -497,9 +524,11 @@ impl Blobs {
         let kind = fields.next();
         let length = fields.next().and_then(|s| s.parse::<usize>().ok());
         if !object_id.is_some_and(oid) || kind.is_none() {
+            self.poisoned = true;
             return Err(format!("expected a Git blob at {object}").into());
         }
         let Some(length) = length else {
+            self.poisoned = true;
             return Err("missing git blob length".into());
         };
         if kind != Some("blob") {
@@ -508,16 +537,26 @@ impl Blobs {
             let mut scratch = [0u8; 4096];
             while remaining > 0 {
                 let chunk = remaining.min(scratch.len());
-                output.read_exact(&mut scratch[..chunk])?;
+                if let Err(err) = output.read_exact(&mut scratch[..chunk]) {
+                    self.poisoned = true;
+                    return Err(err.into());
+                }
                 remaining -= chunk;
             }
             return Err(format!("expected a Git blob at {object}").into());
         }
         let mut bytes = vec![0; length];
-        output.read_exact(&mut bytes)?;
+        if let Err(err) = output.read_exact(&mut bytes) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         let mut delimiter = [0];
-        output.read_exact(&mut delimiter)?;
+        if let Err(err) = output.read_exact(&mut delimiter) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         if delimiter[0] != b'\n' {
+            self.poisoned = true;
             return Err("invalid git cat-file response".into());
         }
         Ok(Some(bytes))
@@ -527,6 +566,11 @@ impl Drop for Blobs {
     fn drop(&mut self) {
         drop(self.input.take());
         drop(self.output.take());
+        if self.poisoned {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            return;
+        }
         if self.child.wait().is_err() {
             let _ = self.child.kill();
             let _ = self.child.wait();

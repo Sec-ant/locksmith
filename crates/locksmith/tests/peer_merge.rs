@@ -39,10 +39,12 @@ fn independent_peer_updates_compose_and_installable_edges_are_preserved() {
         let expected = fixture(2, 2, nested);
         for (ours, theirs) in [(&ours, &theirs), (&theirs, &ours)] {
             let result = merge(&base, ours, theirs, None).unwrap();
-            result.validate().unwrap();
+            result
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             assert_eq!(result.project(), expected.project());
             assert_eq!(
-                Lockfile::parse(&result.to_yaml().unwrap())
+                Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
                     .unwrap()
                     .project(),
                 expected.project()
@@ -100,7 +102,9 @@ fn flattened_peer_upgrades_restore_each_consumers_nested_provider_context() {
     let theirs = make(2, 1);
     for (ours, theirs) in [(&ours, &theirs), (&theirs, &ours)] {
         let output = merge(&base, ours, theirs, None).unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         for (consumer, x) in [("left", 1), ("right", 2)] {
             assert_eq!(
                 output.project().unwrap()["snapshots"][format!("{consumer}@2.0.0(provider@2.0.0)")]
@@ -126,7 +130,9 @@ fn combining_peer_contexts_reports_ranges_without_deciding_acceptance() {
         None,
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let issues = locksmith::inspect_peers(&output, &locksmith::PeerRules::default(), None);
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].peer, "a");
@@ -181,7 +187,9 @@ fn unchanged_peer_policy_exceptions_survive_independent_dependency_updates() {
     let theirs = make(1, 2);
     for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
         let output = merge(&base, o, t, None).unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         assert_eq!(output.project(), make(2, 2).project());
     }
 }
@@ -218,7 +226,9 @@ fn release_upgrade_rebinds_peers_without_copying_old_release_dependencies() {
     let base = normalize(base.project().unwrap().clone());
     for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
         let merged = merge(&base, o, t, None).unwrap();
-        merged.validate().unwrap();
+        merged
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         assert_eq!(
             merged.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
             "2.0.0(a@1.0.0)(b@2.0.0)"
@@ -295,7 +305,9 @@ fn composing_a_peer_context_does_not_rebind_an_unrelated_consumer() {
         result.project().unwrap()["snapshots"]["lib@1.0.0(a@1.0.0)(b@1.0.0)"],
         base.project().unwrap()["snapshots"]["lib@1.0.0(a@1.0.0)(b@1.0.0)"]
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -330,7 +342,9 @@ fn hashed_transitive_peer_contexts_are_recovered_and_verified() {
         let theirs = make(1, 2, hashes[2]);
         for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
             let output = merge(&base, o, t, None).unwrap();
-            output.validate().unwrap();
+            output
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             assert_eq!(output.project(), make(2, 2, hashes[3]).project());
         }
         let invalid = make(1, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -381,7 +395,9 @@ fn peer_identities_sort_complete_names_and_ignore_descendant_local_providers() {
         let theirs = make(1, 2);
         for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
             let output = merge(&base, o, t, None).unwrap();
-            output.validate().unwrap();
+            output
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             assert_eq!(output.project(), make(2, 2).project());
         }
     }
@@ -430,7 +446,9 @@ fn transitive_aliases_use_declared_names_through_multiple_wrappers() {
             .unwrap()
         };
         let output = merge(&make(1, 1), &make(2, 1), &make(1, 2), None).unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         assert_eq!(output.project(), make(2, 2).project());
     }
 }

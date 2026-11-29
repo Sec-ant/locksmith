@@ -8,12 +8,36 @@ use crate::{
     model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source,
 };
 
+/// Validation options for [`Lockfile::validate`] and [`Lockfile::validate_workspace`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ValidateOptions {
+    /// Fail if any `snapshots` or `packages` records are unreachable from `importers`.
+    pub no_orphans: bool,
+    /// Fail if key ordering or YAML formatting diverges from pnpm 9–12 canonical output
+    /// (preserving `overrides` internal key order).
+    pub canonical: bool,
+    /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
+    /// key order; `None` uses the workspace/bootstrap version or defaults to pnpm 10–12).
+    pub pnpm_major: Option<u64>,
+}
+
+/// Output formatting options for [`Lockfile::to_yaml`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FormatOptions {
+    /// Render in pnpm 9–12 canonical key order and YAML formatting
+    /// (preserving `overrides` internal key order).
+    pub canonical: bool,
+    /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
+    /// key order; `None` defaults to pnpm 10–12 unless recorded in the bootstrap).
+    pub pnpm_major: Option<u64>,
+}
+
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
 #[derive(Debug, Clone)]
 pub struct Lockfile {
-    pub(crate) documents: BTreeMap<DocumentKind, Arc<Value>>,
-    pub(crate) sources: Vec<Arc<Source>>,
-    pub(crate) preserve_baseline: bool,
+    documents: BTreeMap<DocumentKind, Arc<Value>>,
+    sources: Vec<Arc<Source>>,
+    preserve_baseline: bool,
 }
 
 /// Parse an owned YAML document, reusing its text buffer for source blocks.
@@ -193,17 +217,17 @@ impl Lockfile {
     ///
     /// # Examples
     /// ```
-    /// use locksmith::Lockfile;
+    /// use locksmith::{Lockfile, ValidateOptions};
     ///
     /// let lock = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n")?;
-    /// lock.validate()?;
+    /// lock.validate(ValidateOptions::default())?;
     /// # Ok::<(), locksmith::LockfileError>(())
     /// ```
     ///
     /// # Errors
     /// Returns [`LockfileError::InvalidGraph`] with the paths of invalid records or references.
-    pub fn validate(&self) -> Result<(), LockfileError> {
-        self.validate_with_config(None)
+    pub fn validate(&self, options: ValidateOptions) -> Result<(), LockfileError> {
+        self.validate_with_options(None, options)
     }
 
     /// Check the graph and compare its importers against the complete set of
@@ -223,9 +247,10 @@ impl Lockfile {
         external_members: &BTreeSet<String>,
         config: &crate::WorkspaceConfig,
         patches: &BTreeMap<String, String>,
+        options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<(), LockfileError> {
-        self.validate_with_config(Some(config))?;
+        self.validate_with_options(Some(config), options)?;
         let document = self
             .project()
             .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
@@ -363,27 +388,135 @@ impl Lockfile {
         &self,
         config: Option<&crate::WorkspaceConfig>,
     ) -> Result<(), LockfileError> {
+        self.validate_with_options(config, ValidateOptions::default())
+    }
+
+    fn validate_with_options(
+        &self,
+        config: Option<&crate::WorkspaceConfig>,
+        options: ValidateOptions,
+    ) -> Result<(), LockfileError> {
         let mut issues = Vec::new();
         for (&kind, document) in &self.documents {
             issues.extend(graph::validate_with_config(document, kind, config));
+            if options.no_orphans {
+                issues.extend(graph::orphan_issues(document, kind));
+            }
+        }
+        if options.canonical {
+            let pnpm_major = options
+                .pnpm_major
+                .or_else(|| config.and_then(|cfg| cfg.pnpm_version.as_ref().map(|v| v.major())))
+                .or_else(|| self.recorded_pnpm_version().map(|v| v.major()));
+            let pnpm9 = pnpm_major == Some(9);
+            let mut order_issues = Vec::new();
+            for (&kind, document) in &self.documents {
+                order_issues.extend(crate::yaml::format::validate_order(document, kind, pnpm9));
+            }
+            let has_order_issues = !order_issues.is_empty();
+            let order_kinds: BTreeSet<_> = order_issues.iter().map(|i| i.document).collect();
+            issues.extend(order_issues);
+            let current = self.to_yaml(FormatOptions::default())?;
+            let canonical = self.to_yaml(FormatOptions {
+                canonical: true,
+                pnpm_major,
+            })?;
+            if current != canonical {
+                let current_ranges = crate::yaml::source::document_ranges(&current);
+                let canonical_ranges = crate::yaml::source::document_ranges(&canonical);
+                let mut attributed = false;
+                if current_ranges.len() == self.documents.len()
+                    && canonical_ranges.len() == self.documents.len()
+                {
+                    for ((&kind, _), (cur_r, can_r)) in self
+                        .documents
+                        .iter()
+                        .zip(current_ranges.iter().zip(canonical_ranges.iter()))
+                    {
+                        let cur_doc = &current[cur_r.clone()];
+                        let can_doc = &canonical[can_r.clone()];
+                        if cur_doc != can_doc {
+                            if cur_doc.replace("\r\n", "\n") == can_doc {
+                                issues.push(crate::model::error::issue(
+                                    kind,
+                                    &[],
+                                    "non-canonical line endings (expected LF)",
+                                ));
+                                attributed = true;
+                            } else if !order_kinds.contains(&kind) {
+                                issues.push(crate::model::error::issue(
+                                    kind,
+                                    &[],
+                                    "YAML formatting is not canonical",
+                                ));
+                                attributed = true;
+                            }
+                        }
+                    }
+                }
+                if !attributed {
+                    let first_kind = *self
+                        .documents
+                        .keys()
+                        .next()
+                        .unwrap_or(&DocumentKind::Project);
+                    if current.replace("\r\n", "\n") == canonical {
+                        issues.push(crate::model::error::issue(
+                            first_kind,
+                            &[],
+                            "non-canonical line endings (expected LF)",
+                        ));
+                    } else if !has_order_issues {
+                        issues.push(crate::model::error::issue(
+                            first_kind,
+                            &[],
+                            "YAML formatting is not canonical",
+                        ));
+                    }
+                }
+            }
         }
         if issues.is_empty() {
             Ok(())
         } else {
+            issues.sort_by(|a, b| {
+                a.document
+                    .cmp(&b.document)
+                    .then_with(|| a.path.cmp(&b.path))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+            issues.dedup();
             Err(LockfileError::InvalidGraph(issues))
         }
     }
 
-    /// Render YAML, reusing unchanged pnpm sections and individual entry blocks.
+    /// Render YAML, reusing unchanged pnpm sections and individual entry blocks
+    /// by default, or emitting pnpm 9–12 canonical output when
+    /// [`FormatOptions::canonical`] is set.
     ///
-    /// An unchanged input is returned byte for byte, including CRLF and comments.
-    /// Rewritten sections use pnpm's sorted entry order. Non-block YAML is emitted
-    /// with the built-in YAML renderer. Output is verified with a streaming comparison
-    /// against the existing data, without building another document tree.
+    /// With default options, an unchanged input is returned byte for byte,
+    /// including CRLF and comments. Output is verified with a streaming
+    /// comparison against the existing data, without building another document tree.
     ///
     /// # Errors
     /// Serialization errors and discrepancies between emitted YAML and the intended graph are reported.
-    pub fn to_yaml(&self) -> Result<String, LockfileError> {
+    pub fn to_yaml(&self, options: FormatOptions) -> Result<String, LockfileError> {
+        if options.canonical {
+            let pnpm9 = options
+                .pnpm_major
+                .or_else(|| self.recorded_pnpm_version().map(|v| v.major()))
+                == Some(9);
+            let mut output = String::new();
+            for (&kind, document) in &self.documents {
+                if kind == DocumentKind::Environment || !output.is_empty() {
+                    output.push_str("---\n");
+                }
+                let start = output.len();
+                crate::yaml::format::render_document(document, &mut output, pnpm9);
+                crate::yaml::verify::verify(&output[start..], document)?;
+            }
+            return Ok(output);
+        }
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
@@ -433,6 +566,93 @@ impl Lockfile {
             crate::yaml::verify::verify(&output[start..], document)?;
         }
         Ok(output)
+    }
+
+    pub(crate) fn document_arc(&self, kind: DocumentKind) -> Option<Arc<Value>> {
+        self.documents.get(&kind).map(Arc::clone)
+    }
+
+    pub(crate) fn document_mut(&mut self, kind: DocumentKind) -> Option<&mut Value> {
+        self.documents.get_mut(&kind).map(Arc::make_mut)
+    }
+
+    pub(crate) fn documents_equal(&self, other: &Self) -> bool {
+        self.documents == other.documents
+    }
+
+    pub(crate) fn into_converged(mut self, donor: &Self) -> Self {
+        let documents = std::mem::take(&mut self.documents);
+        let mut result = Self::with_documents(documents, &[&self, donor]);
+        result.preserve_baseline = true;
+        result
+    }
+
+    pub(crate) fn set_preserve_baseline(&mut self, preserve: bool) {
+        self.preserve_baseline = preserve;
+    }
+
+    pub(crate) fn with_environment(&self, environment: Option<Arc<Value>>, donor: &Self) -> Self {
+        let mut documents = self.documents.clone();
+        match environment {
+            Some(env) => {
+                documents.insert(DocumentKind::Environment, env);
+            }
+            None => {
+                documents.remove(&DocumentKind::Environment);
+            }
+        }
+        Self::with_documents(documents, &[self, donor])
+    }
+
+    pub(crate) fn parse_with_alternatives(
+        text: &str,
+        max_alternatives: usize,
+        alternative: impl FnMut(DocumentKind, String, Vec<Value>),
+    ) -> Result<Self, LockfileError> {
+        let documents =
+            crate::yaml::source::parse_with_alternatives(text, max_alternatives, alternative)?;
+        Ok(Self {
+            preserve_baseline: false,
+            documents,
+            sources: Vec::new(),
+        })
+    }
+
+    pub(crate) fn first_document_slice(text: &str) -> Option<&str> {
+        let text = text.trim_start_matches('\u{feff}');
+        let ranges = crate::yaml::source::document_ranges(text);
+        ranges.first().map(|range| &text[range.clone()])
+    }
+
+    pub(crate) fn render_verified_documents(
+        &self,
+    ) -> Result<BTreeMap<DocumentKind, String>, LockfileError> {
+        let mut rendered = BTreeMap::new();
+        for (&kind, document) in &self.documents {
+            let mut text = String::new();
+            crate::yaml::source::render(kind, document, &self.sources, false, &mut text);
+            crate::yaml::verify::verify(&text, document)?;
+            rendered.insert(kind, text);
+        }
+        Ok(rendered)
+    }
+
+    pub(crate) fn matches_rendered_documents(
+        &self,
+        reference: &BTreeMap<DocumentKind, String>,
+    ) -> bool {
+        self.documents.len() == reference.len()
+            && self.documents.iter().all(|(kind, document)| {
+                reference
+                    .get(kind)
+                    .is_some_and(|text| crate::yaml::verify::verify(text, document).is_ok())
+            })
+    }
+
+    pub(crate) fn set_snapshot_alternative(&mut self, kind: DocumentKind, key: &str, value: Value) {
+        let document = Arc::get_mut(self.documents.get_mut(&kind).expect("candidate document"))
+            .expect("recovery owns candidate documents");
+        document["snapshots"][key] = value;
     }
 
     pub(crate) fn converged_project(&self, project: Value, candidate: &Self) -> Self {
@@ -552,5 +772,42 @@ snapshots:
             lock.edit_project(&after),
             Err(LockfileError::InvalidDocument(_))
         ));
+    }
+
+    #[test]
+    fn repair_no_orphans_emptying_block_sections_with_flow_entries_succeeds() {
+        let orphan_yaml = "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n  orphan@1.0.0: {resolution: {integrity: sha512-orphan}}\nsnapshots:\n  orphan@1.0.0: {}\n";
+        let mut manifests = BTreeMap::new();
+        manifests.insert(".".into(), json!({}));
+        let config = WorkspaceConfig::default();
+        let patches = BTreeMap::new();
+        let repaired = crate::repair(
+            orphan_yaml,
+            &crate::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        let canonical = repaired
+            .to_yaml(FormatOptions {
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let parsed = Lockfile::parse(&canonical).unwrap();
+        parsed
+            .validate(ValidateOptions {
+                no_orphans: true,
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(parsed.project().unwrap()["packages"], json!({}));
+        assert_eq!(parsed.project().unwrap()["snapshots"], json!({}));
     }
 }

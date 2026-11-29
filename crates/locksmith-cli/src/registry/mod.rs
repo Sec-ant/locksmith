@@ -2,12 +2,24 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{BufReader, ErrorKind},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
+
+const MAX_PACKUMENT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TRANSIENT_RETRIES: usize = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 5;
+
+enum FetchError {
+    Permanent(String),
+    Transient {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+}
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jiff::Timestamp;
@@ -118,8 +130,13 @@ fn extend(rc: &mut BTreeMap<String, String>, text: &str, accept: impl Fn(&str) -
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
             if accept(key) {
+                let normalized = if credential(key) {
+                    normalize_credential_key(key)
+                } else {
+                    key.to_owned()
+                };
                 rc.insert(
-                    key.to_owned(),
+                    normalized,
                     value.trim().trim_matches(['"', '\'']).to_owned(),
                 );
             }
@@ -131,6 +148,52 @@ fn credential(k: &str) -> bool {
     k.starts_with("//")
         && k.rsplit_once(':')
             .is_some_and(|(_, k)| matches!(k, "_authToken" | "_auth" | "_password" | "username"))
+}
+
+fn normalize_authority(
+    authority: &ureq::http::uri::Authority,
+    default_port: Option<u16>,
+) -> String {
+    let host = authority.host().to_ascii_lowercase();
+    match authority.port_u16() {
+        Some(port) if default_port != Some(port) => format!("{host}:{port}"),
+        _ => host,
+    }
+}
+
+pub(super) fn normalize_registry_root(url: &str) -> Result<String> {
+    let uri: Uri = url.parse().map_err(|_| "invalid registry URL in _auth")?;
+    let authority = uri.authority().ok_or("invalid registry URL in _auth")?;
+    let default_port = match uri.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => return Err("invalid registry URL in _auth".into()),
+    };
+    let host = normalize_authority(authority, default_port);
+    let path = uri.path().trim_end_matches('/');
+    Ok(format!("//{host}{path}/"))
+}
+
+fn normalize_credential_key(key: &str) -> String {
+    let Some(rest) = key.strip_prefix("//") else {
+        return key.to_owned();
+    };
+    let Some((before_field, field)) = rest.rsplit_once(':') else {
+        return key.to_owned();
+    };
+    let (target, suffix) = match before_field.rsplit_once(':') {
+        Some((prefix, org)) if org.starts_with('@') && !org.contains('/') => {
+            (prefix, format!(":{org}:{field}"))
+        }
+        _ => (before_field, format!(":{field}")),
+    };
+    let (authority_str, path) = target
+        .find('/')
+        .map_or((target, ""), |i| (&target[..i], &target[i..]));
+    let Ok(authority) = authority_str.parse::<ureq::http::uri::Authority>() else {
+        return key.to_owned();
+    };
+    format!("//{}{path}{suffix}", normalize_authority(&authority, None))
 }
 
 fn expand_env(value: &str) -> Result<String> {
@@ -429,20 +492,45 @@ impl RegistrySettings {
 
     fn auth(&self, url: &str, name: &str) -> Result<Option<String>> {
         let uri: Uri = url.parse()?;
-        let mut scope = format!(
-            "//{}{}",
-            uri.authority().ok_or("missing registry host")?,
-            uri.path()
-        );
-        while let Some(end) = scope.rfind('/') {
-            if end < 2 {
-                break;
-            }
-            scope.truncate(end + 1);
+        let authority = uri.authority().ok_or("missing registry host")?;
+        let host = authority.host().to_ascii_lowercase();
+        let is_loopback = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if uri.scheme_str() != Some("https") && !is_loopback {
+            // Never leak scheme-less //host/ credentials over plaintext HTTP to non-loopback hosts.
+            return Ok(None);
+        }
+        let default_port = match uri.scheme_str() {
+            Some("https") => Some(443),
+            Some("http") => Some(80),
+            _ => None,
+        };
+        let mut authorities = vec![normalize_authority(authority, default_port)];
+        if let Some(def) = default_port
+            && authority.port_u16().is_none_or(|port| port == def)
+        {
+            authorities.push(format!("{host}:{def}"));
+        }
+        let mut path = uri.path().to_owned();
+        while let Some(end) = path.rfind('/') {
+            path.truncate(end + 1);
+            let path_no_slash = path.trim_end_matches('/');
             let field = |key| {
-                name.split_once('/')
-                    .and_then(|(org, _)| self.rc.get(&format!("{scope}:{org}:{key}")))
-                    .or_else(|| self.rc.get(&format!("{scope}:{key}")))
+                authorities.iter().find_map(|auth| {
+                    let scope = format!("//{auth}{path}");
+                    let scope_no_slash = format!("//{auth}{path_no_slash}");
+                    name.split_once('/')
+                        .and_then(|(org, _)| {
+                            self.rc
+                                .get(&format!("{scope}:{org}:{key}"))
+                                .or_else(|| self.rc.get(&format!("{scope_no_slash}:{org}:{key}")))
+                        })
+                        .or_else(|| self.rc.get(&format!("{scope}:{key}")))
+                        .or_else(|| self.rc.get(&format!("{scope_no_slash}:{key}")))
+                })
             };
             if let Some(token) = field("_authToken") {
                 return Ok(Some(format!("Bearer {}", expand_env(token)?)));
@@ -456,7 +544,7 @@ impl RegistrySettings {
                 bytes.extend(STANDARD.decode(expand_env(pass)?)?);
                 return Ok(Some(format!("Basic {}", STANDARD.encode(bytes))));
             }
-            scope.pop();
+            path.pop();
         }
         Ok(None)
     }
@@ -527,9 +615,14 @@ impl Registry {
         let rc = &settings.rc;
         let mut builder = Agent::config_builder()
             .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(30)));
-        if let Some(path) =
-            env::var_os("NPM_CONFIG_CAFILE").or_else(|| rc.get("cafile").map(Into::into))
+        if let Some(path) = env::var_os("PNPM_CONFIG_CAFILE")
+            .or_else(|| env::var_os("pnpm_config_cafile"))
+            .or_else(|| env::var_os("NPM_CONFIG_CAFILE"))
+            .or_else(|| env::var_os("npm_config_cafile"))
+            .or_else(|| rc.get("cafile").map(Into::into))
         {
             let bytes = fs::read(path)?;
             let mut certs = Vec::new();
@@ -574,7 +667,12 @@ impl Registry {
         self.settings.registry(name)
     }
 
-    fn fetch_package(&self, agent: &Agent, name: &str, base: &str) -> Result<Packument> {
+    fn fetch_package_once(
+        &self,
+        agent: &Agent,
+        name: &str,
+        base: &str,
+    ) -> std::result::Result<Packument, FetchError> {
         let url = format!("{base}{}", name.replace('/', "%2f"));
         let mut request = agent.get(&url).header(
             "Accept",
@@ -584,27 +682,123 @@ impl Registry {
                 "application/vnd.npm.install-v1+json, application/json"
             },
         );
-        if let Some(auth) = self.settings.auth(&url, name)? {
+        if let Some(auth) = self
+            .settings
+            .auth(&url, name)
+            .map_err(|e| FetchError::Permanent(e.to_string()))?
+        {
             request = request.header("Authorization", &auth);
         }
-        let mut res = request
-            .call()
-            .map_err(|error| -> Box<dyn std::error::Error> {
-                if matches!(error, ureq::Error::StatusCode(429)) {
-                    error.into()
-                } else {
-                    format!("registry metadata for {name}: {error}").into()
-                }
-            })?;
-        if !res.status().is_success() {
-            return Err(format!("registry metadata for {name}: HTTP {}", res.status()).into());
+        let mut res = match request.call() {
+            Ok(res) => res,
+            Err(ureq::Error::Timeout(_)) => {
+                return Err(FetchError::Transient {
+                    message: format!("registry metadata for {name}: request timed out"),
+                    retry_after: None,
+                });
+            }
+            Err(error) => {
+                return Err(FetchError::Permanent(format!(
+                    "registry metadata for {name}: {error}"
+                )));
+            }
+        };
+        let status = res.status().as_u16();
+        if status == 429 || matches!(status, 500 | 502 | 503 | 504) {
+            let retry_after = res
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+            return Err(FetchError::Transient {
+                message: format!("registry metadata for {name}: HTTP {status}"),
+                retry_after,
+            });
         }
-        let doc: Packument = serde_json::from_reader(BufReader::new(res.body_mut().as_reader()))
-            .map_err(|e| format!("registry metadata for {name}: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(FetchError::Permanent(format!(
+                "registry metadata for {name}: HTTP {status}"
+            )));
+        }
+        let is_html_header = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+        let mut bytes = Vec::new();
+        if let Err(e) = res
+            .body_mut()
+            .as_reader()
+            .take(MAX_PACKUMENT_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            let is_timeout = e.kind() == ErrorKind::TimedOut
+                || e.get_ref()
+                    .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+                    .is_some_and(|ue| matches!(ue, ureq::Error::Timeout(_)));
+            if is_timeout {
+                return Err(FetchError::Transient {
+                    message: format!("registry metadata for {name}: response timed out"),
+                    retry_after: None,
+                });
+            }
+            return Err(FetchError::Permanent(format!(
+                "registry metadata for {name}: {e}"
+            )));
+        }
+        if bytes.len() as u64 > MAX_PACKUMENT_BYTES {
+            return Err(FetchError::Permanent(format!(
+                "registry metadata for {name}: response exceeds {MAX_PACKUMENT_BYTES} byte limit"
+            )));
+        }
+        let trimmed = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |i| &bytes[i..]);
+        if is_html_header || trimmed.starts_with(b"<") {
+            return Err(FetchError::Permanent(format!(
+                "registry metadata for {name}: received HTML instead of JSON (check registry URL or authentication)"
+            )));
+        }
+        let doc: Packument = serde_json::from_slice(&bytes)
+            .map_err(|e| FetchError::Permanent(format!("registry metadata for {name}: {e}")))?;
         if doc.name != name {
-            return Err(format!("registry returned a different package for {name}").into());
+            return Err(FetchError::Permanent(format!(
+                "registry returned a different package for {name}"
+            )));
         }
         Ok(doc)
+    }
+
+    fn fetch_package_with_retries(
+        &self,
+        agent: &Agent,
+        name: &str,
+        base: &str,
+    ) -> std::result::Result<Packument, FetchError> {
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            match self.fetch_package_once(agent, name, base) {
+                Ok(doc) => return Ok(doc),
+                Err(FetchError::Permanent(msg)) => return Err(FetchError::Permanent(msg)),
+                Err(FetchError::Transient {
+                    message,
+                    retry_after,
+                }) => {
+                    if attempt == MAX_TRANSIENT_RETRIES {
+                        return Err(FetchError::Transient {
+                            message,
+                            retry_after,
+                        });
+                    }
+                    let delay = retry_after.unwrap_or_else(|| {
+                        Duration::from_millis(50u64.saturating_mul(1u64 << attempt))
+                    });
+                    thread::sleep(delay);
+                }
+            }
+        }
+        unreachable!()
     }
 
     fn prefetch<'a>(&mut self, names: impl Iterator<Item = &'a str>, ui: &Ui) {
@@ -638,28 +832,33 @@ impl Registry {
                         let mut agent = Agent::new_with_config(config.clone());
                         let mut route = String::new();
                         while let Some(&name) = requests.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let result = client.package_base(name).and_then(|base| {
-                                if !route.is_empty() && route != base {
-                                    agent = Agent::new_with_config(config.clone());
+                            let outcome = match client.package_base(name) {
+                                Ok(base) => {
+                                    if !route.is_empty() && route != base {
+                                        agent = Agent::new_with_config(config.clone());
+                                    }
+                                    route.clone_from(&base);
+                                    ui.verbose(format!(
+                                        "fetching registry metadata for {name} from {base}"
+                                    ));
+                                    client
+                                        .fetch_package_once(&agent, name, &base)
+                                        .map(|packument| (base, packument))
                                 }
-                                route.clone_from(&base);
-                                ui.verbose(format!(
-                                    "fetching registry metadata for {name} from {base}"
-                                ));
-                                let packument = client.fetch_package(&agent, name, &base)?;
-                                Ok((base, packument))
-                            });
+                                Err(err) => Err(FetchError::Permanent(err.to_string())),
+                            };
                             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                             ui.progress(format!(
                                 "Fetching registry metadata ({finished}/{total}): {name}"
                             ));
-                            // A concurrent prefetch can be throttled even when a
-                            // serial request would succeed. Fetch it on demand.
-                            if !matches!(
-                                result.as_ref().err().and_then(|e| e.downcast_ref()),
-                                Some(ureq::Error::StatusCode(429))
-                            ) {
-                                fetched.push((name.to_owned(), result.map_err(|e| e.to_string())));
+                            // Never poison the cache on transient 429/5xx/timeout errors;
+                            // let the serial path retry with backoff.
+                            match outcome {
+                                Ok(ok) => fetched.push((name.to_owned(), Ok(ok))),
+                                Err(FetchError::Permanent(msg)) => {
+                                    fetched.push((name.to_owned(), Err(msg)));
+                                }
+                                Err(FetchError::Transient { .. }) => {}
                             }
                         }
                         fetched
@@ -668,7 +867,7 @@ impl Registry {
                 .collect();
             workers
                 .into_iter()
-                .flat_map(|worker| worker.join().expect("registry fetch worker"))
+                .flat_map(|worker| worker.join().unwrap_or_default())
                 .collect::<Vec<_>>()
         });
         self.packages.extend(fetched);
@@ -683,21 +882,25 @@ impl Registry {
     ) -> Result<()> {
         let name = req.name();
         if !self.packages.contains_key(name) {
-            let result = self
-                .package_base(name)
-                .and_then(|base| {
+            let outcome = match self.package_base(name) {
+                Ok(base) => {
                     ui.verbose(format!("fetching registry metadata for {name} from {base}"));
-                    let packument = self.fetch_package(&self.agent, name, &base)?;
-                    Ok((base, packument))
-                })
-                .map_err(|error| {
-                    if matches!(error.downcast_ref(), Some(ureq::Error::StatusCode(429))) {
-                        format!("registry metadata for {name}: {error}")
-                    } else {
-                        error.to_string()
-                    }
-                });
-            self.packages.insert(name.to_owned(), result);
+                    self.fetch_package_with_retries(&self.agent, name, &base)
+                        .map(|packument| (base, packument))
+                }
+                Err(err) => Err(FetchError::Permanent(err.to_string())),
+            };
+            match outcome {
+                Ok(ok) => {
+                    self.packages.insert(name.to_owned(), Ok(ok));
+                }
+                Err(FetchError::Permanent(msg)) => {
+                    self.packages.insert(name.to_owned(), Err(msg));
+                }
+                Err(FetchError::Transient { message, .. }) => {
+                    return Err(message.into());
+                }
+            }
         }
         let (base, doc) = self.packages[name].as_ref().map_err(String::as_str)?;
         let selected = match req {

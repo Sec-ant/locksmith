@@ -15,9 +15,14 @@ macro_rules! compatibility {
                 Lockfile::parse(include_str!(concat!("fixtures/", $version, "/theirs.yaml")))
                     .unwrap();
             for lockfile in [&base, &ours, &theirs] {
-                lockfile.validate().unwrap();
+                lockfile
+                    .validate(locksmith::ValidateOptions::default())
+                    .unwrap();
             }
-            assert_eq!(base.to_yaml().unwrap(), base_text);
+            assert_eq!(
+                base.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+                base_text
+            );
             let merged = merge(&base, &ours, &theirs, None).unwrap();
             let project = merged.project().unwrap();
             let deps = project["importers"]["."]["dependencies"]
@@ -37,9 +42,11 @@ macro_rules! compatibility {
                         .is_some()
                 );
             }
-            let rendered = merged.to_yaml().unwrap();
+            let rendered = merged.to_yaml(locksmith::FormatOptions::default()).unwrap();
             let roundtrip = Lockfile::parse(&rendered).unwrap();
-            roundtrip.validate().unwrap();
+            roundtrip
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             assert_eq!(roundtrip.project(), merged.project());
         }
     };
@@ -58,13 +65,20 @@ fn parses_and_retains_comments_on_yaml_document_markers() {
              ---{space}# project\nlockfileVersion: '9.0'\nimporters: {{app: {{}}}}\n"
         );
         let lockfile = Lockfile::parse(&text).unwrap();
-        lockfile.validate().unwrap();
+        lockfile
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         assert!(lockfile.environment().is_some());
         assert!(
             lockfile.project().unwrap()["importers"]
                 .get("app")
                 .is_some()
         );
-        assert_eq!(lockfile.to_yaml().unwrap(), text);
+        assert_eq!(
+            lockfile
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            text
+        );
     }
 }

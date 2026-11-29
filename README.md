@@ -50,6 +50,8 @@ Pass the common ancestor, your lockfile, and the other branch's lockfile in that
 pnpm locksmith merge base.yaml ours.yaml theirs.yaml > merged.yaml
 ```
 
+Add `--canonical` to emit pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order).
+
 If both branches changed the same dependency, the final workspace manifests decide which version to keep. The Git driver collects them automatically. Scripts can supply the same information with `--context FILE`; see [Merge context](docs/design.md#merge-context). A contextual merge uses a source lockfile with compatible recorded settings. If every source differs from the final workspace, it reports the setting that needs a regenerated lockfile. Without context, Locksmith performs a three-way comparison and reports a conflict when a reachable record disagrees.
 
 ### Configure the Git merge driver
@@ -92,7 +94,7 @@ pnpm locksmith converge origin/main --diff
 pnpm locksmith converge origin/main --write
 ```
 
-Without `--write`, `--output`, `--diff`, or `--check`, `converge` writes the converged YAML to stdout without modifying `pnpm-lock.yaml`. Use `--check` in CI to fail with exit code `1` when the lockfile can be converged further.
+Without `--write`, `--output`, `--diff`, or `--check`, `converge` writes the converged YAML to stdout without modifying `pnpm-lock.yaml`. Use `--check` in CI to fail with exit code `1` when the lockfile can be converged further. Pass `--no-orphans` to prune pre-existing unreachable `snapshots` and `packages`, and `--canonical` to emit pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order).
 
 The baseline lockfile and the installed lockfile must each match the manifests and settings they were generated from. Convergence includes generated members that match the workspace globs and appear in the baseline or installed lock. When Git has no earlier manifest, the baseline importer supplies its dependency specifiers after overrides, `dependenciesMeta`, and publish-directory settings. Locksmith keeps the changes your edit requires and restores earlier versions and peer bindings where the new declarations still accept them. See the [convergence design](docs/design.md#4-converge) for the selection rules and a worked example.
 
@@ -105,11 +107,11 @@ pnpm locksmith repair --diff
 pnpm locksmith repair --write
 ```
 
-Repair checks dependencies reachable from the workspace projects. It preserves unrelated, unreachable records, including stale ones. Run `locksmith validate pnpm-lock.yaml` to check every recorded reference. A healthy lock comes back byte-for-byte. Repair preserves valid pins and can recover missing records from parent commits or, with `--allow-network`, from registry metadata. When a pnpmfile is active, repair asks for effective declarations before rewriting a workspace importer. If the available evidence leaves a dependency unresolved, the command reports it on stderr and leaves stdout empty.
+Repair checks dependencies reachable from the workspace projects. By default it preserves unrelated, unreachable records, including stale ones; pass `--no-orphans` to prune unreachable `snapshots` and `packages` (including broken orphans), and `--canonical` to emit pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order). Run `locksmith validate pnpm-lock.yaml` to check every recorded reference. Without those flags, a healthy lock comes back byte-for-byte. Repair preserves valid pins and can recover missing records from parent commits or, with `--allow-network`, from registry metadata. When a pnpmfile is active, repair asks for effective declarations before rewriting a workspace importer. If the available evidence leaves a dependency unresolved, the command reports it on stderr and leaves stdout empty.
 
 ## Validate a lockfile
 
-Run `locksmith validate [FILE]` to check YAML structure and internal references, including duplicate keys and missing snapshots. The path defaults to `pnpm-lock.yaml` in the current directory. This mode only reads the lockfile and runs offline.
+Run `locksmith validate [FILE]` to check YAML structure and internal references, including duplicate keys and missing snapshots. The path defaults to `pnpm-lock.yaml` in the current directory. Pass `--no-orphans` to fail if any `snapshots` or `packages` are unreachable from `importers`, and `--canonical` to fail if key order or YAML formatting diverges from pnpm 9–12 canonical output (preserving `overrides` order). This mode only reads the lockfile and runs offline.
 
 Use `locksmith validate --workspace [FILE]` to also check that workspace members, dependency declarations, recorded settings, and configured patches match the lockfile. A `workspace:` dependency must have a local pin. A relative `workspace:` link must point to the declared path, which pnpm allows to be absent from the checkout. For a named dependency, the selected member must have the declared name and satisfy any explicit version range. Some pnpm releases reuse a frozen link after its target changes. The lockfile's directory is the workspace root. The check reads local inputs, works outside Git, and does not install packages. A workspace with `pnpm-workspace.yaml` can omit its root package manifest. The check returns `2` if a pnpmfile can change the effective declarations.
 
@@ -154,9 +156,9 @@ import { convergeWorkspace } from 'es-locksmith'
 const yaml = await convergeWorkspace('origin/main', { cwd: process.cwd() })
 ```
 
-`repairWorkspace(ref, options)` reads a committed lockfile. Both workspace methods accept `cwd`, `signal`, and `allowNetwork` and use the bundled CLI. `getCliPath()` returns its executable path.
+`repairWorkspace(ref, options)` reads a committed lockfile. Both workspace methods accept `cwd`, `signal`, `allowNetwork`, `noOrphans`, and `canonical` and use the bundled CLI. `getCliPath()` returns its executable path.
 
-For in-memory work, `merge(base, ours, theirs, context?)`, `converge(baseline, candidate, changes, options?)`, and `repair(yaml, context)` use the Rust engine directly and return a promise for the resulting YAML. Supply workspace manifests, effective pnpm settings, patch contents and any registry evidence in the context. Pass raw YAML to a contextual merge or repair to allow duplicate-key recovery.
+For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, and `lockfile.toYaml(options?)` use the Rust engine directly and support `noOrphans` and `canonical` where applicable. Supply workspace manifests, effective pnpm settings, patch contents and any registry evidence in the context. Pass raw YAML to a contextual merge or repair to allow duplicate-key recovery.
 
 Use `await inspect(lock)` for YAML or a parsed lockfile, or `await inspectWorkspace({ cwd })` for a workspace on disk. Both return an `Inspection` report. The optional second argument to `inspect` supplies workspace configuration and manifests. Both `inspect` and `inspectPeers` compare the supported pnpm policies when the pnpm version is unknown.
 

@@ -77,7 +77,7 @@ fn manifest_driven_convergence_installs_and_removes_unrelated_workspace_drift() 
     .unwrap();
     fs::write(workspace.join("app/package.json"), after.to_string()).unwrap();
     fs::write(workspace.join("other/package.json"),json!({"name":"other","private":true,"dependencies":{"is-number":"7.0.0","is-odd":"3.0.1"}}).to_string()).unwrap();
-    let rendered = output.to_yaml().unwrap();
+    let rendered = output.to_yaml(locksmith::FormatOptions::default()).unwrap();
     fs::write(workspace.join("pnpm-lock.yaml"), &rendered).unwrap();
     install(&workspace, &root.path().join("store"), true);
     assert_eq!(
@@ -163,12 +163,14 @@ fn generated_workspace_converges_peer_and_injected_packages_without_sibling_upgr
         },
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         output.project().unwrap()["importers"]["app"]["dependencies"]["is-odd"]["version"],
         "3.0.0"
     );
-    let rendered = output.to_yaml().unwrap();
+    let rendered = output.to_yaml(locksmith::FormatOptions::default()).unwrap();
     fs::write(candidate_dir.join("pnpm-lock.yaml"), &rendered).unwrap();
     install(&candidate_dir, &store, true);
     assert_eq!(
@@ -279,11 +281,11 @@ fn extension_edits_keep_baseline_pins_and_match_native_peer_instances() {
         };
         let result = converge(&before.2, &after.2, &changes, options).unwrap();
         assert_eq!(result.project(), expected.2.project());
-        let yaml = result.to_yaml().unwrap();
+        let yaml = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
         assert_eq!(
             converge(&before.2, &result, &changes, options)
                 .unwrap()
-                .to_yaml()
+                .to_yaml(locksmith::FormatOptions::default())
                 .unwrap(),
             yaml
         );
@@ -362,7 +364,7 @@ fn workspace_rules_converge_to_the_native_graph_in_each_consumer() {
         };
         let result = converge(&before.2, &after.2, &changes, options).unwrap();
         assert_eq!(result.project(), expected.2.project());
-        let raw = result.to_yaml().unwrap();
+        let raw = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
         let manifests = after.1.iter().cloned().collect();
         let context = RepairContext {
             manifests: &manifests,
@@ -370,12 +372,19 @@ fn workspace_rules_converge_to_the_native_graph_in_each_consumer() {
             patches: &Default::default(),
             parents: &[],
             registry: None,
+            no_orphans: false,
         };
-        assert_eq!(repair(&raw, &context).unwrap().to_yaml().unwrap(), raw);
+        assert_eq!(
+            repair(&raw, &context)
+                .unwrap()
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            raw
+        );
         assert_eq!(
             converge(&before.2, &result, &changes, options)
                 .unwrap()
-                .to_yaml()
+                .to_yaml(locksmith::FormatOptions::default())
                 .unwrap(),
             raw
         );
@@ -446,11 +455,11 @@ fn adding_a_peer_preserves_the_consumers_other_binding_in_a_new_hashed_instance(
     }];
     let result = converge(&base.2, &fresh.2, &changes, opts).unwrap();
     assert_eq!(result.project(), expected.2.project());
-    let output = result.to_yaml().unwrap();
+    let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
     assert_eq!(
         converge(&base.2, &result, &changes, opts)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
         output
     );

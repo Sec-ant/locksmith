@@ -21,7 +21,9 @@ const packages = [...platforms.map(([name]) => name), name].map(name => {
   return { name, path, integrity };
 });
 async function published(pkg) {
-  const response = await fetch(`https://registry.npmjs.org/${pkg.name}/${version}`);
+  const response = await fetch(`https://registry.npmjs.org/${pkg.name}/${version}`, {
+    signal: AbortSignal.timeout(30_000),
+  });
   if (response.status === 404) return false;
   if (!response.ok) throw new Error(`npm lookup for ${pkg.name} returned ${response.status}`);
   if ((await response.json()).dist.integrity !== pkg.integrity) {

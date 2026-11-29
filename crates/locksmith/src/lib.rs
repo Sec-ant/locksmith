@@ -35,7 +35,7 @@ mod peer;
 mod resolve;
 mod yaml;
 
-pub use lockfile::Lockfile;
+pub use lockfile::{FormatOptions, Lockfile, ValidateOptions};
 pub use model::config::{
     ExtensionChecksum, LinkedPeerEncoding, LockSettings, OptionalPeerScope, OverrideTieBreak,
     PatchEncoding, ResolutionSettings, WorkspaceConfig,

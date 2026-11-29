@@ -6,9 +6,24 @@ export type Patches = Record<string, string>
 export type DocumentKind = 'project' | 'environment'
 export type LockInput = string | Lockfile
 
+export interface FormatOptions {
+  /** Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order). */
+  canonical?: boolean
+  /** Target pnpm major version for canonical key ordering (e.g. 9 for pnpm 9; defaults to 10-12). */
+  pnpmMajor?: number
+}
+export interface ValidateOptions {
+  /** Fail if any snapshots or packages are unreachable from importers. */
+  noOrphans?: boolean
+  /** Fail if key order or YAML formatting diverges from pnpm 9-12 canonical output. */
+  canonical?: boolean
+  /** Target pnpm major version for canonical key ordering (e.g. 9 for pnpm 9; defaults to 10-12). */
+  pnpmMajor?: number
+}
+
 export class Lockfile {
   private constructor()
-  toYaml(): Promise<string>
+  toYaml(options?: FormatOptions): Promise<string>
   document(kind: DocumentKind): Promise<Record<string, unknown> | null>
 }
 
@@ -39,6 +54,8 @@ export interface ConvergeOptions {
   configuration?: Configuration
   patches?: Patches
   registry?: RegistryEvidence[]
+  noOrphans?: boolean
+  canonical?: boolean
 }
 export interface RepairContext {
   manifests: Manifests
@@ -46,6 +63,8 @@ export interface RepairContext {
   parents?: Array<{ yaml: string; configuration: Configuration }>
   patches?: Patches
   registry?: RegistryEvidence[]
+  noOrphans?: boolean
+  canonical?: boolean
 }
 export interface DependencyClosure {
   importers: string[]
@@ -74,13 +93,12 @@ export type LockfileError = Error & (
   | { code: 'MANIFEST_MISMATCH'; details: { importer: string; side: string; reason: string } }
   | { code: 'GLOBAL_CONFIGURATION_CHANGED'; details: { importer: string; field: string } }
   | { code: 'UNSUPPORTED_VERSION'; details: { version: unknown } }
-  | { code: 'UNMET_PEERS'; details: { issues: PeerIssue[] } }
   | { code: 'INVALID_YAML' | 'INVALID_DOCUMENT' | 'WORKSPACE_INPUT' | 'OUTPUT_MISMATCH'; details: null }
   | { code: 'CLI_FAILED'; exitCode: number | null; signal: string | null }
 )
 
 export function parse(yaml: string): Promise<Lockfile>
-export function validate(lock: LockInput): Promise<void>
+export function validate(lock: LockInput, options?: ValidateOptions): Promise<void>
 export function dependencyClosure(lock: LockInput, importer: string): Promise<DependencyClosure>
 export interface Inspection {
   summary: { workspaces: number; packages: number; snapshots: number; reachableSnapshots: number }
@@ -111,7 +129,7 @@ export function inspect(lock: LockInput, options?: { configuration?: Configurati
 /** Uses the same pnpm version matching policy as inspect, including when the version is unknown. */
 export function inspectPeers(lock: LockInput, options?: { configuration?: Configuration; manifests?: Manifests }): Promise<PeerIssue[]>
 /** Merge the branches against their ancestor. A conflict or unresolved selection rejects with a LockfileError. */
-export function merge(base: LockInput, ours: LockInput, theirs: LockInput, context?: MergeContext): Promise<string>
+export function merge(base: LockInput, ours: LockInput, theirs: LockInput, context?: MergeContext, options?: FormatOptions): Promise<string>
 /** For a pnpm version migration, include every final workspace manifest in changes. */
 export function converge(baseline: LockInput, candidate: LockInput, changes: ManifestChange[], options?: ConvergeOptions): Promise<string>
 /** Repair the dependencies reachable from the supplied projects. Use validate() to check all recorded references. */
@@ -120,6 +138,8 @@ export function repair(yaml: string, context: RepairContext): Promise<string>
 export interface WorkspaceOptions {
   cwd?: string | URL
   allowNetwork?: boolean
+  noOrphans?: boolean
+  canonical?: boolean
   signal?: AbortSignal
 }
 /** Absolute path to the bundled Rust CLI, suitable for spawn() or a Git driver. */

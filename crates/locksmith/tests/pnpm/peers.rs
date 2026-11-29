@@ -73,7 +73,11 @@ fn newly_required_peers_keep_each_workspace_provider_context() {
             locks[3].project().unwrap()["importers"][id]["dependencies"]["is-even"]
         );
     }
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let installed = Command::new("node").args(["-e", r#"
         const fs = require('node:fs');
@@ -161,7 +165,11 @@ fn reconstructed_opaque_peer_context_installs_the_selected_provider() {
         data["snapshots"][format!("react-dom@{selected}")]["dependencies"]["react"],
         "18.3.1"
     );
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let dom = fs::canonicalize(dir.join("node_modules/react-dom")).unwrap();
     let installed: Value = serde_json::from_str(
@@ -214,9 +222,15 @@ fn check_independent_peer_upgrades(max_suffix: Option<usize>) {
     let ours = generate("ours", "7.0.0", "1.1.6");
     let theirs = generate("theirs", "6.0.0", "2.0.5");
     let output = locksmith::merge(&base, &ours, &theirs, None).unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let result = write("result", "7.0.0", "2.0.5");
-    fs::write(result.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        result.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&result, &store, true);
     let resolved=Command::new("node").args(["-e",r#"
         const fs=require('node:fs'); const {createRequire}=require('node:module');
@@ -266,9 +280,15 @@ fn package_upgrade_and_peer_upgrade_preserve_the_new_release_dependencies() {
     let ours = generate("ours", "18.3.1", "18.2.0");
     let theirs = generate("theirs", "18.2.0", "18.3.1");
     let output = locksmith::merge(&base, &ours, &theirs, None).unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let dir = write("merged", "18.3.1", "18.3.1");
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let p=Command::new("node").args(["-e",r#"
         const fs=require('node:fs');const {createRequire}=require('node:module');
@@ -357,7 +377,7 @@ fn check_contextual_alias_peers(max_suffix: Option<usize>, duplicate_aliases: bo
         }),
     )
     .unwrap();
-    let rendered = output.to_yaml().unwrap();
+    let rendered = output.to_yaml(locksmith::FormatOptions::default()).unwrap();
     fs::write(result.join("pnpm-lock.yaml"), &rendered).unwrap();
     install(&result, &store, true);
     assert_eq!(
@@ -534,7 +554,11 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
         ..PeerRules::default()
     };
     assert!(inspect_peers(&output, &rules, None).is_empty());
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let resolved=Command::new("node").args(["-e",r#"
         const fs=require('node:fs');const {createRequire}=require('node:module');
@@ -650,7 +674,11 @@ fn deduplicated_descendant_peers_keep_the_ancestor_identity() {
             result.project().unwrap()["importers"]["app"]["dependencies"]["wrapper"],
             expected.project().unwrap()["importers"]["app"]["dependencies"]["wrapper"]
         );
-        fs::write(dir.join("pnpm-lock.yaml"), result.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
         let p = Command::new("node").args(["-e", r#"
             const fs = require('node:fs');
@@ -771,7 +799,11 @@ fn linked_workspace_peers_install_after_a_provider_move() {
             expected.project().unwrap()["importers"]["app"]["dependencies"]["lib"]["version"]
         );
         assert!(inspect_peers(&output, &PeerRules::default(), Some(&manifests)).is_empty());
-        fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
         let p = Command::new("node").args(["-e", r#"
             const fs = require('node:fs');
@@ -880,7 +912,11 @@ fn newly_introduced_optional_peers_follow_workspace_sharing_settings() {
                 );
             }
         }
-        fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
     }
 }

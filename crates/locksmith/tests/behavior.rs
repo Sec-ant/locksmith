@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 fn public_library_types_are_send_and_sync() {
     use locksmith::{
         Conflict, ContextualMerge, ConvergeOptions, DependencyClosure, Disposition,
-        ExtensionChecksum, ExternalLink, Inspection, InspectionSummary, LinkSource,
+        ExtensionChecksum, ExternalLink, FormatOptions, Inspection, InspectionSummary, LinkSource,
         LinkedPeerEncoding, LockSettings, LockedRelease, ManifestChange, MergeContext, MergeInput,
         MergeTarget, OptionalPeerScope, OverrideTieBreak, PackageInstances, PatchEncoding,
         PeerBinding, PeerGroup, PeerIssue, PeerRequirement, PeerRules, PeerStatus,
         PeerVersionMatching, RegistryMetadata, RegistryRequest, RepairContext, RepairInput,
-        ResolutionSettings, UnknownReason, ValidationIssue, WorkspaceConfig,
+        ResolutionSettings, UnknownReason, ValidateOptions, ValidationIssue, WorkspaceConfig,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -23,6 +23,8 @@ fn public_library_types_are_send_and_sync() {
         Conflict,
         ConflictKind,
         ValidationIssue,
+        ValidateOptions,
+        FormatOptions,
     )>();
     assert_send_sync::<(
         MergeInput<'static>,
@@ -112,6 +114,7 @@ fn workspace_validation_checks_pnpmfile_checksum_with_effective_manifests() {
             &BTreeSet::new(),
             &locksmith::WorkspaceConfig::from_pnpm(&configured).unwrap(),
             &BTreeMap::new(),
+            locksmith::ValidateOptions::default(),
             |_| Ok(None),
         );
         if matches {
@@ -142,7 +145,8 @@ fn plain_merge_preserves_a_one_sided_change_in_override_precedence() {
     let edited = make([1, 0]);
     for (ours, theirs) in [(&base, &edited), (&edited, &base)] {
         let merged = merge(&base, ours, theirs, None).unwrap();
-        let output = Lockfile::parse(&merged.to_yaml().unwrap()).unwrap();
+        let output =
+            Lockfile::parse(&merged.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
         let keys: Vec<_> = output.project().unwrap()["overrides"]
             .as_object()
             .unwrap()
@@ -216,7 +220,8 @@ fn plain_merge_combines_ordered_rule_insertions_and_reports_incompatible_reorder
     let ours = rules(&["lib@1", "first", "lib@2", "lib@3"]);
     let theirs = rules(&["lib@1", "lib@2", "second", "lib@3"]);
     let merged = merge(&base, &ours, &theirs, None).unwrap();
-    let output = Lockfile::parse(&merged.to_yaml().unwrap()).unwrap();
+    let output =
+        Lockfile::parse(&merged.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
     let keys: Vec<_> = output.project().unwrap()["overrides"]
         .as_object()
         .unwrap()
@@ -229,7 +234,8 @@ fn plain_merge_combines_ordered_rule_insertions_and_reports_incompatible_reorder
     let inserted = rules(&["prefix", "lib@1", "lib@2", "lib@3", "suffix"]);
     for (left, right) in [(&reordered, &inserted), (&inserted, &reordered)] {
         let merged = merge(&base, left, right, None).unwrap();
-        let output = Lockfile::parse(&merged.to_yaml().unwrap()).unwrap();
+        let output =
+            Lockfile::parse(&merged.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
         let keys: Vec<_> = output.project().unwrap()["overrides"]
             .as_object()
             .unwrap()
@@ -259,7 +265,10 @@ fn conflicts(error: LockfileError) -> Vec<locksmith::Conflict> {
 #[test]
 fn rejects_duplicate_keys_within_a_mapping_but_allows_same_package_in_both_sections() {
     let valid = "lockfileVersion: '9.0'\npackages:\n  ws@8.22.2:\n    resolution: {integrity: sha512-test}\nsnapshots:\n  ws@8.22.2: {}\n";
-    Lockfile::parse(valid).unwrap().validate().unwrap();
+    Lockfile::parse(valid)
+        .unwrap()
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let broken = valid.replace("snapshots:", "  ws@8.22.2: {}\nsnapshots:");
     assert!(matches!(
         Lockfile::parse(&broken),
@@ -296,11 +305,14 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
 fn unchanged_bytes_include_comments_bom_and_crlf() {
     let text = "\u{feff}# generated\r\nlockfileVersion: '9.0'\r\n\r\nimporters:\r\n  .: {}\r\n";
     let parsed = Lockfile::parse(text).unwrap();
-    assert_eq!(parsed.to_yaml().unwrap(), text);
+    assert_eq!(
+        parsed.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        text
+    );
     assert_eq!(
         merge(&parsed, &parsed, &parsed, None)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
         text
     );
@@ -319,7 +331,9 @@ fn merging_a_catalog_upgrade_with_a_new_consumer_rejects_the_stale_pin() {
         let mut value = graph(importers, json!({format!("runtime@{version}"): {}}));
         value["catalogs"] = json!({"default":{"runtime":{"specifier":version,"version":version}}});
         let result = lock(value);
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         result
     };
     let base = make("1.0.0", false);
@@ -348,7 +362,9 @@ fn merging_an_override_upgrade_with_a_new_consumer_rejects_the_stale_specifier()
         let mut value = graph(importers, json!({format!("runtime@{version}"): {}}));
         value["overrides"] = json!({"runtime":version});
         let result = lock(value);
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         result
     };
     let base = make("1.0.0", false);
@@ -372,13 +388,19 @@ fn patch_hashes_must_be_declared() {
         json!({"app":{"dependencies":{"pkg":dep("1.0.0(patch_hash=abc)")}}}),
         json!({"pkg@1.0.0(patch_hash=abc)":{}}),
     );
-    assert!(lock(donor.clone()).validate().is_err());
+    assert!(
+        lock(donor.clone())
+            .validate(locksmith::ValidateOptions::default())
+            .is_err()
+    );
     for patch in [
         json!("abc"),
         json!({"hash":"abc","path":"patches/pkg.patch"}),
     ] {
         donor["patchedDependencies"] = json!({"pkg@1.0.0":patch});
-        lock(donor.clone()).validate().unwrap();
+        lock(donor.clone())
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
     }
 }
 
@@ -395,9 +417,19 @@ fn a_snapshot_patch_marker_needs_a_hash_and_closing_parenthesis() {
             json!({".":{"dependencies":{"pkg":dep(reference)}}}),
             json!({key:{}}),
         );
-        assert!(lock(document.clone()).validate().is_err(), "{reference}");
+        assert!(
+            lock(document.clone())
+                .validate(locksmith::ValidateOptions::default())
+                .is_err(),
+            "{reference}"
+        );
         document["patchedDependencies"] = json!({"pkg@1.0.0":"abc"});
-        assert!(lock(document).validate().is_err(), "{reference}");
+        assert!(
+            lock(document)
+                .validate(locksmith::ValidateOptions::default())
+                .is_err(),
+            "{reference}"
+        );
     }
 }
 
@@ -410,11 +442,19 @@ fn missing_snapshot_package_or_version_is_an_error() {
     for (section, key) in [("packages", "pkg@1.0.0"), ("snapshots", "pkg@1.0.0")] {
         let mut broken = baseline.clone();
         broken[section].as_object_mut().unwrap().remove(key);
-        assert!(lock(broken).validate().is_err());
+        assert!(
+            lock(broken)
+                .validate(locksmith::ValidateOptions::default())
+                .is_err()
+        );
     }
     let mut broken = baseline;
     broken["importers"]["app"]["dependencies"]["pkg"]["version"] = json!(null);
-    assert!(lock(broken).validate().is_err());
+    assert!(
+        lock(broken)
+            .validate(locksmith::ValidateOptions::default())
+            .is_err()
+    );
 }
 
 #[test]
@@ -441,7 +481,7 @@ fn merge_combines_independent_dependencies_and_prunes_both_sides_orphans() {
         2
     );
     assert_eq!(
-        Lockfile::parse(&result.to_yaml().unwrap())
+        Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
             .unwrap()
             .project(),
         result.project()
@@ -559,7 +599,7 @@ fn merge_handles_both_documents() {
         "dist"
     );
     assert_eq!(
-        Lockfile::parse(&result.to_yaml().unwrap())
+        Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
             .unwrap()
             .document(DocumentKind::Environment),
         theirs.environment()
@@ -581,7 +621,7 @@ fn source_blocks_with_quotes_comments_and_explicit_long_keys_are_preserved() {
         None,
     )
     .unwrap();
-    let output = result.to_yaml().unwrap();
+    let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
     assert!(output.contains("settings:\n  autoInstallPeers: true # keep\n\n"));
     assert!(output.contains("  'other': {}"));
     assert!(output.contains(&format!("  ? '{key}'\n  : {{}}")));
@@ -606,7 +646,9 @@ fn catalogs_support_scoped_npm_aliases() {
     );
     value["catalogs"] =
         json!({"tools":{"compiler":{"specifier":"npm:@scope/compiler@^6.0.0","version":"6.0.2"}}});
-    lock(value).validate().unwrap();
+    lock(value)
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -619,7 +661,9 @@ fn inspecting_peer_variants_preserves_legitimate_distinct_instances() {
         }),
     );
     let lockfile = lock(value);
-    lockfile.validate().unwrap();
+    lockfile
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let closure = lockfile.dependency_closure("app").unwrap();
     assert_eq!(closure.variants()["ui@1.0.0"].len(), 2);
     assert_eq!(closure.snapshots.len(), 3);
@@ -634,7 +678,11 @@ fn a_patch_for_another_package_does_not_authorize_the_hash() {
     );
     value["patchedDependencies"] =
         json!({"another@1.0.0":{"hash":"abc","path":"patches/another.patch"}});
-    assert!(lock(value).validate().is_err());
+    assert!(
+        lock(value)
+            .validate(locksmith::ValidateOptions::default())
+            .is_err()
+    );
 }
 
 #[test]
@@ -675,7 +723,12 @@ fn large_lockfiles_are_not_limited_to_a_small_configuration_node_budget() {
             .len(),
         130_000
     );
-    assert_eq!(lockfile.to_yaml().unwrap(), text);
+    assert_eq!(
+        lockfile
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        text
+    );
 }
 
 #[test]
@@ -752,7 +805,12 @@ fn script_only_changes_leave_the_lockfile_byte_identical() {
         locksmith::ConvergeOptions::default(),
     )
     .unwrap();
-    assert_eq!(result.to_yaml().unwrap(), baseline.to_yaml().unwrap());
+    assert_eq!(
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        baseline
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap()
+    );
 }
 
 #[test]
@@ -773,8 +831,11 @@ fn only_the_workspace_root_selects_the_package_manager_for_convergence() {
         )
     };
     assert_eq!(
-        run("app").unwrap().to_yaml().unwrap(),
-        source.to_yaml().unwrap()
+        run("app")
+            .unwrap()
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        source.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
     assert!(matches!(
         run("."),
@@ -825,7 +886,9 @@ fn old_orphans_and_their_references_survive_a_scoped_dependency_removal() {
         output.project().unwrap()["snapshots"],
         baseline.project().unwrap()["snapshots"]
     );
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -841,7 +904,8 @@ fn rendering_preserves_nested_unknown_values_and_scalar_types() {
         None,
     )
     .unwrap();
-    let parsed = Lockfile::parse(&result.to_yaml().unwrap()).unwrap();
+    let parsed =
+        Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
     assert_eq!(parsed.project().unwrap()["extension"], metadata);
     assert_eq!(
         parsed.project().unwrap()["importers"]["app"]["publishDirectory"],
@@ -916,14 +980,19 @@ fn aliases_peers_optional_dependencies_cycles_and_files_are_traversed() {
     let donor = lock(value);
     let closure = donor.dependency_closure("app").unwrap();
     assert_eq!(closure.snapshots.len(), 4);
-    donor.validate().unwrap();
+    donor
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
 fn contextual_output_renders_unsorted_importers_and_expanded_resolutions_in_pnpm_format() {
     let yaml = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      z:\n        specifier: 1.0.0\n        version: 1.0.0\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-a}\n\n  z@1.0.0:\n    resolution:\n      integrity: sha512-z\n\nsnapshots:\n\n  a@1.0.0: {}\n\n  z@1.0.0: {}\n";
     let lock = locksmith::Lockfile::parse(yaml).unwrap();
-    assert_eq!(lock.to_yaml().unwrap(), yaml);
+    assert_eq!(
+        lock.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        yaml
+    );
     let manifests = std::collections::BTreeMap::from([(
         ".".into(),
         serde_json::json!({"dependencies":{"z":"1.0.0","a":"1.0.0"}}),
@@ -943,7 +1012,7 @@ fn contextual_output_renders_unsorted_importers_and_expanded_resolutions_in_pnpm
         }),
     )
     .unwrap()
-    .to_yaml()
+    .to_yaml(locksmith::FormatOptions::default())
     .unwrap();
     assert!(out.contains("    resolution: {integrity: sha512-z}\n"));
     assert!(out.find("      a:\n").unwrap() < out.find("      z:\n").unwrap());
@@ -955,14 +1024,21 @@ fn each_snapshot_must_use_the_patch_for_its_own_release() {
         "patchedDependencies":{"pkg@^1":"one","pkg@2.0.0":"two"},
         "packages":{"pkg@1.0.0":{"resolution":{}},"pkg@2.0.0":{"resolution":{}}},
         "snapshots":{"pkg@1.0.0(patch_hash=one)":{},"pkg@2.0.0(patch_hash=two)":{}}});
-    lock(doc.clone()).validate().unwrap();
+    lock(doc.clone())
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     for wrong in [
         "pkg@1.0.0(patch_hash=two)",
         "pkg@2.0.0(patch_hash=one)",
         "pkg@2.0.0",
     ] {
         doc["snapshots"] = json!({wrong:{}});
-        assert!(lock(doc.clone()).validate().is_err(), "{wrong}");
+        assert!(
+            lock(doc.clone())
+                .validate(locksmith::ValidateOptions::default())
+                .is_err(),
+            "{wrong}"
+        );
     }
 }
 
@@ -989,7 +1065,7 @@ fn flow_scalars_with_colon_indicators_and_signed_leading_dot_floats_roundtrip() 
         "extra": ["+.5", "-.5", "+.1e2", "-.1e-2"]
     }));
     let merged = merge(&base, &ours, &base, None).unwrap();
-    let yaml = merged.to_yaml().unwrap();
+    let yaml = merged.to_yaml(locksmith::FormatOptions::default()).unwrap();
     let reparsed = Lockfile::parse(&yaml).unwrap();
     assert_eq!(reparsed.project(), ours.project());
 }

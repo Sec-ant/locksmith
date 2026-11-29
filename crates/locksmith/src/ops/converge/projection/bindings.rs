@@ -465,12 +465,7 @@ impl super::Projection {
         }
         if let Some(peers) = merger {
             let generated = peers.into_generated();
-            let output = std::sync::Arc::make_mut(
-                result
-                    .documents
-                    .get_mut(&crate::DocumentKind::Project)
-                    .unwrap(),
-            );
+            let output = result.document_mut(crate::DocumentKind::Project).unwrap();
             insert_rebound(output, generated)?;
             for (id, group, name, pin) in edits {
                 output["importers"][id][group][name]["version"] = pin.into();
