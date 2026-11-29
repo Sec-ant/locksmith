@@ -662,6 +662,21 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
     aliased["packages"][&alias_key] = json!({"resolution":{"tarball":alias_url},"version":"1.2.3"});
     validate(aliased).unwrap();
 
+    // Tarball URL ending with `)` (both literal and percent-encoded in the package key).
+    let paren_url = "https://registry.example/tool.tgz?build=(1)";
+    for pin_url in [paren_url, "https://registry.example/tool.tgz?build=%281%29"] {
+        let paren_key = format!("tool@{pin_url}");
+        let mut paren_doc = graph(
+            json!({".":{"dependencies":{"tool":{"specifier":"catalog:", "version":pin_url}}}}),
+            json!({&paren_key:{}}),
+        );
+        paren_doc["catalogs"] =
+            json!({"default":{"tool":{"specifier":paren_url,"version":"1.2.3"}}});
+        paren_doc["packages"][&paren_key] =
+            json!({"resolution":{"tarball":paren_url},"version":"1.2.3"});
+        validate(paren_doc).unwrap();
+    }
+
     let mut wrong_release = value.clone();
     wrong_release["catalogs"]["default"]["tool"]["version"] = json!("1.2.4");
     assert!(validate(wrong_release).is_err());

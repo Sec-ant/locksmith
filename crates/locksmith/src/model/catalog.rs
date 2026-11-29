@@ -80,15 +80,24 @@ pub(crate) fn accepts_pin(
     )
 }
 
+fn same_tarball_url(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let decode = |s: &str| s.replace("%28", "(").replace("%29", ")");
+    decode(a) == decode(b)
+}
+
 fn tarball_package_key(name: &str, url: &str, reference: &str) -> Option<String> {
     let pin = pin::package_key(reference);
-    if pin == url {
-        return Some(format!("{name}@{url}"));
+    if same_tarball_url(pin, url) {
+        return Some(format!("{name}@{pin}"));
     }
-    pin.strip_suffix(url)
-        .and_then(|prefix| prefix.strip_suffix('@'))
-        .filter(|pkg| !pkg.is_empty())
-        .map(|_| pin.to_owned())
+    // Aliased tarball pins have the form `<real-package>@<url>` where `<url>` starts with http(s)://.
+    let scheme_pos = pin.find("@https://").or_else(|| pin.find("@http://"))?;
+    let pkg = &pin[..scheme_pos];
+    let target_url = &pin[scheme_pos + 1..];
+    (!pkg.is_empty() && same_tarball_url(target_url, url)).then(|| pin.to_owned())
 }
 
 fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -> bool {
@@ -121,7 +130,9 @@ pub(crate) fn tarball_matches(
         return false;
     };
     let package = &document["packages"][key];
-    package["resolution"]["tarball"].as_str() == Some(url)
+    package["resolution"]["tarball"]
+        .as_str()
+        .is_some_and(|tarball| same_tarball_url(tarball, url))
         && package["version"]
             .as_str()
             .is_some_and(|v| entry["version"] == v)

@@ -5004,6 +5004,57 @@ fn git_driver_keeps_conflict_when_two_branches_edit_same_importer_under_active_p
             .git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
             .is_empty()
     );
+
+    // Also keep conflict when one branch edits package.json `version` and the other edits `dependencies`.
+    let repo2 = Repo::new();
+    repo2.write(
+        ".pnpmfile.cjs",
+        "module.exports = { hooks: { readPackage(pkg) { return pkg } } };\n",
+    );
+    repo2.write(
+        "apps/web/package.json",
+        "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"left\": \"1.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
+    );
+    let mut base_lock2 = graph(repo2.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    base_lock2["pnpmfileChecksum"] = json!(hook_checksum);
+    repo2.write("pnpm-lock.yaml", &base_lock2.to_string());
+    repo2.commit("record active pnpmfile with versioned manifest");
+    repo2.git(&["branch", "-f", "topic", "HEAD"]);
+
+    // main changes `version` and pins `right` to 1.1.0 so Git invokes the lockfile merge driver.
+    repo2.write(
+        "apps/web/package.json",
+        "{\n  \"name\": \"web\",\n  \"version\": \"2.0.0\",\n  \"dependencies\": {\n    \"left\": \"1.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
+    );
+    pin_right(&repo2, "1.1.0");
+    repo2.commit("bump version and right pin on main");
+
+    // topic changes `dependencies.left` to 2.0.0 (version stays 1.0.0)
+    repo2.git(&["checkout", "topic"]);
+    repo2.write(
+        "apps/web/package.json",
+        "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"left\": \"2.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
+    );
+    let mut topic_lock = base_lock2.clone();
+    topic_lock["importers"]["apps/web"]["dependencies"]["left"] =
+        json!({"specifier": "2.0.0", "version": "2.0.0"});
+    topic_lock["packages"]["left@2.0.0"] = json!({"resolution": {"integrity": "sha512-left2"}});
+    topic_lock["snapshots"]["left@2.0.0"] = json!({});
+    repo2.write("pnpm-lock.yaml", &topic_lock.to_string());
+    repo2.commit("bump left dependency on topic");
+
+    repo2.git(&["checkout", "main"]);
+    let out2 = repo2.cmd("git", &["merge", "--no-commit", "topic"]);
+    assert!(
+        !out2.status.success(),
+        "version + dependency combined edit under active pnpmfile must keep conflict: {}",
+        report(&out2)
+    );
+    assert!(
+        report(&out2).contains("effective workspace declarations"),
+        "{}",
+        report(&out2)
+    );
 }
 
 #[test]
@@ -5012,11 +5063,15 @@ fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
     repo.write("work/package.json", r#"{"private":true}"#);
     repo.write(
         "work/pnpm-workspace.yaml",
-        "packages:\n  - 'apps/*'\n  - '../work/apps/*'\n",
+        "packages:\n  - 'apps/*'\n  - '../work/apps/*'\n  - '!apps/legacy'\n",
     );
     repo.write(
         "work/apps/web/package.json",
         r#"{"name":"web","dependencies":{"left":"1.0.0"}}"#,
+    );
+    repo.write(
+        "work/apps/legacy/package.json",
+        r#"{"name":"legacy","dependencies":{"left":"1.0.0"}}"#,
     );
     let lock = json!({
         "lockfileVersion": "9.0",
@@ -5037,7 +5092,9 @@ fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
     })
     .to_string();
     repo.write("work/pnpm-lock.yaml", &lock);
-    repo.commit("workspace with overlapping self-relative and parent-relative globs");
+    repo.commit(
+        "workspace with overlapping self-relative and parent-relative globs plus exclusion",
+    );
 
     let validated = repo.cmd(
         CLI,
@@ -5060,6 +5117,7 @@ fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
     let repaired_importers = graph(&repaired.stdout)["importers"].clone();
     assert!(repaired_importers.get("apps/web").is_some());
     assert!(repaired_importers.get("../work/apps/web").is_none());
+    assert!(repaired_importers.get("apps/legacy").is_none());
 
     let converged = repo.cmd(
         CLI,
@@ -5067,6 +5125,59 @@ fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
     );
     assert!(converged.status.success(), "{}", report(&converged));
     assert_eq!(converged.stdout, lock.as_bytes());
+
+    // Sibling wildcard `../*/apps/*` matches sibling directories without re-including `work/apps/*`.
+    repo.write(
+        "sibling/apps/api/package.json",
+        r#"{"name":"api","dependencies":{"left":"1.0.0"}}"#,
+    );
+    repo.write("work/pnpm-workspace.yaml", "packages:\n  - '../*/apps/*'\n");
+    let sibling_lock = json!({
+        "lockfileVersion": "9.0",
+        "importers": {
+            ".": {},
+            "../sibling/apps/api": {
+                "dependencies": {
+                    "left": {"specifier": "1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "left@1.0.0": {"resolution": {"integrity": "sha512-left"}}
+        },
+        "snapshots": {
+            "left@1.0.0": {}
+        }
+    })
+    .to_string();
+    repo.write("work/pnpm-lock.yaml", &sibling_lock);
+    repo.commit("sibling wildcard workspace glob");
+
+    let validated_sibling = repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            ".",
+            "validate",
+            "--workspace",
+            "work/pnpm-lock.yaml",
+        ],
+    );
+    assert!(
+        validated_sibling.status.success(),
+        "{}",
+        report(&validated_sibling)
+    );
+    let repaired_sibling = repo.cmd(
+        CLI,
+        &["--workspace-root", ".", "-C", "work", "repair", "HEAD"],
+    );
+    assert!(
+        repaired_sibling.status.success(),
+        "{}",
+        report(&repaired_sibling)
+    );
+    assert_eq!(repaired_sibling.stdout, sibling_lock.as_bytes());
 }
 
 #[test]

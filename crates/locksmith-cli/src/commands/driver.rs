@@ -240,13 +240,15 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
 }
 
 /// The driver reads authored manifests. An active readPackage hook can add, remove or
-/// rewrite declarations based on the full package manifest. Every importer in the merged
-/// lockfile therefore needs a single witness processed by the same hook whose combined
+/// rewrite declarations based on any field of the package manifest (including `version`,
+/// `scripts`, or other dependency groups). Every importer in the merged lockfile therefore
+/// needs a single witness processed by the same hook whose authored manifest AND recorded
 /// dependency specifiers match across all groups.
 fn check_hook_declarations(
     result: &Lockfile,
     sources: &merge::Sources,
     context: &MergeContext<'_>,
+    source_manifests: &[std::collections::BTreeMap<String, Value>; 3],
 ) -> Result<()> {
     let Some(hook) = &context.configuration.resolution.pnpmfile_checksum else {
         return Ok(());
@@ -264,13 +266,17 @@ fn check_hook_declarations(
     };
     let witnesses: Vec<_> = locks
         .into_iter()
+        .enumerate()
         .zip(context.configurations)
-        .filter(|(_, config)| config.resolution.pnpmfile_checksum.as_ref() == Some(hook))
-        .filter_map(|(lock, _)| lock?.project())
-        .filter(|source| source["pnpmfileChecksum"] == project["pnpmfileChecksum"])
+        .filter(|((_, _), config)| config.resolution.pnpmfile_checksum.as_ref() == Some(hook))
+        .filter_map(|((side, lock), _)| Some((side, lock?.project()?)))
+        .filter(|(_, source)| source["pnpmfileChecksum"] == project["pnpmfileChecksum"])
         .collect();
     let groups = ["dependencies", "optionalDependencies", "devDependencies"];
-    let importer_matches = |witness: &Value, id: &str, selected: &Value| {
+    let importer_matches = |side: usize, witness: &Value, id: &str, selected: &Value| {
+        if source_manifests[side].get(id) != context.manifests.get(id) {
+            return false;
+        }
         let Some(source_importer) = witness["importers"].get(id) else {
             return false;
         };
@@ -294,7 +300,7 @@ fn check_hook_declarations(
     for (id, importer) in project["importers"].as_object().into_iter().flatten() {
         if !witnesses
             .iter()
-            .any(|witness| importer_matches(witness, id, importer))
+            .any(|(side, witness)| importer_matches(*side, witness, id, importer))
         {
             return Err(format!(
                 "pnpmfile may transform {id}; merge with the effective workspace declarations"
@@ -380,6 +386,25 @@ fn resolve(
         blobs.conflicts.clear();
         credentials = blobs.read(&revisions[side], &path)?;
     }
+    let mut source_manifests: [std::collections::BTreeMap<String, Value>; 3] = Default::default();
+    if config.resolution.pnpmfile_checksum.is_some() {
+        blobs.conflicts.clear();
+        for side in 0..3 {
+            if sources[side].has_root_manifest {
+                source_manifests[side].insert(".".into(), sources[side].root.clone());
+            }
+            for id in manifests.keys() {
+                if id == "." {
+                    continue;
+                }
+                if let Some(manifest) = workspace::read_manifest(id, |p| {
+                    blobs.read(&revisions[side], &format!("{prefix}{p}"))
+                })? {
+                    source_manifests[side].insert(id.clone(), manifest);
+                }
+            }
+        }
+    }
     drop(blobs);
     let context = MergeContext {
         target,
@@ -394,6 +419,6 @@ fn resolve(
         credentials: credentials.as_deref(),
     });
     let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
-    check_hook_declarations(&result, &locks, &context)?;
+    check_hook_declarations(&result, &locks, &context, &source_manifests)?;
     Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }

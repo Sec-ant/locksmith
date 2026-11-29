@@ -105,7 +105,7 @@ const GLOB_OPTIONS: MatchOptions = MatchOptions {
 };
 
 pub struct Members {
-    include: Vec<Pattern>,
+    include: Vec<(Pattern, bool)>,
     exclude: Vec<Pattern>,
     descend: BTreeMap<String, Vec<Pattern>>,
     excluded_trees: Vec<Pattern>,
@@ -143,16 +143,14 @@ impl Members {
             Some(v) => serde_json::from_value(v.clone())?,
         };
         for value in patterns {
-            let (patterns, pattern) = match value.strip_prefix('!') {
-                Some(p) => (&mut this.exclude, p),
-                None => (&mut this.include, value.as_str()),
-            };
+            let excluded = value.starts_with('!');
+            let pattern = value.strip_prefix('!').unwrap_or(value.as_str());
             if pattern.contains(['(', ')', '\\']) || pattern.starts_with(['!', '/']) {
                 return Err(format!("unsupported workspace glob {value:?}").into());
             }
             for alternative in patterns::expand(
                 pattern,
-                value.starts_with('!'),
+                excluded,
                 project.pnpm_version.as_ref(),
                 max_parent_depth,
             )? {
@@ -164,22 +162,30 @@ impl Members {
                                 .insert(part.into(), Pattern::new(part)?);
                         }
                     }
-                    patterns.push(Pattern::new(&format!("{}/package.json", parts.join("/")))?);
-                    if !value.starts_with('!') {
+                    let compiled = Pattern::new(&format!("{}/package.json", parts.join("/")))?;
+                    if !excluded {
                         let parents = parts.iter().take_while(|&&p| p == "..").count();
+                        let sibling_wildcard = parents > 0
+                            && parts[parents..(parents * 2).min(parts.len())]
+                                .iter()
+                                .any(|p| p.contains(['*', '?', '[']));
+                        this.include.push((compiled, !sibling_wildcard));
                         let descend = this.descend.entry(parts[..parents].join("/")).or_default();
                         for (index, part) in parts.iter().enumerate().skip(parents) {
                             if index + 1 < parts.len() || *part == "**" {
                                 descend.push(Pattern::new(&parts[..=index].join("/"))?);
                             }
                         }
-                    } else if let Some(prefix) = parts.strip_suffix(&["**"]) {
-                        let tree = if prefix.is_empty() {
-                            "**".to_owned()
-                        } else {
-                            prefix.join("/")
-                        };
-                        this.excluded_trees.push(Pattern::new(&tree)?);
+                    } else {
+                        this.exclude.push(compiled);
+                        if let Some(prefix) = parts.strip_suffix(&["**"]) {
+                            let tree = if prefix.is_empty() {
+                                "**".to_owned()
+                            } else {
+                                prefix.join("/")
+                            };
+                            this.excluded_trees.push(Pattern::new(&tree)?);
+                        }
                     }
                 }
             }
@@ -202,11 +208,11 @@ impl Members {
             "--exclude-standard",
         ];
         let exclude;
-        if !self.include.iter().any(|p| p.as_str().contains("**"))
+        if !self.include.iter().any(|(p, _)| p.as_str().contains("**"))
             && let Some(depth) = self
                 .include
                 .iter()
-                .map(|p| p.as_str().matches('/').count())
+                .map(|(p, _)| p.as_str().matches('/').count())
                 .max()
         {
             // Patterns include the manifest filename. Git's exclude is rooted
@@ -308,10 +314,10 @@ impl Members {
                 descend,
                 &mut ancestors,
                 true,
-                &mut |id, _| {
-                    let id = importer_id(&root, id);
-                    if !id.is_empty() {
-                        directories.insert(id);
+                &mut |raw_id, _| {
+                    let normalized = importer_id(&root, raw_id);
+                    if self.matches_normalized(raw_id, &normalized) {
+                        directories.insert(normalized);
                     }
                 },
             )?;
@@ -342,10 +348,10 @@ impl Members {
                 descend,
                 &mut ancestors,
                 true,
-                &mut |id, directory| {
-                    let id = importer_id(root, id);
-                    if !id.is_empty() {
-                        found.insert(id, directory.to_owned());
+                &mut |raw_id, directory| {
+                    let normalized = importer_id(root, raw_id);
+                    if members.matches_normalized(raw_id, &normalized) {
+                        found.insert(normalized, directory.to_owned());
                     }
                 },
             )?;
@@ -511,10 +517,11 @@ impl Members {
             let blob_path = format!("{prefix}{path}");
             let manifest = logical
                 .rsplit_once('/')
-                .filter(|(id, name)| MANIFEST_NAMES.contains(name) && self.contains(id))
+                .filter(|(_, name)| MANIFEST_NAMES.contains(name))
                 .and_then(|(id, name)| {
                     let normalized = normalize_importer_id(ws_prefix, id);
-                    (!normalized.is_empty()).then_some((normalized, name))
+                    self.matches_normalized(id, &normalized)
+                        .then_some((normalized, name))
                 });
             let manifest = manifest.filter(|(id, name)| {
                 found
@@ -602,12 +609,29 @@ impl Members {
     }
 
     pub fn contains(&self, dir: &str) -> bool {
-        if excluded_directory(dir) {
+        self.matches_normalized(dir, dir)
+    }
+
+    fn matches_normalized(&self, raw_dir: &str, normalized_dir: &str) -> bool {
+        if normalized_dir.is_empty()
+            || excluded_directory(raw_dir)
+            || excluded_directory(normalized_dir)
+        {
             return false;
         }
-        let path = format!("{dir}/package.json");
-        let matches = |p: &Pattern| p.matches_with(&path, GLOB_OPTIONS);
-        self.include.iter().any(matches) && !self.exclude.iter().any(matches)
+        let raw_path = format!("{raw_dir}/package.json");
+        let norm_path = format!("{normalized_dir}/package.json");
+        if self.exclude.iter().any(|p| {
+            p.matches_with(&raw_path, GLOB_OPTIONS) || p.matches_with(&norm_path, GLOB_OPTIONS)
+        }) {
+            return false;
+        }
+        let wrapped_to_self = (raw_dir == ".." || raw_dir.starts_with("../"))
+            && normalized_dir != ".."
+            && !normalized_dir.starts_with("../");
+        self.include.iter().any(|(p, allows_self_wrap)| {
+            p.matches_with(&raw_path, GLOB_OPTIONS) && (!wrapped_to_self || *allows_self_wrap)
+        })
     }
 }
 

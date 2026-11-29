@@ -172,7 +172,11 @@ impl<'a> ResolutionCompatibility<'a> {
             && source.inject_workspace_packages == target.inject_workspace_packages
             && source.ignored_optional_dependencies == target.ignored_optional_dependencies
             && (source.pnpmfile_checksum == target.pnpmfile_checksum
-                || (crate::model::checksum::hooks_match(
+                || (matches!(
+                    (&source.pnpmfile_checksum, &target.pnpmfile_checksum),
+                    (Some(Value::String(_)), Some(Value::Object(_)))
+                        | (Some(Value::Object(_)), Some(Value::String(_)))
+                ) && crate::model::checksum::hooks_match(
                     source.pnpmfile_checksum.as_ref(),
                     document.get("pnpmfileChecksum"),
                 ) && crate::model::checksum::hooks_match(

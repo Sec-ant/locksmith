@@ -1,6 +1,12 @@
 //! Interpret dependency specifiers and the package locators recorded in a lockfile.
 use crate::WorkspaceConfig;
 
+fn is_suffix_token(token: &str) -> bool {
+    token.starts_with("patch_hash=")
+        || token.contains('@')
+        || crate::model::checksum::HashStyle::recognize(token).is_some()
+}
+
 pub(crate) fn package_key(snapshot: &str) -> &str {
     let mut rest = snapshot;
     while let Some(before_close) = rest.strip_suffix(')') {
@@ -20,7 +26,9 @@ pub(crate) fn package_key(snapshot: &str) -> &str {
             }
         }
         match open {
-            Some(i) if i > 0 => rest = &before_close[..i],
+            Some(i) if i > 0 && is_suffix_token(&before_close[i + 1..]) => {
+                rest = &before_close[..i];
+            }
             _ => break,
         }
     }
@@ -60,7 +68,8 @@ pub(crate) fn alias(specifier: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn is_dist_tag(selector: &str) -> bool {
-    selector.starts_with(|c: char| c.is_ascii_alphanumeric())
+    !selector.is_empty()
+        && selector.bytes().any(|c| c.is_ascii_alphanumeric())
         && selector
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))

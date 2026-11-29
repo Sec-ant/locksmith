@@ -1012,45 +1012,51 @@ fn repair_apply_effective_rewrites_importer_when_pnpmfile_is_active() {
 
 #[test]
 fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catalog() {
-    let tag_spec = "npm:real-package@2-canary";
-    let tag_lock = json!({
-        "lockfileVersion": "9.0",
-        "importers": {
-            ".": {
-                "dependencies": {
-                    "alias": {"specifier": tag_spec, "version": "real-package@1.2.3"}
+    for tag_spec in [
+        "npm:real-package@2-canary",
+        "npm:real-package@_canary",
+        "npm:real-package@-canary",
+    ] {
+        let tag_lock = json!({
+            "lockfileVersion": "9.0",
+            "importers": {
+                ".": {
+                    "dependencies": {
+                        "alias": {"specifier": tag_spec, "version": "real-package@1.2.3"}
+                    }
                 }
+            },
+            "packages": {
+                "real-package@1.2.3": {"resolution": {"integrity": "sha512-real"}}
+            },
+            "snapshots": {
+                "real-package@1.2.3": {}
             }
-        },
-        "packages": {
-            "real-package@1.2.3": {"resolution": {"integrity": "sha512-real"}}
-        },
-        "snapshots": {
-            "real-package@1.2.3": {}
-        }
-    })
-    .to_string();
-    let tag_out = repair(
-        &tag_lock,
-        &RepairContext {
-            manifests: &BTreeMap::from([(
-                ".".into(),
-                json!({"dependencies": {"alias": tag_spec}}),
-            )]),
-            configuration: &WorkspaceConfig::default(),
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        tag_out
-            .to_yaml(locksmith::FormatOptions::default())
-            .unwrap(),
-        tag_lock
-    );
+        })
+        .to_string();
+        let tag_out = repair(
+            &tag_lock,
+            &RepairContext {
+                manifests: &BTreeMap::from([(
+                    ".".into(),
+                    json!({"dependencies": {"alias": tag_spec}}),
+                )]),
+                configuration: &WorkspaceConfig::default(),
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tag_out
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            tag_lock,
+            "{tag_spec}"
+        );
+    }
 
     let url = "https://registry.example/tool(1).tgz";
     let key = format!("tool@{url}");
@@ -1098,4 +1104,75 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
             .unwrap(),
         tarball_lock
     );
+}
+
+#[test]
+fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
+    let script = "module.exports = {};\n";
+    let hook_checksum = "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E=";
+    let old_cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum": {"hooks/old/pnpmfile.cjs": script}}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    let new_cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum": {"hooks/new/pnpmfile.cjs": script}}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    let parent_lock = Lockfile::parse(
+        &json!({
+            "lockfileVersion": "9.0",
+            "pnpmfileChecksum": hook_checksum,
+            "importers": {
+                ".": {
+                    "dependencies": {
+                        "widget": {"specifier": "1.0.0", "version": "1.0.0"}
+                    }
+                }
+            },
+            "packages": {
+                "widget@1.0.0": {"resolution": {"integrity": "sha512-widget"}},
+                "child@1.0.0": {"resolution": {"integrity": "sha512-child"}}
+            },
+            "snapshots": {
+                "widget@1.0.0": {"dependencies": {"child": "1.0.0"}},
+                "child@1.0.0": {}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let current = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": hook_checksum,
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "widget": {"specifier": "1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "widget@1.0.0": {"resolution": {"integrity": "sha512-widget"}}
+        },
+        "snapshots": {}
+    })
+    .to_string();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies": {"widget": "1.0.0"}}))]);
+    let result = repair(
+        &current,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &new_cfg,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent_lock, &old_cfg)],
+            registry: None,
+            no_orphans: false,
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
 }
