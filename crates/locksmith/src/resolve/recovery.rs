@@ -44,19 +44,27 @@ pub(crate) fn resolve(
         match Lockfile::parse(text) {
             Ok(lock) => locks.push(lock),
             Err(LockfileError::Parse(_)) => {
-                locks.push(Lockfile::parse_with_alternatives(
-                    text,
-                    MAX_COMBINATIONS,
-                    |kind, key, values| {
-                        choices.push(Choice {
-                            side,
-                            kind,
-                            key,
-                            values,
-                            index: 0,
-                        });
-                    },
-                )?);
+                locks.push(
+                    Lockfile::parse_with_alternatives(
+                        text,
+                        MAX_COMBINATIONS,
+                        |kind, key, values| {
+                            choices.push(Choice {
+                                side,
+                                kind,
+                                key,
+                                values,
+                                index: 0,
+                            });
+                        },
+                    )
+                    .map_err(|mut error| {
+                        if let LockfileError::ResolutionRequired { path, .. } = &mut error {
+                            path.insert(0, ["base", "ours", "theirs"][side].into());
+                        }
+                        error
+                    })?,
+                );
             }
             Err(error) => return Err(error),
         }

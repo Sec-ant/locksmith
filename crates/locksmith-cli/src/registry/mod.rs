@@ -156,9 +156,7 @@ fn normalize_authority(
 ) -> String {
     let host = authority.host().to_ascii_lowercase();
     match authority.port_u16() {
-        Some(port) if default_port.map_or(!matches!(port, 80 | 443), |def| port != def) => {
-            format!("{host}:{port}")
-        }
+        Some(port) if default_port != Some(port) => format!("{host}:{port}"),
         _ => host,
     }
 }
@@ -496,7 +494,11 @@ impl RegistrySettings {
         let uri: Uri = url.parse()?;
         let authority = uri.authority().ok_or("missing registry host")?;
         let host = authority.host().to_ascii_lowercase();
-        let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+        let is_loopback = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
         if uri.scheme_str() != Some("https") && !is_loopback {
             // Never leak scheme-less //host/ credentials over plaintext HTTP to non-loopback hosts.
             return Ok(None);
@@ -506,23 +508,29 @@ impl RegistrySettings {
             Some("http") => Some(80),
             _ => None,
         };
-        let normalized_authority = normalize_authority(authority, default_port);
-        let mut scope = format!("//{normalized_authority}{}", uri.path());
-        while let Some(end) = scope.rfind('/') {
-            if end < 2 {
-                break;
-            }
-            scope.truncate(end + 1);
-            let scope_no_slash = scope.trim_end_matches('/');
+        let mut authorities = vec![normalize_authority(authority, default_port)];
+        if let Some(def) = default_port
+            && authority.port_u16().is_none_or(|port| port == def)
+        {
+            authorities.push(format!("{host}:{def}"));
+        }
+        let mut path = uri.path().to_owned();
+        while let Some(end) = path.rfind('/') {
+            path.truncate(end + 1);
+            let path_no_slash = path.trim_end_matches('/');
             let field = |key| {
-                name.split_once('/')
-                    .and_then(|(org, _)| {
-                        self.rc
-                            .get(&format!("{scope}:{org}:{key}"))
-                            .or_else(|| self.rc.get(&format!("{scope_no_slash}:{org}:{key}")))
-                    })
-                    .or_else(|| self.rc.get(&format!("{scope}:{key}")))
-                    .or_else(|| self.rc.get(&format!("{scope_no_slash}:{key}")))
+                authorities.iter().find_map(|auth| {
+                    let scope = format!("//{auth}{path}");
+                    let scope_no_slash = format!("//{auth}{path_no_slash}");
+                    name.split_once('/')
+                        .and_then(|(org, _)| {
+                            self.rc
+                                .get(&format!("{scope}:{org}:{key}"))
+                                .or_else(|| self.rc.get(&format!("{scope_no_slash}:{org}:{key}")))
+                        })
+                        .or_else(|| self.rc.get(&format!("{scope}:{key}")))
+                        .or_else(|| self.rc.get(&format!("{scope_no_slash}:{key}")))
+                })
             };
             if let Some(token) = field("_authToken") {
                 return Ok(Some(format!("Bearer {}", expand_env(token)?)));
@@ -536,7 +544,7 @@ impl RegistrySettings {
                 bytes.extend(STANDARD.decode(expand_env(pass)?)?);
                 return Ok(Some(format!("Basic {}", STANDARD.encode(bytes))));
             }
-            scope.pop();
+            path.pop();
         }
         Ok(None)
     }

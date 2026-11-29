@@ -130,9 +130,11 @@ impl Registry {
             if !lowest
                 && let Some(version) = doc.tags.get(tag)
                 && let Some(manifest) = doc.versions.get(version)
-                && range
-                    .as_ref()
-                    .is_none_or(|r| version.parse::<Version>().is_ok_and(|v| v.satisfies(r)))
+                && range.as_ref().is_none_or(|r| {
+                    version
+                        .parse::<Version>()
+                        .is_ok_and(|v| specifier == "*" || v.satisfies(r))
+                })
                 && (range.is_none() || !deprecated(manifest)?)
                 && eligible(version)?
             {

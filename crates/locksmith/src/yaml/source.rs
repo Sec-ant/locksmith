@@ -161,24 +161,34 @@ pub(crate) fn parse_with_alternatives(
     };
     let mut documents = BTreeMap::new();
     for range in document_ranges(&normalized) {
+        let part = &normalized[range];
         let mut overflow = None;
-        let parsed = serde_saphyr::with_deserializer_from_str_with_options(
-            &normalized[range],
-            opts.clone(),
-            |de| {
+        let parsed =
+            serde_saphyr::with_deserializer_from_str_with_options(part, opts.clone(), |de| {
                 RecoveredDocumentSeed {
                     max_alternatives,
                     overflow: &mut overflow,
                 }
                 .deserialize(de)
-            },
-        );
+            });
         let mut parsed = match parsed {
             Ok(parsed) => parsed,
             Err(_) if overflow.is_some() => {
+                let kind = if documents.is_empty()
+                    && (part.contains("configDependencies")
+                        || part.contains("packageManagerDependencies"))
+                {
+                    DocumentKind::Environment
+                } else {
+                    DocumentKind::Project
+                };
                 return Err(LockfileError::ResolutionRequired {
                     request: None,
-                    path: vec!["snapshots".into(), overflow.expect("checked overflow key")],
+                    path: vec![
+                        format!("{kind:?}"),
+                        "snapshots".into(),
+                        overflow.expect("checked overflow key"),
+                    ],
                     message: format!(
                         "duplicate snapshot recovery exceeds its {max_alternatives}-combination work budget"
                     ),
