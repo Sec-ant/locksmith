@@ -333,19 +333,6 @@ fn hook_is_independent(target: &WorkspaceConfig, lock: &Lockfile) -> bool {
         || target.has_identity_pnpmfile(lock.project().and_then(|p| p.get("pnpmfileChecksum")))
 }
 
-fn parent_hook_inputs_match(
-    target: &WorkspaceConfig,
-    lock: &Lockfile,
-    revision: &str,
-    commit: &str,
-    path: &str,
-) -> Result<bool> {
-    if hook_is_independent(target, lock) {
-        return Ok(true);
-    }
-    git::same_hook_inputs(revision, commit, path)
-}
-
 fn git_parent_evidence(
     commit: &str,
     prefix: &str,
@@ -356,6 +343,7 @@ fn git_parent_evidence(
     ui: &Ui,
 ) -> Result<Vec<ParentEvidence>> {
     let mut evidence = Vec::new();
+    let inputs = crate::hooks::ParentInputs::new(target);
     let file = format!("{prefix}pnpm-lock.yaml");
     for parent in parent_revisions(commit)? {
         let Some(source) = blobs.read(&parent, &file)? else {
@@ -366,10 +354,20 @@ fn git_parent_evidence(
         }
         let source = (|| -> Result<Option<ParentEvidence>> {
             let lock = Lockfile::try_from(source)?;
-            if !parent_hook_inputs_match(target, &lock, &parent, commit, &file)? {
+            let mut load = || parent_configuration(blobs, &parent, prefix, max_depth, &lock);
+            let config = if hook_is_independent(target, &lock) {
+                load()?
+            } else if let Some(config) = inputs.witness(
+                lock.project().and_then(|p| p.get("pnpmfileChecksum")),
+                &parent,
+                commit,
+                &file,
+                load,
+            )? {
+                config
+            } else {
                 return Ok(None);
-            }
-            let config = parent_configuration(blobs, &parent, prefix, max_depth, &lock)?;
+            };
             Ok(Some(ParentEvidence { lock, config }))
         })();
         match source {
@@ -424,8 +422,21 @@ fn recover_merge_snapshots(
         Ok((ParentEvidence { lock, config }, identical))
     });
     let ((base, _), (ours, ours_identical), (theirs, theirs_identical)) = (base?, ours?, theirs?);
+    let inputs = crate::hooks::ParentInputs::new(context.configuration);
     for (revision, source) in revisions.into_iter().zip([&base, &ours, &theirs]) {
-        if !parent_hook_inputs_match(context.configuration, &source.lock, revision, commit, &file)?
+        if !hook_is_independent(context.configuration, &source.lock)
+            && inputs
+                .witness(
+                    source
+                        .lock
+                        .project()
+                        .and_then(|p| p.get("pnpmfileChecksum")),
+                    revision,
+                    commit,
+                    &file,
+                    || Ok(&source.config),
+                )?
+                .is_none()
         {
             return Ok(None);
         }

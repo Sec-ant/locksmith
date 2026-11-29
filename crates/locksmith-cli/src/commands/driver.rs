@@ -238,9 +238,8 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
     }
 }
 
-/// A hook can read any tracked file, including another workspace's manifest
-/// or a symlink target. Only a source with the same repository inputs can
-/// witness its published dependency records. Importers use executed declarations.
+/// A source can witness published records when its hook sees the same inputs.
+/// Importers use the declarations produced by executing the target hook.
 fn check_hook_declarations(
     result: &Lockfile,
     sources: &merge::Sources,
@@ -282,6 +281,7 @@ fn check_hook_declarations(
             parsed.each_ref().map(Option::as_ref)
         }
     };
+    let inputs = crate::hooks::ParentInputs::new(context.configuration);
     let mut witnesses = Vec::new();
     for ((lock, config), revision) in locks.into_iter().zip(context.configurations).zip(revisions) {
         let Some(source) = lock.and_then(Lockfile::project) else {
@@ -292,7 +292,16 @@ fn check_hook_declarations(
         {
             continue;
         }
-        if git::same_hook_inputs(revision, merged_tree, lock_path)? {
+        if inputs
+            .witness(
+                source.get("pnpmfileChecksum"),
+                revision,
+                merged_tree,
+                lock_path,
+                || Ok(config),
+            )?
+            .is_some()
+        {
             witnesses.push(source);
         }
     }

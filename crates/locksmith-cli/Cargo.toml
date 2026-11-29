@@ -20,6 +20,10 @@ doc = false
 bench-profile = ["locksmith/bench-profile"]
 
 [dependencies]
+oxc_allocator = "0.102.0"
+oxc_ast = "0.102.0"
+oxc_parser = { version = "0.102.0", default-features = false }
+oxc_span = "0.102.0"
 rquickjs = { version = "0.11", features = ["loader"] }
 llrt_path = "0.8.1-beta"
 anstream = "1"

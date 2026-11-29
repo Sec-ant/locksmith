@@ -5233,6 +5233,141 @@ fn git_driver_keeps_conflict_when_a_hook_can_observe_both_branches() {
 }
 
 #[test]
+fn git_driver_requires_checkout_independent_publication_transforms_across_edits() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    // These callbacks behave identically on the workspace projects. Only the
+    // manifest-only policies can witness publications across checkouts.
+    let mut many_rules = String::from("const pin = p => {");
+    for id in 0..512 {
+        many_rules.push_str(&format!(
+            "if (p.name === 'package-{id}') {{ p.dependencies.child = '2.0.0' }}\n"
+        ));
+    }
+    many_rules.push_str("return p.dependencies.child || '1.0.0' };");
+    let hooks = [
+        (many_rules.as_str(), "pin(p)", true),
+        (
+            "const pin = v => v.startsWith('2.') ? '2.0.0' : '1.0.0';",
+            "pin(p.version)",
+            true,
+        ),
+        (
+            "const pin = () => require('./choice.json').v;",
+            "pin()",
+            false,
+        ),
+        (
+            "let count = 0; const pin = () => String(++count);",
+            "pin()",
+            false,
+        ),
+    ];
+    for (helper, value, reusable) in hooks {
+        let repo = Repo::new();
+        let hook = format!(
+            "{helper}\nexports.hooks = {{ readPackage(p) {{ if (p.name === 'widget') p.dependencies.child = {value}; return p }} }}"
+        );
+        let digest = format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&hook))
+        );
+        repo.write(".pnpmfile.cjs", &hook);
+        repo.write("choice.json", r#"{"v":"1.0.0"}"#);
+        record_hook_checksum(&repo, &digest);
+        repo.commit("record publication policy");
+        repo.git(&["branch", "-f", "topic", "HEAD"]);
+        repo.branches(|repo, side| {
+            repo.write(&format!("src/{side}.ts"), "export {}");
+            if side == "ours" {
+                repo.write("choice.json", r#"{"v":"2.0.0"}"#);
+            }
+            record_hook_checksum(repo, &digest);
+        });
+        let merge = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+        assert_eq!(
+            merge.status.success(),
+            reusable,
+            "{helper}: {}",
+            report(&merge)
+        );
+        if reusable {
+            assert_both(graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes()));
+        } else {
+            assert!(
+                report(&merge).contains("verified package records"),
+                "{}",
+                report(&merge)
+            );
+        }
+    }
+}
+
+#[test]
+fn repair_can_reuse_transformed_parent_records_across_unrelated_edits() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let repo = Repo::new();
+    let hook = r#"
+const path = require('node:path')
+const choose = value => value.startsWith('2.') ? 'two' : 'one'
+function preResolution(options) {
+  const normalize = dir => path.resolve(dir).replace(/[/\\]+$/, '')
+  if (normalize(options.lockfileDir) !== normalize(process.cwd())) throw new Error('wrong directory')
+}
+function readPackage(manifest) {
+  if (manifest.name === 'widget') {
+    delete manifest.dependencies.unused
+    manifest.dependencies[ 'child' ] = choose(manifest.version) === 'one' ? '1.0.0' : '2.0.0'
+  }
+  return manifest
+}
+module.exports = {hooks: {readPackage}}
+"#;
+    let checksum = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+    );
+    let manifest =
+        json!({"name":"app","packageManager":"pnpm@10.33.2","dependencies":{"widget":"1.0.0"}});
+    repo.write("package.json", &manifest.to_string());
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("pnpm-workspace.yaml", "packages: []\n");
+    let mut lock = json!({
+        "lockfileVersion":"9.0","pnpmfileChecksum":checksum,
+        "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"widget@1.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}}},
+        "snapshots":{"widget@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}}
+    });
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record transformed publication");
+    lock["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0");
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.write("app.ts", "export const ready = true");
+    repo.commit("drop a snapshot while editing application code");
+    repo.write(
+        "context.json",
+        &json!({"manifests":{".":manifest},"configuration":{"pnpmfileChecksum":checksum}})
+            .to_string(),
+    );
+    for args in [
+        vec!["repair", "HEAD"],
+        vec!["repair", "HEAD", "--context", "context.json"],
+    ] {
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(
+            graph(&out.stdout)["snapshots"]["widget@1.0.0"]["dependencies"],
+            json!({"child":"1.0.0"})
+        );
+    }
+}
+
+#[test]
 fn repair_only_recovers_a_hook_processed_snapshot_from_matching_git_inputs() {
     let repo = Repo::new();
     let hook = "module.exports={hooks:{readPackage(p){if(p.name==='widget')p.dependencies.child=require('./choice.json').v;return p}}};\n";

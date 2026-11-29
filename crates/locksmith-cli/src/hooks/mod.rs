@@ -1,5 +1,8 @@
 //! Execute project pnpmfiles against the files of the selected workspace revision.
 mod files;
+mod independence;
+mod parent;
+pub(crate) use parent::ParentInputs;
 
 use std::{
     cell::Cell,
