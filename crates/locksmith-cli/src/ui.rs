@@ -237,14 +237,42 @@ pub fn plural(count: usize, singular: &'static str, plural: &'static str) -> &'s
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(resolved) => std::borrow::Cow::Owned(resolved),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let link_target =
+                    fs::read_link(path).map_err(|err| format!("{}: {err}", path.display()))?;
+                let resolved = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."))
+                        .join(link_target)
+                };
+                std::borrow::Cow::Owned(resolved)
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        },
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("{}: is a directory", path.display()).into());
+        }
+        Ok(_) => std::borrow::Cow::Borrowed(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::borrow::Cow::Borrowed(path),
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    };
+    let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let existing_perms = match fs::metadata(path) {
+    let existing_perms = match fs::metadata(&*target) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("{}: is a directory", target.display()).into());
+        }
         Ok(meta) => Some(meta.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        Err(e) => return Err(format!("{}: {e}", target.display()).into()),
     };
     let mut builder = Builder::new();
     #[cfg(unix)]
@@ -252,12 +280,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
-    let mut temp = builder.tempfile_in(dir)?;
-    temp.write_all(bytes)?;
+    let mut temp = builder
+        .tempfile_in(dir)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
+    temp.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
     if let Some(perms) = existing_perms {
-        temp.as_file().set_permissions(perms)?;
+        temp.as_file()
+            .set_permissions(perms)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
     }
-    temp.persist(path).map_err(|e| e.error)?;
+    temp.persist(&*target)
+        .map_err(|e| format!("{}: {}", target.display(), e.error))?;
     Ok(())
 }
 

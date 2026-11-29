@@ -178,19 +178,20 @@ fn emit_transformed(
         return Ok(());
     }
     if mode.write {
-        if let Some(reference) = repair_ref {
-            match fs::read_to_string(default_target) {
-                Ok(worktree) if worktree != original => {
-                    return Err(format!(
-                        "{} differs from {reference}:pnpm-lock.yaml; use --output FILE instead of --write to avoid overwriting worktree changes",
-                        default_target.display()
-                    )
-                    .into());
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
+        match fs::read_to_string(default_target) {
+            Ok(worktree) if worktree != original => {
+                let source = repair_ref
+                    .map(|reference| format!("{reference}:pnpm-lock.yaml"))
+                    .unwrap_or_else(|| "the initial worktree lockfile".into());
+                return Err(format!(
+                    "{} changed on disk (differs from {source}); use --output FILE instead of --write to avoid overwriting worktree changes",
+                    default_target.display()
+                )
+                .into());
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
         }
         write_atomic(default_target, yaml.as_bytes())?;
         ui.verbose(format!("updated {}", default_target.display()));

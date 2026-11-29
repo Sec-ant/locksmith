@@ -26,7 +26,11 @@ pub(super) fn legacy_settings(
         ("inject-workspace-packages", "injectWorkspacePackages"),
         ("prefer-workspace-packages", "preferWorkspacePackages"),
     ];
-    for line in text.lines().map(str::trim) {
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+    {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -36,7 +40,7 @@ pub(super) fn legacy_settings(
                 .map_err(|_| format!("{key} expects true or false"))?;
             config[field] = Value::Bool(flag);
         } else {
-            let unquoted = value.trim().trim_matches('"');
+            let unquoted = ini_value(value);
             match key.trim() {
                 "link-workspace-packages" => {
                     config["linkWorkspacePackages"] = match unquoted {
@@ -47,7 +51,7 @@ pub(super) fn legacy_settings(
                 "peers-suffix-max-length"
                     if version.is_none_or(|v| v >= &node_semver::Version::from((9, 3, 0))) =>
                 {
-                    config["peersSuffixMaxLength"] = json!(ini_value(value).parse::<usize>()?)
+                    config["peersSuffixMaxLength"] = json!(unquoted.parse::<usize>()?)
                 }
                 "pnpmfile" => config["pnpmfile"] = json!(unquoted),
                 _ => (),

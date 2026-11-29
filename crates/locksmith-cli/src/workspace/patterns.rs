@@ -57,16 +57,37 @@ pub(super) fn expand(
     }
 
     // A slash inside a brace group makes the Rust walker search recursively.
+    // Ignore `{` and `}` inside character classes, while still noticing `/` when braces > 0.
     let mut braces = 0usize;
-    let slash_in_group = pattern.chars().any(|ch| {
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut slash_in_group = false;
+    for ch in pattern.chars() {
+        if in_class {
+            if ch == '/' && braces > 0 {
+                slash_in_group = true;
+                break;
+            }
+            if ch == ']' && !class_first {
+                in_class = false;
+            }
+            class_first = false;
+            continue;
+        }
         match ch {
+            '[' => {
+                in_class = true;
+                class_first = true;
+            }
             '{' => braces += 1,
             '}' => braces = braces.saturating_sub(1),
-            '/' => return braces > 0,
+            '/' if braces > 0 => {
+                slash_in_group = true;
+                break;
+            }
             _ => {}
         }
-        false
-    });
+    }
     let mut result = Vec::new();
     for alternative in expanded {
         let alt = normalize(&alternative, components(&alternative), on_disk)?;

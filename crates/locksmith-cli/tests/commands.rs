@@ -107,27 +107,40 @@ fn report(out: &Output) -> String {
 }
 
 fn output_with_timeout(command: &mut Command) -> Output {
-    use std::{
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
 
     let mut process = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while process.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            process.kill().unwrap();
-            process.wait().unwrap();
-            panic!("command did not finish: {command:?}");
-        }
-        thread::sleep(Duration::from_millis(10));
+    let mut stdout = process.stdout.take().unwrap();
+    let mut stderr = process.stderr.take().unwrap();
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let (tx, rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let status = process.wait();
+        let _ = tx.send(());
+        (process, status)
+    });
+    if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+        panic!("command did not finish: {command:?}");
     }
-    process.wait_with_output().unwrap()
+    let (_, status) = waiter.join().unwrap();
+    Output {
+        status: status.unwrap(),
+        stdout: out_reader.join().unwrap(),
+        stderr: err_reader.join().unwrap(),
+    }
 }
 
 fn graph(data: &[u8]) -> Value {
@@ -3308,13 +3321,21 @@ fn inspect_reads_the_lockfiles_own_workspace_without_git_or_writes() {
 }
 
 #[test]
-fn an_unpinned_strict_merge_accepts_only_the_configured_peer_exception() {
+fn an_unpinned_strict_merge_uses_unspecified_peer_policy_consistently() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = json!({"dependencies":{"plugin":"1.0.0","host":"2.0.0"}});
     let raw = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"plugin":{"specifier":"1.0.0","version":"1.0.0(host@2.0.0)"},"host":{"specifier":"2.0.0","version":"2.0.0"}}}},"packages":{"plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1"}},"host@2.0.0":{"resolution":{}}},"snapshots":{"plugin@1.0.0(host@2.0.0)":{"dependencies":{"host":"2.0.0"}},"host@2.0.0":{}}});
     fs::write(dir.path().join("pnpm-lock.yaml"), raw.to_string()).unwrap();
-    for allowed in [true, false] {
+    for (pinned, allowed, expected_code) in [
+        (false, false, 1),
+        (false, true, 1),
+        (true, false, 1),
+        (true, true, 0),
+    ] {
         let mut cfg = json!({"strictPeerDependencies":true});
+        if pinned {
+            cfg["packageManager"] = json!("pnpm@10.34.9");
+        }
         if allowed {
             cfg["peerDependencyRules"] = json!({"allowAny":["host"]});
         }
@@ -3334,11 +3355,11 @@ fn an_unpinned_strict_merge_accepts_only_the_configured_peer_exception() {
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(if allowed { 0 } else { 1 }),
-            "{}",
+            Some(expected_code),
+            "pinned={pinned} allowed={allowed}: {}",
             report(&out)
         );
-        if !allowed {
+        if expected_code != 0 {
             assert!(String::from_utf8_lossy(&out.stderr).contains("peer"));
         }
     }

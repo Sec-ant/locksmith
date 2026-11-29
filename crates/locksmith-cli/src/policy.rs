@@ -31,9 +31,7 @@ impl Policy {
                 .ok_or("strictPeerDependencies must be a boolean")?,
         };
         let version = self.0.clone().or_else(|| result.recorded_pnpm_version());
-        let matching = version.as_ref().map_or(PeerVersionMatching::Semver, |v| {
-            PeerVersionMatching::for_pnpm(Some(v))
-        });
+        let matching = PeerVersionMatching::for_pnpm(version.as_ref());
         let rules = PeerRules::from_pnpm(raw, matching)?;
         let issues = locksmith::inspect_peers(result, &rules, Some(manifests));
         if strict && !issues.is_empty() {

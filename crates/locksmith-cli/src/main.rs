@@ -141,7 +141,6 @@ fn main() -> ExitCode {
             }
             ui.print_error(&*error);
             match error.downcast_ref::<LockfileError>() {
-                _ if driver => ExitCode::from(1),
                 Some(
                     LockfileError::Conflicts(_)
                     | LockfileError::ResolutionRequired { .. }
@@ -153,6 +152,7 @@ fn main() -> ExitCode {
                     | LockfileError::InvalidGraph(_)
                     | LockfileError::ManifestMismatch { .. },
                 ) if validating => ExitCode::from(1),
+                _ if driver => ExitCode::from(2),
                 _ => ExitCode::from(2),
             }
         }
