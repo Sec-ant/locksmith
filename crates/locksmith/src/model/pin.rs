@@ -7,44 +7,37 @@ fn is_suffix_token(token: &str) -> bool {
         || crate::model::checksum::HashStyle::recognize(token).is_some()
 }
 
-fn strip_trailing_parens(snapshot: &str, only_suffix_tokens: bool) -> &str {
-    let mut rest = snapshot;
-    while let Some(before_close) = rest.strip_suffix(')') {
-        let mut depth = 1usize;
-        let mut open = None;
-        for (i, b) in before_close.bytes().enumerate().rev() {
-            match b {
-                b')' => depth += 1,
-                b'(' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        open = Some(i);
-                        break;
-                    }
+/// Split the last balanced parenthesized group, including nested peer contexts.
+fn trailing_group(reference: &str) -> Option<(&str, &str)> {
+    let before_close = reference.strip_suffix(')')?;
+    let mut depth = 1;
+    for (i, byte) in before_close.bytes().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i > 0).then(|| (&reference[..i], &before_close[i + 1..]));
                 }
-                _ => {}
             }
-        }
-        match open {
-            Some(i)
-                if i > 0 && (!only_suffix_tokens || is_suffix_token(&before_close[i + 1..])) =>
-            {
-                rest = &before_close[..i];
-            }
-            _ => break,
+            _ => {}
         }
     }
-    rest
+    None
 }
 
-/// Derive the `packages` key from a snapshot key, matching pnpm's trailing-parenthesis stripping.
-pub(crate) fn package_key(snapshot: &str) -> &str {
-    strip_trailing_parens(snapshot, false)
+/// pnpm removes all trailing groups when deriving a packages key from a snapshot.
+pub(crate) fn package_key(mut snapshot: &str) -> &str {
+    while let Some((base, _)) = trailing_group(snapshot) {
+        snapshot = base;
+    }
+    snapshot
 }
 
-/// Strip only real pnpm peer/patch suffixes while keeping URLs ending in `)` intact.
-pub(crate) fn strip_peer_suffix(reference: &str) -> &str {
-    strip_trailing_parens(reference, true)
+pub(crate) fn without_last_peer_suffix(reference: &str) -> Option<&str> {
+    trailing_group(reference)
+        .filter(|(_, token)| is_suffix_token(token))
+        .map(|(base, _)| base)
 }
 
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
@@ -81,7 +74,6 @@ pub(crate) fn alias(specifier: &str) -> Option<(&str, &str)> {
 
 pub(crate) fn is_dist_tag(selector: &str) -> bool {
     !selector.is_empty()
-        && selector.bytes().any(|c| c.is_ascii_alphanumeric())
         && selector
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-!~*'()".contains(&c))

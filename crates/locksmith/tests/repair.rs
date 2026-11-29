@@ -1017,6 +1017,12 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
         "npm:real-package@_canary",
         "npm:real-package@-canary",
         "npm:real-package@next!",
+        "npm:real-package@_",
+        "npm:real-package@--",
+        "npm:real-package@!",
+        "npm:real-package@()",
+        "npm:real-package@~",
+        "npm:real-package@.",
     ] {
         let tag_lock = json!({
             "lockfileVersion": "9.0",
@@ -1066,6 +1072,10 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
         ),
         (
             "https://registry.example/tool.tgz?build=(1)",
+            "tool@https://registry.example/tool.tgz?build=",
+        ),
+        (
+            "https://registry.example/tool.tgz?build=(peer@2.0.0)",
             "tool@https://registry.example/tool.tgz?build=",
         ),
     ] {

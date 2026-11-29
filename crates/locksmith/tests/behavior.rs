@@ -691,6 +691,24 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
     });
     validate(paren_doc).unwrap();
 
+    // The catalog URL ends with a literal peer-shaped group. Only groups
+    // appended after the complete declared URL identify peer instances.
+    let literal = "https://registry.example/tool.tgz?build=(peer@2.0.0)";
+    for suffix in ["", "(host@3.0.0)", "(host@3.0.0)(peer@4.0.0)"] {
+        let reference = format!("@scope/tool@{literal}{suffix}");
+        let mut doc = graph(
+            json!({".":{"dependencies":{"alias":{"specifier":"catalog:","version":reference}}}}),
+            json!({&reference:{}}),
+        );
+        doc["catalogs"] = json!({"default":{"alias":{"specifier":literal,"version":"1.2.3"}}});
+        doc["packages"]["@scope/tool@https://registry.example/tool.tgz?build="] =
+            json!({"resolution":{"tarball":literal},"version":"1.2.3"});
+        validate(doc.clone()).unwrap();
+        doc["catalogs"]["default"]["alias"]["specifier"] =
+            json!("https://registry.example/tool.tgz?build=(other@2.0.0)");
+        assert!(validate(doc).is_err());
+    }
+
     // Percent-encoded parentheses in the importer pin and packages key also validate.
     let encoded_url = "https://registry.example/tool.tgz?build=%281%29";
     let encoded_key = format!("tool@{encoded_url}");

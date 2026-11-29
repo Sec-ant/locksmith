@@ -80,24 +80,54 @@ pub(crate) fn accepts_pin(
     )
 }
 
-fn same_tarball_url(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
+// pnpm sometimes escapes literal parentheses in importer references. Keep
+// the original spelling for looking up package keys in the lockfile.
+fn tarball_url_len(candidate: &str, url: &str) -> Option<usize> {
+    if candidate.starts_with(url) {
+        return Some(url.len());
     }
-    let decode = |s: &str| s.replace("%28", "(").replace("%29", ")");
-    decode(a) == decode(b)
+    fn next(bytes: &[u8]) -> Option<(u8, &[u8])> {
+        match bytes {
+            [b'%', b'2', b'8', rest @ ..] => Some((b'(', rest)),
+            [b'%', b'2', b'9', rest @ ..] => Some((b')', rest)),
+            [first, rest @ ..] => Some((*first, rest)),
+            [] => None,
+        }
+    }
+    let mut actual = candidate.as_bytes();
+    let mut expected = url.as_bytes();
+    while let Some((want, rest)) = next(expected) {
+        let (got, remaining) = next(actual)?;
+        if got != want {
+            return None;
+        }
+        actual = remaining;
+        expected = rest;
+    }
+    Some(candidate.len() - actual.len())
 }
 
 fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String> {
-    let pin = pin::strip_peer_suffix(reference);
-    if same_tarball_url(pin, url) {
-        return Some(format!("{name}@{pin}"));
+    // The declared URL determines where its path/query ends. A literal "(peer@1)"
+    // in that URL is indistinguishable from a suffix without this evidence.
+    let (package, mut candidate) =
+        if reference.starts_with("http://") || reference.starts_with("https://") {
+            (name, reference)
+        } else {
+            let (i, _) = reference.match_indices('@').find(|(i, _)| {
+                let tail = &reference[i + 1..];
+                tail.starts_with("http://") || tail.starts_with("https://")
+            })?;
+            if i == 0 {
+                return None;
+            }
+            (&reference[..i], &reference[i + 1..])
+        };
+    let end = tarball_url_len(candidate, url)?;
+    while candidate.len() > end {
+        candidate = pin::without_last_peer_suffix(candidate)?;
     }
-    // Aliased tarball pins have the form `<real-package>@<url>` where `<url>` starts with http(s)://.
-    let scheme_pos = pin.find("@https://").or_else(|| pin.find("@http://"))?;
-    let pkg = &pin[..scheme_pos];
-    let target_url = &pin[scheme_pos + 1..];
-    (!pkg.is_empty() && same_tarball_url(target_url, url)).then(|| pin.to_owned())
+    (candidate.len() == end).then(|| format!("{package}@{candidate}"))
 }
 
 fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -> bool {
@@ -132,7 +162,7 @@ pub(crate) fn tarball_matches(
     let matches = |package: &Value| {
         package["resolution"]["tarball"]
             .as_str()
-            .is_some_and(|tarball| same_tarball_url(tarball, url))
+            .is_some_and(|tarball| tarball_url_len(tarball, url) == Some(tarball.len()))
             && package["version"]
                 .as_str()
                 .is_some_and(|v| entry["version"] == v)
