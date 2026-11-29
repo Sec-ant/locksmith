@@ -4,7 +4,7 @@ case "$1" in
   registry-64|registry-512)
     size=${1#registry-}
     shift
-    exec python3 "$(dirname "$0")/registry.py" "${LOCKSMITH_BIN:-locksmith}" "$size" "$@" ;;
+    exec node "$(dirname "$0")/registry.mjs" "${LOCKSMITH_BIN:-locksmith}" "$size" "$@" ;;
 esac
 cd "$LOCKSMITH_BENCH_DIR/worktree"
 case "$1" in
