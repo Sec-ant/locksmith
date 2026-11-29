@@ -40,8 +40,14 @@ pub fn run(
     drop(revision_span);
     let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
     let mut blobs = Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
-    let project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
-    let working = Project::from_files_with_depth(None, max_depth, working_file)?;
+    let mut project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
+    let mut working = Project::from_files_with_depth(None, max_depth, working_file)?;
+    let base_hooks =
+        crate::hooks::Hooks::git(&mut project, tree, prefix, max_depth, &blobs.conflicts)?;
+    let work_hooks =
+        crate::hooks::Hooks::working(&mut working, Path::new("."), workspace_root, max_depth)?;
+    base_hooks.prepare()?;
+    work_hooks.prepare()?;
     let policy = Policy::from_project(&working);
     let path = format!("{prefix}pnpm-lock.yaml");
     let baseline_text = blobs
@@ -146,6 +152,7 @@ pub fn run(
     } else {
         BTreeMap::new()
     };
+    base_hooks.manifests(&mut before)?;
     let recorded = include_generated_members(
         &working,
         &baseline,
@@ -155,6 +162,7 @@ pub fn run(
         &mut before,
         &mut after,
     )?;
+    work_hooks.manifests(&mut after)?;
     let importers: BTreeSet<_> = before.keys().chain(after.keys()).collect();
     let changes: Vec<_> = importers
         .into_iter()
@@ -166,6 +174,7 @@ pub fn run(
         .collect();
     let result = crate::registry::resolve(
         crate::registry::Lookup::Converge,
+        &work_hooks,
         allow_network.then_some(crate::registry::ProjectRc::Working),
         &working.config,
         working.pnpm_version.as_ref().map(|v| v.major()),
@@ -187,6 +196,24 @@ pub fn run(
             .map_err(|e| vec![e])
         },
     )?;
+    // The installed graph witnesses the worktree hook's published dependency
+    // records. A baseline-only snapshot may come from different helper files.
+    if work_hooks.can_change_graph()
+        && let (Some(merged), Some(installed)) = (result.project(), candidate.project())
+        && !config.has_identity_pnpmfile(installed.get("pnpmfileChecksum"))
+    {
+        for section in ["packages", "snapshots"] {
+            for (id, record) in merged[section].as_object().into_iter().flatten() {
+                if installed[section].get(id) != Some(record) {
+                    return Err(format!(
+                        "pnpmfile: the installed graph does not witness {section} / {id}"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
     Ok((
         original_working,

@@ -125,7 +125,7 @@ pub(super) fn repair<'a>(
                 update_catalog(
                     &mut result,
                     metadata,
-                    context.configuration,
+                    context,
                     catalog,
                     name,
                     range,
@@ -216,7 +216,7 @@ pub(super) fn repair<'a>(
 fn update_catalog(
     result: &mut Cow<'_, Value>,
     metadata: &Value,
-    config: &crate::WorkspaceConfig,
+    context: &crate::RepairContext<'_>,
     catalog: &str,
     name: &str,
     range: &str,
@@ -225,6 +225,7 @@ fn update_catalog(
 ) -> Result<(), LockfileError> {
     // pnpm accepts a satisfied importer even when the lock contains
     // no snapshot for this catalog entry.
+    let config = context.configuration;
     let current = result["catalogs"][catalog].get(name);
     let entry_fits = |entry: &Value| {
         if workspace_link.is_some() {
@@ -258,6 +259,7 @@ fn update_catalog(
                 name,
                 range,
                 config,
+                context.registry,
                 "missing catalog resolution".into(),
             ));
         };

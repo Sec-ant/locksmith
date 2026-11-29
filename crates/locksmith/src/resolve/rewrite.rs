@@ -766,6 +766,7 @@ impl SnapshotRepair<'_, '_> {
                 actual_name,
                 desired,
                 sources.configuration,
+                sources.registry,
                 format!("no compatible locked instance satisfies override/patch {desired}"),
             )
         })?;

@@ -1,0 +1,108 @@
+//! Evidence for merging without running repository JavaScript.
+use crate::{Value, WorkspaceConfig, model::checksum};
+
+impl WorkspaceConfig {
+    /// Check the configured hook sources against the checksum written by pnpm.
+    #[must_use]
+    pub fn matches_pnpmfile(&self, recorded: Option<&Value>) -> bool {
+        checksum::hooks_match(self.resolution.pnpmfile_checksum.as_ref(), recorded)
+    }
+
+    /// Whether the recorded hook consists entirely of verified empty exports or
+    /// identity readPackage functions. Other JavaScript requires source evidence.
+    pub fn has_identity_pnpmfile(&self, recorded: Option<&Value>) -> bool {
+        // pnpm excludes the global hook from the recorded checksum.
+        if self.resolution.parameters.contains_key("globalPnpmfile") {
+            return false;
+        }
+        let hook = self.resolution.pnpmfile_checksum.as_ref();
+        hook.and_then(Value::as_object).is_some_and(|files| {
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|(path, body)| body.as_str().is_some_and(|js| identity_export(path, js)))
+                && checksum::hooks_match(hook, recorded)
+        })
+    }
+}
+
+// Recognize complete, closed expressions, never search a script for a return
+// statement. Unrecognized syntax (including imports and other hooks) is opaque.
+fn identity_export(path: &str, mut source: &str) -> bool {
+    let mut tokens = Vec::new();
+    while !source.is_empty() {
+        let rest = source.trim_start_matches([' ', '\t', '\r', '\n']);
+        if tokens.last() == Some(&"return")
+            && source[..source.len() - rest.len()].contains(['\n', '\r'])
+        {
+            return false; // JavaScript automatic semicolon insertion.
+        }
+        source = rest;
+        if source.is_empty() {
+            break;
+        }
+        let word = source
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+            .count();
+        let len = if word > 0 {
+            word
+        } else if source.starts_with("=>") {
+            2
+        } else if source.starts_with(['.', '=', '{', '}', '(', ')', ',', ';', ':']) {
+            1
+        } else {
+            return false;
+        };
+        let (token, rest) = source.split_at(len);
+        tokens.push(token);
+        if tokens.len() > 32 {
+            return false;
+        }
+        source = rest;
+    }
+    let module = tokens.strip_suffix(&[";"]).unwrap_or(&tokens);
+    let object = if path.ends_with(".cjs") {
+        module.strip_prefix(&["module", ".", "exports", "="][..])
+    } else if path.ends_with(".mjs") {
+        module.strip_prefix(&["export", "default"][..])
+    } else {
+        None
+    };
+    let hooks = if let Some(object) = object {
+        if object == ["{", "}"] {
+            return true;
+        }
+        let Some(inner) = object
+            .strip_prefix(&["{", "hooks", ":"][..])
+            .and_then(|v| v.strip_suffix(&["}"]))
+        else {
+            return false;
+        };
+        inner.strip_suffix(&[","]).unwrap_or(inner)
+    } else if path.ends_with(".mjs") {
+        let Some(hooks) = module.strip_prefix(&["export", "const", "hooks", "="][..]) else {
+            return false;
+        };
+        hooks
+    } else {
+        return false;
+    };
+    let Some(fields) = hooks
+        .strip_prefix(&["{"])
+        .and_then(|v| v.strip_suffix(&["}"]))
+    else {
+        return false;
+    };
+    match fields.strip_suffix(&[","]).unwrap_or(fields) {
+        [] => true,
+        ["readPackage", "(", arg, ")", "{", "return", value, "}"]
+        | ["readPackage", "(", arg, ")", "{", "return", value, ";", "}"]
+        | ["readPackage", ":", arg, "=>", value]
+        | ["readPackage", ":", "(", arg, ")", "=>", value] => {
+            arg == value
+                && arg.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        }
+        _ => false,
+    }
+}

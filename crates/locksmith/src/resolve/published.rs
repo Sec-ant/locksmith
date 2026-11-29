@@ -199,10 +199,14 @@ pub(crate) fn need_version(
     name: &str,
     spec: &str,
     config: &WorkspaceConfig,
+    registry: Option<&RegistryMetadata>,
     reason: String,
 ) -> LockfileError {
     let lookup = lookup(name, spec, config);
-    if lookup.is_some() && config.resolution.pnpmfile_checksum.is_some() {
+    if lookup.is_some()
+        && config.resolution.pnpmfile_checksum.is_some()
+        && !registry.is_some_and(|r| r.hook_processed)
+    {
         return missing(
             path,
             format!(
@@ -213,48 +217,50 @@ pub(crate) fn need_version(
     request(missing(path, reason), lookup)
 }
 
-fn effective_manifest<'a>(
-    raw: &'a Value,
-    config: &WorkspaceConfig,
-) -> Result<Cow<'a, Value>, LockfileError> {
-    let mut result = Cow::Borrowed(raw);
-    let name = raw["name"].as_str().expect("validated published name");
-    let version = raw["version"]
-        .as_str()
-        .expect("validated published version");
-    for (selector, extension) in config
-        .resolution
-        .package_extensions
-        .as_ref()
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        if !manifest::parent_matches(selector, name, version) {
-            continue;
-        }
-        for field in [
-            "dependencies",
-            "optionalDependencies",
-            "peerDependencies",
-            "peerDependenciesMeta",
-        ] {
-            if let Some(additions) = extension.get(field).and_then(Value::as_object) {
-                let entries = result
-                    .to_mut()
-                    .as_object_mut()
-                    .expect("published manifest")
-                    .entry(field)
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .ok_or_else(|| missing(&[name, field], "expected mapping"))?;
-                for (k, v) in additions {
-                    entries.entry(k.clone()).or_insert_with(|| v.clone());
+impl WorkspaceConfig {
+    /// Apply project package extensions to an authored manifest before readPackage.
+    ///
+    /// # Errors
+    /// Returns an error when an extended dependency group is not a mapping.
+    pub fn extend_manifest<'a>(&self, raw: &'a Value) -> Result<Cow<'a, Value>, LockfileError> {
+        let mut result = Cow::Borrowed(raw);
+        let Some(name) = raw["name"].as_str() else {
+            return Ok(result);
+        };
+        let version = raw["version"].as_str().unwrap_or("");
+        for (selector, extension) in self
+            .resolution
+            .package_extensions
+            .as_ref()
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if !manifest::parent_matches(selector, name, version) {
+                continue;
+            }
+            for field in [
+                "dependencies",
+                "optionalDependencies",
+                "peerDependencies",
+                "peerDependenciesMeta",
+            ] {
+                if let Some(additions) = extension.get(field).and_then(Value::as_object) {
+                    let mut merged = additions.clone();
+                    if let Some(current) = result.get(field) {
+                        merged.extend(
+                            current
+                                .as_object()
+                                .ok_or_else(|| missing(&[name, field], "expected mapping"))?
+                                .clone(),
+                        );
+                    }
+                    result.to_mut()[field] = Value::Object(merged);
                 }
             }
         }
+        Ok(result)
     }
-    Ok(result)
 }
 
 pub(super) fn original(
@@ -291,7 +297,9 @@ pub(crate) fn declaration(
     } else {
         vec!["snapshots", key, name]
     };
-    let lookup = if config.resolution.pnpmfile_checksum.is_none() {
+    let lookup = if config.resolution.pnpmfile_checksum.is_none()
+        || registry.is_some_and(|r| r.hook_processed)
+    {
         RegistryRequest::manifest(key)
     } else {
         None
@@ -306,7 +314,11 @@ pub(crate) fn declaration(
             "published distribution integrity differs from the locked release",
         ));
     }
-    let raw = effective_manifest(&publication.manifest, config)?;
+    let raw = if registry.is_some_and(|r| r.hook_processed) {
+        Cow::Borrowed(&publication.manifest)
+    } else {
+        config.extend_manifest(&publication.manifest)?
+    };
     raw[group]
         .get(name)
         .map(|v| {
@@ -345,7 +357,9 @@ pub(crate) fn records(
         return Ok(Value::Null);
     }
     let config = context.configuration;
-    if config.resolution.pnpmfile_checksum.is_some() || metadata.get("pnpmfileChecksum").is_some() {
+    if (config.resolution.pnpmfile_checksum.is_some() || metadata.get("pnpmfileChecksum").is_some())
+        && !registry.hook_processed
+    {
         return Err(missing(
             &["pnpmfileChecksum"],
             "new releases require the project's effective hook output",
@@ -356,7 +370,11 @@ pub(crate) fn records(
     let mut needed = BTreeSet::new();
     for key in keys.collect::<BTreeSet<_>>() {
         let publication = &registry.releases[key];
-        let raw = effective_manifest(&publication.manifest, config)?;
+        let raw = if registry.hook_processed {
+            Cow::Borrowed(&publication.manifest)
+        } else {
+            config.extend_manifest(&publication.manifest)?
+        };
         let declarations = published_declarations(&raw, key, &rules, config, &mut needed)?;
         releases.push((key, publication, raw, declarations));
     }
@@ -473,6 +491,7 @@ pub(crate) fn records(
                     name,
                     spec,
                     config,
+                    Some(registry),
                     format!("no locked resolution satisfies {spec}"),
                 );
                 if peer.is_some()

@@ -7,6 +7,7 @@ const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 
 mod bootstrap;
 mod compatibility;
+mod hooks;
 
 pub(crate) use bootstrap::locked_config_resolution;
 pub(crate) use compatibility::{
@@ -347,11 +348,16 @@ impl WorkspaceConfig {
         .into_iter()
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
+        if value["ignorePnpmfile"] != true
+            && let Some(path) = value.get("globalPnpmfile").filter(|p| p.is_string())
+        {
+            parameters.insert("globalPnpmfile".into(), path.clone());
+        }
         if decode::<bool>(value, "dedupeInjectedDeps")? == Some(false) {
             parameters.insert("dedupeInjectedDeps".into(), Value::Bool(false));
         }
         let normalize_hook_path = |p: &str| p.strip_prefix("./").unwrap_or(p).to_owned();
-        let mut hook_paths: Vec<String> = match value.get("pnpmfile") {
+        let hook_paths: Vec<String> = match value.get("pnpmfile") {
             Some(Value::String(s)) => vec![normalize_hook_path(s)],
             Some(Value::Array(items)) => items
                 .iter()
@@ -364,7 +370,7 @@ impl WorkspaceConfig {
             },
         };
         if !hook_paths.is_empty() {
-            hook_paths.sort_unstable();
+            // pnpm sorts paths for its checksum but executes hooks in declaration order.
             parameters.insert("pnpmfile".into(), Value::from(hook_paths));
         }
         let lockfile = &value["lockfile"];

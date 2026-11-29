@@ -77,7 +77,7 @@ git config merge.locksmith.driver './node_modules/.bin/locksmith driver run %O %
 
 Git now calls Locksmith during merges and rebases when the lockfile needs a three-way merge. The driver reads the merged workspace declarations, selects records against them, and prefers the mainline version when both pins fit equally well.
 
-When a pnpmfile is active, the driver checks that a source lock processed by the same hook records each selected dependency declaration. If the hook could account for a discrepancy, Git pauses and you can supply the effective manifests with `merge --context`.
+The driver runs the merged workspace’s pnpmfile on its package manifests. Reusing published package records under a hook that can change them also needs a source lock with matching tracked inputs. If Git pauses, supply effective declarations and verified package records with `merge --context`, or resolve the lock with pnpm.
 
 The driver uses `origin/HEAD` by default. To use another mainline, set `locksmith.mainline` in your clone. If neither is available, ties keep `ours`.
 
@@ -109,13 +109,15 @@ pnpm locksmith repair --diff
 pnpm locksmith repair --write
 ```
 
-Repair checks dependencies reachable from the workspace projects. By default it preserves unrelated, unreachable records, including stale ones; pass `--no-orphans` to prune unreachable `snapshots` and `packages` (including broken orphans), and `--canonical` to emit pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order). Run `locksmith validate pnpm-lock.yaml` to check every recorded reference. Without those flags, a healthy lock comes back byte-for-byte. Repair preserves valid pins and can recover missing records from parent commits or, with `--allow-network`, from registry metadata. When a pnpmfile is active, repair asks for effective declarations before rewriting a workspace importer. If the available evidence leaves a dependency unresolved, the command reports it on stderr and leaves stdout empty.
+Repair checks dependencies reachable from the workspace projects. By default it preserves unrelated, unreachable records, including stale ones; pass `--no-orphans` to prune unreachable `snapshots` and `packages` (including broken orphans), and `--canonical` to emit pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order). Run `locksmith validate pnpm-lock.yaml` to check every recorded reference. Without those flags, a healthy lock comes back byte-for-byte. Repair preserves valid pins and can recover missing records from parent commits or, with `--allow-network`, from registry metadata. Repair runs the revision’s pnpmfile on workspace declarations and on original registry manifests obtained with `--allow-network`. Recovering a published snapshot from a parent lock also requires compatible hook inputs. For example, a helper file can change the snapshot even when the pnpmfile itself has the same checksum. This also applies to parent locks supplied through `--context`. If the available evidence leaves a dependency unresolved, the command reports it on stderr and leaves stdout empty.
 
 ## Validate a lockfile
 
 Run `locksmith validate [FILE]` to check YAML structure and internal references, including duplicate keys and missing snapshots. The path defaults to `pnpm-lock.yaml` in the current directory. Pass `--no-orphans` to fail if any `snapshots` or `packages` are unreachable from `importers`, and `--canonical` to fail if key order or YAML formatting diverges from pnpm 9–12 canonical output (preserving `overrides` order). This mode only reads the lockfile and runs offline.
 
-Use `locksmith validate --workspace [FILE]` to also check that workspace members, dependency declarations, recorded settings, and configured patches match the lockfile. A `workspace:` dependency must have a local pin. A relative `workspace:` link must point to the declared path, which pnpm allows to be absent from the checkout. For a named dependency, the selected member must have the declared name and satisfy any explicit version range. Some pnpm releases reuse a frozen link after its target changes. The lockfile's directory is the workspace root. The check reads local inputs, works outside Git, and does not install packages. A workspace with `pnpm-workspace.yaml` can omit its root package manifest. The check returns `2` if a pnpmfile can change the effective declarations.
+Use `locksmith validate --workspace [FILE]` to also check that workspace members, dependency declarations, recorded settings, and configured patches match the lockfile. A `workspace:` dependency must have a local pin. A relative `workspace:` link must point to the declared path, which pnpm allows to be absent from the checkout. For a named dependency, the selected member must have the declared name and satisfy any explicit version range. Some pnpm releases reuse a frozen link after its target changes. The lockfile's directory is the workspace root. The check reads local inputs, works outside Git, and does not install packages. A workspace with `pnpm-workspace.yaml` can omit its root package manifest. With an active pnpmfile, the check compares the lock to the declarations returned by the hook. A mismatch returns `1`. An unavailable hook or unsupported execution input returns `2`.
+
+Workspace validation, revision repair, convergence, and the Git driver share an embedded QuickJS runtime. It loads CommonJS and ES modules, runs asynchronous `readPackage` hooks, and supports Node path operations and read-only UTF-8 file access within the selected workspace root. Git operations read imported helpers from the selected revision. Projects without hooks skip runtime initialization. The host supports `updateConfig` and `preResolution` when the required inputs are available, and checks `afterAllResolved` against the resulting lock. Hooks that need additional pnpm install state, change an already-resolved lock, or require unavailable Node APIs report an error. Explicit `--context` manifests are already effective.
 
 When the workspace omits `packages` and the pnpm version is unknown, Locksmith selects only the root package. Projects using the recursive default of pnpm before 10.5 can declare their pnpm version in `packageManager`.
 
@@ -125,7 +127,7 @@ Mixed `ignoredOptionalDependencies` rules can expose a difference between fresh 
 
 ## Inspect peer bindings and package instances
 
-Run `pnpm locksmith inspect` from the workspace for a text report, or pass a lockfile path. Use `--json` for structured output.
+Run `pnpm locksmith inspect` from the workspace for a text report, or pass a lockfile path. The report uses the peer rules returned by the workspace’s `updateConfig` hook and reads linked provider versions from disk. Use `--json` for structured output.
 
 ```sh
 pnpm locksmith inspect --json

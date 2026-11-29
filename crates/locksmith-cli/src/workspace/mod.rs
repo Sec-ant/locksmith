@@ -209,9 +209,18 @@ impl Project {
         root: Value,
         recorded_version: Option<node_semver::Version>,
         max_parent_depth: usize,
-        mut read: impl FnMut(&str) -> Result<Option<String>>,
+        read: impl FnMut(&str) -> Result<Option<String>>,
     ) -> Result<Self> {
         let version = locksmith::WorkspaceConfig::project_pnpm_version(&root, recorded_version);
+        Self::for_version(root, version, max_parent_depth, read)
+    }
+
+    pub fn for_version(
+        root: Value,
+        version: Option<node_semver::Version>,
+        max_parent_depth: usize,
+        mut read: impl FnMut(&str) -> Result<Option<String>>,
+    ) -> Result<Self> {
         let (mut config, workspace) = settings(&root, version.as_ref(), &mut read)?;
         // The core uses hook identity to select already-locked evidence. A
         // newly composed hook with no matching source must remain unresolved.
@@ -233,7 +242,9 @@ impl Project {
                 }
             }
         }
-        if !hooks.is_empty() {
+        if !hooks.is_empty()
+            || (config["ignorePnpmfile"] != true && config["globalPnpmfile"].is_string())
+        {
             config["pnpmfileChecksum"] = Value::Object(hooks);
         }
         Ok(Self {

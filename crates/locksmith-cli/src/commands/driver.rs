@@ -9,7 +9,6 @@ use std::{
 };
 
 use locksmith::{Lockfile, MergeContext};
-use serde_json::Value;
 
 use crate::{
     ExitStatus, Result,
@@ -239,72 +238,42 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
     }
 }
 
-struct HookDiff {
-    changed_importers: BTreeSet<String>,
-    external_changed: bool,
-}
-
-fn hook_tree_diff(
-    revision: &str,
-    merged_tree: &str,
-    lock_path: &str,
-    prefix: &str,
-) -> Result<HookDiff> {
-    let listing = git::output_bytes(&[
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        revision,
-        merged_tree,
-    ])?;
-    let mut changed_importers = BTreeSet::new();
-    let mut external_changed = false;
-    for raw in listing.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let Ok(file) = std::str::from_utf8(raw) else {
-            external_changed = true;
-            continue;
-        };
-        if file == lock_path {
-            continue;
-        }
-        if let Some(rel) = file.strip_prefix(prefix) {
-            if workspace::MANIFEST_NAMES.contains(&rel) {
-                changed_importers.insert(".".to_owned());
-                continue;
-            }
-            if let Some((dir, name)) = rel.rsplit_once('/')
-                && workspace::MANIFEST_NAMES.contains(&name)
-            {
-                changed_importers.insert(dir.to_owned());
-                continue;
-            }
-        }
-        external_changed = true;
-    }
-    Ok(HookDiff {
-        changed_importers,
-        external_changed,
-    })
-}
-
-/// The driver reads authored manifests. An active readPackage hook can add, remove or
-/// rewrite declarations based on any field of a package manifest or external repository
-/// files. Every importer in the merged lockfile therefore needs a single witness processed
-/// by the same hook whose repository inputs (non-manifest files), authored manifest, and
-/// recorded dependency specifiers all match.
+/// A hook can read any tracked file, including another workspace's manifest
+/// or a symlink target. Only a source with the same repository inputs can
+/// witness its published dependency records. Importers use executed declarations.
 fn check_hook_declarations(
     result: &Lockfile,
     sources: &merge::Sources,
     context: &MergeContext<'_>,
-    diffs: &[Option<HookDiff>; 3],
+    revisions: &[String; 3],
+    merged_tree: &str,
+    lock_path: &str,
+    hooks: &crate::hooks::Hooks,
 ) -> Result<()> {
-    let Some(hook) = &context.configuration.resolution.pnpmfile_checksum else {
+    let Some(project) = result.project() else {
         return Ok(());
     };
+    let Some(hook) = &context.configuration.resolution.pnpmfile_checksum else {
+        if project.get("pnpmfileChecksum").is_some() {
+            return Err("source for the recorded pnpmfile is unavailable; merge with the effective workspace declarations".into());
+        }
+        return Ok(());
+    };
+    if !context
+        .configuration
+        .matches_pnpmfile(project.get("pnpmfileChecksum"))
+    {
+        return Err(
+            "pnpmfileChecksum differs; merge with the effective workspace declarations".into(),
+        );
+    }
+    if !hooks.can_change_graph()
+        || context
+            .configuration
+            .has_identity_pnpmfile(project.get("pnpmfileChecksum"))
+    {
+        return Ok(());
+    }
     let parsed;
     let locks = match sources {
         merge::Sources::Parsed(locks) => locks.each_ref().map(Some),
@@ -313,59 +282,32 @@ fn check_hook_declarations(
             parsed.each_ref().map(Option::as_ref)
         }
     };
-    let Some(project) = result.project() else {
-        return Ok(());
-    };
-    let witnesses: Vec<_> = locks
-        .into_iter()
-        .enumerate()
-        .zip(context.configurations)
-        .filter(|((side, _), config)| {
-            config.resolution.pnpmfile_checksum.as_ref() == Some(hook)
-                && diffs[*side]
-                    .as_ref()
-                    .is_some_and(|diff| !diff.external_changed)
-        })
-        .filter_map(|((side, lock), _)| Some((side, lock?.project()?)))
-        .filter(|(_, source)| source["pnpmfileChecksum"] == project["pnpmfileChecksum"])
-        .collect();
-    let groups = ["dependencies", "optionalDependencies", "devDependencies"];
-    let importer_matches = |side: usize, witness: &Value, id: &str, selected: &Value| {
-        if diffs[side]
-            .as_ref()
-            .is_none_or(|diff| diff.changed_importers.contains(id))
-        {
-            return false;
-        }
-        let Some(source_importer) = witness["importers"].get(id) else {
-            return false;
+    let mut witnesses = Vec::new();
+    for ((lock, config), revision) in locks.into_iter().zip(context.configurations).zip(revisions) {
+        let Some(source) = lock.and_then(Lockfile::project) else {
+            continue;
         };
-        groups.iter().all(|group| {
-            let lhs = selected.get(*group).and_then(Value::as_object);
-            let rhs = source_importer.get(*group).and_then(Value::as_object);
-            match (lhs, rhs) {
-                (None, None) => true,
-                (Some(a), Some(b)) => {
-                    a.len() == b.len()
-                        && a.iter().all(|(name, dep)| {
-                            b.get(name)
-                                .is_some_and(|w| w.get("specifier") == dep.get("specifier"))
-                        })
-                }
-                (Some(a), None) => a.is_empty(),
-                (None, Some(b)) => b.is_empty(),
-            }
-        })
-    };
-    for (id, importer) in project["importers"].as_object().into_iter().flatten() {
-        if !witnesses
-            .iter()
-            .any(|(side, witness)| importer_matches(*side, witness, id, importer))
+        if config.resolution.pnpmfile_checksum.as_ref() != Some(hook)
+            || source["pnpmfileChecksum"] != project["pnpmfileChecksum"]
         {
-            return Err(format!(
-                "pnpmfile may transform {id}; merge with the effective workspace declarations"
-            )
-            .into());
+            continue;
+        }
+        if git::same_hook_inputs(revision, merged_tree, lock_path)? {
+            witnesses.push(source);
+        }
+    }
+    // A readPackage hook can also rewrite a published package's children.
+    // Records from a side with different inputs cannot witness those edges.
+    if witnesses.len() < locks.len() {
+        for section in ["packages", "snapshots"] {
+            for (id, record) in project[section].as_object().into_iter().flatten() {
+                if !witnesses.iter().any(|w| w[section].get(id) == Some(record)) {
+                    return Err(format!(
+                        "pnpmfile may transform {section} / {id}; merge with the effective workspace declarations and verified package records"
+                    )
+                    .into());
+                }
+            }
         }
     }
     Ok(())
@@ -385,7 +327,7 @@ fn resolve(
     let [base, ours, theirs] = revisions
         .each_ref()
         .map(|r| Project::read(&mut blobs, r, prefix, None));
-    let sources = [base?, ours?, theirs?];
+    let mut sources = [base?, ours?, theirs?];
     let root_conflict = workspace::CONFIG_FILES
         .iter()
         .any(|p| conflicts.contains(format!("{prefix}{p}").as_bytes()));
@@ -409,16 +351,19 @@ fn resolve(
     let mut read = |path: &str| blobs.read(&tree, &format!("{prefix}{path}"));
     let (root_name, root) =
         workspace::read_named_manifest(".", &mut read)?.ok_or("missing root package manifest")?;
-    let (project, config, merge) =
+    let ((project, hooks), config, merge) =
         target.workspace_for_candidate(Some(&root), locks.inputs(), |lock| -> Result<_> {
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
-            let project = Project::from_manifest(root.clone(), version, &mut read)?;
+            let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
+            let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts)?;
             let config =
                 project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc"))?;
-            Ok((project, config))
+            Ok(((project, hooks), config))
         })?;
     let dependency_inputs = project_conflicts(&conflicts, prefix, &[&project])?;
-    let manifests = workspace::manifests(&project, &mut blobs, &tree, prefix)?;
+    hooks.prepare()?;
+    let mut manifests = workspace::manifests(&project, &mut blobs, &tree, prefix)?;
+    hooks.manifests(&mut manifests)?;
     if !blobs.conflicts.is_empty() {
         blobs.check_linked_conflicts(
             &tree,
@@ -429,6 +374,9 @@ fn resolve(
                 })
                 .map(|p| format!("{prefix}{p}")),
         )?;
+    }
+    for (source, revision) in sources.iter_mut().zip(revisions) {
+        crate::hooks::Hooks::git(source, revision, prefix, 0, &BTreeSet::new())?;
     }
     let [base, ours, theirs] = sources.each_ref().map(|p| p.configuration());
     let configurations = [base?, ours?, theirs?];
@@ -447,15 +395,6 @@ fn resolve(
         credentials = blobs.read(&revisions[side], &path)?;
     }
     drop(blobs);
-    let hook_diffs = if config.resolution.pnpmfile_checksum.is_some() {
-        [
-            Some(hook_tree_diff(&revisions[0], &tree, path, prefix)?),
-            Some(hook_tree_diff(&revisions[1], &tree, path, prefix)?),
-            Some(hook_tree_diff(&revisions[2], &tree, path, prefix)?),
-        ]
-    } else {
-        [None, None, None]
-    };
     let context = MergeContext {
         target,
         manifests: &manifests,
@@ -468,7 +407,8 @@ fn resolve(
         settings: settings.as_deref(),
         credentials: credentials.as_deref(),
     });
-    let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
-    check_hook_declarations(&result, &locks, &context, &hook_diffs)?;
+    let result = merge::with_context(&merge, &context, &project.config, &hooks, network, ui)?;
+    check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;
+    hooks.check_lock(&result)?;
     Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }

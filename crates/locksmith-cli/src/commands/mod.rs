@@ -160,7 +160,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
         }
         Command::Inspect(args) => {
             let json = args.is_json();
-            inspect::run(&args.file, args.pnpm_version, json, ui)
+            inspect::run(&args.file, args.pnpm_version, json, workspace_root, ui)
         }
         Command::Driver(args) => match args.command {
             DriverCommand::Setup(setup) => driver::setup(&setup, ui),

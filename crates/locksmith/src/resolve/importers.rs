@@ -241,6 +241,7 @@ impl PinSelector<'_, '_> {
                     name,
                     specifier,
                     configuration,
+                    self.sources.registry,
                     format!("no locked resolution satisfies {specifier}"),
                 )
             })?;

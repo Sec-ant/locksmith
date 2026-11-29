@@ -33,7 +33,10 @@ pub fn run(
         .read(commit, &file)?
         .ok_or_else(|| format!("missing {reference}:{file}"))?;
     let version = RepairInput::recorded_pnpm_version(&text);
-    let project = Project::read_with_depth(&mut blobs, commit, prefix, version, max_depth)?;
+    let mut project = Project::read_with_depth(&mut blobs, commit, prefix, version, max_depth)?;
+    let hooks =
+        crate::hooks::Hooks::git(&mut project, commit, prefix, max_depth, &blobs.conflicts)?;
+    hooks.prepare()?;
     let policy = Policy::from_project(&project);
     let config = project.bootstrap_configuration(Some(text.as_str().into()), || {
         blobs.read(commit, &format!("{prefix}.npmrc"))
@@ -41,8 +44,9 @@ pub fn run(
     let patches = workspace::repo_patches_with_depth(&config, prefix, max_depth, |file| {
         blobs.read(commit, file)
     })?;
-    let manifests =
+    let mut manifests =
         workspace::manifests_with_depth(&project, &mut blobs, commit, prefix, max_depth)?;
+    hooks.manifests(&mut manifests)?;
     let context = RepairContext {
         manifests: &manifests,
         configuration: &config,
@@ -58,41 +62,22 @@ pub fn run(
                 if matches!(path.as_slice(), [section, _] if section == "snapshots")) =>
         {
             let parents = parent_revisions(commit)?;
-            let recovered =
-                recover_merge_snapshots(&text, prefix, max_depth, &context, &mut blobs, &parents)?
-                    .ok_or(error)?;
+            let recovered = recover_merge_snapshots(
+                &text, commit, prefix, max_depth, &context, &mut blobs, &parents,
+            )?
+            .ok_or(error)?;
             merge_parents = Some(recovered.parents);
             recovered.input
         }
         other => other?,
     };
-    let result = match input.apply(&context) {
+    let result = match input.apply_effective(&context) {
         Err(LockfileError::ResolutionRequired { .. }) => {
             input.validate_bootstrap(&context)?;
             let evidence = match merge_parents {
                 Some(parents) => parents.into_iter().flatten().collect(),
                 None => {
-                    let mut evidence = Vec::new();
-                    for parent in parent_revisions(commit)? {
-                        if let Some(source) = blobs.read(&parent, &file)?
-                            && source != text
-                        {
-                            let parent_evidence = (|| -> Result<_> {
-                                let lock = Lockfile::try_from(source)?;
-                                let config = parent_configuration(
-                                    &mut blobs, &parent, prefix, max_depth, &lock,
-                                )?;
-                                Ok(ParentEvidence { lock, config })
-                            })();
-                            match parent_evidence {
-                                Ok(parent) => evidence.push(parent),
-                                Err(e) => {
-                                    ui.warning(format!("skipping unusable parent {parent}: {e}"));
-                                }
-                            }
-                        }
-                    }
-                    evidence
+                    git_parent_evidence(commit, prefix, max_depth, &text, &config, &mut blobs, ui)?
                 }
             };
             let parents: Vec<_> = evidence.iter().map(|p| (&p.lock, &p.config)).collect();
@@ -105,6 +90,7 @@ pub fn run(
             drop(blobs);
             registry::resolve(
                 registry::Lookup::Merge,
+                &hooks,
                 network
                     .as_ref()
                     .map(|(settings, credentials)| registry::ProjectRc::Git {
@@ -116,7 +102,7 @@ pub fn run(
                 ui,
                 |registry| {
                     input
-                        .apply(&RepairContext {
+                        .apply_effective(&RepairContext {
                             parents: &parents,
                             registry,
                             ..context
@@ -130,6 +116,7 @@ pub fn run(
             other?
         }
     };
+    hooks.check_lock(&result)?;
     policy.check_peers(&project.config, &result, &manifests, ui)?;
     Ok((
         text,
@@ -213,8 +200,13 @@ pub fn from_file(
             Ok(ParentEvidence { lock, config: cfg })
         })
         .collect::<Result<_>>()?;
-    let parent_refs: Vec<_> = explicit_parents
+    // A supplied effective manifest describes the importer. It does not attest
+    // to the tracked files a hook read when resolving a parent's transitive graph.
+    let (independent, needs_git): (Vec<_>, Vec<_>) = explicit_parents
         .iter()
+        .partition(|p| hook_is_independent(&config, &p.lock));
+    let parent_refs: Vec<_> = independent
+        .into_iter()
         .map(|p| (&p.lock, &p.config))
         .collect();
     let context = RepairContext {
@@ -233,9 +225,10 @@ pub fn from_file(
         {
             if let Some((commit, prefix, max_depth, _, blobs)) = &mut git_source {
                 let parents = parent_revisions(commit)?;
-                let recovered =
-                    recover_merge_snapshots(&text, prefix, *max_depth, &context, blobs, &parents)?
-                        .ok_or(error)?;
+                let recovered = recover_merge_snapshots(
+                    &text, commit, prefix, *max_depth, &context, blobs, &parents,
+                )?
+                .ok_or(error)?;
                 merge_parents = Some(recovered.parents);
                 recovered.input
             } else {
@@ -248,34 +241,15 @@ pub fn from_file(
         Err(LockfileError::ResolutionRequired { .. }) => {
             input.validate_bootstrap(&context)?;
             let mut git_rc = None;
-            let git_parents = if let Some((commit, prefix, max_depth, file, mut blobs)) = git_source
-            {
-                let evidence = if !explicit_parents.is_empty() {
+            let git_parents = if let Some((commit, prefix, max_depth, _, mut blobs)) = git_source {
+                let evidence = if !explicit_parents.is_empty() && needs_git.is_empty() {
                     Vec::new()
                 } else if let Some(parents) = merge_parents {
                     parents.into_iter().flatten().collect()
                 } else {
-                    let mut evidence = Vec::new();
-                    for parent in parent_revisions(&commit)? {
-                        if let Some(source) = blobs.read(&parent, &file)?
-                            && source != text
-                        {
-                            let parent_evidence = (|| -> Result<_> {
-                                let lock = Lockfile::try_from(source)?;
-                                let cfg = parent_configuration(
-                                    &mut blobs, &parent, &prefix, max_depth, &lock,
-                                )?;
-                                Ok(ParentEvidence { lock, config: cfg })
-                            })();
-                            match parent_evidence {
-                                Ok(parent) => evidence.push(parent),
-                                Err(e) => {
-                                    ui.warning(format!("skipping unusable parent {parent}: {e}"));
-                                }
-                            }
-                        }
-                    }
-                    evidence
+                    git_parent_evidence(
+                        &commit, &prefix, max_depth, &text, &config, &mut blobs, ui,
+                    )?
                 };
                 if allow_network {
                     let rc = format!("{prefix}.npmrc");
@@ -285,11 +259,19 @@ pub fn from_file(
             } else {
                 Vec::new()
             };
-            let all_parents: Vec<_> = explicit_parents
-                .iter()
-                .chain(&git_parents)
-                .map(|p| (&p.lock, &p.config))
-                .collect();
+            let mut all_parents = parent_refs.clone();
+            if explicit_parents.is_empty() {
+                all_parents.extend(git_parents.iter().map(|p| (&p.lock, &p.config)));
+            } else {
+                for p in needs_git {
+                    if git_parents.iter().any(|git| {
+                        p.lock.project() == git.lock.project()
+                            && p.lock.environment() == git.lock.environment()
+                    }) {
+                        all_parents.push((&p.lock, &p.config));
+                    }
+                }
+            }
             let network = if !allow_network {
                 None
             } else if let Some((settings, credentials)) = &git_rc {
@@ -302,6 +284,7 @@ pub fn from_file(
             };
             registry::resolve(
                 registry::Lookup::Merge,
+                &crate::hooks::Hooks::default(),
                 network,
                 &settings,
                 config.pnpm_version.as_ref().map(|v| v.major()),
@@ -345,6 +328,59 @@ fn parent_revisions(commit: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+fn hook_is_independent(target: &WorkspaceConfig, lock: &Lockfile) -> bool {
+    target.resolution.pnpmfile_checksum.is_none()
+        || target.has_identity_pnpmfile(lock.project().and_then(|p| p.get("pnpmfileChecksum")))
+}
+
+fn parent_hook_inputs_match(
+    target: &WorkspaceConfig,
+    lock: &Lockfile,
+    revision: &str,
+    commit: &str,
+    path: &str,
+) -> Result<bool> {
+    if hook_is_independent(target, lock) {
+        return Ok(true);
+    }
+    git::same_hook_inputs(revision, commit, path)
+}
+
+fn git_parent_evidence(
+    commit: &str,
+    prefix: &str,
+    max_depth: usize,
+    text: &str,
+    target: &WorkspaceConfig,
+    blobs: &mut git::Blobs,
+    ui: &Ui,
+) -> Result<Vec<ParentEvidence>> {
+    let mut evidence = Vec::new();
+    let file = format!("{prefix}pnpm-lock.yaml");
+    for parent in parent_revisions(commit)? {
+        let Some(source) = blobs.read(&parent, &file)? else {
+            continue;
+        };
+        if source == text {
+            continue;
+        }
+        let source = (|| -> Result<Option<ParentEvidence>> {
+            let lock = Lockfile::try_from(source)?;
+            if !parent_hook_inputs_match(target, &lock, &parent, commit, &file)? {
+                return Ok(None);
+            }
+            let config = parent_configuration(blobs, &parent, prefix, max_depth, &lock)?;
+            Ok(Some(ParentEvidence { lock, config }))
+        })();
+        match source {
+            Ok(Some(parent)) => evidence.push(parent),
+            Ok(None) => (),
+            Err(e) => ui.warning(format!("skipping unusable parent {parent}: {e}")),
+        }
+    }
+    Ok(evidence)
+}
+
 fn parent_configuration(
     blobs: &mut git::Blobs,
     revision: &str,
@@ -352,18 +388,20 @@ fn parent_configuration(
     max_depth: usize,
     lock: &Lockfile,
 ) -> Result<WorkspaceConfig> {
-    Project::read_with_depth(
+    let mut project = Project::read_with_depth(
         blobs,
         revision,
         prefix,
         lock.recorded_pnpm_version(),
         max_depth,
-    )?
-    .configuration()
+    )?;
+    crate::hooks::Hooks::git(&mut project, revision, prefix, max_depth, &blobs.conflicts)?;
+    project.configuration()
 }
 
 fn recover_merge_snapshots(
     text: &str,
+    commit: &str,
     prefix: &str,
     max_depth: usize,
     context: &RepairContext<'_>,
@@ -375,7 +413,8 @@ fn recover_merge_snapshots(
     };
     let base = git::merge_base(ours, theirs)?;
     let file = format!("{prefix}pnpm-lock.yaml");
-    let [base, ours, theirs] = [base.as_str(), ours, theirs].map(|revision| -> Result<_> {
+    let revisions = [base.as_str(), ours, theirs];
+    let [base, ours, theirs] = revisions.map(|revision| -> Result<_> {
         let source = blobs
             .read(revision, &file)?
             .ok_or_else(|| format!("missing {revision}:{file}"))?;
@@ -385,6 +424,12 @@ fn recover_merge_snapshots(
         Ok((ParentEvidence { lock, config }, identical))
     });
     let ((base, _), (ours, ours_identical), (theirs, theirs_identical)) = (base?, ours?, theirs?);
+    for (revision, source) in revisions.into_iter().zip([&base, &ours, &theirs]) {
+        if !parent_hook_inputs_match(context.configuration, &source.lock, revision, commit, &file)?
+        {
+            return Ok(None);
+        }
+    }
     // The first parent is the committed merge's target, independent of current refs.
     let input = RepairInput::parse_with_merge_witness(
         text,

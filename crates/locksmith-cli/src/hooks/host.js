@@ -1,0 +1,173 @@
+// Bootstrap one pnpmfile module graph per workspace revision.
+(async function (files, cwd, platform, version, hasGlobal, pathModule) {
+  const [major, minor] = (version ?? '').split('.').map(Number)
+  const many = major >= 11 || major === 10 && minor >= 13
+  const path = Object.freeze({
+    ...pathModule,
+    resolve: (...parts) => pathModule.resolve(cwd, ...parts),
+    relative: (from, to) => pathModule.relative(pathModule.resolve(cwd, from), pathModule.resolve(cwd, to)),
+  })
+  globalThis.__hookPath = path
+  const fs = Object.freeze({
+    readFileSync(file, options) {
+      const encoding = typeof options === 'object' ? options?.encoding : options
+      if (encoding !== 'utf8' && encoding !== 'utf-8') {
+        throw Error('pnpmfile readFileSync requires UTF-8 text')
+      }
+      return __read(path.resolve(file))
+    },
+    existsSync: file => __exists(path.resolve(file)),
+  })
+  globalThis.__hookFS = fs
+  const log = (...args) => __log(args.map(String).join(' '))
+  globalThis.console = {log, info: log, warn: log, error: log, debug: log}
+  // Replays expose the resolution directory and platform, consistently across revisions.
+  const env = new Proxy({INIT_CWD: cwd, PWD: cwd}, {
+    get(target, key) {
+      if (typeof key === 'string' && !Object.hasOwn(target, key)) {
+        return __env(key) ?? undefined
+      }
+      return target[key]
+    }
+  })
+  globalThis.process = {platform, cwd: () => cwd, env}
+  const cache = new Map()
+  function load(file) {
+    if (file === 'node:path') return path
+    if (file === 'node:fs') return fs
+    if (cache.has(file)) return cache.get(file).exports
+    const module = {exports: {}}
+    cache.set(file, module)
+    try {
+      const source = __read(file)
+      if (file.endsWith('.json')) {
+        module.exports = JSON.parse(source)
+      } else {
+        if (!/\.(?:js|cjs)$/.test(file)) throw Error('Unsupported CommonJS module: ' + file)
+        const resolve = id => __resolve(file, id)
+        const require = id => load(resolve(id))
+        require.resolve = resolve
+        const execute = new Function('module', 'exports', 'require', '__filename', '__dirname',
+          source.replace(/^#![^\n]*/, '') + '\n')
+        execute.call(module.exports, module, module.exports, require, file, path.dirname(file))
+      }
+      return module.exports
+    } catch (error) {
+      cache.delete(file)
+      throw error
+    }
+  }
+  globalThis.__hookCjs = load
+  const hooks = []
+  for (const file of files) {
+    const entry = file.endsWith('.mjs') ? await import(file) : load(file)
+    const exported = entry?.hooks ?? entry?.default?.hooks ?? {}
+    if (entry?.resolvers || entry?.fetchers || exported.resolvers || exported.fetchers) throw Error(file + ' requires custom pnpm resolution')
+    for (const phase of ['updateConfig', 'preResolution', 'readPackage', 'afterAllResolved']) {
+      if (exported[phase] !== undefined && typeof exported[phase] !== 'function') {
+        throw Error(file + ': ' + phase + ' must be a function')
+      }
+    }
+    hooks.push({file, exported})
+  }
+  const groupNames = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
+  const context = new Proxy({log}, {
+    get(target, key) {
+      if (typeof key === 'string' && !Object.hasOwn(target, key)) {
+        throw Error('pnpmfile requires context.' + key + ' from its package manager')
+      }
+      return target[key]
+    }
+  })
+  const phases = name => hooks.filter(h => h.exported[name])
+  const object = (value, label) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(label + ' must return an object')
+    return value
+  }
+  async function invoke(h, phase, ...args) {
+    const fn = h.exported[phase]
+    try { return await fn(...args) }
+    catch (error) { throw Error(h.file + ' ' + phase + ': ' + (error?.message ?? error)) }
+  }
+  // pnpm passes its complete install options. An unknown option could be a
+  // pnpm default, so a hook that branches on it needs the native context.
+  function installOptions(values, phase, writable) {
+    function requireKnown(key) {
+      if (typeof key === 'string' && key !== 'then' && !(key in values)) {
+        throw Error(phase + ' requires pnpm installation input ' + key)
+      }
+    }
+    return new Proxy(values, {
+      get(target, key) { requireKnown(key); return Reflect.get(target, key) },
+      has(target, key) { requireKnown(key); return Reflect.has(target, key) },
+      ownKeys() { throw Error(phase + ' requires the full pnpm installation context') },
+      getOwnPropertyDescriptor(target, key) { requireKnown(key); return Reflect.getOwnPropertyDescriptor(target, key) },
+      set(target, key, value) {
+        if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
+        return Reflect.set(target, key, value)
+      },
+      defineProperty(target, key, desc) {
+        if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
+        return Reflect.defineProperty(target, key, desc)
+      },
+      deleteProperty(target, key) {
+        if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
+        return Reflect.deleteProperty(target, key)
+      }
+    })
+  }
+  const readers = phases('readPackage')
+  async function readPackage(pkg) {
+    for (const h of readers) {
+      for (const name of groupNames) pkg[name] ??= {}
+      pkg = object(await invoke(h, 'readPackage', pkg, context), 'readPackage')
+      for (const name of groupNames) if (pkg[name] != null) object(pkg[name], 'readPackage ' + name)
+    }
+    return pkg
+  }
+  return {
+    configureActive: phases('updateConfig').length > 0,
+    read: readers.length > 0,
+    after: phases('afterAllResolved').length > 0,
+    pre: phases('preResolution').length > 0,
+    async configure(config) {
+      let chain = phases('updateConfig')
+      if (chain.length && !major) throw Error('updateConfig requires the project pnpm version')
+      if (major === 9 || major === 10 && minor < 8) return config
+      if (!many && hasGlobal) chain = chain.filter(h => h !== hooks[0])
+      for (const h of chain) {
+        const values = {...config, dir: cwd, lockfileDir: cwd}
+        const options = installOptions(values, 'updateConfig', true)
+        const updated = object(await invoke(h, 'updateConfig', options), 'updateConfig')
+        config = updated === options ? values : updated
+        if (config.dir !== cwd || config.lockfileDir !== cwd) throw Error('updateConfig changed the workspace directory')
+        delete config.dir
+        delete config.lockfileDir
+      }
+      return config
+    },
+    async prepare() {
+      let chain = phases('preResolution')
+      if (chain.length && !major) throw Error('preResolution requires the project pnpm version')
+      if (!many) {
+        const global = hasGlobal ? hooks[0] : undefined
+        const local = hooks.find(h => h !== global)
+        const selected = major === 10 && minor >= 10 && local?.exported.preResolution ? local : global
+        chain = chain.filter(h => h === selected)
+      }
+      const opts = installOptions({lockfileDir: cwd}, 'preResolution', false)
+      for (const h of chain) await invoke(h, 'preResolution', opts, {info: log, warn: log})
+    },
+    publication: readPackage,
+    async manifests(members) {
+      for (const id of Object.keys(members)) members[id] = await readPackage(members[id])
+      return members
+    },
+    async checkLock(lock) {
+      for (const h of phases('afterAllResolved')) {
+        lock = object(await invoke(h, 'afterAllResolved', lock, context), 'afterAllResolved')
+      }
+      return lock
+    }
+  }
+})

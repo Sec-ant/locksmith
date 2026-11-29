@@ -13,6 +13,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod args;
 mod commands;
 mod git;
+mod hooks;
 mod policy;
 mod registry;
 mod ui;

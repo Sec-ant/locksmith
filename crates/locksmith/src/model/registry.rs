@@ -97,6 +97,7 @@ fn valid_name(name: &str) -> bool {
 /// Published releases and selected versions available as additional resolution evidence.
 #[derive(Debug, Default, Clone)]
 pub struct RegistryMetadata {
+    pub(crate) hook_processed: bool,
     pub(crate) unavailable_manifests: BTreeSet<String>,
     pub(crate) releases: BTreeMap<String, Publication>,
     selections: Selections,
@@ -112,6 +113,16 @@ pub(crate) struct Publication {
 }
 
 impl RegistryMetadata {
+    /// Create a registry evidence set whose caller runs the target workspace's
+    /// readPackage hook on every release before inserting it.
+    #[must_use]
+    pub fn for_pnpmfile() -> Self {
+        Self {
+            hook_processed: true,
+            ..Self::default()
+        }
+    }
+
     /// Record an unsuccessful original-manifest lookup during convergence.
     /// The installed edge remains usable, and other packages can still converge.
     pub fn skip_manifest(&mut self, name: &str, version: &str) {

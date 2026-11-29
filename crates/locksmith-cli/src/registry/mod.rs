@@ -58,6 +58,7 @@ struct Registry {
     packages: BTreeMap<String, std::result::Result<(String, Packument), String>>,
     age_exclusions: selection::Exclusions,
     trust_exclusions: selection::Exclusions,
+    full_metadata: bool,
     min_age: u64,
     now: i64,
 }
@@ -221,6 +222,7 @@ pub enum Lookup {
 
 pub fn resolve(
     purpose: Lookup,
+    hooks: &crate::hooks::Hooks,
     network: Option<ProjectRc<'_>>,
     config: &Value,
     pnpm_major: Option<u64>,
@@ -235,8 +237,13 @@ pub fn resolve(
             solve(None).map_err(|errors| errors.into_iter().next().expect("resolution error"))?
         );
     };
-    let mut data = RegistryMetadata::default();
+    let mut data = if hooks.active() {
+        RegistryMetadata::for_pnpmfile()
+    } else {
+        RegistryMetadata::default()
+    };
     let mut registry = None;
+    let mut effective = BTreeMap::new();
     let mut attempts = BTreeMap::new();
     let outcome = loop {
         let errors = match solve(Some(&data)) {
@@ -268,7 +275,12 @@ pub fn resolve(
                     let fetched = (|| -> Result<()> {
                         let client = match &mut registry {
                             Some(client) => client,
-                            None => registry.insert(Registry::new(config, pnpm_major, project)?),
+                            None => registry.insert(Registry::new(
+                                config,
+                                pnpm_major,
+                                project,
+                                hooks.active(),
+                            )?),
                         };
                         if !prefetched {
                             let remaining =
@@ -283,10 +295,11 @@ pub fn resolve(
                             prefetched = true;
                         }
                         ui.progress(format!("Fetching registry metadata: {}...", request.name()));
-                        client.satisfy(request, &mut data, direct, ui)
+                        client.satisfy(request, &mut data, direct, ui, hooks, &mut effective)
                     })();
                     if let Err(reason) = fetched {
                         if purpose == Lookup::Converge
+                            && !reason.is::<crate::hooks::PublicationError>()
                             && let RegistryRequest::Manifest { name, version } = request.as_ref()
                         {
                             data.skip_manifest(name, version);
@@ -606,7 +619,12 @@ fn apply_registry_config(
 }
 
 impl Registry {
-    fn new(workspace: &Value, pnpm_major: Option<u64>, project: ProjectRc<'_>) -> Result<Self> {
+    fn new(
+        workspace: &Value,
+        pnpm_major: Option<u64>,
+        project: ProjectRc<'_>,
+        hooks: bool,
+    ) -> Result<Self> {
         let mut settings = RegistrySettings::load(workspace, project)?;
         let min_age =
             apply_registry_config(&mut settings.config, &settings.rc, pnpm_major, |key| {
@@ -650,6 +668,7 @@ impl Registry {
             ),
             settings,
             packages: BTreeMap::new(),
+            full_metadata: hooks || min_age > 0,
             min_age,
             now: Timestamp::now().as_second(),
         })
@@ -676,7 +695,7 @@ impl Registry {
         let url = format!("{base}{}", name.replace('/', "%2f"));
         let mut request = agent.get(&url).header(
             "Accept",
-            if self.min_age > 0 {
+            if self.full_metadata {
                 "application/json"
             } else {
                 "application/vnd.npm.install-v1+json, application/json"
@@ -879,6 +898,8 @@ impl Registry {
         data: &mut RegistryMetadata,
         direct: bool,
         ui: &Ui,
+        hooks: &crate::hooks::Hooks,
+        effective: &mut BTreeMap<(String, String), Value>,
     ) -> Result<()> {
         let name = req.name();
         if !self.packages.contains_key(name) {
@@ -912,7 +933,17 @@ impl Registry {
             .versions
             .get(selected)
             .ok_or_else(|| format!("registry has no release {name}@{selected}"))?;
-        let manifest = serde_json::from_str(raw.get())?;
+        let manifest = if hooks.active() {
+            let key = (name.to_owned(), selected.to_owned());
+            match effective.entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::btree_map::Entry::Vacant(e) => e
+                    .insert(hooks.publication(serde_json::from_str(raw.get())?)?)
+                    .clone(),
+            }
+        } else {
+            serde_json::from_str(raw.get())?
+        };
         let include_tarball = self.settings.config["lockfileIncludeTarballUrl"]
             .as_bool()
             .unwrap_or(false);

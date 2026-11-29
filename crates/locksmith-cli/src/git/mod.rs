@@ -17,6 +17,32 @@ pub fn output(args: &[&str]) -> Result<String> {
     checked(Command::new("git").args(args))
 }
 
+/// Repository hooks may read any tracked file. Compare their inputs from the
+/// repository root even when the lockfile belongs to a nested workspace.
+pub fn same_hook_inputs(left: &str, right: &str, lock_path: &str) -> Result<bool> {
+    let exclude = format!(":(top,exclude,literal){lock_path}");
+    let diff = Command::new("git")
+        .args([
+            "diff-tree",
+            "-r",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-renames",
+            "--ignore-submodules=none",
+            left,
+            right,
+            "--",
+            ":(top)",
+            &exclude,
+        ])
+        .output()?;
+    match diff.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(failure(&diff).into()),
+    }
+}
+
 pub fn revision_and_prefix(reference: &str) -> Result<(String, String)> {
     let resolved = output(&[
         "rev-parse",

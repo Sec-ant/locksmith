@@ -139,6 +139,7 @@ impl<'a> Evidence<'a> {
                 &name,
                 &version,
                 self.context.configuration,
+                self.context.registry,
                 "missing locked release".into(),
             ));
         }

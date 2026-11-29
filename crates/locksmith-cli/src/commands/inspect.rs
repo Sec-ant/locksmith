@@ -20,6 +20,7 @@ pub fn run(
     file: &Path,
     override_version: Option<node_semver::Version>,
     json: bool,
+    workspace_root: Option<&Path>,
     ui: &Ui,
 ) -> Result<()> {
     let lock = Lockfile::try_from(
@@ -30,10 +31,12 @@ pub fn run(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .canonicalize()?;
+    let depth = workspace::parent_depth(&dir, workspace_root)?;
+    let boundary = workspace_root.unwrap_or(&dir);
     let read = |relative: &str| -> Result<Option<String>> {
         let path = dir.join(relative);
         let resolved = match path.canonicalize() {
-            Ok(resolved) if resolved.starts_with(&dir) => resolved,
+            Ok(resolved) if resolved.starts_with(boundary) => resolved,
             Ok(_) => return Ok(None),
             Err(e)
                 if matches!(
@@ -52,8 +55,11 @@ pub fn run(
     let version = override_version.or_else(|| {
         locksmith::WorkspaceConfig::project_pnpm_version(&root, lock.recorded_pnpm_version())
     });
-    let (config, _) = workspace::settings(&root, version.as_ref(), read)?;
-    let rules = PeerRules::from_pnpm(&config, PeerVersionMatching::for_pnpm(version.as_ref()))?;
+    let matching = PeerVersionMatching::for_pnpm(version.as_ref());
+    let mut project = workspace::Project::for_version(root, version, depth, read)?;
+    // Inspection uses effective peer policy and reads linked provider versions from disk.
+    crate::hooks::Hooks::working(&mut project, &dir, workspace_root, depth)?;
+    let rules = PeerRules::from_pnpm(&project.config, matching)?;
     let mut manifests = BTreeMap::new();
     for id in lock.linked_peer_projects() {
         if let Some(manifest) = workspace::read_manifest(&id, read)? {

@@ -117,7 +117,7 @@ fn check(
     let max_depth = workspace::parent_depth(&canonical_root, workspace_root)?;
     let manifest = workspace::read_manifest(".", read_manifest)?;
     let has_root_manifest = manifest.is_some();
-    let project = Project::from_manifest_with_depth(
+    let mut project = Project::from_manifest_with_depth(
         manifest.unwrap_or_else(|| serde_json::json!({})),
         lock.recorded_pnpm_version(),
         max_depth,
@@ -126,20 +126,17 @@ fn check(
     if !has_root_manifest && !project.workspace {
         return Err("missing root package manifest".into());
     }
-    if project.config.get("pnpmfileChecksum").is_some()
-        || lock
+    if project.config.get("pnpmfileChecksum").is_none()
+        && lock
             .project()
             .is_some_and(|doc| doc.get("pnpmfileChecksum").is_some())
     {
-        let precheck = locksmith::ValidateOptions {
-            pnpm_major: options
-                .pnpm_major
-                .or_else(|| project.pnpm_version.as_ref().map(|v| v.major())),
-            ..options
-        };
-        lock.validate(precheck)?;
-        return Err("workspace validation requires effective manifests when a pnpmfile is active or recorded in the lock".into());
+        lock.validate(options)?;
+        return Err("workspace validation requires effective manifests: source for the recorded pnpmfile is unavailable".into());
     }
+    let hooks =
+        crate::hooks::Hooks::working(&mut project, &canonical_root, workspace_root, max_depth)?;
+    hooks.prepare()?;
     let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;
     let patches = workspace::patches_with_depth(&config, max_depth, read)?;
     let mut directories = Members::directories_on_disk(&project, &canonical_root, workspace_root)?;
@@ -202,6 +199,7 @@ fn check(
     }
     #[cfg(feature = "bench-profile")]
     drop(manifests_span);
+    hooks.manifests(&mut manifests)?;
     let read_linked = |id: &str| {
         let directory = canonical_root.join(id);
         let io = |e| LockfileError::WorkspaceInput(format!("{}: {e}", directory.display()));
@@ -232,18 +230,22 @@ fn check(
         let contents = workspace::read_regular_file(&file)
             .map_err(io)?
             .ok_or_else(invalid)?;
-        workspace::parse_manifest("package.json", &contents)
+        let manifest =
+            workspace::parse_manifest("package.json", &contents).map_err(|_| invalid())?;
+        hooks
+            .manifest(manifest)
             .map(Some)
-            .map_err(|_| invalid())
+            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
     };
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("validate_workspace_graph");
-    Ok(lock.validate_workspace(
+    lock.validate_workspace(
         &manifests,
         &external_members,
         &config,
         &patches,
         options,
         read_linked,
-    )?)
+    )?;
+    hooks.check_lock(&lock)
 }

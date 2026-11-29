@@ -173,28 +173,26 @@ impl<'a> ResolutionCompatibility<'a> {
             (Some(a), Some(b)) => a == b,
             _ => true,
         };
-        let hooks_compatible = source.pnpmfile_checksum == target.pnpmfile_checksum
-            || (hook_paths_match
-                && matches!(
-                    (&source.pnpmfile_checksum, &target.pnpmfile_checksum),
-                    (Some(Value::String(_)), Some(Value::Object(_)))
-                        | (Some(Value::Object(_)), Some(Value::String(_)))
-                )
-                && crate::model::checksum::hooks_match(
-                    source.pnpmfile_checksum.as_ref(),
-                    document.get("pnpmfileChecksum"),
-                )
-                && crate::model::checksum::hooks_match(
-                    target.pnpmfile_checksum.as_ref(),
-                    document.get("pnpmfileChecksum"),
-                ));
+        let hook_contents_match = match (&source.pnpmfile_checksum, &target.pnpmfile_checksum) {
+            (Some(Value::String(_)), Some(Value::Object(_)))
+            | (Some(Value::Object(_)), Some(Value::String(_))) => {
+                let recorded = document.get("pnpmfileChecksum");
+                crate::model::checksum::hooks_match(source.pnpmfile_checksum.as_ref(), recorded)
+                    && crate::model::checksum::hooks_match(
+                        target.pnpmfile_checksum.as_ref(),
+                        recorded,
+                    )
+            }
+            (source, target) => source == target,
+        };
         let global = source.lock == target.lock
             && source.dedupe_peer_dependents == target.dedupe_peer_dependents
             && source.optional_peer_scope == target.optional_peer_scope
             && source.workspace_root_peers == target.workspace_root_peers
             && source.inject_workspace_packages == target.inject_workspace_packages
             && source.ignored_optional_dependencies == target.ignored_optional_dependencies
-            && hooks_compatible
+            && hook_paths_match
+            && hook_contents_match
             && source
                 .parameters
                 .iter()

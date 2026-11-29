@@ -20,6 +20,8 @@ doc = false
 bench-profile = ["locksmith/bench-profile"]
 
 [dependencies]
+rquickjs = { version = "0.11", features = ["loader"] }
+llrt_path = "0.8.1-beta"
 anstream = "1"
 anstyle = "1"
 clap = { version = "4", features = ["derive", "wrap_help", "color", "suggestions", "env"] }
@@ -46,4 +48,5 @@ libc = "0.2"
 mimalloc = { version = "0.1.52", features = ["v2", "no_thp"] }
 
 [dev-dependencies]
+sha2.workspace = true
 percent-encoding = "2"

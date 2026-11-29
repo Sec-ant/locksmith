@@ -972,8 +972,8 @@ fn pin_right(repo: &Repo, version: &str) {
 }
 
 #[test]
-fn git_driver_keeps_conflicts_when_a_pnpmfile_transforms_the_workspace_declaration() {
-    for (declared, should_merge) in [(">=1.0.0", false), ("^1.0.0", true)] {
+fn git_driver_uses_the_declaration_emitted_by_read_package() {
+    for declared in [">=1.0.0", "^1.0.0"] {
         let repo = Repo::new();
         repo.write(".pnpmfile.cjs", "module.exports = { hooks: { readPackage(pkg) { if (pkg.name === 'web') pkg.devDependencies.right = '^1.0.0'; return pkg } } };\n");
         let manifest = repo.git(&["show", "HEAD:apps/web/package.json"]);
@@ -993,19 +993,12 @@ fn git_driver_keeps_conflicts_when_a_pnpmfile_transforms_the_workspace_declarati
         repo.commit("topic pin");
         repo.git(&["switch", "main"]);
         let out = repo.cmd("git", &["merge", "--no-commit", "topic"]);
-        assert_eq!(out.status.success(), should_merge, "{}", report(&out));
-        if !should_merge {
-            assert!(
-                report(&out).contains("effective workspace declarations"),
-                "{}",
-                report(&out)
-            );
-            assert!(
-                !repo
-                    .git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
-                    .is_empty()
-            );
-        }
+        assert!(out.status.success(), "{}", report(&out));
+        let merged = graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes());
+        assert_eq!(
+            merged["importers"]["apps/web"]["devDependencies"]["right"]["specifier"],
+            "^1.0.0"
+        );
     }
 }
 
@@ -1488,9 +1481,12 @@ fn repair_keeps_the_active_hooks_dependencies() {
     );
     repo.commit("static declarations differ from the locked importer");
     let out = repo.cmd(CLI, &["repair", "HEAD"]);
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
-    assert!(report(&out).contains("pnpmfile"), "{}", report(&out));
+    assert!(out.status.success(), "{}", report(&out));
+    assert!(
+        graph(&out.stdout)["importers"]["apps/web"]
+            .get("devDependencies")
+            .is_none()
+    );
 }
 
 #[test]
@@ -2041,8 +2037,8 @@ fn validate_uses_the_recorded_manager_for_settings_and_hooks() {
     check_workspace(root, 0, ());
 
     write_input(root, ".pnpmfile.mjs", "export const hooks = {}\n");
-    let result = check_workspace(root, 2, ());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("effective manifests"));
+    let result = check_workspace(root, 1, ());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("pnpmfileChecksum differs"));
 }
 
 fn with_recorded_manager(version: &str, project: &str) -> String {
@@ -4092,6 +4088,29 @@ fn converge_retains_equivalent_qualified_and_plain_pins_for_npm_shorthand() {
 }
 
 #[test]
+fn inspect_applies_peer_policy_from_update_config() {
+    let repo = Repo::new();
+    repo.write(
+        "pnpm-lock.yaml",
+        &json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":"1.0.0"}}}},
+            "packages":{"plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1"}}},
+            "snapshots":{"plugin@1.0.0":{}}
+        })
+        .to_string(),
+    );
+    let inspect = || {
+        let out = repo.cmd(CLI, &["inspect", "--json"]);
+        assert!(out.status.success(), "{}", report(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(inspect()["peers"][0]["status"], "missing");
+    repo.write(".pnpmfile.cjs", "exports.hooks = { updateConfig(options) { options.peerDependencyRules = {ignoreMissing: ['host']}; return options } }");
+    assert_eq!(inspect()["peers"][0]["status"], "allowed");
+}
+
+#[test]
 fn inspect_reads_an_in_tree_peer_provider_without_an_importer() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -4967,140 +4986,337 @@ fn workspace_root_supports_cross_directory_subspace_layouts_and_enforces_boundar
     );
 }
 
+fn record_hook_checksum(repo: &Repo, checksum: &str) {
+    let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    lock["pnpmfileChecksum"] = json!(checksum);
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+}
+
 #[test]
-fn git_driver_keeps_conflict_when_two_branches_edit_same_importer_under_active_pnpmfile() {
+fn pnpmfile_reads_helpers_from_the_selected_revision_and_awaits_results() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let repo = Repo::new();
+    let source = r#"const path = require('node:path')
+const range = require('./rules/read.cjs')
+exports.hooks = {
+  preResolution({lockfileDir}) {
+    if (path.resolve('.') !== lockfileDir) throw Error('wrong working directory')
+  },
+  async readPackage(pkg) {
+    if (pkg.name === 'web') pkg.dependencies.left = await range()
+    return pkg
+  }
+}"#;
+    repo.write(".pnpmfile.cjs", source);
+    repo.write(
+        "rules/read.cjs",
+        "module.exports = async () => require('./range.json')",
+    );
+    repo.write("rules/range.json", r#""1.0.0""#);
+    record_hook_checksum(
+        &repo,
+        &format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source))
+        ),
+    );
+    repo.commit("commit hook and its helper");
+    let validate = || repo.cmd(CLI, &["validate", "--workspace"]);
+    let valid = validate();
+    assert!(valid.status.success(), "{}", report(&valid));
+    repo.write("rules/range.json", r#""^1.0.0""#);
+    let stale = validate();
+    assert_eq!(stale.status.code(), Some(1), "{}", report(&stale));
+    let repaired = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(
+        graph(&repaired.stdout)["importers"]["apps/web"]["dependencies"]["left"]["specifier"],
+        "1.0.0"
+    );
+    repo.commit("change only the imported rule");
+    let repaired = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(
+        graph(&repaired.stdout)["importers"]["apps/web"]["dependencies"]["left"]["specifier"],
+        "^1.0.0"
+    );
+    fs::write(repo.0.path().join("pnpm-lock.yaml"), repaired.stdout).unwrap();
+    let converged = repo.cmd(CLI, &["converge", "HEAD^"]);
+    assert!(converged.status.success(), "{}", report(&converged));
+    assert_eq!(
+        graph(&converged.stdout)["importers"]["apps/web"]["dependencies"]["left"]["specifier"],
+        "^1.0.0"
+    );
+}
+
+#[test]
+fn esm_pnpmfile_checks_the_final_lock_and_propagates_hook_failures() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
     let repo = Repo::new();
     repo.write(
-        ".pnpmfile.cjs",
-        "module.exports = { hooks: { readPackage(pkg) { return pkg } } };\n",
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\npnpmfile: .pnpmfile.mjs\n",
     );
-    let mut base_lock = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
-    let hook_checksum = "sha256-3X1aN7l8G7+v3B7o3kP9w0iQ0gR9F4zL3oH4+9f2e1w=";
-    base_lock["pnpmfileChecksum"] = json!(hook_checksum);
-    repo.write("pnpm-lock.yaml", &base_lock.to_string());
-    repo.commit("record active pnpmfile on base");
-    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    let source = r#"import { message } from './policy.mjs'
+export const hooks = {async afterAllResolved(lock) {
+  if (lock.importers['apps/web'].specifiers.left !== '1.0.0') throw Error('unexpected lock representation')
+  const error = message()
+  if (error) throw Error(error)
+  return lock
+}}"#;
+    repo.write(".pnpmfile.mjs", source);
+    repo.write("policy.mjs", r#"import {join} from 'node:path'
+import {readFileSync} from 'node:fs'
+export function message() { return readFileSync(join(import.meta.dirname, 'policy.txt'), 'utf8') }"#);
+    repo.write("policy.txt", "");
+    record_hook_checksum(
+        &repo,
+        &format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source))
+        ),
+    );
+    repo.commit("commit resolution policy");
+    let clean = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(clean.status.success(), "{}", report(&clean));
+    repo.write("policy.txt", "release policy rejected the lock");
+    repo.commit("reject final resolution");
+    let denied = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(
+        report(&denied).contains("release policy rejected the lock"),
+        "{}",
+        report(&denied)
+    );
+    let file_only = repo.cmd(CLI, &["validate", "pnpm-lock.yaml"]);
+    assert!(file_only.status.success(), "{}", report(&file_only));
+}
 
-    // Main changes runtime dependency `left`; topic changes dev dependency `right` on the same importer.
-    repo.branches(|r, _| {
-        let mut lock = graph(&fs::read(r.0.path().join("pnpm-lock.yaml")).unwrap());
-        lock["pnpmfileChecksum"] = json!(hook_checksum);
-        r.write("pnpm-lock.yaml", &lock.to_string());
+#[test]
+fn git_driver_merges_independent_changes_with_a_verified_identity_hook() {
+    let hook = "module.exports = { hooks: { readPackage(pkg) { return pkg } } };\n";
+    // This is the checksum written by pnpm for the complete module above.
+    let digest = "sha256-vo6s4hvCrng+nEeHd4VIGWjq13QkjXvZZ26v4bPPZv4=";
+    for (recorded, local_hook, global_hook, success) in [
+        (digest, true, false, true),
+        ("stale", true, false, false),
+        (digest, true, true, false),
+        (digest, false, false, false),
+    ] {
+        let repo = Repo::new();
+        if local_hook {
+            repo.write(".pnpmfile.cjs", hook);
+        }
+        if global_hook {
+            repo.write(".npmrc", "global-pnpmfile=global.cjs\n");
+            repo.write(
+                "global.cjs",
+                "module.exports = require('./transforms.cjs');\n",
+            );
+            repo.write(
+                "transforms.cjs",
+                "module.exports = {hooks:{readPackage(p){return p}}};\n",
+            );
+        }
+        record_hook_checksum(&repo, recorded);
+        repo.commit("record repository hook");
+        repo.git(&["branch", "-f", "topic", "HEAD"]);
+        repo.branches(|r, side| {
+            r.write(&format!("src/{side}.ts"), "export {};\n");
+            record_hook_checksum(r, recorded);
+        });
+        let merged = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+        assert_eq!(merged.status.success(), success, "{}", report(&merged));
+        if success {
+            assert_both(graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes()));
+        } else {
+            assert!(
+                report(&merged).contains("effective workspace declarations"),
+                "{}",
+                report(&merged)
+            );
+        }
+    }
+}
+
+#[test]
+fn git_driver_keeps_conflict_when_a_hook_can_observe_both_branches() {
+    for input in [
+        "apps/web/package.json",
+        "package.json",
+        "versions.json",
+        "symlink",
+    ] {
+        if input == "symlink" && !cfg!(unix) {
+            continue;
+        }
+        let repo = Repo::new();
+        let original = repo.git(&["show", "HEAD:apps/web/package.json"]);
+        let manifest = original.replace("\n}\n", ",\n  \"version\": \"1.0.0\"\n}\n");
+        repo.write("apps/web/package.json", &manifest);
+        let source = match input {
+            "versions.json" => "require('./versions.json').version",
+            "package.json" => "require('./package.json').version",
+            _ => "p.version",
+        };
+        if input == "symlink" {
+            #[cfg(unix)]
+            {
+                let path = repo.0.path().join("apps/web/package.json");
+                repo.write("manifest-store/package.json", &manifest);
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink("../../manifest-store/package.json", path).unwrap();
+            }
+        }
+        let hook = format!(
+            "module.exports={{hooks:{{readPackage(p){{if(p.name==='web' && {source}==='2.0.0' && p.dependencies.left==='2.0.0') p.dependencies.extra='1.0.0';return p}}}}}};\n"
+        );
+        repo.write(".pnpmfile.cjs", &hook);
+        let checksum = match source {
+            "require('./versions.json').version" => {
+                "sha256-J7CuT+Ji+Nt0u1/QvW5tahDkq9OCdM6/lZmKMaOukM8="
+            }
+            "require('./package.json').version" => {
+                "sha256-qv8Zsk2dNkSbWhae5xaELIxGrvfltVLBhLMcsh+GcdU="
+            }
+            _ => "sha256-m98TZkZWzcmCOGgsWR5sV1zmjDeAX3uRLKACTAEQnv4=",
+        };
+        let changed = if input == "symlink" {
+            "apps/web/package.json"
+        } else {
+            input
+        };
+        if changed != "apps/web/package.json" {
+            repo.write(
+                changed,
+                r#"{"version":"1.0.0","packageManager":"pnpm@10.34.9"}"#,
+            );
+        }
+        record_hook_checksum(&repo, checksum);
+        repo.commit("workspace before either input changed");
+        repo.git(&["branch", "-f", "topic", "HEAD"]);
+        let contents = fs::read_to_string(repo.0.path().join(changed)).unwrap();
+        repo.write(
+            changed,
+            &contents
+                .replace(r#""version": "1.0.0""#, r#""version": "2.0.0""#)
+                .replace(r#""version":"1.0.0""#, r#""version":"2.0.0""#),
+        );
+        pin_right(&repo, "1.1.0");
+        repo.commit("change the other hook input");
+        repo.git(&["switch", "topic"]);
+        repo.side("ours");
+        repo.write(
+            "apps/web/package.json",
+            &manifest.replace(r#""left": "1.0.0""#, r#""left": "2.0.0""#),
+        );
+        record_hook_checksum(&repo, checksum);
+        repo.commit("upgrade the dependency");
+        repo.git(&["switch", "main"]);
+        let out = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+        assert_eq!(out.status.code(), Some(1), "{input}: {}", report(&out));
+        assert!(
+            report(&out).contains("dependencies / extra"),
+            "{input}: {}",
+            report(&out)
+        );
+        assert_eq!(
+            repo.git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
+                .lines()
+                .count(),
+            3
+        );
+    }
+}
+
+#[test]
+fn repair_only_recovers_a_hook_processed_snapshot_from_matching_git_inputs() {
+    let repo = Repo::new();
+    let hook = "module.exports={hooks:{readPackage(p){if(p.name==='widget')p.dependencies.child=require('./choice.json').v;return p}}};\n";
+    let checksum = "sha256-cM+tJM8QGDCCpqZUY4stQxv9hClBcRUat6PSjgNA8s0=";
+    // Changing the file read by the hook leaves the recorded checksum intact.
+    let cfg = json!({"packages":[],"pnpmfile":"external.cjs"});
+    let manifest =
+        json!({"name":"root","packageManager":"pnpm@10.33.2","dependencies":{"widget":"1.0.0"}});
+    repo.write("ws/external.cjs", hook);
+    repo.write("ws/choice.json", r#"{"v":"1.0.0"}"#);
+    repo.write("ws/package.json", &manifest.to_string());
+    repo.write("ws/pnpm-workspace.yaml", &cfg.to_string());
+    let mut lock = json!({
+        "lockfileVersion":"9.0","pnpmfileChecksum":checksum,
+        "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"widget@1.0.0":{"resolution":{"integrity":"sha512-widget"}},"child@1.0.0":{"resolution":{"integrity":"sha512-child"}}},
+        "snapshots":{"widget@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}}
     });
-
-    let out = repo.cmd("git", &["merge", "--no-commit", "topic"]);
-    assert!(
-        !out.status.success(),
-        "combined importer edits under an active pnpmfile must keep conflict: {}",
-        report(&out)
-    );
-    assert!(
-        report(&out).contains("effective workspace declarations"),
-        "{}",
-        report(&out)
-    );
-    assert!(
-        !repo
-            .git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
-            .is_empty()
-    );
-
-    // Also keep conflict when one branch edits package.json `version` and the other edits `dependencies`.
-    let repo2 = Repo::new();
-    repo2.write(
-        ".pnpmfile.cjs",
-        "module.exports = { hooks: { readPackage(pkg) { return pkg } } };\n",
-    );
-    repo2.write(
-        "apps/web/package.json",
-        "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"left\": \"1.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
-    );
-    let mut base_lock2 = graph(repo2.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
-    base_lock2["pnpmfileChecksum"] = json!(hook_checksum);
-    repo2.write("pnpm-lock.yaml", &base_lock2.to_string());
-    repo2.commit("record active pnpmfile with versioned manifest");
-    repo2.git(&["branch", "-f", "topic", "HEAD"]);
-
-    // main changes `version` and pins `right` to 1.1.0 so Git invokes the lockfile merge driver.
-    repo2.write(
-        "apps/web/package.json",
-        "{\n  \"name\": \"web\",\n  \"version\": \"2.0.0\",\n  \"dependencies\": {\n    \"left\": \"1.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
-    );
-    pin_right(&repo2, "1.1.0");
-    repo2.commit("bump version and right pin on main");
-
-    // topic changes `dependencies.left` to 2.0.0 (version stays 1.0.0)
-    repo2.git(&["checkout", "topic"]);
-    repo2.write(
-        "apps/web/package.json",
-        "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"left\": \"2.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
-    );
-    let mut topic_lock = base_lock2.clone();
-    topic_lock["importers"]["apps/web"]["dependencies"]["left"] =
-        json!({"specifier": "2.0.0", "version": "2.0.0"});
-    topic_lock["packages"]["left@2.0.0"] = json!({"resolution": {"integrity": "sha512-left2"}});
-    topic_lock["snapshots"]["left@2.0.0"] = json!({});
-    repo2.write("pnpm-lock.yaml", &topic_lock.to_string());
-    repo2.commit("bump left dependency on topic");
-
-    repo2.git(&["checkout", "main"]);
-    let out2 = repo2.cmd("git", &["merge", "--no-commit", "topic"]);
-    assert!(
-        !out2.status.success(),
-        "version + dependency combined edit under active pnpmfile must keep conflict: {}",
-        report(&out2)
-    );
-    assert!(
-        report(&out2).contains("effective workspace declarations"),
-        "{}",
-        report(&out2)
-    );
-
-    // Also keep conflict when one branch edits an external repo config read by the hook
-    // (e.g. `versions.json`) and the other edits `apps/web/package.json`.
-    let repo3 = Repo::new();
-    repo3.write(
-        ".pnpmfile.cjs",
-        "module.exports = { hooks: { readPackage(pkg) { return pkg } } };\n",
-    );
-    repo3.write("versions.json", "{\"enableCombined\":false}\n");
-    let mut base_lock3 = graph(repo3.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
-    base_lock3["pnpmfileChecksum"] = json!(hook_checksum);
-    repo3.write("pnpm-lock.yaml", &base_lock3.to_string());
-    repo3.commit("record active pnpmfile with external hook config");
-    repo3.git(&["branch", "-f", "topic", "HEAD"]);
-
-    // main toggles external config and pins `right` to 1.1.0 so Git invokes the merge driver.
-    repo3.write("versions.json", "{\"enableCombined\":true}\n");
-    pin_right(&repo3, "1.1.0");
-    repo3.commit("toggle hook config on main");
-
-    // topic updates `dependencies.left` to 2.0.0.
-    repo3.git(&["checkout", "topic"]);
-    repo3.write(
-        "apps/web/package.json",
-        "{\n  \"name\": \"web\",\n  \"dependencies\": {\n    \"left\": \"2.0.0\"\n  },\n  \"devDependencies\": {\n    \"right\": \"^1.0.0\"\n  }\n}\n",
-    );
-    let mut topic_lock3 = base_lock3;
-    topic_lock3["importers"]["apps/web"]["dependencies"]["left"] =
-        json!({"specifier": "2.0.0", "version": "2.0.0"});
-    topic_lock3["packages"]["left@2.0.0"] = json!({"resolution": {"integrity": "sha512-left2"}});
-    topic_lock3["snapshots"]["left@2.0.0"] = json!({});
-    repo3.write("pnpm-lock.yaml", &topic_lock3.to_string());
-    repo3.commit("bump left dependency on topic");
-
-    repo3.git(&["checkout", "main"]);
-    let out3 = repo3.cmd("git", &["merge", "--no-commit", "topic"]);
-    assert!(
-        !out3.status.success(),
-        "external config + dependency edit under active pnpmfile must keep conflict: {}",
-        report(&out3)
-    );
-    assert!(
-        report(&out3).contains("effective workspace declarations"),
-        "{}",
-        report(&out3)
-    );
+    let parent_yaml = lock.to_string();
+    repo.write("ws/pnpm-lock.yaml", &lock.to_string());
+    repo.commit("complete parent snapshot");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    lock["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0");
+    for (branch, changed) in [("main", false), ("topic", true)] {
+        repo.git(&["switch", branch]);
+        if changed {
+            repo.write("ws/choice.json", r#"{"v":"2.0.0"}"#);
+        }
+        repo.write("ws/pnpm-lock.yaml", &lock.to_string());
+        repo.commit("missing widget snapshot");
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = dir.path().join("effective.json");
+        fs::write(&ctx, json!({"manifests":{".":manifest},"configuration":{"packages":[],"pnpmfile":"external.cjs","pnpmfileChecksum":checksum}}).to_string()).unwrap();
+        let explicit = dir.path().join("explicit.json");
+        let mut with_parent: Value = serde_json::from_slice(&fs::read(&ctx).unwrap()).unwrap();
+        with_parent["parents"] =
+            json!([{"yaml":parent_yaml,"configuration":with_parent["configuration"]}]);
+        fs::write(&explicit, with_parent.to_string()).unwrap();
+        for args in [
+            vec!["-C", "ws", "repair", "HEAD"],
+            vec![
+                "-C",
+                "ws",
+                "repair",
+                "HEAD",
+                "--context",
+                ctx.to_str().unwrap(),
+            ],
+            vec![
+                "-C",
+                "ws",
+                "repair",
+                "HEAD",
+                "--context",
+                explicit.to_str().unwrap(),
+            ],
+        ] {
+            let result = repo.cmd(CLI, &args);
+            if changed {
+                assert_eq!(result.status.code(), Some(1), "{}", report(&result));
+                assert!(result.stdout.is_empty());
+            } else {
+                assert!(result.status.success(), "{}", report(&result));
+                assert_eq!(
+                    graph(&result.stdout)["snapshots"]["widget@1.0.0"]["dependencies"]["child"],
+                    "1.0.0"
+                );
+            }
+        }
+        let standalone = repo.cmd(
+            CLI,
+            &[
+                "repair",
+                "ws/pnpm-lock.yaml",
+                "--context",
+                explicit.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(standalone.status.code(), Some(1), "{}", report(&standalone));
+        assert!(standalone.stdout.is_empty());
+    }
 }
 
 #[test]

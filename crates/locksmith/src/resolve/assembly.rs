@@ -104,6 +104,7 @@ pub(super) fn assemble(
                             name,
                             version,
                             sources.configuration,
+                            sources.registry,
                             "no compatible instance in the supplied graphs".into(),
                         );
                     }

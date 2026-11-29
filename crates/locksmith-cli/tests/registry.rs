@@ -18,6 +18,7 @@ const CLI: &str = env!("CARGO_BIN_EXE_locksmith");
 const INTEGRITY: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
 
 struct Response {
+    accept: Option<String>,
     path: String,
     auth: Option<String>,
 }
@@ -59,18 +60,21 @@ impl Registry {
                 let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
                 let request = lines.next().unwrap();
                 let path = request.split_whitespace().nth(1).unwrap();
-                let auth = lines.take_while(|line| !line.is_empty()).find_map(|line| {
-                    let (key, value) = line.split_once(':')?;
-                    key.eq_ignore_ascii_case("authorization")
-                        .then(|| value.trim().to_owned())
-                });
+                let headers: BTreeMap<_, _> = lines
+                    .take_while(|line| !line.is_empty())
+                    .map(|line| {
+                        let (key, value) = line.split_once(':').unwrap();
+                        (key.to_ascii_lowercase(), value.trim().to_owned())
+                    })
+                    .collect();
                 let (registry, package) = path.rsplit_once('/').unwrap();
                 let name = percent_encoding::percent_decode_str(package)
                     .decode_utf8()
                     .unwrap();
                 requests.push(Response {
                     path: format!("{registry}/{name}"),
-                    auth,
+                    auth: headers.get("authorization").cloned(),
+                    accept: headers.get("accept").cloned(),
                 });
                 let (status, body) = if throttle(&name) {
                     ("429 Too Many Requests", "{}".to_owned())
@@ -742,6 +746,78 @@ fn repair_resolves_missing_catalog_entries_in_lowest_direct_mode() {
     assert_eq!(
         graph["importers"]["."]["dependencies"]["dep"],
         json!({"specifier": "catalog:", "version": "1.0.0"})
+    );
+}
+
+#[test]
+fn repair_executes_read_package_on_original_registry_declarations() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "widget",
+            json!({"name":"widget","versions":{"1.0.0":{"policy":"replace", "dependencies":{"discarded":"1.0.0"}}}}),
+        ),
+        ("child", json!({"name":"child","versions":{"1.0.0":{}}})),
+    ]));
+    let hook = r#"exports.hooks = { readPackage(pkg) {
+      if (pkg.policy === 'replace') {
+        if (pkg.dependencies.fromExtension !== '1.0.0') throw Error('missing package extension')
+        pkg.dependencies = {child: '1.0.0'}
+      }
+      return pkg
+    }}"#;
+    fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
+    let checksum = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+    );
+    write(
+        root,
+        "package.json",
+        &json!({"name":"app","packageManager":"pnpm@10.34.9","dependencies":{"widget":"1.0.0"}}),
+    );
+    write(
+        root,
+        "pnpm-workspace.yaml",
+        &json!({"packages":[],"registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
+    );
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","pnpmfileChecksum":checksum,"packageExtensionsChecksum":"sha256-nzY4fblpxo1485mmOq7qov9mROWfi+P1leSSrNywuSI=","importers":{".":{}}}),
+    );
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "target",
+        ],
+    ] {
+        assert!(run(root, "git", &args).status.success());
+    }
+    let lock = output(run(root, CLI, &["repair", "HEAD", "--allow-network"]));
+    assert_eq!(
+        lock["snapshots"]["widget@1.0.0"]["dependencies"],
+        json!({"child":"1.0.0"})
+    );
+    let requests = registry.finish();
+    assert_eq!(
+        requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        ["/widget", "/child"]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.accept.as_deref() == Some("application/json"))
     );
 }
 
