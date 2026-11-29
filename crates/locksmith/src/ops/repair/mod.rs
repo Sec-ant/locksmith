@@ -212,6 +212,7 @@ impl RepairInput {
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
         let mut result = importers::repair(doc, &metadata, &mut evidence)?;
         let roots = context.manifests.keys().cloned().collect();
+        let mut seen = BTreeSet::new();
         loop {
             let closure = match graph::closure(&result, DocumentKind::Project, &roots) {
                 Ok(closure) => closure,
@@ -228,6 +229,12 @@ impl RepairInput {
             )?;
             if !plan.is_empty() {
                 plan.apply(result.to_mut());
+                if !seen.insert(crate::model::checksum::json_sha256(&result)) {
+                    return Err(missing(
+                        &["snapshots"],
+                        "repair did not reach a stable dependency graph",
+                    ));
+                }
                 continue;
             }
             if matches!(result, Cow::Borrowed(_)) {
@@ -239,6 +246,12 @@ impl RepairInput {
             }
             for (id, group, name, pin) in edits {
                 result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
+            }
+            if !seen.insert(crate::model::checksum::json_sha256(&result)) {
+                return Err(missing(
+                    &["snapshots"],
+                    "repair did not reach a stable dependency graph",
+                ));
             }
         }
         if context.no_orphans {
@@ -265,9 +278,7 @@ impl RepairInput {
             Cow::Owned(doc) => lock.edit_project(&doc)?,
         };
         if let Some(env_doc) = env_pruned {
-            let mut documents = repaired.documents.clone();
-            documents.insert(DocumentKind::Environment, std::sync::Arc::new(env_doc));
-            repaired = Lockfile::with_documents(documents, &[&repaired, lock]);
+            repaired = repaired.with_environment(Some(std::sync::Arc::new(env_doc)), lock);
         }
         Ok(repaired)
     }

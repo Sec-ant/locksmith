@@ -22,9 +22,7 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
         |de| {
             Expected {
                 value: expected,
-                root: true,
-                version: false,
-                ordered: false,
+                kind: ExpectedKind::Root,
             }
             .deserialize(de)
         },
@@ -35,11 +33,17 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
 #[derive(Deserialize)]
 struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedKind {
+    Root,
+    LockfileVersion,
+    Overrides,
+    Value,
+}
+
 struct Expected<'a> {
     value: &'a Value,
-    root: bool,
-    version: bool,
-    ordered: bool,
+    kind: ExpectedKind,
 }
 impl Expected<'_> {
     fn check<E: de::Error>(&self, equal: bool) -> Result<(), E> {
@@ -71,14 +75,18 @@ impl<'de> Visitor<'de> for Expected<'_> {
         self.check(self.value.as_str() == Some(v))
     }
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<(), E> {
-        self.check((self.version && v == 9) || self.value == &Value::from(v))
+        self.check(
+            (self.kind == ExpectedKind::LockfileVersion && v == 9) || self.value == &Value::from(v),
+        )
     }
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<(), E> {
-        self.check((self.version && v == 9) || self.value == &Value::from(v))
+        self.check(
+            (self.kind == ExpectedKind::LockfileVersion && v == 9) || self.value == &Value::from(v),
+        )
     }
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<(), E> {
         self.check(
-            (self.version && v == 9.0)
+            (self.kind == ExpectedKind::LockfileVersion && v == 9.0)
                 || serde_json::Number::from_f64(v).is_some_and(|n| self.value == &Value::Number(n)),
         )
     }
@@ -91,9 +99,7 @@ impl<'de> Visitor<'de> for Expected<'_> {
             if seq
                 .next_element_seed(Expected {
                     value,
-                    root: false,
-                    version: false,
-                    ordered: false,
+                    kind: ExpectedKind::Value,
                 })?
                 .is_none()
             {
@@ -108,8 +114,9 @@ impl<'de> Visitor<'de> for Expected<'_> {
             .as_object()
             .ok_or_else(|| de::Error::custom("expected a different value"))?;
         let mut count = 0;
+        let ordered = self.kind == ExpectedKind::Overrides;
         let mut override_order: BTreeMap<_, BTreeMap<_, VecDeque<_>>> = BTreeMap::new();
-        if self.ordered {
+        if ordered {
             for key in expected.keys() {
                 let (name, parent) = crate::model::schema::override_scope(key);
                 override_order
@@ -122,7 +129,7 @@ impl<'de> Visitor<'de> for Expected<'_> {
         }
         while let Some(Key(key)) = map.next_key()? {
             let key = key.as_ref();
-            if self.ordered {
+            if ordered {
                 let (name, parent) = crate::model::schema::override_scope(key);
                 self.check(
                     override_order
@@ -135,11 +142,18 @@ impl<'de> Visitor<'de> for Expected<'_> {
             let value = expected
                 .get(key)
                 .ok_or_else(|| de::Error::custom("unexpected mapping key"))?;
+            let child_kind = if self.kind == ExpectedKind::Root {
+                match key {
+                    "lockfileVersion" => ExpectedKind::LockfileVersion,
+                    "overrides" => ExpectedKind::Overrides,
+                    _ => ExpectedKind::Value,
+                }
+            } else {
+                ExpectedKind::Value
+            };
             map.next_value_seed(Expected {
                 value,
-                root: false,
-                version: self.root && key == "lockfileVersion",
-                ordered: self.root && key == "overrides",
+                kind: child_kind,
             })?;
             count += 1;
         }

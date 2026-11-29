@@ -26,6 +26,7 @@ pub(super) fn converge(
     super::projection::check_installed_rules([base, donor], [before, after], &policy, &overrides)?;
 
     let mut output: Option<Value> = None;
+    let mut seen = BTreeSet::new();
     // Each edit moves a retained edge to its unique baseline pin. That can
     // make a previously overlapping subtree portable on the next pass.
     loop {
@@ -40,6 +41,12 @@ pub(super) fn converge(
             graph::prune_orphans(current, DocumentKind::Project, Some(after))?;
         } else {
             graph::prune_scoped(current, DocumentKind::Project, donor, Some(after))?;
+        }
+        if !seen.insert(crate::model::checksum::json_sha256(current)) {
+            return Err(crate::model::error::missing(
+                &["snapshots"],
+                "installed convergence did not reach a stable graph",
+            ));
         }
     }
     match output {

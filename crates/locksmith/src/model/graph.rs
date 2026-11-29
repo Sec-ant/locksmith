@@ -518,6 +518,7 @@ pub(crate) fn validate_with_unresolved_snapshots(
     // not need a reachability walk or a per-edge diagnostic allocation on success.
     for (key, snapshot) in section(document, "snapshots").into_iter().flatten() {
         check_snapshot(document, kind, key, &patches, &mut issues);
+        schema::check_snapshot_transitive_peers(kind, key, snapshot, &mut issues);
         if !unresolved.contains(key) {
             check_references(document, snapshot, kind, "snapshots", key, &mut issues);
         }

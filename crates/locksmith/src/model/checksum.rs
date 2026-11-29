@@ -120,6 +120,12 @@ fn sha256(text: &str) -> String {
     )
 }
 
+pub(crate) fn json_sha256(value: &Value) -> [u8; 32] {
+    let mut hash = sha2::Sha256::new();
+    serde_json::to_writer(&mut hash, value).expect("JSON values can be hashed");
+    hash.finalize().into()
+}
+
 fn calculate(value: &Value, legacy: bool) -> String {
     let mut text = String::new();
     if legacy {
@@ -202,18 +208,8 @@ fn json(value: &Value, out: &mut String) {
             out.push(']');
         }
         Value::Object(values) => {
-            let index = |key: &str| {
-                key.parse::<u32>()
-                    .ok()
-                    .filter(|n| *n < u32::MAX && n.to_string() == key)
-            };
             let mut entries: Vec<_> = values.iter().collect();
-            entries.sort_unstable_by(|(a, _), (b, _)| match (index(a), index(b)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.encode_utf16().cmp(b.encode_utf16()),
-            });
+            entries.sort_unstable_by(|(a, _), (b, _)| crate::model::schema::code_unit_cmp(a, b));
             out.push('{');
             for (i, (key, value)) in entries.into_iter().enumerate() {
                 if i > 0 {
@@ -251,15 +247,7 @@ impl HashStyle {
 }
 pub(crate) fn digest(text: &str, style: HashStyle) -> String {
     match style {
-        HashStyle::Sha256 => {
-            let mut out = String::with_capacity(32);
-            let hex = b"0123456789abcdef";
-            for &b in &sha2::Sha256::digest(text.as_bytes())[..16] {
-                out.push(hex[(b >> 4) as usize] as char);
-                out.push(hex[(b & 15) as usize] as char);
-            }
-            out
-        }
+        HashStyle::Sha256 => hex(&sha2::Sha256::digest(text.as_bytes())[..16]),
         HashStyle::Md5Base32 => {
             let bytes = md5::Md5::digest(text.as_bytes());
             let mut acc = 0u32;

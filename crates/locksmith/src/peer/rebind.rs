@@ -351,7 +351,7 @@ impl<'a> Merger<'a> {
         let candidates = self.index.candidates().get(key.as_str())?.clone();
         let order = self
             .preferred_sources
-            .unwrap_or([side, (side + 1) % 3, (side + 2) % 3, 3]);
+            .unwrap_or_else(|| fallback_source_order(side));
         for source in order {
             for (candidate, _) in &candidates {
                 if self.documents[source]
@@ -472,6 +472,15 @@ impl<'a> Merger<'a> {
             }
         }
         Some(())
+    }
+}
+
+fn fallback_source_order(side: usize) -> [usize; 4] {
+    match side {
+        0 => [0, 1, 2, 3],
+        1 => [1, 2, 0, 3],
+        2 => [2, 0, 1, 3],
+        _ => [3, 0, 1, 2],
     }
 }
 

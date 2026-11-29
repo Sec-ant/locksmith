@@ -44,6 +44,18 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
+impl ConflictKind {
+    /// Canonical camelCase identifier for machine-readable diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BothChanged => "bothChanged",
+            Self::DeleteModify => "deleteModify",
+            Self::SharedDependency => "sharedDependency",
+        }
+    }
+}
+
 impl fmt::Display for ConflictKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -166,6 +178,27 @@ pub enum LockfileError {
     /// Rendered bytes did not reproduce the intended lockfile data.
     #[error("serialized lockfile does not reproduce its data")]
     OutputMismatch,
+}
+
+impl LockfileError {
+    /// Canonical machine-readable error code shared across bindings and diagnostics.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::UnmetPeers(_) => "UNMET_PEERS",
+            Self::ResolutionRequired { .. } => "RESOLUTION_REQUIRED",
+            Self::Parse(_) => "INVALID_YAML",
+            Self::UnsupportedVersion { .. } => "UNSUPPORTED_VERSION",
+            Self::InvalidDocument(_) => "INVALID_DOCUMENT",
+            Self::InvalidGraph(_) => "INVALID_GRAPH",
+            Self::Conflicts(_) => "CONFLICTS",
+            Self::InvalidManifest(_) => "INVALID_MANIFEST",
+            Self::ManifestMismatch { .. } => "MANIFEST_MISMATCH",
+            Self::GlobalConfigurationChanged { .. } => "GLOBAL_CONFIGURATION_CHANGED",
+            Self::WorkspaceInput(_) => "WORKSPACE_INPUT",
+            Self::OutputMismatch => "OUTPUT_MISMATCH",
+        }
+    }
 }
 
 impl From<serde_saphyr::Error> for LockfileError {

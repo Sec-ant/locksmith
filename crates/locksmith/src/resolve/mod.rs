@@ -180,6 +180,29 @@ pub enum MergeTarget {
 }
 
 impl MergeTarget {
+    /// Canonical lowercase identifier (`"ours"` or `"theirs"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ours => "ours",
+            Self::Theirs => "theirs",
+        }
+    }
+
+    /// Parse a canonical merge target (`"ours"` or `"theirs"`).
+    ///
+    /// # Errors
+    /// Returns [`LockfileError::InvalidDocument`] for unknown names.
+    pub fn parse(target: &str) -> Result<Self, LockfileError> {
+        match target {
+            "ours" => Ok(Self::Ours),
+            "theirs" => Ok(Self::Theirs),
+            _ => Err(LockfileError::InvalidDocument(format!(
+                "unknown merge target: {target}"
+            ))),
+        }
+    }
+
     fn other_index(self) -> usize {
         match self {
             Self::Ours => Source::Theirs as usize,
@@ -337,7 +360,7 @@ pub(crate) fn converge_upgrade(
             true,
             None,
         )?;
-        if next.documents == current.documents {
+        if next.documents_equal(&current) {
             return Ok(next);
         }
         // Rebinding one instance can expose another admissible baseline pin.
@@ -559,16 +582,16 @@ fn resolve_sources(
         }
         let mut documents = BTreeMap::new();
         if let Some(env) =
-            environment.and_then(|side| locks[side].documents.get(&DocumentKind::Environment))
+            environment.and_then(|side| locks[side].document_arc(DocumentKind::Environment))
         {
-            documents.insert(DocumentKind::Environment, Arc::clone(env));
+            documents.insert(DocumentKind::Environment, env);
         }
         documents.insert(DocumentKind::Project, Arc::new(output));
         let mut result = Lockfile::with_documents(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
-        result.preserve_baseline = prefer_baseline;
+        result.set_preserve_baseline(prefer_baseline);
         result.validate_with_config(Some(context.configuration))?;
         Ok(result)
     };

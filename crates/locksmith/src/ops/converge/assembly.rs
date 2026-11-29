@@ -9,7 +9,7 @@ use crate::{
 /// Assemble a graph from independently selected importer edges. The large
 /// input graphs stay borrowed until their selected records are copied once.
 pub(super) fn from_edges(
-    (mut base, donor): (Lockfile, &Lockfile),
+    (base, donor): (Lockfile, &Lockfile),
     original: &Value,
     importers: Value,
     [retained, adopted]: [&Value; 2],
@@ -63,16 +63,11 @@ pub(super) fn from_edges(
             &mut conflicts,
         );
     }
-    let docs = std::mem::take(&mut base.documents);
-    let mut result = Lockfile::with_documents(docs, &[&base, donor]);
-    result.preserve_baseline = true;
+    let mut result = base.into_converged(donor);
     // Projection already owns this graph. Only a borrowed input needs a copy.
-    let output = std::sync::Arc::make_mut(
-        result
-            .documents
-            .get_mut(&DocumentKind::Project)
-            .expect("project checked"),
-    );
+    let output = result
+        .document_mut(DocumentKind::Project)
+        .expect("project checked");
     output["importers"] = importers;
     for key in &selected.snapshots {
         replace_entry(output, current, "snapshots", key);

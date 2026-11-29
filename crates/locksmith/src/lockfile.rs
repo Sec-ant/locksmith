@@ -29,9 +29,9 @@ pub struct FormatOptions {
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
 #[derive(Debug, Clone)]
 pub struct Lockfile {
-    pub(crate) documents: BTreeMap<DocumentKind, Arc<Value>>,
-    pub(crate) sources: Vec<Arc<Source>>,
-    pub(crate) preserve_baseline: bool,
+    documents: BTreeMap<DocumentKind, Arc<Value>>,
+    sources: Vec<Arc<Source>>,
+    preserve_baseline: bool,
 }
 
 /// Parse an owned YAML document, reusing its text buffer for source blocks.
@@ -513,6 +513,91 @@ impl Lockfile {
             crate::yaml::verify::verify(&output[start..], document)?;
         }
         Ok(output)
+    }
+
+    pub(crate) fn document_arc(&self, kind: DocumentKind) -> Option<Arc<Value>> {
+        self.documents.get(&kind).map(Arc::clone)
+    }
+
+    pub(crate) fn document_mut(&mut self, kind: DocumentKind) -> Option<&mut Value> {
+        self.documents.get_mut(&kind).map(Arc::make_mut)
+    }
+
+    pub(crate) fn documents_equal(&self, other: &Self) -> bool {
+        self.documents == other.documents
+    }
+
+    pub(crate) fn into_converged(mut self, donor: &Self) -> Self {
+        let documents = std::mem::take(&mut self.documents);
+        let mut result = Self::with_documents(documents, &[&self, donor]);
+        result.preserve_baseline = true;
+        result
+    }
+
+    pub(crate) fn set_preserve_baseline(&mut self, preserve: bool) {
+        self.preserve_baseline = preserve;
+    }
+
+    pub(crate) fn with_environment(&self, environment: Option<Arc<Value>>, donor: &Self) -> Self {
+        let mut documents = self.documents.clone();
+        match environment {
+            Some(env) => {
+                documents.insert(DocumentKind::Environment, env);
+            }
+            None => {
+                documents.remove(&DocumentKind::Environment);
+            }
+        }
+        Self::with_documents(documents, &[self, donor])
+    }
+
+    pub(crate) fn parse_with_alternatives(
+        text: &str,
+        alternative: impl FnMut(DocumentKind, String, Vec<Value>),
+    ) -> Result<Self, LockfileError> {
+        let documents = crate::yaml::source::parse_with_alternatives(text, alternative)?;
+        Ok(Self {
+            preserve_baseline: false,
+            documents,
+            sources: Vec::new(),
+        })
+    }
+
+    pub(crate) fn first_document_slice(text: &str) -> Option<&str> {
+        let text = text.trim_start_matches('\u{feff}');
+        let ranges = crate::yaml::source::document_ranges(text);
+        ranges.first().map(|range| &text[range.clone()])
+    }
+
+    pub(crate) fn render_verified_documents(
+        &self,
+    ) -> Result<BTreeMap<DocumentKind, String>, LockfileError> {
+        let mut rendered = BTreeMap::new();
+        for (&kind, document) in &self.documents {
+            let mut text = String::new();
+            crate::yaml::source::render(kind, document, &self.sources, false, &mut text);
+            crate::yaml::verify::verify(&text, document)?;
+            rendered.insert(kind, text);
+        }
+        Ok(rendered)
+    }
+
+    pub(crate) fn matches_rendered_documents(
+        &self,
+        reference: &BTreeMap<DocumentKind, String>,
+    ) -> bool {
+        self.documents.len() == reference.len()
+            && self.documents.iter().all(|(kind, document)| {
+                reference
+                    .get(kind)
+                    .is_some_and(|text| crate::yaml::verify::verify(text, document).is_ok())
+            })
+    }
+
+    pub(crate) fn set_snapshot_alternative(&mut self, kind: DocumentKind, key: &str, value: Value) {
+        let document = Arc::get_mut(self.documents.get_mut(&kind).expect("candidate document"))
+            .expect("recovery owns candidate documents");
+        document["snapshots"][key] = value;
     }
 
     pub(crate) fn converged_project(&self, project: Value, candidate: &Self) -> Self {

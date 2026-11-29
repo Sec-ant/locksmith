@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt, ops::Range, sync::Arc};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+    de::{self, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::Map;
 use serde_saphyr::Spanned;
@@ -131,9 +131,7 @@ impl Source {
             let mut parsed: ParsedMap =
                 serde_saphyr::from_str_with_options(part, options(part.len()))?;
             let kind = document_kind(&mut parsed.value, &documents)?;
-            if let Some(packages) = parsed.value.get("packages").and_then(Value::as_object) {
-                crate::model::schema::check_peer_declarations(kind, packages)?;
-            }
+            crate::model::schema::check_document_declarations(kind, &parsed.value)?;
             layouts.insert(kind, layout(Arc::clone(&normalized), range, &parsed));
             documents.insert(kind, Arc::new(Value::Object(parsed.value)));
         }
@@ -145,6 +143,195 @@ impl Source {
             documents,
             layouts,
         })
+    }
+}
+
+pub(crate) fn parse_with_alternatives(
+    text: &str,
+    mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
+) -> Result<BTreeMap<DocumentKind, Arc<Value>>, LockfileError> {
+    let mut opts = options(text.len());
+    opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
+    opts.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
+    let normalized = if text.contains("\r\n") || text.starts_with('\u{feff}') {
+        std::borrow::Cow::Owned(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let mut documents = BTreeMap::new();
+    for range in document_ranges(&normalized) {
+        let mut parsed: RecoveredDocument =
+            serde_saphyr::from_str_with_options(&normalized[range], opts.clone())?;
+        let kind = document_kind(&mut parsed.value, &documents)?;
+        crate::model::schema::check_document_declarations(kind, &parsed.value)?;
+        for (key, values) in parsed.alternatives {
+            for value in &values {
+                let mut issues = Vec::new();
+                crate::model::schema::check_snapshot_transitive_peers(
+                    kind,
+                    &key,
+                    value,
+                    &mut issues,
+                );
+                if !issues.is_empty() {
+                    return Err(LockfileError::InvalidGraph(issues));
+                }
+            }
+            alternative(kind, key, values);
+        }
+        documents.insert(kind, Arc::new(Value::Object(parsed.value)));
+    }
+    if documents.is_empty() {
+        return Err(LockfileError::InvalidDocument("empty lockfile".into()));
+    }
+    Ok(documents)
+}
+
+#[derive(Default)]
+struct RecoveredDocument {
+    value: Map<String, Value>,
+    alternatives: BTreeMap<String, Vec<Value>>,
+}
+
+impl<'de> Deserialize<'de> for RecoveredDocument {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Root;
+        impl<'de> Visitor<'de> for Root {
+            type Value = RecoveredDocument;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a lockfile mapping")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut result = RecoveredDocument::default();
+                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
+                    if result.value.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
+                    }
+                    let value = if key == "snapshots" {
+                        let snapshots = map.next_value::<Snapshots>()?;
+                        result.alternatives = snapshots.alternatives;
+                        Value::Object(snapshots.value)
+                    } else {
+                        map.next_value::<StrictValue>()?.0
+                    };
+                    result.value.insert(key, value);
+                }
+                Ok(result)
+            }
+        }
+        deserializer.deserialize_map(Root)
+    }
+}
+
+#[derive(Default)]
+struct Snapshots {
+    value: Map<String, Value>,
+    alternatives: BTreeMap<String, Vec<Value>>,
+}
+impl<'de> Deserialize<'de> for Snapshots {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = Snapshots;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a snapshot mapping")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut result = Snapshots::default();
+                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
+                    let value = map.next_value::<StrictValue>()?.0;
+                    if let Some(first) = result.value.get(&key) {
+                        if first != &value {
+                            let values = result
+                                .alternatives
+                                .entry(key)
+                                .or_insert_with(|| vec![first.clone()]);
+                            if !values.contains(&value) {
+                                values.push(value);
+                            }
+                        }
+                    } else {
+                        result.value.insert(key, value);
+                    }
+                }
+                Ok(result)
+            }
+        }
+        deserializer.deserialize_map(Entries)
+    }
+}
+
+struct StrictValue(Value);
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Strict;
+        impl<'de> Visitor<'de> for Strict {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a value with unique mapping keys")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(StrictValue(value.into()))
+            }
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(StrictValue(value.into()))
+            }
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(StrictValue(value.into()))
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(|value| StrictValue(Value::Number(value)))
+                    .ok_or_else(|| de::Error::custom("non-finite number"))
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(StrictValue(value.into()))
+            }
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(StrictValue(value.into()))
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<StrictValue>()? {
+                    values.push(value.0);
+                }
+                Ok(StrictValue(Value::Array(values)))
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut values = Map::new();
+                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
+                    if values.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
+                    }
+                    values.insert(key, map.next_value::<StrictValue>()?.0);
+                }
+                Ok(StrictValue(Value::Object(values)))
+            }
+        }
+        deserializer.deserialize_any(Strict)
+    }
+}
+
+struct TextKey(String);
+impl<'de> Deserialize<'de> for TextKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Key;
+        impl<'de> Visitor<'de> for Key {
+            type Value = TextKey;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string mapping key for snapshot recovery")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(TextKey(value.into()))
+            }
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(TextKey(value))
+            }
+        }
+        deserializer.deserialize_any(Key)
     }
 }
 
@@ -373,12 +560,18 @@ impl Source {
         self.documents[&kind][key]
             .as_object()
             .is_none_or(|entries| {
-                (key == "importers" && keep_importer_order || entries.keys().is_sorted())
+                (key == "importers" && keep_importer_order
+                    || entries
+                        .keys()
+                        .is_sorted_by(|a, b| yaml::code_unit_cmp(a, b).is_le()))
                     && match key {
                         "importers" => entries.values().all(ordered_importer),
-                        "catalogs" => entries
-                            .values()
-                            .all(|v| v.as_object().is_none_or(|m| m.keys().is_sorted())),
+                        "catalogs" => entries.values().all(|v| {
+                            v.as_object().is_none_or(|m| {
+                                m.keys()
+                                    .is_sorted_by(|a, b| yaml::code_unit_cmp(a, b).is_le())
+                            })
+                        }),
                         _ => true,
                     }
             })
@@ -444,7 +637,7 @@ pub(crate) fn render(
                 order.keys().map(|k| (k, &map[k])).collect()
             } else {
                 let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_unstable_by_key(|(key, _)| *key);
+                entries.sort_unstable_by(|(a, _), (b, _)| yaml::code_unit_cmp(a, b));
                 entries
             };
             for (entry, value) in entries {

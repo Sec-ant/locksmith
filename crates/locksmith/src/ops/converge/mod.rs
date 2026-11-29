@@ -159,22 +159,21 @@ pub fn converge(
     let reconciled;
     let baseline = if stale_bootstrap {
         let kind = crate::DocumentKind::Environment;
-        let mut documents = baseline.documents.clone();
-        if let Some(environment) = candidate.documents.get(&kind) {
+        let env = if let Some(environment) = candidate.document_arc(kind) {
             let inferred = crate::WorkspaceConfig {
                 pnpm_version: candidate.recorded_pnpm_version(),
                 ..Default::default()
             };
             let config = options.configuration.unwrap_or(&inferred);
-            let issues = graph::validate_with_config(environment, kind, Some(config));
+            let issues = graph::validate_with_config(&environment, kind, Some(config));
             if !issues.is_empty() {
                 return Err(LockfileError::InvalidGraph(issues));
             }
-            documents.insert(kind, std::sync::Arc::clone(environment));
+            Some(environment)
         } else {
-            documents.remove(&kind);
-        }
-        reconciled = Lockfile::with_documents(documents, &[baseline, candidate]);
+            None
+        };
+        reconciled = baseline.with_environment(env, candidate);
         &reconciled
     } else {
         baseline
@@ -205,15 +204,20 @@ fn finish_converged_project(
         let mut plan =
             crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
         if !plan.is_empty() {
-            let project = std::sync::Arc::make_mut(
-                result
-                    .documents
-                    .get_mut(&crate::DocumentKind::Project)
-                    .expect("converged project"),
-            );
+            let project = result
+                .document_mut(crate::DocumentKind::Project)
+                .expect("converged project");
             projection::checked_checksum(project, config)?;
             projection::checked_overrides(project, config, root)?;
+            let mut seen = BTreeSet::new();
             while plan.apply(project) {
+                let digest = crate::model::checksum::json_sha256(project);
+                if !seen.insert(digest) {
+                    return Err(crate::model::error::missing(
+                        &["snapshots"],
+                        "package extension application did not reach a stable graph",
+                    ));
+                }
                 plan =
                     crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
             }
@@ -232,12 +236,9 @@ fn finish_converged_project(
     if no_orphans {
         prune_lockfile_orphans(result, configuration)?;
     }
-    let project = result
-        .documents
-        .get_mut(&crate::DocumentKind::Project)
-        .expect("converged project");
     let base = baseline.project().expect("baseline project");
     let installed = candidate.project().expect("candidate project");
+    let project = result.project().expect("converged project");
     // A reinstall can record timestamps even when every importer stays at its baseline pin.
     let donor =
         if installed.get("time").is_some() && project.get("importers") == base.get("importers") {
@@ -249,7 +250,9 @@ fn finish_converged_project(
         crate::resolve::metadata::publication_times(project, [base, donor], configuration)
         && project.get("time") != Some(&times)
     {
-        std::sync::Arc::make_mut(project)["time"] = times;
+        result
+            .document_mut(crate::DocumentKind::Project)
+            .expect("converged project")["time"] = times;
     }
     Ok(())
 }
@@ -266,9 +269,7 @@ fn prune_lockfile_orphans(
             .document(kind)
             .is_some_and(|doc| !graph::orphan_issues(doc, kind).is_empty());
         if needs_prune {
-            let doc = std::sync::Arc::make_mut(
-                result.documents.get_mut(&kind).expect("checked document"),
-            );
+            let doc = result.document_mut(kind).expect("checked document");
             graph::prune_orphans(doc, kind, configuration)?;
         }
     }
@@ -347,16 +348,7 @@ fn select(
             )
         })?;
         let inferred = options.baseline_configuration.is_none();
-        if inferred && let Some(environment) = baseline.environment() {
-            let issues = graph::validate_with_config(
-                environment,
-                crate::DocumentKind::Environment,
-                Some(before),
-            );
-            if !issues.is_empty() {
-                return Err(LockfileError::InvalidGraph(issues));
-            }
-        }
+        baseline.validate_with_config(Some(before))?;
         match projection::apply(
             baseline,
             candidate,
@@ -990,12 +982,9 @@ fn converge_manifests(
             return Ok(baseline);
         }
         let mut result = baseline;
-        let project = std::sync::Arc::make_mut(
-            result
-                .documents
-                .get_mut(&crate::DocumentKind::Project)
-                .expect("project checked"),
-        );
+        let project = result
+            .document_mut(crate::DocumentKind::Project)
+            .expect("project checked");
         for ((id, group, name), specifier) in edits {
             project["importers"][id][group][name]["specifier"] = specifier;
         }

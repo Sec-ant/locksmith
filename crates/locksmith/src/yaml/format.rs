@@ -53,48 +53,17 @@ const ROOT_KEYS: [&str; 10] = [
 ];
 
 /// Top-level sections whose direct keys are ordered in code-unit lexicographic order.
-pub(crate) const LEXICOGRAPHIC_SECTIONS: [&str; 7] = [
+/// `settings` and `overrides` preserve their original key order.
+pub(crate) const LEXICOGRAPHIC_SECTIONS: [&str; 6] = [
     "importers",
     "packages",
     "snapshots",
-    "settings",
     "catalogs",
     "time",
     "patchedDependencies",
 ];
 
-/// Parse an ECMA-262 array index key (`0` through `2^32 - 2`, canonical decimal).
-fn array_index(key: &str) -> Option<u32> {
-    let bytes = key.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
-        return None;
-    }
-    if bytes.len() > 1 && bytes[0] == b'0' {
-        return None;
-    }
-    if !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let value = key.parse::<u32>().ok()?;
-    (value < u32::MAX).then_some(value)
-}
-
-/// Compare two keys matching JavaScript `Object.keys` enumeration after UTF-16
-/// code-unit sorting: array-index keys first in numeric order, then UTF-16 order.
-pub(crate) fn code_unit_cmp(left: &str, right: &str) -> Ordering {
-    match (array_index(left), array_index(right)) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => {
-            if left.is_ascii() && right.is_ascii() {
-                left.cmp(right)
-            } else {
-                left.encode_utf16().cmp(right.encode_utf16())
-            }
-        }
-    }
-}
+pub(crate) use crate::model::schema::code_unit_cmp;
 
 pub(crate) fn root_order(left: &str, right: &str) -> Ordering {
     priority_cmp(&ROOT_KEYS, left, right)
@@ -218,7 +187,7 @@ pub(super) fn write_entry(output: &mut String, section: Option<&str>, key: &str,
     let priority: Option<&[&str]> = match (section, key) {
         (Some("importers"), _) => Some(&ROOT_KEYS),
         (Some("packages" | "snapshots"), _) => Some(&ORDERED_KEYS),
-        (None, "settings" | "catalogs" | "time" | "patchedDependencies") => Some(&[]),
+        (None, "catalogs" | "time" | "patchedDependencies") => Some(&[]),
         _ => None,
     };
     let level = usize::from(section.is_some());
@@ -256,7 +225,10 @@ fn write_entries<'a>(
 /// Array-index keys come first in numeric order (matching JavaScript `Object.keys`),
 /// then prioritized keys in priority order, then the rest in UTF-16 code-unit order.
 fn priority_cmp(priority: &[&str], left: &str, right: &str) -> Ordering {
-    match (array_index(left), array_index(right)) {
+    match (
+        crate::model::schema::array_index(left),
+        crate::model::schema::array_index(right),
+    ) {
         (Some(a), Some(b)) => return a.cmp(&b),
         (Some(_), None) => return Ordering::Less,
         (None, Some(_)) => return Ordering::Greater,

@@ -223,7 +223,7 @@ fn edit_map<'a>(
         if path.is_empty() {
             yaml::root_order(a, b)
         } else {
-            a.cmp(b)
+            yaml::code_unit_cmp(a, b)
         }
     };
     additions.sort_by(|a, b| order(a, b));
@@ -235,7 +235,7 @@ fn edit_map<'a>(
             if top {
                 yaml::root_order(k, &key).is_lt()
             } else {
-                k.as_str() < key.as_str()
+                yaml::code_unit_cmp(k, &key).is_lt()
             }
         }) {
             insert(out, path, k, &new[k], eol, spaced);
