@@ -14,7 +14,7 @@ pub fn run(
     allow_network: bool,
     no_orphans: bool,
     ui: &Ui,
-) -> Result<(String, Lockfile)> {
+) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
     let (commit, prefix) = git::revision_and_prefix(reference)?;
@@ -120,7 +120,11 @@ pub fn run(
         }
     };
     policy.check_peers(&project.config, &result, &manifests, ui)?;
-    Ok((text, result))
+    Ok((
+        text,
+        result,
+        project.pnpm_version.as_ref().map(|v| v.major()),
+    ))
 }
 
 struct ParentEvidence {

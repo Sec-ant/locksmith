@@ -193,11 +193,14 @@ pub fn merge(
     job(move || {
         let format: Format = decode(options.unwrap_or_else(|| json!({})))?;
         let [b, o, t] = inputs.each_ref().map(Input::merge_input);
-        let lock = match context {
+        let (lock, pnpm_major) = match context {
             Some(raw) => decode::<Merge>(raw)?.apply(b, o, t)?,
-            None => locksmith::merge(b, o, t, None)?,
+            None => (locksmith::merge(b, o, t, None)?, None),
         };
-        lock.to_yaml(format.into())
+        lock.to_yaml(FormatOptions {
+            canonical: format.canonical,
+            pnpm_major,
+        })
     })
 }
 
@@ -214,9 +217,12 @@ pub fn converge(
         let changes: Changes = decode(changes)?;
         let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
         let canonical = options.canonical;
-        options
-            .apply(&baseline.parse()?, &candidate.parse()?, &changes)?
-            .to_yaml(FormatOptions { canonical })
+        let (lock, pnpm_major) =
+            options.apply(&baseline.parse()?, &candidate.parse()?, &changes)?;
+        lock.to_yaml(FormatOptions {
+            canonical,
+            pnpm_major,
+        })
     })
 }
 
@@ -226,6 +232,10 @@ pub fn repair(yaml: String, context: Value) -> AsyncTask<Job<String>> {
     job(move || {
         let repair = decode::<Repair>(context)?;
         let canonical = repair.canonical;
-        repair.apply(&yaml)?.to_yaml(FormatOptions { canonical })
+        let (lock, pnpm_major) = repair.apply(&yaml)?;
+        lock.to_yaml(FormatOptions {
+            canonical,
+            pnpm_major,
+        })
     })
 }

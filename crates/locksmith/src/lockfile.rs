@@ -22,8 +22,11 @@ pub struct ValidateOptions {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
     /// Render in pnpm 9–12 canonical key order and YAML formatting
-    /// (preserving `overrides` internal key order).
+    /// (preserving `overrides` and `settings` internal key order).
     pub canonical: bool,
+    /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
+    /// key order; `None` defaults to pnpm 10–12 unless recorded in the bootstrap).
+    pub pnpm_major: Option<u64>,
 }
 
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
@@ -398,15 +401,22 @@ impl Lockfile {
             }
         }
         if options.canonical {
+            let pnpm_major = config
+                .and_then(|cfg| cfg.pnpm_version.as_ref().map(|v| v.major()))
+                .or_else(|| self.recorded_pnpm_version().map(|v| v.major()));
+            let pnpm9 = pnpm_major == Some(9);
             let mut order_issues = Vec::new();
             for (&kind, document) in &self.documents {
-                order_issues.extend(crate::yaml::format::validate_order(document, kind));
+                order_issues.extend(crate::yaml::format::validate_order(document, kind, pnpm9));
             }
             let has_order_issues = !order_issues.is_empty();
             let order_kinds: BTreeSet<_> = order_issues.iter().map(|i| i.document).collect();
             issues.extend(order_issues);
             let current = self.to_yaml(FormatOptions::default())?;
-            let canonical = self.to_yaml(FormatOptions { canonical: true })?;
+            let canonical = self.to_yaml(FormatOptions {
+                canonical: true,
+                pnpm_major,
+            })?;
             if current != canonical {
                 let current_ranges = crate::yaml::source::document_ranges(&current);
                 let canonical_ranges = crate::yaml::source::document_ranges(&canonical);
@@ -488,13 +498,17 @@ impl Lockfile {
     /// Serialization errors and discrepancies between emitted YAML and the intended graph are reported.
     pub fn to_yaml(&self, options: FormatOptions) -> Result<String, LockfileError> {
         if options.canonical {
+            let pnpm9 = options
+                .pnpm_major
+                .or_else(|| self.recorded_pnpm_version().map(|v| v.major()))
+                == Some(9);
             let mut output = String::new();
             for (&kind, document) in &self.documents {
                 if kind == DocumentKind::Environment || !output.is_empty() {
                     output.push_str("---\n");
                 }
                 let start = output.len();
-                crate::yaml::format::render_document(document, &mut output);
+                crate::yaml::format::render_document(document, &mut output, pnpm9);
                 crate::yaml::verify::verify(&output[start..], document)?;
             }
             return Ok(output);
@@ -775,7 +789,12 @@ snapshots:
             },
         )
         .unwrap();
-        let canonical = repaired.to_yaml(FormatOptions { canonical: true }).unwrap();
+        let canonical = repaired
+            .to_yaml(FormatOptions {
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap();
         let parsed = Lockfile::parse(&canonical).unwrap();
         parsed
             .validate(ValidateOptions {

@@ -20,7 +20,11 @@ fn pnpm_9_to_12_fixtures_are_canonical_and_orphan_free() {
             })
             .unwrap_or_else(|err| panic!("{version}/{name} failed canonical validation: {err}"));
             assert_eq!(
-                lock.to_yaml(FormatOptions { canonical: true }).unwrap(),
+                lock.to_yaml(FormatOptions {
+                    canonical: true,
+                    ..Default::default()
+                })
+                .unwrap(),
                 text,
                 "{version}/{name} canonical rendering mismatch"
             );
@@ -200,7 +204,12 @@ snapshots:
             canonical: false,
         })
         .unwrap();
-    let canonical = pruned.to_yaml(FormatOptions { canonical: true }).unwrap();
+    let canonical = pruned
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
     Lockfile::parse(&canonical)
         .unwrap()
         .validate(ValidateOptions {
@@ -330,7 +339,11 @@ snapshots:
     })
     .unwrap();
     assert_eq!(
-        lock.to_yaml(FormatOptions { canonical: true }).unwrap(),
+        lock.to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap(),
         valid
     );
 
@@ -429,7 +442,12 @@ importers: {.: {}}
 
     // Canonical merge output preserves overrides order and passes validate --canonical.
     let merged = merge(&messy_lock, &messy_lock, &messy_lock, None).unwrap();
-    let canonical_out = merged.to_yaml(FormatOptions { canonical: true }).unwrap();
+    let canonical_out = merged
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
     let reparsed = Lockfile::parse(&canonical_out).unwrap();
     reparsed
         .validate(ValidateOptions {
@@ -673,7 +691,12 @@ snapshots:
     );
 
     // Re-rendering with canonical: true produces a canonical lockfile.
-    let canonical = edited.to_yaml(FormatOptions { canonical: true }).unwrap();
+    let canonical = edited
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
     Lockfile::parse(&canonical)
         .unwrap()
         .validate(ValidateOptions {
@@ -707,7 +730,11 @@ importers:
     })
     .unwrap();
     assert_eq!(
-        lock.to_yaml(FormatOptions { canonical: true }).unwrap(),
+        lock.to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap(),
         canonical_numeric
     );
 
@@ -735,7 +762,12 @@ importers:
             .is_err()
     );
     assert_eq!(
-        unsorted.to_yaml(FormatOptions { canonical: true }).unwrap(),
+        unsorted
+            .to_yaml(FormatOptions {
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap(),
         canonical_numeric
     );
 }
@@ -764,7 +796,11 @@ importers:
     })
     .unwrap();
     assert_eq!(
-        lock.to_yaml(FormatOptions { canonical: true }).unwrap(),
+        lock.to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap(),
         pnpm_settings
     );
 }
@@ -887,4 +923,115 @@ snapshots:
     )
     .unwrap_err();
     assert_eq!(err.code(), "INVALID_GRAPH");
+}
+
+#[test]
+fn canonical_uses_pnpm9_importer_order_when_version_is_known_and_defaults_to_pnpm10() {
+    let pnpm9_lock = "\
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      a:
+        specifier: 1.0.0
+        version: 1.0.0
+    optionalDependencies:
+      opt:
+        specifier: 1.0.0
+        version: 1.0.0
+    devDependencies:
+      dev:
+        specifier: 1.0.0
+        version: 1.0.0
+    dependenciesMeta:
+      a:
+        injected: true
+
+packages:
+
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+
+  dev@1.0.0:
+    resolution: {integrity: sha512-dev}
+
+  opt@1.0.0:
+    resolution: {integrity: sha512-opt}
+
+snapshots:
+
+  a@1.0.0: {}
+
+  dev@1.0.0: {}
+
+  opt@1.0.0:
+    optional: true
+";
+    let lock = Lockfile::parse(pnpm9_lock).unwrap();
+    // Known pnpm 9: dependencies, optionalDependencies, devDependencies, dependenciesMeta.
+    assert_eq!(
+        lock.to_yaml(FormatOptions {
+            canonical: true,
+            pnpm_major: Some(9),
+        })
+        .unwrap(),
+        pnpm9_lock
+    );
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({
+            "packageManager": "pnpm@9.15.9",
+            "dependencies": {"a": "1.0.0"},
+            "optionalDependencies": {"opt": "1.0.0"},
+            "devDependencies": {"dev": "1.0.0"},
+            "dependenciesMeta": {"a": {"injected": true}}
+        }),
+    )]);
+    let pnpm9_cfg =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"9.15.9".parse().unwrap()).unwrap();
+    lock.validate_workspace(
+        &manifests,
+        &Default::default(),
+        &pnpm9_cfg,
+        &BTreeMap::new(),
+        ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+
+    // Unknown version or pnpm 10–12 defaults to lexicographic order:
+    // dependencies, dependenciesMeta, devDependencies, optionalDependencies.
+    let pnpm10_rendered = lock
+        .to_yaml(FormatOptions {
+            canonical: true,
+            pnpm_major: None,
+        })
+        .unwrap();
+    assert!(
+        pnpm10_rendered.find("dependenciesMeta:").unwrap()
+            < pnpm10_rendered.find("devDependencies:").unwrap()
+    );
+    assert!(
+        pnpm10_rendered.find("devDependencies:").unwrap()
+            < pnpm10_rendered.find("optionalDependencies:").unwrap()
+    );
+    assert!(
+        lock.validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+        })
+        .is_err()
+    );
+    Lockfile::parse(&pnpm10_rendered)
+        .unwrap()
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+        })
+        .unwrap();
 }

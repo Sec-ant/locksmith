@@ -52,6 +52,15 @@ const ROOT_KEYS: [&str; 10] = [
     "packages",
 ];
 
+/// Importer field priority in pnpm 9 (`ROOT_KEYS` in pnpm 9 included these four
+/// keys before pnpm 10.0.0 removed them).
+const PNPM9_IMPORTER_KEYS: [&str; 4] = [
+    "dependencies",
+    "optionalDependencies",
+    "devDependencies",
+    "dependenciesMeta",
+];
+
 /// Top-level sections whose direct keys are ordered in code-unit lexicographic order.
 /// `settings` and `overrides` preserve their original key order.
 pub(crate) const LEXICOGRAPHIC_SECTIONS: [&str; 6] = [
@@ -95,9 +104,14 @@ pub(crate) fn is_record_sorted(record: &Value) -> bool {
         .is_none_or(|map| is_map_sorted_by(map, record_order))
 }
 
+fn importer_order_pnpm9(left: &str, right: &str) -> Ordering {
+    priority_cmp(&PNPM9_IMPORTER_KEYS, left, right)
+}
+
 pub(crate) fn validate_order(
     document: &Value,
     kind: crate::DocumentKind,
+    pnpm9: bool,
 ) -> Vec<crate::ValidationIssue> {
     let mut issues = Vec::new();
     let Some(root) = document.as_object() else {
@@ -122,6 +136,24 @@ pub(crate) fn validate_order(
             ));
         }
         match section {
+            "importers" => {
+                let cmp = if pnpm9 {
+                    importer_order_pnpm9
+                } else {
+                    root_order
+                };
+                for (entry, record) in map {
+                    if let Some(fields) = record.as_object()
+                        && !is_map_sorted_by(fields, cmp)
+                    {
+                        issues.push(crate::model::error::issue(
+                            kind,
+                            &[section, entry],
+                            "fields are not in canonical order",
+                        ));
+                    }
+                }
+            }
             "catalogs" => {
                 for (name, catalog) in map {
                     if let Some(entries) = catalog.as_object()
@@ -152,7 +184,7 @@ pub(crate) fn validate_order(
     issues
 }
 
-pub(crate) fn render_document(document: &Value, output: &mut String) {
+pub(crate) fn render_document(document: &Value, output: &mut String, pnpm9: bool) {
     let mut fields: Vec<_> = document
         .as_object()
         .expect("validated document is a mapping")
@@ -169,11 +201,11 @@ pub(crate) fn render_document(document: &Value, output: &mut String) {
             let mut entries: Vec<_> = map.iter().collect();
             entries.sort_unstable_by(|(a, _), (b, _)| code_unit_cmp(a, b));
             for (entry, value) in entries {
-                write_entry(output, Some(key), entry, value);
+                write_entry_with_version(output, Some(key), entry, value, pnpm9);
                 output.push_str("\n\n");
             }
         } else {
-            write_entry(output, None, key, value);
+            write_entry_with_version(output, None, key, value, pnpm9);
             output.push_str("\n\n");
         }
     }
@@ -182,10 +214,26 @@ pub(crate) fn render_document(document: &Value, output: &mut String) {
 }
 
 pub(super) fn write_entry(output: &mut String, section: Option<&str>, key: &str, value: &Value) {
+    write_entry_with_version(output, section, key, value, false);
+}
+
+fn write_entry_with_version(
+    output: &mut String,
+    section: Option<&str>,
+    key: &str,
+    value: &Value,
+    pnpm9: bool,
+) {
     // Render one edited block at a time. Unmodified sections and records retain
     // their source bytes and do not require sorting or serializing a second time.
     let priority: Option<&[&str]> = match (section, key) {
-        (Some("importers"), _) => Some(&ROOT_KEYS),
+        (Some("importers"), _) => {
+            if pnpm9 {
+                Some(&PNPM9_IMPORTER_KEYS)
+            } else {
+                Some(&ROOT_KEYS)
+            }
+        }
         (Some("packages" | "snapshots"), _) => Some(&ORDERED_KEYS),
         (None, "catalogs" | "time" | "patchedDependencies") => Some(&[]),
         _ => None,

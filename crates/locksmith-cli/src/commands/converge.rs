@@ -29,7 +29,7 @@ pub fn run(
     allow_network: bool,
     no_orphans: bool,
     ui: &Ui,
-) -> Result<(String, Lockfile)> {
+) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
     let (tree, prefix) = git::revision_and_prefix(reference)?;
@@ -173,7 +173,11 @@ pub fn run(
         },
     )?;
     policy.check_peers(&working.config, &result, &after, ui)?;
-    Ok((original_working, result))
+    Ok((
+        original_working,
+        result,
+        working.pnpm_version.as_ref().map(|v| v.major()),
+    ))
 }
 
 fn workspace_manifests(
