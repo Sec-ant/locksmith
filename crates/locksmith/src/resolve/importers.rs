@@ -336,7 +336,7 @@ impl PinSelector<'_, '_> {
                     Some(self.context.configuration),
                 )
                 || dep.get("specifier").and_then(Value::as_str) == Some(specifier)
-                    && opaque(specifier);
+                    && (opaque(specifier) || pin::recorded_tag_alias(name, specifier, reference));
             if !matches_specifier {
                 continue;
             }

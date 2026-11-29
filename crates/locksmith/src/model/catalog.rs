@@ -82,6 +82,9 @@ pub(crate) fn accepts_pin(
 
 fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -> bool {
     let pin = pin::package_key(reference);
+    if let Some(url) = spec.filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
+        return pin == url;
+    }
     if let Some(request) = spec.and_then(|s| s.strip_prefix("workspace:"))
         && let Some(path) = version.strip_prefix("file:")
     {
@@ -92,4 +95,13 @@ fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -
     }
     let target = spec.and_then(pin::alias).map_or(name, |(target, _)| target);
     pin::version_from_pin(name, target, pin) == Some(version)
+}
+
+/// A direct tarball is keyed by its URL, while the catalog records its manifest version.
+pub(crate) fn tarball_matches(document: &Value, name: &str, url: &str, entry: &Value) -> bool {
+    let package = &document["packages"][format!("{name}@{url}")];
+    package["resolution"]["tarball"].as_str() == Some(url)
+        && package["version"]
+            .as_str()
+            .is_some_and(|v| entry["version"] == v)
 }

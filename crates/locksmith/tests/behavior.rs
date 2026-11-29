@@ -639,6 +639,26 @@ fn schema_version_spelling_does_not_create_a_conflict() {
 }
 
 #[test]
+fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_catalog() {
+    let url = "https://registry.example/tool.tgz";
+    let key = format!("tool@{url}");
+    let mut value = graph(
+        json!({".":{"dependencies":{"tool":{"specifier":"catalog:", "version":url}}}}),
+        json!({&key:{}}),
+    );
+    value["catalogs"] = json!({"default":{"tool":{"specifier":url,"version":"1.2.3"}}});
+    value["packages"][&key] = json!({"resolution":{"tarball":url},"version":"1.2.3"});
+    let validate = |doc| lock(doc).validate(locksmith::ValidateOptions::default());
+    validate(value.clone()).unwrap();
+
+    let mut wrong_release = value.clone();
+    wrong_release["catalogs"]["default"]["tool"]["version"] = json!("1.2.4");
+    assert!(validate(wrong_release).is_err());
+    value["catalogs"]["default"]["tool"]["specifier"] = json!("https://registry.example/other.tgz");
+    assert!(validate(value).is_err());
+}
+
+#[test]
 fn catalogs_support_scoped_npm_aliases() {
     let mut value = graph(
         json!({"app":{"dependencies":{"compiler":{"specifier":"catalog:tools","version":"@scope/compiler@6.0.2"}}}}),

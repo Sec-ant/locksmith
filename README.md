@@ -77,6 +77,8 @@ git config merge.locksmith.driver './node_modules/.bin/locksmith driver run %O %
 
 Git now calls Locksmith during merges and rebases when the lockfile needs a three-way merge. The driver reads the merged workspace declarations, selects records against them, and prefers the mainline version when both pins fit equally well.
 
+When a pnpmfile is active, the driver checks that a source lock processed by the same hook records each selected dependency declaration. If the hook could account for a discrepancy, Git pauses and you can supply the effective manifests with `merge --context`.
+
 The driver uses `origin/HEAD` by default. To use another mainline, set `locksmith.mainline` in your clone. If neither is available, ties keep `ours`.
 
 ```sh

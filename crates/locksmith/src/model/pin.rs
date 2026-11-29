@@ -37,6 +37,23 @@ pub(crate) fn alias(specifier: &str) -> Option<(&str, &str)> {
     )
 }
 
+pub(crate) fn is_dist_tag(selector: &str) -> bool {
+    selector.starts_with(|c: char| c.is_ascii_alphabetic())
+        && selector
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+/// A recorded tag can witness its own importer pin, including a self-alias with a bare version.
+pub(crate) fn recorded_tag_alias(name: &str, specifier: &str, reference: &str) -> bool {
+    alias(specifier).is_some_and(|(target, selector)| {
+        is_dist_tag(selector)
+            && selector.parse::<node_semver::Range>().is_err()
+            && version_from_pin(name, target, package_key(reference))
+                .is_some_and(|v| v.parse::<node_semver::Version>().is_ok())
+    })
+}
+
 /// Use the runner's alias rules when known. With no version, a plain pin
 /// indicates shorthand and a qualified pin can identify a legacy numeric alias.
 pub(crate) fn pinned_specifier<'a>(

@@ -8,7 +8,8 @@ use std::{
     process::Command,
 };
 
-use locksmith::MergeContext;
+use locksmith::{Lockfile, MergeContext};
+use serde_json::Value;
 
 use crate::{
     ExitStatus, Result,
@@ -238,6 +239,60 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
     }
 }
 
+/// The driver reads authored manifests. An active readPackage hook can add, remove or
+/// rewrite declarations before pnpm records them. Each selected declaration needs a
+/// witness from a source processed by the same hook, including a witness for removal.
+fn check_hook_declarations(
+    result: &Lockfile,
+    sources: &merge::Sources,
+    context: &MergeContext<'_>,
+) -> Result<()> {
+    let Some(hook) = &context.configuration.resolution.pnpmfile_checksum else {
+        return Ok(());
+    };
+    let parsed;
+    let locks = match sources {
+        merge::Sources::Parsed(locks) => locks.each_ref().map(Some),
+        merge::Sources::Yaml(text) => {
+            parsed = text.each_ref().map(|yaml| Lockfile::parse(yaml).ok());
+            parsed.each_ref().map(Option::as_ref)
+        }
+    };
+    let Some(project) = result.project() else {
+        return Ok(());
+    };
+    let witnesses: Vec<_> = locks
+        .into_iter()
+        .zip(context.configurations)
+        .filter(|(_, config)| config.resolution.pnpmfile_checksum.as_ref() == Some(hook))
+        .filter_map(|(lock, _)| lock?.project())
+        .filter(|source| source["pnpmfileChecksum"] == project["pnpmfileChecksum"])
+        .collect();
+    for (id, importer) in project["importers"].as_object().into_iter().flatten() {
+        for group in ["dependencies", "optionalDependencies", "devDependencies"] {
+            let sources: Vec<_> = witnesses
+                .iter()
+                .map(|doc| &doc["importers"][id][group])
+                .collect();
+            let selected = &importer[group];
+            for name in std::iter::once(selected)
+                .chain(sources.iter().copied())
+                .filter_map(Value::as_object)
+                .flat_map(|deps| deps.keys())
+                .collect::<BTreeSet<_>>()
+            {
+                if !sources
+                    .iter()
+                    .any(|deps| deps[name].get("specifier") == selected[name].get("specifier"))
+                {
+                    return Err(format!("pnpmfile may transform {id} / {group} / {name}; merge with the effective workspace declarations").into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve(
     files: [&OsString; 3],
     path: &str,
@@ -327,5 +382,6 @@ fn resolve(
         credentials: credentials.as_deref(),
     });
     let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
+    check_hook_declarations(&result, &locks, &context)?;
     Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }

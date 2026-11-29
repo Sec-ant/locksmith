@@ -450,6 +450,10 @@ fn check_catalogs(
             } else {
                 spec.zip(pin).is_some_and(|(spec, pin)| {
                     catalog::consumer_fits(name, spec, pin, entry, config)
+                        && (!(spec.starts_with("https://") || spec.starts_with("http://"))
+                            || entry.is_some_and(|entry| {
+                                catalog::tarball_matches(document, name, spec, entry)
+                            }))
                 })
             };
             if !fits {

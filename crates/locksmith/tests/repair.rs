@@ -158,6 +158,45 @@ fn repair_retains_a_prerelease_resolved_under_modern_npm_wildcard_shorthand() {
 }
 
 #[test]
+fn repair_reuses_only_the_recorded_tag_and_alias_target() {
+    let spec = "npm:tool@latest";
+    for (name, recorded, pin, valid) in [
+        ("tool", spec, "1.2.0", true),
+        ("compat", spec, "tool@1.2.0", true),
+        ("compat", spec, "other@1.2.0", false),
+        ("compat", "npm:tool@beta", "tool@1.2.0", false),
+    ] {
+        let target = if pin.starts_with("other@") {
+            "other"
+        } else {
+            "tool"
+        };
+        let key = format!("{target}@1.2.0");
+        let doc = json!({"lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{name:{"specifier":recorded,"version":pin}}}},
+            "packages":{&key:{"resolution":{}}},"snapshots":{&key:{}}
+        });
+        let text = format!("{doc}\n");
+        let result = repair(
+            &text,
+            &RepairContext {
+                manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{name:spec}}))]),
+                configuration: &WorkspaceConfig::default(),
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        if valid {
+            assert_eq!(result.unwrap().to_yaml(Default::default()).unwrap(), text);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn repair_keeps_a_qualified_numeric_alias_without_a_recorded_runner() {
     let input = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      tool: {specifier: 'npm:1', version: '1@2.0.0'}\npackages:\n  1@2.0.0: {resolution: {}}\nsnapshots:\n  1@2.0.0: {}\n";
     let result = repair(

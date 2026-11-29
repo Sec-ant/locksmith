@@ -60,11 +60,12 @@ impl RegistryRequest {
 
     pub(crate) fn version(name: &str, specifier: &str) -> Option<Self> {
         let (name, selector) = pin::alias(specifier).unwrap_or((name, specifier));
-        (valid_name(name) && (selector.parse::<node_semver::Range>().is_ok() || tag(selector)))
-            .then(|| Self::Version {
-                name: name.into(),
-                selector: selector.into(),
-            })
+        (valid_name(name)
+            && (selector.parse::<node_semver::Range>().is_ok() || pin::is_dist_tag(selector)))
+        .then(|| Self::Version {
+            name: name.into(),
+            selector: selector.into(),
+        })
     }
 
     pub(crate) fn manifest(key: &str) -> Option<Self> {
@@ -91,13 +92,6 @@ fn valid_name(name: &str) -> bool {
             .is_some_and(|(s, n)| part(s) && part(n)),
         None => part(name),
     }
-}
-
-fn tag(selector: &str) -> bool {
-    selector.starts_with(|c: char| c.is_ascii_alphabetic())
-        && selector
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 /// Published releases and selected versions available as additional resolution evidence.
@@ -213,7 +207,7 @@ impl RegistryMetadata {
             RegistryRequest::Manifest { .. } => version == selector,
             RegistryRequest::Version { .. } => match selector.parse::<node_semver::Range>() {
                 Ok(_) => selector == "*" || pin::matches_version(selector, Some(version)),
-                Err(_) => tag(selector),
+                Err(_) => pin::is_dist_tag(selector),
             },
         };
         if !valid {

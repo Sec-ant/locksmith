@@ -972,6 +972,44 @@ fn pin_right(repo: &Repo, version: &str) {
 }
 
 #[test]
+fn git_driver_keeps_conflicts_when_a_pnpmfile_transforms_the_workspace_declaration() {
+    for (declared, should_merge) in [(">=1.0.0", false), ("^1.0.0", true)] {
+        let repo = Repo::new();
+        repo.write(".pnpmfile.cjs", "module.exports = { hooks: { readPackage(pkg) { if (pkg.name === 'web') pkg.devDependencies.right = '^1.0.0'; return pkg } } };\n");
+        let manifest = repo.git(&["show", "HEAD:apps/web/package.json"]);
+        repo.write(
+            "apps/web/package.json",
+            &manifest.replace("^1.0.0", declared),
+        );
+        let mut lock = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+        lock["pnpmfileChecksum"] = json!("sha256-McXv0B4PcDHSHgRXsRN9U0EvPmvebHoGV0LZHCcQUS0=");
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        repo.commit("record the dependency declaration emitted by readPackage");
+        repo.git(&["branch", "-f", "topic", "HEAD"]);
+        pin_right(&repo, "1.1.0");
+        repo.commit("main pin");
+        repo.git(&["switch", "topic"]);
+        pin_right(&repo, "1.2.0");
+        repo.commit("topic pin");
+        repo.git(&["switch", "main"]);
+        let out = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+        assert_eq!(out.status.success(), should_merge, "{}", report(&out));
+        if !should_merge {
+            assert!(
+                report(&out).contains("effective workspace declarations"),
+                "{}",
+                report(&out)
+            );
+            assert!(
+                !repo
+                    .git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
 fn driver_prefers_default_branch_pins_in_either_merge_direction() {
     let r = Repo::new();
     r.git(&["branch", "-m", "trunk"]);

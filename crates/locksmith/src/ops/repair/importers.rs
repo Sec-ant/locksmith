@@ -115,14 +115,9 @@ pub(super) fn repair<'a>(
                 if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
                     return false;
                 }
-                fits(
-                    name,
-                    range,
-                    v,
-                    prior.and_then(|d| d["specifier"].as_str()) == Some(spec.as_ref()),
-                    doc,
-                    context.configuration,
-                )
+                let same_spec = prior.and_then(|d| d["specifier"].as_str()) == Some(spec.as_ref());
+                same_spec && pin::recorded_tag_alias(name, &spec, v)
+                    || fits(name, range, v, same_spec, doc, context.configuration)
             });
             if let Some(catalog) = catalog {
                 used_catalogs.insert((catalog.to_owned(), name.to_owned()));
