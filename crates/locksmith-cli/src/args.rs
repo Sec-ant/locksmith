@@ -183,6 +183,10 @@ pub struct MergeArgs {
     #[arg(long, help_heading = "Merge options")]
     pub allow_network: bool,
 
+    /// Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order)
+    #[arg(long, help_heading = "Output options")]
+    pub canonical: bool,
+
     /// Write merged YAML atomically to FILE instead of stdout
     #[arg(short, long, value_name = "FILE", help_heading = "Output options")]
     pub output: Option<PathBuf>,
@@ -236,6 +240,14 @@ pub struct ConvergeArgs {
     #[arg(long)]
     pub allow_network: bool,
 
+    /// Prune all snapshots and packages unreachable from importers
+    #[arg(long)]
+    pub no_orphans: bool,
+
+    /// Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order)
+    #[arg(long)]
+    pub canonical: bool,
+
     #[command(flatten)]
     pub output_mode: OutputModeArgs,
 }
@@ -250,6 +262,14 @@ pub struct RepairArgs {
     #[arg(long)]
     pub allow_network: bool,
 
+    /// Prune all snapshots and packages unreachable from importers
+    #[arg(long)]
+    pub no_orphans: bool,
+
+    /// Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order)
+    #[arg(long)]
+    pub canonical: bool,
+
     #[command(flatten)]
     pub output_mode: OutputModeArgs,
 }
@@ -263,6 +283,14 @@ pub struct ValidateArgs {
     /// Compare the lockfile with the workspace rooted beside it
     #[arg(long)]
     pub workspace: bool,
+
+    /// Fail if any snapshots or packages are unreachable from importers
+    #[arg(long)]
+    pub no_orphans: bool,
+
+    /// Fail if key order or YAML formatting diverges from pnpm 9-12 canonical output
+    #[arg(long)]
+    pub canonical: bool,
 
     /// Output format (default: text)
     #[arg(
@@ -397,12 +425,14 @@ pub struct ManArgs {
 pub enum MergeMode {
     Files {
         files: [OsString; 3],
+        canonical: bool,
         output: Option<PathBuf>,
     },
     Workspace {
         files: [OsString; 3],
         context: OsString,
         allow_network: bool,
+        canonical: bool,
         output: Option<PathBuf>,
     },
 }
@@ -415,6 +445,7 @@ impl MergeArgs {
                 files,
                 context,
                 allow_network: self.allow_network,
+                canonical: self.canonical,
                 output: self.output,
             });
         }
@@ -426,6 +457,7 @@ impl MergeArgs {
         }
         Ok(MergeMode::Files {
             files,
+            canonical: self.canonical,
             output: self.output,
         })
     }

@@ -14,6 +14,7 @@ pub(super) fn converge(
     inputs: ChangeSet<'_>,
     before: &WorkspaceConfig,
     after: &WorkspaceConfig,
+    no_orphans: bool,
 ) -> Result<Lockfile, LockfileError> {
     baseline.validate_with_config(Some(before))?;
     candidate.validate_with_config(Some(after))?;
@@ -35,7 +36,11 @@ pub(super) fn converge(
         }
         let current = output.get_or_insert_with(|| donor.clone());
         plan.apply(base, current);
-        graph::prune_scoped(current, DocumentKind::Project, donor, Some(after))?;
+        if no_orphans {
+            graph::prune_orphans(current, DocumentKind::Project, Some(after))?;
+        } else {
+            graph::prune_scoped(current, DocumentKind::Project, donor, Some(after))?;
+        }
     }
     match output {
         Some(project) => Ok(baseline.converged_project(project, candidate)),

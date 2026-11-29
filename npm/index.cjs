@@ -25,7 +25,12 @@ function runWorkspace(command, args, options) {
 }
 
 function revisionArgs(ref, options) {
-  return options?.allowNetwork ? ['--allow-network', '--', ref] : ['--', ref];
+  const args = [];
+  if (options?.allowNetwork) args.push('--allow-network');
+  if (options?.noOrphans) args.push('--no-orphans');
+  if (options?.canonical) args.push('--canonical');
+  args.push('--', ref);
+  return args;
 }
 
 module.exports = {

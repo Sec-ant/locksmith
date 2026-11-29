@@ -49,15 +49,15 @@ proptest! {
         prop_assert_eq!(merged.project(), reversed.project());
         let expected = lock(&left.into_iter().chain(right).collect::<Vec<_>>());
         prop_assert_eq!(merged.project(), expected.project());
-        let parsed = Lockfile::parse(&merged.to_yaml().unwrap()).unwrap();
+        let parsed = Lockfile::parse(&merged.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
         prop_assert_eq!(parsed.project(), merged.project());
     }
 
     #[test]
     fn malformed_input_never_panics(text in ".{0,4096}") {
         if let Ok(lockfile) = Lockfile::parse(&text) {
-            let _ = lockfile.validate();
-            prop_assert!(lockfile.to_yaml().is_ok());
+            let _ = lockfile.validate(locksmith::ValidateOptions::default());
+            prop_assert!(lockfile.to_yaml(locksmith::FormatOptions::default()).is_ok());
         }
     }
 
@@ -76,7 +76,7 @@ proptest! {
             "lockfileVersion: '9.0'\nimporters: {'.': {publishDirectory: dist}}\n"
         ).unwrap();
         let result = locksmith::merge(&lock(&[]), &base, &donor, None).unwrap();
-        let parsed = Lockfile::parse(&result.to_yaml().unwrap()).unwrap();
+        let parsed = Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
         prop_assert_eq!(&parsed.project().unwrap()["extension"], &document["extension"]);
     }
 }
@@ -119,6 +119,8 @@ fn malformed_catalog_aliases_do_not_panic() {
         let mut value: Value = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"pkg":{"specifier":"catalog:","version":"1.0.0"}}}},"packages":{},"snapshots":{}});
         value["catalogs"] =
             json!({"default":{"pkg":{"specifier":format!("npm:{alias}"),"version":"1.0.0"}}});
-        let _ = Lockfile::parse(&value.to_string()).unwrap().validate();
+        let _ = Lockfile::parse(&value.to_string())
+            .unwrap()
+            .validate(locksmith::ValidateOptions::default());
     }
 }

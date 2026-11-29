@@ -132,7 +132,8 @@ fn output_with_timeout(command: &mut Command) -> Output {
 
 fn graph(data: &[u8]) -> Value {
     let lock = Lockfile::parse(std::str::from_utf8(data).unwrap()).unwrap();
-    lock.validate().unwrap();
+    lock.validate(locksmith::ValidateOptions::default())
+        .unwrap();
     lock.project().unwrap().clone()
 }
 fn assert_both(graph: Value) {
@@ -793,7 +794,7 @@ fn explicit_cli_context_defaults_omitted_patches_to_an_empty_map() {
     assert_eq!(implicit.stdout, empty.stdout);
     Lockfile::parse(&String::from_utf8(implicit.stdout).unwrap())
         .unwrap()
-        .validate()
+        .validate(locksmith::ValidateOptions::default())
         .unwrap();
 
     for invalid in [Value::Null, json!({"patches/pkg.patch": 1})] {
@@ -4522,4 +4523,170 @@ fn cli_help_color_and_golden_structure_stay_consistent() {
     let err_plain = run(&["--color=never", "merge"]);
     assert_eq!(err_plain.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&err_plain.stderr).contains("\x1b["));
+}
+
+#[test]
+fn cli_no_orphans_and_canonical_flags_work_across_commands() {
+    // 1. validate --no-orphans and --canonical (text and JSON)
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let messy_with_orphan = "\
+# comment
+lockfileVersion: \"9.0\"
+overrides:
+  zeta: 1.0.0
+  alpha: 2.0.0
+packages:
+  orphan@1.0.0:
+    resolution: {integrity: sha512-orphan}
+  live@1.0.0:
+    resolution: {integrity: sha512-live}
+importers:
+  .:
+    dependencies:
+      live:
+        specifier: 1.0.0
+        version: 1.0.0
+snapshots:
+  orphan@1.0.0: {}
+  live@1.0.0: {}
+";
+    write_input(root, "pnpm-lock.yaml", messy_with_orphan);
+
+    // Default validate passes (all references are valid).
+    let default_ok = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate"])
+        .output()
+        .unwrap();
+    assert_eq!(default_ok.status.code(), Some(0), "{}", report(&default_ok));
+
+    // validate --no-orphans fails with exit code 1 and reports orphan paths in JSON.
+    let orphan_err = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate", "--no-orphans", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(orphan_err.status.code(), Some(1), "{}", report(&orphan_err));
+    let parsed: Value = serde_json::from_slice(&orphan_err.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert!(
+        parsed["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["path"] == json!(["snapshots", "orphan@1.0.0"]))
+    );
+
+    // validate --canonical fails with exit code 1.
+    let canonical_err = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate", "--canonical"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        canonical_err.status.code(),
+        Some(1),
+        "{}",
+        report(&canonical_err)
+    );
+
+    // 2. merge --canonical emits canonical YAML while preserving overrides order.
+    let merged = Command::new(CLI)
+        .current_dir(root)
+        .args([
+            "merge",
+            "pnpm-lock.yaml",
+            "pnpm-lock.yaml",
+            "pnpm-lock.yaml",
+            "--canonical",
+        ])
+        .output()
+        .unwrap();
+    assert!(merged.status.success(), "{}", report(&merged));
+    let merged_yaml = String::from_utf8(merged.stdout).unwrap();
+    write_input(root, "merged.yaml", &merged_yaml);
+    let merged_ok = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate", "--no-orphans", "--canonical", "merged.yaml"])
+        .output()
+        .unwrap();
+    assert_eq!(merged_ok.status.code(), Some(0), "{}", report(&merged_ok));
+    assert!(
+        merged_yaml.find("zeta:").unwrap() < merged_yaml.find("alpha:").unwrap(),
+        "overrides order must be preserved:\n{merged_yaml}"
+    );
+
+    // 3. repair --no-orphans --canonical cleans a broken unreachable orphan and formats canonically.
+    let repo = Repo::new();
+    let broken_orphan = "\
+lockfileVersion: '9.0'
+packages:
+  left@1.0.0:
+    resolution: {integrity: sha512-left}
+  right@1.0.0:
+    resolution: {integrity: sha512-right}
+  broken-orphan@1.0.0:
+    resolution: {integrity: sha512-orphan}
+importers:
+  .: {}
+  apps/web:
+    dependencies:
+      left: {specifier: 1.0.0, version: 1.0.0}
+    devDependencies:
+      right: {specifier: ^1.0.0, version: 1.0.0}
+snapshots:
+  left@1.0.0: {}
+  right@1.0.0: {}
+  broken-orphan@1.0.0:
+    dependencies:
+      missing: 9.9.9
+";
+    repo.write("pnpm-lock.yaml", broken_orphan);
+    repo.commit("broken orphan and non-canonical formatting");
+
+    let check_before = repo.cmd(CLI, &["repair", "--no-orphans", "--canonical", "--check"]);
+    assert_eq!(
+        check_before.status.code(),
+        Some(1),
+        "{}",
+        report(&check_before)
+    );
+    let repaired = repo.cmd(CLI, &["repair", "--no-orphans", "--canonical", "--write"]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    let valid_after = repo.cmd(CLI, &["validate", "--no-orphans", "--canonical"]);
+    assert_eq!(
+        valid_after.status.code(),
+        Some(0),
+        "{}",
+        report(&valid_after)
+    );
+    repo.commit("repaired canonical lockfile");
+    let check_after = repo.cmd(CLI, &["repair", "--no-orphans", "--canonical", "--check"]);
+    assert_eq!(
+        check_after.status.code(),
+        Some(0),
+        "{}",
+        report(&check_after)
+    );
+
+    // 4. converge --no-orphans --canonical prunes pre-existing orphans and canonicalizes.
+    let valid_orphan = broken_orphan.replace(
+        "  broken-orphan@1.0.0:\n    dependencies:\n      missing: 9.9.9",
+        "  broken-orphan@1.0.0: {}",
+    );
+    repo.write("pnpm-lock.yaml", &valid_orphan);
+    repo.commit("valid pre-existing orphan");
+    let conv_check = repo.cmd(
+        CLI,
+        &["converge", "HEAD", "--no-orphans", "--canonical", "--check"],
+    );
+    assert_eq!(conv_check.status.code(), Some(1), "{}", report(&conv_check));
+    let conv_write = repo.cmd(
+        CLI,
+        &["converge", "HEAD", "--no-orphans", "--canonical", "--write"],
+    );
+    assert!(conv_write.status.success(), "{}", report(&conv_write));
+    let conv_valid = repo.cmd(CLI, &["validate", "--no-orphans", "--canonical"]);
+    assert_eq!(conv_valid.status.code(), Some(0), "{}", report(&conv_valid));
 }

@@ -25,27 +25,43 @@ mod validate;
 pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
     match command {
         Command::Merge(args) => match args.into_mode().map_err(UsageError)? {
-            MergeMode::Files { files, output } => {
+            MergeMode::Files {
+                files,
+                canonical,
+                output,
+            } => {
                 let refs = [&files[0], &files[1], &files[2]];
                 let [base, ours, theirs] =
                     merge::read_three(refs).map_err(|e| e as Box<dyn Error>)?;
                 let result = locksmith::merge(&base, &ours, &theirs, None)?;
-                emit_yaml(&result.to_yaml()?, output.as_deref(), ui)
+                emit_yaml(
+                    &result.to_yaml(locksmith::FormatOptions { canonical })?,
+                    output.as_deref(),
+                    ui,
+                )
             }
             MergeMode::Workspace {
                 files,
                 context,
                 allow_network,
+                canonical,
                 output,
             } => {
                 let refs = [&files[0], &files[1], &files[2]];
                 let result = merge::from_file(refs, &context, allow_network, ui)?;
-                emit_yaml(&result.to_yaml()?, output.as_deref(), ui)
+                emit_yaml(
+                    &result.to_yaml(locksmith::FormatOptions { canonical })?,
+                    output.as_deref(),
+                    ui,
+                )
             }
         },
         Command::Converge(args) => {
-            let (original, result) = converge::run(&args.reference, args.allow_network, ui)?;
-            let yaml = result.to_yaml()?;
+            let (original, result) =
+                converge::run(&args.reference, args.allow_network, args.no_orphans, ui)?;
+            let yaml = result.to_yaml(locksmith::FormatOptions {
+                canonical: args.canonical,
+            })?;
             emit_transformed(
                 &original,
                 &yaml,
@@ -59,8 +75,11 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
             )
         }
         Command::Repair(args) => {
-            let (original, result) = repair::run(&args.reference, args.allow_network, ui)?;
-            let yaml = result.to_yaml()?;
+            let (original, result) =
+                repair::run(&args.reference, args.allow_network, args.no_orphans, ui)?;
+            let yaml = result.to_yaml(locksmith::FormatOptions {
+                canonical: args.canonical,
+            })?;
             let check_msg = format!(
                 "{}:pnpm-lock.yaml needs repair (re-run with --diff to inspect, then write and commit the repaired lockfile)",
                 args.reference
@@ -79,7 +98,11 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
         }
         Command::Validate(args) => {
             let json = args.is_json();
-            validate::run(&args.file, args.workspace, json, ui)
+            let options = locksmith::ValidateOptions {
+                no_orphans: args.no_orphans,
+                canonical: args.canonical,
+            };
+            validate::run(&args.file, args.workspace, options, json, ui)
         }
         Command::Inspect(args) => {
             let json = args.is_json();

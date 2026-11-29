@@ -71,7 +71,10 @@ fn unchanged_pnpm_configuration_can_be_supplied_once() {
             },
         )
         .unwrap();
-        assert_eq!(output.to_yaml().unwrap(), input.to_yaml().unwrap());
+        assert_eq!(
+            output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+            input.to_yaml(locksmith::FormatOptions::default()).unwrap()
+        );
     }
     let legacy =
         locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &"10.34.9".parse().unwrap())
@@ -265,7 +268,12 @@ fn a_reinstall_that_only_adds_publication_times_keeps_the_original_lockfile() {
     let (baseline, _, _, _) = fixture();
     let candidate = with_times(&baseline, json!({"/foo@1.0.0":"2020-01-01T00:00:00.000Z"}));
     let result = converge(&baseline, &candidate, &[], Default::default()).unwrap();
-    assert_eq!(result.to_yaml().unwrap(), baseline.to_yaml().unwrap());
+    assert_eq!(
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        baseline
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap()
+    );
 }
 
 #[test]
@@ -367,9 +375,9 @@ fn changed_dependency_adopts_its_closure_and_retains_unchanged_sibling() {
     assert!(p["snapshots"].get("leaf@2.0.0").is_some());
     assert!(p["snapshots"].get("leaf@1.0.0").is_none());
     assert!(p["snapshots"].get("bar@1.1.0").is_none());
-    Lockfile::parse(&output.to_yaml().unwrap())
+    Lockfile::parse(&output.to_yaml(locksmith::FormatOptions::default()).unwrap())
         .unwrap()
-        .validate()
+        .validate(locksmith::ValidateOptions::default())
         .unwrap();
 }
 
@@ -388,7 +396,12 @@ fn convergence_preserves_the_original_yaml_for_an_untouched_package() {
         Default::default(),
     )
     .unwrap();
-    assert!(result.to_yaml().unwrap().contains(original));
+    assert!(
+        result
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap()
+            .contains(original)
+    );
     assert_eq!(
         result.project().unwrap()["importers"]["app"]["dependencies"]["foo"]["version"],
         "2.0.0"
@@ -430,7 +443,9 @@ fn adding_a_consumer_preserves_unaffected_peer_bindings_below_a_shared_release()
         locksmith::ConvergeOptions::default(),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let doc = result.project().unwrap();
     assert_eq!(doc["importers"]["added"], parent);
     assert_eq!(
@@ -496,7 +511,7 @@ fn each_importer_changes_only_the_peer_it_provides() {
         Default::default(),
     )
     .unwrap();
-    out.validate().unwrap();
+    out.validate(locksmith::ValidateOptions::default()).unwrap();
     let doc = out.project().unwrap();
     assert_eq!(
         doc["importers"]["stable"],
@@ -545,7 +560,9 @@ fn shared_release_retains_its_locked_child_with_a_transitive_peer() {
         Default::default(),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         result.project().unwrap()["snapshots"],
         base.project().unwrap()["snapshots"]
@@ -742,7 +759,9 @@ fn workspace_consumers_follow_changed_library_without_sibling_drift() {
         locksmith::ConvergeOptions::default(),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         output.project().unwrap()["importers"]["app"]["dependencies"]["bar"]["version"],
         "1.0.0"
@@ -777,7 +796,9 @@ fn file_workspace_consumers_use_the_new_local_package_snapshot() {
         output.project().unwrap()["snapshots"]["lib@file:lib"]["dependencies"]["foo"],
         "2.0.0"
     );
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 #[test]
 fn peer_provider_change_updates_transitive_peer_instances() {
@@ -1184,9 +1205,9 @@ fn a_changed_local_provider_rebinds_its_sibling_and_keeps_the_siblings_other_dep
     assert_eq!(
         converge(&base, &result, &[], opts)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        result.to_yaml().unwrap()
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 }
 
@@ -1234,9 +1255,9 @@ fn a_new_consumer_can_reuse_an_exact_catalog_release_without_adding_a_catalog_re
     assert_eq!(
         converge(&base, &result, &changes, opts)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        result.to_yaml().unwrap()
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 }
 
@@ -1268,7 +1289,7 @@ fn convergence_keeps_a_workspace_project_order_shared_by_both_locks() {
         }
         let installed = make("2.0.0", pin, extra);
         let result = converge(&base, &installed, &changes, Default::default()).unwrap();
-        let raw = result.to_yaml().unwrap();
+        let raw = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
         let parsed = Lockfile::parse(&raw).unwrap();
         let importers = parsed.project().unwrap()["importers"].as_object().unwrap();
         let expected = if extra {
@@ -1286,7 +1307,7 @@ fn convergence_keeps_a_workspace_project_order_shared_by_both_locks() {
         assert_eq!(
             converge(&base, &parsed, &changes, Default::default())
                 .unwrap()
-                .to_yaml()
+                .to_yaml(locksmith::FormatOptions::default())
                 .unwrap(),
             raw
         );
@@ -1364,9 +1385,9 @@ fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independe
     assert_eq!(
         converge(&base, &result, &[], options)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        result.to_yaml().unwrap()
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 
     let mut invalid = installed.project().unwrap().clone();
@@ -1418,13 +1439,15 @@ fn a_catalog_consumer_keeps_its_compatible_pin_when_the_cached_release_changes()
         result.project().unwrap()["catalogs"],
         base.project().unwrap()["catalogs"]
     );
-    installed.validate().unwrap();
+    installed
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         converge(&base, &result, &changes, options)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        result.to_yaml().unwrap()
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 
     for (cached, imported) in [
@@ -1433,7 +1456,11 @@ fn a_catalog_consumer_keeps_its_compatible_pin_when_the_cached_release_changes()
         ("2.0.0", "@scope/tool@1.0.1"),
     ] {
         let invalid = make(cached, imported);
-        assert!(invalid.validate().is_err());
+        assert!(
+            invalid
+                .validate(locksmith::ValidateOptions::default())
+                .is_err()
+        );
         assert!(converge(&base, &invalid, &changes, options).is_err());
     }
 }
@@ -1488,7 +1515,9 @@ fn an_exact_override_restores_the_required_extension_in_each_consumers_peer_scop
     let base = make(false, true);
     let installed = make(true, true);
     let result = converge(&base, &installed, &[], options).unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     for ui in ["1.0.0", "2.0.0"] {
         assert_eq!(
             result.project().unwrap()["snapshots"][format!("host@1.0.0(ui@{ui})")]["dependencies"],
@@ -1498,14 +1527,16 @@ fn an_exact_override_restores_the_required_extension_in_each_consumers_peer_scop
     assert_eq!(
         converge(&base, &result, &[], options)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        result.to_yaml().unwrap()
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 
     let base = make(false, false);
     let installed = make(true, false);
-    installed.validate().unwrap();
+    installed
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert!(
         matches!(converge(&base,&installed,&[],options), Err(LockfileError::ResolutionRequired { path, .. }) if path.last().is_some_and(|n| n=="addon"))
     );
@@ -1559,13 +1590,15 @@ fn an_unchanged_override_keeps_the_installed_correction_and_its_required_subtree
             "drift@1.0.0":{}, "leaf@3.0.0":{}
         })
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         converge(&base, &result, &[], options)
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        result.to_yaml().unwrap()
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 }
 
@@ -1653,7 +1686,9 @@ fn converge_adds_a_catalog_consumer_linked_to_another_importer() {
         "link:../packages/pkg"
     );
     assert_eq!(linked.project().unwrap()["catalogs"], installed["catalogs"]);
-    linked.validate().unwrap();
+    linked
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 
     installed["importers"]["app"]["dependencies"]["pkg"]["version"] = "link:../missing".into();
     assert!(converge(&baseline, &parse(installed), &changes, options).is_err());

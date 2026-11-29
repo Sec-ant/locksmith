@@ -8,6 +8,24 @@ use crate::{
     model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source,
 };
 
+/// Validation options for [`Lockfile::validate`] and [`Lockfile::validate_workspace`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ValidateOptions {
+    /// Fail if any `snapshots` or `packages` records are unreachable from `importers`.
+    pub no_orphans: bool,
+    /// Fail if key ordering or YAML formatting diverges from pnpm 9–12 canonical output
+    /// (preserving `overrides` internal key order).
+    pub canonical: bool,
+}
+
+/// Output formatting options for [`Lockfile::to_yaml`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FormatOptions {
+    /// Render in pnpm 9–12 canonical key order and YAML formatting
+    /// (preserving `overrides` internal key order).
+    pub canonical: bool,
+}
+
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
 #[derive(Debug, Clone)]
 pub struct Lockfile {
@@ -193,17 +211,17 @@ impl Lockfile {
     ///
     /// # Examples
     /// ```
-    /// use locksmith::Lockfile;
+    /// use locksmith::{Lockfile, ValidateOptions};
     ///
     /// let lock = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n")?;
-    /// lock.validate()?;
+    /// lock.validate(ValidateOptions::default())?;
     /// # Ok::<(), locksmith::LockfileError>(())
     /// ```
     ///
     /// # Errors
     /// Returns [`LockfileError::InvalidGraph`] with the paths of invalid records or references.
-    pub fn validate(&self) -> Result<(), LockfileError> {
-        self.validate_with_config(None)
+    pub fn validate(&self, options: ValidateOptions) -> Result<(), LockfileError> {
+        self.validate_with_options(None, options)
     }
 
     /// Check the graph and compare its importers against the complete set of
@@ -223,9 +241,10 @@ impl Lockfile {
         external_members: &BTreeSet<String>,
         config: &crate::WorkspaceConfig,
         patches: &BTreeMap<String, String>,
+        options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<(), LockfileError> {
-        self.validate_with_config(Some(config))?;
+        self.validate_with_options(Some(config), options)?;
         let document = self
             .project()
             .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
@@ -363,27 +382,98 @@ impl Lockfile {
         &self,
         config: Option<&crate::WorkspaceConfig>,
     ) -> Result<(), LockfileError> {
+        self.validate_with_options(config, ValidateOptions::default())
+    }
+
+    fn validate_with_options(
+        &self,
+        config: Option<&crate::WorkspaceConfig>,
+        options: ValidateOptions,
+    ) -> Result<(), LockfileError> {
         let mut issues = Vec::new();
         for (&kind, document) in &self.documents {
             issues.extend(graph::validate_with_config(document, kind, config));
+            if options.no_orphans {
+                issues.extend(graph::orphan_issues(document, kind));
+            }
+        }
+        if options.canonical {
+            let mut order_issues = Vec::new();
+            for (&kind, document) in &self.documents {
+                order_issues.extend(crate::yaml::format::validate_order(document, kind));
+            }
+            let has_order_issues = !order_issues.is_empty();
+            issues.extend(order_issues);
+            if let Some(source) = self.sources.first().filter(|source| {
+                self.sources.len() == 1
+                    && source.documents.len() == self.documents.len()
+                    && self.documents.iter().all(|(kind, doc)| {
+                        source
+                            .documents
+                            .get(kind)
+                            .is_some_and(|orig| Arc::ptr_eq(doc, orig))
+                    })
+            }) {
+                let canonical = self.to_yaml(FormatOptions { canonical: true })?;
+                if source.text.as_str() != canonical {
+                    let first_kind = *self
+                        .documents
+                        .keys()
+                        .next()
+                        .unwrap_or(&DocumentKind::Project);
+                    if source.text.replace("\r\n", "\n") == canonical {
+                        issues.push(crate::model::error::issue(
+                            first_kind,
+                            &[],
+                            "non-canonical line endings (expected LF)",
+                        ));
+                    } else if !has_order_issues {
+                        issues.push(crate::model::error::issue(
+                            first_kind,
+                            &[],
+                            "YAML formatting is not canonical",
+                        ));
+                    }
+                }
+            }
         }
         if issues.is_empty() {
             Ok(())
         } else {
+            issues.sort_by(|a, b| {
+                a.document
+                    .cmp(&b.document)
+                    .then_with(|| a.path.cmp(&b.path))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+            issues.dedup();
             Err(LockfileError::InvalidGraph(issues))
         }
     }
 
-    /// Render YAML, reusing unchanged pnpm sections and individual entry blocks.
+    /// Render YAML, reusing unchanged pnpm sections and individual entry blocks
+    /// by default, or emitting pnpm 9–12 canonical output when
+    /// [`FormatOptions::canonical`] is set.
     ///
-    /// An unchanged input is returned byte for byte, including CRLF and comments.
-    /// Rewritten sections use pnpm's sorted entry order. Non-block YAML is emitted
-    /// with the built-in YAML renderer. Output is verified with a streaming comparison
-    /// against the existing data, without building another document tree.
+    /// With default options, an unchanged input is returned byte for byte,
+    /// including CRLF and comments. Output is verified with a streaming
+    /// comparison against the existing data, without building another document tree.
     ///
     /// # Errors
     /// Serialization errors and discrepancies between emitted YAML and the intended graph are reported.
-    pub fn to_yaml(&self) -> Result<String, LockfileError> {
+    pub fn to_yaml(&self, options: FormatOptions) -> Result<String, LockfileError> {
+        if options.canonical {
+            let mut output = String::new();
+            for (&kind, document) in &self.documents {
+                if kind == DocumentKind::Environment || !output.is_empty() {
+                    output.push_str("---\n");
+                }
+                let start = output.len();
+                crate::yaml::format::render_document(document, &mut output);
+                crate::yaml::verify::verify(&output[start..], document)?;
+            }
+            return Ok(output);
+        }
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {

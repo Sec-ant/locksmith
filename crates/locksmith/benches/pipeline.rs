@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let convergence = start.elapsed();
     let start = Instant::now();
-    let output = black_box(result.to_yaml()?);
+    let output = black_box(result.to_yaml(locksmith::FormatOptions::default())?);
     let render = start.elapsed();
     println!(
         "{}",

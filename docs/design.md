@@ -117,7 +117,7 @@ snapshots:
 
 The root project selects `a@3.0.0`, `b@2.0.0`, and one instance of `lib@1.0.0`. The `lib` release declares `a` and `b` as peers; the snapshot records that this instance receives `a@3.0.0` and `b@2.0.0`. Another project could use the same `lib@1.0.0` release with `a@2.0.0` and get a second snapshot.
 
-Reachability matters. Only importers are entry points. A package or snapshot that no importer can reach is dead weight, and a missing record on a reachable path makes the lockfile invalid. Merge prunes records that no importer reaches. Scoped convergence preserves unrelated orphans from the baseline. Repair checks the closure of the workspace importers and leaves unrelated records in place. The standalone validator checks references in every record.
+Reachability matters. Only importers are entry points. A package or snapshot that no importer can reach is dead weight, and a missing record on a reachable path makes the lockfile invalid. Merge prunes records that no importer reaches. By default, scoped convergence preserves unrelated orphans from the baseline and repair leaves unreachable records in place; passing `--no-orphans` (`no_orphans: true`) prunes all unreachable `snapshots` and `packages` from both project and environment documents. The standalone validator checks references in every record and rejects unreachable records when `--no-orphans` is set.
 
 ## 3. merge
 
@@ -292,7 +292,7 @@ Duplicate snapshot recovery is a search over interpretations. The budget bounds 
 
 ### Determinism and validation
 
-Unchanged records are reused rather than re-rendered. Override order is preserved because it affects precedence. The writer reuses matching source bytes directly. When it renders YAML, it compares the output with the intended document. An output mismatch is an error.
+By default, unchanged records are reused rather than re-rendered and matching source bytes are returned directly. Passing `--canonical` (`FormatOptions { canonical: true }` / `ValidateOptions { canonical: true, .. }`) enforces pnpm 9–12 canonical key order (`ROOT_KEYS`, `ORDERED_KEYS`, and UTF-16 code-unit lexicographic order inside sections) and canonical YAML formatting (LF line endings, 2-space indent, single-quote scalar rules, single-line flow keys) across both project and environment documents. Override order is always preserved because it affects precedence. Whenever Locksmith renders YAML, it verifies the output against the intended document; an output mismatch is an error.
 
 ### Supported formats
 

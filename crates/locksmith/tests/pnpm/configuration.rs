@@ -42,10 +42,14 @@ fn mixed_optional_rules_follow_native_resolution_and_frozen_validation() {
     let lock = Lockfile::parse(&text).unwrap();
     let manifests = BTreeMap::from([(".".into(), manifest)]);
     let patches = BTreeMap::new();
-    let validation =
-        lock.validate_workspace(&manifests, &Default::default(), &config, &patches, |_| {
-            Ok(None)
-        });
+    let validation = lock.validate_workspace(
+        &manifests,
+        &Default::default(),
+        &config,
+        &patches,
+        locksmith::ValidateOptions::default(),
+        |_| Ok(None),
+    );
     assert_eq!(
         validation.is_ok(),
         native.status.success(),
@@ -68,6 +72,7 @@ fn mixed_optional_rules_follow_native_resolution_and_frozen_validation() {
             patches: &patches,
             parents: &[],
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
@@ -139,6 +144,7 @@ fn optional_extension_exclusions_match_a_clean_install_in_merge_and_repair() {
             parents: &[(&ours, &old)],
             patches: &patches,
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
@@ -205,7 +211,11 @@ fn changed_peer_overrides_match_fresh_resolution() {
                 "{section}, explicit provider: {explicit_provider}"
             );
         }
-        fs::write(dir.join("pnpm-lock.yaml"), result.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
     }
 }
@@ -263,7 +273,11 @@ fn peer_consumers_keep_provider_extensions_after_configuration_changes() {
         result.project().unwrap()["importers"]["."]["dependencies"]["react-dom"],
         locks[3].project().unwrap()["importers"]["."]["dependencies"]["react-dom"]
     );
-    fs::write(dir.join("pnpm-lock.yaml"), result.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let installed = Command::new("node").args(["-e", r#"
         const fs = require('node:fs');
@@ -341,7 +355,11 @@ fn removed_transitive_patch_reuses_the_original_package_artifact() {
         }),
     )
     .unwrap();
-    fs::write(merged.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        merged.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&merged, &store, true);
     assert!(!marker(&merged).exists());
     let (native, _) = prepare("native", false);
@@ -404,7 +422,11 @@ fn generated_override_specifiers_match_raw_manifests() {
         output.project().unwrap()["importers"]["."]["dependencies"]["is-number"]["specifier"],
         "7.0.0"
     );
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &root.path().join("store"), true);
 }
 
@@ -440,7 +462,8 @@ fn generated_override_upgrade_and_new_consumer_require_resolution() {
         install(&dir, &root.path().join("store"), false);
         let lock =
             Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
-        lock.validate().unwrap();
+        lock.validate(locksmith::ValidateOptions::default())
+            .unwrap();
         lock
     };
     let base = generate("base", "6.0.0", false);
@@ -502,7 +525,7 @@ fn unrelated_package_extensions_preserve_both_branches_changes() {
         }),
     )
     .unwrap();
-    let rendered = result.to_yaml().unwrap();
+    let rendered = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
     fs::write(dir.join("pnpm-lock.yaml"), &rendered).unwrap();
     install(&dir, &store, true);
     assert_eq!(
@@ -572,7 +595,11 @@ fn independently_added_package_extensions_pass_frozen_install() {
         }),
     )
     .unwrap();
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
 }
 
@@ -620,8 +647,14 @@ fn reordered_overrides_merge_without_a_frozen_install_rewrite() {
     );
     let (dir, manifest) = prepare("merged", &after);
     for (left, right) in [(&base, &ours), (&ours, &base)] {
-        let plain = merge(&base, left, right, None).unwrap().to_yaml().unwrap();
-        assert_eq!(plain, ours.to_yaml().unwrap());
+        let plain = merge(&base, left, right, None)
+            .unwrap()
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap();
+        assert_eq!(
+            plain,
+            ours.to_yaml(locksmith::FormatOptions::default()).unwrap()
+        );
         fs::write(dir.join("pnpm-lock.yaml"), plain).unwrap();
         install(&dir, &store, true);
     }
@@ -643,7 +676,12 @@ fn reordered_overrides_merge_without_a_frozen_install_rewrite() {
         },
     )
     .unwrap();
-    assert_eq!(converged.to_yaml().unwrap(), ours.to_yaml().unwrap());
+    assert_eq!(
+        converged
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        ours.to_yaml(locksmith::FormatOptions::default()).unwrap()
+    );
     let manifests = BTreeMap::from([(".".into(), manifest)]);
     let patches = BTreeMap::new();
     let output = merge(
@@ -660,7 +698,11 @@ fn reordered_overrides_merge_without_a_frozen_install_rewrite() {
         }),
     )
     .unwrap();
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
 }
 
@@ -732,7 +774,11 @@ fn override_upgrade_introduces_a_transitive_peer_under_the_final_provider() {
             .unwrap()
     );
     assert_eq!(data["snapshots"][&child], expected["snapshots"][&child]);
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
 }
 
@@ -848,7 +894,11 @@ fn new_override_peers_propagate_through_an_injected_workspace_without_a_parent_w
             .unwrap()
     );
     assert_eq!(actual["snapshots"][&child], expected["snapshots"][&child]);
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
 }
 
@@ -909,7 +959,11 @@ fn new_and_changed_patches_match_fresh_resolution_and_installed_contents() {
             }),
         )
         .unwrap();
-        fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
         for package in ["react", "react-dom", "is-number"] {
             let installed = if package == "is-number" {
@@ -1011,7 +1065,11 @@ fn added_extensions_match_fresh_resolution_with_transitive_peers() {
                 "{section}, {group}"
             );
         }
-        fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
         let parent = fs::canonicalize(dir.join("node_modules/is-number")).unwrap();
         let dom = fs::canonicalize(parent.parent().unwrap().join("react-dom")).unwrap();
@@ -1084,7 +1142,11 @@ fn added_extensions_replace_enclosing_peers_with_local_providers() {
             "{section}"
         );
     }
-    fs::write(dir.join("pnpm-lock.yaml"), output.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let parent = fs::canonicalize(dir.join("node_modules/is-number")).unwrap();
     let provider: Value = serde_json::from_str(
@@ -1153,7 +1215,11 @@ fn removed_overrides_recover_extensions_before_rebinding_new_peers() {
             "{section}"
         );
     }
-    fs::write(dir.join("pnpm-lock.yaml"), result.to_yaml().unwrap()).unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&dir, &store, true);
     let parent = fs::canonicalize(dir.join("node_modules/is-number")).unwrap();
     let dom = fs::canonicalize(parent.parent().unwrap().join("react-dom")).unwrap();
@@ -1240,9 +1306,13 @@ fn catalog_range_overrides_and_publish_directory_match_a_fresh_install() {
         patches: &patches,
         parents: &[],
         registry: None,
+        no_orphans: false,
     };
     assert_eq!(
-        repair(&native, &context).unwrap().to_yaml().unwrap(),
+        repair(&native, &context)
+            .unwrap()
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
         native
     );
     let prior = Lockfile::parse(&stale).unwrap();
@@ -1293,7 +1363,11 @@ fn catalog_range_overrides_and_publish_directory_match_a_fresh_install() {
                 expected.project().unwrap()[field]
             );
         }
-        fs::write(dir.join("pnpm-lock.yaml"), lock.to_yaml().unwrap()).unwrap();
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            lock.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
         install(&dir, &store, true);
     }
 }
@@ -1350,10 +1424,19 @@ fn merged_bootstrap_config_dependencies_pass_a_clean_frozen_install() {
     };
     let merged = merge(&base, &ours, &theirs, Some(&ctx)).unwrap();
     merged
-        .validate_workspace(&manifests, &Default::default(), &after, &patches, |_| {
-            Ok(None)
-        })
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &after,
+            &patches,
+            locksmith::ValidateOptions::default(),
+            |_| Ok(None),
+        )
         .unwrap();
-    fs::write(final_dir.join("pnpm-lock.yaml"), merged.to_yaml().unwrap()).unwrap();
+    fs::write(
+        final_dir.join("pnpm-lock.yaml"),
+        merged.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
     install(&final_dir, &store, true);
 }

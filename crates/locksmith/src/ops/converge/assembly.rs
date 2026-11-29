@@ -96,9 +96,12 @@ pub(super) fn from_edges(
     graph::complete(
         output,
         DocumentKind::Project,
-        Some((original, options.configuration)),
+        (!options.no_orphans).then_some((original, options.configuration)),
         &mut conflicts,
     )?;
+    if options.no_orphans {
+        graph::prune_orphans(output, DocumentKind::Project, options.configuration)?;
+    }
     if !conflicts.is_empty() {
         return Err(LockfileError::Conflicts(conflicts));
     }

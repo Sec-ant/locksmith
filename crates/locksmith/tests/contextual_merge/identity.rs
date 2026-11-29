@@ -88,7 +88,9 @@ fn converging_peer_contexts_prefer_the_existing_instance_and_keep_required_usage
             }),
         )
         .unwrap();
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let data = result.project().unwrap();
         for alias in ["left", "right"] {
             assert_eq!(
@@ -165,7 +167,9 @@ fn compatible_source_instances_replace_generated_instances_from_older_configurat
             }),
         )
         .unwrap();
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let data = result.project().unwrap();
         assert_eq!(
             data["importers"]["."]["dependencies"]["wrapper"]["version"],
@@ -305,7 +309,9 @@ fn hashed_parents_recover_peers_bound_only_in_deduplicated_descendants() {
             }),
         )
         .unwrap();
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let data = result.project().unwrap();
         assert_eq!(
             data["importers"]["."]["dependencies"]["wrapper"]["version"],
@@ -433,7 +439,9 @@ fn distinct_aliases_of_one_peer_package_keep_independent_bindings() {
                 }),
             )
             .unwrap();
-            output.validate().unwrap();
+            output
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             let data = output.project().unwrap();
             assert_eq!(
                 data["importers"]["."]["dependencies"][root]["version"],
@@ -491,7 +499,9 @@ fn a_local_provider_replaces_an_inherited_alias_by_its_declared_peer_name() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = output.project().unwrap();
     assert_eq!(
         data["importers"]["."]["dependencies"]["compiler"]["version"],
@@ -549,7 +559,9 @@ fn consumers_converging_to_one_peer_identity_use_target_regular_dependencies() {
         output.project().unwrap()["snapshots"]["lib@1.0.0(a@3.0.0)(b@2.0.0)"]["dependencies"]["runtime"],
         "3.0.0"
     );
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -621,7 +633,9 @@ fn flat_transitive_hashes_preserve_distinct_nested_provider_contexts() {
         registry: None,
     };
     let output = merge(&make(1, 1), &make(2, 1), &make(1, 2), Some(&context)).unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let mut expected = make(2, 2).project().unwrap().clone();
     for name in ["a", "b"] {
         expected["importers"]["."]["dependencies"][name]["specifier"] =
@@ -692,7 +706,9 @@ fn explicit_peer_deduplication_coalesces_nested_contexts() {
         Err(LockfileError::ResolutionRequired { .. })
     ));
     let output = resolve(true).unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let result = output.project().unwrap();
     assert_eq!(
         result["importers"]["."]["dependencies"]["lib"]["version"],
@@ -754,7 +770,9 @@ fn an_existing_opaque_instance_is_reused_in_its_unchanged_provider_context() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         result.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
         format!("1.0.0({suffix})")
@@ -830,7 +848,9 @@ fn opaque_context_candidates_are_selected_separately_for_each_workspace() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = result.project().unwrap();
     for (workspace, a, left, right) in [("left", 2, 2, 3), ("right", 4, 1, 4)] {
         let hash: String = Sha256::digest(format!("a@{a}.0.0").as_bytes())[..16]
@@ -916,7 +936,9 @@ fn opaque_children_require_edge_or_enclosing_context_evidence() {
             ));
         } else {
             let result = result.unwrap();
-            result.validate().unwrap();
+            result
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             let reconstructed = format!(
                 "1.0.0({})",
                 Sha256::digest(b"a@2.0.0")[..16]
@@ -1014,7 +1036,9 @@ fn unchanged_opaque_descendants_survive_new_peer_requirements() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let data = result.project().unwrap();
     assert_eq!(
         data["snapshots"]["wrapper@2.0.0(c@1.0.0)"]["dependencies"]["opaque"],
@@ -1133,7 +1157,9 @@ fn converging_instances_prefer_the_source_with_fewer_new_peer_requirements() {
         data["snapshots"][format!("lib@2.0.0{suffix}")]["dependencies"]["util"],
         "2.0.0"
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -1216,7 +1242,9 @@ fn converging_instances_preserve_the_closest_existing_provider_versions() {
         data["snapshots"]["lib@2.0.0(a@2.0.0)(b@2.0.0)"]["dependencies"]["util"],
         "2.0.0"
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -1276,7 +1304,9 @@ fn opaque_flat_contexts_accept_enclosing_providers_absent_from_descendant_bindin
         data["snapshots"][format!("child@{child}")]["dependencies"],
         json!({"b":"2.0.0","left":"1.0.0(a@1.0.0)","right":"1.0.0(a@3.0.0)"})
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -1342,5 +1372,7 @@ fn cyclic_peers_keep_their_back_edges_short_and_their_shared_provider_qualified(
         doc["snapshots"][format!("runner@{runner}")]["dependencies"]["adapter"],
         adapter
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }

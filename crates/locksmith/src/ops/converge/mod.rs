@@ -57,6 +57,8 @@ pub struct ConvergeOptions<'a> {
     pub recorded_baselines: Option<&'a BTreeSet<String>>,
     /// Published release metadata available for recovering original dependency ranges.
     pub registry: Option<&'a crate::RegistryMetadata>,
+    /// Prune all `snapshots` and `packages` unreachable from `importers`.
+    pub no_orphans: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -94,11 +96,11 @@ impl ChangeSet<'_> {
 ///
 /// # Examples
 /// ```
-/// use locksmith::{ConvergeOptions, Lockfile, converge};
+/// use locksmith::{ConvergeOptions, FormatOptions, Lockfile, converge};
 ///
 /// let baseline = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n")?;
 /// let converged = converge(&baseline, &baseline, &[], ConvergeOptions::default())?;
-/// assert_eq!(converged.to_yaml()?, baseline.to_yaml()?);
+/// assert_eq!(converged.to_yaml(FormatOptions::default())?, baseline.to_yaml(FormatOptions::default())?);
 /// # Ok::<(), locksmith::LockfileError>(())
 /// ```
 ///
@@ -180,6 +182,7 @@ pub fn converge(
         candidate,
         options.configuration,
         root,
+        options.no_orphans,
     )?;
     Ok(result)
 }
@@ -190,6 +193,7 @@ fn finish_converged_project(
     candidate: &Lockfile,
     configuration: Option<&crate::WorkspaceConfig>,
     root: Option<&Value>,
+    no_orphans: bool,
 ) -> Result<(), LockfileError> {
     if let Some(config) = configuration {
         let project = result.project().expect("converged project");
@@ -209,12 +213,32 @@ fn finish_converged_project(
                 plan =
                     crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
             }
-            graph::prune_scoped(
-                project,
-                crate::DocumentKind::Project,
-                baseline.project().expect("baseline project"),
-                Some(config),
-            )?;
+            if no_orphans {
+                graph::prune_orphans(project, crate::DocumentKind::Project, Some(config))?;
+            } else {
+                graph::prune_scoped(
+                    project,
+                    crate::DocumentKind::Project,
+                    baseline.project().expect("baseline project"),
+                    Some(config),
+                )?;
+            }
+        }
+    }
+    if no_orphans {
+        for kind in [
+            crate::DocumentKind::Environment,
+            crate::DocumentKind::Project,
+        ] {
+            let needs_prune = result
+                .document(kind)
+                .is_some_and(|doc| !graph::orphan_issues(doc, kind).is_empty());
+            if needs_prune {
+                let doc = std::sync::Arc::make_mut(
+                    result.documents.get_mut(&kind).expect("checked document"),
+                );
+                graph::prune_orphans(doc, kind, configuration)?;
+            }
         }
     }
     let project = result
@@ -332,7 +356,14 @@ fn select(
             Ok(plan) => plan,
             Err(projection::ProjectionError::Input(error)) => return Err(error),
             Err(projection::ProjectionError::MixedPeers) => {
-                return installed::converge(baseline, candidate, inputs, before, after);
+                return installed::converge(
+                    baseline,
+                    candidate,
+                    inputs,
+                    before,
+                    after,
+                    options.no_orphans,
+                );
             }
         }
     } else {
@@ -363,6 +394,7 @@ fn select(
                 inputs,
                 before.expect("verified baseline configuration"),
                 options.configuration.unwrap(),
+                options.no_orphans,
             );
         }
         result => result?,

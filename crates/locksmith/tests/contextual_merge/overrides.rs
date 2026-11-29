@@ -106,7 +106,9 @@ fn changed_peer_overrides_rebuild_declarations_and_instances() {
             data["snapshots"][format!("lib@{reference}")]["dependencies"]["a"],
             format!("{provider}.0.0")
         );
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
     }
 }
 
@@ -145,7 +147,9 @@ fn transitive_override_rebinds_sibling_peer_consumers() {
     let parent = &output.project().unwrap()["snapshots"]["parent@1.0.0"]["dependencies"];
     assert_eq!(parent["a"], "2.0.0");
     assert_eq!(parent["lib"], "1.0.0(a@2.0.0)(b@1.0.0)");
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -225,7 +229,9 @@ fn a_failed_transitive_choice_keeps_the_target_pin_for_unrelated_dependencies() 
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let pins = &output.project().unwrap()["importers"]["."]["dependencies"];
     assert_eq!(pins["parent"]["version"], "2.0.0");
     assert_eq!(pins["other"]["version"], "1.0.0");
@@ -266,7 +272,9 @@ fn qualified_override_changes_reuse_a_resolution_proven_in_another_context() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         result.project().unwrap()["snapshots"]["lib@1.0.0(a@1.0.0)(b@1.0.0)"]["dependencies"]["runtime"],
         "2.0.0"
@@ -289,7 +297,9 @@ fn qualified_override_changes_reuse_a_resolution_proven_in_another_context() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         result.project().unwrap()["snapshots"]["lib@1.0.0(a@1.0.0)(b@1.0.0)"]["dependencies"]["runtime"],
         "3.0.0"
@@ -357,7 +367,8 @@ fn reordered_overrides_select_the_final_resolution_and_survive_rendering() {
             result.project().unwrap()["snapshots"]["lib@1.0.0"]["dependencies"]["runtime"],
             "2.0.0"
         );
-        let rendered = Lockfile::parse(&result.to_yaml().unwrap()).unwrap();
+        let rendered =
+            Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
         assert_eq!(
             cfg(rendered.project().unwrap()).overrides,
             cfg(&after).overrides
@@ -404,7 +415,8 @@ fn reordering_rules_for_unrelated_names_preserves_the_target_resolution() {
         result.project().unwrap()["snapshots"]["lib@1.0.0(a@1.0.0)(b@1.0.0)"]["dependencies"]["runtime"],
         "1.0.0"
     );
-    let rendered = Lockfile::try_from(result.to_yaml().unwrap()).unwrap();
+    let rendered =
+        Lockfile::try_from(result.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
     assert_eq!(rendered.project(), base.project());
     assert!(
         rendered.project().unwrap()["overrides"]
@@ -487,7 +499,9 @@ fn override_upgrades_reuse_parent_instances_with_new_transitive_peers() {
         data["snapshots"]["runtime@2.0.0(a@2.0.0)"]["dependencies"]["a"],
         "2.0.0"
     );
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 
     // A matching version alone does not prove the same artifact or authorize
     // an unrelated transitive upgrade from the witness branch.
@@ -646,7 +660,9 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
                 format!("{provider}.0.0")
             );
         }
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let repeated = merge(
             &result,
             &result,
@@ -658,7 +674,12 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
             }),
         )
         .unwrap();
-        assert_eq!(repeated.to_yaml().unwrap(), result.to_yaml().unwrap());
+        assert_eq!(
+            repeated
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            result.to_yaml(locksmith::FormatOptions::default()).unwrap()
+        );
         let mut shadowed = theirs.project().unwrap().clone();
         shadowed["snapshots"]["wrapper@2.0.0"]["dependencies"]["a"] = json!("1.0.0");
         let shadowed = Lockfile::parse(&shadowed.to_string()).unwrap();
@@ -678,7 +699,9 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
             data["snapshots"]["runtime@2.0.0(a@1.0.0)"]["dependencies"]["a"],
             "1.0.0"
         );
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let mut linked_manifests = manifests.clone();
         linked_manifests.get_mut(".").unwrap()["dependencies"]["a"] = json!("workspace:*");
         linked_manifests.insert("providers/a".into(), json!({"name":"a","version":"2.0.0"}));
@@ -693,7 +716,9 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
             }),
         )
         .unwrap();
-        linked.validate().unwrap();
+        linked
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         assert_eq!(
             linked.project().unwrap()["importers"]["."]["dependencies"]["wrapper"]["version"],
             "2.0.0(a@providers+a)"
@@ -775,7 +800,9 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
             data["snapshots"]["lib@2.0.0(a@2.0.0)(b@1.0.0)"]["dependencies"]["b"],
             "1.0.0(c@1.0.0)"
         );
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         for (optional, auto_install, dedupe, project_scoped, bound) in [
             (true, true, true, false, true),
             (true, true, false, false, false),
@@ -848,7 +875,9 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
                 inspect_peers(&result, &PeerRules::default(), None).is_empty(),
                 optional || bound
             );
-            result.validate().unwrap();
+            result
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
         }
     }
 }
@@ -923,7 +952,9 @@ fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
         "2.0.0"
     );
     assert!(data["packages"].get("immer@1.0.0").is_none());
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -1056,7 +1087,9 @@ fn override_repair_tries_all_deferred_candidates_when_earlier_fails() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         result.project().unwrap()["snapshots"]["parent@1.0.0(shared@2.0.0)"]["dependencies"]["child"],
         "2.0.0(extra@2.0.0)(shared@2.0.0)"

@@ -328,5 +328,5 @@ fn resolve(
         credentials: credentials.as_deref(),
     });
     let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
-    Ok(result.to_yaml()?)
+    Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }

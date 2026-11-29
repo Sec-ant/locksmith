@@ -15,6 +15,39 @@ pub(super) fn decode<T: DeserializeOwned>(raw: Value) -> Result<T> {
     serde_json::from_value(raw).map_err(|error| LockfileError::InvalidDocument(error.to_string()))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Validate {
+    #[serde(default)]
+    pub no_orphans: bool,
+    #[serde(default)]
+    pub canonical: bool,
+}
+
+impl From<Validate> for locksmith::ValidateOptions {
+    fn from(value: Validate) -> Self {
+        Self {
+            no_orphans: value.no_orphans,
+            canonical: value.canonical,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Format {
+    #[serde(default)]
+    pub canonical: bool,
+}
+
+impl From<Format> for locksmith::FormatOptions {
+    fn from(value: Format) -> Self {
+        Self {
+            canonical: value.canonical,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Request {
@@ -141,6 +174,10 @@ pub(super) struct Converge {
     patches: Patches,
     #[serde(default)]
     registry: Vec<Evidence>,
+    #[serde(default)]
+    no_orphans: bool,
+    #[serde(default)]
+    pub canonical: bool,
 }
 
 impl Converge {
@@ -202,6 +239,7 @@ impl Converge {
                 configuration: after.as_ref(),
                 patches: Some(&self.patches),
                 registry: registry.as_ref(),
+                no_orphans: self.no_orphans,
                 ..Default::default()
             },
         )
@@ -215,6 +253,7 @@ struct Parent {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Repair {
     manifests: Manifests,
     configuration: Value,
@@ -224,6 +263,10 @@ pub(super) struct Repair {
     registry: Vec<Evidence>,
     #[serde(default)]
     patches: Patches,
+    #[serde(default)]
+    no_orphans: bool,
+    #[serde(default)]
+    pub canonical: bool,
 }
 
 impl Repair {
@@ -256,6 +299,7 @@ impl Repair {
                 patches: &self.patches,
                 parents: &parents,
                 registry: registry.as_ref(),
+                no_orphans: self.no_orphans,
             },
         )
     }
@@ -281,7 +325,7 @@ impl PeerOptions {
     }
 
     pub(super) fn peers(self, lock: &Lockfile) -> Result<Vec<Value>> {
-        lock.validate()?;
+        lock.validate(locksmith::ValidateOptions::default())?;
         let rules = self.rules(lock)?;
         Ok(super::diagnostic::peers(locksmith::inspect_peers(
             lock,

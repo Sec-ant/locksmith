@@ -46,7 +46,7 @@ fn published_dependency_uses_local_children_and_separate_peer_instances() {
         ..ctx
     };
     let out = merge(&lock, &lock, &lock, Some(&ctx)).unwrap();
-    out.validate().unwrap();
+    out.validate(locksmith::ValidateOptions::default()).unwrap();
     let doc = out.project().unwrap();
     for (id, v) in [("one", "1.0.0"), ("two", "2.0.0")] {
         let instance = format!("1.0.0(host@{v})");
@@ -396,7 +396,9 @@ fn auto_dedupe_combines_new_transitive_versions_only_when_the_parent_accepts_the
             }),
         )
         .unwrap();
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let doc = result.project().unwrap();
         assert_eq!(
             doc["snapshots"]["parent@1.0.0"]["dependencies"]["child"],
@@ -603,7 +605,9 @@ fn published_optional_peer_rebinds_and_alias_full_keys_survive_expansion() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let doc = result.project().unwrap();
     assert_eq!(
         doc["importers"]["."]["dependencies"]["alias"]["version"],

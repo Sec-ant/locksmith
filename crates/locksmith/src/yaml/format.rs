@@ -52,8 +52,140 @@ const ROOT_KEYS: [&str; 10] = [
     "packages",
 ];
 
-pub(super) fn root_order(left: &str, right: &str) -> Ordering {
+/// Top-level sections whose direct keys are ordered in code-unit lexicographic order.
+pub(crate) const LEXICOGRAPHIC_SECTIONS: [&str; 7] = [
+    "importers",
+    "packages",
+    "snapshots",
+    "settings",
+    "catalogs",
+    "time",
+    "patchedDependencies",
+];
+
+/// Compare two keys in JavaScript / UTF-16 code-unit order.
+pub(crate) fn code_unit_cmp(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        left.cmp(right)
+    } else {
+        left.encode_utf16().cmp(right.encode_utf16())
+    }
+}
+
+pub(crate) fn root_order(left: &str, right: &str) -> Ordering {
     priority_cmp(&ROOT_KEYS, left, right)
+}
+
+pub(crate) fn record_order(left: &str, right: &str) -> Ordering {
+    priority_cmp(&ORDERED_KEYS, left, right)
+}
+
+pub(crate) fn is_map_sorted_by(
+    map: &serde_json::Map<String, Value>,
+    cmp: fn(&str, &str) -> Ordering,
+) -> bool {
+    let mut prev: Option<&str> = None;
+    for key in map.keys() {
+        if let Some(prev) = prev
+            && cmp(prev, key).is_gt()
+        {
+            return false;
+        }
+        prev = Some(key.as_str());
+    }
+    true
+}
+
+pub(crate) fn is_record_sorted(record: &Value) -> bool {
+    record
+        .as_object()
+        .is_none_or(|map| is_map_sorted_by(map, record_order))
+}
+
+pub(crate) fn validate_order(
+    document: &Value,
+    kind: crate::DocumentKind,
+) -> Vec<crate::ValidationIssue> {
+    let mut issues = Vec::new();
+    let Some(root) = document.as_object() else {
+        return issues;
+    };
+    if !is_map_sorted_by(root, root_order) {
+        issues.push(crate::model::error::issue(
+            kind,
+            &[],
+            "top-level keys are not in canonical order",
+        ));
+    }
+    for section in LEXICOGRAPHIC_SECTIONS {
+        let Some(map) = root.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        if !is_map_sorted_by(map, code_unit_cmp) {
+            issues.push(crate::model::error::issue(
+                kind,
+                &[section],
+                "keys are not in sorted order",
+            ));
+        }
+        match section {
+            "catalogs" => {
+                for (name, catalog) in map {
+                    if let Some(entries) = catalog.as_object()
+                        && !is_map_sorted_by(entries, code_unit_cmp)
+                    {
+                        issues.push(crate::model::error::issue(
+                            kind,
+                            &[section, name],
+                            "keys are not in sorted order",
+                        ));
+                    }
+                }
+            }
+            "packages" | "snapshots" => {
+                for (entry, record) in map {
+                    if !is_record_sorted(record) {
+                        issues.push(crate::model::error::issue(
+                            kind,
+                            &[section, entry],
+                            "fields are not in canonical order",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    issues
+}
+
+pub(crate) fn render_document(document: &Value, output: &mut String) {
+    let mut fields: Vec<_> = document
+        .as_object()
+        .expect("validated document is a mapping")
+        .iter()
+        .collect();
+    fields.sort_unstable_by(|(a, _), (b, _)| root_order(a, b));
+    for (key, value) in fields {
+        if super::source::SECTIONS.contains(&key.as_str())
+            && value.as_object().is_some_and(|map| !map.is_empty())
+        {
+            output.push_str(key);
+            output.push_str(":\n\n");
+            let map = value.as_object().expect("section is a mapping");
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| code_unit_cmp(a, b));
+            for (entry, value) in entries {
+                write_entry(output, Some(key), entry, value);
+                output.push_str("\n\n");
+            }
+        } else {
+            write_entry(output, None, key, value);
+            output.push_str("\n\n");
+        }
+    }
+    output.truncate(output.trim_end_matches('\n').len());
+    output.push('\n');
 }
 
 pub(super) fn write_entry(output: &mut String, section: Option<&str>, key: &str, value: &Value) {
@@ -83,14 +215,7 @@ fn write_entries<'a>(
 ) {
     if let Some(priority) = priority
         && map.len() > 1
-        && !(priority.is_empty() && {
-            let mut prev: Option<&str> = None;
-            map.keys().all(|k| {
-                let ordered = prev.is_none_or(|p| p <= k.as_str());
-                prev = Some(k.as_str());
-                ordered
-            })
-        })
+        && !(priority.is_empty() && is_map_sorted_by(map, code_unit_cmp))
     {
         let mut entries: Vec<(&str, &Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
         entries.sort_unstable_by(|(a, _), (b, _)| priority_cmp(priority, a, b));
@@ -112,7 +237,7 @@ fn priority_cmp(priority: &[&str], left: &str, right: &str) -> Ordering {
         (Some(left), Some(right)) => left.cmp(&right),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (None, None) => left.cmp(right),
+        (None, None) => code_unit_cmp(left, right),
     }
 }
 

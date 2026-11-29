@@ -57,9 +57,10 @@ fn run(text: &str, range: &str, parent: Option<&Lockfile>) -> Result<String, Loc
             patches: &BTreeMap::new(),
             parents: &parents,
             registry: None,
+            no_orphans: false,
         },
     )?
-    .to_yaml()
+    .to_yaml(locksmith::FormatOptions::default())
 }
 
 #[test]
@@ -88,6 +89,7 @@ fn parent_projects_can_restore_a_pin_without_selecting_a_bootstrap_from_them() {
             parents: &[(&parent, &previous)],
             patches: &BTreeMap::new(),
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
@@ -130,17 +132,22 @@ fn repair_retains_a_prerelease_resolved_under_modern_npm_wildcard_shorthand() {
                 patches: &BTreeMap::new(),
                 parents: &[],
                 registry: None,
+                no_orphans: false,
             },
         );
         if valid {
             let result = result.unwrap();
-            assert_eq!(result.to_yaml().unwrap(), input);
+            assert_eq!(
+                result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+                input
+            );
             result
                 .validate_workspace(
                     &manifests,
                     &Default::default(),
                     &config,
                     &BTreeMap::new(),
+                    locksmith::ValidateOptions::default(),
                     |_| Ok(None),
                 )
                 .unwrap();
@@ -161,10 +168,14 @@ fn repair_keeps_a_qualified_numeric_alias_without_a_recorded_runner() {
             patches: &BTreeMap::new(),
             parents: &[],
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
-    assert_eq!(result.to_yaml().unwrap(), input);
+    assert_eq!(
+        result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        input
+    );
 }
 
 #[test]
@@ -212,10 +223,18 @@ fn repair_accepts_equivalent_pnpm_settings_and_rejects_changed_rules() {
                 patches: &BTreeMap::new(),
                 parents: &[],
                 registry: None,
+                no_orphans: false,
             },
         );
         if compatible {
-            assert_eq!(result.unwrap().to_yaml().unwrap(), source, "{raw}");
+            assert_eq!(
+                result
+                    .unwrap()
+                    .to_yaml(locksmith::FormatOptions::default())
+                    .unwrap(),
+                source,
+                "{raw}"
+            );
         } else {
             assert!(
                 matches!(result, Err(LockfileError::ResolutionRequired { .. })),
@@ -261,6 +280,7 @@ fn repair_rebuilds_a_wildcard_catalog_from_a_retained_prerelease_pin() {
                     patches: &BTreeMap::new(),
                     parents: &[],
                     registry: None,
+                    no_orphans: false,
                 },
             )
             .unwrap();
@@ -279,6 +299,7 @@ fn repair_rebuilds_a_wildcard_catalog_from_a_retained_prerelease_pin() {
                     &Default::default(),
                     &config,
                     &BTreeMap::new(),
+                    locksmith::ValidateOptions::default(),
                     |_| Ok(None),
                 )
                 .unwrap();
@@ -314,6 +335,7 @@ fn local_catalog_links_keep_the_recorded_catalog_shape() {
                 patches: &BTreeMap::new(),
                 parents: &[],
                 registry: None,
+                no_orphans: false,
             },
         )
         .unwrap();
@@ -345,6 +367,7 @@ fn repair_keeps_the_pnpm_version_specific_group_of_a_linked_dev_peer() {
                 patches: &BTreeMap::new(),
                 parents: &[],
                 registry: None,
+                no_orphans: false,
             },
         )
         .unwrap();
@@ -371,6 +394,7 @@ fn repair_recognizes_pnpm12_hook_checksums_in_path_order() {
             patches: &BTreeMap::new(),
             parents: &[],
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
@@ -496,6 +520,7 @@ fn changing_a_direct_provider_repairs_only_its_consumers_peer_identity() {
             patches: &BTreeMap::new(),
             parents: &[],
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
@@ -526,6 +551,7 @@ fn registry_evidence_restores_the_named_release_and_its_exact_optional_peer() {
         patches: &BTreeMap::new(),
         parents: &[],
         registry: None,
+        no_orphans: false,
     };
     let source = RepairInput::parse(&input).unwrap();
     let LockfileError::ResolutionRequired {
@@ -604,6 +630,7 @@ fn repairs_a_required_extension_in_each_consumers_peer_scope() {
         patches: &BTreeMap::new(),
         parents: &[],
         registry: None,
+        no_orphans: false,
     };
     let mut doc = json!({
         "lockfileVersion":"9.0", "overrides":overrides,
@@ -640,8 +667,14 @@ fn repairs_a_required_extension_in_each_consumers_peer_scope() {
             format!("2.0.0(ui@{ui})").into();
     }
     assert_eq!(result.project(), Some(&expected));
-    let output = result.to_yaml().unwrap();
-    assert_eq!(repair(&output, &ctx).unwrap().to_yaml().unwrap(), output);
+    let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
+    assert_eq!(
+        repair(&output, &ctx)
+            .unwrap()
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        output
+    );
 
     let mut missing = doc.clone();
     missing["snapshots"]
@@ -692,6 +725,7 @@ fn frozen_settings_follow_the_package_manager_version_and_defaults() {
                     patches: &BTreeMap::new(),
                     parents: &[],
                     registry: None,
+                    no_orphans: false,
                 },
             );
             if checked && recorded != configured {
@@ -700,7 +734,13 @@ fn frozen_settings_follow_the_package_manager_version_and_defaults() {
                     "{manager} {setting}"
                 );
             } else {
-                assert_eq!(result.unwrap().to_yaml().unwrap(), source);
+                assert_eq!(
+                    result
+                        .unwrap()
+                        .to_yaml(locksmith::FormatOptions::default())
+                        .unwrap(),
+                    source
+                );
             }
         }
     }
@@ -732,10 +772,14 @@ fn unreachable_extension_dependencies_are_preserved_with_or_without_a_donor() {
                 patches: &BTreeMap::new(),
                 parents: &[],
                 registry: None,
+                no_orphans: false,
             },
         )
         .unwrap();
-        assert_eq!(result.to_yaml().unwrap(), source);
+        assert_eq!(
+            result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+            source
+        );
     }
 }
 
@@ -764,6 +808,7 @@ fn repair_preserves_legacy_catalog_self_link_without_registry_evidence() {
             patches: &BTreeMap::new(),
             parents: &[],
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();
@@ -797,6 +842,7 @@ fn repair_preserves_unused_workspace_link_catalog_entries() {
                 patches: &BTreeMap::new(),
                 parents: &[],
                 registry: None,
+                no_orphans: false,
             },
         )
         .unwrap();
@@ -863,6 +909,7 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
             patches: &patches,
             parents: &[(&parent, &patch_cfg)],
             registry: None,
+            no_orphans: false,
         },
     )
     .unwrap();

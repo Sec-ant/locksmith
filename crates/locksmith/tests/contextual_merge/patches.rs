@@ -105,7 +105,9 @@ fn patched_peer_identity_and_removal_preserve_the_consumer_graph() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(output.project(), input.project());
 
     data["packages"]["wrapper@1.0.0"] = json!({"resolution":{"integrity":"sha512-wrapper"}});
@@ -130,7 +132,9 @@ fn patched_peer_identity_and_removal_preserve_the_consumer_graph() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let doc = output.project().unwrap();
     assert_eq!(
         doc["snapshots"]["wrapper@1.0.0"]["dependencies"]["a"],
@@ -197,7 +201,9 @@ fn new_and_changed_patches_rebuild_direct_and_transitive_peer_instances() {
                 }),
             )
             .unwrap();
-            result.validate().unwrap();
+            result
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             let doc = result.project().unwrap();
             let suffix = contents
                 .map(|text| {
@@ -283,7 +289,9 @@ fn newly_created_patches_follow_exact_range_and_name_selector_precedence() {
             format!("a@{major}.0.0(patch_hash={hash})")
         );
     }
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 fn transitive_patch_graph(patched: bool) -> serde_json::Value {
@@ -339,7 +347,9 @@ fn transitive_patch_changes_prefer_an_existing_final_patch_graph() {
             output.project().unwrap()["snapshots"][key]["dependencies"]["leaf"],
             format!("{leaf}.0.0")
         );
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
     }
 }
 

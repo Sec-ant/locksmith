@@ -53,7 +53,9 @@ fn unmaterialized_releases_use_their_locked_peer_instances() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         output.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
         "1.0.0(a@1.0.0)(b@1.0.0)"
@@ -86,7 +88,9 @@ fn unmaterialized_releases_use_their_locked_peer_instances() {
         }),
     )
     .unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         output.project().unwrap()["snapshots"]["wrapper@1.0.0(a@1.0.0)(b@1.0.0)"]["dependencies"]["lib"],
         "1.0.0(a@1.0.0)(b@1.0.0)"
@@ -115,7 +119,9 @@ fn final_manifest_and_target_preference_resolve_competing_pins_and_peer_cycles()
             registry: None,
         };
         let result = merge(&base, &ours, &theirs, Some(&context)).unwrap();
-        result.validate().unwrap();
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let swapped = MergeContext {
             target: MergeTarget::Ours,
             registry: None,
@@ -153,7 +159,7 @@ fn final_manifest_and_target_preference_resolve_competing_pins_and_peer_cycles()
             );
         }
         assert_eq!(
-            Lockfile::parse(&result.to_yaml().unwrap())
+            Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
                 .unwrap()
                 .project(),
             result.project()
@@ -216,7 +222,9 @@ fn final_catalog_decides_the_pin_and_new_consumers_use_that_pin() {
         registry: None,
     };
     let result = merge(&base, &ours, &theirs, Some(&context)).unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     for id in [".", "consumer"] {
         assert_eq!(
             result.project().unwrap()["importers"][id]["dependencies"]["a"]["version"],
@@ -279,7 +287,9 @@ fn new_catalog_alias_uses_an_already_locked_package() {
         registry: None,
     };
     let output = merge(&input, &input, &input, Some(&context)).unwrap();
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         output.project().unwrap()["importers"]["."]["dependencies"]["alias"]["version"],
         "a@1.0.0"
@@ -384,7 +394,9 @@ fn linked_peers_keep_root_relative_edges_when_workspace_paths_change() {
             }),
         )
         .unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         assert_eq!(output.project(), make(new, 2).project());
         assert!(inspect_peers(&output, &PeerRules::default(), Some(&manifests)).is_empty());
         let issues = inspect_peers(&output, &PeerRules::default(), None);
@@ -465,7 +477,9 @@ fn new_workspace_links_are_derived_from_final_manifests() {
         output.project().unwrap()["importers"]["apps/app"]["dependencies"]["alias"]["version"],
         "link:../../packages/lib"
     );
-    output.validate().unwrap();
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }
 
 #[test]
@@ -561,7 +575,9 @@ fn matching_configuration_candidates_precede_other_configurations_direct_pins() 
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     assert_eq!(
         result.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
         "1.0.0(a@2.0.0)(b@1.0.0)"
@@ -900,7 +916,10 @@ fn catalog_links_can_target_a_workspace_packages_external_publish_directory() {
     });
     let input = Lockfile::parse(&value.to_string()).unwrap();
     let output = merge(&input, &input, &input, None).unwrap();
-    assert_eq!(output.to_yaml().unwrap(), input.to_yaml().unwrap());
+    assert_eq!(
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        input.to_yaml(locksmith::FormatOptions::default()).unwrap()
+    );
 
     value["importers"]["packages/lib"]["linkDirectory"] = json!(false);
     let unlinked = Lockfile::parse(&value.to_string()).unwrap();
@@ -944,9 +963,14 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
     .unwrap();
     assert_eq!(converged.environment(), new.environment());
     converged
-        .validate_workspace(&manifests, &Default::default(), &after, ctx.patches, |_| {
-            Ok(None)
-        })
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &after,
+            ctx.patches,
+            locksmith::ValidateOptions::default(),
+            |_| Ok(None),
+        )
         .unwrap();
     assert!(
         old.validate_workspace(
@@ -954,6 +978,7 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
             &Default::default(),
             &after,
             ctx.patches,
+            locksmith::ValidateOptions::default(),
             |_| Ok(None)
         )
         .is_err()
@@ -969,6 +994,7 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
                 &Default::default(),
                 &before,
                 ctx.patches,
+                locksmith::ValidateOptions::default(),
                 |_| Ok(None)
             )
             .is_err()
@@ -985,6 +1011,7 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
                 &Default::default(),
                 &tagged,
                 ctx.patches,
+                locksmith::ValidateOptions::default(),
                 |_| Ok(None)
             )
             .is_ok(),
@@ -1000,6 +1027,7 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
                     &Default::default(),
                     &config(&format!("{pin}+sha512-example")),
                     ctx.patches,
+                    locksmith::ValidateOptions::default(),
                     |_| Ok(None),
                 )
                 .is_ok(),
@@ -1023,9 +1051,14 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
         )
         .unwrap();
         assert_eq!(
-            new.validate_workspace(&manifests, &Default::default(), &cfg, ctx.patches, |_| Ok(
-                None
-            ))
+            new.validate_workspace(
+                &manifests,
+                &Default::default(),
+                &cfg,
+                ctx.patches,
+                locksmith::ValidateOptions::default(),
+                |_| Ok(None)
+            )
             .is_ok(),
             valid
         );
@@ -1040,6 +1073,7 @@ fn bootstrap_follows_the_final_config_dependency_declarations() {
             &Default::default(),
             &malformed,
             ctx.patches,
+            locksmith::ValidateOptions::default(),
             |_| Ok(None)
         )
         .is_err()
@@ -1101,11 +1135,21 @@ fn merge_and_repair_validate_bootstrap_settings_for_the_runner() {
             configuration: &config,
             patches: &patches,
             parents: &[],
+            no_orphans: false,
         };
-        assert_eq!(repair(&plain, &context).unwrap().to_yaml().unwrap(), plain);
+        assert_eq!(
+            repair(&plain, &context)
+                .unwrap()
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            plain
+        );
         if quoted_supported {
             assert_eq!(
-                repair(&quoted, &context).unwrap().to_yaml().unwrap(),
+                repair(&quoted, &context)
+                    .unwrap()
+                    .to_yaml(locksmith::FormatOptions::default())
+                    .unwrap(),
                 quoted
             );
         } else {
@@ -1207,6 +1251,7 @@ fn the_selected_bootstrap_manager_controls_the_final_project_settings() {
                     &Default::default(),
                     &native,
                     &BTreeMap::new(),
+                    locksmith::ValidateOptions::default(),
                     |_| Ok(None),
                 )
                 .unwrap();
@@ -1238,6 +1283,7 @@ fn check_manager_pin(
         patches: &patches,
         parents: &[],
         registry: None,
+        no_orphans: false,
     };
     let root = &manifests["."];
     let changes = [locksmith::ManifestChange {
@@ -1261,9 +1307,14 @@ fn check_manager_pin(
     };
     let lock = Lockfile::parse(&yaml).unwrap();
     assert_eq!(
-        lock.validate_workspace(&manifests, &Default::default(), &config, &patches, |_| Ok(
-            None
-        ))
+        lock.validate_workspace(
+            &manifests,
+            &Default::default(),
+            &config,
+            &patches,
+            locksmith::ValidateOptions::default(),
+            |_| Ok(None)
+        )
         .is_ok(),
         valid,
         "validate {root} {settings}"

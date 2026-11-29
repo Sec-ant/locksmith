@@ -33,6 +33,8 @@ pub struct RepairContext<'a> {
     pub parents: &'a [(&'a Lockfile, &'a WorkspaceConfig)],
     /// Optional published metadata supplied by the caller for missing resolutions.
     pub registry: Option<&'a RegistryMetadata>,
+    /// Prune all `snapshots` and `packages` unreachable from workspace `importers`.
+    pub no_orphans: bool,
 }
 
 /// A parsed repair source that can be reused when more evidence becomes available.
@@ -58,6 +60,7 @@ pub struct RepairInput(Lockfile);
 ///     patches: &BTreeMap::new(),
 ///     parents: &[],
 ///     registry: None,
+///     no_orphans: false,
 /// };
 /// let repaired = repair("lockfileVersion: '9.0'\nimporters:\n  .: {}\n", &context)?;
 /// assert!(repaired.project().is_some());
@@ -216,11 +219,46 @@ impl RepairInput {
                 result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
             }
         }
-        drop(evidence);
-        match result {
-            Cow::Borrowed(_) => Ok(lock.clone()),
-            Cow::Owned(doc) => lock.edit_project(&doc),
+        let mut env_pruned = None;
+        if context.no_orphans {
+            let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
+            let has_project_orphans = graph::section(&result, "snapshots")
+                .is_some_and(|map| map.keys().any(|k| !closure.snapshots.contains(k)))
+                || graph::section(&result, "packages")
+                    .is_some_and(|map| map.keys().any(|k| !closure.packages.contains(k)));
+            if has_project_orphans {
+                let doc = result.to_mut();
+                for (name, keep) in [
+                    ("snapshots", &closure.snapshots),
+                    ("packages", &closure.packages),
+                ] {
+                    if let Some(map) = doc.get_mut(name).and_then(Value::as_object_mut) {
+                        map.retain(|key, _| keep.contains(key));
+                    }
+                }
+            }
+            if let Some(env) = lock.environment() {
+                let mut env_doc = env.clone();
+                if graph::prune_orphans(
+                    &mut env_doc,
+                    DocumentKind::Environment,
+                    Some(context.configuration),
+                )? {
+                    env_pruned = Some(env_doc);
+                }
+            }
         }
+        drop(evidence);
+        let mut repaired = match result {
+            Cow::Borrowed(_) => lock.clone(),
+            Cow::Owned(doc) => lock.edit_project(&doc)?,
+        };
+        if let Some(env_doc) = env_pruned {
+            let mut documents = repaired.documents.clone();
+            documents.insert(DocumentKind::Environment, std::sync::Arc::new(env_doc));
+            repaired = Lockfile::with_documents(documents, &[&repaired, lock]);
+        }
+        Ok(repaired)
     }
 }
 

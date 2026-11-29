@@ -149,16 +149,20 @@ fn valid_yaml_uses_the_same_merge_and_text_preservation_contract() {
     assert_eq!(
         merge(text.as_str(), text.as_str(), text.as_str(), Some(&context))
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        expected.to_yaml().unwrap()
+        expected
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap()
     );
     assert_eq!(
         merge(&lock, text.as_str(), &lock, Some(&context))
             .unwrap()
-            .to_yaml()
+            .to_yaml(locksmith::FormatOptions::default())
             .unwrap(),
-        expected.to_yaml().unwrap()
+        expected
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap()
     );
 }
 
@@ -181,9 +185,9 @@ fn identical_snapshot_duplicates_are_removed_without_weakening_strict_parse() {
             result.project().unwrap()["snapshots"]["a@1.0.0"]["dependencies"]["child"],
             "1.0.0"
         );
-        Lockfile::parse(&result.to_yaml().unwrap())
+        Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
             .unwrap()
-            .validate()
+            .validate(locksmith::ValidateOptions::default())
             .unwrap();
     }
 }
@@ -201,9 +205,9 @@ fn independent_duplicate_snapshots_converge_under_final_overrides() {
                 "3.0.0"
             );
         }
-        Lockfile::parse(&result.to_yaml().unwrap())
+        Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
             .unwrap()
-            .validate()
+            .validate(locksmith::ValidateOptions::default())
             .unwrap();
     }
 }
@@ -248,7 +252,10 @@ fn duplicate_recovery_reports_work_budget_exhaustion_instead_of_sampling() {
         }
         let result = recover(&source(&entries), 1, false);
         if pairs == 4 {
-            result.unwrap().validate().unwrap();
+            result
+                .unwrap()
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
         } else {
             assert!(
                 matches!(result, Err(LockfileError::ResolutionRequired { message, .. }) if message.contains("work budget"))
@@ -312,12 +319,15 @@ fn recovery_preserves_environment_documents_and_accepts_flow_snapshots() {
             .get("a@1.0.0")
             .is_none()
     );
-    Lockfile::parse(&result.to_yaml().unwrap())
+    Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap())
         .unwrap()
-        .validate()
+        .validate(locksmith::ValidateOptions::default())
         .unwrap();
     let flow = source("  a@1.0.0: {}\n  b@1.0.0: {}\n");
     let flow = flow[..flow.find("snapshots:").unwrap()].to_owned()
         + "snapshots: {'a@1.0.0': {}, 'a@1.0.0': {}, 'b@1.0.0': {}}\n";
-    recover(&flow, 1, false).unwrap().validate().unwrap();
+    recover(&flow, 1, false)
+        .unwrap()
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
 }

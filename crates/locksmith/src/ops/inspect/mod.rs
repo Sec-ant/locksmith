@@ -164,7 +164,7 @@ pub fn inspect(
     rules: &PeerRules,
     manifests: Option<&BTreeMap<String, Value>>,
 ) -> Result<Inspection, LockfileError> {
-    lock.validate()?;
+    lock.validate(crate::ValidateOptions::default())?;
     let doc = lock
         .project()
         .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;

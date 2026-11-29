@@ -9,7 +9,12 @@ use locksmith::{
     Lockfile, LockfileError, MergeContext, MergeTarget, RepairContext, RepairInput, WorkspaceConfig,
 };
 
-pub fn run(reference: &str, allow_network: bool, ui: &Ui) -> Result<(String, Lockfile)> {
+pub fn run(
+    reference: &str,
+    allow_network: bool,
+    no_orphans: bool,
+    ui: &Ui,
+) -> Result<(String, Lockfile)> {
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
     let (commit, prefix) = git::revision_and_prefix(reference)?;
@@ -35,6 +40,7 @@ pub fn run(reference: &str, allow_network: bool, ui: &Ui) -> Result<(String, Loc
         patches: &patches,
         parents: &[],
         registry: None,
+        no_orphans,
     };
     let mut merge_parents = None;
     let input = match RepairInput::parse(&text) {

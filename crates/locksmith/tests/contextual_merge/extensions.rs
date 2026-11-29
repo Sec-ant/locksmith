@@ -85,7 +85,9 @@ fn package_extensions_only_restrict_sources_for_matching_packages() {
         );
         if compatible {
             let result = result.unwrap();
-            result.validate().unwrap();
+            result
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
             let doc = result.project().unwrap();
             assert_eq!(
                 doc["importers"]["."]["dependencies"]["a"]["version"],
@@ -174,7 +176,9 @@ fn changed_extensions_rebind_nested_instances_and_propagate_new_peers() {
         }),
     )
     .unwrap();
-    result.validate().unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
     let doc = result.project().unwrap();
     assert_eq!(
         doc["importers"]["."]["dependencies"]["wrapper"]["version"],
@@ -229,7 +233,9 @@ fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
             }),
         )
         .unwrap();
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
         let doc = output.project().unwrap();
         assert_eq!(
             doc["importers"]["."]["dependencies"]["wrapper"]["version"],
@@ -296,7 +302,9 @@ fn added_extensions_recompute_optional_usage_through_cycles_and_aliases() {
             );
         }
         assert!(snapshots["shared@1.0.0"].get("optional").is_none());
-        output.validate().unwrap();
+        output
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
     }
 }
 
@@ -500,7 +508,9 @@ fn removed_overrides_recover_extension_declarations_from_unmodified_sources() {
                 result.project().unwrap()["snapshots"]["parent@1.0.0"]["dependencies"]["child"],
                 "1.0.0"
             );
-            result.validate().unwrap();
+            result
+                .validate(locksmith::ValidateOptions::default())
+                .unwrap();
         }
     }
 }
