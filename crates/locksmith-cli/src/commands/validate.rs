@@ -18,10 +18,11 @@ pub fn run(
     file: &Path,
     check_workspace: bool,
     options: locksmith::ValidateOptions,
+    workspace_root: Option<&Path>,
     json_output: bool,
     _ui: &Ui,
 ) -> Result<()> {
-    let outcome = check(file, check_workspace, options);
+    let outcome = check(file, check_workspace, options, workspace_root);
     if !json_output {
         return outcome;
     }
@@ -79,7 +80,12 @@ pub fn run(
     }
 }
 
-fn check(file: &Path, check_workspace: bool, options: locksmith::ValidateOptions) -> Result<()> {
+fn check(
+    file: &Path,
+    check_workspace: bool,
+    options: locksmith::ValidateOptions,
+    workspace_root: Option<&Path>,
+) -> Result<()> {
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let lock = Lockfile::try_from(text)?;
     if !check_workspace {
@@ -107,11 +113,14 @@ fn check(file: &Path, check_workspace: bool, options: locksmith::ValidateOptions
             Err(e) => Err(format!("{}: {e}", path.display()).into()),
         }
     };
+    let canonical_root = root.canonicalize()?;
+    let max_depth = workspace::parent_depth(&canonical_root, workspace_root)?;
     let manifest = workspace::read_manifest(".", read_manifest)?;
     let has_root_manifest = manifest.is_some();
-    let project = Project::from_manifest(
+    let project = Project::from_manifest_with_depth(
         manifest.unwrap_or_else(|| serde_json::json!({})),
         lock.recorded_pnpm_version(),
+        max_depth,
         read,
     )?;
     if !has_root_manifest && !project.workspace {
@@ -132,9 +141,8 @@ fn check(file: &Path, check_workspace: bool, options: locksmith::ValidateOptions
         return Err("workspace validation requires effective manifests when a pnpmfile is active or recorded in the lock".into());
     }
     let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;
-    let patches = workspace::patches(&config, "", read)?;
-    let canonical_root = root.canonicalize()?;
-    let mut directories = Members::directories_on_disk(&project, &canonical_root)?;
+    let patches = workspace::patches_with_depth(&config, max_depth, read)?;
+    let mut directories = Members::directories_on_disk(&project, &canonical_root, workspace_root)?;
     #[cfg(feature = "bench-profile")]
     let manifests_span = locksmith::profile::span("validate_manifest_reads");
     let collect = |directories: BTreeMap<String, PathBuf>| -> Result<_> {
@@ -212,11 +220,12 @@ fn check(file: &Path, check_workspace: bool, options: locksmith::ValidateOptions
                 io(e)
             }
         })?;
+        let boundary = workspace_root.unwrap_or(&canonical_root);
         if config
             .pnpm_version
             .as_ref()
             .is_some_and(|v| v.major() >= 12)
-            && (id == ".." || id.starts_with("../") || !file.starts_with(&canonical_root))
+            && !file.starts_with(boundary)
         {
             return Err(invalid());
         }

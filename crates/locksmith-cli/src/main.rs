@@ -111,6 +111,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
+    let workspace_root = match &cli.workspace_root {
+        Some(dir) => match std::fs::canonicalize(dir) {
+            Ok(path) if path.is_dir() => Some(path),
+            Ok(_) => {
+                ui.error(format!("{}: not a directory", dir.display()));
+                return ExitCode::from(2);
+            }
+            Err(err) => {
+                ui.error(format!("{}: {err}", dir.display()));
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     if let Some(dir) = &cli.directory
         && let Err(err) = env::set_current_dir(dir)
     {
@@ -123,7 +138,7 @@ fn main() -> ExitCode {
         Command::Driver(ref d) if matches!(d.command, args::DriverCommand::Run(_))
     );
     let validating = matches!(command, Command::Validate(_));
-    let result = commands::run(command, &ui);
+    let result = commands::run(command, workspace_root.as_deref(), &ui);
     #[cfg(feature = "bench-profile")]
     for (component, elapsed) in locksmith::profile::take_samples() {
         eprintln!("locksmith-profile\t{component}\t{}", elapsed.as_nanos());

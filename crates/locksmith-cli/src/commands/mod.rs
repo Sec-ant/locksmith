@@ -22,7 +22,7 @@ mod merge;
 mod repair;
 mod validate;
 
-pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
+pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
     match command {
         Command::Merge(args) => match args.into_mode().map_err(UsageError)? {
             MergeMode::Files {
@@ -63,8 +63,13 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
             }
         },
         Command::Converge(args) => {
-            let (original, result, pnpm_major) =
-                converge::run(&args.reference, args.allow_network, args.no_orphans, ui)?;
+            let (original, result, pnpm_major) = converge::run(
+                &args.reference,
+                args.allow_network,
+                args.no_orphans,
+                workspace_root,
+                ui,
+            )?;
             let yaml = result.to_yaml(locksmith::FormatOptions {
                 canonical: args.canonical,
                 pnpm_major,
@@ -82,6 +87,7 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
             )
         }
         Command::Repair(args) => {
+            let standalone = args.context.is_some() && Path::new(&args.reference).is_file();
             let (original, result, pnpm_major) = match &args.context {
                 Some(context) => repair::from_file(
                     &args.reference,
@@ -90,25 +96,48 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
                     args.no_orphans,
                     ui,
                 )?,
-                None => repair::run(&args.reference, args.allow_network, args.no_orphans, ui)?,
+                None => repair::run(
+                    &args.reference,
+                    args.allow_network,
+                    args.no_orphans,
+                    workspace_root,
+                    ui,
+                )?,
             };
             let yaml = result.to_yaml(locksmith::FormatOptions {
                 canonical: args.canonical,
                 pnpm_major,
             })?;
-            let check_msg = format!(
-                "{}:pnpm-lock.yaml needs repair (re-run with --diff to inspect, then write and commit the repaired lockfile)",
-                args.reference
-            );
+            let (old_label, target, check_msg, repair_ref) = if standalone {
+                (
+                    args.reference.clone(),
+                    Path::new(&args.reference),
+                    format!(
+                        "{} needs repair (re-run with --diff to inspect, then write the repaired lockfile)",
+                        args.reference
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    format!("{}:pnpm-lock.yaml", args.reference),
+                    Path::new("pnpm-lock.yaml"),
+                    format!(
+                        "{}:pnpm-lock.yaml needs repair (re-run with --diff to inspect, then write and commit the repaired lockfile)",
+                        args.reference
+                    ),
+                    Some(args.reference.as_str()),
+                )
+            };
             emit_transformed(
                 &original,
                 &yaml,
-                &format!("{}:pnpm-lock.yaml", args.reference),
+                &old_label,
                 "repaired/pnpm-lock.yaml",
-                Path::new("pnpm-lock.yaml"),
+                target,
                 &args.output_mode,
                 &check_msg,
-                Some(&args.reference),
+                repair_ref,
                 ui,
             )
         }
@@ -119,7 +148,14 @@ pub(super) fn run(command: Command, ui: &Ui) -> Result<()> {
                 canonical: args.canonical,
                 pnpm_major: args.pnpm_version.map(|v| v.major()),
             };
-            validate::run(&args.file, args.workspace, options, json, ui)
+            validate::run(
+                &args.file,
+                args.workspace,
+                options,
+                workspace_root,
+                json,
+                ui,
+            )
         }
         Command::Inspect(args) => {
             let json = args.is_json();

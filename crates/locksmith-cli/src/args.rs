@@ -94,6 +94,15 @@ pub struct Cli {
     )]
     pub directory: Option<PathBuf>,
 
+    /// Allow workspace globs, patches, and hooks to ascend up to DIR (e.g. Rush subspaces)
+    #[arg(
+        long = "workspace-root",
+        value_name = "DIR",
+        global = true,
+        help_heading = "Global options"
+    )]
+    pub workspace_root: Option<PathBuf>,
+
     /// Control colored output
     #[arg(
         long,

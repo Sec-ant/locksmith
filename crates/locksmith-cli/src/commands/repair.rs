@@ -17,6 +17,7 @@ pub fn run(
     reference: &str,
     allow_network: bool,
     no_orphans: bool,
+    workspace_root: Option<&Path>,
     ui: &Ui,
 ) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
@@ -25,19 +26,23 @@ pub fn run(
     let (commit, prefix) = (commit.as_str(), prefix.as_str());
     #[cfg(feature = "bench-profile")]
     drop(revision_span);
+    let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
     let file = format!("{prefix}pnpm-lock.yaml");
     let mut blobs = git::Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
     let text = blobs
         .read(commit, &file)?
         .ok_or_else(|| format!("missing {reference}:{file}"))?;
     let version = RepairInput::recorded_pnpm_version(&text);
-    let project = Project::read(&mut blobs, commit, prefix, version)?;
+    let project = Project::read_with_depth(&mut blobs, commit, prefix, version, max_depth)?;
     let policy = Policy::from_project(&project);
     let config = project.bootstrap_configuration(Some(text.as_str().into()), || {
         blobs.read(commit, &format!("{prefix}.npmrc"))
     })?;
-    let patches = workspace::patches(&config, prefix, |file| blobs.read(commit, file))?;
-    let manifests = workspace::manifests(&project, &mut blobs, commit, prefix)?;
+    let patches = workspace::repo_patches_with_depth(&config, prefix, max_depth, |file| {
+        blobs.read(commit, file)
+    })?;
+    let manifests =
+        workspace::manifests_with_depth(&project, &mut blobs, commit, prefix, max_depth)?;
     let context = RepairContext {
         manifests: &manifests,
         configuration: &config,
@@ -53,8 +58,9 @@ pub fn run(
                 if matches!(path.as_slice(), [section, _] if section == "snapshots")) =>
         {
             let parents = parent_revisions(commit)?;
-            let recovered = recover_merge_snapshots(&text, prefix, &context, &mut blobs, &parents)?
-                .ok_or(error)?;
+            let recovered =
+                recover_merge_snapshots(&text, prefix, max_depth, &context, &mut blobs, &parents)?
+                    .ok_or(error)?;
             merge_parents = Some(recovered.parents);
             recovered.input
         }
@@ -73,8 +79,9 @@ pub fn run(
                         {
                             let parent_evidence = (|| -> Result<_> {
                                 let lock = Lockfile::try_from(source)?;
-                                let config =
-                                    parent_configuration(&mut blobs, &parent, prefix, &lock)?;
+                                let config = parent_configuration(
+                                    &mut blobs, &parent, prefix, max_depth, &lock,
+                                )?;
                                 Ok(ParentEvidence { lock, config })
                             })();
                             match parent_evidence {
@@ -166,7 +173,7 @@ pub fn from_file(
         patches,
         parents: file_parents,
     } = serde_json::from_slice(&fs::read(context_path)?)?;
-    let root = manifests.get(".").ok_or("missing root manifest")?;
+    let root = manifests.get(".");
     let (text, git_source) = if Path::new(reference).is_file() {
         (
             fs::read_to_string(reference).map_err(|e| format!("{reference}: {e}"))?,
@@ -182,7 +189,7 @@ pub fn from_file(
         (text, Some((commit, prefix, file, blobs)))
     };
     let version = RepairInput::recorded_pnpm_version(&text);
-    let config = WorkspaceConfig::from_pnpm_context(&settings, Some(root), version)?;
+    let config = WorkspaceConfig::from_pnpm_context(&settings, root, version)?;
     let config = workspace::bootstrap_configuration(
         config,
         &settings,
@@ -195,7 +202,7 @@ pub fn from_file(
             let lock = Lockfile::try_from(parent.yaml)?;
             let cfg = WorkspaceConfig::from_pnpm_source(
                 &parent.configuration,
-                Some(root),
+                root,
                 lock.recorded_pnpm_version(),
             )?;
             Ok(ParentEvidence { lock, config: cfg })
@@ -227,7 +234,7 @@ pub fn from_file(
                     {
                         let parent_evidence = (|| -> Result<_> {
                             let lock = Lockfile::try_from(source)?;
-                            let cfg = parent_configuration(&mut blobs, &parent, &prefix, &lock)?;
+                            let cfg = parent_configuration(&mut blobs, &parent, &prefix, 0, &lock)?;
                             Ok(ParentEvidence { lock, config: cfg })
                         })();
                         match parent_evidence {
@@ -296,14 +303,23 @@ fn parent_configuration(
     blobs: &mut git::Blobs,
     revision: &str,
     prefix: &str,
+    max_depth: usize,
     lock: &Lockfile,
 ) -> Result<WorkspaceConfig> {
-    Project::read(blobs, revision, prefix, lock.recorded_pnpm_version())?.configuration()
+    Project::read_with_depth(
+        blobs,
+        revision,
+        prefix,
+        lock.recorded_pnpm_version(),
+        max_depth,
+    )?
+    .configuration()
 }
 
 fn recover_merge_snapshots(
     text: &str,
     prefix: &str,
+    max_depth: usize,
     context: &RepairContext<'_>,
     blobs: &mut git::Blobs,
     parents: &[String],
@@ -319,7 +335,7 @@ fn recover_merge_snapshots(
             .ok_or_else(|| format!("missing {revision}:{file}"))?;
         let identical = source == text;
         let lock = Lockfile::try_from(source)?;
-        let config = parent_configuration(blobs, revision, prefix, &lock)?;
+        let config = parent_configuration(blobs, revision, prefix, max_depth, &lock)?;
         Ok((ParentEvidence { lock, config }, identical))
     });
     let ((base, _), (ours, ours_identical), (theirs, theirs_identical)) = (base?, ours?, theirs?);

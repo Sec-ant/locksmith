@@ -4820,4 +4820,149 @@ fn repair_with_context_repairs_importers_for_pnpmfile_workspaces_and_standalone_
         graph(&git_out.stdout)["importers"]["apps/web"]["dependencies"]["dep"],
         json!({"specifier": "2.0.0", "version": "2.0.0"})
     );
+
+    // Standalone --write updates the target file path in place.
+    let sub_lock = root.join("nested/custom.yaml");
+    write_input(root, "nested/custom.yaml", &lock);
+    let write_out = Command::new(CLI)
+        .current_dir(root)
+        .args([
+            "repair",
+            "nested/custom.yaml",
+            "--context",
+            "repair-ctx.json",
+            "--write",
+        ])
+        .output()
+        .unwrap();
+    assert!(write_out.status.success(), "{}", report(&write_out));
+    assert_eq!(
+        graph(&fs::read(&sub_lock).unwrap())["importers"]["apps/web"]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+}
+
+#[test]
+fn workspace_root_supports_cross_directory_subspace_layouts_and_enforces_boundary() {
+    let repo = Repo::new();
+    let patch_contents = "old\n";
+    let patch_hash = "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee";
+    let pin = format!("1.0.0(patch_hash={patch_hash})");
+
+    // Create a cross-directory subspace (e.g. Rush subspace) without a sibling root package.json:
+    // lockfile and pnpm-workspace.yaml live under common/temp/subspace-a/,
+    // while workspace members live at ../../../apps/* and patches at ../../../common/patches/*.
+    repo.write("common/patches/left.patch", patch_contents);
+    repo.write(
+        "apps/web/package.json",
+        r#"{"name":"web","dependencies":{"left":"1.0.0"}}"#,
+    );
+    repo.write(
+        "common/temp/subspace-a/pnpm-workspace.yaml",
+        "packages:\n  - '../../../apps/*'\npatchedDependencies:\n  left: '../../../common/patches/left.patch'\n",
+    );
+    let subspace_lock = json!({
+        "lockfileVersion": "9.0",
+        "patchedDependencies": {
+            "left": {
+                "hash": patch_hash,
+                "path": "../../../common/patches/left.patch"
+            }
+        },
+        "importers": {
+            "../../../apps/web": {
+                "dependencies": {
+                    "left": {"specifier": "1.0.0", "version": pin}
+                }
+            }
+        },
+        "packages": {
+            "left@1.0.0": {"resolution": {"integrity": "sha512-left"}}
+        },
+        "snapshots": {
+            format!("left@{pin}"): {}
+        }
+    });
+    let lock_text = subspace_lock.to_string();
+    repo.write("common/temp/subspace-a/pnpm-lock.yaml", &lock_text);
+    repo.commit("add cross-directory subspace without root manifest");
+
+    // 1. Without --workspace-root, repair rejects parent-directory globs/patches.
+    let denied = repo.cmd(CLI, &["-C", "common/temp/subspace-a", "repair", "HEAD"]);
+    assert_eq!(denied.status.code(), Some(2), "{}", report(&denied));
+    assert!(
+        report(&denied).contains("workspace-relative configuration path")
+            || report(&denied).contains("escapes the root"),
+        "{}",
+        report(&denied)
+    );
+
+    // 2. With --workspace-root pointing at the monorepo root, validate, repair, and converge succeed.
+    let validated = repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            ".",
+            "validate",
+            "--workspace",
+            "common/temp/subspace-a/pnpm-lock.yaml",
+        ],
+    );
+    assert!(validated.status.success(), "{}", report(&validated));
+
+    let repaired = repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            ".",
+            "-C",
+            "common/temp/subspace-a",
+            "repair",
+            "HEAD",
+        ],
+    );
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(repaired.stdout, lock_text.as_bytes());
+
+    let converged = repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            ".",
+            "-C",
+            "common/temp/subspace-a",
+            "converge",
+            "HEAD",
+        ],
+    );
+    assert!(converged.status.success(), "{}", report(&converged));
+    assert_eq!(converged.stdout, lock_text.as_bytes());
+
+    // 3. Passing a file as --workspace-root is rejected with exit code 2.
+    let bad_root = repo.cmd(CLI, &["--workspace-root", "package.json", "validate"]);
+    assert_eq!(bad_root.status.code(), Some(2), "{}", report(&bad_root));
+    assert!(
+        report(&bad_root).contains("not a directory"),
+        "{}",
+        report(&bad_root)
+    );
+
+    // 4. Escaping above --workspace-root is still rejected across validate and repair.
+    let escape_ws = repo.cmd(
+        CLI,
+        &[
+            "--workspace-root",
+            "common",
+            "validate",
+            "--workspace",
+            "common/temp/subspace-a/pnpm-lock.yaml",
+        ],
+    );
+    assert_eq!(escape_ws.status.code(), Some(2), "{}", report(&escape_ws));
+    assert!(
+        report(&escape_ws).contains("workspace-relative configuration path")
+            || report(&escape_ws).contains("escapes the root"),
+        "{}",
+        report(&escape_ws)
+    );
 }

@@ -22,31 +22,75 @@ pub fn manifests(
     tree: &str,
     prefix: &str,
 ) -> Result<BTreeMap<String, Value>> {
+    manifests_with_depth(project, blobs, tree, prefix, 0)
+}
+
+pub fn manifests_with_depth(
+    project: &Project,
+    blobs: &mut Blobs,
+    tree: &str,
+    prefix: &str,
+    max_parent_depth: usize,
+) -> Result<BTreeMap<String, Value>> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("committed_manifests");
-    let mut manifests = BTreeMap::from([(".".into(), project.root.clone())]);
+    let mut manifests = if project.has_root_manifest {
+        BTreeMap::from([(".".into(), project.root.clone())])
+    } else {
+        BTreeMap::new()
+    };
     if project.workspace {
-        let members = Members::new(project)?;
+        let members = Members::new_with_depth(project, max_parent_depth)?;
         if members.include.is_empty() {
             return Ok(manifests);
         }
         let mut paths = BTreeMap::new();
-        let root = format!("{tree}:{}", prefix.trim_end_matches('/'));
-        members.committed_paths(&root, "", tree, prefix, &mut paths, blobs)?;
-        git::prefetch_manifests(paths.values().map(|(_, id)| id.as_str()))?;
+        for (parent_prefix, descend) in &members.descend {
+            let parent_levels = if parent_prefix.is_empty() {
+                0
+            } else {
+                parent_prefix.split('/').count()
+            };
+            let mut base: Vec<&str> = prefix
+                .trim_end_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parent_levels > base.len() {
+                return Err(format!(
+                    "workspace glob escapes the repository root: {parent_prefix:?}"
+                )
+                .into());
+            }
+            base.truncate(base.len() - parent_levels);
+            let base_prefix = if base.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", base.join("/"))
+            };
+            let root = format!("{tree}:{}", base_prefix.trim_end_matches('/'));
+            members.committed_paths(
+                &root,
+                parent_prefix,
+                tree,
+                &base_prefix,
+                descend,
+                &mut paths,
+                blobs,
+            )?;
+        }
+        git::prefetch_manifests(paths.values().map(|(_, _, id)| id.as_str()))?;
         if !blobs.conflicts.is_empty() {
             blobs.check_linked_conflicts(
                 tree,
-                paths
-                    .iter()
-                    .map(|(id, (name, _))| format!("{prefix}{id}/{name}")),
+                paths.values().map(|(blob_path, _, _)| blob_path.clone()),
             )?;
         }
-        for (id, (name, oid)) in paths {
+        for (id, (blob_path, _, oid)) in paths {
             let text = blobs
                 .read_object(&oid)?
-                .ok_or_else(|| format!("missing manifest at {tree}:{prefix}{id}/{name}"))?;
-            let manifest = parse_manifest(&format!("{prefix}{id}/{name}"), &text)?;
+                .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
+            let manifest = parse_manifest(&blob_path, &text)?;
             manifests.insert(id, manifest);
         }
     }
@@ -68,10 +112,14 @@ pub struct Members {
 }
 impl Members {
     pub fn new(project: &Project) -> Result<Self> {
-        Self::from_patterns(project, false)
+        Self::new_with_depth(project, 0)
     }
 
-    fn from_patterns(project: &Project, on_disk: bool) -> Result<Self> {
+    pub fn new_with_depth(project: &Project, max_parent_depth: usize) -> Result<Self> {
+        Self::from_patterns(project, Some(max_parent_depth))
+    }
+
+    fn from_patterns(project: &Project, max_parent_depth: Option<usize>) -> Result<Self> {
         let mut this = Self {
             include: vec![],
             exclude: vec![],
@@ -105,7 +153,7 @@ impl Members {
                 pattern,
                 value.starts_with('!'),
                 project.pnpm_version.as_ref(),
-                on_disk,
+                max_parent_depth,
             )? {
                 let parts = patterns::components(&alternative);
                 if !parts.is_empty() {
@@ -167,85 +215,106 @@ impl Members {
             args.push(&exclude);
         }
         let root = std::env::current_dir()?.canonicalize()?;
-        let descend = self.descend.get("").map_or(&[][..], Vec::as_slice);
-        git::stream_paths(&args, |paths| {
-            // An indexed regular file may have become a directory symlink in the worktree.
-            let changed = git::output_bytes(&[
-                "diff-files",
-                "--relative",
-                "--name-only",
-                "-z",
-                "--diff-filter=T",
-                "--",
-                ".",
-            ])?;
-            let changed: BTreeSet<_> = changed.split(|&b| b == 0).collect();
-            let mut record = Vec::new();
-            loop {
-                record.clear();
-                if paths.read_until(0, &mut record)? == 0 {
-                    break;
+        if let Some(descend) = self.descend.get("") {
+            git::stream_paths(&args, |paths| {
+                // An indexed regular file may have become a directory symlink in the worktree.
+                let changed = git::output_bytes(&[
+                    "diff-files",
+                    "--relative",
+                    "--name-only",
+                    "-z",
+                    "--diff-filter=T",
+                    "--",
+                    ".",
+                ])?;
+                let changed: BTreeSet<_> = changed.split(|&b| b == 0).collect();
+                let mut record = Vec::new();
+                loop {
+                    record.clear();
+                    if paths.read_until(0, &mut record)? == 0 {
+                        break;
+                    }
+                    let record = record.strip_suffix(b"\0").unwrap_or(&record);
+                    if record.is_empty() {
+                        continue;
+                    }
+                    let (path, possible_link) = if let Some(path) = record.strip_prefix(b"? ") {
+                        (path, true)
+                    } else {
+                        let tab = record
+                            .iter()
+                            .position(|&b| b == b'\t')
+                            .ok_or("invalid git ls-files entry")?;
+                        let path = &record[tab + 1..];
+                        (
+                            path,
+                            record.get(2..8) == Some(b"120000")
+                                || changed.contains(path)
+                                || record[0].is_ascii_lowercase()
+                                || record[0] == b'S',
+                        )
+                    };
+                    let Ok(path) = std::str::from_utf8(path) else {
+                        continue;
+                    };
+                    if let Some((id, name)) = path.rsplit_once('/')
+                        && MANIFEST_NAMES.contains(&name)
+                        && self.contains(id)
+                    {
+                        directories.insert(id.to_owned());
+                    }
+                    // Git lists a directory symlink itself, never its member manifests.
+                    if !possible_link || !self.may_visit(path, descend) {
+                        continue;
+                    }
+                    let link = root.join(path);
+                    match fs::symlink_metadata(&link) {
+                        Ok(meta) if meta.file_type().is_symlink() => {}
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                    let Some(target) = linked_directory(&link)? else {
+                        continue;
+                    };
+                    let mut ancestors: BTreeSet<_> =
+                        link.ancestors().skip(1).map(Path::to_owned).collect();
+                    if ancestors.insert(target.clone()) {
+                        self.visit(
+                            &target,
+                            path,
+                            descend,
+                            &mut ancestors,
+                            false,
+                            &mut |id, _| {
+                                directories.insert(id.to_owned());
+                            },
+                        )?;
+                    }
                 }
-                let record = record.strip_suffix(b"\0").unwrap_or(&record);
-                if record.is_empty() {
-                    continue;
-                }
-                let (path, possible_link) = if let Some(path) = record.strip_prefix(b"? ") {
-                    (path, true)
-                } else {
-                    let tab = record
-                        .iter()
-                        .position(|&b| b == b'\t')
-                        .ok_or("invalid git ls-files entry")?;
-                    let path = &record[tab + 1..];
-                    (
-                        path,
-                        record.get(2..8) == Some(b"120000")
-                            || changed.contains(path)
-                            || record[0].is_ascii_lowercase()
-                            || record[0] == b'S',
-                    )
-                };
-                let Ok(path) = std::str::from_utf8(path) else {
-                    continue;
-                };
-                if let Some((id, name)) = path.rsplit_once('/')
-                    && MANIFEST_NAMES.contains(&name)
-                    && self.contains(id)
-                {
-                    directories.insert(id.to_owned());
-                }
-                // Git lists a directory symlink itself, never its member manifests.
-                if !possible_link || !self.may_visit(path, descend) {
-                    continue;
-                }
-                let link = root.join(path);
-                match fs::symlink_metadata(&link) {
-                    Ok(meta) if meta.file_type().is_symlink() => {}
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                }
-                let Some(target) = linked_directory(&link)? else {
-                    continue;
-                };
-                let mut ancestors: BTreeSet<_> =
-                    link.ancestors().skip(1).map(Path::to_owned).collect();
-                if ancestors.insert(target.clone()) {
-                    self.visit(
-                        &target,
-                        path,
-                        descend,
-                        &mut ancestors,
-                        false,
-                        &mut |id, _| {
-                            directories.insert(id.to_owned());
-                        },
-                    )?;
-                }
+                Ok(())
+            })?;
+        }
+        for (parent_prefix, descend) in &self.descend {
+            if parent_prefix.is_empty() {
+                continue;
             }
-            Ok(())
-        })?;
+            let path = root.join(parent_prefix).canonicalize()?;
+            let mut ancestors = BTreeSet::from([path.clone()]);
+            self.visit(
+                &path,
+                parent_prefix,
+                descend,
+                &mut ancestors,
+                true,
+                &mut |id, _| {
+                    let id = importer_id(&root, id);
+                    if !id.is_empty() {
+                        directories.insert(id);
+                    }
+                },
+            )?;
+        }
         Ok(directories)
     }
 
@@ -253,10 +322,15 @@ impl Members {
     pub fn directories_on_disk(
         project: &Project,
         root: &Path,
+        workspace_root: Option<&Path>,
     ) -> Result<BTreeMap<String, PathBuf>> {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("disk_member_discovery");
-        let members = Self::from_patterns(project, true)?;
+        let max_parent_depth = match workspace_root {
+            Some(ws) => Some(super::parent_depth(root, Some(ws))?),
+            None => None,
+        };
+        let members = Self::from_patterns(project, max_parent_depth)?;
         let mut found = BTreeMap::new();
         for (id, descend) in &members.descend {
             let path = root.join(id).canonicalize()?;
@@ -401,13 +475,15 @@ impl Members {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn committed_paths(
         &self,
         object: &str,
         alias: &str,
         tree: &str,
         prefix: &str,
-        found: &mut BTreeMap<String, (String, String)>,
+        descend: &[Pattern],
+        found: &mut BTreeMap<String, (String, String, String)>,
         blobs: &mut Blobs,
     ) -> Result<()> {
         let listing = git::output_bytes(&["ls-tree", "-rz", "--full-tree", object])?;
@@ -430,21 +506,21 @@ impl Members {
             } else {
                 format!("{alias}/{path}")
             };
+            let blob_path = format!("{prefix}{path}");
             let manifest = logical
                 .rsplit_once('/')
                 .filter(|(id, name)| MANIFEST_NAMES.contains(name) && self.contains(id));
             let manifest = manifest.filter(|(id, name)| {
                 found
                     .get(*id)
-                    .is_none_or(|(preferred, _)| *name < preferred.as_str())
+                    .is_none_or(|(_, preferred, _)| *name < preferred.as_str())
             });
             if kind == git::ObjectKind::Symlink {
-                let descend = self.descend.get("").map_or(&[][..], Vec::as_slice);
                 let directory = self.may_visit(&logical, descend);
                 if manifest.is_none() && !directory {
                     continue;
                 }
-                let Some(target) = blobs.linked_object(tree, prefix, &logical)? else {
+                let Some(target) = blobs.linked_object(tree, prefix, path)? else {
                     continue;
                 };
                 if target.kind == git::ObjectKind::Tree && directory {
@@ -458,7 +534,7 @@ impl Members {
                         .collect();
                     let cache_key = (
                         parent.to_owned(),
-                        target.physical_path,
+                        target.physical_path.clone(),
                         target.links,
                         name.starts_with('.'),
                         pattern_matches,
@@ -467,33 +543,47 @@ impl Members {
                         continue;
                     }
                     let start = found.len();
-                    self.committed_paths(&target.id, &logical, tree, prefix, found, blobs)?;
+                    let next_prefix = match std::str::from_utf8(&target.physical_path) {
+                        Ok("") => String::new(),
+                        Ok(p) => format!("{p}/"),
+                        Err(_) => continue,
+                    };
+                    self.committed_paths(
+                        &target.id,
+                        &logical,
+                        tree,
+                        &next_prefix,
+                        descend,
+                        found,
+                        blobs,
+                    )?;
                     if found.len() == start && blobs.conflicts.is_empty() {
                         empty_links.insert(cache_key);
                     }
                 } else if target.kind == git::ObjectKind::Blob
                     && let Some((id, name)) = manifest
                 {
-                    Self::record_manifest(found, id, name, &target.id);
+                    Self::record_manifest(found, id, &blob_path, name, &target.id);
                 }
             } else if let Some((id, name)) = manifest {
-                Self::record_manifest(found, id, name, oid);
+                Self::record_manifest(found, id, &blob_path, name, oid);
             }
         }
         Ok(())
     }
 
     fn record_manifest(
-        found: &mut BTreeMap<String, (String, String)>,
+        found: &mut BTreeMap<String, (String, String, String)>,
         id: &str,
+        blob_path: &str,
         name: &str,
         oid: &str,
     ) {
         let record = found
             .entry(id.to_owned())
-            .or_insert_with(|| (name.to_owned(), oid.to_owned()));
-        if name < record.0.as_str() {
-            *record = (name.to_owned(), oid.to_owned());
+            .or_insert_with(|| (blob_path.to_owned(), name.to_owned(), oid.to_owned()));
+        if name < record.1.as_str() {
+            *record = (blob_path.to_owned(), name.to_owned(), oid.to_owned());
         }
     }
 

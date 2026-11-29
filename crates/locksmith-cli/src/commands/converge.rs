@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
+    path::Path,
 };
 
 use locksmith::{Lockfile, ManifestChange};
@@ -28,6 +29,7 @@ pub fn run(
     reference: &str,
     allow_network: bool,
     no_orphans: bool,
+    workspace_root: Option<&Path>,
     ui: &Ui,
 ) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
@@ -36,9 +38,10 @@ pub fn run(
     let (tree, prefix) = (tree.as_str(), prefix.as_str());
     #[cfg(feature = "bench-profile")]
     drop(revision_span);
+    let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
     let mut blobs = Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
-    let project = Project::read(&mut blobs, tree, prefix, None)?;
-    let working = Project::from_files(None, working_file)?;
+    let project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
+    let working = Project::from_files_with_depth(None, max_depth, working_file)?;
     let policy = Policy::from_project(&working);
     let path = format!("{prefix}pnpm-lock.yaml");
     let baseline_text = blobs
@@ -84,17 +87,21 @@ pub fn run(
         return Err("workspace membership changed in pnpm-workspace.yaml".into());
     }
     let mut files = if upgrade {
-        let mut hooks = workspace::hook_paths(&project.config)?;
-        hooks.extend(workspace::hook_paths(&working.config)?);
+        let mut hooks = workspace::hook_paths_with_depth(&project.config, max_depth)?;
+        hooks.extend(workspace::hook_paths_with_depth(
+            &working.config,
+            max_depth,
+        )?);
         hooks.sort_unstable();
         hooks.dedup();
         hooks
     } else {
-        workspace::file_inputs(&project.config)?
+        workspace::file_inputs_with_depth(&project.config, max_depth)?
     };
     files.push(".npmrc".into());
     for path in files {
-        if blobs.read(tree, &format!("{prefix}{path}"))? != working_file(&path)? {
+        let committed_path = workspace::repo_relative(prefix, &path, max_depth)?;
+        if blobs.read(tree, &committed_path)? != working_file(&path)? {
             return Err(
                 format!("converge requires unchanged workspace configuration: {path}").into(),
             );
@@ -116,7 +123,8 @@ pub fn run(
                 .as_ref()
                 .is_some_and(|text| crate::parallel_parse(text.len() as u64));
             let baseline = scope.spawn(move || Lockfile::try_from(baseline_text));
-            let manifests = || workspace_manifests(&project, &working, blobs, tree, prefix);
+            let manifests =
+                || workspace_manifests(&project, &working, blobs, tree, prefix, max_depth);
             let candidate = || candidate_text.map(Lockfile::try_from).transpose();
             let (manifests, candidate) = if parallel {
                 let worker = scope.spawn(candidate);
@@ -134,12 +142,19 @@ pub fn run(
     #[cfg(feature = "bench-profile")]
     drop(inputs_span);
     let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate) {
-        workspace::patches(&config, "", working_file)?
+        workspace::patches_with_depth(&config, max_depth, working_file)?
     } else {
         BTreeMap::new()
     };
-    let recorded =
-        include_generated_members(&working, &baseline, &candidate, &mut before, &mut after)?;
+    let recorded = include_generated_members(
+        &working,
+        &baseline,
+        &candidate,
+        workspace_root,
+        max_depth,
+        &mut before,
+        &mut after,
+    )?;
     let importers: BTreeSet<_> = before.keys().chain(after.keys()).collect();
     let changes: Vec<_> = importers
         .into_iter()
@@ -186,25 +201,30 @@ fn workspace_manifests(
     mut blobs: Blobs,
     tree: &str,
     prefix: &str,
+    max_depth: usize,
 ) -> Result<[BTreeMap<String, Value>; 2]> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("converge_manifest_collection");
-    let mut after = BTreeMap::from([(".".into(), working.root.clone())]);
+    let mut after = if working.has_root_manifest {
+        BTreeMap::from([(".".into(), working.root.clone())])
+    } else {
+        BTreeMap::new()
+    };
     if !working.workspace {
         return Ok([
-            workspace::manifests(project, &mut blobs, tree, prefix)?,
+            workspace::manifests_with_depth(project, &mut blobs, tree, prefix, max_depth)?,
             after,
         ]);
     }
     let (before, after) = std::thread::scope(|scope| {
         let before = scope.spawn(move || {
-            workspace::manifests(project, &mut blobs, tree, prefix)
+            workspace::manifests_with_depth(project, &mut blobs, tree, prefix, max_depth)
                 .map_err(|error| error.to_string())
         });
         let after = (|| -> Result<_> {
             #[cfg(feature = "bench-profile")]
             let _span = locksmith::profile::span("worktree_manifests");
-            for id in Members::new(working)?.working_directories(prefix)? {
+            for id in Members::new_with_depth(working, max_depth)?.working_directories(prefix)? {
                 if let Some(manifest) = workspace::read_manifest(&id, working_file)? {
                     after.insert(id, manifest);
                 }
@@ -224,6 +244,8 @@ fn include_generated_members(
     project: &Project,
     baseline: &Lockfile,
     candidate: &Lockfile,
+    workspace_root: Option<&Path>,
+    max_depth: usize,
     before: &mut BTreeMap<String, Value>,
     after: &mut BTreeMap<String, Value>,
 ) -> Result<BTreeSet<String>> {
@@ -248,9 +270,12 @@ fn include_generated_members(
     if unknown.is_empty() {
         return Ok(recorded);
     }
-    let directories =
-        Members::directories_on_disk(project, &std::env::current_dir()?.canonicalize()?)?;
-    let patterns = Members::new(project)?;
+    let directories = Members::directories_on_disk(
+        project,
+        &std::env::current_dir()?.canonicalize()?,
+        workspace_root,
+    )?;
+    let patterns = Members::new_with_depth(project, max_depth)?;
     for id in unknown {
         if !patterns.contains(id) {
             continue;

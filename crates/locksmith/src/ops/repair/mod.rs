@@ -140,10 +140,6 @@ impl RepairInput {
         context: &RepairContext<'_>,
     ) -> Result<Option<Value>, LockfileError> {
         let lock = &self.0;
-        let root = context
-            .manifests
-            .get(".")
-            .ok_or_else(|| missing(&["manifests", "."], "the root manifest is required"))?;
         if !context
             .configuration
             .matches_config_dependencies(lock.environment())
@@ -177,7 +173,9 @@ impl RepairInput {
                 return Err(LockfileError::InvalidGraph(issues));
             }
         }
-        lock.check_package_manager(root, Some(context.configuration))?;
+        if let Some(root) = context.manifests.get(".") {
+            lock.check_package_manager(root, Some(context.configuration))?;
+        }
         Ok(env_pruned)
     }
 

@@ -16,17 +16,22 @@ fn end_of_class(chars: &mut Peekable<CharIndices<'_>>) -> Option<usize> {
 fn normalize<'a>(
     pattern: &str,
     segments: impl IntoIterator<Item = &'a str>,
-    on_disk: bool,
+    max_parent_depth: Option<usize>,
 ) -> Result<String> {
     let mut parts = Vec::new();
+    let mut parents = 0usize;
     for part in segments {
         match part {
             "" | "." => (),
             ".." if parts.last().is_some_and(|&p| p != "..") => {
                 parts.pop();
             }
-            ".." if !on_disk => {
-                return Err(format!("workspace glob escapes the root: {pattern:?}").into());
+            ".." => {
+                parents += 1;
+                if max_parent_depth.is_some_and(|limit| parents > limit) {
+                    return Err(format!("workspace glob escapes the root: {pattern:?}").into());
+                }
+                parts.push(part);
             }
             _ => parts.push(part),
         }
@@ -38,7 +43,7 @@ pub(super) fn expand(
     pattern: &str,
     negative: bool,
     runner: Option<&Version>,
-    on_disk: bool,
+    max_parent_depth: Option<usize>,
 ) -> Result<Vec<String>> {
     let overflow = || format!("too many alternatives in workspace glob {pattern:?}");
     let javascript = runner.is_some_and(|v| v.major() < 12);
@@ -46,7 +51,7 @@ pub(super) fn expand(
     let normalized;
     let source = if tinyglobby {
         // tinyglobby normalizes paths before expanding braces or parsing classes.
-        normalized = normalize(pattern, pattern.split('/'), on_disk)?;
+        normalized = normalize(pattern, pattern.split('/'), max_parent_depth)?;
         normalized.as_str()
     } else {
         pattern
@@ -69,7 +74,7 @@ pub(super) fn expand(
     });
     let mut result = Vec::new();
     for alternative in expanded {
-        let alt = normalize(&alternative, components(&alternative), on_disk)?;
+        let alt = normalize(&alternative, components(&alternative), max_parent_depth)?;
         if alt.is_empty() {
             continue;
         }
