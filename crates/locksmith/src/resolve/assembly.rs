@@ -21,16 +21,47 @@ pub(super) fn assemble(
     output["snapshots"] = json!({});
     output["packages"] = json!({});
     let mut pending = Vec::new();
+    let mut catalog_sources = BTreeMap::<String, [bool; 4]>::new();
     for (_, record) in graph::section(output, "importers").into_iter().flatten() {
         for group in schema::DEPENDENCY_GROUPS {
             for (name, dep) in graph::section(record, group).into_iter().flatten() {
                 let value = dep["version"].as_str().expect("selected version");
                 if !value.starts_with("link:") {
-                    pending.push(peers.snapshot_key(name, value));
+                    let key = peers.snapshot_key(name, value);
+                    if let Some(spec) = dep["specifier"]
+                        .as_str()
+                        .filter(|s| s.starts_with("catalog:"))
+                        && value.contains("://")
+                    {
+                        // A URL-keyed package can have a different version on each side.
+                        // Every instance shares the package record written for this key.
+                        let package = pin::package_key(&key);
+                        let allowed = catalog_sources
+                            .entry(package.to_owned())
+                            .or_insert([true; 4]);
+                        for (side, doc) in docs.iter().enumerate() {
+                            allowed[side] &= doc["packages"].get(package).is_some()
+                                && crate::model::catalog::accepts_pin_from(
+                                    name,
+                                    spec,
+                                    value,
+                                    output,
+                                    doc,
+                                    Some(sources.configuration),
+                                );
+                        }
+                    }
+                    pending.push(key);
                 }
             }
         }
     }
+    let catalog_fits = |key: &str, side: usize| {
+        catalog_sources.is_empty()
+            || catalog_sources
+                .get(pin::package_key(key))
+                .is_none_or(|allowed| allowed[side])
+    };
     let mut seen = BTreeSet::new();
     let mut extended = false;
     loop {
@@ -58,7 +89,7 @@ pub(super) fn assemble(
                 .into_iter()
                 .chain(order)
             {
-                if !sources.inputs[side].compatibility.accepts(&key) {
+                if !catalog_fits(&key, side) || !sources.inputs[side].compatibility.accepts(&key) {
                     continue;
                 }
                 if let Some(body) = docs[side].get("snapshots").and_then(|v| v.get(&key)) {
@@ -69,20 +100,20 @@ pub(super) fn assemble(
                     reconstructed.get_or_insert((side, Cow::Borrowed(body)));
                 }
             }
-            if let Some(side) = peers.origin_side(&key)
-                && !sources.inputs[side].compatibility.unchanged(&key)
-            {
-                if selected.is_none() && !sources.inputs[side].compatibility.accepts(&key) {
-                    return Err(missing(
-                        &["snapshots", &key],
-                        "peer instance uses a different resolution configuration",
-                    ));
-                }
-                // The same identity may have an input record produced under
-                // the final configuration. Its body and provenance replace
-                // the generated record together.
-                if selected.is_some() {
+            if let Some(side) = peers.origin_side(&key) {
+                if !catalog_fits(&key, side) {
                     peers.discard_generated(&key);
+                } else if !sources.inputs[side].compatibility.unchanged(&key) {
+                    if selected.is_none() && !sources.inputs[side].compatibility.accepts(&key) {
+                        return Err(missing(
+                            &["snapshots", &key],
+                            "peer instance uses a different resolution configuration",
+                        ));
+                    }
+                    // Prefer an existing record produced under the final configuration.
+                    if selected.is_some() {
+                        peers.discard_generated(&key);
+                    }
                 }
             }
             let selected = selected.or(reconstructed);
@@ -170,15 +201,20 @@ pub(super) fn assemble(
             break;
         }
         pending = rebuild::rebuild(output, peers, new_peers, sources.configuration, |key| {
-            configured_sources.get(key).copied().or_else(|| {
-                source_order.iter().copied().find(|side| {
-                    sources.inputs[*side].compatibility.accepts(key)
-                        && docs[*side]
-                            .get("snapshots")
-                            .and_then(|v| v.get(key))
-                            .is_some()
+            configured_sources
+                .get(key)
+                .copied()
+                .filter(|side| catalog_fits(key, *side))
+                .or_else(|| {
+                    source_order.iter().copied().find(|side| {
+                        catalog_fits(key, *side)
+                            && sources.inputs[*side].compatibility.accepts(key)
+                            && docs[*side]
+                                .get("snapshots")
+                                .and_then(|v| v.get(key))
+                                .is_some()
+                    })
                 })
-            })
         })?;
         if pending.is_empty() {
             break;

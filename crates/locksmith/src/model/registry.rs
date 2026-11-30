@@ -296,7 +296,7 @@ impl RegistryMetadata {
     }
 }
 
-fn valid_digest(token: &str) -> bool {
+pub(super) fn valid_digest(token: &str) -> bool {
     let Some((algorithm, digest)) = token.split_once('-') else {
         return false;
     };

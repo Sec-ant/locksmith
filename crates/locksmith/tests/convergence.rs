@@ -1532,6 +1532,75 @@ fn an_exact_override_restores_the_required_extension_in_each_consumers_peer_scop
         result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 
+    let global = |mut config: WorkspaceConfig| {
+        config
+            .resolution
+            .parameters
+            .insert("globalPnpmfile".into(), json!("policy.cjs"));
+        config
+    };
+    let before_hook = global(before.clone());
+    let after_hook = global(after.clone());
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let host_integrity = |lock: &Lockfile| {
+        let mut doc = lock.project().unwrap().clone();
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = json!(integrity);
+        parse(doc)
+    };
+    let check = |registry: Option<&locksmith::RegistryMetadata>| {
+        converge(
+            &host_integrity(&base),
+            &host_integrity(&installed),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before_hook),
+                configuration: Some(&after_hook),
+                registry,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(check(None).is_err());
+    for keeps_edge in [true, false] {
+        let mut effective = locksmith::RegistryMetadata::for_pnpmfile();
+        let mut raw = json!({"name":"host","version":"1.0.0","peerDependencies":{"ui":"*"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}});
+        if keeps_edge {
+            raw["dependencies"] = json!({"addon":"1.0.0"});
+        }
+        effective
+            .insert(
+                &locksmith::RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                raw,
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let got = check(Some(&effective));
+        if keeps_edge {
+            let out = got.unwrap();
+            for ui in ["1.0.0", "2.0.0"] {
+                assert_eq!(
+                    out.project().unwrap()["snapshots"][format!("host@1.0.0(ui@{ui})")]["dependencies"]
+                        ["addon"],
+                    format!("2.0.0(ui@{ui})")
+                );
+            }
+            after_hook
+                .verify_converged_publications(
+                    &out,
+                    &host_integrity(&base),
+                    &host_integrity(&installed),
+                    Some(&effective),
+                )
+                .unwrap();
+        } else {
+            assert!(got.is_err());
+        }
+    }
     let base = make(false, false);
     let installed = make(true, false);
     installed

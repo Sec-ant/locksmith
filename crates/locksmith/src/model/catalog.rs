@@ -100,31 +100,36 @@ pub(crate) fn accepts_pin_from(
     )
 }
 
-// pnpm sometimes escapes literal parentheses in importer references. Keep
-// the original spelling for looking up package keys in the lockfile.
-fn tarball_url_len(candidate: &str, url: &str) -> Option<usize> {
-    if candidate.starts_with(url) {
-        return Some(url.len());
-    }
-    fn next(bytes: &[u8]) -> Option<(u8, &[u8])> {
-        match bytes {
-            [b'%', b'2', b'8', rest @ ..] => Some((b'(', rest)),
-            [b'%', b'2', b'9', rest @ ..] => Some((b')', rest)),
-            [first, rest @ ..] => Some((*first, rest)),
-            [] => None,
-        }
-    }
-    let mut actual = candidate.as_bytes();
-    let mut expected = url.as_bytes();
-    while let Some((want, rest)) = next(expected) {
-        let (got, remaining) = next(actual)?;
-        if got != want {
-            return None;
-        }
-        actual = remaining;
-        expected = rest;
-    }
-    Some(candidate.len() - actual.len())
+pub(crate) fn is_tarball_url(spec: &str) -> bool {
+    spec.starts_with("https://") || spec.starts_with("http://")
+}
+
+// pnpm serializes the declared URL with the WHATWG URL parser and can escape
+// literal parentheses in references. Keep the lock's spelling for key lookup.
+fn http_url(text: &str) -> Option<url::Url> {
+    is_tarball_url(text)
+        .then(|| url::Url::parse(text).ok())
+        .flatten()
+}
+
+fn same_url(actual: &str, declared: &str) -> bool {
+    actual == declared
+        || http_url(actual)
+            .zip(http_url(declared))
+            .is_some_and(|(a, b)| {
+                a == b
+                    || a.as_str().replace("%28", "(").replace("%29", ")")
+                        == b.as_str().replace("%28", "(").replace("%29", ")")
+            })
+}
+
+// An immutable redirect may point at another HTTP origin. The lock binds that
+// download to the declared package key with its recorded content digest.
+fn content_digest(resolution: &Value) -> bool {
+    resolution["integrity"].as_str().is_some_and(|s| {
+        s.split_ascii_whitespace()
+            .any(super::registry::valid_digest)
+    })
 }
 
 fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String> {
@@ -143,11 +148,13 @@ fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String
             }
             (&reference[..i], &reference[i + 1..])
         };
-    let end = tarball_url_len(candidate, url)?;
-    while candidate.len() > end {
+    let literal_prefix = candidate
+        .strip_prefix(url)
+        .is_some_and(|tail| tail.starts_with('('));
+    while !(candidate == url || !literal_prefix && same_url(candidate, url)) {
         candidate = pin::without_last_peer_suffix(candidate)?;
     }
-    (candidate.len() == end).then(|| format!("{package}@{candidate}"))
+    Some(format!("{package}@{candidate}"))
 }
 
 fn pin_matches(
@@ -157,8 +164,8 @@ fn pin_matches(
     version: &str,
     reference: &str,
 ) -> bool {
-    if let Some(url) = spec.filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
-        return tarball_matches(document, name, url, reference, version);
+    if let Some(url) = spec.filter(|s| is_tarball_url(s)) {
+        return tarball_record_matches(document, name, url, reference, version) == Some(true);
     }
     let pin = pin::package_key(reference);
     if let Some(request) = spec.and_then(|s| s.strip_prefix("workspace:"))
@@ -175,25 +182,29 @@ fn pin_matches(
 
 /// A direct tarball is keyed by its URL (or `real-package@URL` for aliases),
 /// while the `packages` map key strips trailing `(...)` groups like pnpm does.
-fn tarball_matches(
+/// A matching key with an absent package record can still be filled by repair.
+pub(crate) fn tarball_record_matches(
     document: &Value,
     name: &str,
     url: &str,
     reference: &str,
     version: &str,
-) -> bool {
+) -> Option<bool> {
     let Some(snapshot_key) = tarball_snapshot_key(name, url, reference) else {
-        return false;
+        return Some(false);
     };
     let matches = |package: &Value| {
         package["resolution"]["tarball"]
             .as_str()
-            .is_some_and(|tarball| tarball_url_len(tarball, url) == Some(tarball.len()))
+            .is_some_and(|tarball| {
+                same_url(tarball, url)
+                    || http_url(tarball).is_some() && content_digest(&package["resolution"])
+            })
             && package["version"].as_str() == Some(version)
     };
     let packages = &document["packages"];
     packages
         .get(pin::package_key(&snapshot_key))
         .or_else(|| packages.get(&snapshot_key))
-        .is_some_and(matches)
+        .map(matches)
 }

@@ -797,6 +797,29 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
             json!({"dependencies":{"consumer":pin},"transitivePeerDependencies":["host"]});
     }
     let installed = parse(&doc);
+    let mut peer_result = doc.clone();
+    peer_result["packages"]["consumer@1.0.0"]["engines"] = json!({"node":">=18"});
+    let mut peer_registry = RegistryMetadata::for_pnpmfile();
+    peer_registry.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.0.0".into()},
+        json!({"name":"consumer","version":"1.0.0","engines":{"node":">=18"},"peerDependencies":{"host":"*"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}}),
+        "https://example.org/",false).unwrap();
+    let verify = |value: &serde_json::Value, source: &Lockfile| {
+        let result = parse(value);
+        config.verify_converged_publications(&result, &result, source, Some(&peer_registry))
+    };
+    verify(&peer_result, &installed).unwrap();
+    let mut no_instance = doc.clone();
+    no_instance["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("consumer@1.0.0(host@1.0.0)");
+    assert!(verify(&peer_result, &parse(&no_instance)).is_err());
+    let mut wrong = peer_result.clone();
+    wrong["snapshots"]["consumer@1.0.0(host@1.0.0)"]["dependencies"]["host"] = json!("2.0.0");
+    assert!(verify(&wrong, &installed).is_err());
+    peer_result["packages"]["consumer@1.0.0"]["peerDependencies"]["host"] = json!("^7");
+    assert!(verify(&peer_result, &installed).is_err());
     doc["packages"]["wrapper@1.0.0"]["deprecated"] = json!("old");
     doc["snapshots"]["wrapper@1.0.0(host@2.0.0)"]["optional"] = json!(true);
     let same = parse(&doc);

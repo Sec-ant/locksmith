@@ -240,7 +240,7 @@ impl Files {
         if let Some(file) = self.file(path)? {
             return Ok(Some(file));
         }
-        for ext in [".js", ".json", ".cjs"] {
+        for ext in [".js", ".json"] {
             if let Some(f) = self.file(&PathBuf::from(format!("{}{ext}", path.display())))? {
                 return Ok(Some(f));
             }

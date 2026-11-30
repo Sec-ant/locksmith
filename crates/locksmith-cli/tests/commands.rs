@@ -2961,6 +2961,40 @@ fn converge_tracks_an_installed_git_ignored_member_from_addition_to_removal() {
 }
 
 #[test]
+fn parent_relative_convergence_uses_git_visibility_and_recorded_ignored_members() {
+    let r = Repo::new();
+    let root = r.0.path().join("ws");
+    r.write(".gitignore", "/ws/apps/generated/\n/ws/apps/ignored/\n");
+    r.write("ws/package.json", r#"{"packageManager":"pnpm@12.15.0"}"#);
+    r.write("ws/apps/tracked/package.json", "{}");
+    r.write("ws/apps/generated/package.json", "{}");
+    r.write(
+        "ws/apps/ignored/package.json",
+        r#"{"dependencies":{"missing":"1.0.0"}}"#,
+    );
+    let lock = json!({"lockfileVersion":"9.0","importers":{".":{},"apps/tracked":{}, "apps/generated":{}}});
+    r.write("ws/pnpm-lock.yaml", &lock.to_string());
+    for pattern in ["apps/*", "../ws/apps/*"] {
+        r.write(
+            "ws/pnpm-workspace.yaml",
+            &format!("packages: ['{pattern}']\npmOnFail: ignore\n"),
+        );
+        r.commit("record workspace glob");
+        let out = Command::new(CLI)
+            .current_dir(&root)
+            .args(["--workspace-root", "..", "converge", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pattern}: {}", report(&out));
+        assert_eq!(
+            graph(&out.stdout)["importers"],
+            lock["importers"],
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
 fn converge_uses_recorded_specifiers_once_for_generated_members() {
     let r = Repo::new();
     r.write(".gitignore", "apps/generated/\n");
@@ -6264,6 +6298,9 @@ fn git_and_disk_hooks_resolve_indexes_and_internal_links() {
     let mut source = String::from(
         "const fs=require('fs'); if(require('./policy')!=='json-index') throw Error('wrong index'); if(require('./both')!=='js-index') throw Error('wrong precedence');",
     );
+    repo.write("explicit.cjs", "module.exports=3");
+    repo.write("both.cjs", "module.exports='unexpected extension'");
+    source.push_str("if(require('./explicit.cjs')!==3) throw Error('explicit cjs');");
     repo.write("policy/index.json", "\u{feff}\"json-index\"");
     repo.write("both/index.json", r#""json-index""#);
     repo.write("both/index.js", "module.exports='js-index'");
@@ -6433,6 +6470,7 @@ fn missing_hook_reports_canonical_order_for_the_selected_runner() {
             .unwrap(),
     );
     let result = repo.cmd(CLI, &["validate", "--workspace", "--canonical"]);
+    assert_eq!(result.status.code(), Some(2), "{}", report(&result));
     assert!(
         report(&result).contains("source for the recorded pnpmfile"),
         "{}",

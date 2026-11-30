@@ -501,13 +501,7 @@ pub(crate) fn records(
                 "published distribution integrity differs from the locked release",
             ));
         }
-        let mut package = package_record(&raw, &publication.resolution);
-        for (name, (spec, optional)) in &declarations.peers {
-            package["peerDependencies"][name] = spec.as_str().into();
-            if *optional {
-                package["peerDependenciesMeta"][name] = json!({"optional":true});
-            }
-        }
+        let package = package_record(&raw, &publication.resolution, &declarations);
         // A dependency of the same name serves a peer the release declares.
         let peers = declarations
             .peers
@@ -622,6 +616,7 @@ impl WorkspaceConfig {
             return Ok(());
         }
         let mut closure = None;
+        let mut bindings = None;
         let mut required: IndexMap<&str, Vec<&str>> = IndexMap::new();
         let packages = graph::section(doc, "packages");
         let changed_packages: IndexMap<&str, _> = packages
@@ -656,12 +651,33 @@ impl WorkspaceConfig {
             }
             // The manifest describes dependency ranges. Only the installed lock can
             // witness an existing peer/patch binding for the same artifact.
-            if (key != release || record.get("transitivePeerDependencies").is_some())
-                && (!installed_instance
-                    || doc["packages"][release]["resolution"]
-                        != installed["packages"][release]["resolution"])
+            let witness = installed["snapshots"].get(key);
+            if key != release
+                || record.get("transitivePeerDependencies").is_some()
+                || witness.is_some_and(|s| s.get("transitivePeerDependencies").is_some())
             {
-                return Err(vec![unwitnessed_record("snapshots", key)]);
+                if witness.is_none()
+                    || doc["packages"][release]["resolution"]
+                        != installed["packages"][release]["resolution"]
+                {
+                    return Err(vec![unwitnessed_record("snapshots", key)]);
+                }
+                if !installed_instance {
+                    let peers = bindings.get_or_insert_with(|| {
+                        crate::peer::Merger::new([Some(installed), Some(doc), None])
+                    });
+                    let scope = BTreeMap::new();
+                    if patch::hash_in_key(key).is_some()
+                        || record.get("transitivePeerDependencies")
+                            != witness.and_then(|s| s.get("transitivePeerDependencies"))
+                        || peers
+                            .binding_context(0, key, &scope)
+                            .zip(peers.binding_context(1, key, &scope))
+                            .is_none_or(|(a, b)| a != b)
+                    {
+                        return Err(vec![unwitnessed_record("snapshots", key)]);
+                    }
+                }
             }
             required.entry(release).or_default().push(key);
         }
@@ -681,7 +697,7 @@ impl WorkspaceConfig {
         let rules = manifest::Overrides::new(doc, self);
         let mut requests = Vec::new();
         for (key, snapshots) in required {
-            match verify_hook_record(registry, doc, key, &snapshots, self, &rules) {
+            match verify_hook_record(registry, doc, installed, key, &snapshots, self, &rules) {
                 Ok(()) => {}
                 Err(
                     e @ LockfileError::ResolutionRequired {
@@ -699,6 +715,47 @@ impl WorkspaceConfig {
     }
 }
 
+/// Even a checksum-less global readPackage can remove an extension edge. A pin
+/// witnessed elsewhere establishes the child artifact. Its parent still needs a declaration.
+pub(crate) fn hook_requires_dependency(
+    registry: Option<&RegistryMetadata>,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+    installed: &Value,
+    parent: &str,
+    name: &str,
+    spec: &str,
+) -> Result<bool, LockfileError> {
+    let Some(data) = registry.filter(|r| r.hook_processed) else {
+        return Ok(false);
+    };
+    let Some(publication) = data.releases.get(parent) else {
+        if data.unavailable_manifests.contains(parent) {
+            return Ok(false);
+        }
+        return Err(request(
+            unwitnessed_record("packages", parent),
+            RegistryRequest::manifest(parent),
+        ));
+    };
+    let integrity = &installed["packages"][parent]["resolution"]["integrity"];
+    if !integrity.is_string() || *integrity != publication.resolution["integrity"] {
+        return Ok(false);
+    }
+    let declarations = published_declarations(
+        &publication.manifest,
+        parent,
+        rules,
+        config,
+        &mut BTreeSet::new(),
+    )?;
+    Ok(declarations
+        .ordinary
+        .get(name)
+        .is_some_and(|(group, range)| *group == "dependencies" && range == spec)
+        && !declarations.peers.contains_key(name))
+}
+
 fn unwitnessed_record(section: &str, key: &str) -> LockfileError {
     missing(
         &[section, key],
@@ -709,6 +766,7 @@ fn unwitnessed_record(section: &str, key: &str) -> LockfileError {
 fn verify_hook_record(
     registry: Option<&RegistryMetadata>,
     doc: &Value,
+    installed: &Value,
     key: &str,
     snapshots: &[&str],
     config: &WorkspaceConfig,
@@ -741,20 +799,23 @@ fn verify_hook_record(
         }
         resolution["tarball"] = url.clone();
     }
-    if !declarations.peers.is_empty()
-        || !resolution["integrity"].is_string()
-        || !graph::same_package(&doc["packages"][key], &package_record(raw, &resolution))
+    if !resolution["integrity"].is_string()
+        || !graph::same_package(
+            &doc["packages"][key],
+            &package_record(raw, &resolution, &declarations),
+        )
     {
         return Err(unresolved());
     }
     for &instance in snapshots {
-        verify_hook_edges(doc, instance, &declarations, config, registry)?;
+        verify_hook_edges(doc, installed, instance, &declarations, config, registry)?;
     }
     Ok(())
 }
 
 fn verify_hook_edges(
     doc: &Value,
+    installed: &Value,
     key: &str,
     declarations: &PublishedDeclarations,
     config: &WorkspaceConfig,
@@ -770,14 +831,32 @@ fn verify_hook_edges(
     }) {
         return Err(unresolved());
     }
-    let mut count = 0;
-    for group in ["dependencies", "optionalDependencies"] {
-        if let Some(edges) = record.get(group) {
-            count += edges.as_object().ok_or_else(unresolved)?.len();
+    let release = pin::package_key(key);
+    if !declarations.peers.is_empty() {
+        let witness = installed["snapshots"].get(key).ok_or_else(unresolved)?;
+        if installed["packages"][release]["resolution"] != doc["packages"][release]["resolution"] {
+            return Err(unresolved());
+        }
+        for name in declarations.peers.keys() {
+            for group in ["dependencies", "optionalDependencies"] {
+                if doc["snapshots"][key][group].get(name) != witness[group].get(name) {
+                    return Err(unresolved());
+                }
+            }
         }
     }
-    if count != declarations.ordinary.len() {
-        return Err(unresolved());
+    for group in ["dependencies", "optionalDependencies"] {
+        if let Some(edges) = record.get(group) {
+            for name in edges.as_object().ok_or_else(unresolved)?.keys() {
+                if let Some((expected, _)) = declarations.ordinary.get(name) {
+                    if group != *expected {
+                        return Err(unresolved());
+                    }
+                } else if !declarations.peers.contains_key(name) {
+                    return Err(unresolved());
+                }
+            }
+        }
     }
     for (name, (group, spec)) in &declarations.ordinary {
         let locked = doc["snapshots"][key][*group][name]
@@ -803,7 +882,7 @@ fn verify_hook_edges(
     Ok(())
 }
 
-fn package_record(raw: &Value, resolution: &Value) -> Value {
+fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDeclarations) -> Value {
     let mut package = json!({"resolution":resolution});
     for field in ["os", "cpu", "libc", "deprecated"] {
         if let Some(v) = raw.get(field).filter(|v| {
@@ -833,6 +912,12 @@ fn package_record(raw: &Value, resolution: &Value) -> Value {
         .or_else(|| raw.get("bundleDependencies"));
     if let Some(bundle) = bundle.filter(|v| v.is_array() || v.as_bool() == Some(true)) {
         package["bundledDependencies"] = bundle.clone();
+    }
+    for (name, (spec, optional)) in &declarations.peers {
+        package["peerDependencies"][name] = spec.as_str().into();
+        if *optional {
+            package["peerDependenciesMeta"][name] = json!({"optional":true});
+        }
     }
     package
 }

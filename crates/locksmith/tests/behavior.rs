@@ -650,6 +650,20 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
     value["packages"][&key] = json!({"resolution":{"tarball":url},"version":"1.2.3"});
     let validate = |doc| lock(doc).validate(locksmith::ValidateOptions::default());
     validate(value.clone()).unwrap();
+    let mut redirected = value.clone();
+    redirected["catalogs"]["default"]["tool"]["specifier"] =
+        json!("https://REGISTRY.example:443/dir/../tool(1).tgz");
+    redirected["packages"][&key]["resolution"] = json!({"tarball":"https://cdn.example/content.tgz",
+        "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="});
+    validate(redirected.clone()).unwrap();
+    for (field, bad) in [
+        ("integrity", "sha256-invalid"),
+        ("tarball", "file:tool.tgz"),
+    ] {
+        let mut invalid = redirected.clone();
+        invalid["packages"][&key]["resolution"][field] = json!(bad);
+        assert!(validate(invalid).is_err(), "{field}");
+    }
 
     // Aliased tarball URL recorded as `real-package@URL` in the importer and packages section.
     let alias_url = "https://registry.example/real-package(1).tgz";

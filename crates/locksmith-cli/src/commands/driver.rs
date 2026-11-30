@@ -311,7 +311,15 @@ fn check_hook_declarations(
     if witnesses.len() < locks.len() {
         for section in ["packages", "snapshots"] {
             for (id, record) in project[section].as_object().into_iter().flatten() {
-                if !witnesses.iter().any(|w| w[section].get(id) == Some(record)) {
+                if !witnesses.iter().any(|w| {
+                    w[section].get(id).is_some_and(|source| {
+                        if section == "snapshots" {
+                            locksmith::same_snapshot(source, record)
+                        } else {
+                            source == record
+                        }
+                    })
+                }) {
                     return Err(format!(
                         "pnpmfile may transform {section} / {id}; merge with the effective workspace declarations and verified package records"
                     )

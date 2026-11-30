@@ -209,14 +209,14 @@ impl Members {
         if self.include.is_empty() {
             return Ok(directories);
         }
-        let mut args = vec![
+        let args = [
             "ls-files",
             "-zcv",
             "--stage",
             "--others",
             "--exclude-standard",
         ];
-        let exclude;
+        let mut exclude = None;
         if !self.include.iter().any(|p| p.as_str().contains("**"))
             && let Some(depth) = self
                 .include
@@ -227,14 +227,23 @@ impl Members {
             // Patterns include the manifest filename. Git's exclude is rooted
             // at the repository, so count the workspace prefix as well.
             let first_unused_depth = prefix.matches('/').count() + depth + 1;
-            exclude = format!("--exclude={}/", "/*".repeat(first_unused_depth));
-            args.push(&exclude);
+            exclude = Some(format!("--exclude={}/", "/*".repeat(first_unused_depth)));
         }
         let root = std::env::current_dir()?.canonicalize()?;
-        if let Some(descend) = self.descend.get("") {
-            git::stream_paths(&args, |paths| {
+        for (parent, descend) in &self.descend {
+            let from = if parent.is_empty() { "." } else { parent };
+            let base = root
+                .ancestors()
+                .nth(parent.split('/').filter(|p| !p.is_empty()).count())
+                .ok_or("workspace glob escapes the filesystem root")?;
+            let mut command = vec!["-C", from];
+            command.extend(args);
+            command.extend(exclude.as_deref());
+            git::stream_paths(&command, |paths| {
                 // An indexed regular file may have become a directory symlink in the worktree.
                 let changed = git::output_bytes(&[
+                    "-C",
+                    from,
                     "diff-files",
                     "--relative",
                     "--name-only",
@@ -270,20 +279,27 @@ impl Members {
                                 || record[0] == b'S',
                         )
                     };
-                    let Ok(path) = std::str::from_utf8(path) else {
+                    let Ok(git_path) = std::str::from_utf8(path) else {
                         continue;
+                    };
+                    let logical;
+                    let path = if parent.is_empty() {
+                        git_path
+                    } else {
+                        logical = format!("{parent}/{git_path}");
+                        &logical
                     };
                     if let Some((id, name)) = path.rsplit_once('/')
                         && MANIFEST_NAMES.contains(&name)
                         && self.contains(id)
                     {
-                        directories.insert(id.to_owned());
+                        directories.insert(importer_id(&root, id));
                     }
                     // Git lists a directory symlink itself, never its member manifests.
                     if !possible_link || !self.may_visit(path, descend) {
                         continue;
                     }
-                    let link = root.join(path);
+                    let link = base.join(git_path);
                     match fs::symlink_metadata(&link) {
                         Ok(meta) if meta.file_type().is_symlink() => {}
                         Ok(_) => continue,
@@ -303,30 +319,13 @@ impl Members {
                             &mut ancestors,
                             false,
                             &mut |id, _| {
-                                directories.insert(id.to_owned());
+                                directories.insert(importer_id(&root, id));
                             },
                         )?;
                     }
                 }
                 Ok(())
             })?;
-        }
-        for (parent_prefix, descend) in &self.descend {
-            if parent_prefix.is_empty() {
-                continue;
-            }
-            let path = root.join(parent_prefix).canonicalize()?;
-            let mut ancestors = BTreeSet::from([path.clone()]);
-            self.visit(
-                &path,
-                parent_prefix,
-                descend,
-                &mut ancestors,
-                true,
-                &mut |raw_id, _| {
-                    directories.insert(importer_id(&root, raw_id));
-                },
-            )?;
         }
         Ok(directories)
     }

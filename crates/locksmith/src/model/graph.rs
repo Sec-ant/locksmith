@@ -53,8 +53,8 @@ pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
     a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")
 }
 
-// Optionality is derived from the paths that reach the snapshot.
-pub(crate) fn same_snapshot(a: &Value, b: &Value) -> bool {
+/// Compare snapshot records, ignoring optionality derived from the paths that reach them.
+pub fn same_snapshot(a: &Value, b: &Value) -> bool {
     a == b || differs_only_in(a, b, "optional")
 }
 

@@ -122,7 +122,7 @@ fn identity_export(path: &str, mut source: &str) -> bool {
     let mut tokens = Vec::new();
     while !source.is_empty() {
         let rest = source.trim_start_matches([' ', '\t', '\r', '\n']);
-        if tokens.last() == Some(&"return")
+        if (tokens.last() == Some(&"return") || rest.starts_with("=>"))
             && source[..source.len() - rest.len()].contains(['\n', '\r'])
         {
             return false; // JavaScript automatic semicolon insertion.
@@ -184,13 +184,17 @@ fn identity_export(path: &str, mut source: &str) -> bool {
     else {
         return false;
     };
+    if fields.is_empty() {
+        return true;
+    }
     match fields.strip_suffix(&[","]).unwrap_or(fields) {
-        [] => true,
         ["readPackage", "(", arg, ")", "{", "return", value, "}"]
         | ["readPackage", "(", arg, ")", "{", "return", value, ";", "}"]
         | ["readPackage", ":", arg, "=>", value]
         | ["readPackage", ":", "(", arg, ")", "=>", value] => {
             arg == value
+                && !oxc_syntax::keyword::is_reserved_keyword(arg)
+                && !matches!(*arg, "eval" | "arguments")
                 && arg.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
         }
         _ => false,

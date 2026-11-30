@@ -110,12 +110,21 @@ pub(super) fn repair<'a>(
             } else {
                 None
             };
+            let tarball = catalog.is_some() && catalog::is_tarball_url(range);
             let retained = prior.and_then(|dep| dep["version"].as_str()).filter(|v| {
                 if let Some((link, _)) = &workspace_link {
                     return crate::model::workspace_links::same_link_pin(link, v);
                 }
                 if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
                     return false;
+                }
+                if let Some(catalog) = catalog.filter(|_| tarball) {
+                    return metadata["catalogs"][catalog][name]["version"]
+                        .as_str()
+                        .is_some_and(|version| {
+                            catalog::tarball_record_matches(doc, name, range, v, version)
+                                != Some(false)
+                        });
                 }
                 let same_spec = prior.and_then(|d| d["specifier"].as_str()) == Some(spec.as_ref());
                 same_spec && pin::recorded_tag_alias(name, &spec, v)
@@ -164,10 +173,7 @@ pub(super) fn repair<'a>(
                     candidate
                 }
             };
-            if catalog.is_some()
-                && (range.starts_with("https://") || range.starts_with("http://"))
-                && !version.starts_with("link:")
-            {
+            if tarball && !version.starts_with("link:") {
                 tarball_pins.push((id.clone(), group.to_owned(), name.to_owned()));
             }
             if old[group][name]["specifier"].as_str() != Some(&spec)
@@ -241,11 +247,16 @@ fn update_catalog(
             catalog_fits(range, entry)
         }
     };
-    if retained.is_none() || current.is_some_and(|entry| !entry_fits(entry)) {
+    let tarball = catalog::is_tarball_url(range);
+    let needs_entry = match current {
+        Some(entry) => !entry_fits(entry) || !tarball && retained.is_none(),
+        None => tarball || retained.is_none(),
+    };
+    if needs_entry {
         let proposed = metadata["catalogs"][catalog].get(name);
         let entry = if let Some(entry) = proposed.filter(|e| entry_fits(e)) {
             entry.clone()
-        } else if let Some(pin) = retained {
+        } else if let Some(pin) = retained.filter(|_| !tarball) {
             let version = if let Some((_, pkg)) = workspace_link {
                 pkg.and_then(|p| p["version"].as_str())
                     .filter(|v| catalog::version_fits(range, v, Some(range)))

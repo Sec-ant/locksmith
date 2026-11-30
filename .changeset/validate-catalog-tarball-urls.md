@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Accept catalog entries pinned to tarball URLs when the recorded package resolution and version match in `validate`.
+Match catalog tarballs by their declared URL and package version during validation, repair, and merge. Accept normalized URLs and redirected HTTP(S) downloads with recorded integrity.

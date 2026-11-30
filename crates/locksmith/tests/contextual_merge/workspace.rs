@@ -234,6 +234,40 @@ fn final_catalog_decides_the_pin_and_new_consumers_use_that_pin() {
 }
 
 #[test]
+fn a_catalog_url_selects_the_package_and_snapshot_from_a_matching_side() {
+    let url = "https://registry.example/tool.tgz";
+    let key = format!("tool@{url}");
+    let make = |version: &str, child: &str| {
+        let doc = json!({"lockfileVersion":"9.0","catalogs":{"default":{"tool":{"specifier":url,"version":"2.0.0"}}},
+            "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":url}}}},
+            "packages":{&key:{"resolution":{"tarball":url},"version":version},format!("child@{child}"):{"resolution":{}}},
+            "snapshots":{&key:{"dependencies":{"child":child}},format!("child@{child}"): {}}});
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let stale = make("1.0.0", "1.0.0");
+    let current = make("2.0.0", "2.0.0");
+    let config = cfg(&json!({"catalog":{"tool":url}}));
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]),
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let result = merge(&stale, &stale, &current, Some(&context)).unwrap();
+    assert_eq!(
+        result.project().unwrap()["packages"][&key]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        result.project().unwrap()["snapshots"][&key]["dependencies"]["child"],
+        "2.0.0"
+    );
+    assert!(merge(&stale, &stale, &stale, Some(&context)).is_err());
+}
+
+#[test]
 fn same_snapshot_regular_dependency_disagreement_uses_the_target_graph() {
     let make = |runtime: u8| {
         let mut data: Value = lock(1, 1, false).project().unwrap().clone();

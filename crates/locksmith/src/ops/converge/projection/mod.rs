@@ -678,7 +678,6 @@ impl Projector<'_> {
                     });
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
-                        && !self.config.resolution.has_pnpmfile()
                         && patch::hash_in_key(old).is_none()
                         && declaration.is_some_and(|d| d != spec)
                         && rules[0].contains_key(name)
@@ -687,6 +686,16 @@ impl Projector<'_> {
                         && let Some(pin) =
                             self.peers
                                 .exact_override([old, next], self.config, name, spec)
+                        && (!self.config.resolution.has_pnpmfile()
+                            || resolve::published::hook_requires_dependency(
+                                self.registry,
+                                self.config,
+                                &self.overrides,
+                                donor,
+                                pkg,
+                                name,
+                                spec,
+                            )?)
                     {
                         recovered = pin;
                         installed_edge = Some(("dependencies", recovered.as_str()));

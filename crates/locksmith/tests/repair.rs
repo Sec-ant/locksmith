@@ -1135,6 +1135,20 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
         )
         .unwrap();
         assert_eq!(recovered.project().unwrap(), &tarball_lock);
+        let parent_context = RepairContext {
+            parents: &[(&tarball_out, &cfg)],
+            ..context
+        };
+        for stale_importer in [false, true] {
+            let mut damaged = tarball_lock.clone();
+            damaged.as_object_mut().unwrap().remove("catalogs");
+            if stale_importer {
+                damaged["importers"]["."]["dependencies"]["tool"]["version"] =
+                    json!("https://registry.example/old.tgz");
+            }
+            let recovered = repair(&damaged.to_string(), &parent_context).unwrap();
+            assert_eq!(recovered.project().unwrap(), &tarball_lock);
+        }
         for (field, wrong) in [
             ("version", json!("2.0.0")),
             (
@@ -1305,5 +1319,29 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
                 Err(LockfileError::ResolutionRequired { .. })
             ));
         }
+    }
+}
+
+#[test]
+fn identity_proof_only_accepts_valid_hook_syntax() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    for (fields, valid) in [
+        ("{}", true),
+        ("{,}", false),
+        ("{readPackage: pkg => pkg,}", true),
+        ("{readPackage: class => class}", false),
+        ("{readPackage: (pkg)\n=> pkg}", false),
+        ("{readPackage: (arguments) => arguments}", false),
+    ] {
+        let source = format!("export const hooks = {fields};");
+        let cfg =
+            WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":{"hook.mjs":source}})).unwrap();
+        let digest = format!("sha256-{}", STANDARD.encode(Sha256::digest(&source)));
+        assert_eq!(
+            cfg.has_identity_pnpmfile(Some(&json!(digest))),
+            valid,
+            "{source}"
+        );
     }
 }
