@@ -12,6 +12,7 @@ pub(super) fn repair<'a>(
     metadata: &Value,
     evidence: &mut Evidence<'_>,
     effective_manifests: bool,
+    tarball_pins: &mut Vec<(String, String, String)>,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
     let mut result = Cow::Borrowed(doc);
@@ -163,6 +164,12 @@ pub(super) fn repair<'a>(
                     candidate
                 }
             };
+            if catalog.is_some()
+                && (range.starts_with("https://") || range.starts_with("http://"))
+                && !version.starts_with("link:")
+            {
+                tarball_pins.push((id.clone(), group.to_owned(), name.to_owned()));
+            }
             if old[group][name]["specifier"].as_str() != Some(&spec)
                 || old[group][name]["version"].as_str() != Some(version)
             {

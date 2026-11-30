@@ -112,6 +112,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
+    if let Some(dir) = &cli.directory
+        && let Err(err) = env::set_current_dir(dir)
+    {
+        ui.error(format!("{}: {err}", dir.display()));
+        return ExitCode::from(2);
+    }
+
     let workspace_root = match &cli.workspace_root {
         Some(dir) => match std::fs::canonicalize(dir) {
             Ok(path) if path.is_dir() => Some(path),
@@ -126,13 +133,6 @@ fn main() -> ExitCode {
         },
         None => None,
     };
-
-    if let Some(dir) = &cli.directory
-        && let Err(err) = env::set_current_dir(dir)
-    {
-        ui.error(format!("{}: {err}", dir.display()));
-        return ExitCode::from(2);
-    }
 
     let driver = matches!(
         command,

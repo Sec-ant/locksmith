@@ -267,7 +267,7 @@ fn check_hook_declarations(
             "pnpmfileChecksum differs; merge with the effective workspace declarations".into(),
         );
     }
-    if !hooks.can_change_graph()
+    if !hooks.reads_packages()
         || context
             .configuration
             .has_identity_pnpmfile(project.get("pnpmfileChecksum"))

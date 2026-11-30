@@ -221,11 +221,12 @@ fn extend_dependencies(
                 sources.candidates().get(actual_name).into_iter().flatten()
             {
                 let candidate_ref = pin::reference(name, candidate);
-                if !catalog::accepts_pin(
+                if !catalog::accepts_pin_from(
                     name,
                     &desired,
                     &candidate_ref,
                     metadata,
+                    sources.inputs[*candidate_side].document,
                     Some(sources.configuration),
                 ) || sources.authorized_patch(candidate, metadata) != existing_patch
                 {
@@ -662,11 +663,12 @@ impl SnapshotRepair<'_, '_> {
         )?;
         let mut needs_override = expected.as_ref().is_none_or(|range| {
             range.as_ref() != pin::package_key(reference)
-                && !catalog::accepts_pin(
+                && !catalog::accepts_pin_from(
                     name,
                     range,
                     reference,
                     metadata,
+                    sources.inputs[self.side].document,
                     Some(sources.configuration),
                 )
         });
@@ -702,11 +704,12 @@ impl SnapshotRepair<'_, '_> {
                         })
                 })
             && let Some(declaration) = package["peerDependencies"][name].as_str()
-            && !catalog::accepts_pin(
+            && !catalog::accepts_pin_from(
                 name,
                 declaration,
                 reference,
                 metadata,
+                sources.inputs[self.side].document,
                 Some(sources.configuration),
             )
         {
@@ -826,11 +829,12 @@ impl SnapshotRepair<'_, '_> {
                 let mut deferred = Vec::new();
                 for &(side, key) in sources.candidates().get(actual_name).into_iter().flatten() {
                     let matches = match mode {
-                        ReplacementMode::Override(desired) => catalog::accepts_pin(
+                        ReplacementMode::Override(desired) => catalog::accepts_pin_from(
                             name,
                             desired,
                             &pin::reference(name, key),
                             metadata,
+                            sources.inputs[side].document,
                             Some(sources.configuration),
                         ),
                         ReplacementMode::SameRelease | ReplacementMode::PatchOnly => {

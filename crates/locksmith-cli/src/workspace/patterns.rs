@@ -16,7 +16,7 @@ fn end_of_class(chars: &mut Peekable<CharIndices<'_>>) -> Option<usize> {
 fn normalize<'a>(
     pattern: &str,
     segments: impl IntoIterator<Item = &'a str>,
-    max_parent_depth: Option<usize>,
+    max_parent_depth: usize,
 ) -> Result<String> {
     let mut parts = Vec::new();
     let mut parents = 0usize;
@@ -28,7 +28,7 @@ fn normalize<'a>(
             }
             ".." => {
                 parents += 1;
-                if max_parent_depth.is_some_and(|limit| parents > limit) {
+                if parents > max_parent_depth {
                     return Err(format!("workspace glob escapes the root: {pattern:?}").into());
                 }
                 parts.push(part);
@@ -43,7 +43,7 @@ pub(super) fn expand(
     pattern: &str,
     negative: bool,
     runner: Option<&Version>,
-    max_parent_depth: Option<usize>,
+    max_parent_depth: usize,
     root: &std::path::Path,
 ) -> Result<Vec<String>> {
     let overflow = || format!("too many alternatives in workspace glob {pattern:?}");

@@ -152,15 +152,16 @@ fn check(
     hooks.prepare()?;
     let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;
     let patches = workspace::patches_with_depth(&config, max_depth, read)?;
-    let mut directories = Members::directories_on_disk(&project, &canonical_root, workspace_root)?;
+    let mut directories = Members::directories_on_disk(&project, &canonical_root, max_depth)?;
     #[cfg(feature = "bench-profile")]
     let manifests_span = locksmith::profile::span("validate_manifest_reads");
+    let boundary = workspace_root.unwrap_or(&canonical_root);
     let collect = |directories: BTreeMap<String, PathBuf>| -> Result<_> {
         let mut manifests = BTreeMap::new();
         let mut external_members = BTreeSet::new();
         for (id, directory) in directories {
             if let Some(manifest) = workspace::read_manifest(&id, read_manifest)? {
-                if id != ".." && !id.starts_with("../") && !directory.starts_with(&canonical_root) {
+                if id != ".." && !id.starts_with("../") && !directory.starts_with(boundary) {
                     external_members.insert(id.clone());
                 }
                 manifests.insert(id, manifest);
@@ -231,7 +232,6 @@ fn check(
                 io(e)
             }
         })?;
-        let boundary = workspace_root.unwrap_or(&canonical_root);
         if config
             .pnpm_version
             .as_ref()

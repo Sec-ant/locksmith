@@ -164,7 +164,6 @@ pub fn run(
         &working,
         &baseline,
         &candidate,
-        workspace_root,
         max_depth,
         &mut before,
         &mut after,
@@ -201,7 +200,7 @@ pub fn run(
                 },
             )
             .map_err(|e| vec![e])?;
-            if work_hooks.can_change_graph() {
+            if work_hooks.reads_packages() {
                 config.verify_converged_publications(&result, &baseline, &candidate, registry)?;
             }
             Ok(result)
@@ -267,7 +266,6 @@ fn include_generated_members(
     project: &Project,
     baseline: &Lockfile,
     candidate: &Lockfile,
-    workspace_root: Option<&Path>,
     max_depth: usize,
     before: &mut BTreeMap<String, Value>,
     after: &mut BTreeMap<String, Value>,
@@ -296,7 +294,7 @@ fn include_generated_members(
     let directories = Members::directories_on_disk(
         project,
         &std::env::current_dir()?.canonicalize()?,
-        workspace_root,
+        max_depth,
     )?;
     let patterns = Members::new_with_depth(project, max_depth, &std::env::current_dir()?)?;
     for id in unknown {

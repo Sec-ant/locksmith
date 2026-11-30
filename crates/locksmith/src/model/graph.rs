@@ -48,6 +48,24 @@ impl DependencyClosure {
 
 pub(crate) use schema::{linked_importer, section, snapshot_key};
 
+// A registry can update its deprecation notice after publishing the immutable artifact.
+pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
+    a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")
+}
+
+// Optionality is derived from the paths that reach the snapshot.
+pub(crate) fn same_snapshot(a: &Value, b: &Value) -> bool {
+    a == b || differs_only_in(a, b, "optional")
+}
+
+fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
+    a.get(field) != b.get(field)
+        && [a, b].into_iter().all(|doc| {
+            doc.as_object()
+                .is_some_and(|m| m.keys().all(|k| k == field || a.get(k) == b.get(k)))
+        })
+}
+
 pub(crate) fn dependency<'a>(body: &'a Value, name: &str) -> Option<(&'static str, &'a str)> {
     ["dependencies", "optionalDependencies"]
         .into_iter()
@@ -449,11 +467,7 @@ fn check_catalogs(
                     }
             } else {
                 spec.zip(pin).is_some_and(|(spec, pin)| {
-                    catalog::consumer_fits(name, spec, pin, entry, config)
-                        && (!(spec.starts_with("https://") || spec.starts_with("http://"))
-                            || entry.is_some_and(|entry| {
-                                catalog::tarball_matches(document, name, spec, pin, entry)
-                            }))
+                    catalog::consumer_fits(document, name, spec, pin, entry, config)
                 })
             };
             if !fits {

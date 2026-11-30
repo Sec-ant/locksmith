@@ -279,7 +279,7 @@ pub fn resolve(
                                 config,
                                 pnpm_major,
                                 project,
-                                hooks.active(),
+                                hooks.reads_packages(),
                             )?),
                         };
                         if !prefetched {
@@ -623,7 +623,7 @@ impl Registry {
         workspace: &Value,
         pnpm_major: Option<u64>,
         project: ProjectRc<'_>,
-        hooks: bool,
+        reads_packages: bool,
     ) -> Result<Self> {
         let mut settings = RegistrySettings::load(workspace, project)?;
         let min_age =
@@ -668,7 +668,7 @@ impl Registry {
             ),
             settings,
             packages: BTreeMap::new(),
-            full_metadata: hooks || min_age > 0,
+            full_metadata: reads_packages || min_age > 0,
             min_age,
             now: Timestamp::now().as_second(),
         })

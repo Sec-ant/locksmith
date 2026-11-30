@@ -125,14 +125,6 @@ impl Members {
     }
 
     pub fn new_with_depth(project: &Project, max_parent_depth: usize, root: &Path) -> Result<Self> {
-        Self::from_patterns(project, Some(max_parent_depth), root)
-    }
-
-    fn from_patterns(
-        project: &Project,
-        max_parent_depth: Option<usize>,
-        root: &Path,
-    ) -> Result<Self> {
         let walker = match project.pnpm_version.as_ref() {
             Some(v) if v < &node_semver::Version::from((10, 6, 0)) => Walker::FastGlob,
             Some(v) if v.major() < 12 => Walker::TinyGlobby,
@@ -343,15 +335,11 @@ impl Members {
     pub fn directories_on_disk(
         project: &Project,
         root: &Path,
-        workspace_root: Option<&Path>,
+        max_parent_depth: usize,
     ) -> Result<BTreeMap<String, PathBuf>> {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("disk_member_discovery");
-        let max_parent_depth = match workspace_root {
-            Some(ws) => Some(super::parent_depth(root, Some(ws))?),
-            None => None,
-        };
-        let members = Self::from_patterns(project, max_parent_depth, root)?;
+        let members = Self::new_with_depth(project, max_parent_depth, root)?;
         let mut found = BTreeMap::new();
         for (id, descend) in &members.descend {
             let path = root.join(id).canonicalize()?;
@@ -524,7 +512,9 @@ impl Members {
             } else {
                 format!("{alias}/{path}")
             };
-            let blob_path = format!("{prefix}{path}");
+            // The scan starts at the ancestor selected by any leading ../ components.
+            let relative = logical.trim_start_matches("../");
+            let blob_path = format!("{prefix}{relative}");
             let manifest = logical
                 .rsplit_once('/')
                 .filter(|(_, name)| MANIFEST_NAMES.contains(name))
@@ -543,7 +533,7 @@ impl Members {
                 if manifest.is_none() && !directory {
                     continue;
                 }
-                let Some(target) = blobs.linked_object(tree, prefix, path)? else {
+                let Some(target) = blobs.linked_object(tree, prefix, relative)? else {
                     continue;
                 };
                 if target.kind == git::ObjectKind::Tree && directory {
@@ -566,19 +556,8 @@ impl Members {
                         continue;
                     }
                     let start = found.len();
-                    let next_prefix = match std::str::from_utf8(&target.physical_path) {
-                        Ok("") => String::new(),
-                        Ok(p) => format!("{p}/"),
-                        Err(_) => continue,
-                    };
                     self.committed_paths(
-                        &target.id,
-                        &logical,
-                        tree,
-                        &next_prefix,
-                        descend,
-                        found,
-                        blobs,
+                        &target.id, &logical, tree, prefix, descend, found, blobs,
                     )?;
                     if found.len() == start && blobs.conflicts.is_empty() {
                         empty_links.insert(cache_key);

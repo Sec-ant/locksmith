@@ -624,10 +624,12 @@ impl Projector<'_> {
                 && !unconditional
                 && old_edge != installed_edge
                 && old_edge.is_some()
-                && self
-                    .registry
-                    .is_some_and(|r| !r.unavailable_manifests.contains(pkg))
-                && !self.config.resolution.has_pnpmfile()
+                && self.registry.is_some_and(|r| {
+                    !r.unavailable_manifests.contains(pkg)
+                        && (r.hook_processed
+                            || !self.config.resolution.has_pnpmfile()
+                                && base.get("pnpmfileChecksum").is_none())
+                })
                 && patch::hash_in_key(old).is_none()
             {
                 let group = installed_edge.or(old_edge).unwrap().0;

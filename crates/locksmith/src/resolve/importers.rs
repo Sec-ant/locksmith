@@ -10,7 +10,7 @@ use crate::{
     model::workspace_links::{WorkspaceLinks, injected, same_link_pin},
     peer,
 };
-use crate::{model::catalog::accepts_pin, model::error::missing, model::pin::reference};
+use crate::{model::catalog::accepts_pin_from, model::error::missing, model::pin::reference};
 use serde_json::{Map, json};
 use std::{
     borrow::Cow,
@@ -212,7 +212,14 @@ impl PinSelector<'_, '_> {
             && !sources.inputs[target].matches_configuration
             && sources.inputs[target].unchanged_rules
             && let Some(pin) = super::preference::dependency(docs[target], id, name)
-            && accepts_pin(name, specifier, pin, output, Some(configuration))
+            && accepts_pin_from(
+                name,
+                specifier,
+                pin,
+                output,
+                docs[target],
+                Some(configuration),
+            )
         {
             let key = graph::snapshot_key(name, pin, graph::section(docs[target], "snapshots"));
             if sources.inputs[target].compatibility.unchanged(&key)
@@ -329,11 +336,12 @@ impl PinSelector<'_, '_> {
                 continue;
             };
             let matches_specifier = local.is_some_and(|pin| same_link_pin(pin, reference))
-                || accepts_pin(
+                || accepts_pin_from(
                     name,
                     specifier,
                     reference,
                     self.output,
+                    source.document,
                     Some(self.context.configuration),
                 )
                 || dep.get("specifier").and_then(Value::as_str) == Some(specifier)
@@ -408,11 +416,12 @@ impl PinSelector<'_, '_> {
                 continue;
             }
             let version = reference(name, key);
-            if accepts_pin(
+            if accepts_pin_from(
                 name,
                 specifier,
                 &version,
                 self.output,
+                docs[side],
                 Some(self.context.configuration),
             ) {
                 return Some(Pin {
@@ -459,8 +468,14 @@ impl PinSelector<'_, '_> {
                 continue;
             }
             let version = reference(name, key);
-            if accepts_pin(name, specifier, &version, self.output, Some(configuration))
-                && let Ok(desired) = self.sources.desired_patch(key, self.output)
+            if accepts_pin_from(
+                name,
+                specifier,
+                &version,
+                self.output,
+                self.sources.inputs[side].document,
+                Some(configuration),
+            ) && let Ok(desired) = self.sources.desired_patch(key, self.output)
             {
                 let pin = Pin {
                     side,

@@ -24,6 +24,7 @@ pub(crate) fn link_entry_fits(specifier: &str, entry: &Value) -> bool {
 
 /// pnpm can retain distinct catalog and importer pins within the declared range.
 pub(crate) fn consumer_fits(
+    document: &Value,
     name: &str,
     spec: &str,
     reference: &str,
@@ -38,7 +39,7 @@ pub(crate) fn consumer_fits(
         if effective != spec && !version_fits(effective, version, None) {
             return false;
         }
-        if pin_matches(name, Some(effective), version, reference) {
+        if pin_matches(document, name, Some(effective), version, reference) {
             return true;
         }
     }
@@ -50,6 +51,25 @@ pub(crate) fn accepts_pin(
     specifier: &str,
     reference: &str,
     metadata: &Value,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
+    accepts_pin_from(
+        name,
+        specifier,
+        reference,
+        metadata,
+        metadata,
+        configuration,
+    )
+}
+
+// A merge's final catalog header and the candidate's package record may come from different locks.
+pub(crate) fn accepts_pin_from(
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    metadata: &Value,
+    source: &Value,
     configuration: Option<&WorkspaceConfig>,
 ) -> bool {
     if let Some(catalog) = specifier.strip_prefix("catalog:") {
@@ -71,7 +91,7 @@ pub(crate) fn accepts_pin(
         let spec = entry["specifier"]
             .as_str()
             .map(|s| pin::pinned_specifier(s, reference, configuration));
-        return pin_matches(name, spec, version, reference);
+        return pin_matches(source, name, spec, version, reference);
     }
     pin::range_accepts(
         name,
@@ -130,9 +150,15 @@ fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String
     (candidate.len() == end).then(|| format!("{package}@{candidate}"))
 }
 
-fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -> bool {
+fn pin_matches(
+    document: &Value,
+    name: &str,
+    spec: Option<&str>,
+    version: &str,
+    reference: &str,
+) -> bool {
     if let Some(url) = spec.filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
-        return tarball_snapshot_key(name, url, reference).is_some();
+        return tarball_matches(document, name, url, reference, version);
     }
     let pin = pin::package_key(reference);
     if let Some(request) = spec.and_then(|s| s.strip_prefix("workspace:"))
@@ -149,12 +175,12 @@ fn pin_matches(name: &str, spec: Option<&str>, version: &str, reference: &str) -
 
 /// A direct tarball is keyed by its URL (or `real-package@URL` for aliases),
 /// while the `packages` map key strips trailing `(...)` groups like pnpm does.
-pub(crate) fn tarball_matches(
+fn tarball_matches(
     document: &Value,
     name: &str,
     url: &str,
     reference: &str,
-    entry: &Value,
+    version: &str,
 ) -> bool {
     let Some(snapshot_key) = tarball_snapshot_key(name, url, reference) else {
         return false;
@@ -163,9 +189,7 @@ pub(crate) fn tarball_matches(
         package["resolution"]["tarball"]
             .as_str()
             .is_some_and(|tarball| tarball_url_len(tarball, url) == Some(tarball.len()))
-            && package["version"]
-                .as_str()
-                .is_some_and(|v| entry["version"] == v)
+            && package["version"].as_str() == Some(version)
     };
     let packages = &document["packages"];
     packages

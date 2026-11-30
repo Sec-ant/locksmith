@@ -56,6 +56,19 @@ impl Repo {
     fn write(&self, path: &str, value: &str) {
         write_input(self.0.path(), path, value);
     }
+    #[cfg(unix)]
+    fn stage_blob(&self, mode: &str, path: &[u8], data: &[u8]) {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        fs::write(self.0.path().join("content"), data).unwrap();
+        let id = self.git(&["hash-object", "-w", "content"]);
+        let result = Command::new("git")
+            .current_dir(self.0.path())
+            .args(["update-index", "--add", "--cacheinfo", mode, id.trim()])
+            .arg(OsStr::from_bytes(path))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", report(&result));
+    }
     fn commit(&self, name: &str) {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-m", name]);
@@ -2439,6 +2452,14 @@ fn validate_follows_workspace_directory_links_and_preserves_importer_paths() {
         }
         write_input(&root, "pnpm-lock.yaml", &lock);
         check_workspace(&root, status, (manager, member, spec));
+        if manager == "12.15.0" && spec == "workspace:^1" {
+            let allowed = Command::new(CLI)
+                .current_dir(&root)
+                .args(["--workspace-root", "..", "validate", "--workspace"])
+                .output()
+                .unwrap();
+            assert!(allowed.status.success(), "{}", report(&allowed));
+        }
     }
     write_input(
         &root,
@@ -2721,7 +2742,18 @@ fn validate_discovers_only_the_members_selected_by_the_pnpm_version_and_globs() 
             project
         };
         write_input(&root, "pnpm-lock.yaml", lock);
-        check_workspace(&root, code, (version, yaml));
+        if yaml.contains("../") {
+            let out = check_workspace(&root, 2, (version, yaml));
+            assert!(report(&out).contains("workspace glob escapes the root"));
+            let allowed = Command::new(CLI)
+                .current_dir(&root)
+                .args(["--workspace-root", "..", "validate", "--workspace"])
+                .output()
+                .unwrap();
+            assert_eq!(allowed.status.code(), Some(code), "{}", report(&allowed));
+        } else {
+            check_workspace(&root, code, (version, yaml));
+        }
     }
 }
 
@@ -3470,6 +3502,50 @@ fn inspection_reads_versions_only_from_manifests_inside_the_selected_workspace()
 
 #[cfg(unix)]
 #[test]
+fn committed_directory_links_preserve_aliases_and_stop_at_physical_ancestors() {
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new();
+    repo.write("pnpm-workspace.yaml", "packages: ['apps/**']\n");
+    repo.write("one/package.json", "{}");
+    repo.write("two/package.json", "{}");
+    symlink("../two", repo.0.path().join("one/to-two")).unwrap();
+    symlink("../one", repo.0.path().join("two/to-one")).unwrap();
+    for alias in ["a", "b"] {
+        symlink("../one", repo.0.path().join("apps").join(alias)).unwrap();
+    }
+    repo.git(&["add", "."]);
+    // Store raw paths in the index even on filesystems that cannot check them out.
+    repo.stage_blob("120000", b"apps/raw", b"../raw-\xff");
+    repo.stage_blob("100644", b"raw-\xff/package.json", br#"{"name":"raw"}"#);
+    repo.git(&["commit", "-m", "aliases, a directory cycle and a raw path"]);
+    let mut cmd = Command::new(CLI);
+    cmd.current_dir(repo.0.path()).args(["repair", "HEAD"]);
+    let out = output_with_timeout(&mut cmd);
+    assert!(out.status.success(), "{}", report(&out));
+    let doc = graph(&out.stdout);
+    let ids: Vec<_> = doc["importers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected = std::collections::BTreeSet::from([
+        ".",
+        "apps/web",
+        "apps/a",
+        "apps/b",
+        "apps/a/to-two",
+        "apps/b/to-two",
+        "apps/raw",
+    ]);
+    assert_eq!(
+        ids.into_iter().collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn repair_reads_the_committed_target_of_a_workspace_directory_link() {
     let r = Repo::new();
     r.write(
@@ -3515,19 +3591,8 @@ fn only_non_utf8_conflicts_reached_through_a_manifest_link_block_the_driver() {
         let r = Repo::new();
         // Construct the raw tree entries in Git's index. Some filesystems cannot
         // check out the target filename even though Git can merge its revisions.
-        let stage = |mode: &str, path: &[u8], data: &[u8]| {
-            fs::write(r.0.path().join("content"), data).unwrap();
-            let id = r.git(&["hash-object", "-w", "content"]);
-            let result = Command::new("git")
-                .current_dir(r.0.path())
-                .args(["update-index", "--add", "--cacheinfo", mode, id.trim()])
-                .arg(OsStr::from_bytes(path))
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{}", report(&result));
-        };
         let target = b"tool-\xff.json";
-        stage(
+        r.stage_blob(
             "120000",
             b"apps/tool/package.json",
             if linked {
@@ -3548,7 +3613,7 @@ fn only_non_utf8_conflicts_reached_through_a_manifest_link_block_the_driver() {
                     .unwrap();
                 assert!(out.status.success(), "{}", report(&out));
             } else {
-                stage(
+                r.stage_blob(
                     "100644",
                     target,
                     json!({"name":side}).to_string().as_bytes(),
@@ -4967,7 +5032,7 @@ fn workspace_root_supports_cross_directory_subspace_layouts_and_enforces_boundar
         CLI,
         &[
             "--workspace-root",
-            ".",
+            "../../..",
             "-C",
             "common/temp/subspace-a",
             "repair",
@@ -4981,7 +5046,7 @@ fn workspace_root_supports_cross_directory_subspace_layouts_and_enforces_boundar
         CLI,
         &[
             "--workspace-root",
-            ".",
+            "../../..",
             "-C",
             "common/temp/subspace-a",
             "converge",
@@ -5147,6 +5212,35 @@ export function message() { return readFileSync(join(import.meta.dirname, 'polic
     );
     let file_only = repo.cmd(CLI, &["validate", "pnpm-lock.yaml"]);
     assert!(file_only.status.success(), "{}", report(&file_only));
+}
+
+#[test]
+fn final_only_hook_checks_the_merged_lock_without_publication_witnesses() {
+    for reject in [false, true] {
+        let repo = Repo::new();
+        let hook = if reject {
+            "exports.hooks={afterAllResolved(){throw Error('final policy rejected merge')}}"
+        } else {
+            "exports.hooks={afterAllResolved(lock){return lock}}"
+        };
+        let digest = sha256_hook(hook);
+        repo.write(".pnpmfile.cjs", hook);
+        record_hook_checksum(&repo, &digest);
+        repo.commit("final lock policy");
+        repo.git(&["branch", "-f", "topic", "HEAD"]);
+        repo.branches(|r, _| record_hook_checksum(r, &digest));
+        let merged = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+        assert_eq!(merged.status.success(), !reject, "{}", report(&merged));
+        if reject {
+            assert!(
+                report(&merged).contains("final policy rejected merge"),
+                "{}",
+                report(&merged)
+            );
+        } else {
+            assert_both(graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes()));
+        }
+    }
 }
 
 #[test]
@@ -5799,7 +5893,7 @@ fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
                 CLI,
                 &[
                     "--workspace-root",
-                    ".",
+                    "../..",
                     "-C",
                     "level/work",
                     args[0],
@@ -5960,7 +6054,7 @@ snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
         CLI,
         &[
             "--workspace-root",
-            ".",
+            "..",
             "-C",
             "sub",
             "repair",
@@ -6135,6 +6229,30 @@ fn git_and_disk_hooks_resolve_indexes_and_internal_links() {
 }
 
 #[test]
+fn omitted_repair_reference_uses_git_even_with_a_file_named_head() {
+    let repo = Repo::new();
+    let lock = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let member = repo.git(&["show", "HEAD:apps/web/package.json"]);
+    repo.write(
+        "ctx.json",
+        &json!({"manifests":{".":{},"apps/web":serde_json::from_str::<Value>(&member).unwrap()}})
+            .to_string(),
+    );
+    repo.write("HEAD", "invalid lockfile");
+    let out = repo.cmd(CLI, &["repair", "--context", "ctx.json"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout), graph(lock.as_bytes()));
+    for path in ["HEAD", "./HEAD"] {
+        let out = repo.cmd(CLI, &["repair", path, "--context", "ctx.json"]);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{}",
+            report(&out)
+        );
+    }
+}
+
+#[test]
 fn rootless_context_must_explicitly_allow_removing_the_root_importer() {
     let repo = Repo::new();
     repo.write(
@@ -6153,7 +6271,9 @@ fn rootless_context_must_explicitly_allow_removing_the_root_importer() {
             assert_eq!(graph(&out.stdout)["importers"], json!({"apps/web":{}}));
         } else {
             assert!(
-                out.stdout.is_empty() && report(&out).contains("missing root package manifest"),
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && report(&out).contains("missing root package manifest"),
                 "{}",
                 report(&out)
             );
@@ -6225,7 +6345,7 @@ fn tinyglobby_does_not_fold_a_character_class_that_spells_the_directory_name() {
     for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
         let result = repo.cmd(
             CLI,
-            &["--workspace-root", ".", "-C", "work[ab]", args[0], args[1]],
+            &["--workspace-root", "..", "-C", "work[ab]", args[0], args[1]],
         );
         assert!(result.status.success(), "{}", report(&result));
         if args[0] == "repair" {

@@ -275,10 +275,6 @@ impl Hooks {
         self.0.as_ref().is_some_and(|s| s.after)
     }
 
-    pub fn can_change_graph(&self) -> bool {
-        self.0.as_ref().is_some_and(|s| s.read || s.after || s.pre)
-    }
-
     pub fn manifest(&self, raw: Value) -> Result<Value> {
         let raw = self.extend(raw)?;
         match &self.0 {

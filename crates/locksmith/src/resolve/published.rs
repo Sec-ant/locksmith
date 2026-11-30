@@ -627,12 +627,18 @@ impl WorkspaceConfig {
         let changed_packages: IndexMap<&str, _> = packages
             .into_iter()
             .flatten()
-            .filter(|(key, record)| installed["packages"].get(*key) != Some(*record))
+            .filter(|(key, record)| {
+                !installed["packages"]
+                    .get(*key)
+                    .is_some_and(|p| graph::same_package(p, record))
+            })
             .map(|(key, record)| (key.as_str(), record))
             .collect();
         for (key, record) in graph::section(doc, "snapshots").into_iter().flatten() {
             let release = pin::package_key(key);
-            let installed_instance = installed["snapshots"].get(key) == Some(record);
+            let installed_instance = installed["snapshots"]
+                .get(key)
+                .is_some_and(|s| graph::same_snapshot(s, record));
             if installed_instance
                 && !changed_packages.contains_key(release)
                 && packages.is_some_and(|p| p.contains_key(release))
@@ -728,7 +734,7 @@ fn verify_hook_record(
     let raw = &publication.manifest;
     let declarations = published_declarations(raw, key, rules, config, &mut BTreeSet::new())?;
     let recorded = &doc["packages"][key]["resolution"];
-    let mut resolution = json!({"integrity":publication.resolution["integrity"]});
+    let mut resolution = publication.resolution.clone();
     if let Some(url) = recorded.get("tarball") {
         if Some(url) != raw["dist"].get("tarball") {
             return Err(unresolved());
@@ -737,12 +743,12 @@ fn verify_hook_record(
     }
     if !declarations.peers.is_empty()
         || !resolution["integrity"].is_string()
-        || doc["packages"].get(key) != Some(&package_record(raw, &resolution))
+        || !graph::same_package(&doc["packages"][key], &package_record(raw, &resolution))
     {
         return Err(unresolved());
     }
     for &instance in snapshots {
-        verify_hook_edges(doc, instance, &declarations, config)?;
+        verify_hook_edges(doc, instance, &declarations, config, registry)?;
     }
     Ok(())
 }
@@ -752,6 +758,7 @@ fn verify_hook_edges(
     key: &str,
     declarations: &PublishedDeclarations,
     config: &WorkspaceConfig,
+    registry: &RegistryMetadata,
 ) -> Result<(), LockfileError> {
     let unresolved = || unwitnessed_record("snapshots", key);
     let record = doc["snapshots"][key].as_object().ok_or_else(unresolved)?;
@@ -769,14 +776,29 @@ fn verify_hook_edges(
             count += edges.as_object().ok_or_else(unresolved)?.len();
         }
     }
-    if count != declarations.ordinary.len()
-        || !declarations.ordinary.iter().all(|(name, (group, spec))| {
-            doc["snapshots"][key][*group][name]
-                .as_str()
-                .is_some_and(|p| accepts_pin(name, spec, p, doc, Some(config)))
-        })
-    {
+    if count != declarations.ordinary.len() {
         return Err(unresolved());
+    }
+    for (name, (group, spec)) in &declarations.ordinary {
+        let locked = doc["snapshots"][key][*group][name]
+            .as_str()
+            .ok_or_else(unresolved)?;
+        if accepts_pin(name, spec, locked, doc, Some(config)) {
+            continue;
+        }
+        let (target, selector) = config.registry_request(name, spec);
+        if !pin::is_dist_tag(selector) || selector.parse::<node_semver::Range>().is_ok() {
+            return Err(unresolved());
+        }
+        let version = pin::version_from_pin(name, target, pin::package_key(locked))
+            .filter(|v| v.parse::<node_semver::Version>().is_ok())
+            .ok_or_else(unresolved)?;
+        let selected = registry
+            .selected(target, selector)
+            .ok_or_else(|| request(unresolved(), RegistryRequest::version(target, selector)))?;
+        if selected.rsplit_once('@') != Some((target, version)) {
+            return Err(unresolved());
+        }
     }
     Ok(())
 }

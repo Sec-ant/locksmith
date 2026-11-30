@@ -24,7 +24,7 @@ fn catalog_name(spec: &str) -> Option<&str> {
 }
 
 fn catalog_pin_fits(
-    links: &graph::LinkedProjects<'_>,
+    (document, links): (&Value, &graph::LinkedProjects<'_>),
     importer: &str,
     name: &str,
     spec: &str,
@@ -39,7 +39,7 @@ fn catalog_pin_fits(
                 graph::linked_importer(importer, path) == graph::linked_importer(from, declared)
             })
     } else {
-        catalog::consumer_fits(name, spec, pin, entry, Some(config))
+        catalog::consumer_fits(document, name, spec, pin, entry, Some(config))
     }
 }
 
@@ -148,7 +148,7 @@ pub(super) fn catalogs(
                 for (id, group, dep) in users.clone() {
                     if !dep["version"].as_str().is_some_and(|pin| {
                         catalog_pin_fits(
-                            &links[1],
+                            (docs[1], &links[1]),
                             id,
                             name,
                             spec,
@@ -199,7 +199,7 @@ pub(super) fn catalogs(
                             .and_then(|(_, dep)| dep["version"].as_str())
                             .is_some_and(|p| {
                                 catalog_pin_fits(
-                                    &links[0],
+                                    (docs[0], &links[0]),
                                     id,
                                     name,
                                     spec,
@@ -342,7 +342,13 @@ pub(super) fn importer_choices(
                         dep["version"].as_str().is_some_and(|pin| {
                             if catalog.is_some() && pin.starts_with("link:") {
                                 return catalog_pin_fits(
-                                    links, id, name, effective, pin, entry, configs[1],
+                                    (doc, links),
+                                    id,
+                                    name,
+                                    effective,
+                                    pin,
+                                    entry,
+                                    configs[1],
                                 );
                             }
                             catalog::accepts_pin(name, effective, pin, doc, Some(configs[1]))
@@ -359,7 +365,15 @@ pub(super) fn importer_choices(
                     }
                     let fits_catalog = entry.is_none()
                         || left["version"].as_str().is_some_and(|p| {
-                            catalog_pin_fits(&base_links, id, name, effective, p, entry, configs[1])
+                            catalog_pin_fits(
+                                (docs[0], &base_links),
+                                id,
+                                name,
+                                effective,
+                                p,
+                                entry,
+                                configs[1],
+                            )
                         });
                     if accepts(left, docs[0], &base_links) && fits_catalog {
                         RootChoice::Baseline

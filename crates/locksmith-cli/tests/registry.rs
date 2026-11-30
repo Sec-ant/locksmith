@@ -475,18 +475,27 @@ fn a_published_alias_can_supply_its_parents_auto_installed_peer() {
 
 #[test]
 fn convergence_recovers_an_original_range_only_when_it_can_reuse_a_baseline_pin() {
-    check_convergence_range(false);
-    check_convergence_range(true);
+    check_convergence_range(None, false);
+    check_convergence_range(
+        Some("exports.hooks={afterAllResolved(lock){return lock}}"),
+        false,
+    );
+    check_convergence_range(
+        Some(
+            "exports.hooks={readPackage(p){if(p.name==='parent' && p.version==='2.0.0') p.dependencies.child='^1'; if(p.name==='child' && process.env.NODE_ENV==='changed') p.dependencies.extra='1.0.0'; return p}}",
+        ),
+        true,
+    );
 }
 
-fn check_convergence_range(active: bool) {
+fn check_convergence_range(hook: Option<&str>, reads_packages: bool) {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let registry = Registry::serve(BTreeMap::from([
         ("child", json!({"name":"child","versions":{"1.0.0":{}}})),
         (
             "parent",
-            json!({"name":"parent","versions":{"2.0.0":{"dependencies":{"child":if active {"1.1.0"} else {"^1"}}},"3.0.0":{"dependencies":{"child":"1.1.0"}}}}),
+            json!({"name":"parent","versions":{"2.0.0":{"dependencies":{"child":if reads_packages {"1.1.0"} else {"^1"}}},"3.0.0":{"dependencies":{"child":"1.1.0"}}}}),
         ),
     ]));
     fs::write(
@@ -494,13 +503,16 @@ fn check_convergence_range(active: bool) {
         format!("registry={}/local/\n", registry.base),
     )
     .unwrap();
-    let hook = "exports.hooks={readPackage(p){if(p.name==='parent' && p.version==='2.0.0') p.dependencies.child='^1'; if(p.name==='child' && process.env.NODE_ENV==='changed') p.dependencies.extra='1.0.0'; return p}}";
-    if active {
+    if let Some(hook) = hook {
         fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
     }
     let graph = |parent: &str, child: &str| {
         let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":parent,"version":parent}}}},"packages":{format!("parent@{parent}"):{"resolution":{"integrity":INTEGRITY}},format!("child@{child}"):{"resolution":{"integrity":INTEGRITY}}},"snapshots":{format!("parent@{parent}"):{"dependencies":{"child":child}},format!("child@{child}"): {}}});
-        if active {
+        for (name, version) in [("parent", parent), ("child", child)] {
+            doc["packages"][format!("{name}@{version}")]["resolution"]["tarball"] =
+                json!(format!("{}/artifacts/{name}-{version}.tgz", registry.base));
+        }
+        if let Some(hook) = hook {
             use base64::Engine;
             use sha2::{Digest, Sha256};
             doc["pnpmfileChecksum"] = json!(format!(
@@ -513,7 +525,7 @@ fn check_convergence_range(active: bool) {
     write(
         root,
         "package.json",
-        &json!({"dependencies":{"parent":"1.0.0"}}),
+        &json!({"packageManager":"pnpm@10.33.2","dependencies":{"parent":"1.0.0"}}),
     );
     write(root, "pnpm-lock.yaml", &graph("1.0.0", "1.0.0"));
     for args in [
@@ -534,7 +546,7 @@ fn check_convergence_range(active: bool) {
     write(
         root,
         "package.json",
-        &json!({"dependencies":{"parent":"2.0.0"}}),
+        &json!({"packageManager":"pnpm@10.33.2","dependencies":{"parent":"2.0.0"}}),
     );
     write(root, "pnpm-lock.yaml", &graph("2.0.0", "1.1.0"));
     let local = output(run(root, CLI, &["converge", "HEAD"]));
@@ -549,7 +561,7 @@ fn check_convergence_range(active: bool) {
     );
     assert!(online["snapshots"].get("child@1.1.0").is_none());
     assert!(!root.join("node_modules").exists());
-    if active {
+    if reads_packages {
         let denied = command(root, CLI)
             .args(["converge", "HEAD", "--allow-network"])
             .env("NODE_ENV", "changed")
@@ -565,7 +577,7 @@ fn check_convergence_range(active: bool) {
         write(
             root,
             "package.json",
-            &json!({"dependencies":{"parent":release}}),
+            &json!({"packageManager":"pnpm@10.33.2","dependencies":{"parent":release}}),
         );
         write(root, "pnpm-lock.yaml", &graph(release, "1.1.0"));
         let result = run(root, CLI, &["converge", "HEAD", "--allow-network"]);
@@ -580,10 +592,19 @@ fn check_convergence_range(active: bool) {
         );
     }
     let requests = registry.finish();
-    assert_eq!(requests.len(), if active { 6 } else { 3 });
+    assert!(requests.iter().all(|r| r.accept.as_deref()
+        == Some(if reads_packages {
+            "application/json"
+        } else {
+            "application/vnd.npm.install-v1+json, application/json"
+        })));
+    assert_eq!(requests.len(), if reads_packages { 6 } else { 3 });
     assert!(requests.iter().all(|request| request.auth.is_none()
-        && (request.path == "/local/parent" || active && request.path == "/local/child")));
-    assert_eq!(requests.iter().any(|r| r.path == "/local/child"), active);
+        && (request.path == "/local/parent" || reads_packages && request.path == "/local/child")));
+    assert_eq!(
+        requests.iter().any(|r| r.path == "/local/child"),
+        reads_packages
+    );
 }
 
 #[test]

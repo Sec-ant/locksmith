@@ -87,10 +87,15 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
             )
         }
         Command::Repair(args) => {
-            let standalone = args.context.is_some() && Path::new(&args.reference).is_file();
+            let standalone = args.context.is_some()
+                && args
+                    .reference
+                    .as_ref()
+                    .is_some_and(|path| Path::new(path).is_file());
+            let reference = args.reference.as_deref().unwrap_or("HEAD");
             let (original, result, pnpm_major) = match &args.context {
                 Some(context) => repair::from_file(
-                    &args.reference,
+                    reference,
                     standalone,
                     context,
                     args.allow_network,
@@ -99,7 +104,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                     ui,
                 )?,
                 None => repair::run(
-                    &args.reference,
+                    reference,
                     args.allow_network,
                     args.no_orphans,
                     workspace_root,
@@ -112,23 +117,23 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
             })?;
             let (old_label, target, check_msg, repair_ref) = if standalone {
                 (
-                    args.reference.clone(),
-                    Path::new(&args.reference),
+                    reference.to_owned(),
+                    Path::new(reference),
                     format!(
                         "{} needs repair (re-run with --diff to inspect, then write the repaired lockfile)",
-                        args.reference
+                        reference
                     ),
                     None,
                 )
             } else {
                 (
-                    format!("{}:pnpm-lock.yaml", args.reference),
+                    format!("{reference}:pnpm-lock.yaml"),
                     Path::new("pnpm-lock.yaml"),
                     format!(
                         "{}:pnpm-lock.yaml needs repair (re-run with --diff to inspect, then write and commit the repaired lockfile)",
-                        args.reference
+                        reference
                     ),
-                    Some(args.reference.as_str()),
+                    Some(reference),
                 )
             };
             emit_transformed(

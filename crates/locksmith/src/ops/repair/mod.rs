@@ -262,7 +262,14 @@ impl RepairInput {
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
         )?;
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
-        let mut result = importers::repair(doc, &metadata, &mut evidence, effective_manifests)?;
+        let mut tarball_pins = Vec::new();
+        let mut result = importers::repair(
+            doc,
+            &metadata,
+            &mut evidence,
+            effective_manifests,
+            &mut tarball_pins,
+        )?;
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         loop {
@@ -303,6 +310,29 @@ impl RepairInput {
                 return Err(missing(
                     &["snapshots"],
                     "repair did not reach a stable dependency graph",
+                ));
+            }
+        }
+        // A parent may supply a missing package record. Check the catalog URL and
+        // manifest version against the record actually present in the repaired graph.
+        for (id, group, name) in tarball_pins {
+            let edge = &result["importers"][&id][&group][&name];
+            if !edge["specifier"]
+                .as_str()
+                .zip(edge["version"].as_str())
+                .is_some_and(|(spec, version)| {
+                    crate::model::catalog::accepts_pin(
+                        &name,
+                        spec,
+                        version,
+                        &result,
+                        Some(context.configuration),
+                    )
+                })
+            {
+                return Err(missing(
+                    &["importers", &id, &group, &name],
+                    "locked tarball does not match the catalog URL and version",
                 ));
             }
         }

@@ -90,7 +90,7 @@ fn restorations<'a>(
             let release = pin::package_key(key);
             if !root
                 && (!base["packages"][release]["resolution"]["integrity"].is_string()
-                    || !assembly::same_package(
+                    || !graph::same_package(
                         &base["packages"][release],
                         &donor["packages"][release],
                     )
@@ -132,7 +132,7 @@ fn restorations<'a>(
                     let pkg = pin::package_key(old_key);
                     if donor["packages"]
                         .get(pkg)
-                        .is_some_and(|p| !assembly::same_package(p, &base["packages"][pkg]))
+                        .is_some_and(|p| !graph::same_package(p, &base["packages"][pkg]))
                     {
                         continue;
                     }
@@ -335,7 +335,7 @@ fn incompatible_subgraphs(
             || patch::hash_in_key(key).is_some()
             || donor["packages"]
                 .get(release)
-                .is_some_and(|p| !assembly::same_package(p, package))
+                .is_some_and(|p| !graph::same_package(p, package))
             || donor["snapshots"].get(key).is_some_and(|s| s != body)
             || super::projection::edges(body).any(|(_, name, p)| {
                 changed.contains(name.as_str())

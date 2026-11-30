@@ -1100,31 +1100,55 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
             "snapshots": {
                 &snap_key: {}
             }
-        })
-        .to_string();
+        });
         let cfg = WorkspaceConfig::from_pnpm(&json!({"catalog": {"tool": url}})).unwrap();
-        let tarball_out = repair(
-            &tarball_lock,
-            &RepairContext {
-                manifests: &BTreeMap::from([(
-                    ".".into(),
-                    json!({"dependencies": {"tool": "catalog:"}}),
-                )]),
-                configuration: &cfg,
-                patches: &BTreeMap::new(),
-                parents: &[],
-                registry: None,
-                no_orphans: false,
-            },
-        )
-        .unwrap();
+        let context = RepairContext {
+            manifests: &BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies": {"tool": "catalog:"}}),
+            )]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let tarball_out = repair(&tarball_lock.to_string(), &context).unwrap();
         assert_eq!(
             tarball_out
                 .to_yaml(locksmith::FormatOptions::default())
                 .unwrap(),
-            tarball_lock,
+            tarball_lock.to_string(),
             "{url}"
         );
+        let mut missing_package = tarball_lock.clone();
+        missing_package["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove(pkg_key);
+        let recovered = repair(
+            &missing_package.to_string(),
+            &RepairContext {
+                parents: &[(&tarball_out, &cfg)],
+                ..context
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.project().unwrap(), &tarball_lock);
+        for (field, wrong) in [
+            ("version", json!("2.0.0")),
+            (
+                "resolution",
+                json!({"tarball":"https://other.example/tool.tgz"}),
+            ),
+        ] {
+            let mut stale = tarball_lock.clone();
+            stale["packages"][pkg_key][field] = wrong;
+            assert!(
+                repair(&stale.to_string(), &context).is_err(),
+                "{field}: {url}"
+            );
+        }
     }
 }
 

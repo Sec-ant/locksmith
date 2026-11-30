@@ -798,6 +798,12 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
     }
     let installed = parse(&doc);
     doc["packages"]["wrapper@1.0.0"]["deprecated"] = json!("old");
+    doc["snapshots"]["wrapper@1.0.0(host@2.0.0)"]["optional"] = json!(true);
+    let same = parse(&doc);
+    config
+        .verify_converged_publications(&same, &same, &installed, None)
+        .unwrap();
+    doc["packages"]["wrapper@1.0.0"]["engines"] = json!({"node":">=18"});
     let result = parse(&doc);
     let request = RegistryRequest::Manifest {
         name: "wrapper".into(),
@@ -812,7 +818,7 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
     registry
         .insert(
             &request,
-            json!({"name":"wrapper","version":"1.0.0","deprecated":"old",
+            json!({"name":"wrapper","version":"1.0.0","engines":{"node":">=18"},
         "dependencies":{"consumer":"^1"},"dist":{"integrity":integrity,
         "tarball":"https://example.org/wrapper/-/wrapper-1.0.0.tgz"}}),
             "https://example.org/",
@@ -830,7 +836,7 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
     doc["packages"]["wrapper@1.0.0"]
         .as_object_mut()
         .unwrap()
-        .remove("deprecated");
+        .remove("engines");
     let errors = config
         .verify_converged_publications(&stale, &stale, &parse(&doc), Some(&registry))
         .unwrap_err();
@@ -838,4 +844,53 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
         errors.as_slice(),
         [LockfileError::ResolutionRequired { request: None, .. }]
     ));
+}
+
+#[test]
+fn publication_evidence_checks_tarball_locations_and_tag_selections() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"active"})).unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let base = "https://registry.example";
+    let empty = Lockfile::parse(r#"{"lockfileVersion":"9.0","importers":{".":{}}}"#).unwrap();
+    let parent_req = RegistryRequest::Manifest {
+        name: "parent".into(),
+        version: "1.0.0".into(),
+    };
+    let tag_req = RegistryRequest::Version {
+        name: "actual".into(),
+        selector: "next".into(),
+    };
+    for custom in [false, true] {
+        let url = if custom {
+            "https://cdn.example/artifact.tgz"
+        } else {
+            "https://registry.example/parent/-/parent-1.0.0.tgz"
+        };
+        let mut registry = RegistryMetadata::for_pnpmfile();
+        registry.insert(&parent_req,json!({"name":"parent","version":"1.0.0","dependencies":{"alias":"npm:actual@next"},"dist":{"integrity":integrity,"tarball":url}}),base,false).unwrap();
+        let verify = |registry: &RegistryMetadata, reference: &str, recorded: Option<&str>| {
+            let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":"1","version":"1.0.0"}}}},
+                "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}}},
+                "snapshots":{"parent@1.0.0":{"dependencies":{"alias":reference}}}});
+            if let Some(tarball) = recorded {
+                doc["packages"]["parent@1.0.0"]["resolution"]["tarball"] = json!(tarball);
+            }
+            let lock = Lockfile::parse(&doc.to_string()).unwrap();
+            config.verify_converged_publications(&lock, &empty, &empty, Some(registry))
+        };
+        let missing = verify(&registry, "actual@2.0.0", Some(url)).unwrap_err();
+        assert!(
+            matches!(missing.as_slice(),[LockfileError::ResolutionRequired{request:Some(r),..}] if **r==tag_req)
+        );
+        registry.insert(&tag_req,json!({"name":"actual","version":"2.0.0","dist":{"integrity":integrity,"tarball":"https://registry.example/actual/-/actual-2.0.0.tgz"}}),base,false).unwrap();
+        verify(&registry, "actual@2.0.0", Some(url)).unwrap();
+        assert_eq!(verify(&registry, "actual@2.0.0", None).is_ok(), !custom);
+        for (pin, recorded) in [
+            ("wrong@2.0.0", url),
+            ("actual@1.0.0", url),
+            ("actual@2.0.0", "https://wrong.example/file"),
+        ] {
+            assert!(verify(&registry, pin, Some(recorded)).is_err());
+        }
+    }
 }
