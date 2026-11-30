@@ -1206,6 +1206,46 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
     )
     .unwrap();
     let reversed = checksum_config(json!(["second.cjs", "first.cjs"]));
+    let disabled = |path| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"ignorePnpmfile":true,"pnpmfile":path,"pnpmfileChecksum":hook_checksum}),
+            &"10.34.9".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let disabled_old = disabled("hooks/old/pnpmfile.cjs");
+    let disabled_new = disabled("hooks/new/pnpmfile.cjs");
+    let mut disabled_doc: serde_json::Value = serde_json::from_str(&current).unwrap();
+    disabled_doc
+        .as_object_mut()
+        .unwrap()
+        .remove("pnpmfileChecksum");
+    let mut disabled_parent = parent_lock.project().unwrap().clone();
+    disabled_parent
+        .as_object_mut()
+        .unwrap()
+        .remove("pnpmfileChecksum");
+    let disabled_lock = Lockfile::parse(&disabled_parent.to_string()).unwrap();
+    let patches = BTreeMap::new();
+    let disabled_context = RepairContext {
+        manifests: &manifests,
+        configuration: &disabled_new,
+        patches: &patches,
+        parents: &[(&disabled_lock, &disabled_old)],
+        registry: None,
+        no_orphans: false,
+    };
+    assert!(repair(&disabled_doc.to_string(), &disabled_context).is_ok());
+    assert!(
+        repair(
+            &disabled_doc.to_string(),
+            &RepairContext {
+                parents: &[(&parent_lock, &old_checksum_cfg)],
+                ..disabled_context
+            }
+        )
+        .is_err()
+    );
     for (parent, target, reusable) in [
         (&old_cfg, &new_script_cfg, false),
         (&old_cfg, &new_checksum_cfg, false),
@@ -1213,7 +1253,10 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
         (&ordered, &reversed, false),
         (&ordered, &unspecified, false),
         (&unspecified, &ordered, false),
-        (&old_checksum_cfg, &unspecified, true),
+        (&old_checksum_cfg, &unspecified, false),
+        (&unspecified, &old_checksum_cfg, false),
+        (&unspecified, &unspecified, false),
+        (&old_checksum_cfg, &old_checksum_cfg, true),
         (&ordered, &ordered, true),
     ] {
         let result = repair(

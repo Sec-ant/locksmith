@@ -47,7 +47,8 @@ pub fn run(
         } else {
             working_file(p)
         }
-    })?;
+    })?
+    .require_workspace()?;
     let base_hooks =
         crate::hooks::Hooks::git(&mut project, tree, prefix, max_depth, &blobs.conflicts)?;
     let work_hooks =
@@ -201,9 +202,7 @@ pub fn run(
             )
             .map_err(|e| vec![e])?;
             if work_hooks.can_change_graph() {
-                config
-                    .verify_converged_publications(&result, &candidate, registry)
-                    .map_err(|e| vec![e])?;
+                config.verify_converged_publications(&result, &baseline, &candidate, registry)?;
             }
             Ok(result)
         },

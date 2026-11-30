@@ -222,6 +222,22 @@ impl RepairInput {
         context: &RepairContext<'_>,
         effective_manifests: bool,
     ) -> Result<Lockfile, LockfileError> {
+        // A digest-only effective context can repair the current lock, but cannot
+        // establish where either revision resolved a pnpmfile's relative imports.
+        let resolution = &context.configuration.resolution;
+        let context = &RepairContext {
+            parents: if resolution
+                .pnpmfile_checksum
+                .as_ref()
+                .is_some_and(Value::is_string)
+                && !resolution.parameters.contains_key("pnpmfile")
+            {
+                &[]
+            } else {
+                context.parents
+            },
+            ..*context
+        };
         let lock = &self.lock;
         let doc = lock
             .project()

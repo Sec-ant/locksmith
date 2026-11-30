@@ -4840,6 +4840,40 @@ fn repair_with_context_repairs_importers_for_pnpmfile_workspaces_and_standalone_
         json!({"specifier": "2.0.0", "version": "2.0.0"})
     );
 
+    // A complete effective context needs no readPackage replay when no later hook
+    // consumes its state, even when this revision's raw manifests cannot be read.
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let hook = "exports.hooks={readPackage(){throw Error('raw input unavailable')}}";
+    let digest = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+    );
+    let mut local_lock = lock.clone();
+    local_lock["pnpmfileChecksum"] = json!(digest);
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("pnpm-lock.yaml", &local_lock.to_string());
+    repo.commit("readPackage requires an external workspace input");
+    let mut effective = context.clone();
+    effective["configuration"]["pnpmfileChecksum"] = json!(digest);
+    effective["manifests"]["."]["packageManager"] = json!("pnpm@10.34.9");
+    repo.write("repair-ctx.json", &effective.to_string());
+    let raw = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !raw.status.success()
+            && String::from_utf8_lossy(&raw.stderr).contains("raw input unavailable")
+    );
+    for extra in [vec![], vec!["--allow-network"]] {
+        let mut args = vec!["repair", "HEAD", "--context", "repair-ctx.json"];
+        args.extend(extra);
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(
+            graph(&out.stdout)["importers"],
+            graph(&git_out.stdout)["importers"]
+        );
+    }
+
     // Standalone --write updates the target file path in place.
     let sub_lock = root.join("nested/custom.yaml");
     write_input(root, "nested/custom.yaml", &lock);
@@ -5429,6 +5463,16 @@ fn repair_only_recovers_a_hook_processed_snapshot_from_matching_git_inputs() {
         with_parent["parents"] =
             json!([{"yaml":parent_yaml,"configuration":with_parent["configuration"]}]);
         fs::write(&explicit, with_parent.to_string()).unwrap();
+        let digest_only = dir.path().join("digest.json");
+        with_parent["configuration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pnpmfile");
+        with_parent["parents"][0]["configuration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pnpmfile");
+        fs::write(&digest_only, with_parent.to_string()).unwrap();
         for args in [
             vec!["-C", "ws", "repair", "HEAD"],
             vec![
@@ -5446,6 +5490,14 @@ fn repair_only_recovers_a_hook_processed_snapshot_from_matching_git_inputs() {
                 "HEAD",
                 "--context",
                 explicit.to_str().unwrap(),
+            ],
+            vec![
+                "-C",
+                "ws",
+                "repair",
+                "HEAD",
+                "--context",
+                digest_only.to_str().unwrap(),
             ],
         ] {
             let result = repo.cmd(CLI, &args);

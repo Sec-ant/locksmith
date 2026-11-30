@@ -247,6 +247,11 @@ impl WorkspaceConfig {
             ] {
                 if let Some(additions) = extension.get(field).and_then(Value::as_object) {
                     let mut merged = additions.clone();
+                    // pnpm 12 enumerates extension fields in key order before spreading
+                    // the existing manifest over them. Existing keys keep their values.
+                    if self.pnpm_version.as_ref().is_some_and(|v| v.major() >= 12) {
+                        merged.sort_keys();
+                    }
                     if let Some(current) = result.get(field) {
                         merged.extend(
                             current
@@ -531,34 +536,71 @@ impl WorkspaceConfig {
     /// lock or by original publications processed with the target workspace's pnpmfile.
     ///
     /// # Errors
-    /// Returns a resolution error or a request for missing publication metadata.
+    /// Returns a resolution error, or one missing-manifest request per independent release.
     pub fn verify_converged_publications(
         &self,
         result: &crate::Lockfile,
+        baseline: &crate::Lockfile,
         installed: &crate::Lockfile,
         registry: Option<&RegistryMetadata>,
-    ) -> Result<(), LockfileError> {
-        let (Some(doc), Some(installed)) = (result.project(), installed.project()) else {
-            return Err(missing(&["importers"], "expected a project lockfile"));
+    ) -> Result<(), Vec<LockfileError>> {
+        let (Some(doc), Some(baseline), Some(installed)) =
+            (result.project(), baseline.project(), installed.project())
+        else {
+            return Err(vec![missing(&["importers"], "expected a project lockfile")]);
         };
         if self.has_identity_pnpmfile(installed.get("pnpmfileChecksum")) {
             return Ok(());
         }
-        for section in ["packages", "snapshots"] {
+        let mut closure = None;
+        let mut required = IndexMap::new();
+        // Verifying a snapshot also checks the corresponding package metadata.
+        for section in ["snapshots", "packages"] {
             for (key, record) in graph::section(doc, section).into_iter().flatten() {
                 if installed[section].get(key) == Some(record) {
                     continue;
                 }
-                let data = registry.ok_or_else(|| {
-                    missing(
-                        &[section, key],
-                        "pnpmfile: the installed graph does not witness this record",
-                    )
-                })?;
-                data.verify_hook_record(doc, section, key, self)?;
+                if baseline[section].get(key) == Some(record) {
+                    let reached = closure.get_or_insert_with(|| graph::reachable(doc));
+                    let keys = if section == "snapshots" {
+                        &reached.snapshots
+                    } else {
+                        &reached.packages
+                    };
+                    if !keys.contains(key) {
+                        continue;
+                    }
+                }
+                required.entry(key).or_insert(section);
             }
         }
-        Ok(())
+        if required.is_empty() {
+            return Ok(());
+        }
+        let rules = manifest::Overrides::new(doc, self);
+        let mut requests = Vec::new();
+        for (key, section) in required {
+            let Some(registry) = registry else {
+                return Err(vec![missing(
+                    &[section, key],
+                    "pnpmfile: the installed graph does not witness this record",
+                )]);
+            };
+            match registry.verify_hook_record(doc, section, key, self, &rules) {
+                Ok(()) => {}
+                Err(
+                    e @ LockfileError::ResolutionRequired {
+                        request: Some(_), ..
+                    },
+                ) => requests.push(e),
+                Err(error) => return Err(vec![error]),
+            }
+        }
+        if requests.is_empty() {
+            Ok(())
+        } else {
+            Err(requests)
+        }
     }
 }
 
@@ -569,6 +611,7 @@ impl RegistryMetadata {
         section: &str,
         key: &str,
         config: &WorkspaceConfig,
+        rules: &manifest::Overrides<'_>,
     ) -> Result<(), LockfileError> {
         let unresolved = || {
             missing(
@@ -587,8 +630,7 @@ impl RegistryMetadata {
             }
         })?;
         let raw = &publication.manifest;
-        let rules = manifest::Overrides::new(doc, config);
-        let declarations = published_declarations(raw, key, &rules, config, &mut BTreeSet::new())?;
+        let declarations = published_declarations(raw, key, rules, config, &mut BTreeSet::new())?;
         let recorded = &doc["packages"][key]["resolution"];
         let mut resolution = json!({"integrity":publication.resolution["integrity"]});
         if let Some(url) = recorded.get("tarball") {

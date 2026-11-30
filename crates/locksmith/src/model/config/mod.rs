@@ -348,7 +348,9 @@ impl WorkspaceConfig {
         .into_iter()
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
-        if value["ignorePnpmfile"] != true
+        let hooks_enabled = value["ignorePnpmfile"] != true;
+        let hook_checksum = value.get("pnpmfileChecksum").filter(|_| hooks_enabled);
+        if hooks_enabled
             && let Some(path) = value
                 .get("globalPnpmfile")
                 .filter(|p| p.as_str().is_some_and(|s| !s.is_empty()))
@@ -366,12 +368,12 @@ impl WorkspaceConfig {
                 .filter_map(Value::as_str)
                 .map(normalize_hook_path)
                 .collect(),
-            _ => match value.get("pnpmfileChecksum") {
+            _ => match hook_checksum {
                 Some(Value::Object(map)) => map.keys().map(|k| normalize_hook_path(k)).collect(),
                 _ => Vec::new(),
             },
         };
-        if !hook_paths.is_empty() {
+        if hooks_enabled && !hook_paths.is_empty() {
             // pnpm sorts paths for its checksum but executes hooks in declaration order.
             parameters.insert("pnpmfile".into(), Value::from(hook_paths));
         }
@@ -416,7 +418,7 @@ impl WorkspaceConfig {
                         optional_patterns(value.get("ignoredOptionalDependencies"), true)?;
                     (!patterns.is_empty()).then(|| Value::from(patterns))
                 },
-                pnpmfile_checksum: value.get("pnpmfileChecksum").cloned(),
+                pnpmfile_checksum: hook_checksum.cloned(),
                 parameters,
             },
             catalogs,

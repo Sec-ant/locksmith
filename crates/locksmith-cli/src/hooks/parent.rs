@@ -59,14 +59,7 @@ impl<'a> ParentInputs<'a> {
         {
             return Ok(None);
         }
-        let matches = match target_hook {
-            Value::Object(_) => target_hook == files,
-            // An explicit effective context can carry just the digest. The Git
-            // parent's local source must authenticate against that same digest.
-            Value::String(_) => config.matches_pnpmfile(recorded),
-            _ => false,
-        };
-        if !matches {
+        if target_hook != files {
             return Ok(None);
         }
         let files = files.as_object().expect("source hook files");

@@ -172,15 +172,18 @@ impl<'a> ResolutionCompatibility<'a> {
                 && key.as_str() != "pnpmfile"
                 && (key.as_str() != "linkWorkspacePackages" || *value == "deep")
         };
+        // A one-file checksum covers the content, not its path. Moving the file
+        // can change what its relative imports load.
         let hook_paths_match = match (
             source.parameters.get("pnpmfile"),
             target.parameters.get("pnpmfile"),
         ) {
-            (Some(a), Some(b)) => a == b,
             (Some(paths), None) | (None, Some(paths)) => {
-                paths.as_array().is_some_and(|v| v.len() <= 1)
+                source.pnpmfile_checksum.is_none()
+                    && target.pnpmfile_checksum.is_none()
+                    && paths.as_array().is_some_and(|p| p.len() <= 1)
             }
-            (None, None) => true,
+            (source, target) => source == target,
         };
         let hook_contents_match = match (&source.pnpmfile_checksum, &target.pnpmfile_checksum) {
             (Some(Value::String(_)), Some(Value::Object(_)))

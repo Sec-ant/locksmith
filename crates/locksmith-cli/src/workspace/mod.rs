@@ -164,6 +164,17 @@ impl Project {
         recorded_version: Option<node_semver::Version>,
         max_parent_depth: usize,
     ) -> Result<Self> {
+        Self::read_for_context(blobs, tree, prefix, recorded_version, max_parent_depth)?
+            .require_workspace()
+    }
+
+    pub fn read_for_context(
+        blobs: &mut Blobs,
+        tree: &str,
+        prefix: &str,
+        recorded_version: Option<node_semver::Version>,
+        max_parent_depth: usize,
+    ) -> Result<Self> {
         Self::from_files_with_depth(recorded_version, max_parent_depth, |path, hook| {
             let repo_path = repo_relative(prefix, path, max_parent_depth)?;
             if hook {
@@ -195,10 +206,14 @@ impl Project {
         let mut project =
             Self::from_manifest_with_depth(root, recorded_version, max_parent_depth, read)?;
         project.has_root_manifest = has_root_manifest;
-        if !has_root_manifest && !project.workspace {
+        Ok(project)
+    }
+
+    pub fn require_workspace(self) -> Result<Self> {
+        if !self.has_root_manifest && !self.workspace {
             return Err("missing root package manifest".into());
         }
-        Ok(project)
+        Ok(self)
     }
 
     pub fn from_manifest(

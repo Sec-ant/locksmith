@@ -267,6 +267,14 @@ impl Hooks {
         self.0.is_some()
     }
 
+    pub fn reads_packages(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.read)
+    }
+
+    pub fn checks_lock(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.after)
+    }
+
     pub fn can_change_graph(&self) -> bool {
         self.0.as_ref().is_some_and(|s| s.read || s.after || s.pre)
     }

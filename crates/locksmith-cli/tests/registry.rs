@@ -581,10 +581,9 @@ fn check_convergence_range(active: bool) {
     }
     let requests = registry.finish();
     assert_eq!(requests.len(), if active { 6 } else { 3 });
-    assert!(requests.iter().all(|request| matches!(
-        request.path.as_str(),
-        "/local/parent" | "/local/child"
-    ) && request.auth.is_none()));
+    assert!(requests.iter().all(|request| request.auth.is_none()
+        && (request.path == "/local/parent" || active && request.path == "/local/child")));
+    assert_eq!(requests.iter().any(|r| r.path == "/local/child"), active);
 }
 
 #[test]
@@ -796,14 +795,18 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         ),
         ("child", json!({"name":"child","versions":{"1.0.0":{}}})),
     ]));
-    let hook = r#"exports.hooks = { readPackage(pkg) {
+    let hook = r#"const members = [];
+    exports.hooks = { readPackage(pkg) {
+      if (pkg.name === 'app' || pkg.name === 'member') members.push(pkg.name)
       if (pkg.effective) throw Error('workspace manifest applied twice')
       if (pkg.policy === 'replace') {
+        if (members.join(',') !== 'app,member') throw Error('missing ordered workspace hook calls')
         if (pkg.dependencies.fromExtension !== '1.0.0') throw Error('missing package extension')
         pkg.dependencies = {child: '1.0.0'}
       }
       return pkg
     }, afterAllResolved(lock) {
+      if (members.join(',') !== 'app,member') throw Error('incorrect final workspace hook state')
       if (process.env.NODE_ENV === 'reject-lock') throw Error('publication policy rejects lock')
       return lock
     }}"#;
@@ -817,10 +820,12 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         "package.json",
         &json!({"name":"app","packageManager":"pnpm@10.34.9","dependencies":{"widget":"1.0.0"}}),
     );
+    fs::create_dir(root.join("member")).unwrap();
+    write(root, "member/package.json", &json!({"name":"member"}));
     write(
         root,
         "pnpm-workspace.yaml",
-        &json!({"packages":[],"registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
+        &json!({"packages":["member"],"registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
     );
     write(
         root,
@@ -852,7 +857,8 @@ fn repair_executes_read_package_on_original_registry_declarations() {
     effective["effective"] = json!(true);
     let settings: Value =
         serde_json::from_slice(&fs::read(root.join("pnpm-workspace.yaml")).unwrap()).unwrap();
-    let mut context = json!({"manifests":{".":effective},"configuration":settings});
+    let mut context =
+        json!({"manifests":{".":effective,"member":{"name":"member"}},"configuration":settings});
     context["configuration"]["pnpmfileChecksum"] = json!(checksum);
     write(root, "context.json", &context);
     let from_context = output(run(
@@ -898,6 +904,51 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         ],
     );
     assert!(!stale.status.success() && stale.stdout.is_empty());
+    // A locally complete revision uses the same final lock check before --write.
+    context["configuration"]["pnpmfileChecksum"] = json!(checksum);
+    write(root, "context.json", &context);
+    write(root, "pnpm-lock.yaml", &lock);
+    assert!(
+        run(root, "git", &["add", "pnpm-lock.yaml"])
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            root,
+            "git",
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "complete lock"
+            ]
+        )
+        .status
+        .success()
+    );
+    fs::write(root.join("pnpm-lock.yaml"), "working copy").unwrap();
+    for options in [vec![], vec!["--allow-network"]] {
+        let denied = command(root, CLI)
+            .args(["repair", "HEAD", "--context", "context.json", "--write"])
+            .args(options)
+            .env("NODE_ENV", "reject-lock")
+            .output()
+            .unwrap();
+        assert!(
+            !denied.status.success()
+                && denied.stdout.is_empty()
+                && String::from_utf8_lossy(&denied.stderr)
+                    .contains("publication policy rejects lock")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap(),
+            "working copy"
+        );
+    }
     let requests = registry.finish();
     assert_eq!(
         requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),

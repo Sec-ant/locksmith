@@ -618,3 +618,109 @@ fn published_optional_peer_rebinds_and_alias_full_keys_survive_expansion() {
         "1.0.0(helper@2.0.0)"
     );
 }
+
+#[test]
+fn extension_order_and_precedence_match_the_native_read_package_input() {
+    let settings = json!({"packageExtensions":{
+        "widget":{"dependencies":{"first":"1", "shared":"1", "authored":"3"}},
+        "widget@1":{"dependencies":{"second":"2", "shared":"2"}}
+    }});
+    let raw =
+        json!({"name":"widget","version":"1.0.0","dependencies":{"authored":"0","other":"*"}});
+    for (version, keys) in [
+        (
+            "10.33.0",
+            ["second", "shared", "first", "authored", "other"],
+        ),
+        (
+            "11.28.6",
+            ["second", "shared", "first", "authored", "other"],
+        ),
+        (
+            "12.15.0",
+            ["second", "shared", "authored", "first", "other"],
+        ),
+    ] {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&settings, &version.parse().unwrap()).unwrap();
+        let effective = config.extend_manifest(&raw).unwrap();
+        let deps = &effective["dependencies"];
+        assert!(
+            deps.as_object().unwrap().keys().eq(keys),
+            "{version}: {deps}"
+        );
+        assert_eq!(deps["authored"], "0");
+        assert_eq!(deps["shared"], "1");
+    }
+}
+
+#[test]
+fn convergence_batches_publication_evidence_and_preserves_only_unchanged_orphans() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"effective"})).unwrap();
+    let parse = |doc: &serde_json::Value| Lockfile::parse(&doc.to_string()).unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+    let installed = parse(&doc);
+    for name in ["a", "b"] {
+        doc["packages"][format!("{name}@1.0.0")] = json!({"resolution":{"integrity":integrity}});
+        doc["snapshots"][format!("{name}@1.0.0")] = json!({});
+    }
+    let baseline = parse(&doc);
+    config
+        .verify_converged_publications(&baseline, &baseline, &installed, None)
+        .unwrap();
+
+    let request = |name: &str| RegistryRequest::Manifest {
+        name: name.into(),
+        version: "1.0.0".into(),
+    };
+    let mut registry = RegistryMetadata::for_pnpmfile();
+    let requested = |result: &Lockfile, registry: &RegistryMetadata| {
+        let mut requests: Vec<_> = config
+            .verify_converged_publications(result, &baseline, &installed, Some(registry))
+            .unwrap_err()
+            .into_iter()
+            .map(|e| match e {
+                LockfileError::ResolutionRequired {
+                    request: Some(r), ..
+                } => *r,
+                e => panic!("unexpected error: {e}"),
+            })
+            .collect();
+        requests.sort();
+        requests
+    };
+    let mut changed = doc.clone();
+    changed["packages"]["a@1.0.0"]["deprecated"] = json!("deprecated");
+    changed["snapshots"]["b@1.0.0"]["optional"] = json!(true);
+    changed["packages"]["new@1.0.0"] = json!({"resolution":{"integrity":integrity}});
+    assert_eq!(
+        requested(&parse(&changed), &registry),
+        [request("a"), request("b"), request("new")]
+    );
+    for name in ["a", "b"] {
+        doc["importers"]["."]["dependencies"][name] =
+            json!({"specifier":"1.0.0","version":"1.0.0"});
+    }
+    let reachable = parse(&doc);
+    assert_eq!(
+        requested(&reachable, &registry),
+        [request("a"), request("b")]
+    );
+    for name in ["a", "b"] {
+        registry.insert(&request(name), json!({"name":name,"version":"1.0.0","dist":{
+            "integrity":integrity,"tarball":format!("https://example.org/{name}/-/{name}-1.0.0.tgz")
+        }}), "https://example.org/", false).unwrap();
+    }
+    config
+        .verify_converged_publications(&reachable, &baseline, &installed, Some(&registry))
+        .unwrap();
+    doc["packages"]["b@1.0.0"]["resolution"]["integrity"] = json!("sha512-wrong");
+    let errors = config
+        .verify_converged_publications(&parse(&doc), &baseline, &installed, Some(&registry))
+        .unwrap_err();
+    assert!(matches!(
+        errors.as_slice(),
+        [LockfileError::ResolutionRequired { request: None, .. }]
+    ));
+}
