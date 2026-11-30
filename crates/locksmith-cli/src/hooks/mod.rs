@@ -40,6 +40,35 @@ pub(crate) fn working_source(
 
 const BUDGET: Duration = Duration::from_secs(5);
 
+fn combined_checksum(project: &Project) -> bool {
+    project
+        .pnpm_version
+        .as_ref()
+        .is_none_or(|v| v >= &node_semver::Version::from((10, 13, 0)))
+}
+
+/// pnpm registers the global entry first and excludes it from the local digest.
+pub(crate) fn select_local_checksum(project: &mut Project, cwd: &Path) {
+    if combined_checksum(project)
+        && let Some(global) = project.config["globalPnpmfile"]
+            .as_str()
+            .map(|p| files::module_path(cwd, p))
+        && let Some(sources) = project
+            .config
+            .get_mut("pnpmfileChecksum")
+            .and_then(Value::as_object_mut)
+    {
+        sources.retain(|name, _| files::module_path(cwd, name) != global);
+        if sources.is_empty() {
+            project
+                .config
+                .as_object_mut()
+                .unwrap()
+                .remove("pnpmfileChecksum");
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PublicationError(String);
 
@@ -122,18 +151,17 @@ impl Hooks {
         if project.config.get("pnpmfileChecksum").is_none() && global.is_none() {
             if project.config["ignorePnpmfile"] != true
                 && project.config.get("pnpmfile").is_some()
-                && project
-                    .pnpm_version
-                    .as_ref()
-                    .is_none_or(|v| v >= &node_semver::Version::from((10, 13, 0)))
+                && combined_checksum(project)
                 && !workspace::hook_paths_with_depth(&project.config, depth)?.is_empty()
             {
                 return Err("missing explicitly configured pnpmfile".into());
             }
             return Ok(Self::default());
         }
-        let files = files()?;
+        let mut files = files()?;
         let has_global = global.is_some();
+        let global_path = global.map(|name| files::module_path(&files.cwd, name));
+        let many = combined_checksum(project);
         let version = project.pnpm_version.as_ref().map(ToString::to_string);
         let mut paths = Vec::new();
         for name in global
@@ -141,10 +169,24 @@ impl Hooks {
             .map(str::to_owned)
             .chain(workspace::hook_paths_with_depth(&project.config, depth)?)
         {
-            let path = files.cwd.join(name);
-            let path = files.resolve("", path.to_str().ok_or("non-UTF-8 pnpmfile path")?, false)?;
-            if !paths.contains(&path) {
-                paths.push(path);
+            let path = files::module_path(&files.cwd, &name);
+            // The local declarations are already distinct. Only the global
+            // entry can be repeated here, and it always registers first.
+            let file = if many && !paths.is_empty() && Some(&path) == global_path.as_ref() {
+                &paths[0]
+            } else {
+                paths.push(files.resolve(
+                    "",
+                    path.to_str().ok_or("non-UTF-8 pnpmfile path")?,
+                    false,
+                )?);
+                paths.last().unwrap()
+            };
+            if let Some(source) = project.config["pnpmfileChecksum"]
+                .get(&name)
+                .and_then(Value::as_str)
+            {
+                files.capture(file, source)?;
             }
         }
         let rt = Runtime::new()?;
@@ -156,16 +198,20 @@ impl Hooks {
         rt.set_loader(files.clone(), files.clone());
         let context = Context::full(&rt)?;
         let major = project.pnpm_version.as_ref().map(|v| v.major());
-        let (read, after, pre, configure, exports_hooks) = context.with(|ctx| -> Result<_> {
+        select_local_checksum(project, &files.cwd);
+        let flags = context.with(|ctx| -> Result<_> {
             let run = || -> rquickjs::Result<_> {
                 let cwd = files.cwd.to_string_lossy().into_owned();
                 let reader = files.clone();
                 ctx.globals().set(
                     "__read",
-                    Func::from(move |ctx: Ctx<'_>, name: String| {
-                        reader
-                            .read(&name)
-                            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
+                    Func::from(move |ctx: Ctx<'_>, name: String, module: bool| {
+                        let text = if module {
+                            reader.source(&name)
+                        } else {
+                            reader.read(&name)
+                        };
+                        text.map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
                     }),
                 )?;
                 let stat = files.clone();
@@ -207,6 +253,7 @@ impl Hooks {
                     api.get("pre")?,
                     api.get::<_, bool>("configureActive")?,
                     api.get::<_, bool>("exportsHooks")?,
+                    api.get::<_, bool>("checksum")?,
                 );
                 ctx.globals().set("__locksmithHooks", api)?;
                 Ok(flags)
@@ -215,14 +262,16 @@ impl Hooks {
                 .catch(&ctx)
                 .map_err(|e| format!("pnpmfile: {e}").into())
         })?;
+        let (read, after, pre, configure, exports_hooks, checksum) = flags;
         // A global module may export finders or nothing at all. pnpm only
         // records a hook checksum when at least one hooks object was exported.
-        if has_global && !exports_hooks && project.config.get("pnpmfileChecksum").is_none() {
-            project
-                .config
-                .as_object_mut()
-                .expect("workspace settings")
-                .remove("globalPnpmfile");
+        let settings = project.config.as_object_mut().expect("workspace settings");
+        if !checksum {
+            settings.remove("pnpmfileChecksum");
+        }
+        if !exports_hooks {
+            settings.remove("globalPnpmfile");
+            return Ok(Self::default());
         }
         let mut session = Session {
             context,
@@ -468,4 +517,43 @@ fn environment(ctx: Ctx<'_>, name: String) -> rquickjs::Result<Option<String>> {
         ));
     }
     Ok(value.map(|s| s.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_executes_the_entry_captured_at_project_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, export) in [
+            ("hook.cjs", "exports.hooks="),
+            ("hook.mjs", "export const hooks="),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!("{export}{{readPackage(p){{p.version='1';return p}}}}"),
+            )
+            .unwrap();
+            let mut project = Project::from_manifest(
+                serde_json::json!({"packageManager":"pnpm@10.34.9"}),
+                None,
+                |file, _| {
+                    Ok(match file {
+                        "pnpm-workspace.yaml" => Some(format!("pnpmfile: {name}\n")),
+                        f if f == name => Some(std::fs::read_to_string(&path)?),
+                        _ => None,
+                    })
+                },
+            )
+            .unwrap();
+            std::fs::write(&path, "throw Error('edited after discovery')").unwrap();
+            let session = Hooks::working(&mut project, dir.path(), None, 0).unwrap();
+            assert_eq!(
+                session.manifest(serde_json::json!({})).unwrap()["version"],
+                "1"
+            );
+        }
+    }
 }

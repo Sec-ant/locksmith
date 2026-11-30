@@ -389,7 +389,7 @@ fn resolve_sources(
     prefer_baseline: bool,
     mut additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Lockfile, LockfileError> {
-    if !context.manifests.contains_key(".") {
+    if matches!(bootstrap, Bootstrap::Select(_)) && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
             "the root manifest is required",

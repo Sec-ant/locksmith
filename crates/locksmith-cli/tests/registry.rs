@@ -846,7 +846,7 @@ fn repair_executes_read_package_on_original_registry_declarations() {
     write(
         root,
         "pnpm-workspace.yaml",
-        &json!({"packages":["member"],"registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
+        &json!({"packages":["member"],"pnpmfile":"hooks/../.pnpmfile.cjs","registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
     );
     write(
         root,
@@ -881,6 +881,7 @@ fn repair_executes_read_package_on_original_registry_declarations() {
     let mut context =
         json!({"manifests":{".":effective,"member":{"name":"member"}},"configuration":settings});
     context["configuration"]["pnpmfileChecksum"] = json!(checksum);
+    context["configuration"]["pnpmfile"] = json!(".pnpmfile.cjs");
     write(root, "context.json", &context);
     let from_context = output(run(
         root,

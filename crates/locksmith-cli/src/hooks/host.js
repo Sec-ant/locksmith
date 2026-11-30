@@ -14,9 +14,9 @@
       if (encoding !== 'utf8' && encoding !== 'utf-8') {
         throw Error('pnpmfile readFileSync requires UTF-8 text')
       }
-      return __read(path.resolve(file))
+      return __read(file, false)
     },
-    existsSync: file => __exists(path.resolve(file)),
+    existsSync: file => __exists(file),
   })
   globalThis.__hookFS = fs
   const log = (...args) => __log(args.map(String).join(' '))
@@ -49,9 +49,9 @@
     const module = {exports: {}}
     cache.set(file, module)
     try {
-      const source = __read(file)
+      const source = __read(file, true)
       if (file.endsWith('.json')) {
-        module.exports = JSON.parse(source)
+        module.exports = JSON.parse(source.replace(/^\uFEFF/, ''))
       } else {
         if (!/\.(?:js|cjs)$/.test(file)) throw Error('Unsupported CommonJS module: ' + file)
         const resolve = id => __resolve(file, id)
@@ -70,10 +70,12 @@
   globalThis.__hookCjs = load
   const hooks = []
   let exportsHooks = false
+  let localHooks = false
   for (const file of files) {
     const entry = file.endsWith('.mjs') ? await import(file) : load(file)
     const hookMap = entry?.hooks ?? entry?.default?.hooks
     exportsHooks ||= hookMap != null
+    if (!hasGlobal || hooks.length > 0) localHooks ||= hookMap != null
     const exported = hookMap ?? {}
     if (entry?.resolvers || entry?.fetchers || exported.resolvers || exported.fetchers) throw Error(file + ' requires custom pnpm resolution')
     for (const phase of ['updateConfig', 'preResolution', 'readPackage', 'afterAllResolved']) {
@@ -129,6 +131,7 @@
       }
     })
   }
+  if (many && phases('importPackage').length > 1) throw Error('multiple pnpmfiles define importPackage')
   const readers = phases('readPackage')
   async function readPackage(pkg) {
     for (const h of readers) {
@@ -140,6 +143,7 @@
   }
   return {
     exportsHooks,
+    checksum: many || !major ? exportsHooks : localHooks,
     configureActive: phases('updateConfig').length > 0,
     read: readers.length > 0,
     after: phases('afterAllResolved').length > 0,

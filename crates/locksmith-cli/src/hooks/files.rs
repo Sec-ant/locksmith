@@ -1,9 +1,9 @@
 //! Hook imports and file reads share the same workspace and revision boundary.
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{ErrorKind, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -24,6 +24,19 @@ fn git_path(path: &Path) -> Result<String> {
         .map(|parts| parts.join("/"))
 }
 
+// Node normalizes module specifiers lexically. fs operations traverse the original path.
+pub(super) fn module_path(base: &Path, name: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for part in base.join(name).components() {
+        if part == std::path::Component::ParentDir {
+            path.pop();
+        } else {
+            path.push(part);
+        }
+    }
+    path
+}
+
 use rquickjs::{
     Ctx, Exception, Module,
     loader::{Loader, Resolver},
@@ -35,6 +48,7 @@ pub(super) struct Files {
     pub cwd: PathBuf,
     root: PathBuf,
     backend: Backend,
+    entries: Rc<BTreeMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -57,6 +71,7 @@ impl Files {
         Ok(Self {
             cwd,
             root,
+            entries: Rc::default(),
             backend: Backend::Working(Rc::new(dir)),
         })
     }
@@ -80,6 +95,7 @@ impl Files {
         Ok(Self {
             cwd,
             root,
+            entries: Rc::default(),
             backend: Backend::Git(Rc::new(RefCell::new(Tree {
                 revision: tree.into(),
                 prefix,
@@ -88,18 +104,8 @@ impl Files {
         })
     }
 
-    fn relative(&self, path: &Path) -> Result<PathBuf> {
-        let mut normalized = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::ParentDir => {
-                    normalized.pop();
-                }
-                Component::CurDir => (),
-                other => normalized.push(other),
-            }
-        }
-        let rel = normalized.strip_prefix(&self.root).map_err(|_| {
+    fn relative<'p>(&self, path: &'p Path) -> Result<&'p Path> {
+        let rel = path.strip_prefix(&self.root).map_err(|_| {
             format!(
                 "pnpmfile path {} leaves workspace {}",
                 path.display(),
@@ -112,7 +118,7 @@ impl Files {
         {
             return Err("pnpmfile cannot read Git administrative files".into());
         }
-        Ok(rel.to_owned())
+        Ok(rel)
     }
 
     /// Return the physical filename so symlinks have Node's module identity.
@@ -125,8 +131,8 @@ impl Files {
                 prefix,
                 blobs,
             } = &mut *tree;
-            let relative = git_path(&rel)?;
-            let Some(entry) = blobs.linked_object(revision, prefix, &relative)? else {
+            let path = git_path(&Path::new(prefix).join(rel))?;
+            let Some(entry) = blobs.file_object(revision, &path)? else {
                 return Ok(None);
             };
             let physical = Path::new(std::str::from_utf8(&entry.physical_path)?)
@@ -150,6 +156,28 @@ impl Files {
             let regular = std::fs::metadata(&physical)?.is_file();
             Ok(Some((physical, regular, None)))
         }
+    }
+
+    /// All loaders share the local entry bytes captured during project discovery.
+    pub fn capture(&mut self, path: &str, source: &str) -> Result<()> {
+        let entries = Rc::make_mut(&mut self.entries);
+        if let Some(previous) = entries.get(path) {
+            if previous != source {
+                return Err(
+                    format!("pnpmfile aliases captured different contents for {path}").into(),
+                );
+            }
+        } else {
+            entries.insert(path.to_owned(), source.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn source(&self, path: &str) -> Result<String> {
+        if let Some(source) = self.entries.get(path) {
+            return Ok(source.clone());
+        }
+        self.read(path)
     }
 
     pub fn read(&self, path: &str) -> Result<String> {
@@ -227,31 +255,43 @@ impl Files {
         self.file(&path.join("index.json"))
     }
 
-    fn module(&self, path: &Path, commonjs: bool) -> Result<Option<PathBuf>> {
-        if !commonjs {
-            return self.file(path);
+    fn package_manifest(&self, directory: &Path) -> Result<Option<serde_json::Value>> {
+        let Some(pkg) = self.file(&directory.join("package.json"))? else {
+            return Ok(None);
+        };
+        let text = self.read(pkg.to_str().ok_or("invalid package path")?)?;
+        Ok(Some(serde_json::from_str(
+            text.strip_prefix('\u{feff}').unwrap_or(&text),
+        )?))
+    }
+
+    fn commonjs_module(&self, path: &Path, package_root: Option<&Path>) -> Result<Option<PathBuf>> {
+        let package = match package_root {
+            Some(root) => self.package_manifest(root)?,
+            None => None,
+        };
+        if package.as_ref().is_some_and(|p| !p["exports"].is_null()) {
+            return Err(format!(
+                "pnpmfile package exports require Node resolution at {}",
+                path.display()
+            )
+            .into());
         }
         if let Some(file) = self.commonjs_file(path)? {
             return Ok(Some(file));
         }
-        if let Some(pkg) = self.file(&path.join("package.json"))? {
-            let manifest: serde_json::Value =
-                serde_json::from_str(&self.read(pkg.to_str().ok_or("invalid package path")?)?)?;
-            if manifest.get("exports").is_some() {
-                return Err(format!(
-                    "pnpmfile package exports require Node resolution at {}",
-                    pkg.display()
-                )
-                .into());
+        let manifest = if package_root == Some(path) {
+            package
+        } else {
+            self.package_manifest(path)?
+        };
+        if let Some(main) = manifest.as_ref().and_then(|p| p["main"].as_str()) {
+            let entry = module_path(path, main);
+            if let Some(file) = self.commonjs_file(&entry)? {
+                return Ok(Some(file));
             }
-            if let Some(main) = manifest["main"].as_str() {
-                let entry = path.join(main);
-                if let Some(file) = self.commonjs_file(&entry)? {
-                    return Ok(Some(file));
-                }
-                if let Some(file) = self.index(&entry)? {
-                    return Ok(Some(file));
-                }
+            if let Some(file) = self.index(&entry)? {
+                return Ok(Some(file));
             }
         }
         self.index(path)
@@ -266,20 +306,36 @@ impl Files {
             }
             _ => (),
         }
+        if self.entries.contains_key(name) {
+            return Ok(name.to_owned());
+        }
         let dir = Path::new(base).parent().unwrap_or(&self.cwd);
-        let path =
-            if name.starts_with("./") || name.starts_with("../") || Path::new(name).is_absolute() {
-                self.module(&dir.join(name), commonjs)?
+        let path = if name.starts_with("./")
+            || name.starts_with("../")
+            || Path::new(name).is_absolute()
+        {
+            let path = module_path(dir, name);
+            if commonjs {
+                self.commonjs_module(&path, None)?
             } else {
-                let mut found = None;
-                for parent in dir.ancestors().take_while(|p| p.starts_with(&self.root)) {
-                    found = self.module(&parent.join("node_modules").join(name), true)?;
-                    if found.is_some() {
-                        break;
-                    }
+                self.file(&path)?
+            }
+        } else {
+            let package = name
+                .match_indices('/')
+                .nth(usize::from(name.starts_with('@')))
+                .map_or(name, |(end, _)| &name[..end]);
+            let mut found = None;
+            for parent in dir.ancestors().take_while(|p| p.starts_with(&self.root)) {
+                let modules = parent.join("node_modules");
+                found = self
+                    .commonjs_module(&module_path(&modules, name), Some(&modules.join(package)))?;
+                if found.is_some() {
+                    break;
                 }
-                found
-            };
+            }
+            found
+        };
         let path = path
             .ok_or_else(|| format!("unavailable pnpmfile module {name:?} imported from {base}"))?;
         Ok(path.to_str().ok_or("non-UTF-8 module path")?.to_owned())
@@ -300,7 +356,7 @@ impl Loader for Files {
             "node:path" => "export const {basename,dirname,extname,format,parse,join,resolve,relative,normalize,isAbsolute,delimiter,sep}=globalThis.__hookPath; export default globalThis.__hookPath".into(),
             "node:fs" => "export const {readFileSync,existsSync}=globalThis.__hookFS; export default globalThis.__hookFS".into(),
             _ if file.extension().is_some_and(|s| s == "cjs") => format!("export default globalThis.__hookCjs({})", serde_json::json!(name)),
-            _ => self.read(name).map_err(|e| Exception::throw_message(ctx,&e.to_string()))?,
+            _ => self.source(name).map_err(|e| Exception::throw_message(ctx,&e.to_string()))?,
         };
         let module = Module::declare(ctx.clone(), name, source)?;
         let meta = module.meta()?;

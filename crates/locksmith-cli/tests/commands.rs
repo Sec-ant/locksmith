@@ -5954,16 +5954,20 @@ fn workspace_root_normalizes_duplicate_cross_directory_importer_paths() {
     }
 }
 
-#[test]
-fn repair_with_context_reuses_merge_recovery_workspace_root_and_commit_npmrc() {
+fn check_merge_snapshot_recovery(rootless: bool) {
     // 1. Merge-commit duplicate snapshot recovery works with --context.
     let repo = Repo::new();
-    repo.write("package.json", "{}");
+    if rootless {
+        repo.git(&["rm", "package.json"]);
+    } else {
+        repo.write("package.json", "{}");
+    }
+    let root = if rootless { "" } else { "  .: {}\n" };
     repo.write("pnpm-workspace.yaml", "packages: ['apps/*']\n");
     repo.write("apps/web/package.json", "{}");
     repo.write(
         "pnpm-lock.yaml",
-        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  apps/web: {}\n",
+        &format!("lockfileVersion: '9.0'\nimporters:\n{root}  apps/web: {{}}\n"),
     );
     repo.commit("start without widget");
     repo.git(&["branch", "-f", "topic", "HEAD"]);
@@ -5973,7 +5977,7 @@ fn repair_with_context_reuses_merge_recovery_workspace_root_and_commit_npmrc() {
     let make_lock = |snapshots: &str| {
         format!(
             "lockfileVersion: '9.0'\n\
-importers:\n  .: {{}}\n  apps/web:\n    dependencies:\n      widget: {{specifier: 1.0.0, version: 1.0.0}}\n\
+importers:\n{root}  apps/web:\n    dependencies:\n      widget: {{specifier: 1.0.0, version: 1.0.0}}\n\
 packages:\n  child@1.0.0: {{resolution: {{integrity: sha512-child-one}}}}\n  child@2.0.0: {{resolution: {{integrity: sha512-child-two}}}}\n  widget@1.0.0: {{resolution: {{integrity: sha512-widget}}}}\n\
 snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
         )
@@ -5994,21 +5998,36 @@ snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
     repo.write("pnpm-lock.yaml", &make_lock(&format!("{theirs}{ours}")));
     repo.commit("merge with conflicting duplicate snapshot");
 
-    let merge_ctx = json!({
+    let mut merge_ctx = json!({
+        "rootless": rootless,
         "manifests": {
             ".": {},
             "apps/web": {"dependencies": {"widget": "1.0.0"}}
         },
         "configuration": {}
     });
+    if rootless {
+        merge_ctx["manifests"].as_object_mut().unwrap().remove(".");
+    }
     repo.write("merge-ctx.json", &merge_ctx.to_string());
-    let recovered = repo.cmd(CLI, &["repair", "HEAD", "--context", "merge-ctx.json"]);
-    assert!(recovered.status.success(), "{}", report(&recovered));
-    assert_eq!(recovered.stdout, make_lock(&ours).as_bytes());
+    for args in [
+        vec!["repair", "HEAD"],
+        vec!["repair", "HEAD", "--context", "merge-ctx.json"],
+    ] {
+        let recovered = repo.cmd(CLI, &args);
+        assert!(recovered.status.success(), "{}", report(&recovered));
+        assert_eq!(recovered.stdout, make_lock(&ours).as_bytes());
+    }
+}
 
+#[test]
+fn repair_with_context_reuses_merge_recovery_workspace_root_and_commit_npmrc() {
+    for rootless in [false, true] {
+        check_merge_snapshot_recovery(rootless);
+    }
     // 2. --context honors --workspace-root when loading parent commit configs with ../ hooks.
     let sub_repo = Repo::new();
-    sub_repo.write("shared.cjs", "module.exports = {};\n");
+    sub_repo.write("shared.cjs", "module.exports = { hooks: {} };\n");
     sub_repo.write(
         "sub/package.json",
         r#"{"private":true,"packageManager":"pnpm@10.34.9"}"#,
@@ -6019,7 +6038,7 @@ snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
     );
     let good_lock = json!({
         "lockfileVersion": "9.0",
-        "pnpmfileChecksum": "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E=",
+        "pnpmfileChecksum": "sha256-dS522kUCN9FHUHk8JODaJjlMeNKVaNv8hwk1JhcGjEY=",
         "importers": {
             ".": {
                 "dependencies": {
@@ -6047,7 +6066,7 @@ snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
 
     let sub_ctx = json!({
         "manifests": {".": {"private": true, "packageManager": "pnpm@10.34.9", "dependencies": {"left": "1.0.0"}}},
-        "configuration": {"pnpmfileChecksum": "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E="}
+        "configuration": {"pnpmfileChecksum": "sha256-dS522kUCN9FHUHk8JODaJjlMeNKVaNv8hwk1JhcGjEY="}
     });
     sub_repo.write("sub/ctx.json", &sub_ctx.to_string());
     let recovered_parent = sub_repo.cmd(
@@ -6204,21 +6223,62 @@ fn global_only_hook_runs_with_the_checksum_format_of_the_project_runner() {
 }
 
 #[test]
+fn git_context_checks_a_hook_registered_as_both_global_and_local() {
+    let repo = Repo::new();
+    let root = json!({"name":"app","packageManager":"pnpm@10.34.9"});
+    let empty = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    repo.write("package.json", &root.to_string());
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: []\npnpmfile: global.cjs\n",
+    );
+    repo.write(".npmrc", "global-pnpmfile=./global.cjs\n");
+    repo.write(
+        "global.cjs",
+        "exports.hooks={afterAllResolved(){throw Error('revision veto')}}",
+    );
+    repo.write(
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","pnpmfileChecksum":empty,"importers":{".":{}}}).to_string(),
+    );
+    repo.commit("one global and local entry");
+    repo.write("context.json", &json!({"manifests":{".":root},"configuration":{"globalPnpmfile":"global.cjs","pnpmfile":"global.cjs","pnpmfileChecksum":empty}}).to_string());
+    let out = repo.cmd(CLI, &["repair", "HEAD", "--context", "context.json"]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty() && report(&out).contains("revision veto"),
+        "{}",
+        report(&out)
+    );
+    let stale = sha256_hook("other revision");
+    repo.write("global.cjs", "throw Error('unrelated hook loaded')");
+    record_hook_checksum(&repo, &stale);
+    repo.commit("complete lock from another hook configuration");
+    repo.write("context.json", &json!({"manifests":{".":root},"configuration":{"globalPnpmfile":"global.cjs","pnpmfile":"global.cjs","pnpmfileChecksum":stale}}).to_string());
+    let out = repo.cmd(CLI, &["repair", "HEAD", "--context", "context.json"]);
+    assert!(out.status.success(), "{}", report(&out));
+}
+
+#[test]
 fn git_and_disk_hooks_resolve_indexes_and_internal_links() {
     let repo = Repo::new();
     let mut source = String::from(
         "const fs=require('fs'); if(require('./policy')!=='json-index') throw Error('wrong index'); if(require('./both')!=='js-index') throw Error('wrong precedence');",
     );
-    repo.write("policy/index.json", r#""json-index""#);
+    repo.write("policy/index.json", "\u{feff}\"json-index\"");
     repo.write("both/index.json", r#""json-index""#);
     repo.write("both/index.js", "module.exports='js-index'");
     #[cfg(unix)]
     {
+        repo.write("dir/inner/data", "x");
+        repo.write("dir/policy.txt", "physical");
+        repo.write("policy.txt", "lexical");
+        std::os::unix::fs::symlink("dir/inner", repo.0.path().join("nested")).unwrap();
+        source.push_str("if(fs.readFileSync('nested/../policy.txt','utf8')!=='physical' || !fs.existsSync('nested/../inner/data')) throw Error('fs traversal');");
         repo.write(r"literal\name", "backslash");
         std::os::unix::fs::symlink("policy", repo.0.path().join("linked")).unwrap();
         source.push_str(r"if(fs.readFileSync('literal\\name','utf8') !== 'backslash' || require('./linked') !== 'json-index') throw Error('wrong linked or literal path');");
     }
-    source.push_str("let directoryRead=false;try{fs.readFileSync(process.cwd(),'utf8');directoryRead=true}catch{} if(!fs.existsSync(process.cwd()) || directoryRead) throw Error('invalid directory handling'); module.exports={};");
+    source.push_str("let directoryRead=false;try{fs.readFileSync(process.cwd(),'utf8');directoryRead=true}catch{} if(!fs.existsSync(process.cwd()) || directoryRead) throw Error('invalid directory handling'); exports.hooks={};");
     repo.write(".pnpmfile.cjs", &source);
     record_hook_checksum(&repo, &sha256_hook(&source));
     repo.commit("module resolution");
@@ -6414,4 +6474,174 @@ fn worktree_hook_rejects_oversized_source_and_data_files() {
             report(&out)
         );
     }
+}
+
+#[test]
+fn workspace_overrides_use_authored_ranges_before_read_package() {
+    let repo = Repo::new();
+    repo.write(
+        "package.json",
+        r#"{"packageManager":"pnpm@10.34.9","dependencies":{"left":"^1"}}"#,
+    );
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\noverrides: {other: '$left'}\n",
+    );
+    let source = "exports.hooks={updateConfig(c){if(c.overrides.other!=='^1')throw Error('unresolved override');return c},readPackage(p){if(p.dependencies.left)p.dependencies.left='1.0.0';return p}}";
+    repo.write(".pnpmfile.cjs", source);
+    let mut lock = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    lock["overrides"] = json!({"other":"^1"});
+    lock["pnpmfileChecksum"] = json!(sha256_hook(source));
+    lock["importers"]["."] =
+        json!({"dependencies":{"left":{"specifier":"1.0.0","version":"1.0.0"}}});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record the authored override and transformed importers");
+    for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+        let result = repo.cmd(CLI, &args);
+        assert!(result.status.success(), "{}", report(&result));
+    }
+}
+
+#[test]
+fn hook_checksums_require_an_exported_hooks_object() {
+    let repo = Repo::new();
+    let original = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    for (src, hashed) in [
+        ("module.exports={}", false),
+        ("module.exports={hooks:{}}", true),
+    ] {
+        repo.write(".pnpmfile.cjs", src);
+        for recorded in [false, true] {
+            let mut lock = original.clone();
+            if recorded {
+                lock["pnpmfileChecksum"] = json!(sha256_hook(src));
+            }
+            repo.write("pnpm-lock.yaml", &lock.to_string());
+            let out = repo.cmd(CLI, &["validate", "--workspace"]);
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(hashed != recorded)),
+                "{}",
+                report(&out)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pnpmfile_aliases_share_module_state_and_register_distinct_paths() {
+    let repo = Repo::new();
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\npnpmfile: [one.cjs, './dir/../one.cjs', two.cjs]\n",
+    );
+    std::os::unix::fs::symlink("one.cjs", repo.0.path().join("two.cjs")).unwrap();
+    for provider in [false, true] {
+        let extra = if provider { "importPackage(){}," } else { "" };
+        let source = format!(
+            "let calls=0;exports.hooks={{{extra}readPackage(p){{if(p.name==='web')calls++;return p}},afterAllResolved(l){{if(calls!==2)throw Error('wrong registrations');return l}}}}"
+        );
+        repo.write("one.cjs", &source);
+        let digest = sha256_hook(&source);
+        record_hook_checksum(&repo, &sha256_hook(&format!("{digest},{digest}")));
+        repo.commit("configure two logical hook paths");
+        for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+            let out = repo.cmd(CLI, &args);
+            assert_eq!(out.status.success(), !provider, "{}", report(&out));
+            if provider {
+                assert!(report(&out).contains("multiple pnpmfiles define importPackage"));
+            }
+        }
+    }
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\npnpmfile: one.cjs\n",
+    );
+    let single = "exports.hooks={importPackage(){throw Error('install-only phase')}}";
+    repo.write("one.cjs", single);
+    record_hook_checksum(&repo, &sha256_hook(single));
+    let out = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(out.status.success(), "{}", report(&out));
+}
+
+#[test]
+fn bare_subpath_respects_package_exports_before_file_probes() {
+    let repo = Repo::new();
+    let hook = "if(require('@scope/rules/selector.js')!=='physical')throw Error('wrong file');exports.hooks={}";
+    repo.write(".pnpmfile.cjs", hook);
+    record_hook_checksum(&repo, &sha256_hook(hook));
+    repo.write(
+        "node_modules/@scope/rules/selector.js",
+        "module.exports='physical'",
+    );
+    repo.write(
+        "node_modules/@scope/rules/public.js",
+        "module.exports='public'",
+    );
+    for has_exports in [false, true] {
+        let manifest = if has_exports {
+            json!({"exports":{"./selector.js":"./public.js"}})
+        } else {
+            json!({})
+        };
+        repo.write(
+            "node_modules/@scope/rules/package.json",
+            &manifest.to_string(),
+        );
+        repo.git(&["add", "-f", "node_modules/@scope/rules"]);
+        repo.commit("use a bare package subpath");
+        for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+            let out = repo.cmd(CLI, &args);
+            assert_eq!(out.status.success(), !has_exports, "{}", report(&out));
+            if has_exports {
+                assert!(report(&out).contains("package exports require Node resolution"));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_glob_distinguishes_a_linked_member_from_a_linked_ancestor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let ws = repo.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    write_input(
+        &ws,
+        "package.json",
+        r#"{"packageManager":"pnpm@12.15.0","dependencies":{"lib":"workspace:^1"}}"#,
+    );
+    write_input(
+        &ws,
+        "pnpm-workspace.yaml",
+        "packages: ['../shared/*']\npmOnFail: ignore\n",
+    );
+    write_input(
+        &ws,
+        "pnpm-lock.yaml",
+        r#"{"lockfileVersion":"9.0","importers":{".":{"dependencies":{"lib":{"specifier":"workspace:^1","version":"link:../shared/lib"}}},"../shared/lib":{}}}"#,
+    );
+    let shared = repo.join("shared");
+    let target = tmp.path().join("storage");
+    write_input(
+        &target,
+        "lib/package.json",
+        r#"{"name":"lib","version":"1.0.0"}"#,
+    );
+    std::os::unix::fs::symlink(&target, &shared).unwrap();
+    let validate = || {
+        Command::new(CLI)
+            .current_dir(&ws)
+            .args(["--workspace-root", "..", "validate", "--workspace"])
+            .output()
+            .unwrap()
+    };
+    assert!(validate().status.success());
+    fs::remove_file(&shared).unwrap();
+    fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(target.join("lib"), shared.join("lib")).unwrap();
+    let out = validate();
+    assert_eq!(out.status.code(), Some(1), "{}", report(&out));
 }

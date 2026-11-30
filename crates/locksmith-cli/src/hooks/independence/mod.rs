@@ -257,10 +257,7 @@ fn exported_hooks<'a>(expr: &'a Expression<'a>) -> Option<HashMap<&'a str, &'a E
             if !top.is_empty() {
                 return None;
             }
-            match hooks {
-                Some(expr) => fields(expr),
-                None => Some(HashMap::new()),
-            }
+            fields(hooks?)
         }
         _ => None,
     }

@@ -1,5 +1,79 @@
 //! Evidence for merging without running repository JavaScript.
 use crate::{Value, WorkspaceConfig, model::checksum};
+use std::path::Component;
+
+/// Normalize a declared workspace file path, allowing at most the given number of parent directories.
+///
+/// # Errors
+/// Returns an error for an absolute path, an empty filename or a path outside the allowed ancestor.
+pub fn workspace_file_path(path: &str, max_parent_depth: usize) -> Result<String, String> {
+    let mut parts = Vec::new();
+    let mut parents = 0usize;
+    for component in std::path::Path::new(path).components() {
+        match component {
+            Component::Normal(s) => parts.push(s.to_str().unwrap()),
+            Component::CurDir => (),
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    parents += 1;
+                    if parents > max_parent_depth {
+                        return Err(format!(
+                            "expected a workspace-relative configuration path, got {path:?}"
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "expected a workspace-relative configuration path, got {path:?}"
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty workspace file path".into());
+    }
+    Ok(std::iter::repeat_n("..", parents)
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+/// Return distinct local pnpmfile declarations in registration order.
+/// When the paths are implicit, the captured source map identifies the selected files.
+///
+/// # Errors
+/// Returns an error for malformed or out-of-bounds file declarations.
+pub fn pnpmfile_paths(config: &Value, depth: usize) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    if config["ignorePnpmfile"] == true {
+        return Ok(paths);
+    }
+    let mut add = |path: &str| -> Result<(), String> {
+        let path = workspace_file_path(path, depth)?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+        Ok(())
+    };
+    match config.get("pnpmfile") {
+        Some(Value::String(s)) => add(s)?,
+        Some(Value::Array(items)) => {
+            for item in items {
+                add(item.as_str().ok_or("pnpmfile expects paths")?)?;
+            }
+        }
+        Some(_) => return Err("pnpmfile expects a path or a list of paths".into()),
+        None => {
+            if let Some(sources) = config["pnpmfileChecksum"].as_object() {
+                for path in sources.keys() {
+                    add(path)?;
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
 
 impl WorkspaceConfig {
     /// Check the configured hook sources against the checksum written by pnpm.

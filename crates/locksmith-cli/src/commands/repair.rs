@@ -397,7 +397,7 @@ impl GitSource {
         version: Option<node_semver::Version>,
         config: &mut WorkspaceConfig,
     ) -> Result<Option<Hooks>> {
-        let project = Project::read_for_context(
+        let mut project = Project::read_for_context(
             &mut self.blobs,
             &self.commit,
             &self.prefix,
@@ -405,16 +405,24 @@ impl GitSource {
             self.depth,
         )?;
         let mut declared = project.configuration()?;
-        if !hook_inputs_match(config, &declared) {
+        let global = declared
+            .resolution
+            .parameters
+            .contains_key("globalPnpmfile");
+        if !hook_paths_match(config, &declared) {
             return Ok(None);
         }
-        if let Some(paths) = declared.resolution.parameters.remove("pnpmfile") {
-            config
-                .resolution
-                .parameters
-                .insert("pnpmfile".into(), paths);
+        if !hook_checksum_matches(config, &declared) {
+            if !global {
+                return Ok(None);
+            }
+            crate::hooks::select_local_checksum(&mut project, &std::env::current_dir()?);
+            if config.resolution.pnpmfile_checksum.is_some()
+                && !hook_checksum_matches(config, &project.configuration()?)
+            {
+                return Ok(None);
+            }
         }
-        config.resolution.pnpmfile_checksum = declared.resolution.pnpmfile_checksum;
         let mut project = project.require_workspace()?;
         let hooks = Hooks::git(
             &mut project,
@@ -424,6 +432,19 @@ impl GitSource {
             &self.blobs.conflicts,
         )?;
         let actual = project.configuration()?;
+        // Source maps describe the files discovered at this revision. A pnpm
+        // digest describes the local entries left after global hook registration.
+        if global
+            && !hook_checksum_matches(config, &actual)
+            && !(config
+                .resolution
+                .pnpmfile_checksum
+                .as_ref()
+                .is_some_and(Value::is_object)
+                && hook_checksum_matches(config, &declared))
+        {
+            return Ok(None);
+        }
         if actual.pnpm_version != config.pnpm_version
             || !actual.matches_hook_extensions(config)
             || actual.resolution.parameters.get("globalPnpmfile")
@@ -433,6 +454,18 @@ impl GitSource {
                 "effective context does not match the revision's pnpmfile configuration".into(),
             );
         }
+        if let Some(paths) = declared.resolution.parameters.remove("pnpmfile") {
+            config
+                .resolution
+                .parameters
+                .insert("pnpmfile".into(), paths);
+        }
+        for (selector, spec) in config.overrides.iter_mut().flatten() {
+            if let Some(name) = spec.strip_prefix('$') {
+                *spec = locksmith::root_override(Some(&project.root), selector, name)?.to_owned();
+            }
+        }
+        config.resolution.pnpmfile_checksum = actual.resolution.pnpmfile_checksum;
         hooks.prepare()?;
         self.pending_members = hooks.reads_packages().then_some(project);
         Ok(Some(hooks))
@@ -457,6 +490,10 @@ impl GitSource {
 
 /// A digest alone does not identify the directory used for relative imports.
 fn hook_inputs_match(config: &WorkspaceConfig, revision: &WorkspaceConfig) -> bool {
+    hook_paths_match(config, revision) && hook_checksum_matches(config, revision)
+}
+
+fn hook_paths_match(config: &WorkspaceConfig, revision: &WorkspaceConfig) -> bool {
     let expected = &config.resolution;
     let loaded = &revision.resolution;
     let paths = loaded.parameters.get("pnpmfile");
@@ -464,13 +501,15 @@ fn hook_inputs_match(config: &WorkspaceConfig, revision: &WorkspaceConfig) -> bo
         Some(expected) => Some(expected) == paths,
         None => paths.and_then(Value::as_array).is_none_or(|p| p.len() <= 1),
     };
-    let checksum_matches = match expected.pnpmfile_checksum.as_ref() {
-        Some(hash @ Value::String(_)) => revision.matches_pnpmfile(Some(hash)),
-        value => value == loaded.pnpmfile_checksum.as_ref(),
-    };
-    checksum_matches
-        && paths_match
+    paths_match
         && expected.parameters.get("globalPnpmfile") == loaded.parameters.get("globalPnpmfile")
+}
+
+fn hook_checksum_matches(config: &WorkspaceConfig, revision: &WorkspaceConfig) -> bool {
+    match config.resolution.pnpmfile_checksum.as_ref() {
+        Some(hash @ Value::String(_)) => revision.matches_pnpmfile(Some(hash)),
+        value => value == revision.resolution.pnpmfile_checksum.as_ref(),
+    }
 }
 
 struct ParentEvidence {

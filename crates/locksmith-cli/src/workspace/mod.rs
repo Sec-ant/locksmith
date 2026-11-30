@@ -2,11 +2,12 @@ mod discovery;
 mod npmrc;
 mod patterns;
 
+use locksmith::workspace_file_path;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
-    path::{Component, Path},
+    path::Path,
 };
 
 use serde_json::{Value, json};
@@ -355,6 +356,13 @@ pub fn settings(
             config.as_object_mut().unwrap().extend(settings);
         }
     }
+    if let Some(rules) = config.get_mut("overrides").and_then(Value::as_object_mut) {
+        for (selector, spec) in rules {
+            if let Some(name) = spec.as_str().and_then(|s| s.strip_prefix('$')) {
+                *spec = Value::from(locksmith::root_override(Some(root), selector, name)?);
+            }
+        }
+    }
     if config["globalPnpmfile"] == "" {
         config
             .as_object_mut()
@@ -397,7 +405,7 @@ pub fn patches_with_depth(
     let mut patches = BTreeMap::new();
     for path in config.patches.iter().flat_map(|m| m.values()) {
         if !patches.contains_key(path) {
-            let file = relative_with_depth(path, max_parent_depth)?;
+            let file = workspace_file_path(path, max_parent_depth)?;
             let contents =
                 read(&file)?.ok_or_else(|| format!("missing configured patch {file}"))?;
             patches.insert(path.clone(), contents);
@@ -424,58 +432,18 @@ pub fn repo_patches_with_depth(
     Ok(patches)
 }
 
-fn normalize_relative(path: &str, max_parent_depth: usize) -> Result<(usize, Vec<&str>)> {
-    let mut parts = Vec::new();
-    let mut parents = 0usize;
-    for component in Path::new(path).components() {
-        match component {
-            Component::Normal(s) => parts.push(s.to_str().unwrap()),
-            Component::CurDir => (),
-            Component::ParentDir => {
-                if parts.pop().is_none() {
-                    parents += 1;
-                    if parents > max_parent_depth {
-                        return Err(format!(
-                            "expected a workspace-relative configuration path, got {path:?}"
-                        )
-                        .into());
-                    }
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "expected a workspace-relative configuration path, got {path:?}"
-                )
-                .into());
-            }
+pub fn repo_relative(prefix: &str, path: &str, max_parent_depth: usize) -> Result<String> {
+    let relative = workspace_file_path(path, max_parent_depth)?;
+    let mut base: Vec<_> = prefix.split('/').filter(|p| !p.is_empty()).collect();
+    for part in relative.split('/') {
+        if part == ".." {
+            base.pop().ok_or_else(|| {
+                format!("configuration path {path:?} escapes the repository root")
+            })?;
+        } else {
+            base.push(part);
         }
     }
-    if parts.is_empty() {
-        return Err("empty workspace file path".into());
-    }
-    Ok((parents, parts))
-}
-
-pub fn relative_with_depth(path: &str, max_parent_depth: usize) -> Result<String> {
-    let (parents, parts) = normalize_relative(path, max_parent_depth)?;
-    Ok(std::iter::repeat_n("..", parents)
-        .chain(parts)
-        .collect::<Vec<_>>()
-        .join("/"))
-}
-
-pub fn repo_relative(prefix: &str, path: &str, max_parent_depth: usize) -> Result<String> {
-    let (parents, parts) = normalize_relative(path, max_parent_depth)?;
-    let mut base: Vec<&str> = prefix
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parents > base.len() {
-        return Err(format!("configuration path {path:?} escapes the repository root").into());
-    }
-    base.truncate(base.len() - parents);
-    base.extend(parts);
     Ok(base.join("/"))
 }
 
@@ -484,36 +452,16 @@ fn hook_candidates_with_depth(
     major: Option<u64>,
     max_parent_depth: usize,
 ) -> Result<Vec<String>> {
-    match config.get("pnpmfile") {
-        Some(Value::String(s)) => Ok(vec![relative_with_depth(s, max_parent_depth)?]),
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|s| {
-                relative_with_depth(
-                    s.as_str().ok_or("pnpmfile expects paths")?,
-                    max_parent_depth,
-                )
-            })
-            .collect(),
-        Some(_) => Err("pnpmfile expects a path or a list of paths".into()),
-        None if major.is_some_and(|v| v < 11) => Ok(vec![".pnpmfile.cjs".into()]),
-        None => Ok(DEFAULT_HOOK_FILES.into_iter().map(str::to_owned).collect()),
+    if config.get("pnpmfile").is_some() {
+        Ok(hook_paths_with_depth(config, max_parent_depth)?)
+    } else if major.is_some_and(|v| v < 11) {
+        Ok(vec![".pnpmfile.cjs".into()])
+    } else {
+        Ok(DEFAULT_HOOK_FILES.into_iter().map(str::to_owned).collect())
     }
 }
 
-pub fn hook_paths_with_depth(config: &Value, max_parent_depth: usize) -> Result<Vec<String>> {
-    if config["ignorePnpmfile"] == true {
-        return Ok(Vec::new());
-    }
-    if config.get("pnpmfile").is_some() {
-        return hook_candidates_with_depth(config, None, max_parent_depth);
-    }
-    Ok(config["pnpmfileChecksum"]
-        .as_object()
-        .into_iter()
-        .flat_map(|files| files.keys().cloned())
-        .collect())
-}
+pub use locksmith::pnpmfile_paths as hook_paths_with_depth;
 
 pub fn file_inputs(config: &Value) -> Result<Vec<String>> {
     file_inputs_with_depth(config, 0)
@@ -527,7 +475,7 @@ pub fn file_inputs_with_depth(config: &Value, max_parent_depth: usize) -> Result
             .ok_or("patchedDependencies expects a mapping")?
             .values()
         {
-            paths.push(relative_with_depth(
+            paths.push(workspace_file_path(
                 path.as_str().ok_or("patch path must be a string")?,
                 max_parent_depth,
             )?);

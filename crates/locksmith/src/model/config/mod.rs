@@ -8,6 +8,7 @@ const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 mod bootstrap;
 mod compatibility;
 mod hooks;
+pub use hooks::{pnpmfile_paths, workspace_file_path};
 
 pub(crate) use bootstrap::locked_config_resolution;
 pub(crate) use compatibility::{
@@ -349,32 +350,42 @@ impl WorkspaceConfig {
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
         let hooks_enabled = value["ignorePnpmfile"] != true;
-        let hook_checksum = value.get("pnpmfileChecksum").filter(|_| hooks_enabled);
+        let normalize =
+            |p: &str| workspace_file_path(p, usize::MAX).map_err(LockfileError::InvalidDocument);
+        let hook_checksum = match value.get("pnpmfileChecksum").filter(|_| hooks_enabled) {
+            Some(Value::Object(sources)) => {
+                let mut files = serde_json::Map::new();
+                for (path, source) in sources {
+                    let key = normalize(path)?;
+                    if let Some(previous) = files.insert(key, source.clone())
+                        && previous != *source
+                    {
+                        return Err(LockfileError::InvalidDocument(format!(
+                            "conflicting pnpmfile sources for {path}"
+                        )));
+                    }
+                }
+                Some(Value::Object(files))
+            }
+            other => other.cloned(),
+        };
         if hooks_enabled
-            && let Some(path) = value
-                .get("globalPnpmfile")
-                .filter(|p| p.as_str().is_some_and(|s| !s.is_empty()))
+            && let Some(path) = value["globalPnpmfile"].as_str().filter(|s| !s.is_empty())
         {
-            parameters.insert("globalPnpmfile".into(), path.clone());
+            let path = if std::path::Path::new(path).is_absolute() {
+                path.to_owned()
+            } else {
+                normalize(path)?
+            };
+            parameters.insert("globalPnpmfile".into(), path.into());
         }
         if decode::<bool>(value, "dedupeInjectedDeps")? == Some(false) {
             parameters.insert("dedupeInjectedDeps".into(), Value::Bool(false));
         }
-        let normalize_hook_path = |p: &str| p.strip_prefix("./").unwrap_or(p).to_owned();
-        let hook_paths: Vec<String> = match value.get("pnpmfile") {
-            Some(Value::String(s)) => vec![normalize_hook_path(s)],
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(normalize_hook_path)
-                .collect(),
-            _ => match hook_checksum {
-                Some(Value::Object(map)) => map.keys().map(|k| normalize_hook_path(k)).collect(),
-                _ => Vec::new(),
-            },
-        };
-        if hooks_enabled && !hook_paths.is_empty() {
-            // pnpm sorts paths for its checksum but executes hooks in declaration order.
+        let hook_paths =
+            pnpmfile_paths(value, usize::MAX).map_err(LockfileError::InvalidDocument)?;
+        if !hook_paths.is_empty() {
+            // pnpm executes distinct configured paths in declaration order.
             parameters.insert("pnpmfile".into(), Value::from(hook_paths));
         }
         let lockfile = &value["lockfile"];
@@ -418,7 +429,7 @@ impl WorkspaceConfig {
                         optional_patterns(value.get("ignoredOptionalDependencies"), true)?;
                     (!patterns.is_empty()).then(|| Value::from(patterns))
                 },
-                pnpmfile_checksum: hook_checksum.cloned(),
+                pnpmfile_checksum: hook_checksum,
                 parameters,
             },
             catalogs,

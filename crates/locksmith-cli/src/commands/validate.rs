@@ -161,7 +161,14 @@ fn check(
         let mut external_members = BTreeSet::new();
         for (id, directory) in directories {
             if let Some(manifest) = workspace::read_manifest(&id, read_manifest)? {
-                if id != ".." && !id.starts_with("../") && !directory.starts_with(boundary) {
+                // A parent glob can discover ordinary members through a linked ancestor.
+                // pnpm treats a directory link at the member itself as an external project.
+                let external = if id == ".." || id.starts_with("../") {
+                    fs::symlink_metadata(canonical_root.join(&id))?.is_symlink()
+                } else {
+                    !directory.starts_with(boundary)
+                };
+                if external {
                     external_members.insert(id.clone());
                 }
                 manifests.insert(id, manifest);

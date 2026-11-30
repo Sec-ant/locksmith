@@ -124,13 +124,16 @@ impl Blobs {
                 return Ok(None);
             }
         }
-        let target = location.current();
-        Ok(Some(LinkedObject {
-            kind: target.kind,
-            id: target.id.clone(),
-            physical_path: location.physical_path(),
-            links: location.links,
-        }))
+        Ok(Some(location.object()))
+    }
+
+    /// A file lookup may revisit a directory through ".." or a finite symlink path.
+    pub fn file_object(&mut self, tree: &str, path: &str) -> Result<Option<LinkedObject>> {
+        let mut location = TreePath::new(tree);
+        Ok(location
+            .follow(self, path.as_bytes())?
+            .inside(path)?
+            .then(|| location.object()))
     }
 
     pub fn check_linked_conflicts(
@@ -179,6 +182,15 @@ impl TreePath {
             },
             parts: Vec::new(),
             links: 0,
+        }
+    }
+
+    fn object(&self) -> LinkedObject {
+        LinkedObject {
+            kind: self.current().kind,
+            id: self.current().id.clone(),
+            physical_path: self.physical_path(),
+            links: self.links,
         }
     }
 

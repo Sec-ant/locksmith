@@ -681,6 +681,29 @@ impl<'a> Overrides<'a> {
     }
 }
 
+/// Resolve a pnpm `$dependency` override against the authored root manifest.
+///
+/// # Errors
+/// Returns a resolution error if the referenced dependency is absent.
+pub fn root_override<'a>(
+    root: Option<&'a Value>,
+    selector: &str,
+    name: &str,
+) -> Result<&'a str, LockfileError> {
+    root.and_then(|m| {
+        ["optionalDependencies", "dependencies", "devDependencies"]
+            .into_iter()
+            .find_map(|g| m.get(g)?.get(name)?.as_str())
+    })
+    .filter(|spec| !spec.is_empty())
+    .ok_or_else(|| {
+        missing(
+            &["overrides", selector],
+            "missing referenced root dependency",
+        )
+    })
+}
+
 /// Resolve catalog and root-manifest references while preserving selector order.
 pub(crate) fn effective_overrides(
     config: &crate::WorkspaceConfig,
@@ -693,18 +716,7 @@ pub(crate) fn effective_overrides(
     for (selector, replacement) in overrides {
         let mut value = replacement.as_str();
         if let Some(name) = value.strip_prefix('$') {
-            value = root
-                .and_then(|m| {
-                    ["optionalDependencies", "dependencies", "devDependencies"]
-                        .into_iter()
-                        .find_map(|g| m.get(g)?.get(name)?.as_str())
-                })
-                .ok_or_else(|| {
-                    missing(
-                        &["overrides", selector],
-                        "missing referenced root dependency",
-                    )
-                })?;
+            value = root_override(root, selector, name)?;
         }
         if let Some(catalog) = value.strip_prefix("catalog:") {
             let (_, name, _) = override_selector(selector);

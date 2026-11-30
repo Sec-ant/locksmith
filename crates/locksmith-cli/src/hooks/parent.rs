@@ -101,7 +101,7 @@ impl<'a> ParentInputs<'a> {
             let Some(body) = blobs.read_limit(revision, &path, super::MAX_HOOK_BYTES)? else {
                 return Ok(None);
             };
-            let data: Value = serde_json::from_str(&body)?;
+            let data: Value = serde_json::from_str(body.strip_prefix('\u{feff}').unwrap_or(&body))?;
             if !data
                 .get(key)
                 .is_some_and(|v| !v.is_array() && !v.is_object())
