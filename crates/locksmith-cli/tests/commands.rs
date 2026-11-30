@@ -5359,6 +5359,60 @@ fn git_driver_requires_checkout_independent_publication_transforms_across_edits(
 }
 
 #[test]
+fn git_repair_uses_an_explicit_parent_with_a_verified_identity_hook() {
+    let repo = Repo::new();
+    let hook = "module.exports={hooks:{readPackage(pkg){return pkg}}}";
+    let checksum = sha256_hook(hook);
+    let manifest =
+        json!({"name":"app","packageManager":"pnpm@10.33.2","dependencies":{"widget":"1.0.0"}});
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("pnpm-workspace.yaml", "packages: []\n");
+    repo.write("package.json", &manifest.to_string());
+    let mut lock = json!({"lockfileVersion":"9.0","pnpmfileChecksum":checksum,
+        "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"widget@1.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}}},
+        "snapshots":{"widget@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}}});
+    let parent = lock.to_string();
+    let snapshot = lock["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0")
+        .unwrap();
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record the incomplete graph");
+    let external = repo.git(&["rev-parse", "HEAD"]);
+    repo.write("pnpm-lock.yaml", &parent);
+    repo.commit("record the complete graph");
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("drop the snapshot");
+
+    let digest = json!({"pnpmfileChecksum":checksum});
+    for (revision, parent_config, accepted) in [
+        (
+            external.trim(),
+            json!({"pnpmfileChecksum":{".pnpmfile.cjs":hook}}),
+            true,
+        ),
+        (external.trim(), digest.clone(), false),
+        ("HEAD", digest.clone(), true),
+    ] {
+        repo.write(
+            "context.json",
+            &json!({"manifests":{".":manifest},"configuration":digest,
+            "parents":[{"yaml":parent,"configuration":parent_config}]})
+            .to_string(),
+        );
+        let out = repo.cmd(CLI, &["repair", revision, "--context", "context.json"]);
+        assert_eq!(out.status.success(), accepted, "{}", report(&out));
+        if accepted {
+            assert_eq!(graph(&out.stdout)["snapshots"]["widget@1.0.0"], snapshot);
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
 fn repair_can_reuse_transformed_parent_records_across_unrelated_edits() {
     use base64::Engine;
     use sha2::{Digest, Sha256};

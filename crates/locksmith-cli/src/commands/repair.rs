@@ -227,17 +227,20 @@ pub fn from_file(
             Ok(ParentEvidence { lock, config: cfg })
         })
         .collect::<Result<_>>()?;
-    // A supplied effective manifest describes the importer. It does not attest
-    // to the tracked files a hook read when resolving a parent's transitive graph.
-    let has_explicit_parents = !explicit_parents.is_empty();
-    let (independent, needs_git): (Vec<_>, Vec<_>) = explicit_parents
-        .into_iter()
-        .partition(|p| hook_is_independent(&config, &p.lock));
-    let parent_refs: Vec<_> = independent.iter().map(|p| (&p.lock, &p.config)).collect();
     let hooks = match &mut git_source {
         Some(git) if config.resolution.has_pnpmfile() => git.context_hooks(version, &mut config)?,
         _ => Some(Hooks::default()),
     };
+    // A supplied effective manifest describes the importer. It does not attest
+    // to the tracked files a hook read when resolving a parent's transitive graph.
+    let independent: Vec<_> = explicit_parents
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| hook_is_independent(&config, &p.lock))
+        .map(|(i, p)| (i, (&p.lock, &p.config)))
+        .collect();
+    let parent_refs: Vec<_> = independent.iter().map(|&(_, parent)| parent).collect();
+    let has_explicit_parents = !explicit_parents.is_empty();
     let context = RepairContext {
         manifests: &manifests,
         configuration: &config,
@@ -290,7 +293,10 @@ pub fn from_file(
                 ..
             }) = &mut git_source
             {
-                let evidence = if has_explicit_parents && needs_git.is_empty() {
+                let explicit_inputs_complete = parent_refs.len() == explicit_parents.len()
+                    && (!config.resolution.has_pnpmfile()
+                        || parent_refs.iter().all(|(_, source)| *source == &config));
+                let evidence = if has_explicit_parents && explicit_inputs_complete {
                     Vec::new()
                 } else if let Some(parents) = merge_parents {
                     parents.into_iter().flatten().collect()
@@ -305,13 +311,12 @@ pub fn from_file(
             } else {
                 Vec::new()
             };
-            let mut all_parents = parent_refs.clone();
-            if has_explicit_parents {
-                // Keep the caller's parent order, including when several revisions
-                // contain the same lock but carry different configurations.
-                let mut matched = vec![Vec::new(); needs_git.len()];
+            let all_parents: Vec<_> = if !has_explicit_parents {
+                git_parents.iter().map(|p| (&p.lock, &p.config)).collect()
+            } else {
+                let mut matched = vec![Vec::new(); explicit_parents.len()];
                 for git in &git_parents {
-                    if let Some(i) = needs_git.iter().position(|p| {
+                    if let Some(i) = explicit_parents.iter().position(|p| {
                         p.lock.project() == git.lock.project()
                             && p.lock.environment() == git.lock.environment()
                             && hook_inputs_match(&p.config, &git.config)
@@ -319,10 +324,15 @@ pub fn from_file(
                         matched[i].push((&git.lock, &git.config));
                     }
                 }
-                all_parents.extend(matched.into_iter().flatten());
-            } else {
-                all_parents.extend(git_parents.iter().map(|p| (&p.lock, &p.config)));
-            }
+                // A verified identity hook needs no parent tree, but a digest-only
+                // parent configuration can still need its paths from Git.
+                for &(i, parent) in &independent {
+                    if matched[i].is_empty() {
+                        matched[i].push(parent);
+                    }
+                }
+                matched.into_iter().flatten().collect()
+            };
             let network = if !allow_network {
                 None
             } else if let Some((settings, credentials)) = &git_rc {
