@@ -48,6 +48,10 @@ const context = { target: 'ours', manifests: { '.': {} }, configurations: [{}, {
 assert.equal(await merge(yaml, yaml, yaml, context), yaml);
 assert.equal(await converge(yaml, lock, []), yaml);
 assert.equal(await repair(yaml, context), yaml);
+const rootlessYaml = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
+const rootlessContext = { manifests: { app: {} }, configuration: {} };
+await assert.rejects(repair(rootlessYaml, rootlessContext), /missing root package manifest/);
+assert.equal(await repair(rootlessYaml, { ...rootlessContext, rootless: true }), rootlessYaml);
 const modernRoot = { packageManager: 'pnpm@9.15.9', devEngines: { packageManager: { name: 'pnpm', version: '^12.20.0' } } };
 const bootstrap = {
   lockfileVersion: '9.0',

@@ -4986,6 +4986,15 @@ fn workspace_root_supports_cross_directory_subspace_layouts_and_enforces_boundar
     );
 }
 
+fn sha256_hook(source: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source))
+    )
+}
+
 fn record_hook_checksum(repo: &Repo, checksum: &str) {
     let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
     lock["pnpmfileChecksum"] = json!(checksum);
@@ -4998,7 +5007,11 @@ fn pnpmfile_reads_helpers_from_the_selected_revision_and_awaits_results() {
     use sha2::{Digest, Sha256};
     let repo = Repo::new();
     let source = r#"const path = require('node:path')
+const fs = require('fs')
 const range = require('./rules/read.cjs')
+if (!fs.existsSync(process.cwd())) throw Error('missing workspace directory')
+if (('NODE_ENV' in process.env) !== (process.env.NODE_ENV !== undefined) ||
+    Object.hasOwn(process.env, 'NODE_ENV') !== (process.env.NODE_ENV !== undefined)) throw Error('inconsistent environment')
 exports.hooks = {
   preResolution({lockfileDir}) {
     if (path.resolve('.') !== lockfileDir) throw Error('wrong working directory')
@@ -5011,9 +5024,11 @@ exports.hooks = {
     repo.write(".pnpmfile.cjs", source);
     repo.write(
         "rules/read.cjs",
-        "module.exports = async () => require('./range.json')",
+        "module.exports = async () => require('./policy')",
     );
-    repo.write("rules/range.json", r#""1.0.0""#);
+    repo.write("rules/policy/package.json", r#"{"main":"choice"}"#);
+    repo.write("rules/policy/choice/index.json", r#""wrong""#);
+    repo.write("rules/policy/choice.json", r#""1.0.0""#);
     record_hook_checksum(
         &repo,
         &format!(
@@ -5023,9 +5038,14 @@ exports.hooks = {
     );
     repo.commit("commit hook and its helper");
     let validate = || repo.cmd(CLI, &["validate", "--workspace"]);
-    let valid = validate();
+    let valid = Command::new(CLI)
+        .args(["validate", "--workspace"])
+        .current_dir(repo.0.path())
+        .env("NODE_ENV", "test")
+        .output()
+        .unwrap();
     assert!(valid.status.success(), "{}", report(&valid));
-    repo.write("rules/range.json", r#""^1.0.0""#);
+    repo.write("rules/policy/choice.json", r#""^1.0.0""#);
     let stale = validate();
     assert_eq!(stale.status.code(), Some(1), "{}", report(&stale));
     let repaired = repo.cmd(CLI, &["repair", "HEAD"]);
@@ -5721,4 +5741,282 @@ snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
         .unwrap();
     assert!(rc_out.status.success(), "{}", report(&rc_out));
     assert_eq!(rc_out.stdout, rc_lock.as_bytes());
+}
+
+#[test]
+fn a_lock_only_commit_cannot_witness_external_or_lock_dependent_hooks() {
+    let repo = Repo::new();
+    repo.write("pnpm-workspace.yaml", "packages: []\n");
+    repo.write(
+        "package.json",
+        r#"{"name":"root","packageManager":"pnpm@10.33.2","dependencies":{"widget":"1.0.0"}}"#,
+    );
+    for condition in [
+        "process.env.NODE_ENV === 'production'",
+        "require('fs').readFileSync('pnpm-lock.yaml','utf8').includes('marker')",
+        "'toString' in p",
+    ] {
+        let hook = format!(
+            "exports.hooks={{readPackage(p){{if(p.name==='widget' && ({condition})) p.dependencies.child='1.0.0';return p}}}}"
+        );
+        repo.write(".pnpmfile.cjs", &hook);
+        let mut lock = json!({"lockfileVersion":"9.0","pnpmfileChecksum":sha256_hook(&hook),"importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0"}}}},"packages":{"widget@1.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}}},"snapshots":{"widget@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}}});
+        repo.write("pnpm-lock.yaml", &format!("# marker\n{}", lock));
+        repo.commit("parent with a transformed publication");
+        lock["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove("widget@1.0.0");
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        repo.commit("remove snapshot and marker");
+        let result = repo.cmd(CLI, &["repair", "HEAD"]);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{condition}: {}",
+            report(&result)
+        );
+    }
+}
+
+#[test]
+fn global_only_hook_runs_with_the_checksum_format_of_the_project_runner() {
+    let repo = Repo::new();
+    repo.write("pnpm-workspace.yaml", "packages: []\n");
+    repo.write(
+        "global.cjs",
+        "exports.hooks={readPackage(p){p.dependencies.left='1.0.0';return p}}",
+    );
+    let empty = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    for (version, digest) in [
+        ("9.15.2", None),
+        ("10.12.4", None),
+        ("10.13.0", Some(empty)),
+    ] {
+        repo.write(
+            "package.json",
+            &json!({"name":"root","packageManager":format!("pnpm@{version}")}).to_string(),
+        );
+        repo.write(".npmrc", "global-pnpmfile=global.cjs\n");
+        let mut lock = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"left":{"specifier":"1.0.0","version":"1.0.0"}}}},"packages":{"left@1.0.0":{"resolution":{}}},"snapshots":{"left@1.0.0":{}}});
+        if let Some(hash) = digest {
+            lock["pnpmfileChecksum"] = json!(hash);
+        }
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        let result = repo.cmd(CLI, &["validate", "--workspace"]);
+        assert!(result.status.success(), "{version}: {}", report(&result));
+        if digest.is_some() {
+            lock.as_object_mut().unwrap().remove("pnpmfileChecksum");
+        } else {
+            lock["pnpmfileChecksum"] = json!(empty);
+        }
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        assert!(!repo.cmd(CLI, &["validate", "--workspace"]).status.success());
+    }
+    for (exports, digest) in [
+        ("module.exports={}", None),
+        ("module.exports={hooks:{}}", Some(empty)),
+    ] {
+        repo.write("global.cjs", exports);
+        let mut lock = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+        if let Some(digest) = digest {
+            lock["pnpmfileChecksum"] = json!(digest);
+        }
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        let out = repo.cmd(CLI, &["validate", "--workspace"]);
+        assert!(out.status.success(), "{}", report(&out));
+    }
+    repo.write(".npmrc", "global-pnpmfile=global.cjs\nglobal-pnpmfile=\n");
+    repo.write(
+        "pnpm-lock.yaml",
+        r#"{"lockfileVersion":"9.0","importers":{".":{}}}"#,
+    );
+    let result = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(result.status.success(), "{}", report(&result));
+}
+
+#[test]
+fn git_and_disk_hooks_resolve_indexes_and_internal_links() {
+    let repo = Repo::new();
+    let mut source = String::from(
+        "const fs=require('fs'); if(require('./policy')!=='json-index') throw Error('wrong index'); if(require('./both')!=='js-index') throw Error('wrong precedence');",
+    );
+    repo.write("policy/index.json", r#""json-index""#);
+    repo.write("both/index.json", r#""json-index""#);
+    repo.write("both/index.js", "module.exports='js-index'");
+    #[cfg(unix)]
+    {
+        repo.write(r"literal\name", "backslash");
+        std::os::unix::fs::symlink("policy", repo.0.path().join("linked")).unwrap();
+        source.push_str(r"if(fs.readFileSync('literal\\name','utf8') !== 'backslash' || require('./linked') !== 'json-index') throw Error('wrong linked or literal path');");
+    }
+    source.push_str("let directoryRead=false;try{fs.readFileSync(process.cwd(),'utf8');directoryRead=true}catch{} if(!fs.existsSync(process.cwd()) || directoryRead) throw Error('invalid directory handling'); module.exports={};");
+    repo.write(".pnpmfile.cjs", &source);
+    record_hook_checksum(&repo, &sha256_hook(&source));
+    repo.commit("module resolution");
+    for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+        let result = repo.cmd(CLI, &args);
+        assert!(result.status.success(), "{}", report(&result));
+    }
+}
+
+#[test]
+fn rootless_context_must_explicitly_allow_removing_the_root_importer() {
+    let repo = Repo::new();
+    repo.write(
+        "small.yaml",
+        r#"{"lockfileVersion":"9.0","importers":{".":{},"apps/web":{}}}"#,
+    );
+    for rootless in [false, true] {
+        let mut context = json!({"manifests":{"apps/web":{"name":"web"}}});
+        if rootless {
+            context["rootless"] = json!(true);
+        }
+        repo.write("context.json", &context.to_string());
+        let out = repo.cmd(CLI, &["repair", "small.yaml", "--context", "context.json"]);
+        if rootless {
+            assert!(out.status.success(), "{}", report(&out));
+            assert_eq!(graph(&out.stdout)["importers"], json!({"apps/web":{}}));
+        } else {
+            assert!(
+                out.stdout.is_empty() && report(&out).contains("missing root package manifest"),
+                "{}",
+                report(&out)
+            );
+        }
+    }
+}
+
+#[test]
+fn repair_preserves_unreachable_metadata_gaps_during_after_all_resolved() {
+    let repo = Repo::new();
+    let url = "https://example.test/tool(v1).tgz";
+    let key = format!("tool@{url}");
+    let hook = "exports.hooks={afterAllResolved(lock){if(!lock.packages['tool@https://example.test/tool(v1).tgz']?.resolution.tarball)throw Error('missing tarball');return lock}}";
+    repo.write("pnpm-workspace.yaml", "packages: []");
+    repo.write(
+        "package.json",
+        &json!({"name":"root","packageManager":"pnpm@10.33.2","dependencies":{"tool":url}})
+            .to_string(),
+    );
+    repo.write(".pnpmfile.cjs", hook);
+    let mut lock = json!({"lockfileVersion":"9.0","pnpmfileChecksum":sha256_hook(hook),"importers":{".":{"dependencies":{"tool":{"specifier":url,"version":url}}}},"packages":{&key:{"resolution":{"tarball":url},"version":"1.0.0"}},"snapshots":{&key:{},"orphan@1.0.0":{}}});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record tarball and unrelated orphan");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(out.stdout, lock.to_string().as_bytes());
+    lock["packages"] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.git(&["add", "."]);
+    // An isolated root commit supplies no parent from which to recover the metadata.
+    let tree = repo.git(&["write-tree"]);
+    let commit = repo.git(&[
+        "commit-tree",
+        tree.trim(),
+        "-m",
+        "missing reachable metadata",
+    ]);
+    let out = repo.cmd(CLI, &["repair", commit.trim()]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty(),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
+fn tinyglobby_does_not_fold_a_character_class_that_spells_the_directory_name() {
+    let repo = Repo::new();
+    for (dir, name) in [
+        ("work[ab]", "literal"),
+        ("worka", "alpha"),
+        ("workb", "beta"),
+    ] {
+        repo.write(
+            &format!("{dir}/apps/{name}/package.json"),
+            &json!({"name":name}).to_string(),
+        );
+    }
+    repo.write(
+        "work[ab]/package.json",
+        r#"{"name":"root","packageManager":"pnpm@10.33.2"}"#,
+    );
+    repo.write(
+        "work[ab]/pnpm-workspace.yaml",
+        "packages: ['../work[ab]/apps/*']",
+    );
+    repo.write("work[ab]/pnpm-lock.yaml",r#"{"lockfileVersion":"9.0","importers":{".":{},"../worka/apps/alpha":{},"../workb/apps/beta":{}}}"#);
+    repo.commit("members selected by pnpm 10.33.2");
+    for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+        let result = repo.cmd(
+            CLI,
+            &["--workspace-root", ".", "-C", "work[ab]", args[0], args[1]],
+        );
+        assert!(result.status.success(), "{}", report(&result));
+        if args[0] == "repair" {
+            assert_eq!(
+                graph(&result.stdout)["importers"],
+                json!({".":{},"../worka/apps/alpha":{},"../workb/apps/beta":{}})
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_hook_reports_canonical_order_for_the_selected_runner() {
+    let repo = Repo::new();
+    repo.write("package.json", r#"{"packageManager":"pnpm@9.15.2"}"#);
+    let doc = json!({"lockfileVersion":"9.0","pnpmfileChecksum":"recorded","importers":{".":{"optionalDependencies":{"opt":{"specifier":"1.0.0","version":"1.0.0"}},"devDependencies":{"dev":{"specifier":"1.0.0","version":"1.0.0"}}}},"packages":{"dev@1.0.0":{"resolution":{}},"opt@1.0.0":{"resolution":{}}},"snapshots":{"dev@1.0.0":{},"opt@1.0.0":{}}});
+    let lock = Lockfile::parse(&doc.to_string()).unwrap();
+    repo.write(
+        "pnpm-lock.yaml",
+        &lock
+            .to_yaml(locksmith::FormatOptions {
+                canonical: true,
+                pnpm_major: Some(9),
+            })
+            .unwrap(),
+    );
+    let result = repo.cmd(CLI, &["validate", "--workspace", "--canonical"]);
+    assert!(
+        report(&result).contains("source for the recorded pnpmfile"),
+        "{}",
+        report(&result)
+    );
+    let override_version = repo.cmd(
+        CLI,
+        &[
+            "validate",
+            "--workspace",
+            "--canonical",
+            "--pnpm-version",
+            "10.33.2",
+        ],
+    );
+    assert_eq!(
+        override_version.status.code(),
+        Some(1),
+        "{}",
+        report(&override_version)
+    );
+}
+
+#[test]
+fn worktree_hook_rejects_oversized_source_and_data_files() {
+    let repo = Repo::new();
+    let source = "require('fs').readFileSync('large.txt','utf8'); exports.hooks={};";
+    repo.write(".pnpmfile.cjs", source);
+    record_hook_checksum(&repo, &sha256_hook(source));
+    for path in ["large.txt", ".pnpmfile.cjs"] {
+        fs::File::create(repo.0.path().join(path))
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        let out = repo.cmd(CLI, &["validate", "--workspace"]);
+        assert!(
+            !out.status.success() && report(&out).contains("exceeds"),
+            "{}",
+            report(&out)
+        );
+    }
 }

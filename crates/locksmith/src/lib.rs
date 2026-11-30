@@ -42,6 +42,7 @@ pub use model::config::{
 };
 pub use model::error::{Conflict, ConflictKind, LockfileError, PeerIssue, ValidationIssue};
 pub use model::graph::DependencyClosure;
+pub use model::pin::package_key;
 pub use model::registry::{RegistryMetadata, RegistryRequest};
 pub use model::schema::DocumentKind;
 pub use node_semver::Version;

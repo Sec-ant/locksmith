@@ -41,7 +41,13 @@ pub fn run(
     let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
     let mut blobs = Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
     let mut project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
-    let mut working = Project::from_files_with_depth(None, max_depth, working_file)?;
+    let mut working = Project::from_files_with_depth(None, max_depth, |p, hook| {
+        if hook {
+            crate::hooks::working_source(Path::new("."), workspace_root, p)
+        } else {
+            working_file(p)
+        }
+    })?;
     let base_hooks =
         crate::hooks::Hooks::git(&mut project, tree, prefix, max_depth, &blobs.conflicts)?;
     let work_hooks =
@@ -180,7 +186,7 @@ pub fn run(
         working.pnpm_version.as_ref().map(|v| v.major()),
         ui,
         |registry| {
-            locksmith::converge(
+            let result = locksmith::converge(
                 &baseline,
                 &candidate,
                 &changes,
@@ -193,26 +199,15 @@ pub fn run(
                     no_orphans,
                 },
             )
-            .map_err(|e| vec![e])
+            .map_err(|e| vec![e])?;
+            if work_hooks.can_change_graph() {
+                config
+                    .verify_converged_publications(&result, &candidate, registry)
+                    .map_err(|e| vec![e])?;
+            }
+            Ok(result)
         },
     )?;
-    // The installed graph witnesses the worktree hook's published dependency
-    // records. A baseline-only snapshot may come from different helper files.
-    if work_hooks.can_change_graph()
-        && let (Some(merged), Some(installed)) = (result.project(), candidate.project())
-        && !config.has_identity_pnpmfile(installed.get("pnpmfileChecksum"))
-    {
-        for section in ["packages", "snapshots"] {
-            for (id, record) in merged[section].as_object().into_iter().flatten() {
-                if installed[section].get(id) != Some(record) {
-                    return Err(format!(
-                        "pnpmfile: the installed graph does not witness {section} / {id}"
-                    )
-                    .into());
-                }
-            }
-        }
-    }
     work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
     Ok((

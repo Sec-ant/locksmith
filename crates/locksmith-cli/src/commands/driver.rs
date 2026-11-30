@@ -252,7 +252,8 @@ fn check_hook_declarations(
     let Some(project) = result.project() else {
         return Ok(());
     };
-    let Some(hook) = &context.configuration.resolution.pnpmfile_checksum else {
+    let hook = &context.configuration.resolution.pnpmfile_checksum;
+    if !context.configuration.resolution.has_pnpmfile() {
         if project.get("pnpmfileChecksum").is_some() {
             return Err("source for the recorded pnpmfile is unavailable; merge with the effective workspace declarations".into());
         }
@@ -287,7 +288,7 @@ fn check_hook_declarations(
         let Some(source) = lock.and_then(Lockfile::project) else {
             continue;
         };
-        if config.resolution.pnpmfile_checksum.as_ref() != Some(hook)
+        if &config.resolution.pnpmfile_checksum != hook
             || source["pnpmfileChecksum"] != project["pnpmfileChecksum"]
         {
             continue;
@@ -357,16 +358,26 @@ fn resolve(
             locksmith::MergeTarget::Theirs => "theirs",
         }
     ));
-    let mut read = |path: &str| blobs.read(&tree, &format!("{prefix}{path}"));
-    let (root_name, root) =
-        workspace::read_named_manifest(".", &mut read)?.ok_or("missing root package manifest")?;
+    let mut read = |path: &str, hook: bool| {
+        blobs.read_limit(
+            &tree,
+            &format!("{prefix}{path}"),
+            if hook {
+                crate::hooks::MAX_HOOK_BYTES
+            } else {
+                usize::MAX
+            },
+        )
+    };
+    let (root_name, root) = workspace::read_named_manifest(".", |p| read(p, false))?
+        .ok_or("missing root package manifest")?;
     let ((project, hooks), config, merge) =
         target.workspace_for_candidate(Some(&root), locks.inputs(), |lock| -> Result<_> {
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
             let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
             let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts)?;
             let config =
-                project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc"))?;
+                project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc", false))?;
             Ok(((project, hooks), config))
         })?;
     let dependency_inputs = project_conflicts(&conflicts, prefix, &[&project])?;
@@ -385,7 +396,7 @@ fn resolve(
         )?;
     }
     for (source, revision) in sources.iter_mut().zip(revisions) {
-        crate::hooks::Hooks::git(source, revision, prefix, 0, &BTreeSet::new())?;
+        crate::hooks::Hooks::configure_git(source, revision, prefix, 0, &BTreeSet::new())?;
     }
     let [base, ours, theirs] = sources.each_ref().map(|p| p.configuration());
     let configurations = [base?, ours?, theirs?];

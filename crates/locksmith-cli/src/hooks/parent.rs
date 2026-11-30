@@ -4,19 +4,19 @@ use std::{borrow::Borrow, cell::OnceCell};
 use locksmith::WorkspaceConfig;
 use serde_json::Value;
 
-use super::independence::repository_independent;
+use super::independence::{JsonInputs, publication_inputs};
 use crate::{Result, git};
 
 pub(crate) struct ParentInputs<'a> {
     target: &'a WorkspaceConfig,
-    independent: OnceCell<bool>,
+    inputs: OnceCell<Option<JsonInputs>>,
 }
 
 impl<'a> ParentInputs<'a> {
     pub fn new(target: &'a WorkspaceConfig) -> Self {
         Self {
             target,
-            independent: OnceCell::new(),
+            inputs: OnceCell::new(),
         }
     }
 
@@ -29,9 +29,6 @@ impl<'a> ParentInputs<'a> {
         lock_path: &str,
         load: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        if git::same_hook_inputs(revision, target_tree, lock_path)? {
-            return load().map(Some);
-        }
         // pnpm excludes global hooks from the recorded hash. For multiple
         // local hooks the hash does not attest to their execution order.
         let Some(target_hook) = &self.target.resolution.pnpmfile_checksum else {
@@ -45,9 +42,6 @@ impl<'a> ParentInputs<'a> {
                 .contains_key("globalPnpmfile")
             || !self.target.matches_pnpmfile(recorded)
         {
-            return Ok(None);
-        }
-        if target_hook.is_object() && !self.proves(target_hook) {
             return Ok(None);
         }
         let source = load()?;
@@ -69,20 +63,63 @@ impl<'a> ParentInputs<'a> {
             Value::Object(_) => target_hook == files,
             // An explicit effective context can carry just the digest. The Git
             // parent's local source must authenticate against that same digest.
-            Value::String(_) => config.matches_pnpmfile(recorded) && self.proves(files),
+            Value::String(_) => config.matches_pnpmfile(recorded),
             _ => false,
         };
-        Ok(matches.then_some(source))
-    }
-
-    fn proves(&self, files: &Value) -> bool {
-        let Some(files) = files.as_object().filter(|files| files.len() == 1) else {
-            return false;
+        if !matches {
+            return Ok(None);
+        }
+        let files = files.as_object().expect("source hook files");
+        let Some((path, body)) = files.iter().next().filter(|_| files.len() == 1) else {
+            return Ok(None);
         };
-        let (path, source) = files.iter().next().expect("one local pnpmfile");
-        path.ends_with(".cjs")
-            && source
-                .as_str()
-                .is_some_and(|s| *self.independent.get_or_init(|| repository_independent(s)))
+        let Some(body) = body.as_str().filter(|_| path.ends_with(".cjs")) else {
+            return Ok(None);
+        };
+        let Some(inputs) = self.inputs.get_or_init(|| publication_inputs(body)) else {
+            return Ok(None);
+        };
+        if inputs.is_empty() {
+            return Ok(Some(source));
+        }
+        // Resolve literal JSON reads only when Git proves they are ordinary files.
+        // A link or a missing file could load a different JS module instead.
+        if !git::same_non_lock_files(revision, target_tree, lock_path)? {
+            return Ok(None);
+        }
+        let prefix = lock_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let hook = crate::workspace::repo_relative(prefix, path, prefix.split('/').count())?;
+        let mut blobs = git::Blobs::open(&[], &[])?;
+        if !plain_blob(&mut blobs, revision, &hook)? {
+            return Ok(None);
+        }
+        let dir = hook.rsplit_once('/').map_or("", |(p, _)| p);
+        for (file, key) in inputs {
+            let path = if dir.is_empty() {
+                file.clone()
+            } else {
+                format!("{dir}/{file}")
+            };
+            if !plain_blob(&mut blobs, revision, &path)? {
+                return Ok(None);
+            }
+            let Some(body) = blobs.read_limit(revision, &path, super::MAX_HOOK_BYTES)? else {
+                return Ok(None);
+            };
+            let data: Value = serde_json::from_str(&body)?;
+            if !data
+                .get(key)
+                .is_some_and(|v| !v.is_array() && !v.is_object())
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(source))
     }
+}
+
+fn plain_blob(blobs: &mut git::Blobs, revision: &str, path: &str) -> Result<bool> {
+    Ok(blobs
+        .linked_object(revision, "", path)?
+        .is_some_and(|e| e.kind == git::ObjectKind::Blob && e.links == 0))
 }

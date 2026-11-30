@@ -22,7 +22,7 @@ pub(super) fn repair<'a>(
     );
     let overrides = manifest::Overrides::new(metadata, context.configuration);
     let allow_importer_edit = |id: &str| {
-        if !effective_manifests && context.configuration.resolution.pnpmfile_checksum.is_some() {
+        if !effective_manifests && context.configuration.resolution.has_pnpmfile() {
             return Err(missing(
                 &["importers", id],
                 "pnpmfile may transform this manifest; repairing its importer requires the effective declarations",

@@ -5,6 +5,22 @@ impl WorkspaceConfig {
     /// Check the configured hook sources against the checksum written by pnpm.
     #[must_use]
     pub fn matches_pnpmfile(&self, recorded: Option<&Value>) -> bool {
+        if self.resolution.pnpmfile_checksum.is_none()
+            && self.resolution.parameters.contains_key("globalPnpmfile")
+        {
+            // pnpm 10.13 introduced hashing the (possibly empty) list of local hooks.
+            let many = self
+                .pnpm_version
+                .as_ref()
+                .map(|v| v >= &node_semver::Version::from((10, 13, 0)));
+            return match recorded {
+                None => many != Some(true),
+                Some(hash) => {
+                    many != Some(false)
+                        && hash == "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                }
+            };
+        }
         checksum::hooks_match(self.resolution.pnpmfile_checksum.as_ref(), recorded)
     }
 

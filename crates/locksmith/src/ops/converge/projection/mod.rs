@@ -627,7 +627,7 @@ impl Projector<'_> {
                 && self
                     .registry
                     .is_some_and(|r| !r.unavailable_manifests.contains(pkg))
-                && self.config.resolution.pnpmfile_checksum.is_none()
+                && !self.config.resolution.has_pnpmfile()
                 && patch::hash_in_key(old).is_none()
             {
                 let group = installed_edge.or(old_edge).unwrap().0;
@@ -676,7 +676,7 @@ impl Projector<'_> {
                     });
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
-                        && self.config.resolution.pnpmfile_checksum.is_none()
+                        && !self.config.resolution.has_pnpmfile()
                         && patch::hash_in_key(old).is_none()
                         && declaration.is_some_and(|d| d != spec)
                         && rules[0].contains_key(name)

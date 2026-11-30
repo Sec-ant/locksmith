@@ -176,7 +176,8 @@ fn retain_children(
     let overrides = crate::model::manifest::Overrides::new(base, config);
     let mut versions = None;
     let lookup = options.registry.is_some()
-        && base.get("pnpmfileChecksum").is_none()
+        && ((!config.resolution.has_pnpmfile() && base.get("pnpmfileChecksum").is_none())
+            || options.registry.is_some_and(|data| data.hook_processed))
         && (base.get("packageExtensionsChecksum").is_none()
             || config.resolution.package_extensions.is_some());
     for key in selected {

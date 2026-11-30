@@ -56,7 +56,13 @@ pub fn run(
         locksmith::WorkspaceConfig::project_pnpm_version(&root, lock.recorded_pnpm_version())
     });
     let matching = PeerVersionMatching::for_pnpm(version.as_ref());
-    let mut project = workspace::Project::for_version(root, version, depth, read)?;
+    let mut project = workspace::Project::for_version(root, version, depth, |p, hook| {
+        if hook {
+            crate::hooks::working_source(&dir, workspace_root, p)
+        } else {
+            read(p)
+        }
+    })?;
     // Inspection uses effective peer policy and reads linked provider versions from disk.
     crate::hooks::Hooks::working(&mut project, &dir, workspace_root, depth)?;
     let rules = PeerRules::from_pnpm(&project.config, matching)?;

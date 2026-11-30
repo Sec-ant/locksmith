@@ -349,7 +349,9 @@ impl WorkspaceConfig {
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
         if value["ignorePnpmfile"] != true
-            && let Some(path) = value.get("globalPnpmfile").filter(|p| p.is_string())
+            && let Some(path) = value
+                .get("globalPnpmfile")
+                .filter(|p| p.as_str().is_some_and(|s| !s.is_empty()))
         {
             parameters.insert("globalPnpmfile".into(), path.clone());
         }

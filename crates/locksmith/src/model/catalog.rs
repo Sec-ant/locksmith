@@ -170,6 +170,6 @@ pub(crate) fn tarball_matches(
     let packages = &document["packages"];
     packages
         .get(pin::package_key(&snapshot_key))
+        .or_else(|| packages.get(&snapshot_key))
         .is_some_and(matches)
-        || packages.get(&snapshot_key).is_some_and(matches)
 }

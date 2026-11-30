@@ -121,17 +121,30 @@ fn check(
         manifest.unwrap_or_else(|| serde_json::json!({})),
         lock.recorded_pnpm_version(),
         max_depth,
-        read,
+        |p, hook| {
+            if hook {
+                crate::hooks::working_source(&canonical_root, workspace_root, p)
+            } else {
+                read(p)
+            }
+        },
     )?;
     if !has_root_manifest && !project.workspace {
         return Err("missing root package manifest".into());
     }
     if project.config.get("pnpmfileChecksum").is_none()
+        && (project.config["ignorePnpmfile"] == true
+            || !project.config["globalPnpmfile"].is_string())
         && lock
             .project()
             .is_some_and(|doc| doc.get("pnpmfileChecksum").is_some())
     {
-        lock.validate(options)?;
+        lock.validate(locksmith::ValidateOptions {
+            pnpm_major: options
+                .pnpm_major
+                .or_else(|| project.pnpm_version.as_ref().map(|v| v.major())),
+            ..options
+        })?;
         return Err("workspace validation requires effective manifests: source for the recorded pnpmfile is unavailable".into());
     }
     let hooks =

@@ -39,7 +39,10 @@ pub struct RepairContext<'a> {
 
 /// A parsed repair source that can be reused when more evidence becomes available.
 #[derive(Debug, Clone)]
-pub struct RepairInput(Lockfile);
+pub struct RepairInput {
+    lock: Lockfile,
+    rootless: bool,
+}
 
 /// Repair the supplied YAML against the final workspace. A healthy input is
 /// returned byte-for-byte. Missing or ambiguous evidence produces an error.
@@ -98,7 +101,10 @@ impl RepairInput {
     /// # Errors
     /// Malformed YAML, unsupported versions or conflicting duplicate records return an error.
     pub fn parse(text: &str) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, None).map(Self)
+        Lockfile::parse_for_repair(text, None).map(|lock| Self {
+            lock,
+            rootless: false,
+        })
     }
 
     /// Use a reconciled lock to select an existing copy of a conflicting
@@ -110,7 +116,10 @@ impl RepairInput {
         text: &str,
         reference: &Lockfile,
     ) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, reference.project()).map(Self)
+        Lockfile::parse_for_repair(text, reference.project()).map(|lock| Self {
+            lock,
+            rootless: false,
+        })
     }
 
     /// Reconcile the source projects to select existing copies of conflicting snapshots.
@@ -127,6 +136,13 @@ impl RepairInput {
         Self::parse_with_snapshot_reference(text, &witness)
     }
 
+    /// Allow this repair to omit the root importer for a workspace known to have no root manifest.
+    #[must_use]
+    pub fn allow_rootless(mut self) -> Self {
+        self.rootless = true;
+        self
+    }
+
     /// Check the source's bootstrap against the current workspace.
     ///
     /// # Errors
@@ -139,7 +155,7 @@ impl RepairInput {
         &self,
         context: &RepairContext<'_>,
     ) -> Result<Option<Value>, LockfileError> {
-        let lock = &self.0;
+        let lock = &self.lock;
         if !context
             .configuration
             .matches_config_dependencies(lock.environment())
@@ -175,6 +191,11 @@ impl RepairInput {
         }
         if let Some(root) = context.manifests.get(".") {
             lock.check_package_manager(root, Some(context.configuration))?;
+        } else if !self.rootless {
+            return Err(missing(
+                &["importers", "."],
+                "missing root package manifest",
+            ));
         }
         Ok(env_pruned)
     }
@@ -201,7 +222,7 @@ impl RepairInput {
         context: &RepairContext<'_>,
         effective_manifests: bool,
     ) -> Result<Lockfile, LockfileError> {
-        let lock = &self.0;
+        let lock = &self.lock;
         let doc = lock
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;

@@ -23,6 +23,7 @@ type Scope<'a> = Vec<(&'a str, Value<'a>)>;
 
 pub(super) struct Checker<'a, 'm> {
     module: &'m Module<'a>,
+    pub(super) inputs: super::JsonInputs,
     remaining: usize,
     preparing: bool,
 }
@@ -31,6 +32,7 @@ impl<'a, 'm> Checker<'a, 'm> {
     pub(super) fn new(module: &'m Module<'a>) -> Self {
         Self {
             module,
+            inputs: Default::default(),
             remaining: super::MAX_WORK,
             preparing: false,
         }
@@ -213,7 +215,9 @@ impl<'a, 'm> Checker<'a, 'm> {
                 self.json(&bin.left, scope, depth)?;
                 self.json(&bin.right, scope, depth)?;
             }
-            Expr::BinaryExpression(bin) => {
+            Expr::BinaryExpression(bin)
+                if !matches!(bin.operator.as_str(), "in" | "instanceof") =>
+            {
                 self.json(&bin.left, scope, depth)?;
                 self.json(&bin.right, scope, depth)?;
             }
@@ -250,6 +254,19 @@ impl<'a, 'm> Checker<'a, 'm> {
     ) -> Option<Value<'a>> {
         let key = member_key(member)?;
         let object = member.object();
+        if let Expr::CallExpression(call) = object
+            && call.callee.is_specific_id("require")
+            && let [Argument::StringLiteral(path)] = call.arguments.as_slice()
+            && let Some(file) = path.value.strip_prefix("./")
+            && file.ends_with(".json")
+            && !file.contains(['/', '\\', ':'])
+            && data_key(key)
+        {
+            // Only a primitive own JSON field is admissible. The Git witness
+            // also checks the actual file, preventing module fallback or aliasing.
+            self.inputs.insert((file.to_owned(), key.to_owned()));
+            return Some(Value::Json);
+        }
         if self.preparing
             && matches!(key, "INIT_CWD" | "PWD")
             && matches!(object, Expr::StaticMemberExpression(m) if m.object.is_specific_id("process") && m.property.name == "env")

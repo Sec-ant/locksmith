@@ -212,6 +212,21 @@ impl Lockfile {
         )
     }
 
+    /// Inspect dependencies reachable from all project importers in a single traversal.
+    ///
+    /// # Errors
+    /// Returns an error if the project is missing or a reachable dependency has an invalid reference.
+    pub fn workspace_closure(&self) -> Result<crate::DependencyClosure, LockfileError> {
+        let document = self
+            .project()
+            .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
+        graph::closure(
+            document,
+            DocumentKind::Project,
+            &graph::keys(document, "importers"),
+        )
+    }
+
     /// Check all importer and snapshot edges, package records and catalog pins.
     /// Local `link:` references may refer to directories outside the workspace.
     ///
@@ -327,10 +342,7 @@ impl Lockfile {
                 "packageExtensionsChecksum differs",
             ));
         }
-        if !crate::model::checksum::hooks_match(
-            config.resolution.pnpmfile_checksum.as_ref(),
-            document.get("pnpmfileChecksum"),
-        ) {
+        if !config.matches_pnpmfile(document.get("pnpmfileChecksum")) {
             return Err(crate::model::manifest::mismatch(
                 ".",
                 "workspace",

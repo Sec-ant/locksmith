@@ -44,6 +44,8 @@ tempfile.workspace = true
 ureq = "3"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 base64.workspace = true
+cap-std = "3"
+cap-fs-ext = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

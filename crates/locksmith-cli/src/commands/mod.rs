@@ -91,6 +91,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
             let (original, result, pnpm_major) = match &args.context {
                 Some(context) => repair::from_file(
                     &args.reference,
+                    standalone,
                     context,
                     args.allow_network,
                     args.no_orphans,

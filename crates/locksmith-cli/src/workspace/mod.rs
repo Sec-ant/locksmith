@@ -164,25 +164,29 @@ impl Project {
         recorded_version: Option<node_semver::Version>,
         max_parent_depth: usize,
     ) -> Result<Self> {
-        Self::from_files_with_depth(recorded_version, max_parent_depth, |path| {
+        Self::from_files_with_depth(recorded_version, max_parent_depth, |path, hook| {
             let repo_path = repo_relative(prefix, path, max_parent_depth)?;
-            blobs.read(tree, &repo_path)
+            if hook {
+                blobs.read_limit(tree, &repo_path, crate::hooks::MAX_HOOK_BYTES)
+            } else {
+                blobs.read(tree, &repo_path)
+            }
         })
     }
 
     pub fn from_files_with_depth(
         recorded_version: Option<node_semver::Version>,
         max_parent_depth: usize,
-        mut read: impl FnMut(&str) -> Result<Option<String>>,
+        mut read: impl FnMut(&str, bool) -> Result<Option<String>>,
     ) -> Result<Self> {
-        let manifest = read_manifest(".", &mut read)?;
+        let manifest = read_manifest(".", |p| read(p, false))?;
         let has_root_manifest = manifest.is_some();
         let root = manifest.unwrap_or_else(|| json!({}));
         let recorded_version = if recorded_version.is_none()
             && pnpm_version(&root).is_none_or(|v| {
                 v.major() < 11 && root["devEngines"].get("packageManager").is_some()
             }) {
-            read("pnpm-lock.yaml")?
+            read("pnpm-lock.yaml", false)?
                 .as_deref()
                 .and_then(locksmith::RepairInput::recorded_pnpm_version)
         } else {
@@ -200,7 +204,7 @@ impl Project {
     pub fn from_manifest(
         root: Value,
         recorded_version: Option<node_semver::Version>,
-        read: impl FnMut(&str) -> Result<Option<String>>,
+        read: impl FnMut(&str, bool) -> Result<Option<String>>,
     ) -> Result<Self> {
         Self::from_manifest_with_depth(root, recorded_version, 0, read)
     }
@@ -209,7 +213,7 @@ impl Project {
         root: Value,
         recorded_version: Option<node_semver::Version>,
         max_parent_depth: usize,
-        read: impl FnMut(&str) -> Result<Option<String>>,
+        read: impl FnMut(&str, bool) -> Result<Option<String>>,
     ) -> Result<Self> {
         let version = locksmith::WorkspaceConfig::project_pnpm_version(&root, recorded_version);
         Self::for_version(root, version, max_parent_depth, read)
@@ -219,11 +223,16 @@ impl Project {
         root: Value,
         version: Option<node_semver::Version>,
         max_parent_depth: usize,
-        mut read: impl FnMut(&str) -> Result<Option<String>>,
+        mut read: impl FnMut(&str, bool) -> Result<Option<String>>,
     ) -> Result<Self> {
-        let (mut config, workspace) = settings(&root, version.as_ref(), &mut read)?;
+        let (mut config, workspace) = settings(&root, version.as_ref(), |p| read(p, false))?;
         // The core uses hook identity to select already-locked evidence. A
         // newly composed hook with no matching source must remain unresolved.
+        // Only file contents read at this revision can attest to a repository hook.
+        config
+            .as_object_mut()
+            .expect("workspace settings")
+            .remove("pnpmfileChecksum");
         let mut hooks = serde_json::Map::new();
         let candidates = if config["ignorePnpmfile"] == true {
             Vec::new()
@@ -235,16 +244,14 @@ impl Project {
             )?
         };
         for name in candidates {
-            if let Some(contents) = read(&name)? {
+            if let Some(contents) = read(&name, true)? {
                 hooks.insert(name, Value::String(contents));
                 if config.get("pnpmfile").is_none() {
                     break;
                 }
             }
         }
-        if !hooks.is_empty()
-            || (config["ignorePnpmfile"] != true && config["globalPnpmfile"].is_string())
-        {
+        if !hooks.is_empty() {
             config["pnpmfileChecksum"] = Value::Object(hooks);
         }
         Ok(Self {
@@ -332,6 +339,12 @@ pub fn settings(
             }
             config.as_object_mut().unwrap().extend(settings);
         }
+    }
+    if config["globalPnpmfile"] == "" {
+        config
+            .as_object_mut()
+            .expect("workspace settings")
+            .remove("globalPnpmfile");
     }
     Ok((config, workspace.is_some()))
 }

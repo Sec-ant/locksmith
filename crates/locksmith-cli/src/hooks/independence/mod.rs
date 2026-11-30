@@ -1,6 +1,6 @@
 //! Prove that the same CommonJS hook transforms a publication using only its
 //! manifest. The JS runtime still executes the hook. An unrecognized construct
-//! leaves the caller's ordinary Git input comparison in force.
+//! requires independent publication evidence.
 mod callback;
 
 use std::collections::HashMap;
@@ -17,29 +17,41 @@ use callback::{Checker, Value};
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_WORK: usize = 20_000;
 
-pub(super) fn repository_independent(source: &str) -> bool {
+pub(super) type JsonInputs = std::collections::BTreeSet<(String, String)>;
+
+pub(super) fn publication_inputs(source: &str) -> Option<JsonInputs> {
+    analyze(source, true)
+}
+
+pub(super) fn config_unchanged(source: &str) -> bool {
+    analyze(source, false).is_some()
+}
+
+fn analyze(source: &str, publications: bool) -> Option<JsonInputs> {
     if source.len() > MAX_SOURCE_BYTES {
-        return false;
+        return None;
     }
     // Oxc 0.102 uses recursive descent. Ordinary hooks fit the caller's stack.
     // Reserve stack for more complex programs only for the duration of parsing.
     let (words, operators) = parse_units(source);
     if words <= 192 && operators <= 192 {
-        return check_source(source);
+        return check_source(source, publications);
     }
     let units = words + operators;
     if units > MAX_WORK {
-        return false;
+        return None;
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024 + units * 8192)
-            .spawn_scoped(scope, || check_source(source))
-            .is_ok_and(|worker| worker.join().expect("pnpmfile analysis thread panicked"))
+            .spawn_scoped(scope, || check_source(source, publications))
+            .ok()?
+            .join()
+            .expect("pnpmfile analysis thread panicked")
     })
 }
 
-fn check_source(source: &str) -> bool {
+fn check_source(source: &str, publications: bool) -> Option<JsonInputs> {
     let arena = Allocator::default();
     let parsed = Parser::new(&arena, source, SourceType::cjs())
         .with_options(ParseOptions {
@@ -47,7 +59,10 @@ fn check_source(source: &str) -> bool {
             ..Default::default()
         })
         .parse();
-    !parsed.panicked && parsed.errors.is_empty() && Module::check(&parsed.program.body).is_some()
+    if parsed.panicked || !parsed.errors.is_empty() {
+        return None;
+    }
+    Module::check(&parsed.program.body, publications)
 }
 
 // This bounds parser work before there is an AST. Counting words and potential
@@ -104,10 +119,13 @@ struct Module<'a> {
 }
 
 impl<'a> Module<'a> {
-    fn check(statements: &'a [Statement<'a>]) -> Option<()> {
+    fn check(statements: &'a [Statement<'a>], publications: bool) -> Option<JsonInputs> {
         let mut module = Self::default();
         let mut exports = None;
         for statement in statements {
+            if exports.is_some() {
+                return None;
+            }
             match statement {
                 Statement::FunctionDeclaration(f) if !f.generator => {
                     module.bind(
@@ -141,15 +159,18 @@ impl<'a> Module<'a> {
             let first = match name {
                 "readPackage" => Value::Manifest,
                 "preResolution" => Value::Options,
+                "afterAllResolved" if !publications => Value::Json,
                 _ => return None,
             };
             let function = match expr {
                 Expression::Identifier(id) => module.function(id.name.as_str())?,
                 _ => Callable::expression(expr)?,
             };
-            checker.hook(function, first)?;
+            if publications {
+                checker.hook(function, first)?;
+            }
         }
-        Some(())
+        Some(checker.inputs)
     }
 
     fn bind(&mut self, name: &'a str, value: Binding<'a>) -> Option<()> {

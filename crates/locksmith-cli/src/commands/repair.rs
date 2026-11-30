@@ -71,6 +71,11 @@ pub fn run(
         }
         other => other?,
     };
+    let input = if project.has_root_manifest {
+        input
+    } else {
+        input.allow_rootless()
+    };
     let result = match input.apply_effective(&context) {
         Err(LockfileError::ResolutionRequired { .. }) => {
             input.validate_bootstrap(&context)?;
@@ -138,6 +143,8 @@ fn empty_object() -> Value {
 
 #[derive(Deserialize)]
 struct FileContext {
+    #[serde(default)]
+    rootless: bool,
     manifests: BTreeMap<String, Value>,
     #[serde(default = "empty_object")]
     configuration: Value,
@@ -149,6 +156,7 @@ struct FileContext {
 
 pub fn from_file(
     reference: &str,
+    standalone: bool,
     context_path: &Path,
     allow_network: bool,
     no_orphans: bool,
@@ -156,13 +164,14 @@ pub fn from_file(
     ui: &Ui,
 ) -> Result<(String, Lockfile, Option<u64>)> {
     let FileContext {
+        rootless,
         manifests,
         configuration: settings,
         patches,
         parents: file_parents,
     } = serde_json::from_slice(&fs::read(context_path)?)?;
     let root = manifests.get(".");
-    let (text, mut git_source) = if Path::new(reference).is_file() {
+    let (text, mut git_source) = if standalone {
         (
             fs::read_to_string(reference).map_err(|e| format!("{reference}: {e}"))?,
             None,
@@ -237,23 +246,26 @@ pub fn from_file(
         }
         other => other?,
     };
+    let input = if rootless {
+        input.allow_rootless()
+    } else {
+        input
+    };
     let result = match input.apply_effective(&context) {
         Err(LockfileError::ResolutionRequired { .. }) => {
             input.validate_bootstrap(&context)?;
             let mut git_rc = None;
-            let git_parents = if let Some((commit, prefix, max_depth, _, mut blobs)) = git_source {
+            let git_parents = if let Some((commit, prefix, max_depth, _, blobs)) = &mut git_source {
                 let evidence = if !explicit_parents.is_empty() && needs_git.is_empty() {
                     Vec::new()
                 } else if let Some(parents) = merge_parents {
                     parents.into_iter().flatten().collect()
                 } else {
-                    git_parent_evidence(
-                        &commit, &prefix, max_depth, &text, &config, &mut blobs, ui,
-                    )?
+                    git_parent_evidence(commit, prefix, *max_depth, &text, &config, blobs, ui)?
                 };
                 if allow_network {
                     let rc = format!("{prefix}.npmrc");
-                    git_rc = Some((blobs.read(&commit, &rc)?, blobs.read("HEAD", &rc)?));
+                    git_rc = Some((blobs.read(commit, &rc)?, blobs.read("HEAD", &rc)?));
                 }
                 evidence
             } else {
@@ -282,23 +294,41 @@ pub fn from_file(
             } else {
                 Some(registry::ProjectRc::Working)
             };
-            registry::resolve(
-                registry::Lookup::Merge,
-                &crate::hooks::Hooks::default(),
-                network,
-                &settings,
-                config.pnpm_version.as_ref().map(|v| v.major()),
-                ui,
-                |registry| {
-                    input
-                        .apply_effective(&RepairContext {
-                            parents: &all_parents,
-                            registry,
-                            ..context
-                        })
-                        .map_err(|e| vec![e])
-                },
-            )?
+            let with_parents = RepairContext {
+                parents: &all_parents,
+                ..context
+            };
+            match input.apply_effective(&with_parents) {
+                Err(LockfileError::ResolutionRequired { .. }) if network.is_some() => {
+                    let hooks = match &mut git_source {
+                        Some((commit, prefix, depth, _, blobs))
+                            if config.resolution.has_pnpmfile() =>
+                        {
+                            publication_hooks(commit, prefix, *depth, blobs, &text, &config)?
+                        }
+                        _ => crate::hooks::Hooks::default(),
+                    };
+                    let result = registry::resolve(
+                        registry::Lookup::Merge,
+                        &hooks,
+                        network,
+                        &settings,
+                        config.pnpm_version.as_ref().map(|v| v.major()),
+                        ui,
+                        |registry| {
+                            input
+                                .apply_effective(&RepairContext {
+                                    registry,
+                                    ..with_parents
+                                })
+                                .map_err(|e| vec![e])
+                        },
+                    )?;
+                    hooks.check_lock(&result)?;
+                    result
+                }
+                local => local?,
+            }
         }
         other => other?,
     };
@@ -308,6 +338,47 @@ pub fn from_file(
         result,
         config.pnpm_version.as_ref().map(|v| v.major()),
     ))
+}
+
+fn publication_hooks(
+    commit: &str,
+    prefix: &str,
+    depth: usize,
+    blobs: &mut git::Blobs,
+    text: &str,
+    config: &WorkspaceConfig,
+) -> Result<crate::hooks::Hooks> {
+    let mut project = Project::read_with_depth(
+        blobs,
+        commit,
+        prefix,
+        RepairInput::recorded_pnpm_version(text),
+        depth,
+    )?;
+    let hooks = crate::hooks::Hooks::git(&mut project, commit, prefix, depth, &blobs.conflicts)?;
+    let actual = project.configuration()?;
+    let expected = &config.resolution;
+    let loaded = &actual.resolution;
+    let paths = loaded.parameters.get("pnpmfile").and_then(Value::as_array);
+    let paths_match = match expected.parameters.get("pnpmfile") {
+        Some(paths) => Some(paths) == loaded.parameters.get("pnpmfile"),
+        None => paths.is_none_or(|p| p.len() <= 1),
+    };
+    let checksum_matches = match expected.pnpmfile_checksum.as_ref() {
+        Some(hash @ Value::String(_)) => actual.matches_pnpmfile(Some(hash)),
+        value => value == loaded.pnpmfile_checksum.as_ref(),
+    };
+    if !checksum_matches
+        || !paths_match
+        || expected.parameters.get("globalPnpmfile") != loaded.parameters.get("globalPnpmfile")
+        || hooks.active()
+            && (actual.pnpm_version != config.pnpm_version
+                || loaded.package_extensions != expected.package_extensions)
+    {
+        return Err("effective context does not match the revision's pnpmfile inputs for registry publications".into());
+    }
+    hooks.prepare()?;
+    Ok(hooks)
 }
 
 struct ParentEvidence {
@@ -329,7 +400,7 @@ fn parent_revisions(commit: &str) -> Result<Vec<String>> {
 }
 
 fn hook_is_independent(target: &WorkspaceConfig, lock: &Lockfile) -> bool {
-    target.resolution.pnpmfile_checksum.is_none()
+    !target.resolution.has_pnpmfile()
         || target.has_identity_pnpmfile(lock.project().and_then(|p| p.get("pnpmfileChecksum")))
 }
 
@@ -393,7 +464,13 @@ fn parent_configuration(
         lock.recorded_pnpm_version(),
         max_depth,
     )?;
-    crate::hooks::Hooks::git(&mut project, revision, prefix, max_depth, &blobs.conflicts)?;
+    crate::hooks::Hooks::configure_git(
+        &mut project,
+        revision,
+        prefix,
+        max_depth,
+        &blobs.conflicts,
+    )?;
     project.configuration()
 }
 

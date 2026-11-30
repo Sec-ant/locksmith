@@ -689,7 +689,12 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
             format!("tool@{paren_url}"): {}
         }
     });
-    validate(paren_doc).unwrap();
+    validate(paren_doc.clone()).unwrap();
+    let mut shadow = paren_doc;
+    let normalized = "tool@https://registry.example/tool.tgz?build=";
+    shadow["packages"][format!("tool@{paren_url}")] = shadow["packages"][normalized].clone();
+    shadow["packages"][normalized]["version"] = json!("9.9.9");
+    assert!(validate(shadow).is_err());
 
     // The catalog URL ends with a literal peer-shaped group. Only groups
     // appended after the complete declared URL identify peer instances.

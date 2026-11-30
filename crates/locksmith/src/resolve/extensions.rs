@@ -49,7 +49,7 @@ pub(crate) fn plan(
         return Ok(plan);
     };
     if extensions.is_empty()
-        || cfg.resolution.pnpmfile_checksum.is_some()
+        || cfg.resolution.has_pnpmfile()
         || graph::section(doc, "overrides").is_none_or(|v| v.is_empty())
     {
         return Ok(plan);

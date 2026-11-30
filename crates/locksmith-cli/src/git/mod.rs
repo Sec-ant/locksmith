@@ -19,7 +19,7 @@ pub fn output(args: &[&str]) -> Result<String> {
 
 /// Repository hooks may read any tracked file. Compare their inputs from the
 /// repository root even when the lockfile belongs to a nested workspace.
-pub fn same_hook_inputs(left: &str, right: &str, lock_path: &str) -> Result<bool> {
+pub fn same_non_lock_files(left: &str, right: &str, lock_path: &str) -> Result<bool> {
     let exclude = format!(":(top,exclude,literal){lock_path}");
     let diff = Command::new("git")
         .args([
@@ -519,12 +519,16 @@ impl Blobs {
     }
 
     pub fn read_object(&mut self, object: &str) -> Result<Option<String>> {
-        self.bytes(object)?
+        self.read_object_limit(object, usize::MAX)
+    }
+
+    pub fn read_object_limit(&mut self, object: &str, limit: usize) -> Result<Option<String>> {
+        self.bytes(object, limit)?
             .map(|bytes| String::from_utf8(bytes).map_err(|e| format!("{object}: {e}").into()))
             .transpose()
     }
 
-    fn bytes(&mut self, object: &str) -> Result<Option<Vec<u8>>> {
+    fn bytes(&mut self, object: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         if self.poisoned {
             return Err("git cat-file stream is no longer synchronized".into());
         }
@@ -557,9 +561,9 @@ impl Blobs {
             self.poisoned = true;
             return Err("missing git blob length".into());
         };
-        if kind != Some("blob") {
+        if kind != Some("blob") || length > limit {
             // Drain the non-blob payload + trailing newline so subsequent reads stay aligned.
-            let mut remaining = length + 1;
+            let mut remaining = length;
             let mut scratch = [0u8; 4096];
             while remaining > 0 {
                 let chunk = remaining.min(scratch.len());
@@ -568,6 +572,14 @@ impl Blobs {
                     return Err(err.into());
                 }
                 remaining -= chunk;
+            }
+            let mut delimiter = [0];
+            if output.read_exact(&mut delimiter).is_err() || delimiter[0] != b'\n' {
+                self.poisoned = true;
+                return Err("invalid git cat-file response".into());
+            }
+            if length > limit {
+                return Err(format!("Git blob {object} exceeds {limit} bytes").into());
             }
             return Err(format!("expected a Git blob at {object}").into());
         }
@@ -665,6 +677,13 @@ mod tests {
         let head = checked(git().args(["rev-parse", "HEAD"])).unwrap();
         let tree = checked(git().args(["rev-parse", "HEAD^{tree}"])).unwrap();
         let mut blobs = Blobs::spawn(git(), &[], &[]).unwrap();
+        assert!(
+            blobs
+                .read_object_limit(&format!("{}:fixture.txt", head.trim()), contents.len() - 1)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
         for object in [head.trim(), tree.trim()] {
             let error = blobs.read_object(object).unwrap_err().to_string();
             assert!(error.contains("expected a Git blob"));

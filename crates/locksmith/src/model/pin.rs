@@ -27,7 +27,8 @@ fn trailing_group(reference: &str) -> Option<(&str, &str)> {
 }
 
 /// pnpm removes all trailing groups when deriving a packages key from a snapshot.
-pub(crate) fn package_key(mut snapshot: &str) -> &str {
+#[must_use]
+pub fn package_key(mut snapshot: &str) -> &str {
     while let Some((base, _)) = trailing_group(snapshot) {
         snapshot = base;
     }

@@ -28,7 +28,17 @@
         return __env(key) ?? undefined
       }
       return target[key]
-    }
+    },
+    has(target, key) {
+      return Object.hasOwn(target, key) || typeof key === 'string' && __env(key) != null
+    },
+    getOwnPropertyDescriptor(target, key) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(target, key)
+      if (descriptor || typeof key !== 'string') return descriptor
+      const value = __env(key)
+      if (value != null) return {value, enumerable: true, configurable: true, writable: true}
+    },
+    ownKeys() { throw Error('pnpmfile requires the full environment') }
   })
   globalThis.process = {platform, cwd: () => cwd, env}
   const cache = new Map()
@@ -59,9 +69,12 @@
   }
   globalThis.__hookCjs = load
   const hooks = []
+  let exportsHooks = false
   for (const file of files) {
     const entry = file.endsWith('.mjs') ? await import(file) : load(file)
-    const exported = entry?.hooks ?? entry?.default?.hooks ?? {}
+    const hookMap = entry?.hooks ?? entry?.default?.hooks
+    exportsHooks ||= hookMap != null
+    const exported = hookMap ?? {}
     if (entry?.resolvers || entry?.fetchers || exported.resolvers || exported.fetchers) throw Error(file + ' requires custom pnpm resolution')
     for (const phase of ['updateConfig', 'preResolution', 'readPackage', 'afterAllResolved']) {
       if (exported[phase] !== undefined && typeof exported[phase] !== 'function') {
@@ -126,6 +139,7 @@
     return pkg
   }
   return {
+    exportsHooks,
     configureActive: phases('updateConfig').length > 0,
     read: readers.length > 0,
     after: phases('afterAllResolved').length > 0,

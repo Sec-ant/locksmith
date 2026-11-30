@@ -59,6 +59,12 @@ pub(crate) fn optional_patterns(
 }
 
 impl ResolutionSettings {
+    /// Whether pnpm may run a local or global hook while resolving dependencies.
+    #[must_use]
+    pub fn has_pnpmfile(&self) -> bool {
+        self.pnpmfile_checksum.is_some() || self.parameters.contains_key("globalPnpmfile")
+    }
+
     pub(crate) fn ignored_optional_dependencies_match(
         &self,
         document: &Value,
@@ -171,7 +177,10 @@ impl<'a> ResolutionCompatibility<'a> {
             target.parameters.get("pnpmfile"),
         ) {
             (Some(a), Some(b)) => a == b,
-            _ => true,
+            (Some(paths), None) | (None, Some(paths)) => {
+                paths.as_array().is_some_and(|v| v.len() <= 1)
+            }
+            (None, None) => true,
         };
         let hook_contents_match = match (&source.pnpmfile_checksum, &target.pnpmfile_checksum) {
             (Some(Value::String(_)), Some(Value::Object(_)))
@@ -228,8 +237,7 @@ impl<'a> ResolutionCompatibility<'a> {
                 if !result.unchanged(key)
                     && let Some(additions) = result.additional_dependencies(key)
                     && (additions.is_empty()
-                        || (source.pnpmfile_checksum.is_none()
-                            && document.get("pnpmfileChecksum").is_none()))
+                        || (!source.has_pnpmfile() && document.get("pnpmfileChecksum").is_none()))
                 {
                     result.additions.insert(key, additions);
                 }

@@ -475,18 +475,41 @@ fn a_published_alias_can_supply_its_parents_auto_installed_peer() {
 
 #[test]
 fn convergence_recovers_an_original_range_only_when_it_can_reuse_a_baseline_pin() {
+    check_convergence_range(false);
+    check_convergence_range(true);
+}
+
+fn check_convergence_range(active: bool) {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let registry = Registry::serve(BTreeMap::from([(
-        "parent",
-        json!({"name":"parent","versions":{"2.0.0":{"dependencies":{"child":"^1"}},"3.0.0":{"dependencies":{"child":"1.1.0"}}}}),
-    )]));
+    let registry = Registry::serve(BTreeMap::from([
+        ("child", json!({"name":"child","versions":{"1.0.0":{}}})),
+        (
+            "parent",
+            json!({"name":"parent","versions":{"2.0.0":{"dependencies":{"child":if active {"1.1.0"} else {"^1"}}},"3.0.0":{"dependencies":{"child":"1.1.0"}}}}),
+        ),
+    ]));
     fs::write(
         root.join(".npmrc"),
         format!("registry={}/local/\n", registry.base),
     )
     .unwrap();
-    let graph = |parent: &str, child: &str| json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":parent,"version":parent}}}},"packages":{format!("parent@{parent}"):{"resolution":{"integrity":INTEGRITY}},format!("child@{child}"):{"resolution":{"integrity":INTEGRITY}}},"snapshots":{format!("parent@{parent}"):{"dependencies":{"child":child}},format!("child@{child}"): {}}});
+    let hook = "exports.hooks={readPackage(p){if(p.name==='parent' && p.version==='2.0.0') p.dependencies.child='^1'; if(p.name==='child' && process.env.NODE_ENV==='changed') p.dependencies.extra='1.0.0'; return p}}";
+    if active {
+        fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
+    }
+    let graph = |parent: &str, child: &str| {
+        let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":parent,"version":parent}}}},"packages":{format!("parent@{parent}"):{"resolution":{"integrity":INTEGRITY}},format!("child@{child}"):{"resolution":{"integrity":INTEGRITY}}},"snapshots":{format!("parent@{parent}"):{"dependencies":{"child":child}},format!("child@{child}"): {}}});
+        if active {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            doc["pnpmfileChecksum"] = json!(format!(
+                "sha256-{}",
+                base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+            ));
+        }
+        doc
+    };
     write(
         root,
         "package.json",
@@ -526,6 +549,18 @@ fn convergence_recovers_an_original_range_only_when_it_can_reuse_a_baseline_pin(
     );
     assert!(online["snapshots"].get("child@1.1.0").is_none());
     assert!(!root.join("node_modules").exists());
+    if active {
+        let denied = command(root, CLI)
+            .args(["converge", "HEAD", "--allow-network"])
+            .env("NODE_ENV", "changed")
+            .output()
+            .unwrap();
+        assert!(
+            !denied.status.success()
+                && denied.stdout.is_empty()
+                && String::from_utf8_lossy(&denied.stderr).contains("child@1.0.0")
+        );
+    }
     for (release, missing) in [("3.0.0", false), ("4.0.0", true)] {
         write(
             root,
@@ -545,12 +580,11 @@ fn convergence_recovers_an_original_range_only_when_it_can_reuse_a_baseline_pin(
         );
     }
     let requests = registry.finish();
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.path == "/local/parent" && request.auth.is_none())
-    );
+    assert_eq!(requests.len(), if active { 6 } else { 3 });
+    assert!(requests.iter().all(|request| matches!(
+        request.path.as_str(),
+        "/local/parent" | "/local/child"
+    ) && request.auth.is_none()));
 }
 
 #[test]
@@ -763,11 +797,15 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         ("child", json!({"name":"child","versions":{"1.0.0":{}}})),
     ]));
     let hook = r#"exports.hooks = { readPackage(pkg) {
+      if (pkg.effective) throw Error('workspace manifest applied twice')
       if (pkg.policy === 'replace') {
         if (pkg.dependencies.fromExtension !== '1.0.0') throw Error('missing package extension')
         pkg.dependencies = {child: '1.0.0'}
       }
       return pkg
+    }, afterAllResolved(lock) {
+      if (process.env.NODE_ENV === 'reject-lock') throw Error('publication policy rejects lock')
+      return lock
     }}"#;
     fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
     let checksum = format!(
@@ -809,10 +847,63 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         lock["snapshots"]["widget@1.0.0"]["dependencies"],
         json!({"child":"1.0.0"})
     );
+    let mut effective: Value =
+        serde_json::from_slice(&fs::read(root.join("package.json")).unwrap()).unwrap();
+    effective["effective"] = json!(true);
+    let settings: Value =
+        serde_json::from_slice(&fs::read(root.join("pnpm-workspace.yaml")).unwrap()).unwrap();
+    let mut context = json!({"manifests":{".":effective},"configuration":settings});
+    context["configuration"]["pnpmfileChecksum"] = json!(checksum);
+    write(root, "context.json", &context);
+    let from_context = output(run(
+        root,
+        CLI,
+        &[
+            "repair",
+            "HEAD",
+            "--context",
+            "context.json",
+            "--allow-network",
+        ],
+    ));
+    assert_eq!(from_context, lock);
+    let rejected = command(root, CLI)
+        .args([
+            "repair",
+            "HEAD",
+            "--context",
+            "context.json",
+            "--allow-network",
+        ])
+        .env("NODE_ENV", "reject-lock")
+        .output()
+        .unwrap();
+    assert!(
+        rejected.stdout.is_empty()
+            && !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr)
+                .contains("publication policy rejects lock")
+    );
+    context["configuration"]["pnpmfileChecksum"] = json!("stale");
+    write(root, "context.json", &context);
+    let stale = run(
+        root,
+        CLI,
+        &[
+            "repair",
+            "HEAD",
+            "--context",
+            "context.json",
+            "--allow-network",
+        ],
+    );
+    assert!(!stale.status.success() && stale.stdout.is_empty());
     let requests = registry.finish();
     assert_eq!(
         requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-        ["/widget", "/child"]
+        [
+            "/widget", "/child", "/widget", "/child", "/widget", "/child"
+        ]
     );
     assert!(
         requests

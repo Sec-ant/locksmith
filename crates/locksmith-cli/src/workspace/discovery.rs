@@ -693,7 +693,11 @@ fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Normalize a parent-relative glob match without resolving symlinks in its importer ID.
-pub(super) fn importer_id(root: &Path, path: &str) -> String {
+fn importer_id(root: &Path, path: &str) -> String {
+    retrace(root, path, false)
+}
+
+pub(super) fn retrace(root: &Path, path: &str, pattern: bool) -> String {
     if !path.starts_with("../") && path != ".." {
         return path.to_owned();
     }
@@ -707,10 +711,12 @@ pub(super) fn importer_id(root: &Path, path: &str) -> String {
         .expect("workspace ancestor")
         .components()
         .peekable();
-    while from
-        .peek()
-        .is_some_and(|part| parts.peek().is_some_and(|name| part.as_os_str() == *name))
-    {
+    while from.peek().is_some_and(|part| {
+        parts.peek().is_some_and(|name| {
+            part.as_os_str() == *name
+                && !(pattern && name.contains(['*', '?', '[', '{', '(', '\\']))
+        })
+    }) {
         from.next();
         parts.next();
     }

@@ -1200,12 +1200,20 @@ fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
     };
     let old_checksum_cfg = checksum_config(json!("hooks/old/pnpmfile.cjs"));
     let ordered = checksum_config(json!(["first.cjs", "second.cjs"]));
+    let unspecified = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum":hook_checksum}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
     let reversed = checksum_config(json!(["second.cjs", "first.cjs"]));
     for (parent, target, reusable) in [
         (&old_cfg, &new_script_cfg, false),
         (&old_cfg, &new_checksum_cfg, false),
         (&old_checksum_cfg, &new_checksum_cfg, false),
         (&ordered, &reversed, false),
+        (&ordered, &unspecified, false),
+        (&unspecified, &ordered, false),
+        (&old_checksum_cfg, &unspecified, true),
         (&ordered, &ordered, true),
     ] {
         let result = repair(

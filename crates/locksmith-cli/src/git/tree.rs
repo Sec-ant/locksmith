@@ -90,6 +90,10 @@ impl Blobs {
     }
 
     pub fn read(&mut self, tree: &str, path: &str) -> Result<Option<String>> {
+        self.read_limit(tree, path, usize::MAX)
+    }
+
+    pub fn read_limit(&mut self, tree: &str, path: &str, limit: usize) -> Result<Option<String>> {
         let mut location = TreePath::new(tree);
         if !location.follow(self, path.as_bytes())?.inside(path)? {
             return Ok(None);
@@ -98,7 +102,7 @@ impl Blobs {
         if entry.kind != ObjectKind::Blob {
             return Err(format!("expected a Git blob at {tree}:{path}").into());
         }
-        self.read_object(&entry.id)
+        self.read_object_limit(&entry.id, limit)
     }
 
     pub fn linked_object(
@@ -112,7 +116,7 @@ impl Blobs {
             return Ok(None);
         }
         let mut ancestors = BTreeSet::from([location.physical_path()]);
-        for part in path.split('/') {
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
             if !location.follow(self, part.as_bytes())?.inside(path)?
                 || (location.current().kind == ObjectKind::Tree
                     && !ancestors.insert(location.physical_path()))
@@ -231,7 +235,9 @@ impl TreePath {
                 if self.links > 40 {
                     return Ok(Destination::Missing);
                 }
-                let target = blobs.bytes(&entry.id)?.ok_or("missing Git symlink blob")?;
+                let target = blobs
+                    .bytes(&entry.id, 64 * 1024)?
+                    .ok_or("missing Git symlink blob")?;
                 if target.is_empty() {
                     return Ok(Destination::Missing);
                 }

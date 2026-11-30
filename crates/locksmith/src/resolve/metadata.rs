@@ -57,10 +57,7 @@ pub(crate) fn check_repair_configuration(
     ) {
         return Err(mismatch("packageExtensionsChecksum"));
     }
-    if !crate::model::checksum::hooks_match(
-        cfg.resolution.pnpmfile_checksum.as_ref(),
-        doc.get("pnpmfileChecksum"),
-    ) {
+    if !cfg.matches_pnpmfile(doc.get("pnpmfileChecksum")) {
         return Err(mismatch("pnpmfileChecksum"));
     }
     if !cfg.matches_optional_header_for_repair(doc)? {

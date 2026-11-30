@@ -204,7 +204,7 @@ pub(crate) fn need_version(
 ) -> LockfileError {
     let lookup = lookup(name, spec, config);
     if lookup.is_some()
-        && config.resolution.pnpmfile_checksum.is_some()
+        && config.resolution.has_pnpmfile()
         && !registry.is_some_and(|r| r.hook_processed)
     {
         return missing(
@@ -297,8 +297,7 @@ pub(crate) fn declaration(
     } else {
         vec!["snapshots", key, name]
     };
-    let lookup = if config.resolution.pnpmfile_checksum.is_none()
-        || registry.is_some_and(|r| r.hook_processed)
+    let lookup = if !config.resolution.has_pnpmfile() || registry.is_some_and(|r| r.hook_processed)
     {
         RegistryRequest::manifest(key)
     } else {
@@ -357,7 +356,7 @@ pub(crate) fn records(
         return Ok(Value::Null);
     }
     let config = context.configuration;
-    if (config.resolution.pnpmfile_checksum.is_some() || metadata.get("pnpmfileChecksum").is_some())
+    if (config.resolution.has_pnpmfile() || metadata.get("pnpmfileChecksum").is_some())
         && !registry.hook_processed
     {
         return Err(missing(
@@ -525,6 +524,114 @@ pub(crate) fn records(
     }
     missing_requests.finish()?;
     Ok(output)
+}
+
+impl WorkspaceConfig {
+    /// Check that converged package and snapshot records are witnessed by the installed
+    /// lock or by original publications processed with the target workspace's pnpmfile.
+    ///
+    /// # Errors
+    /// Returns a resolution error or a request for missing publication metadata.
+    pub fn verify_converged_publications(
+        &self,
+        result: &crate::Lockfile,
+        installed: &crate::Lockfile,
+        registry: Option<&RegistryMetadata>,
+    ) -> Result<(), LockfileError> {
+        let (Some(doc), Some(installed)) = (result.project(), installed.project()) else {
+            return Err(missing(&["importers"], "expected a project lockfile"));
+        };
+        if self.has_identity_pnpmfile(installed.get("pnpmfileChecksum")) {
+            return Ok(());
+        }
+        for section in ["packages", "snapshots"] {
+            for (key, record) in graph::section(doc, section).into_iter().flatten() {
+                if installed[section].get(key) == Some(record) {
+                    continue;
+                }
+                let data = registry.ok_or_else(|| {
+                    missing(
+                        &[section, key],
+                        "pnpmfile: the installed graph does not witness this record",
+                    )
+                })?;
+                data.verify_hook_record(doc, section, key, self)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RegistryMetadata {
+    fn verify_hook_record(
+        &self,
+        doc: &Value,
+        section: &str,
+        key: &str,
+        config: &WorkspaceConfig,
+    ) -> Result<(), LockfileError> {
+        let unresolved = || {
+            missing(
+                &[section, key],
+                "pnpmfile: the installed graph does not witness this record",
+            )
+        };
+        if !self.hook_processed || pin::package_key(key) != key {
+            return Err(unresolved());
+        }
+        let publication = self.releases.get(key).ok_or_else(|| {
+            if self.unavailable_manifests.contains(key) {
+                unresolved()
+            } else {
+                request(unresolved(), RegistryRequest::manifest(key))
+            }
+        })?;
+        let raw = &publication.manifest;
+        let rules = manifest::Overrides::new(doc, config);
+        let declarations = published_declarations(raw, key, &rules, config, &mut BTreeSet::new())?;
+        let recorded = &doc["packages"][key]["resolution"];
+        let mut resolution = json!({"integrity":publication.resolution["integrity"]});
+        if let Some(url) = recorded.get("tarball") {
+            if Some(url) != raw["dist"].get("tarball") {
+                return Err(unresolved());
+            }
+            resolution["tarball"] = url.clone();
+        }
+        if !declarations.peers.is_empty()
+            || !resolution["integrity"].is_string()
+            || doc["packages"].get(key) != Some(&package_record(raw, &resolution))
+        {
+            return Err(unresolved());
+        }
+        if section == "packages" {
+            return Ok(());
+        }
+        let record = doc["snapshots"][key].as_object().ok_or_else(unresolved)?;
+        if record.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "dependencies" | "optionalDependencies" | "optional"
+            )
+        }) {
+            return Err(unresolved());
+        }
+        let mut count = 0;
+        for group in ["dependencies", "optionalDependencies"] {
+            if let Some(edges) = record.get(group) {
+                count += edges.as_object().ok_or_else(unresolved)?.len();
+            }
+        }
+        if count != declarations.ordinary.len()
+            || !declarations.ordinary.iter().all(|(name, (group, spec))| {
+                doc["snapshots"][key][*group][name]
+                    .as_str()
+                    .is_some_and(|p| accepts_pin(name, spec, p, doc, Some(config)))
+            })
+        {
+            return Err(unresolved());
+        }
+        Ok(())
+    }
 }
 
 fn package_record(raw: &Value, resolution: &Value) -> Value {

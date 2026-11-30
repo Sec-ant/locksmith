@@ -278,6 +278,8 @@ pub(super) struct Repair {
     #[serde(default)]
     effective_manifests: bool,
     #[serde(default)]
+    rootless: bool,
+    #[serde(default)]
     pub canonical: bool,
 }
 
@@ -314,6 +316,11 @@ impl Repair {
             no_orphans: self.no_orphans,
         };
         let input = locksmith::RepairInput::parse(yaml)?;
+        let input = if self.rootless {
+            input.allow_rootless()
+        } else {
+            input
+        };
         let lock = if self.effective_manifests {
             input.apply_effective(&ctx)?
         } else {

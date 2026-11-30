@@ -56,7 +56,7 @@ pub(super) fn expand(
         // tinyglobby 0.2.14 also folds literal components that retrace the
         // ascent. Brace expansion and wildcard matching happen afterwards.
         normalized = if runner.is_some_and(|v| v >= &Version::from((10, 11, 1))) {
-            super::discovery::importer_id(root, &path)
+            super::discovery::retrace(root, &path, true)
         } else {
             path
         };

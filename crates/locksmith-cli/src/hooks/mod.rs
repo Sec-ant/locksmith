@@ -25,6 +25,18 @@ use crate::{
     workspace::{self, Project},
 };
 use files::Files;
+pub(crate) use files::MAX_HOOK_BYTES;
+
+pub(crate) fn working_source(
+    cwd: &Path,
+    root: Option<&Path>,
+    path: &str,
+) -> Result<Option<String>> {
+    if !cwd.join(path).try_exists()? {
+        return Ok(None);
+    }
+    Files::working(cwd, root)?.read(path).map(Some)
+}
 
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -65,6 +77,32 @@ impl Hooks {
             Files::git(tree, prefix, depth, conflicts)
         })
     }
+    /// Source locks only need the configuration resulting from updateConfig.
+    /// Closed modules exporting only readPackage/preResolution have no load-time effects.
+    pub fn configure_git(
+        project: &mut Project,
+        tree: &str,
+        prefix: &str,
+        depth: usize,
+        conflicts: &BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        if project.config["globalPnpmfile"].is_null()
+            && let Some(files) = project.config["pnpmfileChecksum"].as_object()
+            && workspace::hook_paths_with_depth(&project.config, depth)?
+                .iter()
+                .all(|path| {
+                    path.ends_with(".cjs")
+                        && files
+                            .get(path)
+                            .and_then(Value::as_str)
+                            .is_some_and(independence::config_unchanged)
+                })
+        {
+            return Ok(());
+        }
+        Self::git(project, tree, prefix, depth, conflicts).map(drop)
+    }
+
     pub fn working(
         project: &mut Project,
         cwd: &Path,
@@ -78,7 +116,10 @@ impl Hooks {
         depth: usize,
         files: impl FnOnce() -> Result<Files>,
     ) -> Result<Self> {
-        if project.config.get("pnpmfileChecksum").is_none() {
+        let global = project.config["globalPnpmfile"]
+            .as_str()
+            .filter(|_| project.config["ignorePnpmfile"] != true);
+        if project.config.get("pnpmfileChecksum").is_none() && global.is_none() {
             if project.config["ignorePnpmfile"] != true
                 && project.config.get("pnpmfile").is_some()
                 && project
@@ -92,7 +133,6 @@ impl Hooks {
             return Ok(Self::default());
         }
         let files = files()?;
-        let global = project.config["globalPnpmfile"].as_str();
         let has_global = global.is_some();
         let version = project.pnpm_version.as_ref().map(ToString::to_string);
         let mut paths = Vec::new();
@@ -116,7 +156,7 @@ impl Hooks {
         rt.set_loader(files.clone(), files.clone());
         let context = Context::full(&rt)?;
         let major = project.pnpm_version.as_ref().map(|v| v.major());
-        let (read, after, pre, configure) = context.with(|ctx| -> Result<_> {
+        let (read, after, pre, configure, exports_hooks) = context.with(|ctx| -> Result<_> {
             let run = || -> rquickjs::Result<_> {
                 let cwd = files.cwd.to_string_lossy().into_owned();
                 let reader = files.clone();
@@ -166,6 +206,7 @@ impl Hooks {
                     api.get("after")?,
                     api.get("pre")?,
                     api.get::<_, bool>("configureActive")?,
+                    api.get::<_, bool>("exportsHooks")?,
                 );
                 ctx.globals().set("__locksmithHooks", api)?;
                 Ok(flags)
@@ -174,6 +215,15 @@ impl Hooks {
                 .catch(&ctx)
                 .map_err(|e| format!("pnpmfile: {e}").into())
         })?;
+        // A global module may export finders or nothing at all. pnpm only
+        // records a hook checksum when at least one hooks object was exported.
+        if has_global && !exports_hooks && project.config.get("pnpmfileChecksum").is_none() {
+            project
+                .config
+                .as_object_mut()
+                .expect("workspace settings")
+                .remove("globalPnpmfile");
+        }
         let mut session = Session {
             context,
             deadline,
@@ -285,7 +335,7 @@ impl Hooks {
                 .ok_or("pnpmfile afterAllResolved requires a project lock")?;
             let view = match s.major {
                 Some(12) => std::borrow::Cow::Borrowed(raw),
-                Some(9..=11) => std::borrow::Cow::Owned(legacy_resolution(raw)?),
+                Some(9..=11) => std::borrow::Cow::Owned(legacy_resolution(raw, lock)?),
                 _ => return Err("afterAllResolved requires the project's pnpm version".into()),
             };
             let result: Value = s.call("checkLock", &view)?;
@@ -344,19 +394,29 @@ impl Session {
 
 // pnpm 9–11 pass the in-memory graph to afterAllResolved, with resolved
 // snapshots keyed by peer identity and importer specifiers in a separate map.
-fn legacy_resolution(raw: &Value) -> Result<Value> {
+fn legacy_resolution(raw: &Value, source: &Lockfile) -> Result<Value> {
     let mut lock = raw.clone();
     let doc = lock.as_object_mut().ok_or("invalid project lock")?;
     let packages = doc.remove("packages").unwrap_or_default();
     if let Some(snapshots) = doc.remove("snapshots") {
         let mut resolved = serde_json::Map::new();
+        let mut checked_closure = false;
         for (id, record) in snapshots.as_object().ok_or("invalid lock snapshots")? {
-            let key = id.split('(').next().unwrap_or(id);
-            let mut meta = packages
+            let key = locksmith::package_key(id);
+            let Some(mut meta) = packages
                 .get(key)
+                .or_else(|| packages.get(id))
                 .and_then(Value::as_object)
                 .cloned()
-                .ok_or_else(|| format!("missing package {key}"))?;
+            else {
+                // A stale orphan has no resolved entry for the hook. Missing
+                // reachable metadata is an error even when convergence kept its input.
+                if !checked_closure {
+                    source.workspace_closure()?;
+                    checked_closure = true;
+                }
+                continue;
+            };
             meta.extend(record.as_object().ok_or("invalid lock snapshot")?.clone());
             resolved.insert(id.clone(), Value::Object(meta));
         }
