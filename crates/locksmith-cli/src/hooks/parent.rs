@@ -54,7 +54,9 @@ impl<'a> ParentInputs<'a> {
         else {
             return Ok(None);
         };
+        // readPackage receives the extended manifest, even if its own source is unchanged.
         if config.pnpm_version != self.target.pnpm_version
+            || !self.target.matches_hook_extensions(config)
             || config.resolution.parameters.contains_key("globalPnpmfile")
         {
             return Ok(None);

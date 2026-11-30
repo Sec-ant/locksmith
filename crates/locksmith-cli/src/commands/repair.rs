@@ -230,7 +230,7 @@ pub fn from_file(
     // A supplied effective manifest describes the importer. It does not attest
     // to the tracked files a hook read when resolving a parent's transitive graph.
     let has_explicit_parents = !explicit_parents.is_empty();
-    let (independent, mut needs_git): (Vec<_>, Vec<_>) = explicit_parents
+    let (independent, needs_git): (Vec<_>, Vec<_>) = explicit_parents
         .into_iter()
         .partition(|p| hook_is_independent(&config, &p.lock));
     let parent_refs: Vec<_> = independent.iter().map(|p| (&p.lock, &p.config)).collect();
@@ -306,20 +306,22 @@ pub fn from_file(
                 Vec::new()
             };
             let mut all_parents = parent_refs.clone();
-            if !has_explicit_parents {
-                all_parents.extend(git_parents.iter().map(|p| (&p.lock, &p.config)));
-            } else {
-                for p in &mut needs_git {
-                    if let Some(git) = git_parents.iter().find(|git| {
+            if has_explicit_parents {
+                // Keep the caller's parent order, including when several revisions
+                // contain the same lock but carry different configurations.
+                let mut matched = vec![Vec::new(); needs_git.len()];
+                for git in &git_parents {
+                    if let Some(i) = needs_git.iter().position(|p| {
                         p.lock.project() == git.lock.project()
                             && p.lock.environment() == git.lock.environment()
+                            && hook_inputs_match(&p.config, &git.config)
                     }) {
-                        if !bind_hook_inputs(&mut p.config, &git.config) {
-                            continue;
-                        }
-                        all_parents.push((&p.lock, &p.config));
+                        matched[i].push((&git.lock, &git.config));
                     }
                 }
+                all_parents.extend(matched.into_iter().flatten());
+            } else {
+                all_parents.extend(git_parents.iter().map(|p| (&p.lock, &p.config)));
             }
             let network = if !allow_network {
                 None
@@ -392,9 +394,17 @@ impl GitSource {
             version,
             self.depth,
         )?;
-        if !bind_hook_inputs(config, &project.configuration()?) {
+        let mut declared = project.configuration()?;
+        if !hook_inputs_match(config, &declared) {
             return Ok(None);
         }
+        if let Some(paths) = declared.resolution.parameters.remove("pnpmfile") {
+            config
+                .resolution
+                .parameters
+                .insert("pnpmfile".into(), paths);
+        }
+        config.resolution.pnpmfile_checksum = declared.resolution.pnpmfile_checksum;
         let mut project = project.require_workspace()?;
         let hooks = Hooks::git(
             &mut project,
@@ -405,7 +415,7 @@ impl GitSource {
         )?;
         let actual = project.configuration()?;
         if actual.pnpm_version != config.pnpm_version
-            || actual.resolution.package_extensions != config.resolution.package_extensions
+            || !actual.matches_hook_extensions(config)
             || actual.resolution.parameters.get("globalPnpmfile")
                 != config.resolution.parameters.get("globalPnpmfile")
         {
@@ -436,9 +446,8 @@ impl GitSource {
 }
 
 /// A digest alone does not identify the directory used for relative imports.
-/// Attach the source and ordered paths only after authenticating this revision.
-fn bind_hook_inputs(config: &mut WorkspaceConfig, revision: &WorkspaceConfig) -> bool {
-    let expected = &mut config.resolution;
+fn hook_inputs_match(config: &WorkspaceConfig, revision: &WorkspaceConfig) -> bool {
+    let expected = &config.resolution;
     let loaded = &revision.resolution;
     let paths = loaded.parameters.get("pnpmfile");
     let paths_match = match expected.parameters.get("pnpmfile") {
@@ -449,17 +458,9 @@ fn bind_hook_inputs(config: &mut WorkspaceConfig, revision: &WorkspaceConfig) ->
         Some(hash @ Value::String(_)) => revision.matches_pnpmfile(Some(hash)),
         value => value == loaded.pnpmfile_checksum.as_ref(),
     };
-    if !checksum_matches
-        || !paths_match
-        || expected.parameters.get("globalPnpmfile") != loaded.parameters.get("globalPnpmfile")
-    {
-        return false;
-    }
-    if let Some(paths) = paths {
-        expected.parameters.insert("pnpmfile".into(), paths.clone());
-    }
-    expected.pnpmfile_checksum = loaded.pnpmfile_checksum.clone();
-    true
+    checksum_matches
+        && paths_match
+        && expected.parameters.get("globalPnpmfile") == loaded.parameters.get("globalPnpmfile")
 }
 
 struct ParentEvidence {

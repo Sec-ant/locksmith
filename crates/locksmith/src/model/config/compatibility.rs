@@ -116,7 +116,7 @@ fn wildcard(pattern: &str, value: &str) -> bool {
     true
 }
 
-const EXTENSION_GROUPS: [&str; 4] = [
+pub(crate) const EXTENSION_GROUPS: [&str; 4] = [
     "dependencies",
     "optionalDependencies",
     "peerDependencies",

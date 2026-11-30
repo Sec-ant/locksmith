@@ -382,7 +382,7 @@ pub(crate) fn link_directory<'a>(
     })
 }
 
-fn intersects(selector: Option<&str>, specifier: &str) -> bool {
+pub(crate) fn intersects(selector: Option<&str>, specifier: &str) -> bool {
     let Some(selector) = selector else {
         return true;
     };

@@ -655,6 +655,23 @@ fn extension_order_and_precedence_match_the_native_read_package_input() {
 }
 
 #[test]
+fn disjoint_extension_rules_can_be_reordered_without_changing_a_hook_input() {
+    let a = json!({"dependencies":{"child":"^1"}});
+    let b = json!({"dependencies":{"child":"^2"}});
+    let config = |rules| WorkspaceConfig::from_pnpm(&json!({"packageExtensions":rules})).unwrap();
+    let left = config(json!({"widget@1":a,"other":a,"widget@2":b}));
+    let right = config(json!({"widget@2":b,"widget@1":a,"other":a}));
+    for (name, version) in [("widget", "1.0.0"), ("widget", "2.0.0"), ("other", "1.0.0")] {
+        let raw = json!({"name":name,"version":version});
+        assert_eq!(
+            left.extend_manifest(&raw).unwrap().to_string(),
+            right.extend_manifest(&raw).unwrap().to_string()
+        );
+    }
+    assert!(left.matches_hook_extensions(&right));
+}
+
+#[test]
 fn convergence_batches_publication_evidence_and_preserves_only_unchanged_orphans() {
     let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"effective"})).unwrap();
     let parse = |doc: &serde_json::Value| Lockfile::parse(&doc.to_string()).unwrap();
@@ -718,6 +735,104 @@ fn convergence_batches_publication_evidence_and_preserves_only_unchanged_orphans
     doc["packages"]["b@1.0.0"]["resolution"]["integrity"] = json!("sha512-wrong");
     let errors = config
         .verify_converged_publications(&parse(&doc), &baseline, &installed, Some(&registry))
+        .unwrap_err();
+    assert!(matches!(
+        errors.as_slice(),
+        [LockfileError::ResolutionRequired { request: None, .. }]
+    ));
+}
+
+#[test]
+fn an_installed_snapshot_witnesses_edges_only_for_the_same_package_record() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"active"})).unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{
+        "parent":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}}},
+        "snapshots":{"parent@1.0.0":{}}});
+    let result = Lockfile::parse(&doc.to_string()).unwrap();
+    config
+        .verify_converged_publications(&result, &result, &result, None)
+        .unwrap();
+    doc["packages"]["parent@1.0.0"]["resolution"]["integrity"] = json!("sha512-old");
+    let installed = Lockfile::parse(&doc.to_string()).unwrap();
+    for (dependencies, matches) in [(json!({}), true), (json!({"child":"^1"}), false)] {
+        let mut registry = RegistryMetadata::for_pnpmfile();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "parent".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"parent","version":"1.0.0","dependencies":dependencies,"dist":{
+                "integrity":integrity,"tarball":"https://example.org/parent/-/parent-1.0.0.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let checked =
+            config.verify_converged_publications(&result, &result, &installed, Some(&registry));
+        assert_eq!(checked.is_ok(), matches, "{checked:?}");
+    }
+}
+
+#[test]
+fn convergence_checks_each_installed_peer_instance_against_one_publication() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"active"})).unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let parse = |doc: &serde_json::Value| Lockfile::parse(&doc.to_string()).unwrap();
+    let package = json!({"resolution":{"integrity":integrity}});
+    let mut doc = json!({"lockfileVersion":"9.0","packages":{
+        "wrapper@1.0.0":package,"consumer@1.0.0":package}});
+    doc["packages"]["consumer@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+    for (importer, host) in [(".", "1.0.0"), ("other", "2.0.0")] {
+        let pin = format!("1.0.0(host@{host})");
+        doc["importers"][importer]["dependencies"] = json!({
+            "wrapper":{"specifier":"1.0.0","version":pin},"host":{"specifier":host,"version":host}
+        });
+        doc["packages"][format!("host@{host}")] = package.clone();
+        doc["snapshots"][format!("host@{host}")] = json!({});
+        doc["snapshots"][format!("consumer@{pin}")] = json!({"dependencies":{"host":host}});
+        doc["snapshots"][format!("wrapper@{pin}")] =
+            json!({"dependencies":{"consumer":pin},"transitivePeerDependencies":["host"]});
+    }
+    let installed = parse(&doc);
+    doc["packages"]["wrapper@1.0.0"]["deprecated"] = json!("old");
+    let result = parse(&doc);
+    let request = RegistryRequest::Manifest {
+        name: "wrapper".into(),
+        version: "1.0.0".into(),
+    };
+    let mut registry = RegistryMetadata::for_pnpmfile();
+    let errors = config
+        .verify_converged_publications(&result, &result, &installed, Some(&registry))
+        .unwrap_err();
+    assert!(matches!(errors.as_slice(),
+        [LockfileError::ResolutionRequired { request: Some(r), .. }] if **r == request));
+    registry
+        .insert(
+            &request,
+            json!({"name":"wrapper","version":"1.0.0","deprecated":"old",
+        "dependencies":{"consumer":"^1"},"dist":{"integrity":integrity,
+        "tarball":"https://example.org/wrapper/-/wrapper-1.0.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    config
+        .verify_converged_publications(&result, &result, &installed, Some(&registry))
+        .unwrap();
+
+    // Even a dependency missing from just one of the two installed instances
+    // must be checked against the same effective release.
+    doc["snapshots"]["wrapper@1.0.0(host@2.0.0)"]["dependencies"] = json!({});
+    let stale = parse(&doc);
+    doc["packages"]["wrapper@1.0.0"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deprecated");
+    let errors = config
+        .verify_converged_publications(&stale, &stale, &parse(&doc), Some(&registry))
         .unwrap_err();
     assert!(matches!(
         errors.as_slice(),

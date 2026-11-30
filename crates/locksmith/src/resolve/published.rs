@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, json};
 
 use super::MergeContext;
+use crate::model::config::EXTENSION_GROUPS;
 use crate::{
     LockfileError, RegistryMetadata, RegistryRequest, Value, WorkspaceConfig, model::graph,
     model::manifest, model::patch, model::pin, model::schema,
@@ -217,7 +218,80 @@ pub(crate) fn need_version(
     request(missing(path, reason), lookup)
 }
 
+fn same_extension_rule_order(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    if a.keys().eq(b.keys()) {
+        return true;
+    }
+    let positions: HashMap<_, _> = b.keys().zip(0_usize..).collect();
+    let mut seen: HashMap<_, BTreeMap<_, _>> = HashMap::new();
+    for selector in a.keys() {
+        let (name, range) = pin::selector(selector);
+        let position = positions[selector];
+        let earlier = seen.entry(name).or_default();
+        // Only an inverted pair of rules that can match the same release
+        // can change the order of inputs to readPackage.
+        if earlier
+            .range(position..)
+            .any(|(_, &other)| range.is_none_or(|range| manifest::intersects(other, range)))
+        {
+            return false;
+        }
+        earlier.insert(position, range);
+    }
+    true
+}
+
+// The values are already structurally equal. JS enumerates array-index keys
+// numerically regardless of insertion order, including in nested peer metadata.
+fn same_hook_key_order(a: &Value, b: &Value, sorted: bool) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            let non_index = |k: &&String| schema::array_index(k).is_none();
+            (sorted || a.keys().filter(non_index).eq(b.keys().filter(non_index)))
+                && a.iter().all(|(k, v)| same_hook_key_order(v, &b[k], false))
+        }
+        (Value::Array(a), Value::Array(b)) => a
+            .iter()
+            .zip(b)
+            .all(|(a, b)| same_hook_key_order(a, b, false)),
+        _ => true,
+    }
+}
+
 impl WorkspaceConfig {
+    /// Compare extension inputs to readPackage using this workspace's pnpm version.
+    pub fn matches_hook_extensions(&self, other: &Self) -> bool {
+        let [left, right] = [self, other].map(|c| {
+            c.resolution
+                .package_extensions
+                .as_ref()
+                .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
+        });
+        if left != right {
+            return false;
+        }
+        let (Some(a), Some(b)) = (
+            left.and_then(Value::as_object),
+            right.and_then(Value::as_object),
+        ) else {
+            return true;
+        };
+        if !same_extension_rule_order(a, b) {
+            return false;
+        }
+        let sorted = self.sorted_extension_dependencies();
+        a.iter().all(|(selector, rule)| {
+            EXTENSION_GROUPS.iter().all(|field| {
+                rule.get(*field)
+                    .is_none_or(|v| same_hook_key_order(v, &b[selector][*field], sorted))
+            })
+        })
+    }
+
+    fn sorted_extension_dependencies(&self) -> bool {
+        self.pnpm_version.as_ref().is_some_and(|v| v.major() >= 12)
+    }
+
     /// Apply project package extensions to an authored manifest before readPackage.
     ///
     /// # Errors
@@ -239,17 +313,12 @@ impl WorkspaceConfig {
             if !manifest::parent_matches(selector, name, version) {
                 continue;
             }
-            for field in [
-                "dependencies",
-                "optionalDependencies",
-                "peerDependencies",
-                "peerDependenciesMeta",
-            ] {
+            for field in EXTENSION_GROUPS {
                 if let Some(additions) = extension.get(field).and_then(Value::as_object) {
                     let mut merged = additions.clone();
                     // pnpm 12 enumerates extension fields in key order before spreading
                     // the existing manifest over them. Existing keys keep their values.
-                    if self.pnpm_version.as_ref().is_some_and(|v| v.major() >= 12) {
+                    if self.sorted_extension_dependencies() {
                         merged.sort_keys();
                     }
                     if let Some(current) = result.get(field) {
@@ -553,25 +622,51 @@ impl WorkspaceConfig {
             return Ok(());
         }
         let mut closure = None;
-        let mut required = IndexMap::new();
-        // Verifying a snapshot also checks the corresponding package metadata.
-        for section in ["snapshots", "packages"] {
-            for (key, record) in graph::section(doc, section).into_iter().flatten() {
-                if installed[section].get(key) == Some(record) {
-                    continue;
-                }
-                if baseline[section].get(key) == Some(record) {
-                    let reached = closure.get_or_insert_with(|| graph::reachable(doc));
-                    let keys = if section == "snapshots" {
-                        &reached.snapshots
-                    } else {
-                        &reached.packages
-                    };
-                    if !keys.contains(key) {
-                        continue;
-                    }
-                }
-                required.entry(key).or_insert(section);
+        let mut required: IndexMap<&str, Vec<&str>> = IndexMap::new();
+        let packages = graph::section(doc, "packages");
+        let changed_packages: IndexMap<&str, _> = packages
+            .into_iter()
+            .flatten()
+            .filter(|(key, record)| installed["packages"].get(*key) != Some(*record))
+            .map(|(key, record)| (key.as_str(), record))
+            .collect();
+        for (key, record) in graph::section(doc, "snapshots").into_iter().flatten() {
+            let release = pin::package_key(key);
+            let installed_instance = installed["snapshots"].get(key) == Some(record);
+            if installed_instance
+                && !changed_packages.contains_key(release)
+                && packages.is_some_and(|p| p.contains_key(release))
+            {
+                continue;
+            }
+            if baseline["snapshots"].get(key) == Some(record)
+                && baseline["packages"].get(release) == doc["packages"].get(release)
+                && !closure
+                    .get_or_insert_with(|| graph::reachable(doc))
+                    .snapshots
+                    .contains(key)
+            {
+                continue;
+            }
+            // The manifest describes dependency ranges. Only the installed lock can
+            // witness an existing peer/patch binding for the same artifact.
+            if (key != release || record.get("transitivePeerDependencies").is_some())
+                && (!installed_instance
+                    || doc["packages"][release]["resolution"]
+                        != installed["packages"][release]["resolution"])
+            {
+                return Err(vec![unwitnessed_record("snapshots", key)]);
+            }
+            required.entry(release).or_default().push(key);
+        }
+        for (key, record) in changed_packages {
+            if baseline["packages"].get(key) != Some(record)
+                || closure
+                    .get_or_insert_with(|| graph::reachable(doc))
+                    .packages
+                    .contains(key)
+            {
+                required.entry(key).or_default();
             }
         }
         if required.is_empty() {
@@ -579,14 +674,8 @@ impl WorkspaceConfig {
         }
         let rules = manifest::Overrides::new(doc, self);
         let mut requests = Vec::new();
-        for (key, section) in required {
-            let Some(registry) = registry else {
-                return Err(vec![missing(
-                    &[section, key],
-                    "pnpmfile: the installed graph does not witness this record",
-                )]);
-            };
-            match registry.verify_hook_record(doc, section, key, self, &rules) {
+        for (key, snapshots) in required {
+            match verify_hook_record(registry, doc, key, &snapshots, self, &rules) {
                 Ok(()) => {}
                 Err(
                     e @ LockfileError::ResolutionRequired {
@@ -604,76 +693,92 @@ impl WorkspaceConfig {
     }
 }
 
-impl RegistryMetadata {
-    fn verify_hook_record(
-        &self,
-        doc: &Value,
-        section: &str,
-        key: &str,
-        config: &WorkspaceConfig,
-        rules: &manifest::Overrides<'_>,
-    ) -> Result<(), LockfileError> {
-        let unresolved = || {
-            missing(
-                &[section, key],
-                "pnpmfile: the installed graph does not witness this record",
-            )
-        };
-        if !self.hook_processed || pin::package_key(key) != key {
-            return Err(unresolved());
-        }
-        let publication = self.releases.get(key).ok_or_else(|| {
-            if self.unavailable_manifests.contains(key) {
-                unresolved()
-            } else {
-                request(unresolved(), RegistryRequest::manifest(key))
-            }
-        })?;
-        let raw = &publication.manifest;
-        let declarations = published_declarations(raw, key, rules, config, &mut BTreeSet::new())?;
-        let recorded = &doc["packages"][key]["resolution"];
-        let mut resolution = json!({"integrity":publication.resolution["integrity"]});
-        if let Some(url) = recorded.get("tarball") {
-            if Some(url) != raw["dist"].get("tarball") {
-                return Err(unresolved());
-            }
-            resolution["tarball"] = url.clone();
-        }
-        if !declarations.peers.is_empty()
-            || !resolution["integrity"].is_string()
-            || doc["packages"].get(key) != Some(&package_record(raw, &resolution))
-        {
-            return Err(unresolved());
-        }
-        if section == "packages" {
-            return Ok(());
-        }
-        let record = doc["snapshots"][key].as_object().ok_or_else(unresolved)?;
-        if record.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "dependencies" | "optionalDependencies" | "optional"
-            )
-        }) {
-            return Err(unresolved());
-        }
-        let mut count = 0;
-        for group in ["dependencies", "optionalDependencies"] {
-            if let Some(edges) = record.get(group) {
-                count += edges.as_object().ok_or_else(unresolved)?.len();
-            }
-        }
-        if count != declarations.ordinary.len()
-            || !declarations.ordinary.iter().all(|(name, (group, spec))| {
-                doc["snapshots"][key][*group][name]
-                    .as_str()
-                    .is_some_and(|p| accepts_pin(name, spec, p, doc, Some(config)))
-            })
-        {
-            return Err(unresolved());
-        }
-        Ok(())
+fn unwitnessed_record(section: &str, key: &str) -> LockfileError {
+    missing(
+        &[section, key],
+        "pnpmfile: the installed graph does not witness this record",
+    )
+}
+
+fn verify_hook_record(
+    registry: Option<&RegistryMetadata>,
+    doc: &Value,
+    key: &str,
+    snapshots: &[&str],
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+) -> Result<(), LockfileError> {
+    let unresolved = || match snapshots.first() {
+        Some(instance) => unwitnessed_record("snapshots", instance),
+        None => unwitnessed_record("packages", key),
+    };
+    let registry = registry
+        .filter(|r| r.hook_processed)
+        .ok_or_else(unresolved)?;
+    if pin::package_key(key) != key {
+        return Err(unresolved());
     }
+    let publication = registry.releases.get(key).ok_or_else(|| {
+        if registry.unavailable_manifests.contains(key) {
+            unresolved()
+        } else {
+            request(unresolved(), RegistryRequest::manifest(key))
+        }
+    })?;
+    let raw = &publication.manifest;
+    let declarations = published_declarations(raw, key, rules, config, &mut BTreeSet::new())?;
+    let recorded = &doc["packages"][key]["resolution"];
+    let mut resolution = json!({"integrity":publication.resolution["integrity"]});
+    if let Some(url) = recorded.get("tarball") {
+        if Some(url) != raw["dist"].get("tarball") {
+            return Err(unresolved());
+        }
+        resolution["tarball"] = url.clone();
+    }
+    if !declarations.peers.is_empty()
+        || !resolution["integrity"].is_string()
+        || doc["packages"].get(key) != Some(&package_record(raw, &resolution))
+    {
+        return Err(unresolved());
+    }
+    for &instance in snapshots {
+        verify_hook_edges(doc, instance, &declarations, config)?;
+    }
+    Ok(())
+}
+
+fn verify_hook_edges(
+    doc: &Value,
+    key: &str,
+    declarations: &PublishedDeclarations,
+    config: &WorkspaceConfig,
+) -> Result<(), LockfileError> {
+    let unresolved = || unwitnessed_record("snapshots", key);
+    let record = doc["snapshots"][key].as_object().ok_or_else(unresolved)?;
+    if record.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "dependencies" | "optionalDependencies" | "optional" | "transitivePeerDependencies"
+        )
+    }) {
+        return Err(unresolved());
+    }
+    let mut count = 0;
+    for group in ["dependencies", "optionalDependencies"] {
+        if let Some(edges) = record.get(group) {
+            count += edges.as_object().ok_or_else(unresolved)?.len();
+        }
+    }
+    if count != declarations.ordinary.len()
+        || !declarations.ordinary.iter().all(|(name, (group, spec))| {
+            doc["snapshots"][key][*group][name]
+                .as_str()
+                .is_some_and(|p| accepts_pin(name, spec, p, doc, Some(config)))
+        })
+    {
+        return Err(unresolved());
+    }
+    Ok(())
 }
 
 fn package_record(raw: &Value, resolution: &Value) -> Value {

@@ -5394,7 +5394,8 @@ module.exports = {hooks: {readPackage, preResolution}}
         "packages":{"widget@1.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}}},
         "snapshots":{"widget@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}}
     });
-    repo.write("pnpm-lock.yaml", &lock.to_string());
+    let parent_yaml = lock.to_string();
+    repo.write("pnpm-lock.yaml", &parent_yaml);
     repo.commit("record transformed publication");
     lock["snapshots"]
         .as_object_mut()
@@ -5417,6 +5418,174 @@ module.exports = {hooks: {readPackage, preResolution}}
         assert_eq!(
             graph(&out.stdout)["snapshots"]["widget@1.0.0"]["dependencies"],
             json!({"child":"1.0.0"})
+        );
+    }
+    let matching = json!({"pnpmfileChecksum":checksum});
+    repo.write(
+        "context.json",
+        &json!({"manifests":{".":manifest},"configuration":matching,
+            "parents":[{"yaml":parent_yaml,"configuration":matching}]})
+        .to_string(),
+    );
+    let repaired = repo.cmd(CLI, &["repair", "HEAD", "--context", "context.json"]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(
+        graph(&repaired.stdout)["snapshots"]["widget@1.0.0"]["dependencies"],
+        json!({"child":"1.0.0"})
+    );
+
+    // The parent used the default peer policy. An explicit context must not
+    // relabel its snapshots with the target revision's different policy.
+    repo.git(&["switch", "-c", "different-peer-policy", "HEAD^"]);
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndedupePeerDependents: false\n",
+    );
+    repo.commit("change peer policy and drop the snapshot");
+    let settings = json!({"pnpmfileChecksum":checksum,"dedupePeerDependents":false});
+    let explicit = json!({"manifests":{".":manifest}, "configuration":settings,
+        "parents":[{"yaml":parent_yaml, "configuration":settings}]});
+    repo.write("context.json", &explicit.to_string());
+    let rejected = repo.cmd(CLI, &["repair", "HEAD", "--context", "context.json"]);
+    assert!(
+        !rejected.status.success() && rejected.stdout.is_empty(),
+        "{}",
+        report(&rejected)
+    );
+}
+
+#[test]
+fn git_repair_context_matches_effective_extension_inputs() {
+    // Recorded by pnpm 10 and 12 with these two extension rules.
+    let extension_checksum = "sha256-0HiZYzM/BYV0DbAOGcsI9LFnGaL/lcWvahdwmrTUvF8=";
+    let extensions = json!({
+        "widget":{"dependencies":{"z":"^1","a":"^2"},"peerDependenciesMeta":{"host":{"optional":true}}},
+        "widget@1":{"dependencies":{"z":"^3"}}
+    });
+    let reversed_rules = json!({"widget@1":extensions["widget@1"], "widget":extensions["widget"]});
+    let mut reordered_deps = extensions.clone();
+    reordered_deps["widget"]["dependencies"] = json!({"a":"^2","z":"^1"});
+    let mut reordered_groups = extensions.clone();
+    reordered_groups["widget"] = json!({"peerDependenciesMeta":extensions["widget"]["peerDependenciesMeta"],"dependencies":extensions["widget"]["dependencies"]});
+    let repo = Repo::new();
+    let hook = "module.exports={hooks:{readPackage(p){return p}}}";
+    let checksum = sha256_hook(hook);
+    repo.write("hook.cjs", hook);
+    let check = |version: &str, stored: Option<&Value>, cases: &[(Option<&Value>, bool)]| {
+        let manifest = json!({"private":true,"packageManager":format!("pnpm@{version}")});
+        let mut settings = json!({"packages":[],"pnpmfile":"hook.cjs","pmOnFail":"ignore"});
+        if let Some(rules) = stored {
+            settings["packageExtensions"] = rules.clone();
+        }
+        let mut lock =
+            json!({"lockfileVersion":"9.0","pnpmfileChecksum":checksum,"importers":{".":{}}});
+        if stored.is_some_and(|rules| !rules.as_object().unwrap().is_empty()) {
+            lock["packageExtensionsChecksum"] = json!(extension_checksum);
+        }
+        repo.write("package.json", &manifest.to_string());
+        repo.write("pnpm-workspace.yaml", &settings.to_string());
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        repo.commit("workspace extension inputs");
+        for &(supplied, matches) in cases {
+            settings
+                .as_object_mut()
+                .unwrap()
+                .remove("packageExtensions");
+            if let Some(rules) = supplied {
+                settings["packageExtensions"] = rules.clone();
+            }
+            settings["pnpmfileChecksum"] = json!(checksum);
+            repo.write(
+                "context.json",
+                &json!({"configuration":settings,"manifests":{".":manifest}}).to_string(),
+            );
+            let result = repo.cmd(CLI, &["repair", "HEAD", "--context", "context.json"]);
+            assert_eq!(
+                result.status.success(),
+                matches,
+                "{version} {supplied:?}: {}",
+                report(&result)
+            );
+            if !matches {
+                assert!(
+                    result.stdout.is_empty()
+                        && String::from_utf8_lossy(&result.stderr)
+                            .contains("pnpmfile configuration")
+                );
+            }
+        }
+    };
+    check(
+        "10.33.0",
+        None,
+        &[(Some(&json!({})), true), (Some(&extensions), false)],
+    );
+    check("10.33.0", Some(&json!({})), &[(None, true)]);
+    check(
+        "10.33.0",
+        Some(&extensions),
+        &[
+            (None, false),
+            (Some(&reordered_groups), true),
+            (Some(&reordered_deps), false),
+        ],
+    );
+    check(
+        "12.15.0",
+        Some(&extensions),
+        &[
+            (Some(&reordered_deps), true),
+            (Some(&reversed_rules), false),
+        ],
+    );
+
+    // A hook can copy a range from the extended manifest. Reordering these rules
+    // changes both z and the hook-added child from ^1 to ^3 at widget@1.0.0.
+    let hook = "module.exports={hooks:{readPackage(p){if(p.name==='widget')p.dependencies.child=p.dependencies.z;return p}}}";
+    let checksum = sha256_hook(hook);
+    repo.write("hook.cjs", hook);
+    let manifest =
+        json!({"name":"app","packageManager":"pnpm@10.33.0","dependencies":{"widget":"1.0.0"}});
+    repo.write("package.json", &manifest.to_string());
+    let mut settings = json!({"packages":[],"pnpmfile":"hook.cjs","packageExtensions":extensions});
+    repo.write("pnpm-workspace.yaml", &settings.to_string());
+    let mut lock = json!({"lockfileVersion":"9.0","pnpmfileChecksum":checksum,
+        "packageExtensionsChecksum":extension_checksum,
+        "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0"}}}}});
+    for key in ["widget@1.0.0", "z@1.0.0", "a@2.0.0", "child@1.0.0"] {
+        lock["packages"][key] = json!({"resolution":{}});
+        lock["snapshots"][key] = json!({});
+    }
+    lock["snapshots"]["widget@1.0.0"] =
+        json!({"dependencies":{"a":"2.0.0","z":"1.0.0","child":"1.0.0"}});
+    let parent = lock.to_string();
+    repo.write("pnpm-lock.yaml", &parent);
+    repo.commit("record the original extended publication");
+    lock["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0");
+    settings["packageExtensions"] = reversed_rules;
+    repo.write("pnpm-workspace.yaml", &settings.to_string());
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("reorder overlapping extension rules and drop the snapshot");
+    settings["pnpmfileChecksum"] = json!(checksum);
+    repo.write(
+        "context.json",
+        &json!({"configuration":settings,"manifests":{".":manifest},
+        "parents":[{"yaml":parent,"configuration":settings}]})
+        .to_string(),
+    );
+    for args in [
+        vec!["repair", "HEAD"],
+        vec!["repair", "HEAD", "--context", "context.json"],
+    ] {
+        let result = repo.cmd(CLI, &args);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{}",
+            report(&result)
         );
     }
 }

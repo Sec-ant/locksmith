@@ -11,8 +11,8 @@ mod hooks;
 
 pub(crate) use bootstrap::locked_config_resolution;
 pub(crate) use compatibility::{
-    ExtensionAddition, ExtensionFields, ResolutionCompatibility, extension_fields,
-    matches_patterns, optional_patterns,
+    EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
+    extension_fields, matches_patterns, optional_patterns,
 };
 
 /// Which declaration wins when matching override ranges have equal priority.
