@@ -275,21 +275,33 @@ pub(super) fn copies_config(source: String) -> bool {
     }
     let arena = Allocator::default();
     let expr = |text| {
-        Parser::new(&arena, text, SourceType::mjs())
+        let mut parsed = Parser::new(&arena, text, SourceType::mjs())
             .with_options(ParseOptions {
                 preserve_parens: false,
                 ..Default::default()
             })
-            .parse_expression()
+            .parse();
+        if !parsed.errors.is_empty() || parsed.program.body.len() != 1 {
+            return None;
+        }
+        match parsed.program.body.pop()? {
+            Statement::ExpressionStatement(s) => Some(s.unbox().expression),
+            _ => None,
+        }
     };
+    // Function.prototype.toString preserves the syntax of an object method.
+    // Parse the entire source in its corresponding expression context.
+    let direct = format!("({source})");
     let method = format!("({{{source}}})");
-    let callable = match expr(&source) {
-        Ok(f) => f,
-        Err(_) => match expr(&method) {
-            Ok(Expression::ObjectExpression(mut obj)) => match obj.properties.pop() {
-                Some(ObjectPropertyKind::ObjectProperty(p)) if p.method => p.unbox().value,
-                _ => return false,
-            },
+    let callable = match expr(&direct) {
+        Some(f @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))) => f,
+        _ => match expr(&method) {
+            Some(Expression::ObjectExpression(mut obj)) if obj.properties.len() == 1 => {
+                match obj.properties.pop() {
+                    Some(ObjectPropertyKind::ObjectProperty(p)) if p.method => p.unbox().value,
+                    _ => return false,
+                }
+            }
             _ => return false,
         },
     };

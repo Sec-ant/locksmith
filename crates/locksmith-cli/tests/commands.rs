@@ -5349,6 +5349,26 @@ fn commonjs_hooks_respect_the_module_format_of_the_resolved_file() {
 }
 
 #[test]
+fn configured_js_entry_uses_its_package_module_format() {
+    let repo = Repo::new();
+    let source = "export const hooks = { afterAllResolved() { throw Error('entry executed') } }";
+    repo.write("rules/package.json", r#"{"type":"module"}"#);
+    repo.write("rules/entry.js", source);
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\npnpmfile: rules/entry.js\n",
+    );
+    record_hook_checksum(&repo, &sha256_hook(source));
+    repo.commit("configure an ES module with a js extension");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty() && report(&out).contains("entry executed"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
 fn catching_an_esm_require_at_hook_startup_cannot_hide_the_unsupported_input() {
     let repo = Repo::new();
     let hook = "try { require('./rules/helper.js') } catch {}
@@ -7056,21 +7076,22 @@ fn parent_glob_distinguishes_a_linked_member_from_a_linked_ancestor() {
 #[test]
 fn each_read_package_hook_gets_its_own_pnpm_context() {
     let repo = Repo::new();
-    let local = r#"exports.hooks={
+    let local = r#"let calls=0; exports.hooks={
       readPackage(pkg,c) {
         if (c.globalCache) throw Error('leaked global state')
-        if (c.localCache) pkg.description='reused'
+        if (Boolean(c.localCache)!==(++calls>1 && SHARED)) throw Error('unexpected local context lifetime')
         c.localCache=true
         return pkg
       },
       afterAllResolved(lock,c) {
-        if (c.localCache || c.globalCache) throw Error('leaked readPackage state')
+        if (calls < 2 || c.localCache || c.globalCache) throw Error('incorrect readPackage lifetime')
         return lock
       }}"#;
     repo.write(".npmrc", "global-pnpmfile=global.cjs\n");
-    repo.write(".pnpmfile.cjs", local);
-    record_hook_checksum(&repo, &sha256_hook(local));
     for (version, shared) in [("10.34.9", true), ("12.16.0", false)] {
+        let local = local.replace("SHARED", if shared { "true" } else { "false" });
+        repo.write(".pnpmfile.cjs", &local);
+        record_hook_checksum(&repo, &sha256_hook(&local));
         repo.write(
             "package.json",
             &json!({"private":true,"packageManager":format!("pnpm@{version}")}).to_string(),
@@ -7101,9 +7122,19 @@ fn typed_helpers_execute_in_the_revision_and_config_spread_preserves_known_optio
     repo.write("policy.mts", "throw Error('working tree helper')");
     let out = repo.cmd(CLI, &["repair", "HEAD"]);
     let has_node = Command::new("node")
-        .args(["-p", "typeof require('node:module').stripTypeScriptTypes"])
+        .env_clear()
+        .envs(
+            ["PATH", "SystemRoot"]
+                .into_iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+        )
+        .args([
+            "--input-type=commonjs",
+            "-p",
+            "typeof require('node:module').stripTypeScriptTypes",
+        ])
         .output()
-        .is_ok_and(|p| p.stdout.starts_with(b"function"));
+        .is_ok_and(|p| p.status.success() && p.stdout.trim_ascii_end() == b"function");
     if !has_node {
         assert!(
             !out.status.success() && report(&out).contains("Node"),
@@ -7113,7 +7144,15 @@ fn typed_helpers_execute_in_the_revision_and_config_spread_preserves_known_optio
         return;
     }
     assert!(out.status.success(), "{}", report(&out));
+    repo.write(
+        "policy.mts",
+        "export const {configure} = {configure(config:object) { return {...config} }}",
+    );
+    repo.commit("forward install settings from an object method");
+    let method = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(method.status.success(), "{}", report(&method));
     for unsafe_body in [
+        "try {Object.keys(config)} catch {} return config",
         "const keys=Object.keys(config); return {...config, observed:keys.length}",
         "return {...config, observed:Object.keys(config).length}",
         "const copy={...config}; return {...copy, observed:copy.unavailableOption}",

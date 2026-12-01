@@ -303,8 +303,7 @@ impl Hooks {
                     api.get::<_, bool>("exportsHooks")?,
                     api.get::<_, bool>("checksum")?,
                 );
-                api.get::<_, Function>("checkModuleSupport")?
-                    .call::<_, ()>(())?;
+                api.get::<_, Function>("checkInputs")?.call::<_, ()>(())?;
                 ctx.globals().set("__locksmithHooks", api)?;
                 Ok(flags)
             };
@@ -485,10 +484,8 @@ impl Session {
                     .json_stringify(result)?
                     .map(|s| s.to_string())
                     .transpose()?;
-                // A hook may catch a loader error or defer the require to a property getter.
-                // Its output still depends on module semantics the host could not reproduce.
-                api.get::<_, Function>("checkModuleSupport")?
-                    .call::<_, ()>(())?;
+                // Getters may access unavailable inputs during serialization.
+                api.get::<_, Function>("checkInputs")?.call::<_, ()>(())?;
                 serde_json::from_str(json.as_deref().unwrap_or("null"))
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
             };

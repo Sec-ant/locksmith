@@ -108,7 +108,13 @@
     if (info) delete info.source
     return source
   }
-  let unsupportedRequire
+  // A caught error can still affect a hook's return value. Record missing host
+  // capabilities until the caller has accepted or rejected the complete result.
+  let unsupportedInput
+  function unavailable(message) {
+    unsupportedInput ??= Error(message)
+    throw unsupportedInput
+  }
   function load(file) {
     if (file === 'node:path') return path
     if (file === 'node:path/posix') return path.posix
@@ -117,8 +123,7 @@
     if (cache.has(file)) return cache.get(file).exports
     const format = kind(file)
     if (format === 'module') {
-      unsupportedRequire ??= Error('Synchronous require() of ES module ' + file + ' needs the native Node loader')
-      throw unsupportedRequire
+      unavailable('Synchronous require() of ES module ' + file + ' needs the native Node loader')
     }
     const module = {exports: {}}
     cache.set(file, module)
@@ -146,7 +151,7 @@
   let exportsHooks = false
   let localHooks = false
   for (const file of files) {
-    const esm = file.endsWith('.mjs')
+    const esm = kind(file) === 'module'
     const entry = esm ? await import(file) : load(file)
     const hookMap = entry?.hooks ?? (esm && (!major || major >= 12) ? entry?.default?.hooks : undefined)
     exportsHooks ||= hookMap != null
@@ -176,28 +181,28 @@
   function installOptions(values, phase, writable, copyOnce = false) {
     function requireKnown(key) {
       if (typeof key === 'string' && key !== 'then' && !(key in values)) {
-        throw Error(phase + ' requires pnpm installation input ' + key)
+        unavailable(phase + ' requires pnpm installation input ' + key)
       }
     }
     return new Proxy(values, {
       get(target, key) { requireKnown(key); return Reflect.get(target, key) },
       has(target, key) { requireKnown(key); return Reflect.has(target, key) },
       ownKeys(target) {
-        if (!copyOnce) throw Error(phase + ' requires the full pnpm installation context')
+        if (!copyOnce) unavailable(phase + ' requires the full pnpm installation context')
         copyOnce = false
         return Reflect.ownKeys(target)
       },
       getOwnPropertyDescriptor(target, key) { requireKnown(key); return Reflect.getOwnPropertyDescriptor(target, key) },
       set(target, key, value) {
-        if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
+        if (!writable) unavailable(phase + ' mutated pnpm installation inputs')
         return Reflect.set(target, key, value)
       },
       defineProperty(target, key, desc) {
-        if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
+        if (!writable) unavailable(phase + ' mutated pnpm installation inputs')
         return Reflect.defineProperty(target, key, desc)
       },
       deleteProperty(target, key) {
-        if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
+        if (!writable) unavailable(phase + ' mutated pnpm installation inputs')
         return Reflect.deleteProperty(target, key)
       }
     })
@@ -213,7 +218,7 @@
     return pkg
   }
   return {
-    checkModuleSupport() { if (unsupportedRequire) throw unsupportedRequire },
+    checkInputs() { if (unsupportedInput) throw unsupportedInput },
     exportsHooks,
     checksum: many ? exportsHooks : localHooks,
     configureActive: phases('updateConfig').length > 0,
