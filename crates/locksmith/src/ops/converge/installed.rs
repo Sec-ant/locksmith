@@ -21,7 +21,7 @@ pub(super) fn converge(
     let base = baseline.project().expect("workspace project checked");
     let donor = candidate.project().expect("workspace project checked");
     check_manifests([base, donor], inputs, before, after)?;
-    let policy = config::ResolutionCompatibility::new(&before.resolution, &after.resolution, base);
+    let policy = config::ResolutionCompatibility::new(before, after, base);
     let overrides = super::projection::override_names([base, donor]);
     super::projection::check_installed_rules([base, donor], [before, after], &policy, &overrides)?;
 

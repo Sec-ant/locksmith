@@ -1203,7 +1203,7 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
 }
 
 #[test]
-fn parent_snapshots_require_the_same_extension_order_for_read_package() {
+fn parent_snapshots_require_the_recorded_hook_and_its_extension_order() {
     use md5::{Digest, Md5};
     let rule = |name: &str| json!({"dependencies":{(name):"1"}});
     let first = json!({"tool":rule("a"), "tool@1":rule("b")});
@@ -1220,9 +1220,15 @@ fn parent_snapshots_require_the_same_extension_order_for_read_package() {
         "packageExtensionsChecksum":format!("{:x}", Md5::digest(first.to_string())),
         "importers":{".":{"dependencies":{"tool":{"specifier":"1","version":"1.0.0"}}}},
         "packages":{"tool@1.0.0":{"resolution":{}}},"snapshots":{"tool@1.0.0":{}}});
-    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    let mut parent_doc = doc.clone();
     doc.as_object_mut().unwrap().remove("snapshots");
-    for (rules, reusable) in [(&first, true), (&reversed, false)] {
+    for (rules, recorded, reusable) in [
+        (&first, "active", true),
+        (&reversed, "active", false),
+        (&first, "stale", false),
+    ] {
+        parent_doc["pnpmfileChecksum"] = json!(recorded);
+        let parent = Lockfile::parse(&parent_doc.to_string()).unwrap();
         let result = repair(
             &doc.to_string(),
             &RepairContext {

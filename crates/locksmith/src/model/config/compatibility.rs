@@ -162,10 +162,14 @@ pub(crate) struct ResolutionCompatibility<'a> {
 
 impl<'a> ResolutionCompatibility<'a> {
     pub(crate) fn new(
-        source: &'a ResolutionSettings,
-        target: &'a ResolutionSettings,
+        source: &'a WorkspaceConfig,
+        target: &'a WorkspaceConfig,
         document: &'a Value,
     ) -> Self {
+        let recorded = document.get("pnpmfileChecksum");
+        let source_hook_matches = source.matches_pnpmfile(recorded);
+        let source = &source.resolution;
+        let target = &target.resolution;
         let affects_resolution = |(key, value): &(&String, &Value)| {
             // The flag controls recording and frozen checks; it changes no pins.
             key.as_str() != INCLUDE_RESOLUTION_SETTINGS
@@ -188,12 +192,7 @@ impl<'a> ResolutionCompatibility<'a> {
         let hook_contents_match = match (&source.pnpmfile_checksum, &target.pnpmfile_checksum) {
             (Some(Value::String(_)), Some(Value::Object(_)))
             | (Some(Value::Object(_)), Some(Value::String(_))) => {
-                let recorded = document.get("pnpmfileChecksum");
-                crate::model::checksum::hooks_match(source.pnpmfile_checksum.as_ref(), recorded)
-                    && crate::model::checksum::hooks_match(
-                        target.pnpmfile_checksum.as_ref(),
-                        recorded,
-                    )
+                crate::model::checksum::hooks_match(target.pnpmfile_checksum.as_ref(), recorded)
             }
             (source, target) => source == target,
         };
@@ -203,6 +202,7 @@ impl<'a> ResolutionCompatibility<'a> {
             && source.workspace_root_peers == target.workspace_root_peers
             && source.inject_workspace_packages == target.inject_workspace_packages
             && source.ignored_optional_dependencies == target.ignored_optional_dependencies
+            && source_hook_matches
             && hook_paths_match
             && hook_contents_match
             && source

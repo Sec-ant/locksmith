@@ -1700,3 +1700,47 @@ fn peer_instances_keep_the_recorded_registry_tarball_for_the_same_release() {
         );
     }
 }
+
+#[test]
+fn hook_headers_and_package_edges_need_a_source_witnessing_the_configured_hook() {
+    let manifest = json!({"dependencies":{"parent":"1.0.0"}});
+    let make = |checksum: Option<&str>, child: &str| {
+        let mut doc = json!({
+            "lockfileVersion":"9.0", "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":"sha512-parent"}},
+                        format!("child@{child}"):{"resolution":{"integrity":format!("sha512-{child}")}}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"child":child}}, format!("child@{child}"):{}}
+        });
+        if let Some(hash) = checksum {
+            doc["pnpmfileChecksum"] = json!(hash);
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    for active in [false, true] {
+        let expected = active.then_some("verified-target-checksum");
+        let config = if active {
+            cfg(&json!({"pnpmfileChecksum":expected}))
+        } else {
+            cfg(&json!({}))
+        };
+        let stale = make(Some("obsolete-checksum"), "2.0.0");
+        let valid = make(expected, "1.0.0");
+        let context = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &BTreeMap::from([(".".into(), manifest.clone())]),
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let result = merge(&valid, &stale, &valid, Some(&context)).unwrap();
+        let doc = result.project().unwrap();
+        assert_eq!(doc["pnpmfileChecksum"].as_str(), expected);
+        assert_eq!(
+            doc["snapshots"]["parent@1.0.0"]["dependencies"]["child"],
+            "1.0.0"
+        );
+        assert!(merge(&stale, &stale, &stale, Some(&context)).is_err());
+    }
+}

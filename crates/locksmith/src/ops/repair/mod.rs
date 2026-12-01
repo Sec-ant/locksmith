@@ -265,8 +265,11 @@ impl RepairInput {
                 .parents
                 .iter()
                 .map(|p| {
-                    (*p).into().filter(|(_, source)| {
+                    (*p).into().filter(|(lock, source)| {
                         compatible_hook_extensions(context.configuration, source)
+                            && lock.project().is_none_or(|doc| {
+                                source.matches_pnpmfile(doc.get("pnpmfileChecksum"))
+                            })
                     })
                 })
                 .collect()

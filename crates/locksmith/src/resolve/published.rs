@@ -693,8 +693,8 @@ pub(crate) fn records(
     if !needed.is_empty() {
         for side in order {
             let compatible = crate::model::config::ResolutionCompatibility::new(
-                &context.configurations[side].resolution,
-                &config.resolution,
+                context.configurations[side],
+                config,
                 docs[side],
             );
             for key in graph::section(docs[side], "snapshots")
@@ -719,11 +719,10 @@ pub(crate) fn records(
             .then_some(value)
         })
     };
-    if let Some(overrides) = metadata.get("overrides") {
-        output["overrides"] = overrides.clone();
-    }
-    if let Some(patches) = metadata.get("patchedDependencies") {
-        output["patchedDependencies"] = patches.clone();
+    for field in ["overrides", "patchedDependencies", "pnpmfileChecksum"] {
+        if let Some(value) = metadata.get(field) {
+            output[field] = value.clone();
+        }
     }
     let mut missing_requests = super::MissingRequests::new(additional);
     let mut missing_peers = Vec::new();

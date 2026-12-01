@@ -153,6 +153,9 @@ pub(crate) fn resolve(
             if source_values[side] != value {
                 return false;
             }
+            if field == "pnpmfileChecksum" {
+                return config.matches_pnpmfile(docs[side].get(lock_field));
+            }
             if field == "packageExtensions"
                 && let Some(encoding) = config.extension_checksum
                 && let Some(hash) = docs[side].get(lock_field).and_then(Value::as_str)
@@ -190,10 +193,12 @@ pub(crate) fn resolve(
                 )),
             }
         } else {
-            return Err(missing(
-                &[field],
-                "no input contains metadata for the final configuration",
-            ));
+            let reason = if field == "pnpmfileChecksum" {
+                "no input lockfile records the hook for the effective workspace declarations; regenerate a source lockfile with pnpm"
+            } else {
+                "no input contains metadata for the final configuration"
+            };
+            return Err(missing(&[field], reason));
         };
         if let Some(value) = recorded {
             output[lock_field] = value;

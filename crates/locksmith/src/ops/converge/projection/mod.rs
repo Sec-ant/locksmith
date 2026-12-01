@@ -125,7 +125,7 @@ pub(super) fn apply(
     };
     let overrides = manifest::Overrides::new(donor, after);
     let override_edits = changed_override_edges(docs, before, &names, &overrides);
-    let policy = config::ResolutionCompatibility::new(&before.resolution, &after.resolution, base);
+    let policy = config::ResolutionCompatibility::new(before, after, base);
     let affected = if changes_extensions || !override_edits.is_empty() {
         super::affected_by(base, |key| {
             let pkg = pin::package_key(key);

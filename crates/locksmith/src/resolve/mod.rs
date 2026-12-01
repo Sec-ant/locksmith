@@ -512,8 +512,8 @@ fn resolve_sources(
             rules,
             same_overrides,
             compatibility: crate::model::config::ResolutionCompatibility::new(
-                &config.resolution,
-                &context.configuration.resolution,
+                config,
+                context.configuration,
                 doc,
             ),
             matches_configuration,
