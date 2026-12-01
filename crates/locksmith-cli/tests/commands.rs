@@ -1155,6 +1155,71 @@ fn clean_text_fallback_still_requires_manual_acceptance() {
 }
 
 #[test]
+fn repair_skips_undecodable_parent_locks_but_requires_readable_git_objects() {
+    let repo = Repo::new();
+    let file = "pnpm-lock.yaml";
+    let donor = repo.git(&["rev-parse", "HEAD"]);
+    let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let mut damaged = graph(original.as_bytes());
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("left@1.0.0")
+        .unwrap();
+    repo.write(file, &damaged.to_string());
+    repo.git(&["add", file]);
+    let tree = repo.git(&["write-tree"]);
+    let repair = |first: &str| {
+        let merge = repo.git(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            first,
+            "-p",
+            donor.trim(),
+            "-m",
+            "damaged merge",
+        ]);
+        repo.cmd(CLI, &["repair", merge.trim()])
+    };
+
+    fs::write(repo.0.path().join(file), [0xff]).unwrap();
+    repo.commit("undecodable parent");
+    let first = repo.git(&["rev-parse", "HEAD"]);
+    let recovered = repair(first.trim());
+    assert!(recovered.status.success(), "{}", report(&recovered));
+    assert_eq!(graph(&recovered.stdout), graph(original.as_bytes()));
+    let warning = String::from_utf8_lossy(&recovered.stderr);
+    assert!(
+        warning.contains(first.trim()) && warning.contains("utf-8"),
+        "{warning}"
+    );
+
+    repo.write(file, "absent from the Git object database");
+    let missing = repo.git(&["hash-object", file]);
+    repo.git(&[
+        "update-index",
+        "--cacheinfo",
+        "100644",
+        missing.trim(),
+        file,
+    ]);
+    let incomplete = repo.git(&["write-tree", "--missing-ok"]);
+    let first = repo.git(&["commit-tree", incomplete.trim(), "-m", "unavailable blob"]);
+    let failed = repair(first.trim());
+    assert!(
+        !failed.status.success() && failed.stdout.is_empty(),
+        "{}",
+        report(&failed)
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains(missing.trim()),
+        "{}",
+        report(&failed)
+    );
+}
+
+#[test]
 fn repair_uses_the_selected_commit_and_recovers_a_missing_parent_record() {
     let repo = Repo::new();
     let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
@@ -5261,17 +5326,23 @@ export const hooks = {async afterAllResolved(lock) {
   return lock
 }}"#;
     repo.write(".pnpmfile.mjs", source);
-    repo.write("policy/package.json", r#"{"type":"module"}"#);
-    repo.write("policy/rules/package.json", r#"{"type":"commonjs"}"#);
+    repo.write("policy/ready.js", "await Promise.resolve()");
     repo.write(
         "policy/rules/text.js",
         "module.exports = file => require('fs').readFileSync(file, 'utf8')",
     );
     repo.write(
         "policy/index.js",
-        r#"import read from './rules/text.js'
+        r#"import './ready.js'
+import read from './rules/text.js'
+import cachedRead from './rules/cached.cjs'
 import {join} from 'node:path'
+if (read !== cachedRead) throw Error('CommonJS helper ran twice')
 export function message() { return read(join(import.meta.dirname, '..', 'policy.txt')) }"#,
+    );
+    repo.write(
+        "policy/rules/cached.cjs",
+        "module.exports = require('./text.js')",
     );
     repo.write("policy.txt", "");
     record_hook_checksum(
@@ -5281,11 +5352,18 @@ export function message() { return read(join(import.meta.dirname, '..', 'policy.
             base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source))
         ),
     );
-    repo.commit("commit resolution policy");
-    let clean = repo.cmd(CLI, &["validate", "--workspace"]);
-    assert!(clean.status.success(), "{}", report(&clean));
-    let clean = repo.cmd(CLI, &["repair", "HEAD"]);
-    assert!(clean.status.success(), "{}", report(&clean));
+    for (policy, rules) in [
+        (r#"{"type":"module"}"#, r#"{"type":"commonjs"}"#),
+        ("{}", "{}"),
+    ] {
+        repo.write("policy/package.json", policy);
+        repo.write("policy/rules/package.json", rules);
+        repo.commit("record resolution policy");
+        for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+            let clean = repo.cmd(CLI, &args);
+            assert!(clean.status.success(), "{policy}: {}", report(&clean));
+        }
+    }
     repo.write("policy.txt", "release policy rejected the lock");
     repo.commit("reject final resolution");
     let denied = repo.cmd(CLI, &["repair", "HEAD"]);

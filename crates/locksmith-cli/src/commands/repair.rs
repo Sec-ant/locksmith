@@ -551,12 +551,12 @@ fn git_parent_evidence(
     let inputs = crate::hooks::ParentInputs::new(target);
     let file = format!("{}pnpm-lock.yaml", git.prefix);
     for parent in parent_revisions(&git.commit)? {
-        let source = git.blobs.read(&parent, &file)?;
+        let bytes = git.blobs.read_bytes(&parent, &file, usize::MAX)?;
         let source = (|| -> Result<Option<ParentEvidence>> {
-            let Some(source) = source.filter(|s| s != text) else {
+            let Some(bytes) = bytes.filter(|b| b != text.as_bytes()) else {
                 return Ok(None);
             };
-            let lock = Lockfile::try_from(source)?;
+            let lock = Lockfile::try_from(String::from_utf8(bytes)?)?;
             let mut load =
                 || parent_configuration(&mut git.blobs, &parent, &git.prefix, git.depth, &lock, ui);
             let config = if hook_is_independent(target, &lock) {

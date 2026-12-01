@@ -41,6 +41,21 @@
   })
   globalThis.process = {platform, cwd: () => cwd, env}
   const cache = new Map()
+  const compiled = new Map()
+  const compileCjs = source => new Function('module', 'exports', 'require', '__filename', '__dirname',
+    source.replace(/^#![^\n]*/, '') + '\n')
+  // Keep the CommonJS wrapper for whichever importer executes the helper first.
+  globalThis.__hookEsmSource = file => {
+    if (cache.has(file) || compiled.has(file)) return null
+    const source = __read(file, true)
+    try {
+      compiled.set(file, compileCjs(source))
+      return null
+    } catch (error) {
+      if (error instanceof SyntaxError) return source
+      throw error
+    }
+  }
   function load(file) {
     if (file === 'node:path') return path
     if (file === 'node:fs') return fs
@@ -48,16 +63,15 @@
     const module = {exports: {}}
     cache.set(file, module)
     try {
-      const source = __read(file, true)
       if (file.endsWith('.json')) {
-        module.exports = JSON.parse(source.replace(/^\uFEFF/, ''))
+        module.exports = JSON.parse(__read(file, true).replace(/^\uFEFF/, ''))
       } else {
         if (path.extname(file) && !/\.(?:js|cjs)$/.test(file)) throw Error('Unsupported CommonJS module: ' + file)
         const resolve = id => __resolve(file, id)
         const require = id => load(resolve(id))
         require.resolve = resolve
-        const execute = new Function('module', 'exports', 'require', '__filename', '__dirname',
-          source.replace(/^#![^\n]*/, '') + '\n')
+        const execute = compiled.get(file) ?? compileCjs(__read(file, true))
+        compiled.delete(file)
         execute.call(module.exports, module, module.exports, require, file, path.dirname(file))
       }
       return module.exports

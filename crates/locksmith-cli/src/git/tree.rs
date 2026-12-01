@@ -94,6 +94,12 @@ impl Blobs {
     }
 
     pub fn read_limit(&mut self, tree: &str, path: &str, limit: usize) -> Result<Option<String>> {
+        self.read_bytes(tree, path, limit)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|e| format!("{tree}:{path}: {e}").into()))
+            .transpose()
+    }
+
+    pub fn read_bytes(&mut self, tree: &str, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let mut location = TreePath::new(tree);
         if !location.follow(self, path.as_bytes())?.inside(path)? {
             return Ok(None);
@@ -102,7 +108,10 @@ impl Blobs {
         if entry.kind != ObjectKind::Blob {
             return Err(format!("expected a Git blob at {tree}:{path}").into());
         }
-        self.read_object_limit(&entry.id, limit)
+        let bytes = self
+            .bytes(&entry.id, limit)?
+            .ok_or_else(|| format!("missing Git blob {} at {tree}:{path}", entry.id))?;
+        Ok(Some(bytes))
     }
 
     pub fn linked_object(
