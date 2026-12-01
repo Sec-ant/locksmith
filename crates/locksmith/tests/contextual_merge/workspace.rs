@@ -1620,3 +1620,83 @@ fn peer_instances_sharing_a_package_require_a_single_artifact() {
         }
     }
 }
+
+#[test]
+fn peer_instances_keep_the_recorded_registry_tarball_for_the_same_release() {
+    let empty = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+    let base = Lockfile::parse(&empty.to_string()).unwrap();
+    let digest = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let tarball = "https://registry.example/npm/@scope/tool/-/tool-1.0.0.tgz";
+    let branch = |id: &str, host: &str, resolution: Value| {
+        let mut doc = empty.clone();
+        let tool = format!("@scope/tool@1.0.0(host@{host})");
+        doc["importers"][id]["dependencies"] = json!({
+            "@scope/tool":{"specifier":"1.0.0","version":format!("1.0.0(host@{host})")},
+            "host":{"specifier":host,"version":host}
+        });
+        doc["packages"] = json!({"@scope/tool@1.0.0":{"resolution":resolution,"peerDependencies":{"host":"*"}},format!("host@{host}"):{"resolution":{}}});
+        doc["snapshots"] = json!({tool:{"dependencies":{"host":host}},format!("host@{host}"):{}});
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let manifests = BTreeMap::from([
+        (".".into(), json!({})),
+        (
+            "a".into(),
+            json!({"dependencies":{"@scope/tool":"1.0.0","host":"1.0.0"}}),
+        ),
+        (
+            "b".into(),
+            json!({"dependencies":{"@scope/tool":"1.0.0","host":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::default();
+    let ctx = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configuration: &config,
+        configurations: [&config; 3],
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let implicit = json!({"integrity":digest});
+    let explicit = json!({"integrity":digest,"tarball":tarball});
+    for (a, b) in [(&implicit, &explicit), (&explicit, &implicit)] {
+        let lock = merge(
+            &base,
+            &branch("a", "1.0.0", a.clone()),
+            &branch("b", "2.0.0", b.clone()),
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            lock.project().unwrap()["packages"]["@scope/tool@1.0.0"]["resolution"],
+            explicit
+        );
+    }
+    for (a, b) in [
+        (
+            implicit.clone(),
+            json!({"integrity":digest,"tarball":"https://registry.example/unrelated.tgz"}),
+        ),
+        (
+            implicit,
+            json!({"integrity":"sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=","tarball":tarball}),
+        ),
+        (
+            explicit,
+            json!({"integrity":digest,"tarball":"https://mirror.example/@scope/tool/-/tool-1.0.0.tgz"}),
+        ),
+        (json!({}), json!({"tarball":tarball})),
+    ] {
+        let result = merge(
+            &base,
+            &branch("a", "1.0.0", a),
+            &branch("b", "2.0.0", b),
+            Some(&ctx),
+        );
+        assert!(
+            matches!(result, Err(LockfileError::ResolutionRequired { path, .. })
+                if path == ["packages", "@scope/tool@1.0.0", "resolution"])
+        );
+    }
+}

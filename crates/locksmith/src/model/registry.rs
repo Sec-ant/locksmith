@@ -94,6 +94,49 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
+// A registry may record the conventional tarball URL in just one of two
+// locks. Keep its explicit locator when combining verified peer instances.
+pub(crate) fn shared_registry_tarball<'a>(
+    release: &str,
+    a: &'a Value,
+    b: &'a Value,
+) -> Option<&'a Value> {
+    let (implicit, explicit) = if a.get("tarball").is_some() {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let integrity = implicit.get("integrity")?;
+    if implicit.as_object()?.len() != 1
+        || explicit.as_object()?.len() != 2
+        || explicit.get("integrity")? != integrity
+        || !integrity
+            .as_str()?
+            .split_ascii_whitespace()
+            .any(valid_digest)
+    {
+        return None;
+    }
+    let RegistryRequest::Manifest { name, version } = RegistryRequest::manifest(release)? else {
+        return None;
+    };
+    let tarball = explicit.get("tarball")?;
+    let url = url::Url::parse(tarball.as_str()?).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path().ends_with(&registry_tarball("", &name, &version)))
+    .then_some(tarball)
+}
+
+pub(super) fn registry_tarball(registry: &str, name: &str, version: &str) -> String {
+    let bare = name.rsplit('/').next().expect("package name");
+    let base = registry.trim_end_matches('/');
+    format!("{base}/{name}/-/{bare}-{version}.tgz")
+}
+
 /// Published releases and selected versions available as additional resolution evidence.
 #[derive(Debug, Default, Clone)]
 pub struct RegistryMetadata {
@@ -254,11 +297,7 @@ impl RegistryMetadata {
         {
             return Err(invalid("invalid HTTP(S) distribution URL"));
         }
-        let bare = name.rsplit('/').next().expect("name");
-        let expected = format!(
-            "{}/{name}/-/{bare}-{version}.tgz",
-            registry.trim_end_matches('/')
-        );
+        let expected = registry_tarball(registry, name, version);
         let normalized = tarball;
         if include_tarball
             || expected.split_once("://").map(|(_, url)| url)

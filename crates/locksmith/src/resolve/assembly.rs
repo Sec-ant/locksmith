@@ -188,7 +188,7 @@ pub(super) fn assemble(
             extended |= repaired.extended;
             let RepairedSnapshot {
                 body,
-                package,
+                mut package,
                 peers: additions,
                 ..
             } = repaired;
@@ -218,10 +218,18 @@ pub(super) fn assemble(
             // All peer instances of a release share one package record.
             let entry = &mut output["packages"][package_key];
             if !entry.is_null() && entry.get("resolution") != package.get("resolution") {
-                return Err(missing(
-                    &["packages", package_key, "resolution"],
-                    "selected snapshots refer to different package artifacts",
-                ));
+                let tarball = crate::model::registry::shared_registry_tarball(
+                    package_key,
+                    &entry["resolution"],
+                    &package["resolution"],
+                )
+                .ok_or_else(|| {
+                    missing(
+                        &["packages", package_key, "resolution"],
+                        "selected snapshots refer to different package artifacts",
+                    )
+                })?;
+                package["resolution"]["tarball"] = tarball.clone();
             }
             *entry = package;
         }
