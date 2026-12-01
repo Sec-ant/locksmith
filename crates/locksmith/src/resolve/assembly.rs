@@ -145,9 +145,20 @@ pub(super) fn assemble(
                     )
                 })?
             };
-            let package = docs[side]
-                .get("packages")
-                .and_then(|v| v.get(package_key))
+            let package = docs[side]["packages"]
+                .get(package_key)
+                .or_else(|| {
+                    // Repair may retain the snapshot while restoring its missing package
+                    // record from a publication processed under the same configuration.
+                    if sources.repair
+                        && sources.inputs[side].matches_configuration
+                        && sources.inputs[side].unchanged_rules
+                    {
+                        docs[super::PUBLISHED]["packages"].get(package_key)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| missing(&["packages", package_key], "missing package metadata"))?;
             let mut repaired = repair_snapshot(&key, side, &body, package, output, sources, peers)?;
             if side == super::PUBLISHED {

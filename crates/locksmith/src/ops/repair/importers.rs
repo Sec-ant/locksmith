@@ -5,17 +5,23 @@ use crate::{
     model::pin, model::schema, resolve,
 };
 use serde_json::{Map, json};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+pub(super) type TarballPins = BTreeMap<(String, String), Vec<(String, &'static str)>>;
 
 pub(super) fn repair<'a>(
     doc: &'a Value,
     metadata: &Value,
-    evidence: &mut Evidence<'_>,
+    evidence: &Evidence<'_>,
     effective_manifests: bool,
-    tarball_pins: &mut Vec<(String, String, String)>,
+    tarball_pins: &mut TarballPins,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
     let mut result = Cow::Borrowed(doc);
+    let mut donor = None;
     let mut used_catalogs = BTreeSet::new();
     let links = crate::model::workspace_links::WorkspaceLinks::new(
         context.manifests,
@@ -156,7 +162,8 @@ pub(super) fn repair<'a>(
             let version = match retained {
                 Some(v) if !dangling => v,
                 prior => {
-                    let candidate = evidence.resolved()?["importers"][id][group][name]["version"]
+                    let candidate = evidence.resolved(doc, &mut donor)?["importers"][id][group]
+                        [name]["version"]
                         .as_str()
                         .ok_or_else(|| {
                             missing(
@@ -173,8 +180,11 @@ pub(super) fn repair<'a>(
                     candidate
                 }
             };
-            if tarball && !version.starts_with("link:") {
-                tarball_pins.push((id.clone(), group.to_owned(), name.to_owned()));
+            if let Some(catalog) = catalog.filter(|_| tarball && !version.starts_with("link:")) {
+                tarball_pins
+                    .entry((catalog.into(), name.into()))
+                    .or_default()
+                    .push((id.clone(), group));
             }
             if old[group][name]["specifier"].as_str() != Some(&spec)
                 || old[group][name]["version"].as_str() != Some(version)
@@ -223,6 +233,46 @@ pub(super) fn repair<'a>(
     }
     prune_catalogs(doc, &mut result, context, &used_catalogs)?;
     Ok(result)
+}
+
+// A missing package can leave multiple provisional catalog versions. Select one
+// header against all its consumers once their package records have been restored.
+pub(super) fn check_tarballs(
+    result: &mut Cow<'_, Value>,
+    context: &super::RepairContext<'_>,
+    pins: TarballPins,
+) -> Result<(), LockfileError> {
+    for ((catalog, name), consumers) in pins {
+        let url = &context.configuration.catalogs[&catalog][&name];
+        let matches = |entry: &Value| {
+            catalog::entry_version(url, entry).is_some_and(|version| {
+                consumers.iter().all(|(id, group)| {
+                    result["importers"][id][*group][&name]["version"]
+                        .as_str()
+                        .is_some_and(|pin| {
+                            catalog::tarball_record_matches(result, &name, url, pin, version)
+                                == Some(true)
+                        })
+                })
+            })
+        };
+        if matches(&result["catalogs"][&catalog][&name]) {
+            continue;
+        }
+        let entry = context
+            .parents
+            .iter()
+            .filter_map(|(lock, _)| lock.project()?["catalogs"][&catalog].get(&name))
+            .find(|entry| matches(entry))
+            .ok_or_else(|| {
+                missing(
+                    &["catalogs", &catalog, &name],
+                    "locked tarball does not match the catalog URL and version",
+                )
+            })?;
+        result.to_mut()["catalogs"][&catalog][&name] = entry.clone();
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

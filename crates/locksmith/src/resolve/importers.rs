@@ -39,7 +39,6 @@ pub(super) fn select(
     preferences: &super::preference::Preferences,
     additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<SelectedImporters, LockfileError> {
-    let docs = sources.documents();
     let mut importers = Map::new();
     let selector = PinSelector {
         context,
@@ -86,7 +85,7 @@ pub(super) fn select(
                 .unwrap_or(context.configuration)
                 .resolution
                 .workspace_root_peers;
-            peer::importer_providers(&docs[side]["importers"], id, global)
+            peer::importer_providers(sources.inputs[side].previous_importers, id, global)
         });
         selector.adopt_configured_roots(
             id,

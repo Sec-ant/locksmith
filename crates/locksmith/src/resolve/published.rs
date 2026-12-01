@@ -56,7 +56,6 @@ fn published_declarations(
     key: &str,
     rules: &manifest::Overrides<'_>,
     config: &WorkspaceConfig,
-    needed: &mut BTreeSet<String>,
 ) -> Result<PublishedDeclarations, LockfileError> {
     let bundle = raw
         .get("bundledDependencies")
@@ -107,10 +106,6 @@ fn published_declarations(
             let restore_peer = promoted && removed_optional.contains(name.as_str());
             if restore_peer {
                 spec = Cow::Borrowed(value);
-            }
-            // Only explicit selectors seed candidate reuse from the input locks.
-            if let Some(request) = lookup(name, &spec, config) {
-                needed.insert(request.name().to_owned());
             }
             if group == "peerDependencies" && (!promoted || restore_peer) {
                 if !exclude_self || own_name != Some(name) {
@@ -434,6 +429,113 @@ pub(super) fn catalog_version<'a>(
         .map(|(_, v)| v)
 }
 
+fn check_publication_hooks(
+    doc: &Value,
+    config: &WorkspaceConfig,
+    registry: &RegistryMetadata,
+) -> Result<(), LockfileError> {
+    if (config.resolution.has_pnpmfile() || doc.get("pnpmfileChecksum").is_some())
+        && !registry.hook_processed
+    {
+        return Err(missing(
+            &["pnpmfileChecksum"],
+            "new releases require the project's effective hook output",
+        ));
+    }
+    Ok(())
+}
+
+// Package metadata and the declared selectors come from the publication. Neither
+// requires selecting a version for a child.
+fn project_package(
+    key: &str,
+    registry: &RegistryMetadata,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+    locked: Option<&Value>,
+) -> Result<(Value, PublishedDeclarations), LockfileError> {
+    let publication = &registry.releases[key];
+    let raw = if registry.hook_processed {
+        Cow::Borrowed(&publication.manifest)
+    } else {
+        config.extend_manifest(&publication.manifest)?
+    };
+    let declarations = published_declarations(&raw, key, rules, config)?;
+    let mut package = package_record(&raw, &publication.resolution, &declarations);
+    if locked.is_some_and(|locked| !matches_publication(locked, &mut package, &raw)) {
+        return Err(missing(
+            &["packages", key],
+            "published manifest differs from the locked package",
+        ));
+    }
+    Ok((package, declarations))
+}
+
+pub(crate) fn locked_record(
+    doc: &Value,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+    registry: &RegistryMetadata,
+    section: &str,
+    key: &str,
+) -> Result<Option<Value>, LockfileError> {
+    check_publication_hooks(doc, config, registry)?;
+    let release = pin::package_key(key);
+    let (package, declarations) = project_package(
+        release,
+        registry,
+        config,
+        rules,
+        doc["packages"].get(release),
+    )?;
+    if section == "packages" {
+        return Ok(Some(package));
+    }
+    if !declarations.ordinary.is_empty() {
+        return Ok(None);
+    }
+    // A leaf's explicit peer bindings identify its snapshot without resolving
+    // the rest of the graph. Hashed and transitive scopes need the resolver.
+    let hash = desired_hash(key, doc, [doc; 4]).map_err(|_| {
+        missing(
+            &["patchedDependencies", release],
+            "competing patch selectors",
+        )
+    })?;
+    Ok(peer_only_snapshot(key, &declarations, hash))
+}
+
+fn peer_only_snapshot(
+    key: &str,
+    declarations: &PublishedDeclarations,
+    hash: Option<&str>,
+) -> Option<Value> {
+    let mut bindings = crate::peer::explicit_bindings(key)?;
+    if bindings.remove("patch_hash") != hash {
+        return None;
+    }
+    let mut result = json!({});
+    for (name, (range, optional)) in &declarations.peers {
+        let Some(version) = bindings.remove(name.as_str()) else {
+            if *optional {
+                continue;
+            } else {
+                return None;
+            }
+        };
+        if !pin::matches_version(range, Some(pin::package_key(version))) {
+            return None;
+        }
+        let group = if *optional {
+            "optionalDependencies"
+        } else {
+            "dependencies"
+        };
+        result[group][name] = json!(version);
+    }
+    bindings.is_empty().then_some(result)
+}
+
 pub(crate) fn records(
     context: &MergeContext<'_>,
     metadata: &Value,
@@ -442,65 +544,128 @@ pub(crate) fn records(
     repair: Option<&Value>,
     additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Value, LockfileError> {
-    let Some(registry) = context.registry else {
+    let Some(registry) = context.registry.filter(|r| !r.releases.is_empty()) else {
         return Ok(Value::Null);
     };
-    let mut keys: BTreeSet<_> = registry.selected_releases().collect();
-    // A manifest lookup attests to an exact locked release, never to a range
-    // selection. Materialize it only for a missing record referenced by repair.
+    let config = context.configuration;
+    let rules = manifest::Overrides::new(metadata, config);
+    let mut keys: BTreeMap<_, bool> = registry
+        .selected_releases()
+        .map(|key| (key, true))
+        .collect();
     if let Some(doc) = repair.filter(|_| keys.len() < registry.releases.len()) {
+        // A manifest is evidence for an existing pin, never a range selection.
         let snapshots = graph::section(doc, "snapshots");
-        for section in ["importers", "snapshots"] {
-            for (id, record) in graph::section(doc, section).into_iter().flatten() {
-                for (_, name, pin) in graph::references(
-                    record,
-                    crate::DocumentKind::Project,
-                    section,
-                    id,
-                    true,
-                    &mut Vec::new(),
-                ) {
-                    let named = graph::snapshot_key(name, pin, snapshots);
-                    let key = if registry.releases.contains_key(pin::package_key(&named)) {
-                        &named
-                    } else {
-                        pin
-                    };
-                    if let Some((release, _)) =
-                        registry.releases.get_key_value(pin::package_key(key))
-                        && (doc["snapshots"].get(key).is_none()
-                            || doc["packages"].get(release).is_none())
-                    {
-                        keys.insert(release);
-                    }
-                }
+        let mut visited = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for (id, manifest) in context.manifests {
+            if let Some(record) = doc["importers"].get(id) {
+                let declared = manifest::declarations(manifest, &rules, id)?;
+                pending.extend(
+                    graph::references(
+                        record,
+                        crate::DocumentKind::Project,
+                        "importers",
+                        id,
+                        true,
+                        &mut Vec::new(),
+                    )
+                    .into_iter()
+                    .filter(|(group, name, reference)| {
+                        !schema::DEPENDENCY_GROUPS.contains(group)
+                            || declared.get(*name).is_some_and(|(_, spec)| {
+                                record[*group][*name]["specifier"] == spec.as_ref()
+                                    || accepts_pin(name, spec, reference, metadata, Some(config))
+                            })
+                    }),
+                );
             }
+        }
+        while let Some((_, name, reference)) = pending.pop() {
+            if reference.starts_with("link:") {
+                continue;
+            }
+            let key = graph::repair_snapshot_key(name, reference, snapshots);
+            if visited.contains(&key) {
+                continue;
+            }
+            let release = pin::package_key(&key);
+            let snapshot = doc["snapshots"].get(&key);
+            if (snapshot.is_none() || doc["packages"].get(release).is_none())
+                && let Some((release, _)) = registry.releases.get_key_value(release)
+            {
+                *keys.entry(release).or_default() |= snapshot.is_none();
+            }
+            if let Some(snapshot) = snapshot {
+                pending.extend(graph::references(
+                    snapshot,
+                    crate::DocumentKind::Project,
+                    "snapshots",
+                    &key,
+                    false,
+                    &mut Vec::new(),
+                ));
+            }
+            visited.insert(key);
         }
     }
     if keys.is_empty() {
         return Ok(Value::Null);
     }
-    let config = context.configuration;
-    if (config.resolution.has_pnpmfile() || metadata.get("pnpmfileChecksum").is_some())
-        && !registry.hook_processed
-    {
-        return Err(missing(
-            &["pnpmfileChecksum"],
-            "new releases require the project's effective hook output",
-        ));
-    }
-    let rules = manifest::Overrides::new(metadata, config);
+    check_publication_hooks(metadata, config, registry)?;
+    let reuse_target = std::cell::OnceCell::new();
+    let mut output = json!({"packages":{},"snapshots":{}});
     let mut releases = Vec::new();
     let mut needed = BTreeSet::new();
-    for key in keys {
+    for (key, needs_snapshot) in keys {
         let publication = &registry.releases[key];
-        let raw = if registry.hook_processed {
-            Cow::Borrowed(&publication.manifest)
-        } else {
-            config.extend_manifest(&publication.manifest)?
-        };
-        let declarations = published_declarations(&raw, key, &rules, config, &mut needed)?;
-        releases.push((key, publication, raw, declarations));
+        if docs
+            .iter()
+            .filter_map(|doc| doc["packages"][key]["resolution"].get("integrity"))
+            .any(|integrity| Some(integrity) != publication.resolution.get("integrity"))
+        {
+            return Err(missing(
+                &["packages", key, "resolution", "integrity"],
+                "published distribution integrity differs from the locked release",
+            ));
+        }
+        let (package, declarations) = project_package(
+            key,
+            registry,
+            config,
+            &rules,
+            repair.and_then(|doc| doc["packages"].get(key)),
+        )?;
+        output["packages"][key] = package;
+        if needs_snapshot {
+            let hash = desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
+                .map_err(|_| missing(&["patchedDependencies", key], "competing patch selectors"))?;
+            let instance = hash.map_or_else(|| key.clone(), |h| format!("{key}(patch_hash={h})"));
+            // A version selection identifies the release; it need not rebuild a
+            // snapshot already witnessed under the target resolution policy.
+            if let Some(doc) = repair
+                && let Some(snapshot) = doc["snapshots"].get(&instance)
+                && *reuse_target.get_or_init(|| {
+                    context.configurations[context.target.index()] == config
+                        && super::metadata::check_repair_configuration(doc, metadata, config)
+                            .is_ok()
+                })
+            {
+                output["snapshots"][instance] = snapshot.clone();
+                continue;
+            }
+            for (name, spec) in declarations
+                .ordinary
+                .iter()
+                .map(|(n, (_, s))| (n, s))
+                .chain(declarations.external_peers().map(|(n, (s, _))| (n, s)))
+            {
+                if let Some(request) = lookup(name, spec, config) {
+                    needed.insert(request.name().to_owned());
+                }
+            }
+            releases.push((key, instance, declarations));
+        }
     }
     let mut index: HashMap<&str, Vec<&str>> = HashMap::new();
     if !needed.is_empty() {
@@ -532,7 +697,6 @@ pub(crate) fn records(
             .then_some(value)
         })
     };
-    let mut output = json!({"packages":{},"snapshots":{}});
     if let Some(overrides) = metadata.get("overrides") {
         output["overrides"] = overrides.clone();
     }
@@ -541,18 +705,7 @@ pub(crate) fn records(
     }
     let mut missing_requests = super::MissingRequests::new(additional);
     let mut missing_peers = Vec::new();
-    for (key, publication, raw, declarations) in releases {
-        if docs
-            .iter()
-            .filter_map(|doc| doc["packages"][key]["resolution"].get("integrity"))
-            .any(|integrity| Some(integrity) != publication.resolution.get("integrity"))
-        {
-            return Err(missing(
-                &["packages", key, "resolution", "integrity"],
-                "published distribution integrity differs from the locked release",
-            ));
-        }
-        let package = package_record(&raw, &publication.resolution, &declarations);
+    for (key, instance, declarations) in releases {
         let mut body = json!({});
         for (name, field, spec, peer) in declarations
             .ordinary
@@ -629,10 +782,6 @@ pub(crate) fn records(
             };
             body[field][name] = value.into();
         }
-        let hash = desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-            .map_err(|_| missing(&["patchedDependencies", key], "competing patch selectors"))?;
-        let instance = hash.map_or_else(|| key.clone(), |h| format!("{key}(patch_hash={h})"));
-        output["packages"][key] = package;
         output["snapshots"][instance] = body;
     }
     if missing_requests.first.is_none() {
@@ -792,13 +941,7 @@ pub(crate) fn hook_requires_dependency(
     if !integrity.is_string() || *integrity != publication.resolution["integrity"] {
         return Ok(false);
     }
-    let declarations = published_declarations(
-        &publication.manifest,
-        parent,
-        rules,
-        config,
-        &mut BTreeSet::new(),
-    )?;
+    let declarations = published_declarations(&publication.manifest, parent, rules, config)?;
     Ok(declarations
         .ordinary
         .get(name)
@@ -840,27 +983,26 @@ fn verify_hook_record(
         }
     })?;
     let raw = &publication.manifest;
-    let declarations = published_declarations(raw, key, rules, config, &mut BTreeSet::new())?;
-    let recorded = &doc["packages"][key]["resolution"];
-    let mut resolution = publication.resolution.clone();
-    if let Some(url) = recorded.get("tarball") {
-        if Some(url) != raw["dist"].get("tarball") {
-            return Err(unresolved());
-        }
-        resolution["tarball"] = url.clone();
-    }
-    if !resolution["integrity"].is_string()
-        || !graph::same_package(
-            &doc["packages"][key],
-            &package_record(raw, &resolution, &declarations),
-        )
-    {
+    let declarations = published_declarations(raw, key, rules, config)?;
+    let mut package = package_record(raw, &publication.resolution, &declarations);
+    if !matches_publication(&doc["packages"][key], &mut package, raw) {
         return Err(unresolved());
     }
     for &instance in snapshots {
         verify_hook_edges(doc, installed, instance, &declarations, config, registry)?;
     }
     Ok(())
+}
+
+// A lock may include a default tarball URL that the registry projection omits.
+fn matches_publication(locked: &Value, package: &mut Value, raw: &Value) -> bool {
+    if let Some(url) = locked["resolution"].get("tarball") {
+        if Some(url) != raw["dist"].get("tarball") {
+            return false;
+        }
+        package["resolution"]["tarball"] = url.clone();
+    }
+    graph::same_package(locked, package)
 }
 
 fn verify_hook_edges(
@@ -913,6 +1055,16 @@ fn verify_hook_edges(
         let locked = doc["snapshots"][key][*group][name]
             .as_str()
             .ok_or_else(unresolved)?;
+        if crate::model::catalog::is_tarball_url(spec) {
+            if pin::version_from_pin(name, name, locked) != Some(spec.as_str())
+                || installed["snapshots"][key][*group][name] != locked
+                || installed["packages"][release]["resolution"]
+                    != doc["packages"][release]["resolution"]
+            {
+                return Err(unresolved());
+            }
+            continue;
+        }
         if accepts_pin(name, spec, locked, doc, Some(config)) {
             continue;
         }

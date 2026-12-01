@@ -132,7 +132,7 @@ impl RepairInput {
         locks: [&Lockfile; 3],
         context: &MergeContext<'_>,
     ) -> Result<Self, LockfileError> {
-        let witness = resolve::resolve_project(locks, context)?;
+        let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
         Self::parse_with_snapshot_reference(text, &witness)
     }
 
@@ -243,7 +243,7 @@ impl RepairInput {
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
         let env_pruned = self.prepare_bootstrap(context)?;
-        let mut evidence = Evidence::new(lock, context);
+        let evidence = Evidence::new(lock, context);
         let current = (lock, context.configuration);
         let sources = [
             current,
@@ -262,11 +262,11 @@ impl RepairInput {
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
         )?;
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
-        let mut tarball_pins = Vec::new();
+        let mut tarball_pins = importers::TarballPins::new();
         let mut result = importers::repair(
             doc,
             &metadata,
-            &mut evidence,
+            &evidence,
             effective_manifests,
             &mut tarball_pins,
         )?;
@@ -276,7 +276,7 @@ impl RepairInput {
             let closure = match graph::closure(&result, DocumentKind::Project, &roots) {
                 Ok(closure) => closure,
                 Err(_) => {
-                    fill_missing(&mut result, &mut evidence)?;
+                    fill_missing(&mut result, &evidence)?;
                     graph::closure(&result, DocumentKind::Project, &roots)?
                 }
             };
@@ -299,7 +299,7 @@ impl RepairInput {
             if matches!(result, Cow::Borrowed(_)) {
                 break;
             }
-            let edits = peers::affected(&result, &mut evidence)?;
+            let edits = peers::affected(&result, &evidence)?;
             if edits.is_empty() {
                 break;
             }
@@ -313,29 +313,7 @@ impl RepairInput {
                 ));
             }
         }
-        // A parent may supply a missing package record. Check the catalog URL and
-        // manifest version against the record actually present in the repaired graph.
-        for (id, group, name) in tarball_pins {
-            let edge = &result["importers"][&id][&group][&name];
-            if !edge["specifier"]
-                .as_str()
-                .zip(edge["version"].as_str())
-                .is_some_and(|(spec, version)| {
-                    crate::model::catalog::accepts_pin(
-                        &name,
-                        spec,
-                        version,
-                        &result,
-                        Some(context.configuration),
-                    )
-                })
-            {
-                return Err(missing(
-                    &["importers", &id, &group, &name],
-                    "locked tarball does not match the catalog URL and version",
-                ));
-            }
-        }
+        importers::check_tarballs(&mut result, context, tarball_pins)?;
         if context.no_orphans {
             let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
             let has_project_orphans = graph::section(&result, "snapshots")
@@ -366,34 +344,66 @@ impl RepairInput {
     }
 }
 
-fn fill_missing(
-    doc: &mut Cow<'_, Value>,
-    evidence: &mut Evidence<'_>,
-) -> Result<(), LockfileError> {
+fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
     for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
         enqueue(doc, "importers", id, record, &mut pending)?;
     }
-    while let Some(key) = pending.pop_first() {
-        if seen.contains(&key) {
-            continue;
+    let mut donor: Option<Lockfile> = None;
+    while !pending.is_empty() {
+        let mut deferred = BTreeSet::new();
+        while let Some(key) = pending.pop_first() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            for (section, id) in [
+                ("packages", pin::package_key(&key)),
+                ("snapshots", key.as_str()),
+            ] {
+                if doc[section].get(id).is_some() {
+                    continue;
+                }
+                if let Some(record) = evidence.record(doc, section, id)? {
+                    if donor.as_ref().is_some_and(|d| {
+                        d.project().expect("resolved project")[section].get(id) != Some(&record)
+                    }) {
+                        donor = None;
+                    }
+                    doc.to_mut()[section][id] = record;
+                } else {
+                    deferred.insert((section, id.to_owned()));
+                }
+            }
+            if let Some(snapshot) = doc["snapshots"].get(&key) {
+                enqueue(doc, "snapshots", &key, snapshot, &mut pending)?;
+            }
         }
-        if doc["snapshots"].get(&key).is_none() {
-            doc.to_mut()["snapshots"][&key] = evidence.record("snapshots", &key)?;
+        if deferred.is_empty() {
+            break;
         }
-        let pkg = pin::package_key(&key);
-        if doc["packages"].get(pkg).is_none() {
-            doc.to_mut()["packages"][pkg] = evidence.record("packages", pkg)?;
+        let resolved = evidence.resolved(doc, &mut donor).map_err(|err| {
+            if matches!(err, LockfileError::ResolutionRequired { .. }) {
+                deferred
+                    .iter()
+                    .find_map(|(section, key)| evidence.missing_publication(section, key))
+                    .unwrap_or(err)
+            } else {
+                err
+            }
+        })?;
+        for (section, key) in deferred {
+            let record = resolved[section].get(&key).ok_or_else(|| {
+                missing(
+                    &[section, &key],
+                    "no matching record with this exact peer and patch identity",
+                )
+            })?;
+            doc.to_mut()[section][&key] = record.clone();
+            if section == "snapshots" {
+                enqueue(doc, section, &key, record, &mut pending)?;
+            }
         }
-        enqueue(
-            doc,
-            "snapshots",
-            &key,
-            &doc["snapshots"][&key],
-            &mut pending,
-        )?;
-        seen.insert(key);
     }
     Ok(())
 }
@@ -418,15 +428,7 @@ fn enqueue(
         if version.starts_with("link:") {
             continue;
         }
-        let key = graph::snapshot_key(name, version, snapshots);
-        let key = if !snapshots.is_some_and(|m| m.contains_key(&key))
-            && crate::RegistryRequest::manifest(version).is_some()
-        {
-            version.to_owned()
-        } else {
-            key
-        };
-        pending.insert(key);
+        pending.insert(graph::repair_snapshot_key(name, version, snapshots));
     }
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));

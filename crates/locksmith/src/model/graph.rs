@@ -48,6 +48,22 @@ impl DependencyClosure {
 
 pub(crate) use schema::{linked_importer, section, snapshot_key};
 
+/// A missing snapshot has no index entry to disambiguate a full registry alias.
+pub(crate) fn repair_snapshot_key(
+    name: &str,
+    reference: &str,
+    snapshots: Option<&Map<String, Value>>,
+) -> String {
+    let key = snapshot_key(name, reference, snapshots);
+    if !snapshots.is_some_and(|m| m.contains_key(&key))
+        && crate::RegistryRequest::manifest(reference).is_some()
+    {
+        reference.to_owned()
+    } else {
+        key
+    }
+}
+
 // A registry can update its deprecation notice after publishing the immutable artifact.
 pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
     a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")

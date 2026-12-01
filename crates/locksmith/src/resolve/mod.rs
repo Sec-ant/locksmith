@@ -253,11 +253,26 @@ pub(crate) fn resolve(
     resolve_sources(locks, context, Bootstrap::Select(bootstrap), false, None)
 }
 
+pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], LockfileError> {
+    let [base, ours, theirs] = locks.map(|lock| {
+        lock.project()
+            .ok_or_else(|| missing(&[], "missing project document"))
+    });
+    Ok([base?, ours?, theirs?])
+}
+
 pub(crate) fn resolve_project(
     locks: [&Lockfile; 3],
+    projects: [&Value; 3],
     context: &MergeContext<'_>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::ProjectOnly, false, None)
+    resolve_sources(
+        locks,
+        context,
+        Bootstrap::ProjectOnly(projects),
+        false,
+        None,
+    )
 }
 
 struct MissingRequests<'a> {
@@ -377,15 +392,15 @@ pub(crate) fn converge_upgrade(
     }
 }
 
-enum Bootstrap {
+enum Bootstrap<'a> {
     Select(Option<usize>),
-    ProjectOnly,
+    ProjectOnly([&'a Value; 3]),
 }
 
 fn resolve_sources(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
-    bootstrap: Bootstrap,
+    bootstrap: Bootstrap<'_>,
     prefer_baseline: bool,
     mut additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Lockfile, LockfileError> {
@@ -400,10 +415,11 @@ fn resolve_sources(
             return Err(LockfileError::InvalidManifest(id.clone()));
         }
     }
-    let docs = locks.map(Lockfile::project);
-    let docs = docs.map(|d| d.ok_or_else(|| missing(&[], "missing project document")));
-    let [b, o, t] = docs;
-    let docs = [b?, o?, t?];
+    let original = project_documents(locks)?;
+    let docs = match bootstrap {
+        Bootstrap::Select(_) => original,
+        Bootstrap::ProjectOnly(projects) => projects,
+    };
     let mut order = [
         context.target.index(),
         context.target.other_index(),
@@ -454,14 +470,14 @@ fn resolve_sources(
             },
             [&[]; 3],
         )?),
-        Bootstrap::ProjectOnly => None,
+        Bootstrap::ProjectOnly(_) => None,
     };
     let evidence = published::records(
         context,
         &metadata,
         docs,
         order,
-        matches!(bootstrap, Bootstrap::ProjectOnly).then_some(docs[target]),
+        matches!(bootstrap, Bootstrap::ProjectOnly(_)).then_some(docs[target]),
         additional.as_deref_mut(),
     )?;
     let branch_order = order;
@@ -490,6 +506,9 @@ fn resolve_sources(
         let same_overrides = rules.same_rules(&final_rules);
         GraphSource {
             document: doc,
+            previous_importers: original
+                .get(id as usize)
+                .map_or(&Value::Null, |source| &source["importers"]),
             rules,
             same_overrides,
             compatibility: crate::model::config::ResolutionCompatibility::new(
@@ -516,7 +535,7 @@ fn resolve_sources(
     let unqualified = json!({"overrides": unqualified});
     let sources = GraphSources {
         prefer_baseline,
-        repair: matches!(bootstrap, Bootstrap::ProjectOnly),
+        repair: matches!(bootstrap, Bootstrap::ProjectOnly(_)),
         inputs,
         final_rules,
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
@@ -653,6 +672,8 @@ type PackageCandidates<'a> = HashMap<&'a str, Vec<(usize, &'a str)>>;
 
 struct GraphSource<'a> {
     document: &'a Value,
+    // Existing peer bindings were made in the source importer's original scope.
+    previous_importers: &'a Value,
     rules: manifest::Overrides<'a>,
     compatibility: crate::model::config::ResolutionCompatibility<'a>,
     same_overrides: bool,

@@ -835,21 +835,12 @@ fn repair_fetches_the_locked_manifest_under_time_based_resolution() {
         "importers":{".":{"dependencies":{"widget":{"specifier":"^1","version":"1.0.0"}}}},
         "packages":{"child@1.0.0":{"resolution":{}}},"snapshots":{"child@1.0.0":{}}}),
     );
-    for args in [
-        &["init", "-q"][..],
-        &["add", "."],
-        &[
-            "-c",
-            "user.name=test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "-qm",
-            "locked release",
-        ],
-    ] {
-        assert!(run(root, "git", args).status.success());
-    }
+    let git = |args: &[&str]| assert!(run(root, "git", args).status.success());
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@example.org"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "locked release"]);
     let lock = output(run(root, CLI, &["repair", "HEAD", "--allow-network"]));
     assert_eq!(
         lock["importers"]["."]["dependencies"]["widget"]["version"],
@@ -859,10 +850,37 @@ fn repair_fetches_the_locked_manifest_under_time_based_resolution() {
         lock["snapshots"]["widget@1.0.0"]["dependencies"],
         json!({"child":"1.0.0"})
     );
+    // Only the snapshot is lost. The existing package still identifies the artifact.
+    let mut damaged = lock.clone();
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0");
+    // The parent has a snapshot, but for a different artifact of the same version.
+    let mut other = lock.clone();
+    other["packages"]["widget@1.0.0"]["resolution"]["integrity"] = json!("sha512-other");
+    other["snapshots"]["widget@1.0.0"] = json!({});
+    write(root, "pnpm-lock.yaml", &other);
+    git(&["commit", "-qam", "other artifact"]);
+    for mismatch in [false, true] {
+        if mismatch {
+            damaged["packages"]["widget@1.0.0"]["engines"] = json!({"node":"<10"});
+        }
+        write(root, "pnpm-lock.yaml", &damaged);
+        git(&["commit", "-qam", "missing snapshot"]);
+        let out = run(root, CLI, &["repair", "HEAD", "--allow-network"]);
+        if mismatch {
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("published manifest differs"));
+        } else {
+            assert_eq!(output(out), lock);
+        }
+    }
     let requests = registry.finish();
     assert_eq!(
         requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-        ["/widget"]
+        ["/widget"; 3]
     );
 }
 

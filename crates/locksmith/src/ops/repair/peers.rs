@@ -29,7 +29,7 @@ fn scope(doc: &Value, id: &str, root_peers: bool) -> BTreeMap<String, String> {
 
 pub(super) fn affected(
     doc: &Value,
-    evidence: &mut Evidence<'_>,
+    evidence: &Evidence<'_>,
 ) -> Result<Vec<(String, &'static str, String, String)>, LockfileError> {
     let before = evidence.lock.project().expect("parsed project");
     let root_peers = evidence
@@ -38,6 +38,7 @@ pub(super) fn affected(
         .resolution
         .workspace_root_peers;
     let mut edits = Vec::new();
+    let mut resolved = None;
     for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
         if importer == &before["importers"][id]
             && (!root_peers || doc["importers"]["."] == before["importers"]["."])
@@ -62,7 +63,7 @@ pub(super) fn affected(
                 {
                     continue;
                 }
-                let donor = evidence.resolved()?;
+                let donor = evidence.resolved(doc, &mut resolved)?;
                 let candidate = donor["importers"][id][group][name]["version"]
                     .as_str()
                     .ok_or_else(|| {

@@ -2,7 +2,7 @@ use locksmith::{
     Lockfile, LockfileError, MergeContext, MergeTarget, RegistryMetadata, RegistryRequest,
     WorkspaceConfig, merge,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[test]
@@ -951,4 +951,40 @@ fn an_ordinary_edge_can_supply_its_own_peer_and_wildcard_prerelease() {
     verify(&data, "child@2.0.0-beta.1").unwrap();
     assert!(verify(&data, "child@2.0.0-beta.2").is_err());
     assert!(verify(&data, "wrong@2.0.0-beta.1").is_err());
+}
+
+#[test]
+fn an_exact_tarball_edge_needs_both_the_declaration_and_installed_artifact() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"active"})).unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let url = "https://example.org/child.tgz";
+    let other = "https://example.org/other.tgz";
+    let mut registry = RegistryMetadata::for_pnpmfile();
+    registry.insert(&RegistryRequest::Manifest{name:"parent".into(),version:"1.0.0".into()},
+        json!({"name":"parent","version":"1.0.0","engines":{"node":">=18"},"dependencies":{"child":url},
+            "dist":{"integrity":integrity,"tarball":"https://registry.example/parent/-/parent-1.0.0.tgz"}}),
+        "https://registry.example/",false).unwrap();
+    let installed = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},
+                    format!("child@{url}"):{"resolution":{"tarball":url},"version":"1.0.0"}},
+        "snapshots":{"parent@1.0.0":{"dependencies":{"child":url}},format!("child@{url}"):{}}
+    });
+    let mut result = installed.clone();
+    result["packages"]["parent@1.0.0"]["engines"] = json!({"node":">=18"});
+    let verify = |result: &Value, installed: &Value| {
+        let lock = Lockfile::parse(&result.to_string()).unwrap();
+        let installed = Lockfile::parse(&installed.to_string()).unwrap();
+        config.verify_converged_publications(&lock, &installed, &installed, Some(&registry))
+    };
+    verify(&result, &installed).unwrap();
+    let mut changed = installed.clone();
+    changed["packages"]["parent@1.0.0"]["resolution"]["integrity"] = json!("sha512-other");
+    assert!(verify(&result, &changed).is_err());
+    changed = installed.clone();
+    changed["snapshots"]["parent@1.0.0"]["dependencies"]["child"] = json!(other);
+    assert!(verify(&result, &changed).is_err());
+    result["snapshots"]["parent@1.0.0"]["dependencies"]["child"] = json!(other);
+    assert!(verify(&result, &changed).is_err());
+    result["snapshots"]["parent@1.0.0"] = json!({});
+    assert!(verify(&result, &installed).is_err());
 }
