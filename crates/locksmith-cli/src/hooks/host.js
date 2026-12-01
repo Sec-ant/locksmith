@@ -45,24 +45,35 @@
   globalThis.__hookFS = fs
   const log = (...args) => __log(args.map(String).join(' '))
   globalThis.console = {log, info: log, warn: log, error: log, debug: log}
+  // A caught error can still affect a hook's return value. Record missing host
+  // capabilities until the caller has accepted or rejected the complete result.
+  let unsupportedInput
+  function unavailable(message) {
+    unsupportedInput ??= Error(message)
+    throw unsupportedInput
+  }
+  function readEnv(key) {
+    try { return __env(key) }
+    catch (error) { unavailable(error.message) }
+  }
   // Replays expose the resolution directory and platform, consistently across revisions.
   const env = new Proxy({INIT_CWD: cwd, PWD: cwd}, {
     get(target, key) {
       if (typeof key === 'string' && !Object.hasOwn(target, key)) {
-        return __env(key) ?? undefined
+        return readEnv(key) ?? undefined
       }
       return target[key]
     },
     has(target, key) {
-      return Object.hasOwn(target, key) || typeof key === 'string' && __env(key) != null
+      return Object.hasOwn(target, key) || typeof key === 'string' && readEnv(key) != null
     },
     getOwnPropertyDescriptor(target, key) {
       const descriptor = Reflect.getOwnPropertyDescriptor(target, key)
       if (descriptor || typeof key !== 'string') return descriptor
-      const value = __env(key)
+      const value = readEnv(key)
       if (value != null) return {value, enumerable: true, configurable: true, writable: true}
     },
-    ownKeys() { throw Error('pnpmfile requires the full environment') }
+    ownKeys() { unavailable('pnpmfile requires the full environment') }
   })
   let nodeRuntime
   const runtime = () => nodeRuntime ??= __nodeRuntime()
@@ -107,13 +118,6 @@
     const source = info?.source ?? __read(file, true)
     if (info) delete info.source
     return source
-  }
-  // A caught error can still affect a hook's return value. Record missing host
-  // capabilities until the caller has accepted or rejected the complete result.
-  let unsupportedInput
-  function unavailable(message) {
-    unsupportedInput ??= Error(message)
-    throw unsupportedInput
   }
   function load(file) {
     if (file === 'node:path') return path

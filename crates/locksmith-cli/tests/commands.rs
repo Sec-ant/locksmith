@@ -7172,3 +7172,37 @@ fn typed_helpers_execute_in_the_revision_and_config_spread_preserves_known_optio
         );
     }
 }
+
+#[test]
+fn caught_environment_access_cannot_supply_hook_configuration() {
+    let repo = Repo::new();
+    for (read, reason) in [
+        ("process.env.LOCKSMITH_TEST_RULE", "LOCKSMITH_TEST_RULE"),
+        (
+            "'LOCKSMITH_TEST_RULE' in process.env",
+            "LOCKSMITH_TEST_RULE",
+        ),
+        (
+            "Object.hasOwn(process.env, 'LOCKSMITH_TEST_RULE')",
+            "LOCKSMITH_TEST_RULE",
+        ),
+        ("Object.keys(process.env)", "full environment"),
+    ] {
+        let hook =
+            format!("exports.hooks={{updateConfig(c){{try {{ {read} }} catch {{}} return c}}}}");
+        repo.write(".pnpmfile.cjs", &hook);
+        record_hook_checksum(&repo, &sha256_hook(&hook));
+        repo.commit("declare configuration hook");
+        let out = Command::new(CLI)
+            .current_dir(repo.0.path())
+            .env("LOCKSMITH_TEST_RULE", "1")
+            .args(["repair", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && report(&out).contains(reason),
+            "{read}: {}",
+            report(&out)
+        );
+    }
+}
