@@ -590,7 +590,7 @@ impl Batch {
         };
         let mut delimiter = [0];
         output.read_exact(&mut delimiter)?;
-        if delimiter != [b'\n'] {
+        if delimiter[0] != b'\n' {
             return Err("invalid git cat-file response".into());
         }
         self.poisoned = false;
