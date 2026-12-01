@@ -64,7 +64,10 @@ export interface RepairContext {
   patches?: Patches
   registry?: RegistryEvidence[]
   noOrphans?: boolean
+  /** Workspace manifests have already been processed by the target configuration. */
   effectiveManifests?: boolean
+  /** All supplied registry manifests have already been processed by the target package extensions and readPackage hook. */
+  effectiveRegistryManifests?: boolean
   rootless?: boolean
   canonical?: boolean
 }

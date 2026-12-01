@@ -83,11 +83,15 @@ struct Unavailable {
     version: String,
 }
 
-fn registry(entries: Vec<Evidence>) -> Result<Option<RegistryMetadata>> {
+fn registry(entries: Vec<Evidence>, effective: bool) -> Result<Option<RegistryMetadata>> {
     if entries.is_empty() {
         return Ok(None);
     }
-    let mut metadata = RegistryMetadata::default();
+    let mut metadata = if effective {
+        RegistryMetadata::for_pnpmfile()
+    } else {
+        RegistryMetadata::default()
+    };
     for entry in entries {
         match entry {
             Evidence::Published {
@@ -142,7 +146,7 @@ impl Merge {
             &self.configuration,
         )?;
         let pnpm_major = config.pnpm_version.as_ref().map(|v| v.major());
-        let registry = registry(self.registry)?;
+        let registry = registry(self.registry, false)?;
         let lock = merge.merge(&locksmith::MergeContext {
             target,
             manifests: &self.manifests,
@@ -219,7 +223,7 @@ impl Converge {
                 )
             })
             .transpose()?;
-        let registry = registry(self.registry)?;
+        let registry = registry(self.registry, false)?;
         let changes: Vec<_> = changes
             .iter()
             .map(|c| locksmith::ManifestChange {
@@ -278,6 +282,8 @@ pub(super) struct Repair {
     #[serde(default)]
     effective_manifests: bool,
     #[serde(default)]
+    effective_registry_manifests: bool,
+    #[serde(default)]
     rootless: bool,
     #[serde(default)]
     pub canonical: bool,
@@ -300,7 +306,7 @@ impl Repair {
             })
             .collect::<Result<Vec<_>>>()?;
         let parents: Vec<_> = parents.iter().map(|(lock, cfg)| (lock, cfg)).collect();
-        let registry = registry(self.registry)?;
+        let registry = registry(self.registry, self.effective_registry_manifests)?;
         let configuration = WorkspaceConfig::from_pnpm_context(
             &self.configuration,
             root,

@@ -370,7 +370,9 @@ impl WorkspaceConfig {
             other => other.cloned(),
         };
         if hooks_enabled
-            && let Some(path) = value["globalPnpmfile"].as_str().filter(|s| !s.is_empty())
+            && let Some(path) = decode::<String>(value, "globalPnpmfile")?
+                .as_deref()
+                .filter(|s| !s.is_empty())
         {
             let path = if std::path::Path::new(path).is_absolute() {
                 path.to_owned()

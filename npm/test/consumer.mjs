@@ -48,6 +48,22 @@ const context = { target: 'ours', manifests: { '.': {} }, configurations: [{}, {
 assert.equal(await merge(yaml, yaml, yaml, context), yaml);
 assert.equal(await converge(yaml, lock, []), yaml);
 assert.equal(await repair(yaml, context), yaml);
+const hookDigest = 'sha256-active';
+const pinned = JSON.stringify({ lockfileVersion: '9.0', pnpmfileChecksum: hookDigest,
+  importers: { '.': { dependencies: { widget: { specifier: '^1', version: '1.0.0' } } } },
+  packages: { 'child@1.0.0': { resolution: {} } }, snapshots: { 'child@1.0.0': {} },
+});
+const publicationContext = {
+  manifests: { '.': { dependencies: { widget: '^1' } } },
+  configuration: { pnpmfile: 'policy.cjs', pnpmfileChecksum: hookDigest }, effectiveManifests: true,
+  registry: [{ request: { kind: 'manifest', name: 'widget', version: '1.0.0' },
+    registry: 'https://registry.example/', manifest: { name: 'widget', version: '1.0.0', dependencies: { child: '1' },
+      dist: { integrity: 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=', tarball: 'https://registry.example/widget/-/widget-1.0.0.tgz' } },
+  }],
+};
+await assert.rejects(repair(pinned, publicationContext), { code: 'RESOLUTION_REQUIRED' });
+const effective = await repair(pinned, { ...publicationContext, effectiveRegistryManifests: true });
+assert.deepEqual((await (await parse(effective)).document('project')).snapshots['widget@1.0.0'], { dependencies: { child: '1.0.0' } });
 const rootlessYaml = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
 const rootlessContext = { manifests: { app: {} }, configuration: {} };
 await assert.rejects(repair(rootlessYaml, rootlessContext), /missing root package manifest/);

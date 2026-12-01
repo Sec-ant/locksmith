@@ -1,7 +1,7 @@
 //! Hook imports and file reads share the same workspace and revision boundary.
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     rc::Rc,
@@ -124,38 +124,109 @@ impl Files {
     /// Return the physical filename so symlinks have Node's module identity.
     fn locate(&self, path: &Path) -> Result<Option<(PathBuf, bool, Option<String>)>> {
         let rel = self.relative(path)?;
-        if let Backend::Git(tree) = &self.backend {
-            let mut tree = tree.borrow_mut();
-            let Tree {
-                revision,
-                prefix,
-                blobs,
-            } = &mut *tree;
-            let path = git_path(&Path::new(prefix).join(rel))?;
-            let Some(entry) = blobs.file_object(revision, &path)? else {
+        match &self.backend {
+            Backend::Git(tree) => {
+                let mut tree = tree.borrow_mut();
+                let Tree {
+                    revision,
+                    prefix,
+                    blobs,
+                } = &mut *tree;
+                let path = git_path(rel)?;
+                let Some(entry) = blobs.file_object(revision, prefix, &path)? else {
+                    return Ok(None);
+                };
+                let physical = Path::new(std::str::from_utf8(&entry.physical_path)?)
+                    .strip_prefix(Path::new(prefix))?;
+                let physical = self.root.join(physical);
+                self.relative(&physical)?;
+                Ok(Some((
+                    physical,
+                    entry.kind == git::ObjectKind::Blob,
+                    Some(entry.id),
+                )))
+            }
+            Backend::Working(root) => {
+                let path = if rel.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    rel
+                };
+                let resolved = match root.canonicalize(path) {
+                    Ok(p) => p,
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        return Ok(None);
+                    }
+                    // Capability-relative canonicalization rejects absolute symlinks,
+                    // including ones whose targets are inside this workspace.
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        return self.working_link(root, rel);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let physical = self.root.join(&resolved);
+                self.relative(&physical)?;
+                let regular = root.metadata(resolved)?.is_file();
+                Ok(Some((physical, regular, None)))
+            }
+        }
+    }
+
+    fn working_link(
+        &self,
+        root: &Dir,
+        rel: &Path,
+    ) -> Result<Option<(PathBuf, bool, Option<String>)>> {
+        let mut pending: VecDeque<_> = rel.iter().map(ToOwned::to_owned).collect();
+        let mut physical = PathBuf::new();
+        let mut links = 0;
+        let mut directory = true;
+        let mut regular = false;
+        while let Some(part) = pending.pop_front() {
+            if !directory {
                 return Ok(None);
-            };
-            let physical = Path::new(std::str::from_utf8(&entry.physical_path)?)
-                .strip_prefix(Path::new(prefix))?;
-            let physical = self.root.join(physical);
-            self.relative(&physical)?;
-            Ok(Some((
-                physical,
-                entry.kind == git::ObjectKind::Blob,
-                Some(entry.id),
-            )))
-        } else {
-            let physical = match self.root.join(rel).canonicalize() {
-                Ok(p) => p,
+            }
+            if part == ".." {
+                if !physical.pop() {
+                    return Err("pnpmfile path leaves workspace".into());
+                }
+                continue;
+            }
+            if part.eq_ignore_ascii_case(".git") {
+                return Err("pnpmfile cannot read Git administrative files".into());
+            }
+            physical.push(&part);
+            let meta = match root.symlink_metadata(&physical) {
+                Ok(m) => m,
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
             };
-            self.relative(&physical)?;
-            let regular = std::fs::metadata(&physical)?.is_file();
-            Ok(Some((physical, regular, None)))
+            if meta.is_symlink() {
+                links += 1;
+                if links > 40 {
+                    return Err("too many pnpmfile symlinks".into());
+                }
+                let link = root.read_link_contents(&physical)?;
+                physical.pop();
+                let target = if link.is_absolute() {
+                    physical.clear();
+                    self.relative(&link)?
+                } else {
+                    &link
+                };
+                for part in target.iter().rev() {
+                    pending.push_front(part.to_owned());
+                }
+            } else {
+                directory = meta.is_dir();
+                regular = meta.is_file();
+            }
         }
+        Ok(Some((self.root.join(physical), regular, None)))
     }
 
     /// All loaders share the local entry bytes captured during project discovery.

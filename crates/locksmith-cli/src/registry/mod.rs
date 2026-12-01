@@ -36,6 +36,10 @@ use settings::{apply_auth, copy_settings, env_config, project_rc};
 #[derive(Clone, Copy)]
 pub enum ProjectRc<'a> {
     Working,
+    Revision {
+        tree: &'a str,
+        path: &'a str,
+    },
     Git {
         settings: Option<&'a str>,
         credentials: Option<&'a str>,
@@ -379,30 +383,33 @@ impl RegistrySettings {
             }
         }
         copy_settings(&mut config, workspace);
-        let settings;
-        match project {
+        let local;
+        let revision;
+        let (settings, credentials) = match project {
             ProjectRc::Working => {
-                settings = working_rc()?;
-                if let Some(text) = settings.as_deref() {
-                    project_rc(&mut rc, text, true);
-                }
+                local = working_rc()?;
+                (local.as_deref(), None)
             }
             ProjectRc::Git {
                 settings,
                 credentials,
-            } => {
-                if let Some(text) = credentials {
-                    for line in text.lines().filter(|line| {
-                        line.split_once('=')
-                            .is_some_and(|(key, _)| credential(key.trim()))
-                    }) {
-                        project_rc(&mut rc, line, true);
-                    }
-                }
-                if let Some(text) = settings {
-                    project_rc(&mut rc, text, false);
-                }
+            } => (settings, credentials),
+            ProjectRc::Revision { tree, path } => {
+                let mut blobs = crate::git::Blobs::open(&[".npmrc"], &[])?;
+                revision = (blobs.read(tree, path)?, blobs.read("HEAD", path)?);
+                (revision.0.as_deref(), revision.1.as_deref())
             }
+        };
+        if let Some(text) = credentials {
+            for line in text.lines().filter(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| credential(key.trim()))
+            }) {
+                project_rc(&mut rc, line, true);
+            }
+        }
+        if let Some(text) = settings {
+            project_rc(&mut rc, text, matches!(project, ProjectRc::Working));
         }
         let env_auth_routes = match env_config("pnpm", "_auth") {
             Some(text) => apply_auth(&mut rc, &serde_json::from_str(&text)?)?,

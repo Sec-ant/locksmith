@@ -42,6 +42,15 @@ struct PublishedDeclarations {
     peers: BTreeMap<String, (String, bool)>,
 }
 
+impl PublishedDeclarations {
+    /// An ordinary dependency of the same name supplies the peer itself.
+    fn external_peers(&self) -> impl Iterator<Item = (&String, &(String, bool))> {
+        self.peers
+            .iter()
+            .filter(|(name, _)| !self.ordinary.contains_key(*name))
+    }
+}
+
 fn published_declarations(
     raw: &Value,
     key: &str,
@@ -204,6 +213,16 @@ pub(crate) fn need_version(
     reason: String,
 ) -> LockfileError {
     let lookup = lookup(name, spec, config);
+    need_publication(path, lookup, config, registry, reason)
+}
+
+pub(crate) fn need_publication(
+    path: &[&str],
+    lookup: Option<RegistryRequest>,
+    config: &WorkspaceConfig,
+    registry: Option<&RegistryMetadata>,
+    reason: String,
+) -> LockfileError {
     if lookup.is_some()
         && config.resolution.has_pnpmfile()
         && !registry.is_some_and(|r| r.hook_processed)
@@ -420,13 +439,45 @@ pub(crate) fn records(
     metadata: &Value,
     docs: [&Value; 3],
     order: [usize; 3],
+    repair: Option<&Value>,
     additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Value, LockfileError> {
     let Some(registry) = context.registry else {
         return Ok(Value::Null);
     };
-    let mut keys = registry.selected_releases().peekable();
-    if keys.peek().is_none() {
+    let mut keys: BTreeSet<_> = registry.selected_releases().collect();
+    // A manifest lookup attests to an exact locked release, never to a range
+    // selection. Materialize it only for a missing record referenced by repair.
+    if let Some(doc) = repair.filter(|_| keys.len() < registry.releases.len()) {
+        let snapshots = graph::section(doc, "snapshots");
+        for section in ["importers", "snapshots"] {
+            for (id, record) in graph::section(doc, section).into_iter().flatten() {
+                for (_, name, pin) in graph::references(
+                    record,
+                    crate::DocumentKind::Project,
+                    section,
+                    id,
+                    true,
+                    &mut Vec::new(),
+                ) {
+                    let named = graph::snapshot_key(name, pin, snapshots);
+                    let key = if registry.releases.contains_key(pin::package_key(&named)) {
+                        &named
+                    } else {
+                        pin
+                    };
+                    if let Some((release, _)) =
+                        registry.releases.get_key_value(pin::package_key(key))
+                        && (doc["snapshots"].get(key).is_none()
+                            || doc["packages"].get(release).is_none())
+                    {
+                        keys.insert(release);
+                    }
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
         return Ok(Value::Null);
     }
     let config = context.configuration;
@@ -441,7 +492,7 @@ pub(crate) fn records(
     let rules = manifest::Overrides::new(metadata, config);
     let mut releases = Vec::new();
     let mut needed = BTreeSet::new();
-    for key in keys.collect::<BTreeSet<_>>() {
+    for key in keys {
         let publication = &registry.releases[key];
         let raw = if registry.hook_processed {
             Cow::Borrowed(&publication.manifest)
@@ -502,24 +553,23 @@ pub(crate) fn records(
             ));
         }
         let package = package_record(&raw, &publication.resolution, &declarations);
-        // A dependency of the same name serves a peer the release declares.
-        let peers = declarations
-            .peers
-            .iter()
-            .filter(|(name, _)| !declarations.ordinary.contains_key(*name));
         let mut body = json!({});
         for (name, field, spec, peer) in declarations
             .ordinary
             .iter()
             .map(|(name, (group, spec))| (name, *group, spec, None))
-            .chain(peers.map(|(name, (spec, optional))| {
-                let field = if *optional {
-                    "optionalDependencies"
-                } else {
-                    "dependencies"
-                };
-                (name, field, spec, Some(*optional))
-            }))
+            .chain(
+                declarations
+                    .external_peers()
+                    .map(|(name, (spec, optional))| {
+                        let field = if *optional {
+                            "optionalDependencies"
+                        } else {
+                            "dependencies"
+                        };
+                        (name, field, spec, Some(*optional))
+                    }),
+            )
         {
             let spec = config.registry_specifier(spec);
             let published = |req: &RegistryRequest| {
@@ -832,12 +882,13 @@ fn verify_hook_edges(
         return Err(unresolved());
     }
     let release = pin::package_key(key);
-    if !declarations.peers.is_empty() {
+    let mut external_peers = declarations.external_peers().peekable();
+    if external_peers.peek().is_some() {
         let witness = installed["snapshots"].get(key).ok_or_else(unresolved)?;
         if installed["packages"][release]["resolution"] != doc["packages"][release]["resolution"] {
             return Err(unresolved());
         }
-        for name in declarations.peers.keys() {
+        for (name, _) in external_peers {
             for group in ["dependencies", "optionalDependencies"] {
                 if doc["snapshots"][key][group].get(name) != witness[group].get(name) {
                     return Err(unresolved());
@@ -866,7 +917,9 @@ fn verify_hook_edges(
             continue;
         }
         let (target, selector) = config.registry_request(name, spec);
-        if !pin::is_dist_tag(selector) || selector.parse::<node_semver::Range>().is_ok() {
+        if selector != "*"
+            && (!pin::is_dist_tag(selector) || selector.parse::<node_semver::Range>().is_ok())
+        {
             return Err(unresolved());
         }
         let version = pin::version_from_pin(name, target, pin::package_key(locked))

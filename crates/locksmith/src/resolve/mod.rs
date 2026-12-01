@@ -456,7 +456,14 @@ fn resolve_sources(
         )?),
         Bootstrap::ProjectOnly => None,
     };
-    let evidence = published::records(context, &metadata, docs, order, additional.as_deref_mut())?;
+    let evidence = published::records(
+        context,
+        &metadata,
+        docs,
+        order,
+        matches!(bootstrap, Bootstrap::ProjectOnly).then_some(docs[target]),
+        additional.as_deref_mut(),
+    )?;
     let branch_order = order;
     // Migration convergence keeps admissible baseline pins. Headers and the
     // bootstrap graph still come from the final package manager.
@@ -509,6 +516,7 @@ fn resolve_sources(
     let unqualified = json!({"overrides": unqualified});
     let sources = GraphSources {
         prefer_baseline,
+        repair: matches!(bootstrap, Bootstrap::ProjectOnly),
         inputs,
         final_rules,
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
@@ -654,6 +662,7 @@ struct GraphSource<'a> {
 }
 
 struct GraphSources<'a> {
+    repair: bool,
     prefer_baseline: bool,
     registry: Option<&'a crate::RegistryMetadata>,
     inputs: [GraphSource<'a>; 4],

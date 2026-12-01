@@ -363,6 +363,26 @@ impl PinSelector<'_, '_> {
                     borrowed: false,
                 });
             }
+            // The importer already pinned this release. A fetched publication can
+            // fill its missing snapshot without asking the registry to select again.
+            if self.sources.repair
+                && self.sources.registry.is_some()
+                && !snapshots.is_some_and(|map| map.contains_key(&key))
+            {
+                let published = self.sources.inputs[super::PUBLISHED].document;
+                let candidate =
+                    graph::snapshot_key(name, reference, graph::section(published, "snapshots"));
+                if published["snapshots"].get(&candidate).is_some()
+                    && self.sources.authorized_patch(&candidate, self.output)
+                {
+                    return Some(Pin {
+                        side: super::PUBLISHED,
+                        key: candidate,
+                        reference: reference.into(),
+                        borrowed: true,
+                    });
+                }
+            }
             if source
                 .document
                 .get("snapshots")

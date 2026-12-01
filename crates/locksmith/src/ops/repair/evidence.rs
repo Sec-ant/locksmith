@@ -111,6 +111,7 @@ impl<'a> Evidence<'a> {
                     current,
                     [current; 3],
                     [0, 1, 2],
+                    Some(current),
                     None,
                 )?);
             }
@@ -131,13 +132,11 @@ impl<'a> Evidence<'a> {
                     .and_then(|p| p["packages"].get(package))
                     .is_none()
             })
-            && let Some(crate::RegistryRequest::Manifest { name, version }) =
-                crate::RegistryRequest::manifest(key)
+            && let Some(request) = crate::RegistryRequest::manifest(key)
         {
-            return Err(resolve::published::need_version(
+            return Err(resolve::published::need_publication(
                 &[section, key],
-                &name,
-                &version,
+                Some(request),
                 self.context.configuration,
                 self.context.registry,
                 "missing locked release".into(),

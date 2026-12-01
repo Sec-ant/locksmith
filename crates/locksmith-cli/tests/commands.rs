@@ -1178,6 +1178,30 @@ fn repair_uses_the_selected_commit_and_recovers_a_missing_parent_record() {
     let out = repo.cmd(CLI, &["repair", "HEAD^"]);
     assert!(out.status.success(), "{}", report(&out));
     assert_eq!(out.stdout, original.as_bytes());
+
+    // The current HEAD supplies credentials only when the selected revision needs a registry.
+    let member = repo.git(&["show", "HEAD:apps/web/package.json"]);
+    fs::write(repo.0.path().join(".npmrc"), [0xff]).unwrap();
+    repo.commit("change current credentials after the damaged revision");
+    repo.write(
+        "context.json",
+        &json!({"manifests":{".":{}, "apps/web":serde_json::from_str::<Value>(&member).unwrap()}})
+            .to_string(),
+    );
+    for args in [
+        &["repair", "HEAD^", "--allow-network"][..],
+        &[
+            "repair",
+            "HEAD^",
+            "--context",
+            "context.json",
+            "--allow-network",
+        ],
+    ] {
+        let out = repo.cmd(CLI, args);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(graph(&out.stdout), graph(original.as_bytes()));
+    }
 }
 
 #[test]
@@ -2992,6 +3016,23 @@ fn parent_relative_convergence_uses_git_visibility_and_recorded_ignored_members(
             "{pattern}"
         );
     }
+}
+
+#[test]
+fn generated_baseline_uses_the_effective_workspace_metadata_once() {
+    let repo = Repo::new();
+    let hook = "exports.hooks={readPackage(p){if(p.name==='generated'){if(p.devEngines)throw Error('ran twice');p.devEngines={runtime:{name:'node',version:'22'}}}return p}}";
+    repo.write(".gitignore", "apps/generated/\n");
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("apps/generated/package.json", r#"{"name":"generated"}"#);
+    let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    lock["pnpmfileChecksum"] = json!(sha256_hook(hook));
+    lock["importers"]["apps/generated"] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record ignored member and its effective importer");
+    let out = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout), lock);
 }
 
 #[test]
@@ -5538,6 +5579,38 @@ fn git_repair_uses_an_explicit_parent_with_a_verified_identity_hook() {
             assert!(out.stdout.is_empty());
         }
     }
+
+    // A merge can have distinct Git parents with identical hook and lock inputs.
+    let tree = repo.git(&["rev-parse", "HEAD^^{tree}"]);
+    let sibling = repo.git(&[
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        external.trim(),
+        "-m",
+        "second parent",
+    ]);
+    lock["importers"]["."] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.git(&["add", "pnpm-lock.yaml"]);
+    let damaged = repo.git(&["write-tree"]);
+    let merge = repo.git(&[
+        "commit-tree",
+        damaged.trim(),
+        "-p",
+        "HEAD^",
+        "-p",
+        sibling.trim(),
+        "-m",
+        "lost importer pin",
+    ]);
+    let empty = json!({"lockfileVersion":"9.0","pnpmfileChecksum":checksum,"importers":{".":{}}});
+    repo.write("context.json", &json!({"manifests":{".":manifest},"configuration":digest,
+        "parents":[{"yaml":parent,"configuration":digest},
+            {"yaml":empty.to_string(),"configuration":{"pnpmfileChecksum":{".pnpmfile.cjs":hook}}}]}).to_string());
+    let out = repo.cmd(CLI, &["repair", merge.trim(), "--context", "context.json"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout)["snapshots"]["widget@1.0.0"], snapshot);
 }
 
 #[test]
@@ -6232,7 +6305,13 @@ fn global_only_hook_runs_with_the_checksum_format_of_the_project_runner() {
             lock["pnpmfileChecksum"] = json!(empty);
         }
         repo.write("pnpm-lock.yaml", &lock.to_string());
-        assert!(!repo.cmd(CLI, &["validate", "--workspace"]).status.success());
+        let mismatch = repo.cmd(CLI, &["validate", "--workspace"]);
+        assert_eq!(mismatch.status.code(), Some(1), "{}", report(&mismatch));
+        assert!(
+            report(&mismatch).contains("pnpmfileChecksum differs"),
+            "{}",
+            report(&mismatch)
+        );
     }
     for (exports, digest) in [
         ("module.exports={}", None),
@@ -6254,6 +6333,17 @@ fn global_only_hook_runs_with_the_checksum_format_of_the_project_runner() {
     );
     let result = repo.cmd(CLI, &["validate", "--workspace"]);
     assert!(result.status.success(), "{}", report(&result));
+
+    repo.write(".npmrc", "global-pnpmfile=../global.cjs\n");
+    let result = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(!result.status.success());
+    assert!(
+        report(&result).contains(
+            "global-pnpmfile \"../global.cjs\" must resolve inside the selected workspace root"
+        ),
+        "{}",
+        report(&result)
+    );
 }
 
 #[test]
@@ -6321,6 +6411,14 @@ fn git_and_disk_hooks_resolve_indexes_and_internal_links() {
     repo.commit("module resolution");
     for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
         let result = repo.cmd(CLI, &args);
+        assert!(result.status.success(), "{}", report(&result));
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_file(repo.0.path().join("nested")).unwrap();
+        let target = repo.0.path().join("dir/inner").canonicalize().unwrap();
+        std::os::unix::fs::symlink(target, repo.0.path().join("nested")).unwrap();
+        let result = repo.cmd(CLI, &["validate", "--workspace"]);
         assert!(result.status.success(), "{}", report(&result));
     }
 }

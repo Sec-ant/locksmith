@@ -132,7 +132,40 @@ fn content_digest(resolution: &Value) -> bool {
     })
 }
 
-fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String> {
+/// URL-keyed importer references retain the lockfile spelling, including aliases.
+pub(crate) fn tarball_references(
+    doc: &Value,
+) -> std::collections::HashMap<(&str, &str), Vec<&str>> {
+    let mut refs = std::collections::HashMap::<_, Vec<_>>::new();
+    for importer in super::graph::section(doc, "importers")
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        for group in super::schema::DEPENDENCY_GROUPS {
+            for (name, edge) in super::graph::section(importer, group).into_iter().flatten() {
+                if let Some(catalog) = edge["specifier"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("catalog:"))
+                    && let Some(pin) = edge["version"].as_str().filter(|s| s.contains("://"))
+                {
+                    refs.entry((
+                        if catalog.is_empty() {
+                            "default"
+                        } else {
+                            catalog
+                        },
+                        name.as_str(),
+                    ))
+                    .or_default()
+                    .push(pin);
+                }
+            }
+        }
+    }
+    refs
+}
+
+pub(crate) fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Option<String> {
     // The declared URL determines where its path/query ends. A literal "(peer@1)"
     // in that URL is indistinguishable from a suffix without this evidence.
     let (package, mut candidate) =

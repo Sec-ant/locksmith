@@ -202,6 +202,7 @@ pub(crate) fn resolve(
         }
     }
     let catalogs = &config.catalogs;
+    let mut tarball_refs = [None, None, None];
     let mut versions = std::array::from_fn::<_, 3, _>(|_| None);
     for (catalog, entries) in catalogs {
         for (name, specifier) in entries {
@@ -217,6 +218,26 @@ pub(crate) fn resolve(
                     if pin::alias(recorded).map(|(n, _)| n) != pin::alias(effective).map(|(n, _)| n)
                     {
                         return None;
+                    }
+                    if catalog::is_tarball_url(effective) {
+                        let doc = docs[*side];
+                        let refs = tarball_refs[*side]
+                            .get_or_insert_with(|| catalog::tarball_references(doc));
+                        if catalog::tarball_record_matches(doc, name, effective, effective, version)
+                            == Some(false)
+                            || refs
+                                .get(&(catalog.as_str(), name.as_str()))
+                                .is_some_and(|refs| {
+                                    refs.iter().any(|r| {
+                                        catalog::tarball_snapshot_key(name, effective, r).is_some()
+                                            && catalog::tarball_record_matches(
+                                                doc, name, effective, r, version,
+                                            ) == Some(false)
+                                    })
+                                })
+                        {
+                            return None;
+                        }
                     }
                     catalog::version_fits(effective, version, Some(recorded))
                         .then(|| json!({"specifier":specifier,"version":version}))

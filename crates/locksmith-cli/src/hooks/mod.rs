@@ -147,7 +147,7 @@ impl Hooks {
     ) -> Result<Self> {
         let global = project.config["globalPnpmfile"]
             .as_str()
-            .filter(|_| project.config["ignorePnpmfile"] != true);
+            .filter(|p| !p.is_empty() && project.config["ignorePnpmfile"] != true);
         if project.config.get("pnpmfileChecksum").is_none() && global.is_none() {
             if project.config["ignorePnpmfile"] != true
                 && project.config.get("pnpmfile").is_some()
@@ -175,11 +175,14 @@ impl Hooks {
             let file = if many && !paths.is_empty() && Some(&path) == global_path.as_ref() {
                 &paths[0]
             } else {
-                paths.push(files.resolve(
-                    "",
-                    path.to_str().ok_or("non-UTF-8 pnpmfile path")?,
-                    false,
-                )?);
+                let resolved =
+                    files.resolve("", path.to_str().ok_or("non-UTF-8 pnpmfile path")?, false);
+                let file = if paths.is_empty() && has_global {
+                    resolved.map_err(|e| format!("global-pnpmfile {name:?} must resolve inside the selected workspace root: {e}"))?
+                } else {
+                    resolved?
+                };
+                paths.push(file);
                 paths.last().unwrap()
             };
             if let Some(source) = project.config["pnpmfileChecksum"]

@@ -804,6 +804,246 @@ fn repair_resolves_missing_catalog_entries_in_lowest_direct_mode() {
 }
 
 #[test]
+fn repair_fetches_the_locked_manifest_under_time_based_resolution() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "widget",
+        json!({"name":"widget","dist-tags":{"latest":"1.9.0"},"versions":{"1.0.0":{},"1.9.0":{}}}),
+    )]));
+    let hook =
+        "exports.hooks={readPackage(p){if(p.name==='widget')p.dependencies={child:'1'};return p}}";
+    let checksum = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook));
+    fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
+    write(
+        root,
+        "package.json",
+        &json!({"packageManager":"pnpm@10.34.9","dependencies":{"widget":"^1"}}),
+    );
+    write(
+        root,
+        "pnpm-workspace.yaml",
+        &json!({"registry":registry.base,"resolutionMode":"time-based"}),
+    );
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","pnpmfileChecksum":format!("sha256-{checksum}"),
+        "importers":{".":{"dependencies":{"widget":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"child@1.0.0":{"resolution":{}}},"snapshots":{"child@1.0.0":{}}}),
+    );
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "locked release",
+        ],
+    ] {
+        assert!(run(root, "git", args).status.success());
+    }
+    let lock = output(run(root, CLI, &["repair", "HEAD", "--allow-network"]));
+    assert_eq!(
+        lock["importers"]["."]["dependencies"]["widget"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        lock["snapshots"]["widget@1.0.0"]["dependencies"],
+        json!({"child":"1.0.0"})
+    );
+    let requests = registry.finish();
+    assert_eq!(
+        requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        ["/widget"]
+    );
+}
+
+// Compare the declared and locked importer pins, and every ordinary or optional
+// snapshot edge. Map keys identify the source record and the dependency that differs.
+fn dependency_edges(doc: &Value) -> BTreeMap<(&str, &str, &str, &str), &Value> {
+    let mut edges = BTreeMap::new();
+    for section in ["importers", "snapshots"] {
+        for (source, record) in doc[section].as_object().into_iter().flatten() {
+            for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+                for (name, pin) in record[group].as_object().into_iter().flatten() {
+                    edges.insert((section, source.as_str(), group, name.as_str()), pin);
+                }
+            }
+        }
+    }
+    edges
+}
+
+#[test]
+#[ignore = "requires the native pnpm executable (just test-pnpm)"]
+fn repair_matches_native_pnpm_workspace_and_publication_hook_edges() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let pnpm = std::env::var("PNPM_BIN").expect("set PNPM_BIN to the executable to test");
+    let runner = run(root, &pnpm, &["--version"]);
+    assert!(
+        runner.status.success(),
+        "{}",
+        String::from_utf8_lossy(&runner.stderr)
+    );
+    let version = String::from_utf8(runner.stdout).unwrap();
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "widget",
+            json!({"name":"widget","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"dependencies":{"unused":"1.0.0"}}}}),
+        ),
+        (
+            "child",
+            json!({"name":"child","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}}}),
+        ),
+    ]));
+    let manifest = json!({"name":"app","packageManager":format!("pnpm@{}",version.trim())});
+    let mut settings = json!({"packages":[],"registry":registry.base,"minimumReleaseAge":0,"pnpmfile":".pnpmfile.cjs","pmOnFail":"ignore"});
+    write(root, "package.json", &manifest);
+    write(root, "pnpm-workspace.yaml", &settings);
+    write(
+        root,
+        "policy.json",
+        &json!({"workspace":{"widget":"1.0.0"},"publication":{"child":"1.0.0"}}),
+    );
+    fs::write(
+        root.join(".pnpmfile.cjs"),
+        r#"const policy = require('./policy.json');
+exports.hooks = {readPackage(pkg) {
+  if (pkg.name === 'app') pkg.dependencies = policy.workspace;
+  if (pkg.name === 'widget') pkg.dependencies = policy.publication;
+  return pkg;
+}};"#,
+    )
+    .unwrap();
+    let install = run(
+        root,
+        &pnpm,
+        &[
+            "install",
+            "--lockfile-only",
+            "--ignore-scripts",
+            "--config.manage-package-manager-versions=false",
+            &format!("--registry={}", registry.base),
+        ],
+    );
+    assert!(
+        install.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let original =
+        locksmith::Lockfile::try_from(fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap())
+            .unwrap();
+    let native = original.project().unwrap();
+    let expected = dependency_edges(native);
+    let child_edge = ("snapshots", "widget@1.0.0", "dependencies", "child");
+    assert_eq!(expected.get(&child_edge).copied(), Some(&json!("1.0.0")));
+    assert_eq!(
+        native["importers"]["."]["dependencies"]["widget"]["version"],
+        "1.0.0"
+    );
+    assert!(
+        native["snapshots"]["widget@1.0.0"]["dependencies"]
+            .get("unused")
+            .is_none()
+    );
+
+    let mut damaged = native.clone();
+    damaged["snapshots"]["widget@1.0.0"]["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("child")
+        .unwrap();
+    let missing = dependency_edges(&damaged);
+    assert_eq!(
+        expected
+            .keys()
+            .filter(|k| !missing.contains_key(*k))
+            .collect::<Vec<_>>(),
+        [&child_edge]
+    );
+
+    // Neither a Git parent nor an installed widget snapshot can supply this repair.
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0")
+        .unwrap();
+    damaged["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0")
+        .unwrap();
+    let mut docs: Vec<_> = original.environment().into_iter().collect();
+    docs.push(&damaged);
+    fs::write(
+        root.join("pnpm-lock.yaml"),
+        serde_saphyr::to_string_multiple(&docs).unwrap(),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "add",
+            "package.json",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            ".pnpmfile.cjs",
+            "policy.json",
+        ],
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "damaged lock",
+        ],
+    ] {
+        assert!(run(root, "git", args).status.success());
+    }
+    let mut effective = manifest;
+    effective["dependencies"] = json!({"widget":"1.0.0"});
+    settings["pnpmfileChecksum"] = native["pnpmfileChecksum"].clone();
+    write(
+        root,
+        "context.json",
+        &json!({"manifests":{".":effective},"configuration":settings}),
+    );
+    for opts in [&[][..], &["--context", "context.json"]] {
+        let result = command(root, CLI)
+            .args(["repair", "HEAD", "--allow-network"])
+            .args(opts)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{opts:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let repaired =
+            locksmith::Lockfile::try_from(String::from_utf8(result.stdout).unwrap()).unwrap();
+        assert_eq!(
+            dependency_edges(repaired.project().unwrap()),
+            expected,
+            "{opts:?}"
+        );
+    }
+    registry.finish();
+}
+
+#[test]
 fn repair_executes_read_package_on_original_registry_declarations() {
     use base64::Engine;
     use sha2::{Digest, Sha256};

@@ -917,3 +917,38 @@ fn publication_evidence_checks_tarball_locations_and_tag_selections() {
         }
     }
 }
+
+#[test]
+fn an_ordinary_edge_can_supply_its_own_peer_and_wildcard_prerelease() {
+    let cfg = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"active"})).unwrap();
+    let base = "https://registry.example/";
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let original = RegistryRequest::Manifest {
+        name: "parent".into(),
+        version: "1.0.0".into(),
+    };
+    let choice = RegistryRequest::Version {
+        name: "child".into(),
+        selector: "*".into(),
+    };
+    let empty = Lockfile::parse(r#"{"lockfileVersion":"9.0","importers":{".":{}}}"#).unwrap();
+    let mut data = RegistryMetadata::for_pnpmfile();
+    data.insert(&original,json!({"name":"parent","version":"1.0.0","dependencies":{"host":"npm:child@*"},
+        "peerDependencies":{"host":"*"},"dist":{"integrity":integrity,"tarball":"https://registry.example/parent/-/parent-1.0.0.tgz"}}),base,false).unwrap();
+    let verify = |data: &RegistryMetadata, pin: &str| {
+        let doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":"1","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"host":"*"}}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"host":pin}}}});
+        let lock = Lockfile::parse(&doc.to_string()).unwrap();
+        cfg.verify_converged_publications(&lock, &empty, &empty, Some(data))
+    };
+    verify(&data, "child@1.0.0").unwrap();
+    assert!(
+        matches!(verify(&data,"child@2.0.0-beta.1").unwrap_err().as_slice(),
+        [LockfileError::ResolutionRequired{request:Some(r),..}] if **r==choice)
+    );
+    data.insert(&choice,json!({"name":"child","version":"2.0.0-beta.1","dist":{"integrity":integrity,"tarball":"https://registry.example/child/-/child-2.0.0-beta.1.tgz"}}),base,false).unwrap();
+    verify(&data, "child@2.0.0-beta.1").unwrap();
+    assert!(verify(&data, "child@2.0.0-beta.2").is_err());
+    assert!(verify(&data, "wrong@2.0.0-beta.1").is_err());
+}

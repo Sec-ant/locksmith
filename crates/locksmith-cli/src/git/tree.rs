@@ -128,8 +128,17 @@ impl Blobs {
     }
 
     /// A file lookup may revisit a directory through ".." or a finite symlink path.
-    pub fn file_object(&mut self, tree: &str, path: &str) -> Result<Option<LinkedObject>> {
+    pub fn file_object(
+        &mut self,
+        tree: &str,
+        prefix: &str,
+        path: &str,
+    ) -> Result<Option<LinkedObject>> {
         let mut location = TreePath::new(tree);
+        if !location.follow(self, prefix.as_bytes())?.inside(prefix)? {
+            return Ok(None);
+        }
+        location.floor = location.parts.len();
         Ok(location
             .follow(self, path.as_bytes())?
             .inside(path)?
@@ -169,6 +178,7 @@ impl Destination {
 
 struct TreePath {
     root: TreeEntry,
+    floor: usize,
     parts: Vec<(Vec<u8>, TreeEntry)>,
     links: usize,
 }
@@ -176,6 +186,7 @@ struct TreePath {
 impl TreePath {
     fn new(tree: &str) -> Self {
         Self {
+            floor: 0,
             root: TreeEntry {
                 kind: ObjectKind::Tree,
                 id: tree.to_owned(),
@@ -217,9 +228,10 @@ impl TreePath {
             match part {
                 b"" | b"." => continue,
                 b".." => {
-                    if self.parts.pop().is_none() {
+                    if self.parts.len() == self.floor {
                         return Ok(Destination::Outside);
                     }
+                    self.parts.pop();
                     continue;
                 }
                 _ => (),

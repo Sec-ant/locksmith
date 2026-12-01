@@ -602,9 +602,9 @@ fn registry_evidence_restores_the_named_release_and_its_exact_optional_peer() {
     };
     assert_eq!(
         *request,
-        RegistryRequest::Version {
+        RegistryRequest::Manifest {
             name: "transport".into(),
-            selector: "3.0.0".into()
+            version: "3.0.0".into()
         }
     );
     let mut registry = RegistryMetadata::default();
@@ -1139,6 +1139,16 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
             parents: &[(&tarball_out, &cfg)],
             ..context
         };
+        let mut wrong_header = tarball_lock.clone();
+        wrong_header["catalogs"]["default"]["tool"]["version"] = json!("9.9.9");
+        assert_eq!(
+            repair(&wrong_header.to_string(), &parent_context)
+                .unwrap()
+                .project()
+                .unwrap(),
+            &tarball_lock
+        );
+        assert!(repair(&wrong_header.to_string(), &context).is_err());
         for stale_importer in [false, true] {
             let mut damaged = tarball_lock.clone();
             damaged.as_object_mut().unwrap().remove("catalogs");
@@ -1344,4 +1354,25 @@ fn identity_proof_only_accepts_valid_hook_syntax() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn global_pnpmfile_requires_a_string_when_enabled() {
+    for invalid in [json!(["policy.cjs"]), json!(17), json!(null)] {
+        assert!(
+            matches!(WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":invalid})),Err(LockfileError::InvalidDocument(s)) if s.contains("globalPnpmfile"))
+        );
+        assert!(
+            !WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":invalid,"ignorePnpmfile":true}))
+                .unwrap()
+                .resolution
+                .has_pnpmfile()
+        );
+    }
+    assert!(
+        !WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":""}))
+            .unwrap()
+            .resolution
+            .has_pnpmfile()
+    );
 }

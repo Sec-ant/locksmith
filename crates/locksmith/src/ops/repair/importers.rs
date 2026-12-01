@@ -249,7 +249,16 @@ fn update_catalog(
     };
     let tarball = catalog::is_tarball_url(range);
     let needs_entry = match current {
-        Some(entry) => !entry_fits(entry) || !tarball && retained.is_none(),
+        Some(entry) => {
+            !entry_fits(entry)
+                || if tarball {
+                    metadata["catalogs"][catalog][name]
+                        .get("version")
+                        .is_some_and(|v| v != &entry["version"])
+                } else {
+                    retained.is_none()
+                }
+        }
         None => tarball || retained.is_none(),
     };
     if needs_entry {

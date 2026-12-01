@@ -161,14 +161,17 @@ pub fn run(
     };
     base_hooks.manifests(&mut before)?;
     let recorded = include_generated_members(
-        &working,
-        &baseline,
-        &candidate,
-        max_depth,
-        &mut before,
-        &mut after,
+        &working, &baseline, &candidate, max_depth, &before, &mut after,
     )?;
     work_hooks.manifests(&mut after)?;
+    for id in &recorded {
+        let record = &baseline.project().expect("recorded importer")["importers"][id];
+        let installed = candidate.project().and_then(|p| p["importers"].get(id));
+        before.insert(
+            id.clone(),
+            locked_manifest(id, record, installed, after.get(id))?,
+        );
+    }
     let importers: BTreeSet<_> = before.keys().chain(after.keys()).collect();
     let changes: Vec<_> = importers
         .into_iter()
@@ -267,7 +270,7 @@ fn include_generated_members(
     baseline: &Lockfile,
     candidate: &Lockfile,
     max_depth: usize,
-    before: &mut BTreeMap<String, Value>,
+    before: &BTreeMap<String, Value>,
     after: &mut BTreeMap<String, Value>,
 ) -> Result<BTreeSet<String>> {
     let mut recorded = BTreeSet::new();
@@ -307,16 +310,7 @@ fn include_generated_members(
         {
             after.insert(id.clone(), manifest);
         }
-        if !before.contains_key(id)
-            && let Some(record) = base.and_then(|base| base.get(id))
-        {
-            let old = locked_manifest(
-                id,
-                record,
-                installed.and_then(|map| map.get(id)),
-                after.get(id),
-            )?;
-            before.insert(id.clone(), old);
+        if !before.contains_key(id) && base.is_some_and(|base| base.contains_key(id)) {
             recorded.insert(id.clone());
         }
     }

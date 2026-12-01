@@ -74,4 +74,4 @@ check: check-changesets fmt-check lint doc-check test
 
 # Run the native pnpm integration tests with pnpm on PATH or the given PNPM_BIN.
 test-pnpm:
-    PNPM_BIN="${PNPM_BIN:-pnpm}" cargo test --test pnpm --locked -- --ignored --nocapture --test-threads=1
+    PNPM_BIN="${PNPM_BIN:-pnpm}" cargo test --test pnpm --test registry --locked -- --ignored --nocapture --test-threads=1
