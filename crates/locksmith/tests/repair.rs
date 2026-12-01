@@ -551,25 +551,29 @@ fn changing_a_direct_provider_repairs_only_its_consumers_peer_identity() {
         ".".into(),
         json!({"dependencies":{"engine":"2.0.0","plugin":"1.0.0"}}),
     )]);
-    let repaired = repair(
-        &current.to_string(),
-        &RepairContext {
-            manifests: &manifests,
-            configuration: &WorkspaceConfig::default(),
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: false,
-        },
-    )
-    .unwrap();
-    let doc = repaired.project().unwrap();
-    assert_eq!(
-        doc["importers"]["."]["dependencies"]["plugin"]["version"],
-        "1.0.0(engine@2.0.0)"
-    );
-    assert_eq!(doc["packages"], current["packages"]);
-    assert_eq!(doc["snapshots"], current["snapshots"]);
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let mut missing = current.clone();
+    missing["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plugin@1.0.0(engine@2.0.0)");
+    for input in [&current, &missing] {
+        let repaired = repair(&input.to_string(), &ctx).unwrap();
+        let doc = repaired.project().unwrap();
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["plugin"]["version"],
+            "1.0.0(engine@2.0.0)"
+        );
+        assert_eq!(doc["packages"], current["packages"]);
+        assert_eq!(doc["snapshots"], current["snapshots"]);
+    }
 }
 
 #[test]

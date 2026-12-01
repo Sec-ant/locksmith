@@ -5,12 +5,13 @@ use crate::{
     model::error::missing, model::graph, model::manifest, model::patch, model::pin, model::schema,
     resolve,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::OnceCell, collections::HashSet};
 
 pub(super) struct Evidence<'a> {
     pub(super) lock: &'a Lockfile,
     pub(super) context: &'a ParentSlots<'a>,
-    rules: std::cell::OnceCell<manifest::Overrides<'a>>,
+    rules: OnceCell<manifest::Overrides<'a>>,
+    snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
 }
 
 impl<'a> Evidence<'a> {
@@ -18,7 +19,8 @@ impl<'a> Evidence<'a> {
         Self {
             lock,
             context,
-            rules: std::cell::OnceCell::new(),
+            rules: OnceCell::new(),
+            snapshot_releases: OnceCell::new(),
         }
     }
 
@@ -129,6 +131,11 @@ impl<'a> Evidence<'a> {
                 key,
             );
         }
+        // A sibling instance can witness the release's dependencies. Contextual
+        // resolution must still reconstruct this exact peer/patch identity.
+        if section == "snapshots" && key != package && self.can_rebind(doc, package) {
+            return Ok(None);
+        }
         if !local_candidate
             && let Some(error) = resolve::published::missing_locked(
                 &[section, key],
@@ -140,6 +147,30 @@ impl<'a> Evidence<'a> {
             return Err(error);
         }
         Ok(None)
+    }
+    fn can_rebind(&self, doc: &Value, package: &str) -> bool {
+        self.snapshot_releases
+            .get_or_init(|| {
+                self.context
+                    .parents
+                    .iter()
+                    .flatten()
+                    .map(|(lock, _)| *lock)
+                    .chain([self.lock])
+                    .filter_map(Lockfile::project)
+                    .filter_map(|source| {
+                        Some((
+                            source,
+                            graph::section(source, "snapshots")?
+                                .keys()
+                                .map(|id| pin::package_key(id))
+                                .collect(),
+                        ))
+                    })
+                    .collect()
+            })
+            .iter()
+            .any(|(source, keys)| keys.contains(package) && same_artifact(doc, source, package))
     }
 }
 

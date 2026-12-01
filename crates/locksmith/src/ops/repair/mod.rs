@@ -431,13 +431,32 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
         if deferred.is_empty() {
             break;
         }
+        // Importer repairs already contain the desired pins. They cannot serve
+        // as independent evidence for reconstructing those same instances.
+        let source = evidence.lock.project().expect("parsed project");
+        let original_importers = &source["importers"];
+        if donor.is_none() && doc["importers"] != *original_importers {
+            let slot = &mut doc.to_mut()["importers"];
+            let repaired = std::mem::replace(slot, original_importers.clone());
+            let result = evidence.resolved(doc, &mut donor);
+            doc.to_mut()["importers"] = repaired;
+            result?;
+        }
         let resolved = evidence.resolved(doc, &mut donor)?;
         for (section, key) in deferred {
             let record = resolved[section].get(&key).ok_or_else(|| {
-                missing(
+                crate::resolve::published::missing_locked(
                     &[section, &key],
-                    "no matching record with this exact peer and patch identity",
+                    &key,
+                    evidence.context.configuration,
+                    evidence.context.registry,
                 )
+                .unwrap_or_else(|| {
+                    missing(
+                        &[section, &key],
+                        "no matching record with this exact peer and patch identity",
+                    )
+                })
             })?;
             doc.to_mut()[section][&key] = record.clone();
             if section == "snapshots" {
