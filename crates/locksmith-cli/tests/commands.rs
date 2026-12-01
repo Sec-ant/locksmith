@@ -5310,6 +5310,68 @@ exports.hooks = {
 }
 
 #[test]
+fn commonjs_hooks_respect_the_module_format_of_the_resolved_file() {
+    let repo = Repo::new();
+    let helper = "if (typeof module !== 'undefined') module.exports = {legacy: true}";
+    repo.write("rules/helper.js", helper);
+    let hook = r#"exports.hooks = {readPackage(pkg) {
+      // An optional loader fallback must not authorize a different manifest.
+      try { if (!require('./rules/helper').legacy) delete pkg.dependencies.left } catch {}
+      return pkg
+    }}"#;
+    repo.write(".pnpmfile.cjs", hook);
+    record_hook_checksum(&repo, &sha256_hook(hook));
+    for package_type in ["commonjs", "module"] {
+        repo.write(
+            "rules/package.json",
+            &json!({"type":package_type}).to_string(),
+        );
+        repo.commit("set the helper package type");
+        for args in [["validate", "--workspace"], ["repair", "HEAD"]] {
+            let out = repo.cmd(CLI, &args);
+            if package_type == "commonjs" {
+                assert!(out.status.success(), "{}", report(&out));
+            } else {
+                assert!(
+                    !out.status.success() && out.stdout.is_empty(),
+                    "{}",
+                    report(&out)
+                );
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    error.contains("Synchronous require() of ES module")
+                        && error.contains("helper.js"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn catching_an_esm_require_at_hook_startup_cannot_hide_the_unsupported_input() {
+    let repo = Repo::new();
+    let hook = "try { require('./rules/helper.js') } catch {}
+exports.hooks = {}";
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("rules/package.json", "{}");
+    repo.write("rules/helper.js", "export const legacy = true");
+    record_hook_checksum(&repo, &sha256_hook(hook));
+    repo.commit("require an untyped ES module at startup");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty(),
+        "{}",
+        report(&out)
+    );
+    assert!(
+        report(&out).contains("Synchronous require() of ES module"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
 fn esm_pnpmfile_checks_the_final_lock_and_propagates_hook_failures() {
     use base64::Engine;
     use sha2::{Digest, Sha256};

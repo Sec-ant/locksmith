@@ -41,37 +41,65 @@
   })
   globalThis.process = {platform, cwd: () => cwd, env}
   const cache = new Map()
-  const compiled = new Map()
+  const formats = new Map()
   const compileCjs = source => new Function('module', 'exports', 'require', '__filename', '__dirname',
     source.replace(/^#![^\n]*/, '') + '\n')
-  // Keep the CommonJS wrapper for whichever importer executes the helper first.
-  globalThis.__hookEsmSource = file => {
-    if (cache.has(file) || compiled.has(file)) return null
-    const source = __read(file, true)
-    try {
-      compiled.set(file, compileCjs(source))
-      return null
-    } catch (error) {
-      if (error instanceof SyntaxError) return source
-      throw error
+  // All three entry points classify the physical .js file before executing its body.
+  function jsFormat(file) {
+    if (formats.has(file)) return formats.get(file)
+    const info = {kind: __packageType(file)}
+    if (!info.kind) {
+      const source = __read(file, true)
+      try {
+        info.compiled = compileCjs(source)
+        info.kind = 'commonjs'
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error
+        info.kind = 'module'
+        info.source = source
+      }
     }
+    formats.set(file, info)
+    return info
   }
+  function kind(file) {
+    if (file.endsWith('.js')) return jsFormat(file).kind
+    if (file.endsWith('.mjs')) return 'module'
+    if (file.endsWith('.cjs')) return 'commonjs'
+    if (file.endsWith('.json')) return 'json'
+  }
+  globalThis.__hookModuleSource = file => {
+    if (kind(file) === 'commonjs') {
+      return 'export default globalThis.__hookCjs(import.meta.filename)'
+    }
+    const info = formats.get(file)
+    const source = info?.source ?? __read(file, true)
+    if (info) delete info.source
+    return source
+  }
+  let unsupportedRequire
   function load(file) {
     if (file === 'node:path') return path
     if (file === 'node:fs') return fs
     if (cache.has(file)) return cache.get(file).exports
+    const format = kind(file)
+    if (format === 'module') {
+      unsupportedRequire ??= Error('Synchronous require() of ES module ' + file + ' needs the native Node loader')
+      throw unsupportedRequire
+    }
     const module = {exports: {}}
     cache.set(file, module)
     try {
-      if (file.endsWith('.json')) {
+      if (format === 'json') {
         module.exports = JSON.parse(__read(file, true).replace(/^\uFEFF/, ''))
       } else {
-        if (path.extname(file) && !/\.(?:js|cjs)$/.test(file)) throw Error('Unsupported CommonJS module: ' + file)
+        if (format !== 'commonjs' && path.extname(file)) throw Error('Unsupported CommonJS module: ' + file)
         const resolve = id => __resolve(file, id)
         const require = id => load(resolve(id))
         require.resolve = resolve
-        const execute = compiled.get(file) ?? compileCjs(__read(file, true))
-        compiled.delete(file)
+        const info = formats.get(file)
+        const execute = info?.compiled ?? compileCjs(__read(file, true))
+        if (info) delete info.compiled
         execute.call(module.exports, module, module.exports, require, file, path.dirname(file))
       }
       return module.exports
@@ -156,6 +184,7 @@
     return pkg
   }
   return {
+    checkModuleSupport() { if (unsupportedRequire) throw unsupportedRequire },
     exportsHooks,
     checksum: many ? exportsHooks : localHooks,
     configureActive: phases('updateConfig').length > 0,

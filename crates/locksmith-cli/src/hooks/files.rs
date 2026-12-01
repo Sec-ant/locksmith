@@ -63,12 +63,6 @@ struct Tree {
     blobs: Blobs,
 }
 
-enum ModuleFormat {
-    CommonJs,
-    EsModule,
-    Detect,
-}
-
 impl Files {
     pub fn working(cwd: &Path, root: Option<&Path>) -> Result<Self> {
         let cwd = cwd.canonicalize()?;
@@ -342,12 +336,7 @@ impl Files {
         )?))
     }
 
-    fn import_format(&self, file: &Path) -> Result<ModuleFormat> {
-        match file.extension().and_then(|ext| ext.to_str()) {
-            Some("cjs") => return Ok(ModuleFormat::CommonJs),
-            Some("js") => (),
-            _ => return Ok(ModuleFormat::EsModule),
-        }
+    pub fn package_type(&self, file: &Path) -> Result<Option<&'static str>> {
         for dir in file
             .parent()
             .into_iter()
@@ -359,13 +348,13 @@ impl Files {
             }
             if let Some(package) = self.package_manifest(dir)? {
                 return Ok(match package["type"].as_str() {
-                    Some("commonjs") => ModuleFormat::CommonJs,
-                    Some("module") => ModuleFormat::EsModule,
-                    _ => ModuleFormat::Detect,
+                    Some("commonjs") => Some("commonjs"),
+                    Some("module") => Some("module"),
+                    _ => None,
                 });
             }
         }
-        Ok(ModuleFormat::Detect)
+        Ok(None)
     }
 
     fn commonjs_module(&self, path: &Path, package_root: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -454,22 +443,11 @@ impl Resolver for Files {
 
 impl Loader for Files {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
-        const COMMONJS: &str = "export default globalThis.__hookCjs(import.meta.filename)";
         let file = Path::new(name);
-        let throw =
-            |error: Box<dyn std::error::Error>| Exception::throw_message(ctx, &error.to_string());
         let source = match name {
             "node:path" => "export const {basename,dirname,extname,format,parse,join,resolve,relative,normalize,isAbsolute,delimiter,sep}=globalThis.__hookPath; export default globalThis.__hookPath".into(),
             "node:fs" => "export const {readFileSync,existsSync}=globalThis.__hookFS; export default globalThis.__hookFS".into(),
-            _ => match self.import_format(file).map_err(throw)? {
-                ModuleFormat::CommonJs => COMMONJS.into(),
-                ModuleFormat::EsModule => self.source(name).map_err(throw)?,
-                ModuleFormat::Detect => {
-                    let detect: Function = ctx.globals().get("__hookEsmSource")?;
-                    let esm: Option<String> = detect.call((name,))?;
-                    esm.unwrap_or_else(|| COMMONJS.into())
-                }
-            },
+            _ => ctx.globals().get::<_, Function>("__hookModuleSource")?.call::<_, String>((name,))?,
         };
         let module = Module::declare(ctx.clone(), name, source)?;
         let meta = module.meta()?;
