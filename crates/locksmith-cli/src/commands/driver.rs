@@ -383,7 +383,7 @@ fn resolve(
         target.workspace_for_candidate(Some(&root), locks.inputs(), |lock| -> Result<_> {
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
             let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
-            let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts)?;
+            let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts, ui)?;
             let config =
                 project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc", false))?;
             Ok(((project, hooks), config))
@@ -404,7 +404,7 @@ fn resolve(
         )?;
     }
     for (source, revision) in sources.iter_mut().zip(revisions) {
-        crate::hooks::Hooks::configure_git(source, revision, prefix, 0, &BTreeSet::new())?;
+        crate::hooks::Hooks::configure_git(source, revision, prefix, 0, &BTreeSet::new(), ui)?;
     }
     let [base, ours, theirs] = sources.each_ref().map(|p| p.configuration());
     let configurations = [base?, ours?, theirs?];

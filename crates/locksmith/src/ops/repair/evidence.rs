@@ -1,5 +1,5 @@
 //! Obtain individual missing records from compatible parents or a resolved graph.
-use super::RepairContext;
+use super::ParentSlots;
 use crate::{
     Lockfile, LockfileError, MergeContext, MergeTarget, Value, WorkspaceConfig,
     model::error::missing, model::graph, model::manifest, model::patch, model::pin, model::schema,
@@ -9,12 +9,12 @@ use std::borrow::Cow;
 
 pub(super) struct Evidence<'a> {
     pub(super) lock: &'a Lockfile,
-    pub(super) context: &'a RepairContext<'a>,
+    pub(super) context: &'a ParentSlots<'a>,
     rules: std::cell::OnceCell<manifest::Overrides<'a>>,
 }
 
 impl<'a> Evidence<'a> {
-    pub(super) fn new(lock: &'a Lockfile, context: &'a RepairContext<'a>) -> Self {
+    pub(super) fn new(lock: &'a Lockfile, context: &'a ParentSlots<'a>) -> Self {
         Self {
             lock,
             context,
@@ -41,7 +41,7 @@ impl<'a> Evidence<'a> {
         doc: &Value,
         cache: &'r mut Option<Lockfile>,
     ) -> Result<&'r Value, LockfileError> {
-        if self.context.parents.len() > 2 {
+        if self.context.parents.iter().skip(2).any(Option::is_some) {
             return Err(missing(
                 &["parents"],
                 "resolving this dependency requires a two-parent merge",
@@ -49,7 +49,8 @@ impl<'a> Evidence<'a> {
         }
         if cache.is_none() {
             let parent = |index: usize| -> Result<_, LockfileError> {
-                let Some(&(lock, config)) = self.context.parents.get(index) else {
+                let Some((lock, config)) = self.context.parents.get(index).copied().flatten()
+                else {
                     return Ok((self.lock, Cow::Borrowed(doc), self.context.configuration));
                 };
                 let project = lock
@@ -80,7 +81,7 @@ impl<'a> Evidence<'a> {
         let package = pin::package_key(key);
         let mut agreed = None;
         let mut local_candidate = false;
-        for &(lock, config) in self.context.parents {
+        for &(lock, config) in self.context.parents.iter().flatten() {
             let Some(parent) = lock.project() else {
                 continue;
             };

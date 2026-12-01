@@ -50,9 +50,9 @@ pub fn run(
     })?
     .require_workspace()?;
     let base_hooks =
-        crate::hooks::Hooks::git(&mut project, tree, prefix, max_depth, &blobs.conflicts)?;
+        crate::hooks::Hooks::git(&mut project, tree, prefix, max_depth, &blobs.conflicts, ui)?;
     let work_hooks =
-        crate::hooks::Hooks::working(&mut working, Path::new("."), workspace_root, max_depth)?;
+        crate::hooks::Hooks::working(&mut working, Path::new("."), workspace_root, max_depth, ui)?;
     base_hooks.prepare()?;
     work_hooks.prepare()?;
     let policy = Policy::from_project(&working);

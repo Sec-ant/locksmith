@@ -64,7 +64,7 @@ pub fn run(
         }
     })?;
     // Inspection uses effective peer policy and reads linked provider versions from disk.
-    crate::hooks::Hooks::working(&mut project, &dir, workspace_root, depth)?;
+    crate::hooks::Hooks::working(&mut project, &dir, workspace_root, depth, ui)?;
     let rules = PeerRules::from_pnpm(&project.config, matching)?;
     let mut manifests = BTreeMap::new();
     for id in lock.linked_peer_projects() {

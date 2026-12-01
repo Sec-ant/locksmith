@@ -1051,7 +1051,10 @@ fn verify_hook_edges(
         for group in ["dependencies", "optionalDependencies"] {
             let binding = doc["snapshots"][key][group].get(name);
             let installed_binding = witness[group].get(name);
-            if *optional && binding.is_none() && installed_binding.is_none() {
+            if (*optional || !config.resolution.lock.auto_install_peers)
+                && binding.is_none()
+                && installed_binding.is_none()
+            {
                 continue;
             }
             if witness.is_null()
@@ -1081,7 +1084,8 @@ fn verify_hook_edges(
             .as_str()
             .ok_or_else(unresolved)?;
         if crate::model::catalog::is_tarball_url(spec) {
-            if pin::version_from_pin(name, name, locked) != Some(spec.as_str())
+            if !pin::version_from_pin(name, name, locked)
+                .is_some_and(|url| crate::model::catalog::same_url(url, spec))
                 || installed["snapshots"][key][*group][name] != locked
                 || installed["packages"][release]["resolution"]
                     != doc["packages"][release]["resolution"]

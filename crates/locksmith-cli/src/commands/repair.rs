@@ -31,6 +31,7 @@ pub fn run(
         &git.prefix,
         git.depth,
         &git.blobs.conflicts,
+        ui,
     )?;
     hooks.prepare()?;
     let config = project.bootstrap_configuration(Some(text.as_str().into()), || git.npmrc())?;
@@ -137,7 +138,9 @@ pub fn from_file(
         })
         .collect::<Result<_>>()?;
     let hooks = match &mut git_source {
-        Some(git) if config.resolution.has_pnpmfile() => git.context_hooks(version, &mut config)?,
+        Some(git) if config.resolution.has_pnpmfile() => {
+            git.context_hooks(version, &mut config, ui)?
+        }
         _ => Some(Hooks::default()),
     };
     EffectiveWorkspace {
@@ -179,12 +182,11 @@ impl EffectiveWorkspace {
             .iter()
             .map(|p| hook_is_independent(&self.config, &p.lock).then_some((&p.lock, &p.config)))
             .collect();
-        let parent_refs: Vec<_> = independent.iter().flatten().copied().collect();
-        let context = RepairContext {
+        let workspace = RepairContext {
             manifests: &self.manifests,
             configuration: &self.config,
             patches: &self.patches,
-            parents: &parent_refs,
+            parents: &[],
             registry: None,
             no_orphans,
         };
@@ -196,7 +198,7 @@ impl EffectiveWorkspace {
                 let Some(git) = git.as_mut() else {
                     return Err(error.into());
                 };
-                let merge = recover_merge_snapshots(git, &text, &context)?.ok_or(error)?;
+                let merge = recover_merge_snapshots(git, &text, &workspace, ui)?.ok_or(error)?;
                 (merge.input, Some(merge.parents))
             }
             parsed => (parsed?, None),
@@ -206,28 +208,32 @@ impl EffectiveWorkspace {
         } else {
             input
         };
-        let result = match input.apply_effective(&context) {
+        let context = workspace.with_parents(&independent);
+        let result = match input.apply_effective_with_parent_slots(&context) {
             Err(unresolved @ LockfileError::ResolutionRequired { .. }) => {
-                input.validate_bootstrap(&context)?;
+                input.validate_bootstrap(&workspace)?;
                 let complete = !self.parents.is_empty()
-                    && parent_refs.len() == self.parents.len()
+                    && independent.iter().all(Option::is_some)
                     && (!self.config.resolution.has_pnpmfile()
-                        || parent_refs.iter().all(|(_, cfg)| *cfg == &self.config));
+                        || independent
+                            .iter()
+                            .flatten()
+                            .all(|(_, cfg)| *cfg == &self.config));
                 let from_git = match git.as_mut() {
                     Some(git) if !complete => match recovered {
-                        Some(parents) => parents.into_iter().flatten().collect(),
+                        Some(parents) => Vec::from(parents),
                         None => git_parent_evidence(git, &text, &self.config, ui)?,
                     },
                     _ => Vec::new(),
                 };
                 let selected;
                 let mut with_parents = context;
-                let local = if from_git.is_empty() {
+                let local = if from_git.iter().all(Option::is_none) {
                     Err(unresolved)
                 } else {
                     selected = select_parents(&self.parents, &independent, &from_git)?;
                     with_parents.parents = &selected;
-                    input.apply_effective(&with_parents)
+                    input.apply_effective_with_parent_slots(&with_parents)
                 };
                 match local {
                     Err(LockfileError::ResolutionRequired { .. }) if allow_network => {
@@ -256,7 +262,7 @@ impl EffectiveWorkspace {
     fn resolve_with_registry(
         &self,
         input: &RepairInput,
-        context: RepairContext<'_>,
+        context: RepairContext<'_, Option<ParentRef<'_>>>,
         git: Option<GitSource>,
         ui: &Ui,
     ) -> Result<Lockfile> {
@@ -282,7 +288,7 @@ impl EffectiveWorkspace {
             ui,
             |registry| {
                 input
-                    .apply_effective(&RepairContext {
+                    .apply_effective_with_parent_slots(&RepairContext {
                         registry,
                         ..context
                     })
@@ -297,20 +303,23 @@ type ParentRef<'a> = (&'a Lockfile, &'a WorkspaceConfig);
 fn select_parents<'a>(
     explicit: &[ParentEvidence],
     independent: &[Option<ParentRef<'a>>],
-    from_git: &'a [ParentEvidence],
-) -> Result<Vec<ParentRef<'a>>> {
+    from_git: &'a [Option<ParentEvidence>],
+) -> Result<Vec<Option<ParentRef<'a>>>> {
     if explicit.is_empty() {
-        return Ok(from_git.iter().map(|p| (&p.lock, &p.config)).collect());
+        return Ok(from_git
+            .iter()
+            .map(|p| p.as_ref().map(|p| (&p.lock, &p.config)))
+            .collect());
     }
     let mut selected = Vec::new();
     for (i, parent) in explicit.iter().enumerate() {
-        let mut matches = from_git.iter().filter(|git| {
+        let mut matches = from_git.iter().flatten().filter(|git| {
             git.lock.project() == parent.lock.project()
                 && git.lock.environment() == parent.lock.environment()
                 && hook_inputs_match(&parent.config, &git.config)
         });
         let Some(first) = matches.next() else {
-            selected.extend(independent[i]);
+            selected.push(independent[i]);
             continue;
         };
         let chosen = if matches
@@ -336,7 +345,7 @@ fn select_parents<'a>(
             }
             chosen
         };
-        selected.push((&chosen.lock, &chosen.config));
+        selected.push(Some((&chosen.lock, &chosen.config)));
     }
     Ok(selected)
 }
@@ -375,6 +384,7 @@ impl GitSource {
         &mut self,
         version: Option<node_semver::Version>,
         config: &mut WorkspaceConfig,
+        ui: &Ui,
     ) -> Result<Option<Hooks>> {
         let mut project = Project::read_for_context(
             &mut self.blobs,
@@ -409,6 +419,7 @@ impl GitSource {
             &self.prefix,
             self.depth,
             &self.blobs.conflicts,
+            ui,
         )?;
         let actual = project.configuration()?;
         // Source maps describe the files discovered at this revision. A pnpm
@@ -535,21 +546,19 @@ fn git_parent_evidence(
     text: &str,
     target: &WorkspaceConfig,
     ui: &Ui,
-) -> Result<Vec<ParentEvidence>> {
+) -> Result<Vec<Option<ParentEvidence>>> {
     let mut evidence = Vec::new();
     let inputs = crate::hooks::ParentInputs::new(target);
     let file = format!("{}pnpm-lock.yaml", git.prefix);
     for parent in parent_revisions(&git.commit)? {
-        let Some(source) = git.blobs.read(&parent, &file)? else {
-            continue;
-        };
-        if source == text {
-            continue;
-        }
+        let source = git.blobs.read(&parent, &file)?;
         let source = (|| -> Result<Option<ParentEvidence>> {
+            let Some(source) = source.filter(|s| s != text) else {
+                return Ok(None);
+            };
             let lock = Lockfile::try_from(source)?;
             let mut load =
-                || parent_configuration(&mut git.blobs, &parent, &git.prefix, git.depth, &lock);
+                || parent_configuration(&mut git.blobs, &parent, &git.prefix, git.depth, &lock, ui);
             let config = if hook_is_independent(target, &lock) {
                 load()?
             } else if let Some(config) = inputs.witness(
@@ -565,11 +574,13 @@ fn git_parent_evidence(
             };
             Ok(Some(ParentEvidence { lock, config }))
         })();
-        match source {
-            Ok(Some(parent)) => evidence.push(parent),
-            Ok(None) => (),
-            Err(e) => ui.warning(format!("skipping unusable parent {parent}: {e}")),
-        }
+        evidence.push(match source {
+            Ok(parent) => parent,
+            Err(e) => {
+                ui.warning(format!("skipping unusable parent {parent}: {e}"));
+                None
+            }
+        });
     }
     Ok(evidence)
 }
@@ -580,6 +591,7 @@ fn parent_configuration(
     prefix: &str,
     max_depth: usize,
     lock: &Lockfile,
+    ui: &Ui,
 ) -> Result<WorkspaceConfig> {
     let mut project = Project::read_with_depth(
         blobs,
@@ -594,6 +606,7 @@ fn parent_configuration(
         prefix,
         max_depth,
         &blobs.conflicts,
+        ui,
     )?;
     project.configuration()
 }
@@ -602,6 +615,7 @@ fn recover_merge_snapshots(
     git: &mut GitSource,
     text: &str,
     context: &RepairContext<'_>,
+    ui: &Ui,
 ) -> Result<Option<RecoveredMerge>> {
     let parents = parent_revisions(&git.commit)?;
     let [ours, theirs] = parents.as_slice() else {
@@ -617,7 +631,8 @@ fn recover_merge_snapshots(
             .ok_or_else(|| format!("missing {revision}:{file}"))?;
         let identical = source == text;
         let lock = Lockfile::try_from(source)?;
-        let config = parent_configuration(&mut git.blobs, revision, &git.prefix, git.depth, &lock)?;
+        let config =
+            parent_configuration(&mut git.blobs, revision, &git.prefix, git.depth, &lock, ui)?;
         Ok((ParentEvidence { lock, config }, identical))
     });
     let ((base, _), (ours, ours_identical), (theirs, theirs_identical)) = (base?, ours?, theirs?);

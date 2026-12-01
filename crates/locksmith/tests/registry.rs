@@ -957,41 +957,43 @@ fn an_ordinary_edge_can_supply_its_own_peer_and_wildcard_prerelease() {
 fn an_exact_tarball_edge_needs_both_the_declaration_and_installed_artifact() {
     let config = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"active"})).unwrap();
     let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-    let url = "https://example.org/child.tgz";
-    let other = "https://example.org/other.tgz";
-    let mut registry = RegistryMetadata::for_pnpmfile();
-    registry.insert(&RegistryRequest::Manifest{name:"parent".into(),version:"1.0.0".into()},
-        json!({"name":"parent","version":"1.0.0","engines":{"node":">=18"},"dependencies":{"child":url},
+    let declared = "https://example.org/child(1).tgz";
+    for url in [declared, "https://example.org/child%281%29.tgz"] {
+        let other = "https://example.org/other.tgz";
+        let mut registry = RegistryMetadata::for_pnpmfile();
+        registry.insert(&RegistryRequest::Manifest{name:"parent".into(),version:"1.0.0".into()},
+        json!({"name":"parent","version":"1.0.0","engines":{"node":">=18"},"dependencies":{"child":declared},
             "dist":{"integrity":integrity,"tarball":"https://registry.example/parent/-/parent-1.0.0.tgz"}}),
         "https://registry.example/",false).unwrap();
-    let installed = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":"^1","version":"1.0.0"}}}},
-        "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},
-                    format!("child@{url}"):{"resolution":{"tarball":url},"version":"1.0.0"}},
-        "snapshots":{"parent@1.0.0":{"dependencies":{"child":url}},format!("child@{url}"):{}}
-    });
-    let mut result = installed.clone();
-    result["packages"]["parent@1.0.0"]["engines"] = json!({"node":">=18"});
-    let verify = |result: &Value, installed: &Value| {
-        let lock = Lockfile::parse(&result.to_string()).unwrap();
-        let installed = Lockfile::parse(&installed.to_string()).unwrap();
-        config.verify_converged_publications(&lock, &installed, &installed, Some(&registry))
-    };
-    verify(&result, &installed).unwrap();
-    let mut changed = installed.clone();
-    changed["packages"]["parent@1.0.0"]["resolution"]["integrity"] = json!("sha512-other");
-    assert!(verify(&result, &changed).is_err());
-    changed = installed.clone();
-    changed["snapshots"]["parent@1.0.0"]["dependencies"]["child"] = json!(other);
-    assert!(verify(&result, &changed).is_err());
-    result["snapshots"]["parent@1.0.0"]["dependencies"]["child"] = json!(other);
-    assert!(verify(&result, &changed).is_err());
-    result["snapshots"]["parent@1.0.0"] = json!({});
-    assert!(verify(&result, &installed).is_err());
+        let installed = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"parent":{"specifier":"^1","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},
+                        format!("child@{url}"):{"resolution":{"tarball":url},"version":"1.0.0"}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"child":url}},format!("child@{url}"):{}}
+        });
+        let mut result = installed.clone();
+        result["packages"]["parent@1.0.0"]["engines"] = json!({"node":">=18"});
+        let verify = |result: &Value, installed: &Value| {
+            let lock = Lockfile::parse(&result.to_string()).unwrap();
+            let installed = Lockfile::parse(&installed.to_string()).unwrap();
+            config.verify_converged_publications(&lock, &installed, &installed, Some(&registry))
+        };
+        verify(&result, &installed).unwrap();
+        let mut changed = installed.clone();
+        changed["packages"]["parent@1.0.0"]["resolution"]["integrity"] = json!("sha512-other");
+        assert!(verify(&result, &changed).is_err());
+        changed = installed.clone();
+        changed["snapshots"]["parent@1.0.0"]["dependencies"]["child"] = json!(other);
+        assert!(verify(&result, &changed).is_err());
+        result["snapshots"]["parent@1.0.0"]["dependencies"]["child"] = json!(other);
+        assert!(verify(&result, &installed).is_err());
+        assert!(verify(&result, &changed).is_err());
+        result["snapshots"]["parent@1.0.0"] = json!({});
+        assert!(verify(&result, &installed).is_err());
+    }
 }
 
 #[test]
-fn an_unbound_optional_peer_needs_no_installed_snapshot() {
-    let config = WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":"policy.cjs"})).unwrap();
+fn an_unbound_peer_needs_no_installed_snapshot_when_policy_allows_it() {
     let digest = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
     let empty = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}").unwrap();
 
@@ -1018,24 +1020,29 @@ fn an_unbound_optional_peer_needs_no_installed_snapshot() {
             )
             .unwrap();
         let result = Lockfile::parse(&doc.to_string()).unwrap();
-        assert_eq!(
-            config
-                .verify_converged_publications(&result, &result, &empty, Some(&registry))
-                .is_ok(),
-            optional
-        );
-        if !optional {
-            continue;
-        }
-        let unbound = Lockfile::parse(&doc.to_string()).unwrap();
-        doc["snapshots"]["tool@1.0.0"]["optionalDependencies"] = json!({"host":"1.0.0"});
-        let bound = Lockfile::parse(&doc.to_string()).unwrap();
-        for (result, installed) in [(&bound, &unbound), (&unbound, &bound)] {
-            assert!(
+        for auto_install in [false, true] {
+            let config = WorkspaceConfig::from_pnpm(
+                &json!({"globalPnpmfile":"policy.cjs", "autoInstallPeers":auto_install}),
+            )
+            .unwrap();
+            assert_eq!(
                 config
-                    .verify_converged_publications(result, result, installed, Some(&registry))
-                    .is_err()
+                    .verify_converged_publications(&result, &result, &empty, Some(&registry))
+                    .is_ok(),
+                optional || !auto_install
             );
+
+            let unbound = Lockfile::parse(&doc.to_string()).unwrap();
+            let mut bound_doc = doc.clone();
+            bound_doc["snapshots"]["tool@1.0.0"]["optionalDependencies"] = json!({"host":"1.0.0"});
+            let bound = Lockfile::parse(&bound_doc.to_string()).unwrap();
+            for (result, installed) in [(&bound, &unbound), (&unbound, &bound)] {
+                assert!(
+                    config
+                        .verify_converged_publications(result, result, installed, Some(&registry))
+                        .is_err()
+                );
+            }
         }
     }
 }

@@ -20,9 +20,9 @@ pub fn run(
     options: locksmith::ValidateOptions,
     workspace_root: Option<&Path>,
     json_output: bool,
-    _ui: &Ui,
+    ui: &Ui,
 ) -> Result<()> {
-    let outcome = check(file, check_workspace, options, workspace_root);
+    let outcome = check(file, check_workspace, options, workspace_root, ui);
     if !json_output {
         return outcome;
     }
@@ -85,6 +85,7 @@ fn check(
     check_workspace: bool,
     options: locksmith::ValidateOptions,
     workspace_root: Option<&Path>,
+    ui: &Ui,
 ) -> Result<()> {
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let lock = Lockfile::try_from(text)?;
@@ -148,7 +149,7 @@ fn check(
         return Err("workspace validation requires effective manifests: source for the recorded pnpmfile is unavailable".into());
     }
     let hooks =
-        crate::hooks::Hooks::working(&mut project, &canonical_root, workspace_root, max_depth)?;
+        crate::hooks::Hooks::working(&mut project, &canonical_root, workspace_root, max_depth, ui)?;
     hooks.prepare()?;
     let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;
     let patches = workspace::patches_with_depth(&config, max_depth, read)?;

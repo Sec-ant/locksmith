@@ -22,7 +22,7 @@ use crate::{
 /// Parents are (lock, effective configuration) pairs. Their order does not
 /// authorize replacing a valid pin in the current lock.
 #[derive(Debug, Clone, Copy)]
-pub struct RepairContext<'a> {
+pub struct RepairContext<'a, P = (&'a Lockfile, &'a WorkspaceConfig)> {
     /// Final manifests keyed by importer path, including the root at `.`.
     pub manifests: &'a BTreeMap<String, Value>,
     /// Effective configuration for the lock being repaired.
@@ -30,12 +30,30 @@ pub struct RepairContext<'a> {
     /// Patch contents keyed by declared workspace-relative path.
     pub patches: &'a BTreeMap<String, String>,
     /// Additional locked graphs and the effective configuration of each graph.
-    pub parents: &'a [(&'a Lockfile, &'a WorkspaceConfig)],
+    pub parents: &'a [P],
     /// Optional published metadata supplied by the caller for missing resolutions.
     pub registry: Option<&'a RegistryMetadata>,
     /// Prune all `snapshots` and `packages` unreachable from workspace `importers`.
     pub no_orphans: bool,
 }
+
+impl<P> RepairContext<'_, P> {
+    /// Use different parent evidence with the same workspace and registry inputs.
+    #[must_use]
+    pub fn with_parents<'p, Q>(&'p self, parents: &'p [Q]) -> RepairContext<'p, Q> {
+        RepairContext {
+            parents,
+            configuration: self.configuration,
+            manifests: self.manifests,
+            patches: self.patches,
+            registry: self.registry,
+            no_orphans: self.no_orphans,
+        }
+    }
+}
+
+type Parent<'a> = (&'a Lockfile, &'a WorkspaceConfig);
+type ParentSlots<'a> = RepairContext<'a, Option<Parent<'a>>>;
 
 /// A parsed repair source that can be reused when more evidence becomes available.
 #[derive(Debug, Clone)]
@@ -132,7 +150,12 @@ impl RepairInput {
         locks: [&Lockfile; 3],
         context: &MergeContext<'_>,
     ) -> Result<Self, LockfileError> {
-        if !can_witness_parents(context.configuration) {
+        if !can_witness_parents(context.configuration)
+            || !context
+                .configurations
+                .iter()
+                .all(|source| compatible_hook_extensions(context.configuration, source))
+        {
             return Self::parse(text);
         }
         let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
@@ -154,9 +177,9 @@ impl RepairInput {
         self.prepare_bootstrap(context).map(|_| ())
     }
 
-    fn prepare_bootstrap(
+    fn prepare_bootstrap<P>(
         &self,
-        context: &RepairContext<'_>,
+        context: &RepairContext<'_, P>,
     ) -> Result<Option<Value>, LockfileError> {
         let lock = &self.lock;
         if !context
@@ -220,19 +243,37 @@ impl RepairInput {
         self.apply_inner(context, true)
     }
 
-    fn apply_inner(
+    /// Repair effective manifests with explicit gaps in the ordered parent evidence.
+    /// An unavailable base keeps its slot even when the other parent is usable.
+    ///
+    /// # Errors
+    /// Returns the same workspace and resolution errors as [`Self::apply_effective`].
+    pub fn apply_effective_with_parent_slots(
         &self,
-        context: &RepairContext<'_>,
+        context: &ParentSlots<'_>,
+    ) -> Result<Lockfile, LockfileError> {
+        self.apply_inner(context, true)
+    }
+
+    fn apply_inner<'a, P: Copy + Into<Option<Parent<'a>>>>(
+        &self,
+        context: &RepairContext<'a, P>,
         effective_manifests: bool,
     ) -> Result<Lockfile, LockfileError> {
-        let context = &RepairContext {
-            parents: if can_witness_parents(context.configuration) {
-                context.parents
-            } else {
-                &[]
-            },
-            ..*context
+        let parents: Vec<_> = if can_witness_parents(context.configuration) {
+            context
+                .parents
+                .iter()
+                .map(|p| {
+                    (*p).into().filter(|(_, source)| {
+                        compatible_hook_extensions(context.configuration, source)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
+        let context = &context.with_parents(&parents);
         let lock = &self.lock;
         let doc = lock
             .project()
@@ -240,11 +281,8 @@ impl RepairInput {
         let env_pruned = self.prepare_bootstrap(context)?;
         let evidence = Evidence::new(lock, context);
         let current = (lock, context.configuration);
-        let sources = [
-            current,
-            context.parents.first().copied().unwrap_or(current),
-            context.parents.get(1).copied().unwrap_or(current),
-        ];
+        let parent = |i: usize| context.parents.get(i).copied().flatten().unwrap_or(current);
+        let sources = [current, parent(0), parent(1)];
         let docs = sources.map(|(lock, _)| {
             lock.project()
                 .ok_or_else(|| missing(&["parents"], "expected a project lockfile"))
@@ -349,6 +387,10 @@ fn can_witness_parents(config: &WorkspaceConfig) -> bool {
                 .pnpmfile_checksum
                 .as_ref()
                 .is_some_and(Value::is_string))
+}
+
+fn compatible_hook_extensions(target: &WorkspaceConfig, source: &WorkspaceConfig) -> bool {
+    !target.resolution.has_pnpmfile() || target.matches_hook_extensions(source)
 }
 
 fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(), LockfileError> {

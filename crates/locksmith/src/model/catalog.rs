@@ -112,7 +112,7 @@ fn http_url(text: &str) -> Option<url::Url> {
         .flatten()
 }
 
-fn same_url(actual: &str, declared: &str) -> bool {
+pub(crate) fn same_url(actual: &str, declared: &str) -> bool {
     actual == declared
         || http_url(actual)
             .zip(http_url(declared))

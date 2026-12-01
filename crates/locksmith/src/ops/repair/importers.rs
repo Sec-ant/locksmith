@@ -154,7 +154,7 @@ pub(super) fn repair<'a>(
                 let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
                 doc["packages"].get(pin::package_key(&key)).is_some()
                     && doc["snapshots"].get(&key).is_none()
-                    && context.parents.iter().all(|(lock, _)| {
+                    && context.parents.iter().flatten().all(|(lock, _)| {
                         lock.project()
                             .and_then(|p| p["snapshots"].get(&key))
                             .is_none()
@@ -240,7 +240,7 @@ pub(super) fn repair<'a>(
 // header against all its consumers once their package records have been restored.
 pub(super) fn check_tarballs(
     result: &mut Cow<'_, Value>,
-    context: &super::RepairContext<'_>,
+    context: &super::ParentSlots<'_>,
     pins: TarballPins,
 ) -> Result<(), LockfileError> {
     for ((catalog, name), consumers) in pins {
@@ -263,6 +263,7 @@ pub(super) fn check_tarballs(
         let entry = context
             .parents
             .iter()
+            .flatten()
             .filter_map(|(lock, _)| lock.project()?["catalogs"][&catalog].get(&name))
             .find(|entry| matches(entry))
             .ok_or_else(|| {
@@ -280,7 +281,7 @@ pub(super) fn check_tarballs(
 fn update_catalog(
     result: &mut Cow<'_, Value>,
     metadata: &Value,
-    context: &crate::RepairContext<'_>,
+    context: &super::ParentSlots<'_>,
     catalog: &str,
     name: &str,
     range: &str,
@@ -351,7 +352,7 @@ fn update_catalog(
 fn prune_catalogs(
     doc: &Value,
     result: &mut Cow<'_, Value>,
-    context: &super::RepairContext<'_>,
+    context: &super::ParentSlots<'_>,
     used_catalogs: &BTreeSet<(String, String)>,
 ) -> Result<(), LockfileError> {
     // pnpm compares every catalog snapshot in the lock with the workspace,

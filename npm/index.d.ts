@@ -64,7 +64,7 @@ export interface RepairContext {
   patches?: Patches
   registry?: RegistryEvidence[]
   noOrphans?: boolean
-  /** Workspace manifests have already been processed by the target configuration. */
+  /** Workspace manifests contain post-hook declarations before overrides are applied. Use effectiveRegistryManifests separately for registry evidence. */
   effectiveManifests?: boolean
   /** All supplied registry manifests have already been processed by the target package extensions and readPackage hook. */
   effectiveRegistryManifests?: boolean

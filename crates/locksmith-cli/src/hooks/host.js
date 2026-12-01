@@ -1,7 +1,6 @@
 // Bootstrap one pnpmfile module graph per workspace revision.
-(async function (files, cwd, platform, version, hasGlobal, pathModule) {
+(async function (files, cwd, platform, version, many, hasGlobal, pathModule) {
   const [major, minor] = (version ?? '').split('.').map(Number)
-  const many = major >= 11 || major === 10 && minor >= 13
   const path = Object.freeze({
     ...pathModule,
     resolve: (...parts) => pathModule.resolve(cwd, ...parts),
@@ -53,7 +52,7 @@
       if (file.endsWith('.json')) {
         module.exports = JSON.parse(source.replace(/^\uFEFF/, ''))
       } else {
-        if (!/\.(?:js|cjs)$/.test(file)) throw Error('Unsupported CommonJS module: ' + file)
+        if (path.extname(file) && !/\.(?:js|cjs)$/.test(file)) throw Error('Unsupported CommonJS module: ' + file)
         const resolve = id => __resolve(file, id)
         const require = id => load(resolve(id))
         require.resolve = resolve
@@ -72,8 +71,9 @@
   let exportsHooks = false
   let localHooks = false
   for (const file of files) {
-    const entry = file.endsWith('.mjs') ? await import(file) : load(file)
-    const hookMap = entry?.hooks ?? entry?.default?.hooks
+    const esm = file.endsWith('.mjs')
+    const entry = esm ? await import(file) : load(file)
+    const hookMap = entry?.hooks ?? (esm && (!major || major >= 12) ? entry?.default?.hooks : undefined)
     exportsHooks ||= hookMap != null
     if (!hasGlobal || hooks.length > 0) localHooks ||= hookMap != null
     const exported = hookMap ?? {}
@@ -131,7 +131,7 @@
       }
     })
   }
-  if (many && phases('importPackage').length > 1) throw Error('multiple pnpmfiles define importPackage')
+  if (major && many && phases('importPackage').length > 1) throw Error('multiple pnpmfiles define importPackage')
   const readers = phases('readPackage')
   async function readPackage(pkg) {
     for (const h of readers) {
@@ -143,7 +143,7 @@
   }
   return {
     exportsHooks,
-    checksum: many || !major ? exportsHooks : localHooks,
+    checksum: many ? exportsHooks : localHooks,
     configureActive: phases('updateConfig').length > 0,
     read: readers.length > 0,
     after: phases('afterAllResolved').length > 0,
@@ -182,9 +182,12 @@
       return members
     },
     async checkLock(lock) {
+      // JSON object equality on the Rust side discards pnpm's override precedence.
+      const overrides = JSON.stringify(lock.overrides)
       for (const h of phases('afterAllResolved')) {
         lock = object(await invoke(h, 'afterAllResolved', lock, context), 'afterAllResolved')
       }
+      if (JSON.stringify(lock.overrides) !== overrides) throw Error('afterAllResolved changes lockfile overrides; the pre-hook resolution is required to reproduce it with pnpm')
       return lock
     }
   }

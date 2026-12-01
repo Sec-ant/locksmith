@@ -1199,6 +1199,42 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
 }
 
 #[test]
+fn parent_snapshots_require_the_same_extension_order_for_read_package() {
+    use md5::{Digest, Md5};
+    let rule = |name: &str| json!({"dependencies":{(name):"1"}});
+    let first = json!({"tool":rule("a"), "tool@1":rule("b")});
+    let reversed = json!({"tool@1":rule("b"), "tool":rule("a")});
+    let config = |rules| {
+        WorkspaceConfig::from_pnpm(&json!({
+            "pnpmfile":"policy.cjs", "pnpmfileChecksum":"active", "packageExtensions":rules
+        }))
+        .unwrap()
+    };
+    let target = config(&first);
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"1"}}))]);
+    let mut doc = json!({"lockfileVersion":"9.0","pnpmfileChecksum":"active",
+        "packageExtensionsChecksum":format!("{:x}", Md5::digest(first.to_string())),
+        "importers":{".":{"dependencies":{"tool":{"specifier":"1","version":"1.0.0"}}}},
+        "packages":{"tool@1.0.0":{"resolution":{}}},"snapshots":{"tool@1.0.0":{}}});
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    doc.as_object_mut().unwrap().remove("snapshots");
+    for (rules, reusable) in [(&first, true), (&reversed, false)] {
+        let result = repair(
+            &doc.to_string(),
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &target,
+                parents: &[(&parent, &config(rules))],
+                patches: &BTreeMap::new(),
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        assert_eq!(result.is_ok(), reusable, "{result:?}");
+    }
+}
+
+#[test]
 fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
     let script = "module.exports = {};\n";
     let hook_checksum = "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E=";

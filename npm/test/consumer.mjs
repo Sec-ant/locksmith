@@ -62,6 +62,13 @@ const publicationContext = {
   }],
 };
 await assert.rejects(repair(pinned, publicationContext), { code: 'RESOLUTION_REQUIRED' });
+for (const processed of [false, true]) {
+  await assert.rejects(repair(pinned, { ...publicationContext, registry: [], effectiveRegistryManifests: processed }), error => {
+    assert.equal(error.code, 'RESOLUTION_REQUIRED');
+    assert.deepEqual(error.details.request, processed ? publicationContext.registry[0].request : null);
+    return true;
+  });
+}
 const effective = await repair(pinned, { ...publicationContext, effectiveRegistryManifests: true });
 assert.deepEqual((await (await parse(effective)).document('project')).snapshots['widget@1.0.0'], { dependencies: { child: '1.0.0' } });
 const rootlessYaml = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";

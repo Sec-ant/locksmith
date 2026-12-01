@@ -336,6 +336,23 @@ impl Files {
         )?))
     }
 
+    fn commonjs_scope(&self, file: &Path) -> Result<bool> {
+        for dir in file
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .take_while(|p| p.starts_with(&self.root))
+        {
+            if dir.ends_with("node_modules") {
+                break;
+            }
+            if let Some(package) = self.package_manifest(dir)? {
+                return Ok(package["type"] == "commonjs");
+            }
+        }
+        Ok(false)
+    }
+
     fn commonjs_module(&self, path: &Path, package_root: Option<&Path>) -> Result<Option<PathBuf>> {
         let package = match package_root {
             Some(root) => self.package_manifest(root)?,
@@ -426,7 +443,9 @@ impl Loader for Files {
         let source = match name {
             "node:path" => "export const {basename,dirname,extname,format,parse,join,resolve,relative,normalize,isAbsolute,delimiter,sep}=globalThis.__hookPath; export default globalThis.__hookPath".into(),
             "node:fs" => "export const {readFileSync,existsSync}=globalThis.__hookFS; export default globalThis.__hookFS".into(),
-            _ if file.extension().is_some_and(|s| s == "cjs") => format!("export default globalThis.__hookCjs({})", serde_json::json!(name)),
+            _ if file.extension().is_some_and(|s| s == "cjs")
+                || file.extension().is_some_and(|s| s == "js")
+                    && self.commonjs_scope(file).map_err(|e| Exception::throw_message(ctx, &e.to_string()))? => format!("export default globalThis.__hookCjs({})", serde_json::json!(name)),
             _ => self.source(name).map_err(|e| Exception::throw_message(ctx,&e.to_string()))?,
         };
         let module = Module::declare(ctx.clone(), name, source)?;

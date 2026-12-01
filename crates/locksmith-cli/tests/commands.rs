@@ -5253,7 +5253,7 @@ fn esm_pnpmfile_checks_the_final_lock_and_propagates_hook_failures() {
         "pnpm-workspace.yaml",
         "packages: ['apps/*']\npnpmfile: .pnpmfile.mjs\n",
     );
-    let source = r#"import { message } from './policy.mjs'
+    let source = r#"import { message } from './policy/index.js'
 export const hooks = {async afterAllResolved(lock) {
   if (lock.importers['apps/web'].specifiers.left !== '1.0.0') throw Error('unexpected lock representation')
   const error = message()
@@ -5261,9 +5261,18 @@ export const hooks = {async afterAllResolved(lock) {
   return lock
 }}"#;
     repo.write(".pnpmfile.mjs", source);
-    repo.write("policy.mjs", r#"import {join} from 'node:path'
-import {readFileSync} from 'node:fs'
-export function message() { return readFileSync(join(import.meta.dirname, 'policy.txt'), 'utf8') }"#);
+    repo.write("policy/package.json", r#"{"type":"module"}"#);
+    repo.write("policy/rules/package.json", r#"{"type":"commonjs"}"#);
+    repo.write(
+        "policy/rules/text.js",
+        "module.exports = file => require('fs').readFileSync(file, 'utf8')",
+    );
+    repo.write(
+        "policy/index.js",
+        r#"import read from './rules/text.js'
+import {join} from 'node:path'
+export function message() { return read(join(import.meta.dirname, '..', 'policy.txt')) }"#,
+    );
     repo.write("policy.txt", "");
     record_hook_checksum(
         &repo,
@@ -5274,6 +5283,8 @@ export function message() { return readFileSync(join(import.meta.dirname, 'polic
     );
     repo.commit("commit resolution policy");
     let clean = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(clean.status.success(), "{}", report(&clean));
+    let clean = repo.cmd(CLI, &["repair", "HEAD"]);
     assert!(clean.status.success(), "{}", report(&clean));
     repo.write("policy.txt", "release policy rejected the lock");
     repo.commit("reject final resolution");
@@ -5287,6 +5298,47 @@ export function message() { return readFileSync(join(import.meta.dirname, 'polic
     );
     let file_only = repo.cmd(CLI, &["validate", "pnpm-lock.yaml"]);
     assert!(file_only.status.success(), "{}", report(&file_only));
+}
+
+#[test]
+fn final_hook_preserves_override_precedence_and_respects_quiet() {
+    let repo = Repo::new();
+    let rules = json!({"tool@^1":"1.0.0", "tool@>=1 <2":"1.0.1"});
+    repo.write(
+        "pnpm-workspace.yaml",
+        &format!("packages: ['apps/*']\noverrides: {rules}\n"),
+    );
+    let source = r#"const fs = require('fs');
+exports.hooks = {afterAllResolved(lock, ctx) {
+  ctx.log('checking override order')
+  if (fs.existsSync('reverse')) lock.overrides = Object.fromEntries(Object.entries(lock.overrides).reverse())
+  return lock
+}}"#;
+    repo.write(".pnpmfile.cjs", source);
+    let mut lock = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    lock["overrides"] = rules;
+    lock["pnpmfileChecksum"] = json!(sha256_hook(source));
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    let args = ["validate", "--workspace"];
+    let normal = repo.cmd(CLI, &args);
+    assert!(normal.status.success(), "{}", report(&normal));
+    assert!(String::from_utf8_lossy(&normal.stderr).contains("checking override order"));
+    let quiet = || repo.cmd(CLI, &["--quiet", "validate", "--workspace"]);
+    let clean = quiet();
+    assert!(
+        clean.status.success() && clean.stdout.is_empty() && clean.stderr.is_empty(),
+        "{}",
+        report(&clean)
+    );
+    repo.write("reverse", "");
+    let changed = quiet();
+    assert!(!changed.status.success() && changed.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&changed.stderr)
+            .contains("afterAllResolved changes lockfile overrides"),
+        "{}",
+        report(&changed)
+    );
 }
 
 #[test]
@@ -5628,6 +5680,34 @@ fn git_repair_uses_an_explicit_parent_with_a_verified_identity_hook() {
         let out = repo.cmd(CLI, &["repair", merge.trim(), "--context", "context.json"]);
         assert!(out.status.success(), "{}", report(&out));
         assert_eq!(graph(&out.stdout)["snapshots"]["widget@1.0.0"], snapshot);
+        if !different {
+            let mut unavailable = empty.clone();
+            unavailable
+                .as_object_mut()
+                .unwrap()
+                .remove("pnpmfileChecksum");
+            let absent = json!({"yaml":unavailable.to_string()});
+            for gaps in [1, 2] {
+                let mut ctx = explicit.clone();
+                let mut parents = vec![absent.clone(); gaps];
+                parents.push(explicit["parents"][0].clone());
+                ctx["parents"] = json!(parents);
+                repo.write("context.json", &ctx.to_string());
+                let out = repo.cmd(CLI, &["repair", merge.trim(), "--context", "context.json"]);
+                if gaps == 1 {
+                    assert!(out.status.success(), "{}", report(&out));
+                    assert_eq!(graph(&out.stdout)["snapshots"]["widget@1.0.0"], snapshot);
+                } else {
+                    assert!(
+                        !out.status.success()
+                            && out.stdout.is_empty()
+                            && report(&out).contains("two-parent merge"),
+                        "{}",
+                        report(&out)
+                    );
+                }
+            }
+        }
         if different {
             explicit["parents"][0]["configuration"]["catalog"] = json!({"third":"^1"});
             repo.write("context.json", &explicit.to_string());
@@ -6309,13 +6389,15 @@ fn global_only_hook_runs_with_the_checksum_format_of_the_project_runner() {
     repo.write("pnpm-workspace.yaml", "packages: []\n");
     repo.write(
         "global.cjs",
-        "exports.hooks={readPackage(p){p.dependencies.left='1.0.0';return p}}",
+        "exports.hooks={updateConfig(c){console.log('ran global updateConfig');return c},readPackage(p){p.dependencies.left='1.0.0';return p}}",
     );
     let empty = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
     for (version, digest) in [
         ("9.15.2", None),
         ("10.12.4", None),
+        ("10.13.0-beta.0", None),
         ("10.13.0", Some(empty)),
+        ("10.14.0-beta.0", Some(empty)),
     ] {
         repo.write(
             "package.json",
@@ -6329,6 +6411,11 @@ fn global_only_hook_runs_with_the_checksum_format_of_the_project_runner() {
         repo.write("pnpm-lock.yaml", &lock.to_string());
         let result = repo.cmd(CLI, &["validate", "--workspace"]);
         assert!(result.status.success(), "{version}: {}", report(&result));
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr).contains("ran global updateConfig"),
+            digest.is_some(),
+            "{version}"
+        );
         if digest.is_some() {
             lock.as_object_mut().unwrap().remove("pnpmfileChecksum");
         } else {
@@ -6418,6 +6505,9 @@ fn git_and_disk_hooks_resolve_indexes_and_internal_links() {
     let mut source = String::from(
         "const fs=require('fs'); if(require('./policy')!=='json-index') throw Error('wrong index'); if(require('./both')!=='js-index') throw Error('wrong precedence');",
     );
+    repo.write("rules", "module.exports='exact'");
+    repo.write("rules.js", "throw Error('ignored fallback')");
+    source.push_str("if(require('./rules')!=='exact') throw Error('wrong extensionless file');");
     repo.write("explicit.cjs", "module.exports=3");
     repo.write("both.cjs", "module.exports='unexpected extension'");
     source.push_str("if(require('./explicit.cjs')!==3) throw Error('explicit cjs');");
@@ -6674,6 +6764,10 @@ fn hook_checksums_require_an_exported_hooks_object() {
     let original = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
     for (src, hashed) in [
         ("module.exports={}", false),
+        (
+            "exports.default={hooks:{readPackage(){throw Error('unregistered')}}}",
+            false,
+        ),
         ("module.exports={hooks:{}}", true),
     ] {
         repo.write(".pnpmfile.cjs", src);

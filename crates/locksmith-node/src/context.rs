@@ -84,7 +84,7 @@ struct Unavailable {
 }
 
 fn registry(entries: Vec<Evidence>, effective: bool) -> Result<Option<RegistryMetadata>> {
-    if entries.is_empty() {
+    if entries.is_empty() && !effective {
         return Ok(None);
     }
     let mut metadata = if effective {

@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use crate::{
     Result,
+    ui::Ui,
     workspace::{self, Project},
 };
 use files::Files;
@@ -101,8 +102,9 @@ impl Hooks {
         prefix: &str,
         depth: usize,
         conflicts: &BTreeSet<Vec<u8>>,
+        ui: &Ui,
     ) -> Result<Self> {
-        Self::open(project, depth, || {
+        Self::open(project, depth, *ui, || {
             Files::git(tree, prefix, depth, conflicts)
         })
     }
@@ -114,6 +116,7 @@ impl Hooks {
         prefix: &str,
         depth: usize,
         conflicts: &BTreeSet<Vec<u8>>,
+        ui: &Ui,
     ) -> Result<()> {
         if project.config["globalPnpmfile"].is_null()
             && let Some(files) = project.config["pnpmfileChecksum"].as_object()
@@ -129,7 +132,7 @@ impl Hooks {
         {
             return Ok(());
         }
-        Self::git(project, tree, prefix, depth, conflicts).map(drop)
+        Self::git(project, tree, prefix, depth, conflicts, ui).map(drop)
     }
 
     pub fn working(
@@ -137,12 +140,14 @@ impl Hooks {
         cwd: &Path,
         root: Option<&Path>,
         depth: usize,
+        ui: &Ui,
     ) -> Result<Self> {
-        Self::open(project, depth, || Files::working(cwd, root))
+        Self::open(project, depth, *ui, || Files::working(cwd, root))
     }
     fn open(
         project: &mut Project,
         depth: usize,
+        ui: Ui,
         files: impl FnOnce() -> Result<Files>,
     ) -> Result<Self> {
         let global = project.config["globalPnpmfile"]
@@ -234,7 +239,7 @@ impl Hooks {
                     }),
                 )?;
                 ctx.globals()
-                    .set("__log", Func::from(|s: String| eprintln!("{s}")))?;
+                    .set("__log", Func::from(move |s: String| ui.hook_log(&s)))?;
                 ctx.globals().set("__env", Func::from(environment))?;
                 let (path_module, evaluated) =
                     Module::declare_def::<llrt_path::PathModule, _>(ctx.clone(), "locksmith:path")?
@@ -248,7 +253,7 @@ impl Hooks {
                     os => os,
                 };
                 let pending: Promise =
-                    bootstrap.call((paths, cwd, platform, version, has_global, path))?;
+                    bootstrap.call((paths, cwd, platform, version, many, has_global, path))?;
                 let api: Object = finish(&ctx, &pending, deadline.get())?;
                 let flags = (
                     api.get("read")?,
@@ -552,7 +557,14 @@ mod tests {
             )
             .unwrap();
             std::fs::write(&path, "throw Error('edited after discovery')").unwrap();
-            let session = Hooks::working(&mut project, dir.path(), None, 0).unwrap();
+            let session = Hooks::working(
+                &mut project,
+                dir.path(),
+                None,
+                0,
+                &Ui::new(Default::default(), false, false),
+            )
+            .unwrap();
             assert_eq!(
                 session.manifest(serde_json::json!({})).unwrap()["version"],
                 "1"
