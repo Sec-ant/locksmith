@@ -391,7 +391,9 @@ impl Files {
 
     pub fn resolve(&self, base: &str, name: &str, commonjs: bool) -> Result<String> {
         match name.strip_prefix("node:").unwrap_or(name) {
-            "path" => return Ok("node:path".into()),
+            builtin @ ("path" | "path/posix" | "path/win32") => {
+                return Ok(format!("node:{builtin}"));
+            }
             "fs" => return Ok("node:fs".into()),
             _ if name.starts_with("node:") => {
                 return Err(format!("unsupported pnpmfile builtin {name}").into());
@@ -445,7 +447,11 @@ impl Loader for Files {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
         let file = Path::new(name);
         let source = match name {
-            "node:path" => "export const {basename,dirname,extname,format,parse,join,resolve,relative,normalize,isAbsolute,delimiter,sep}=globalThis.__hookPath; export default globalThis.__hookPath".into(),
+            "node:path" | "node:path/posix" | "node:path/win32" => {
+                let variant = name.split_once('/').map_or("", |(_, v)| v);
+                let path = if variant.is_empty() { "globalThis.__hookPath".into() } else { format!("globalThis.__hookPath.{variant}") };
+                format!("const path={path}; export const {{basename,dirname,extname,format,parse,join,resolve,relative,normalize,isAbsolute,delimiter,sep,posix,win32}}=path; export default path")
+            }
             "node:fs" => "export const {readFileSync,existsSync}=globalThis.__hookFS; export default globalThis.__hookFS".into(),
             _ => ctx.globals().get::<_, Function>("__hookModuleSource")?.call::<_, String>((name,))?,
         };

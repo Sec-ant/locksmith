@@ -5398,7 +5398,14 @@ export const hooks = {async afterAllResolved(lock) {
         r#"import './ready.js'
 import read from './rules/text.js'
 import cachedRead from './rules/cached.cjs'
-import {join} from 'node:path'
+import path, {join, posix, win32} from 'node:path'
+import unix from 'node:path/posix'
+import windows from 'path/win32'
+if (unix !== posix || windows !== win32 || unix.sep !== '/' || windows.sep !== '\\') throw Error('wrong path dialect')
+if (path !== (process.platform === 'win32' ? windows : unix)) throw Error('wrong default path dialect')
+const sibling = path.relative(join(process.cwd(), 'apps', 'sdk'), join(process.cwd(), 'packages', 'lib'))
+const expected = ['..', '..', 'packages', 'lib'].join(path.sep)
+if (path.normalize(sibling) !== expected || join('..', '..', 'packages', 'lib') !== expected) throw Error('lost relative parents')
 if (read !== cachedRead) throw Error('CommonJS helper ran twice')
 export function message() { return read(join(import.meta.dirname, '..', 'policy.txt')) }"#,
     );
@@ -7044,4 +7051,85 @@ fn parent_glob_distinguishes_a_linked_member_from_a_linked_ancestor() {
     std::os::unix::fs::symlink(target.join("lib"), shared.join("lib")).unwrap();
     let out = validate();
     assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+}
+
+#[test]
+fn each_read_package_hook_gets_its_own_pnpm_context() {
+    let repo = Repo::new();
+    let local = r#"exports.hooks={
+      readPackage(pkg,c) {
+        if (c.globalCache) throw Error('leaked global state')
+        if (c.localCache) pkg.description='reused'
+        c.localCache=true
+        return pkg
+      },
+      afterAllResolved(lock,c) {
+        if (c.localCache || c.globalCache) throw Error('leaked readPackage state')
+        return lock
+      }}"#;
+    repo.write(".npmrc", "global-pnpmfile=global.cjs\n");
+    repo.write(".pnpmfile.cjs", local);
+    record_hook_checksum(&repo, &sha256_hook(local));
+    for (version, shared) in [("10.34.9", true), ("12.16.0", false)] {
+        repo.write(
+            "package.json",
+            &json!({"private":true,"packageManager":format!("pnpm@{version}")}).to_string(),
+        );
+        repo.write("global.cjs", &format!("let calls=0;exports.hooks={{readPackage(pkg,c){{if(Boolean(c.globalCache)!==(++calls>1 && {shared})) throw Error('unexpected cache lifetime');c.globalCache=true;return pkg}}}}"));
+        repo.commit("declare hook context lifetime");
+        let out = repo.cmd(CLI, &["repair", "HEAD"]);
+        assert!(out.status.success(), "{version}: {}", report(&out));
+    }
+}
+
+#[test]
+fn typed_helpers_execute_in_the_revision_and_config_spread_preserves_known_options() {
+    let repo = Repo::new();
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\npnpmfile: .pnpmfile.mjs\n",
+    );
+    let source =
+        "import {configure} from './policy.mts'; export const hooks={updateConfig:configure}";
+    repo.write(".pnpmfile.mjs", source);
+    record_hook_checksum(&repo, &sha256_hook(source));
+    let helper = r#"interface Options {dir:string}
+      export const configure = (config:Options) => ({...config,
+        lockfileDir: process.versions.node && process.arch ? config.dir : 'invalid'})"#;
+    repo.write("policy.mts", helper);
+    repo.commit("declare typed configuration hook");
+    repo.write("policy.mts", "throw Error('working tree helper')");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    let has_node = Command::new("node")
+        .args(["-p", "typeof require('node:module').stripTypeScriptTypes"])
+        .output()
+        .is_ok_and(|p| p.stdout.starts_with(b"function"));
+    if !has_node {
+        assert!(
+            !out.status.success() && report(&out).contains("Node"),
+            "{}",
+            report(&out)
+        );
+        return;
+    }
+    assert!(out.status.success(), "{}", report(&out));
+    for unsafe_body in [
+        "const keys=Object.keys(config); return {...config, observed:keys.length}",
+        "return {...config, observed:Object.keys(config).length}",
+        "const copy={...config}; return {...copy, observed:copy.unavailableOption}",
+    ] {
+        repo.write(
+            "policy.mts",
+            &format!("export function configure(config:object){{{unsafe_body}}}"),
+        );
+        repo.commit("inspect incomplete install options");
+        let out = repo.cmd(CLI, &["repair", "HEAD"]);
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && report(&out).contains("full pnpm installation context"),
+            "{}",
+            report(&out)
+        );
+    }
 }

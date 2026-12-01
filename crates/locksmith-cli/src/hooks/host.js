@@ -1,11 +1,36 @@
 // Bootstrap one pnpmfile module graph per workspace revision.
 (async function (files, cwd, platform, version, many, hasGlobal, pathModule) {
   const [major, minor] = (version ?? '').split('.').map(Number)
-  const path = Object.freeze({
+  const windows = platform === 'win32'
+  const path = {
     ...pathModule,
+    sep: pathModule.sep,
+    delimiter: pathModule.delimiter,
+    join(...parts) {
+      const nonempty = parts.filter(part => {
+        if (typeof part !== 'string') throw TypeError('path.join expects strings')
+        return part.length
+      })
+      let joined = nonempty.join(pathModule.sep)
+      // Only an explicit UNC prefix in the first argument denotes a share.
+      if (windows && !/^[\\/]{2}[^\\/]/.test(nonempty[0] ?? '')) joined = joined.replace(/^[\\/]{2,}/, '\\')
+      return pathModule.normalize(joined)
+    },
     resolve: (...parts) => pathModule.resolve(cwd, ...parts),
     relative: (from, to) => pathModule.relative(pathModule.resolve(cwd, from), pathModule.resolve(cwd, to)),
-  })
+  }
+  // LLRT implements path operations for the host platform. Separators for
+  // either dialect are platform independent (e.g. converting Rush links).
+  const foreign = {sep: windows ? '/' : '\\', delimiter: windows ? ':' : ';'}
+  for (const key of Object.keys(path)) {
+    if (typeof path[key] === 'function') foreign[key] = () => {
+      throw Error('Cross-platform path.' + key + ' requires the native Node loader')
+    }
+  }
+  path.posix = foreign.posix = windows ? foreign : path
+  path.win32 = foreign.win32 = windows ? path : foreign
+  Object.freeze(foreign)
+  Object.freeze(path)
   globalThis.__hookPath = path
   const fs = Object.freeze({
     readFileSync(file, options) {
@@ -39,7 +64,13 @@
     },
     ownKeys() { throw Error('pnpmfile requires the full environment') }
   })
-  globalThis.process = {platform, cwd: () => cwd, env}
+  let nodeRuntime
+  const runtime = () => nodeRuntime ??= __nodeRuntime()
+  globalThis.process = {platform, cwd: () => cwd, env,
+    get arch() { return runtime()[0] },
+    versions: {get node() { return runtime()[1] }},
+  }
+  const functionSource = Function.prototype.call.bind(Function.prototype.toString)
   const cache = new Map()
   const formats = new Map()
   const compileCjs = source => new Function('module', 'exports', 'require', '__filename', '__dirname',
@@ -63,9 +94,9 @@
     return info
   }
   function kind(file) {
-    if (file.endsWith('.js')) return jsFormat(file).kind
-    if (file.endsWith('.mjs')) return 'module'
-    if (file.endsWith('.cjs')) return 'commonjs'
+    if (file.endsWith('.js') || file.endsWith('.ts')) return jsFormat(file).kind
+    if (file.endsWith('.mjs') || file.endsWith('.mts')) return 'module'
+    if (file.endsWith('.cjs') || file.endsWith('.cts')) return 'commonjs'
     if (file.endsWith('.json')) return 'json'
   }
   globalThis.__hookModuleSource = file => {
@@ -80,6 +111,8 @@
   let unsupportedRequire
   function load(file) {
     if (file === 'node:path') return path
+    if (file === 'node:path/posix') return path.posix
+    if (file === 'node:path/win32') return path.win32
     if (file === 'node:fs') return fs
     if (cache.has(file)) return cache.get(file).exports
     const format = kind(file)
@@ -125,17 +158,9 @@
         throw Error(file + ': ' + phase + ' must be a function')
       }
     }
-    hooks.push({file, exported})
+    hooks.push({file, exported, readContext: {log}, afterContext: {log}})
   }
   const groupNames = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
-  const context = new Proxy({log}, {
-    get(target, key) {
-      if (typeof key === 'string' && !Object.hasOwn(target, key)) {
-        throw Error('pnpmfile requires context.' + key + ' from its package manager')
-      }
-      return target[key]
-    }
-  })
   const phases = name => hooks.filter(h => h.exported[name])
   const object = (value, label) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(label + ' must return an object')
@@ -148,7 +173,7 @@
   }
   // pnpm passes its complete install options. An unknown option could be a
   // pnpm default, so a hook that branches on it needs the native context.
-  function installOptions(values, phase, writable) {
+  function installOptions(values, phase, writable, copyOnce = false) {
     function requireKnown(key) {
       if (typeof key === 'string' && key !== 'then' && !(key in values)) {
         throw Error(phase + ' requires pnpm installation input ' + key)
@@ -157,7 +182,11 @@
     return new Proxy(values, {
       get(target, key) { requireKnown(key); return Reflect.get(target, key) },
       has(target, key) { requireKnown(key); return Reflect.has(target, key) },
-      ownKeys() { throw Error(phase + ' requires the full pnpm installation context') },
+      ownKeys(target) {
+        if (!copyOnce) throw Error(phase + ' requires the full pnpm installation context')
+        copyOnce = false
+        return Reflect.ownKeys(target)
+      },
       getOwnPropertyDescriptor(target, key) { requireKnown(key); return Reflect.getOwnPropertyDescriptor(target, key) },
       set(target, key, value) {
         if (!writable) throw Error(phase + ' mutated pnpm installation inputs')
@@ -178,7 +207,7 @@
   async function readPackage(pkg) {
     for (const h of readers) {
       for (const name of groupNames) pkg[name] ??= {}
-      pkg = object(await invoke(h, 'readPackage', pkg, context), 'readPackage')
+      pkg = object(await invoke(h, 'readPackage', pkg, major >= 12 ? {log} : h.readContext), 'readPackage')
       for (const name of groupNames) if (pkg[name] != null) object(pkg[name], 'readPackage ' + name)
     }
     return pkg
@@ -196,9 +225,12 @@
       if (chain.length && !major) throw Error('updateConfig requires the project pnpm version')
       if (major === 9 || major === 10 && minor < 8) return config
       if (!many && hasGlobal) chain = chain.filter(h => h !== hooks[0])
+      // pnpm 12 supplies its install command environment to the first hook.
+      // Subsequent hooks see the settings returned by the preceding one.
+      if (major === 12) config.extraEnv = minor >= 8 ? {npm_command: 'install'} : {}
       for (const h of chain) {
         const values = {...config, dir: cwd, lockfileDir: cwd}
-        const options = installOptions(values, 'updateConfig', true)
+        const options = installOptions(values, 'updateConfig', true, __copiesConfig(functionSource(h.exported.updateConfig)))
         const updated = object(await invoke(h, 'updateConfig', options), 'updateConfig')
         config = updated === options ? values : updated
         if (config.dir !== cwd || config.lockfileDir !== cwd) throw Error('updateConfig changed the workspace directory')
@@ -228,7 +260,7 @@
       // JSON object equality on the Rust side discards pnpm's override precedence.
       const overrides = JSON.stringify(lock.overrides)
       for (const h of phases('afterAllResolved')) {
-        lock = object(await invoke(h, 'afterAllResolved', lock, context), 'afterAllResolved')
+        lock = object(await invoke(h, 'afterAllResolved', lock, major >= 12 ? {log} : h.afterContext), 'afterAllResolved')
       }
       if (JSON.stringify(lock.overrides) !== overrides) throw Error('afterAllResolved changes lockfile overrides; the pre-hook resolution is required to reproduce it with pnpm')
       return lock

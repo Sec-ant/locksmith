@@ -262,3 +262,66 @@ fn exported_hooks<'a>(expr: &'a Expression<'a>) -> Option<HashMap<&'a str, &'a E
         _ => None,
     }
 }
+
+// A directly returned object may forward the input's unknown options without
+// observing them. Only its first spread can enumerate the projected config.
+pub(super) fn copies_config(source: String) -> bool {
+    if source.len() > MAX_SOURCE_BYTES {
+        return false;
+    }
+    let (words, operators) = parse_units(&source);
+    if words + operators > 192 {
+        return false;
+    }
+    let arena = Allocator::default();
+    let expr = |text| {
+        Parser::new(&arena, text, SourceType::mjs())
+            .with_options(ParseOptions {
+                preserve_parens: false,
+                ..Default::default()
+            })
+            .parse_expression()
+    };
+    let method = format!("({{{source}}})");
+    let callable = match expr(&source) {
+        Ok(f) => f,
+        Err(_) => match expr(&method) {
+            Ok(Expression::ObjectExpression(mut obj)) => match obj.properties.pop() {
+                Some(ObjectPropertyKind::ObjectProperty(p)) if p.method => p.unbox().value,
+                _ => return false,
+            },
+            _ => return false,
+        },
+    };
+    let (params, body, concise) = match &callable {
+        Expression::ArrowFunctionExpression(f) => (&f.params, Some(&*f.body), f.expression),
+        Expression::FunctionExpression(f) if !f.generator => (&f.params, f.body.as_deref(), false),
+        _ => return false,
+    };
+    let [param] = params.items.as_slice() else {
+        return false;
+    };
+    let Some(arg) = binding_name(&param.pattern) else {
+        return false;
+    };
+    let Some(body) = body else { return false };
+    if params.rest.is_some() {
+        return false;
+    }
+    let value = match body.statements.as_slice() {
+        [Statement::ExpressionStatement(e)] if concise => Some(&e.expression),
+        [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+        _ => None,
+    };
+    let Some(Expression::ObjectExpression(obj)) = value else {
+        return false;
+    };
+    let [ObjectPropertyKind::SpreadProperty(first), fields @ ..] = obj.properties.as_slice() else {
+        return false;
+    };
+    first.argument.is_specific_id(arg)
+        && fields.iter().all(|field| {
+            matches!(field, ObjectPropertyKind::ObjectProperty(p) if !p.method &&
+            property_name(p).is_some_and(|k| !matches!(k, "__proto__" | "then")))
+        })
+}

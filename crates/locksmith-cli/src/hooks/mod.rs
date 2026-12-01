@@ -1,6 +1,7 @@
 //! Execute project pnpmfiles against the files of the selected workspace revision.
 mod files;
 mod independence;
+mod node;
 mod parent;
 pub(crate) use parent::ParentInputs;
 
@@ -19,6 +20,7 @@ use rquickjs::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use sugar_path::SugarPath;
 
 use crate::{
     Result,
@@ -211,17 +213,38 @@ impl Hooks {
             let run = || -> rquickjs::Result<_> {
                 let cwd = files.cwd.to_string_lossy().into_owned();
                 let reader = files.clone();
+                let read_deadline = deadline.clone();
                 ctx.globals().set(
                     "__read",
                     Func::from(move |ctx: Ctx<'_>, name: String, module: bool| {
                         let text = if module {
-                            reader.source(&name)
+                            reader.source(&name).and_then(|source| {
+                                if matches!(
+                                    Path::new(&name).extension().and_then(|e| e.to_str()),
+                                    Some("ts" | "mts" | "cts")
+                                ) {
+                                    node::strip(&name, &source, read_deadline.get())
+                                } else {
+                                    Ok(source)
+                                }
+                            })
                         } else {
                             reader.read(&name)
                         };
                         text.map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
                     }),
                 )?;
+                let node_deadline = deadline.clone();
+                ctx.globals().set(
+                    "__nodeRuntime",
+                    Func::from(move |ctx: Ctx<'_>| {
+                        node::runtime(node_deadline.get())
+                            .map(|(arch, version)| vec![arch, version])
+                            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
+                    }),
+                )?;
+                ctx.globals()
+                    .set("__copiesConfig", Func::from(independence::copies_config))?;
                 let stat = files.clone();
                 ctx.globals().set(
                     "__exists",
@@ -255,6 +278,14 @@ impl Hooks {
                         .eval()?;
                 finish::<()>(&ctx, &evaluated, deadline.get())?;
                 let path: Object = path_module.get("default")?;
+                // Keep unmatched parent components in a relative path, as Node
+                // does for injected workspace dependencies outside an importer.
+                path.set(
+                    "normalize",
+                    Func::from(|path: String| {
+                        path.as_str().normalize().to_string_lossy().into_owned()
+                    }),
+                )?;
                 let bootstrap: Function = ctx.eval(include_str!("host.js"))?;
                 let platform = match std::env::consts::OS {
                     "macos" => "darwin",
