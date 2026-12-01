@@ -7174,6 +7174,38 @@ fn typed_helpers_execute_in_the_revision_and_config_spread_preserves_known_optio
 }
 
 #[test]
+fn hook_environment_preserves_inherited_properties_and_detects_shadowing() {
+    let repo = Repo::new();
+    let hook = r#"exports.hooks = {updateConfig(config) {
+      if (process.env.toString() !== '[object Object]' || !('toString' in process.env) ||
+          process.env.hasOwnProperty('toString') || !process.env.hasOwnProperty('CI')) {
+        throw Error('unexpected environment properties')
+      }
+      return config
+    }}"#;
+    repo.write(".pnpmfile.cjs", hook);
+    record_hook_checksum(&repo, &sha256_hook(hook));
+    repo.commit("declare configuration hook");
+    let mut command = Command::new(CLI);
+    command
+        .current_dir(repo.0.path())
+        .args(["repair", "HEAD"])
+        .env("CI", "1")
+        .env_remove("hasOwnProperty")
+        .env_remove("toString");
+    let valid = command.output().unwrap();
+    assert!(valid.status.success(), "{}", report(&valid));
+    let shadowed = command.env("toString", "shadowed").output().unwrap();
+    assert!(
+        !shadowed.status.success()
+            && shadowed.stdout.is_empty()
+            && report(&shadowed).contains("external environment variable toString"),
+        "{}",
+        report(&shadowed)
+    );
+}
+
+#[test]
 fn caught_environment_access_cannot_supply_hook_configuration() {
     let repo = Repo::new();
     for (read, reason) in [

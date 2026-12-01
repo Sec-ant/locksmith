@@ -52,26 +52,23 @@
     unsupportedInput ??= Error(message)
     throw unsupportedInput
   }
-  function readEnv(key) {
+  function externalEnv(target, key) {
+    if (typeof key !== 'string' || Object.hasOwn(target, key)) return
     try { return __env(key) }
     catch (error) { unavailable(error.message) }
   }
   // Replays expose the resolution directory and platform, consistently across revisions.
   const env = new Proxy({INIT_CWD: cwd, PWD: cwd}, {
-    get(target, key) {
-      if (typeof key === 'string' && !Object.hasOwn(target, key)) {
-        return readEnv(key) ?? undefined
-      }
-      return target[key]
+    get(target, key, receiver) {
+      return externalEnv(target, key) ?? Reflect.get(target, key, receiver)
     },
     has(target, key) {
-      return Object.hasOwn(target, key) || typeof key === 'string' && readEnv(key) != null
+      return externalEnv(target, key) != null || Reflect.has(target, key)
     },
     getOwnPropertyDescriptor(target, key) {
-      const descriptor = Reflect.getOwnPropertyDescriptor(target, key)
-      if (descriptor || typeof key !== 'string') return descriptor
-      const value = readEnv(key)
+      const value = externalEnv(target, key)
       if (value != null) return {value, enumerable: true, configurable: true, writable: true}
+      return Reflect.getOwnPropertyDescriptor(target, key)
     },
     ownKeys() { unavailable('pnpmfile requires the full environment') }
   })
