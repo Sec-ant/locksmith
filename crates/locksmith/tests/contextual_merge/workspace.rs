@@ -1556,3 +1556,67 @@ fn failing_all_bootstraps_returns_target_branch_error() {
         );
     }
 }
+
+#[test]
+fn peer_instances_sharing_a_package_require_a_single_artifact() {
+    let first = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let second = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+    let url = "https://registry.example/tool.tgz";
+    let key = format!("tool@{url}");
+    let empty = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+    let base = Lockfile::parse(&empty.to_string()).unwrap();
+    let branch = |id: &str, version: &str, digest: &str| {
+        let mut doc = empty.clone();
+        doc["catalogs"] = json!({"default":{"tool":{"specifier":url,"version":"1.0.0"}}});
+        doc["importers"][id]["dependencies"] = json!({"tool":{"specifier":"catalog:","version":format!("{url}(host@{version})")},"host":{"specifier":version,"version":version}});
+        doc["packages"] = json!({&key:{"version":"1.0.0","resolution":{"tarball":url,"integrity":digest},"peerDependencies":{"host":"*"}},format!("host@{version}"):{"resolution":{}}});
+        doc["snapshots"] = json!({format!("{key}(host@{version})"):{"dependencies":{"host":version}},format!("host@{version}"):{}});
+        if digest == second {
+            doc["snapshots"][format!("{key}(host@{version})")]["dependencies"]["extra"] =
+                json!("1.0.0");
+            doc["packages"]["extra@1.0.0"] = json!({"resolution":{}});
+            doc["snapshots"]["extra@1.0.0"] = json!({});
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let manifests = BTreeMap::from([
+        (".".into(), json!({})),
+        (
+            "a".into(),
+            json!({"dependencies":{"tool":"catalog:","host":"1.0.0"}}),
+        ),
+        (
+            "b".into(),
+            json!({"dependencies":{"tool":"catalog:","host":"2.0.0"}}),
+        ),
+    ]);
+    let config = cfg(&json!({"catalog":{"tool":url}}));
+    let ours = branch("a", "1.0.0", first);
+    for target in [MergeTarget::Ours, MergeTarget::Theirs] {
+        let ctx = MergeContext {
+            target,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        for (digest, agrees) in [(first, true), (second, false)] {
+            let result = merge(&base, &ours, &branch("b", "2.0.0", digest), Some(&ctx));
+            if agrees {
+                let lock = result.unwrap();
+                for version in ["1.0.0", "2.0.0"] {
+                    assert_eq!(
+                        lock.project().unwrap()["snapshots"][format!("{key}(host@{version})")]["dependencies"]
+                            ["host"],
+                        version
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(result,Err(LockfileError::ResolutionRequired{path,..}) if path == ["packages",&key,"resolution"])
+                );
+            }
+        }
+    }
+}

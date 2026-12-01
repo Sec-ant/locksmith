@@ -132,6 +132,9 @@ impl RepairInput {
         locks: [&Lockfile; 3],
         context: &MergeContext<'_>,
     ) -> Result<Self, LockfileError> {
+        if !can_witness_parents(context.configuration) {
+            return Self::parse(text);
+        }
         let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
         Self::parse_with_snapshot_reference(text, &witness)
     }
@@ -222,19 +225,11 @@ impl RepairInput {
         context: &RepairContext<'_>,
         effective_manifests: bool,
     ) -> Result<Lockfile, LockfileError> {
-        // A digest-only effective context can repair the current lock, but cannot
-        // establish where either revision resolved a pnpmfile's relative imports.
-        let resolution = &context.configuration.resolution;
         let context = &RepairContext {
-            parents: if resolution
-                .pnpmfile_checksum
-                .as_ref()
-                .is_some_and(Value::is_string)
-                && !resolution.parameters.contains_key("pnpmfile")
-            {
-                &[]
-            } else {
+            parents: if can_witness_parents(context.configuration) {
                 context.parents
+            } else {
+                &[]
             },
             ..*context
         };
@@ -344,6 +339,18 @@ impl RepairInput {
     }
 }
 
+// pnpm excludes global hook contents from its checksum. A local digest
+// without a path cannot attest to the location of relative imports either.
+fn can_witness_parents(config: &WorkspaceConfig) -> bool {
+    let resolution = &config.resolution;
+    !resolution.parameters.contains_key("globalPnpmfile")
+        && (resolution.parameters.contains_key("pnpmfile")
+            || !resolution
+                .pnpmfile_checksum
+                .as_ref()
+                .is_some_and(Value::is_string))
+}
+
 fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -382,16 +389,7 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
         if deferred.is_empty() {
             break;
         }
-        let resolved = evidence.resolved(doc, &mut donor).map_err(|err| {
-            if matches!(err, LockfileError::ResolutionRequired { .. }) {
-                deferred
-                    .iter()
-                    .find_map(|(section, key)| evidence.missing_publication(section, key))
-                    .unwrap_or(err)
-            } else {
-                err
-            }
-        })?;
+        let resolved = evidence.resolved(doc, &mut donor)?;
         for (section, key) in deferred {
             let record = resolved[section].get(&key).ok_or_else(|| {
                 missing(

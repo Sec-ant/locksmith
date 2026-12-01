@@ -988,3 +988,54 @@ fn an_exact_tarball_edge_needs_both_the_declaration_and_installed_artifact() {
     result["snapshots"]["parent@1.0.0"] = json!({});
     assert!(verify(&result, &installed).is_err());
 }
+
+#[test]
+fn an_unbound_optional_peer_needs_no_installed_snapshot() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":"policy.cjs"})).unwrap();
+    let digest = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let empty = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}").unwrap();
+
+    let mut raw = json!({"name":"tool","version":"1.0.0","dist":{"integrity":digest,"tarball":"https://example.org/tool/-/tool-1.0.0.tgz"},
+        "peerDependencies":{"host":"*"}});
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"tool":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"tool@1.0.0":{"resolution":{"integrity":digest},"peerDependencies":{"host":"*"}}},"snapshots":{"tool@1.0.0":{}}});
+    for optional in [false, true] {
+        if optional {
+            raw["peerDependenciesMeta"] = json!({"host":{"optional":true}});
+            doc["packages"]["tool@1.0.0"]["peerDependenciesMeta"] =
+                raw["peerDependenciesMeta"].clone();
+        }
+        let mut registry = RegistryMetadata::for_pnpmfile();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "tool".into(),
+                    version: "1.0.0".into(),
+                },
+                raw.clone(),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let result = Lockfile::parse(&doc.to_string()).unwrap();
+        assert_eq!(
+            config
+                .verify_converged_publications(&result, &result, &empty, Some(&registry))
+                .is_ok(),
+            optional
+        );
+        if !optional {
+            continue;
+        }
+        let unbound = Lockfile::parse(&doc.to_string()).unwrap();
+        doc["snapshots"]["tool@1.0.0"]["optionalDependencies"] = json!({"host":"1.0.0"});
+        let bound = Lockfile::parse(&doc.to_string()).unwrap();
+        for (result, installed) in [(&bound, &unbound), (&unbound, &bound)] {
+            assert!(
+                config
+                    .verify_converged_publications(result, result, installed, Some(&registry))
+                    .is_err()
+            );
+        }
+    }
+}

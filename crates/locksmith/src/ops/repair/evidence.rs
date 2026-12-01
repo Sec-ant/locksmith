@@ -128,27 +128,17 @@ impl<'a> Evidence<'a> {
                 key,
             );
         }
-        if !local_candidate && let Some(error) = self.missing_publication(section, key) {
+        if !local_candidate
+            && let Some(error) = resolve::published::missing_locked(
+                &[section, key],
+                key,
+                self.context.configuration,
+                self.context.registry,
+            )
+        {
             return Err(error);
         }
         Ok(None)
-    }
-
-    pub(super) fn missing_publication(&self, section: &str, key: &str) -> Option<LockfileError> {
-        if self
-            .context
-            .registry
-            .is_some_and(|r| r.releases.contains_key(pin::package_key(key)))
-        {
-            return None;
-        }
-        Some(resolve::published::need_publication(
-            &[section, key],
-            Some(crate::RegistryRequest::manifest(key)?),
-            self.context.configuration,
-            self.context.registry,
-            "missing locked release".into(),
-        ))
     }
 }
 

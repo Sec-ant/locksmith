@@ -5581,36 +5581,66 @@ fn git_repair_uses_an_explicit_parent_with_a_verified_identity_hook() {
     }
 
     // A merge can have distinct Git parents with identical hook and lock inputs.
-    let tree = repo.git(&["rev-parse", "HEAD^^{tree}"]);
-    let sibling = repo.git(&[
-        "commit-tree",
-        tree.trim(),
-        "-p",
-        external.trim(),
-        "-m",
-        "second parent",
-    ]);
-    lock["importers"]["."] = json!({});
-    repo.write("pnpm-lock.yaml", &lock.to_string());
-    repo.git(&["add", "pnpm-lock.yaml"]);
-    let damaged = repo.git(&["write-tree"]);
-    let merge = repo.git(&[
-        "commit-tree",
-        damaged.trim(),
-        "-p",
-        "HEAD^",
-        "-p",
-        sibling.trim(),
-        "-m",
-        "lost importer pin",
-    ]);
     let empty = json!({"lockfileVersion":"9.0","pnpmfileChecksum":checksum,"importers":{".":{}}});
-    repo.write("context.json", &json!({"manifests":{".":manifest},"configuration":digest,
+    let mut explicit = json!({"manifests":{".":manifest},"configuration":digest,
         "parents":[{"yaml":parent,"configuration":digest},
-            {"yaml":empty.to_string(),"configuration":{"pnpmfileChecksum":{".pnpmfile.cjs":hook}}}]}).to_string());
-    let out = repo.cmd(CLI, &["repair", merge.trim(), "--context", "context.json"]);
-    assert!(out.status.success(), "{}", report(&out));
-    assert_eq!(graph(&out.stdout)["snapshots"]["widget@1.0.0"], snapshot);
+            {"yaml":empty.to_string(),"configuration":{"pnpmfileChecksum":{".pnpmfile.cjs":hook}}}]});
+    for different in [false, true] {
+        repo.write("pnpm-lock.yaml", &parent);
+        if different {
+            repo.write(
+                "pnpm-workspace.yaml",
+                "packages: []\ncatalog: {unused: ^1}\n",
+            );
+        }
+        repo.git(&["add", "pnpm-lock.yaml", "pnpm-workspace.yaml"]);
+        let tree = repo.git(&["write-tree"]);
+        let sibling = repo.git(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            external.trim(),
+            "-m",
+            "second parent",
+        ]);
+        repo.git(&[
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "pnpm-workspace.yaml",
+        ]);
+        lock["importers"]["."] = json!({});
+        repo.write("pnpm-lock.yaml", &lock.to_string());
+        repo.git(&["add", "pnpm-lock.yaml"]);
+        let damaged = repo.git(&["write-tree"]);
+        let merge = repo.git(&[
+            "commit-tree",
+            damaged.trim(),
+            "-p",
+            "HEAD^",
+            "-p",
+            sibling.trim(),
+            "-m",
+            "lost importer pin",
+        ]);
+        repo.write("context.json", &explicit.to_string());
+        let out = repo.cmd(CLI, &["repair", merge.trim(), "--context", "context.json"]);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(graph(&out.stdout)["snapshots"]["widget@1.0.0"], snapshot);
+        if different {
+            explicit["parents"][0]["configuration"]["catalog"] = json!({"third":"^1"});
+            repo.write("context.json", &explicit.to_string());
+            let out = repo.cmd(CLI, &["repair", merge.trim(), "--context", "context.json"]);
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && report(&out).contains("different Git configurations"),
+                "{}",
+                report(&out)
+            );
+        }
+    }
 }
 
 #[test]

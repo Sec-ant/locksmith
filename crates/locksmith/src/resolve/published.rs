@@ -184,18 +184,7 @@ fn request(error: LockfileError, lookup: Option<RegistryRequest>) -> LockfileErr
 }
 
 fn lookup(name: &str, spec: &str, config: &WorkspaceConfig) -> Option<RegistryRequest> {
-    let spec = if let Some(catalog) = spec.strip_prefix("catalog:") {
-        config
-            .catalogs
-            .get(if catalog.is_empty() {
-                "default"
-            } else {
-                catalog
-            })?
-            .get(name)?
-    } else {
-        spec
-    };
+    let spec = config.catalog_specifier(name, spec)?;
     RegistryRequest::version(name, config.registry_specifier(spec))
 }
 
@@ -211,7 +200,27 @@ pub(crate) fn need_version(
     need_publication(path, lookup, config, registry, reason)
 }
 
-pub(crate) fn need_publication(
+// A missing instance identifies its release even when a different peer
+// binding or patch must be reconstructed from the original publication.
+pub(crate) fn missing_locked(
+    path: &[&str],
+    key: &str,
+    config: &WorkspaceConfig,
+    registry: Option<&RegistryMetadata>,
+) -> Option<LockfileError> {
+    if registry.is_some_and(|r| r.releases.contains_key(pin::package_key(key))) {
+        return None;
+    }
+    Some(need_publication(
+        path,
+        Some(RegistryRequest::manifest(key)?),
+        config,
+        registry,
+        "missing locked release".into(),
+    ))
+}
+
+fn need_publication(
     path: &[&str],
     lookup: Option<RegistryRequest>,
     config: &WorkspaceConfig,
@@ -574,8 +583,21 @@ pub(crate) fn records(
                     .filter(|(group, name, reference)| {
                         !schema::DEPENDENCY_GROUPS.contains(group)
                             || declared.get(*name).is_some_and(|(_, spec)| {
-                                record[*group][*name]["specifier"] == spec.as_ref()
-                                    || accepts_pin(name, spec, reference, metadata, Some(config))
+                                let recorded = record[*group][*name]["specifier"].as_str();
+                                recorded == Some(spec.as_ref())
+                                    || config.catalog_specifier(name, spec).is_some_and(|range| {
+                                        pin::retains_declared_release(
+                                            name, spec, range, reference, recorded, config,
+                                        )
+                                    })
+                                    || spec.starts_with("catalog:")
+                                        && accepts_pin(
+                                            name,
+                                            spec,
+                                            reference,
+                                            metadata,
+                                            Some(config),
+                                        )
                             })
                     }),
                 );
@@ -1024,17 +1046,20 @@ fn verify_hook_edges(
         return Err(unresolved());
     }
     let release = pin::package_key(key);
-    let mut external_peers = declarations.external_peers().peekable();
-    if external_peers.peek().is_some() {
-        let witness = installed["snapshots"].get(key).ok_or_else(unresolved)?;
-        if installed["packages"][release]["resolution"] != doc["packages"][release]["resolution"] {
-            return Err(unresolved());
-        }
-        for (name, _) in external_peers {
-            for group in ["dependencies", "optionalDependencies"] {
-                if doc["snapshots"][key][group].get(name) != witness[group].get(name) {
-                    return Err(unresolved());
-                }
+    let witness = &installed["snapshots"][key];
+    for (name, (_, optional)) in declarations.external_peers() {
+        for group in ["dependencies", "optionalDependencies"] {
+            let binding = doc["snapshots"][key][group].get(name);
+            let installed_binding = witness[group].get(name);
+            if *optional && binding.is_none() && installed_binding.is_none() {
+                continue;
+            }
+            if witness.is_null()
+                || binding != installed_binding
+                || installed["packages"][release]["resolution"]
+                    != doc["packages"][release]["resolution"]
+            {
+                return Err(unresolved());
             }
         }
     }

@@ -764,6 +764,17 @@ impl SnapshotRepair<'_, '_> {
             return Ok(());
         }
         let selected = selected.ok_or_else(|| {
+            if sources.repair
+                && !needs_override
+                && let Some(error) = super::published::missing_locked(
+                    &["snapshots", key, name],
+                    &old_key,
+                    sources.configuration,
+                    sources.registry,
+                )
+            {
+                return error;
+            }
             super::published::need_version(
                 &["snapshots", key, name],
                 actual_name,

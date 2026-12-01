@@ -177,11 +177,9 @@ impl EffectiveWorkspace {
         let independent: Vec<_> = self
             .parents
             .iter()
-            .enumerate()
-            .filter(|(_, p)| hook_is_independent(&self.config, &p.lock))
-            .map(|(i, p)| (i, (&p.lock, &p.config)))
+            .map(|p| hook_is_independent(&self.config, &p.lock).then_some((&p.lock, &p.config)))
             .collect();
-        let parent_refs: Vec<_> = independent.iter().map(|&(_, parent)| parent).collect();
+        let parent_refs: Vec<_> = independent.iter().flatten().copied().collect();
         let context = RepairContext {
             manifests: &self.manifests,
             configuration: &self.config,
@@ -227,7 +225,7 @@ impl EffectiveWorkspace {
                 let local = if from_git.is_empty() {
                     Err(unresolved)
                 } else {
-                    selected = select_parents(&self.parents, &independent, &from_git);
+                    selected = select_parents(&self.parents, &independent, &from_git)?;
                     with_parents.parents = &selected;
                     input.apply_effective(&with_parents)
                 };
@@ -298,33 +296,49 @@ type ParentRef<'a> = (&'a Lockfile, &'a WorkspaceConfig);
 
 fn select_parents<'a>(
     explicit: &[ParentEvidence],
-    independent: &[(usize, ParentRef<'a>)],
+    independent: &[Option<ParentRef<'a>>],
     from_git: &'a [ParentEvidence],
-) -> Vec<ParentRef<'a>> {
+) -> Result<Vec<ParentRef<'a>>> {
     if explicit.is_empty() {
-        return from_git.iter().map(|p| (&p.lock, &p.config)).collect();
+        return Ok(from_git.iter().map(|p| (&p.lock, &p.config)).collect());
     }
-    let mut matched = vec![Vec::new(); explicit.len()];
-    for git in from_git {
-        if let Some(i) = explicit.iter().position(|p| {
-            p.lock.project() == git.lock.project()
-                && p.lock.environment() == git.lock.environment()
-                && hook_inputs_match(&p.config, &git.config)
-        }) && !matched[i]
-            .iter()
-            .any(|&(_, cfg)| &git.config == cfg && git.config.matches_hook_extensions(cfg))
+    let mut selected = Vec::new();
+    for (i, parent) in explicit.iter().enumerate() {
+        let mut matches = from_git.iter().filter(|git| {
+            git.lock.project() == parent.lock.project()
+                && git.lock.environment() == parent.lock.environment()
+                && hook_inputs_match(&parent.config, &git.config)
+        });
+        let Some(first) = matches.next() else {
+            selected.extend(independent[i]);
+            continue;
+        };
+        let chosen = if matches
+            .clone()
+            .all(|p| p.config == first.config && first.config.matches_hook_extensions(&p.config))
         {
-            matched[i].push((&git.lock, &git.config));
-        }
+            first
+        } else {
+            let mut exact = std::iter::once(first)
+                .chain(matches)
+                .filter(|p| parent.matches_configuration(p));
+            let error = || {
+                format!(
+                    "explicit parent {} matches different Git configurations",
+                    i + 1
+                )
+            };
+            let chosen = exact.next().ok_or_else(error)?;
+            if !exact.all(|p| {
+                p.config == chosen.config && chosen.config.matches_hook_extensions(&p.config)
+            }) {
+                return Err(error().into());
+            }
+            chosen
+        };
+        selected.push((&chosen.lock, &chosen.config));
     }
-    // A verified identity hook needs no parent tree, but a digest-only
-    // parent configuration can still need its paths from Git.
-    for &(i, parent) in independent {
-        if matched[i].is_empty() {
-            matched[i].push(parent);
-        }
-    }
-    matched.into_iter().flatten().collect()
+    Ok(selected)
 }
 
 impl GitSource {
@@ -480,6 +494,22 @@ fn hook_checksum_matches(config: &WorkspaceConfig, revision: &WorkspaceConfig) -
 struct ParentEvidence {
     lock: Lockfile,
     config: WorkspaceConfig,
+}
+
+impl ParentEvidence {
+    // Hook identity was already verified. Compare the caller's other effective
+    // settings while allowing Git to supply source text and an omitted path.
+    fn matches_configuration(&self, git: &Self) -> bool {
+        let mut actual = git.config.clone();
+        actual
+            .resolution
+            .pnpmfile_checksum
+            .clone_from(&self.config.resolution.pnpmfile_checksum);
+        if !self.config.resolution.parameters.contains_key("pnpmfile") {
+            actual.resolution.parameters.remove("pnpmfile");
+        }
+        actual == self.config && actual.matches_hook_extensions(&self.config)
+    }
 }
 
 struct RecoveredMerge {

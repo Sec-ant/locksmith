@@ -127,11 +127,23 @@ pub(super) fn assemble(
                 (side, Cow::Owned(body.clone()))
             } else {
                 selected.ok_or_else(|| {
+                    let path = ["snapshots", &key];
+                    if sources.repair {
+                        return super::published::missing_locked(
+                            &path,
+                            &key,
+                            sources.configuration,
+                            sources.registry,
+                        )
+                        .unwrap_or_else(|| {
+                            missing(&path, "no compatible instance in the supplied graphs")
+                        });
+                    }
                     if key == package_key
                         && let Some((name, version)) = package_key.rsplit_once('@')
                     {
                         return super::published::need_version(
-                            &["snapshots", &key],
+                            &path,
                             name,
                             version,
                             sources.configuration,
@@ -203,7 +215,15 @@ pub(super) fn assemble(
                 }
             }
             output["snapshots"][&key] = body;
-            output["packages"][package_key] = package;
+            // All peer instances of a release share one package record.
+            let entry = &mut output["packages"][package_key];
+            if !entry.is_null() && entry.get("resolution") != package.get("resolution") {
+                return Err(missing(
+                    &["packages", package_key, "resolution"],
+                    "selected snapshots refer to different package artifacts",
+                ));
+            }
+            *entry = package;
         }
         if new_peers.required.is_empty()
             && new_peers.affected.is_empty()

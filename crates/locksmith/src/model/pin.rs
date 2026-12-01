@@ -126,6 +126,24 @@ impl WorkspaceConfig {
         }
     }
 
+    pub(crate) fn catalog_specifier<'a>(
+        &'a self,
+        name: &str,
+        specifier: &'a str,
+    ) -> Option<&'a str> {
+        let Some(catalog) = specifier.strip_prefix("catalog:") else {
+            return Some(specifier);
+        };
+        self.catalogs
+            .get(if catalog.is_empty() {
+                "default"
+            } else {
+                catalog
+            })?
+            .get(name)
+            .map(String::as_str)
+    }
+
     pub(crate) fn registry_request<'a>(
         &self,
         name: &'a str,
@@ -148,6 +166,36 @@ pub(crate) fn selector(value: &str) -> (&str, Option<&str>) {
         .skip(1)
         .find(|(_, c)| *c == '@')
         .map_or((value, None), |(i, _)| (&value[..i], Some(&value[i + 1..])))
+}
+
+// A recorded tag witnesses its own selection. A retained wildcard also
+// accepts a locked prerelease that would not be selected by a new range lookup.
+pub(crate) fn retains_declared_release(
+    name: &str,
+    specifier: &str,
+    range: &str,
+    reference: &str,
+    recorded: Option<&str>,
+    config: &WorkspaceConfig,
+) -> bool {
+    let same = recorded == Some(specifier);
+    if reference.starts_with("link:") {
+        return same;
+    }
+    if same && recorded_tag_alias(name, specifier, reference) {
+        return true;
+    }
+    let range = pinned_specifier(range, reference, Some(config));
+    if range == "*"
+        && version_from_pin(name, name, package_key(reference))
+            .is_some_and(|v| v.parse::<node_semver::Version>().is_ok())
+    {
+        return true;
+    }
+    if range.starts_with("npm:") || range.parse::<node_semver::Range>().is_ok() {
+        return range_accepts(name, range, reference);
+    }
+    same
 }
 
 pub(crate) fn range_accepts(name: &str, specifier: &str, reference: &str) -> bool {

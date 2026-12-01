@@ -87,21 +87,17 @@ pub(super) fn repair<'a>(
             let catalog = spec
                 .strip_prefix("catalog:")
                 .map(|c| if c.is_empty() { "default" } else { c });
-            let range = if let Some(catalog) = catalog {
-                let range = context
+            let range = match catalog {
+                Some(catalog) => context
                     .configuration
-                    .catalogs
-                    .get(catalog)
-                    .and_then(|c| c.get(name))
+                    .catalog_specifier(name, &spec)
                     .ok_or_else(|| {
                         missing(
                             &["catalogs", catalog, name],
                             "final workspace has no declaration",
                         )
-                    })?;
-                range.as_str()
-            } else {
-                &spec
+                    })?,
+                None => &spec,
             };
             let prior = old[group].get(name).or_else(|| {
                 schema::DEPENDENCY_GROUPS
@@ -132,9 +128,14 @@ pub(super) fn repair<'a>(
                                 != Some(false)
                         });
                 }
-                let same_spec = prior.and_then(|d| d["specifier"].as_str()) == Some(spec.as_ref());
-                same_spec && pin::recorded_tag_alias(name, &spec, v)
-                    || fits(name, range, v, same_spec, doc, context.configuration)
+                pin::retains_declared_release(
+                    name,
+                    &spec,
+                    range,
+                    v,
+                    prior.and_then(|d| d["specifier"].as_str()),
+                    context.configuration,
+                )
             });
             if let Some(catalog) = catalog {
                 used_catalogs.insert((catalog.to_owned(), name.to_owned()));
@@ -150,7 +151,7 @@ pub(super) fn repair<'a>(
                 )?;
             }
             let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
-                let key = graph::snapshot_key(name, pin, graph::section(doc, "snapshots"));
+                let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
                 doc["packages"].get(pin::package_key(&key)).is_some()
                     && doc["snapshots"].get(&key).is_none()
                     && context.parents.iter().all(|(lock, _)| {
@@ -395,28 +396,4 @@ fn prune_catalogs(
 
 fn catalog_fits(spec: &str, entry: &Value) -> bool {
     catalog::entry_version(spec, entry).is_some()
-}
-
-fn fits(
-    name: &str,
-    range: &str,
-    version: &str,
-    same_spec: bool,
-    doc: &Value,
-    config: &crate::WorkspaceConfig,
-) -> bool {
-    if version.starts_with("link:") {
-        return same_spec;
-    }
-    let range = pin::pinned_specifier(range, version, Some(config));
-    if range == "*"
-        && pin::version_from_pin(name, name, pin::package_key(version))
-            .is_some_and(|release| release.parse::<node_semver::Version>().is_ok())
-    {
-        return true;
-    }
-    if range.starts_with("npm:") || range.parse::<node_semver::Range>().is_ok() {
-        return catalog::accepts_pin(name, range, version, doc, Some(config));
-    }
-    same_spec
 }
