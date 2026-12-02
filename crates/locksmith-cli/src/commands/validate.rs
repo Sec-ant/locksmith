@@ -44,15 +44,7 @@ pub fn run(
             Ok(())
         }
         Err(error) => {
-            let code = match error.downcast_ref::<LockfileError>() {
-                Some(
-                    LockfileError::Parse(_)
-                    | LockfileError::InvalidDocument(_)
-                    | LockfileError::InvalidGraph(_)
-                    | LockfileError::ManifestMismatch { .. },
-                ) => 1,
-                _ => 2,
-            };
+            let code = crate::error_status(error.as_ref(), true);
             let report = match error.downcast_ref::<LockfileError>() {
                 Some(LockfileError::InvalidGraph(issues)) => json!({
                     "ok": false,
