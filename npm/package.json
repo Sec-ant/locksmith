@@ -1,6 +1,6 @@
 {
   "name": "es-locksmith",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Merge, converge and repair pnpm lockfiles with Rust",
   "license": "MIT",
   "repository": {
