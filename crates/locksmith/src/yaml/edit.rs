@@ -320,6 +320,22 @@ fn edit_entry<'a>(
     out.push_str(&source[end..]);
 }
 
+fn flow_closing_brace(raw: &str) -> Option<usize> {
+    // In a parsed flow mapping, only a trailing comment can contain a later '}'.
+    let (before, _) = raw.rsplit_once('}')?;
+    if !before.contains('#') {
+        return Some(before.len());
+    }
+    let mut close = None;
+    for event in Parser::new_from_str(raw) {
+        let (event, span) = event.ok()?;
+        if event == Event::MappingEnd {
+            close = span.start.byte_offset();
+        }
+    }
+    close
+}
+
 // Flow mappings (including JSON lockfiles) retain each unchanged pair. The
 // parser locates quoted keys, so commas and colons in a key or value are data.
 fn edit_flow(
@@ -329,15 +345,7 @@ fn edit_flow(
     new: &Map<String, Value>,
 ) -> Option<()> {
     let Locations(keys) = serde_saphyr::from_str_with_options(raw, options(raw.len())).ok()?;
-    // The last mapping end closes the root. A later '}' in a comment is ordinary text.
-    let mut close = None;
-    for event in Parser::new_from_str(raw) {
-        let (event, span) = event.ok()?;
-        if event == Event::MappingEnd {
-            close = span.start.byte_offset();
-        }
-    }
-    let close = close?;
+    let close = flow_closing_brace(raw)?;
     let mut entries = Vec::new();
     for key in keys {
         let range = span_range(&key)?;
