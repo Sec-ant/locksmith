@@ -371,7 +371,7 @@ fn resolve(
             &tree,
             &format!("{prefix}{path}"),
             if hook {
-                crate::hooks::MAX_HOOK_BYTES
+                workspace::MAX_HOOK_BYTES
             } else {
                 usize::MAX
             },
@@ -384,8 +384,12 @@ fn resolve(
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
             let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
             let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts, ui)?;
-            let config =
-                project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc", false))?;
+            let config = super::bootstrap_configuration(
+                project.configuration()?,
+                &project.config,
+                lock.map(Into::into),
+                || read(".npmrc", false),
+            )?;
             Ok(((project, hooks), config))
         })?;
     let dependency_inputs = project_conflicts(&conflicts, prefix, &[&project])?;

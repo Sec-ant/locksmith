@@ -143,7 +143,12 @@ fn check(
     let hooks =
         crate::hooks::Hooks::working(&mut project, &canonical_root, workspace_root, max_depth, ui)?;
     hooks.prepare()?;
-    let config = project.bootstrap_configuration(Some((&lock).into()), || read(".npmrc"))?;
+    let config = super::bootstrap_configuration(
+        project.configuration()?,
+        &project.config,
+        Some((&lock).into()),
+        || read(".npmrc"),
+    )?;
     let patches = workspace::patches_with_depth(&config, max_depth, read)?;
     let mut directories = Members::directories_on_disk(&project, &canonical_root, max_depth)?;
     #[cfg(feature = "bench-profile")]

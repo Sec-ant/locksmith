@@ -63,9 +63,12 @@ pub fn run(
     let working_text = fs::read_to_string("pnpm-lock.yaml")?;
     let mut base_config = project.configuration()?;
     workspace::apply_manager_policy(&mut base_config);
-    let config = working.bootstrap_configuration(Some(working_text.as_str().into()), || {
-        working_file(".npmrc")
-    })?;
+    let config = super::bootstrap_configuration(
+        working.configuration()?,
+        &working.config,
+        Some(working_text.as_str().into()),
+        || working_file(".npmrc"),
+    )?;
     let upgrade = base_config.changes_pnpm_version(&config);
     for key in project
         .config

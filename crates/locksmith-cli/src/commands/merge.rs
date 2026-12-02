@@ -161,7 +161,7 @@ pub fn from_file<P: AsRef<Path>>(
             let version = lock.and_then(Lockfile::recorded_pnpm_version);
             let config =
                 locksmith::WorkspaceConfig::from_pnpm_context(&settings, Some(root), version)?;
-            let config = crate::workspace::bootstrap_configuration(
+            let config = super::bootstrap_configuration(
                 config,
                 &settings,
                 lock.map(Into::into),

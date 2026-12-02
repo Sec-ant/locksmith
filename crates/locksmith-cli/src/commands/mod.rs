@@ -22,6 +22,19 @@ mod merge;
 mod repair;
 mod validate;
 
+fn bootstrap_configuration(
+    mut config: locksmith::WorkspaceConfig,
+    raw: &serde_json::Value,
+    lock: Option<locksmith::MergeInput<'_>>,
+    read_rc: impl FnOnce() -> Result<Option<String>>,
+) -> Result<locksmith::WorkspaceConfig> {
+    crate::workspace::apply_manager_policy(&mut config);
+    config
+        .config_registries
+        .extend(crate::registry::bootstrap_registries(raw, lock, read_rc)?);
+    Ok(config)
+}
+
 pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
     match command {
         Command::Merge(args) => match args.into_mode().map_err(UsageError)? {
