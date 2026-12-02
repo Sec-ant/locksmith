@@ -205,7 +205,14 @@ fn edit_map<'a>(
     let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
         return false;
     };
-    if raw.trim_start().starts_with(FLOW_MAP_OPEN) {
+    let flow = raw.trim_start().starts_with(FLOW_MAP_OPEN)
+        || (raw.starts_with('%')
+            && serde_saphyr::from_str_with_options::<Spanned<IgnoredAny>>(raw, options(raw.len()))
+                .ok()
+                .and_then(|root| span_range(&root))
+                .and_then(|range| raw.get(range.start..))
+                .is_some_and(|root| root.starts_with(FLOW_MAP_OPEN)));
+    if flow {
         return edit_flow(out, raw, old, new).is_some();
     }
     let Some(entries) = blocks(raw, path.len()) else {

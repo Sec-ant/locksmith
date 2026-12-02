@@ -96,3 +96,38 @@ fn reads_both_lockfile_documents_with_inline_flow_mappings() {
 fn rejects_a_block_mapping_on_the_document_marker_line() {
     assert!(Lockfile::parse("--- lockfileVersion: '9.0'\nimporters: {}\n").is_err());
 }
+
+#[test]
+fn preserves_version_directives_and_rejects_unsupported_tag_scopes() {
+    let environment =
+        "lockfileVersion: '9.0'\nimporters: {'.': {packageManagerDependencies: {}}}\n";
+    let project = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
+    for env_directives in ["", "%YAML 1.2\n"] {
+        for project_directives in ["", "%YAML 1.2\n"] {
+            let text = format!(
+                "{env_directives}---\n{environment}...\n{project_directives}---\n{project}"
+            );
+            let lock = Lockfile::parse(&text).unwrap();
+            assert!(lock.environment().is_some());
+            assert!(lock.project().unwrap()["importers"]["app"].is_object());
+            assert_eq!(lock.to_yaml(Default::default()).unwrap(), text);
+        }
+    }
+    let tagged = format!("%YAML 1.2\n---\n{project}extra: !!str 42\n");
+    let base = Lockfile::parse(&tagged).unwrap();
+    assert_eq!(base.project().unwrap()["extra"], "42");
+    let ours = Lockfile::parse(&format!("{tagged}left: true\n")).unwrap();
+    let theirs = Lockfile::parse(&format!("{tagged}right: true\n")).unwrap();
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    let rendered = merged.to_yaml(Default::default()).unwrap();
+    let reparsed = Lockfile::parse(&rendered).unwrap();
+    assert_eq!(reparsed.project(), merged.project());
+    assert_eq!(reparsed.project().unwrap()["extra"], "42");
+    let tag = "%TAG !typed! tag:yaml.org,2002:\n---\n";
+    assert!(Lockfile::parse(&format!("{tag}{project}extra: !typed!str 42\n")).is_err());
+    let leaked = format!("{tag}{environment}...\n---\n{project}extra: !typed!str 42\n");
+    assert!(Lockfile::parse(&leaked).is_err());
+    assert!(Lockfile::parse(&format!("%YAML invalid\n---\n{project}")).is_err());
+    let unknown = format!("%YAML 1.2\n---\n{project}extra: !<tag:example.org,2026:rate> 42\n");
+    assert!(Lockfile::parse(&unknown).is_err());
+}
