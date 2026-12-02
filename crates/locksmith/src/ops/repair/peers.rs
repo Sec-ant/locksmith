@@ -4,28 +4,6 @@ use crate::{
     LockfileError, Value, model::error::missing, model::graph, model::pin, model::schema, peer,
     resolve::peer_names,
 };
-use std::collections::BTreeMap;
-
-fn scope(doc: &Value, id: &str, root_peers: bool) -> BTreeMap<String, String> {
-    let mut providers = BTreeMap::new();
-    for importer in (root_peers && id != ".")
-        .then_some(".")
-        .into_iter()
-        .chain([id])
-    {
-        for group in schema::DEPENDENCY_GROUPS {
-            for (name, dep) in graph::section(&doc["importers"][importer], group)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(pin) = dep["version"].as_str() {
-                    providers.insert(name.clone(), peer::root_provider(importer, pin));
-                }
-            }
-        }
-    }
-    providers
-}
 
 pub(super) fn affected(
     doc: &Value,
@@ -37,16 +15,16 @@ pub(super) fn affected(
         .configuration
         .resolution
         .workspace_root_peers;
+    let inherited_scope_unchanged =
+        !root_peers || doc["importers"]["."] == before["importers"]["."];
     let mut edits = Vec::new();
     let mut resolved = None;
     for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
-        if importer == &before["importers"][id]
-            && (!root_peers || doc["importers"]["."] == before["importers"]["."])
-        {
+        if inherited_scope_unchanged && importer == &before["importers"][id] {
             continue;
         }
-        let current = scope(doc, id, root_peers);
-        let old = scope(before, id, root_peers);
+        let current = peer::importer_providers(&doc["importers"], id, root_peers);
+        let old = peer::importer_providers(&before["importers"], id, root_peers);
         if current == old {
             continue;
         }
@@ -72,7 +50,7 @@ pub(super) fn affected(
                             "no witnessed peer instance",
                         )
                     })?;
-                let other = scope(donor, id, root_peers);
+                let other = peer::importer_providers(&donor["importers"], id, root_peers);
                 if pin::package_key(candidate) != pin::package_key(pin)
                     || names.iter().any(|p| other.get(p) != current.get(p))
                 {
