@@ -1,3 +1,17 @@
+## 0.5.2 (2026-12-02)
+
+### Features
+
+- Accept `str::parse` for `DocumentKind` and `MergeTarget` in the Rust API.
+
+### Fixes
+
+- Read lockfiles whose YAML document start markers share a line with the environment or project mapping.
+- Report malformed package metadata at its own key when validating a lockfile that also contains a package with the same base locator.
+- Speed up `repair` in workspaces where many projects inherit peer dependencies from the root.
+- Return the same exit status for text and JSON output from `locksmith validate --workspace` when the lockfile settings disagree with the workspace.
+- Read and repair lockfiles with an explicit `%YAML 1.2` version directive, including two-document locks. Lockfiles that declare document-local tag handles with `%TAG` remain unsupported.
+
 ## 0.5.1 (2026-12-02)
 
 ### Features
