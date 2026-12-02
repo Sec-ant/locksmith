@@ -1226,3 +1226,16 @@ fn self_workspace_link_records_dot_path() {
         "link:."
     );
 }
+
+#[test]
+fn validates_each_package_record_under_its_own_key() {
+    let lock = Lockfile::parse("lockfileVersion: '9.0'\npackages:\n  plugin@1.0.0: {resolution: {}}\n  plugin@1.0.0(host@1.0.0): null\n").unwrap();
+    let Err(LockfileError::InvalidGraph(issues)) = lock.validate(Default::default()) else {
+        panic!("expected an invalid package record");
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == ["packages", "plugin@1.0.0(host@1.0.0)", "resolution"])
+    );
+}
