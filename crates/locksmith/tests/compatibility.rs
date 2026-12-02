@@ -91,3 +91,8 @@ fn reads_both_lockfile_documents_with_inline_flow_mappings() {
     assert!(lock.project().unwrap()["importers"]["app"].is_object());
     assert_eq!(lock.to_yaml(Default::default()).unwrap(), text);
 }
+
+#[test]
+fn rejects_a_block_mapping_on_the_document_marker_line() {
+    assert!(Lockfile::parse("--- lockfileVersion: '9.0'\nimporters: {}\n").is_err());
+}
