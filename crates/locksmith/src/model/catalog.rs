@@ -142,7 +142,10 @@ pub(crate) fn tarball_references(
         .flat_map(|m| m.values())
     {
         for group in super::schema::DEPENDENCY_GROUPS {
-            for (name, edge) in super::schema::section(importer, group).into_iter().flatten() {
+            for (name, edge) in super::schema::section(importer, group)
+                .into_iter()
+                .flatten()
+            {
                 if let Some(catalog) = edge["specifier"]
                     .as_str()
                     .and_then(|s| s.strip_prefix("catalog:"))
