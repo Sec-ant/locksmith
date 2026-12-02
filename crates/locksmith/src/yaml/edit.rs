@@ -8,7 +8,7 @@ use serde::{
 use serde_json::Map;
 use serde_saphyr::{
     Spanned,
-    granit_parser::{Event, Parser},
+    granit_parser::{Scanner, StrInput, TokenType},
 };
 
 use super::format as yaml;
@@ -320,54 +320,64 @@ fn edit_entry<'a>(
     out.push_str(&source[end..]);
 }
 
-fn flow_closing_brace(raw: &str) -> Option<usize> {
-    // In a parsed flow mapping, only a trailing comment can contain a later '}'.
-    let (before, _) = raw.rsplit_once('}')?;
-    if !before.contains('#') {
-        return Some(before.len());
-    }
+// Scan the already parsed flow mapping once. Key tokens include tags and anchors,
+// and a flow end token cannot come from a quoted value or a trailing comment.
+fn flow_entry_ranges(
+    raw: &str,
+    original: &Map<String, Value>,
+) -> Option<(Vec<Range<usize>>, usize)> {
+    let mut names = original.keys();
+    let mut entries = Vec::with_capacity(original.len());
+    let mut key = None;
+    let mut depth = 0;
     let mut close = None;
-    for event in Parser::new_from_str(raw) {
-        let (event, span) = event.ok()?;
-        if event == Event::MappingEnd {
-            close = span.start.byte_offset();
+    for token in Scanner::new(StrInput::new(raw)) {
+        let (span, token) = token.ok()?.into_parts();
+        match token {
+            TokenType::DocumentEnd | TokenType::StreamEnd => {}
+            _ if close.is_some() => return None,
+            TokenType::FlowMappingStart | TokenType::FlowSequenceStart => depth += 1,
+            TokenType::FlowMappingEnd if depth == 1 => close = Some(span.start.byte_offset()?),
+            TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => depth -= 1,
+            TokenType::Key if depth == 1 => {
+                key = Some((names.next()?.as_str(), span.start.byte_offset()?))
+            }
+            // A YAML merge key can expand to names absent from the source mapping.
+            TokenType::Scalar(_, text)
+                if depth == 1 && key.is_some_and(|(name, _)| name != text) =>
+            {
+                return None;
+            }
+            TokenType::Value if depth == 1 => {
+                let value = raw
+                    .get(span.start.byte_offset()?..)?
+                    .strip_prefix(':')?
+                    .trim_start();
+                entries.push(key.take()?.1..raw.len() - value.len());
+            }
+            _ => {}
         }
     }
-    close
+    (entries.len() == original.len()).then_some((entries, close?))
 }
 
-// Flow mappings (including JSON lockfiles) retain each unchanged pair. The
-// parser locates quoted keys, so commas and colons in a key or value are data.
 fn edit_flow(
     out: &mut String,
     raw: &str,
     old: &Map<String, Value>,
     new: &Map<String, Value>,
 ) -> Option<()> {
-    let Locations(keys) = serde_saphyr::from_str_with_options(raw, options(raw.len())).ok()?;
-    let close = flow_closing_brace(raw)?;
-    let mut entries = Vec::new();
-    for key in keys {
-        let range = span_range(&key)?;
-        let rest = raw
-            .get(range.end..)?
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start();
-        entries.push((key.value, range.start, raw.len() - rest.len()));
-    }
-    if entries.len() != old.len() || entries.iter().any(|(name, _, _)| !old.contains_key(name)) {
-        return None;
-    }
+    let (entries, close) = flow_entry_ranges(raw, old)?;
     let mut result = String::new();
-    let first = entries.first().map_or(close, |e| e.1);
+    let first = entries.first().map_or(close, |entry| entry.start);
     result.push_str(raw.get(..first)?);
     let mut written = false;
     let mut separator = ", ";
     let mut trailing = "";
-    for (i, (name, start, value_start)) in entries.iter().enumerate() {
-        let end = entries.get(i + 1).map_or(close, |e| e.1);
-        let body = raw.get(*value_start..end)?;
+    // The original map retains the source order of its decoded keys.
+    for (i, ((name, previous), entry)) in old.iter().zip(&entries).enumerate() {
+        let end = entries.get(i + 1).map_or(close, |entry| entry.start);
+        let body = raw.get(entry.end..end)?;
         let token = body
             .trim_end()
             .strip_suffix(',')
@@ -377,10 +387,10 @@ fn edit_flow(
             if written {
                 result.push_str(separator);
             }
-            result.push_str(raw.get(*start..*value_start)?);
-            if &old[name] == next {
+            result.push_str(raw.get(entry.clone())?);
+            if previous == next {
                 result.push_str(token);
-            } else if let (Some(old), Some(new)) = (old[name].as_object(), next.as_object()) {
+            } else if let (Some(old), Some(new)) = (previous.as_object(), next.as_object()) {
                 edit_flow(&mut result, token, old, new)?;
             } else {
                 result.push_str(&serde_json::to_string(next).ok()?);
