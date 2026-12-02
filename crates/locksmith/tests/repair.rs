@@ -69,7 +69,8 @@ fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
     let flow =
         "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {}}} # retained }\n";
     let tagged = "%YAML 1.2\n--- {lockfileVersion: '9.0', importers: {'.': {}}, !!str extra: '42', note: ['雪 # }']} # retained }\n";
-    for original in [block, flow, tagged] {
+    let commented = "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {} # importer\n  }} # retained }\n";
+    for original in [block, flow, tagged, commented] {
         let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
         let repaired = repair(
             original,
@@ -85,7 +86,7 @@ fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
         .unwrap()
         .to_yaml(Default::default())
         .unwrap();
-        let (prefix, suffix) = original.split_once("{'.': {}}").unwrap();
+        let (prefix, suffix) = original.split_once("{'.': {}").unwrap();
         assert!(repaired.starts_with(prefix));
         assert!(repaired.ends_with(suffix));
         let lock = Lockfile::parse(&repaired).unwrap();
@@ -568,6 +569,22 @@ fn rewrites_only_the_invalid_scalar_in_a_flow_mapping() {
     );
     assert!(output.contains("chosen: {specifier: 'catalog:', version:"));
     assert!(output.ends_with(input.split_once("packages:").unwrap().1));
+}
+
+#[test]
+fn keeps_the_comma_and_comment_after_a_changed_flow_value() {
+    let input = LOCK.replace("^1.0.0", "1.0.0").replace(
+        "      chosen:\n        specifier: 'catalog:'\n        version: 1.0.1",
+        "      chosen: {version: # pin\n        '1.0.1', # keep this pin\n        specifier: 'catalog:'} # tail",
+    );
+    let output = run(&input, "1.0.0", None).unwrap();
+    assert!(output.contains("chosen: {version: # pin\n        "));
+    assert!(output.contains(", # keep this pin\n        specifier: 'catalog:'} # tail"));
+    let lock = Lockfile::parse(&output).unwrap();
+    assert_eq!(
+        lock.project().unwrap()["importers"]["."]["dependencies"]["chosen"]["version"],
+        "1.0.0"
+    );
 }
 
 #[test]

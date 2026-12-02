@@ -279,7 +279,8 @@ fn edit_entry<'a>(
         out.push_str(source);
         return;
     }
-    if let Some(header) = header_end(source)
+    let header = header_end(source);
+    if let Some(header) = header
         && value.as_object().is_some_and(|map| !map.is_empty())
     {
         let offset = out.len();
@@ -292,8 +293,7 @@ fn edit_entry<'a>(
         }
         out.truncate(offset);
     }
-    if header_end(source).is_none()
-        && let Some((start, _)) = source.match_indices(FLOW_MAP_OPEN).next()
+    if let Some(start) = source[..header.unwrap_or(source.len())].find(FLOW_MAP_OPEN)
         && let (Some(old), Some(new)) = (before.as_object(), value.as_object())
     {
         let saved = out.len();
@@ -320,20 +320,32 @@ fn edit_entry<'a>(
     out.push_str(&source[end..]);
 }
 
-// Scan the already parsed flow mapping once. Key tokens include tags and anchors,
-// and a flow end token cannot come from a quoted value or a trailing comment.
-fn flow_entry_ranges(
-    raw: &str,
-    original: &Map<String, Value>,
-) -> Option<(Vec<Range<usize>>, usize)> {
+struct FlowEntry {
+    start: usize,
+    value: Range<usize>,
+}
+
+// Key tokens include tags and anchors. The value's tokens exclude the comma and
+// surrounding comments so an edit can copy that text directly from the source.
+fn flow_entry_ranges(raw: &str, original: &Map<String, Value>) -> Option<(Vec<FlowEntry>, usize)> {
     let mut names = original.keys();
     let mut entries = Vec::with_capacity(original.len());
     let mut key = None;
+    let mut pending: Option<FlowEntry> = None;
     let mut depth = 0;
     let mut close = None;
     let options = granit_parser::options! { emit_comments: false };
     for token in Scanner::with_options(StrInput::new(raw), options) {
         let (span, token) = token.ok()?.into_parts();
+        if depth == 1 && matches!(token, TokenType::FlowEntry | TokenType::FlowMappingEnd) {
+            entries.extend(pending.take());
+        } else if let Some(entry) = &mut pending {
+            let range = span.byte_range()?;
+            if entry.value.is_empty() {
+                entry.value.start = range.start;
+            }
+            entry.value.end = range.end;
+        }
         match token {
             TokenType::DocumentEnd | TokenType::StreamEnd => {}
             _ if close.is_some() => return None,
@@ -354,7 +366,11 @@ fn flow_entry_ranges(
                     .get(span.start.byte_offset()?..)?
                     .strip_prefix(':')?
                     .trim_start();
-                entries.push(key.take()?.1..raw.len() - value.len());
+                let start = raw.len() - value.len();
+                pending = Some(FlowEntry {
+                    start: key.take()?.1,
+                    value: start..start,
+                });
             }
             _ => {}
         }
@@ -378,17 +394,12 @@ fn edit_flow(
     // The original map retains the source order of its decoded keys.
     for (i, ((name, previous), entry)) in old.iter().zip(&entries).enumerate() {
         let end = entries.get(i + 1).map_or(close, |entry| entry.start);
-        let body = raw.get(entry.end..end)?;
-        let token = body
-            .trim_end()
-            .strip_suffix(',')
-            .unwrap_or(body.trim_end())
-            .trim_end();
+        let token = raw.get(entry.value.clone())?;
         if let Some(next) = new.get(name) {
             if written {
                 result.push_str(separator);
             }
-            result.push_str(raw.get(entry.clone())?);
+            result.push_str(raw.get(entry.start..entry.value.start)?);
             if previous == next {
                 result.push_str(token);
             } else if let (Some(old), Some(new)) = (previous.as_object(), next.as_object()) {
@@ -398,7 +409,7 @@ fn edit_flow(
             }
             written = true;
         }
-        let suffix = &body[token.len()..];
+        let suffix = raw.get(entry.value.end..end)?;
         if i + 1 == entries.len() {
             trailing = suffix;
         } else {
