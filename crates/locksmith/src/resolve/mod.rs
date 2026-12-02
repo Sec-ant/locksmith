@@ -588,39 +588,7 @@ fn resolve_sources(
             context.target.other_index(),
         )?;
         drop(peers);
-        metadata::retain_used_catalogs(&mut output);
-        dedupe::reconcile(&mut output, &sources)?;
-        // pnpm omits empty graph sections, including when a frozen install writes
-        // an empty workspace lockfile. Keep that representation byte-stable.
-        for section in ["snapshots", "packages"] {
-            if graph::section(&output, section).is_some_and(Map::is_empty) {
-                output.as_object_mut().unwrap().remove(section);
-            }
-        }
-        let mut conflicts = Vec::new();
-        graph::complete(
-            &mut output,
-            DocumentKind::Project,
-            None,
-            None,
-            &mut conflicts,
-        )?;
-        if let Some(times) = metadata::publication_times(
-            &output,
-            branch_order.map(|i| docs[i]),
-            Some(context.configuration),
-        ) {
-            output["time"] = times;
-        }
-        if extended || context.configuration.auto_dedupe {
-            graph::refresh_optional(&mut output)?;
-        } else {
-            graph::refresh_merged_optional(&mut output, docs)?;
-        }
-        let overrides = manifest::Overrides::new(&output, context.configuration);
-        for (id, value) in context.manifests {
-            manifest::check(&overrides, id, Some(value), "merged")?;
-        }
+        finalize_project(&mut output, context, &sources, docs, branch_order, extended)?;
         let mut documents = BTreeMap::new();
         if let Some(env) =
             environment.and_then(|side| locks[side].document_arc(DocumentKind::Environment))
@@ -647,6 +615,44 @@ fn resolve_sources(
             result => return result,
         }
     }
+}
+
+/// Normalize the assembled project graph and check its importers against the final manifests.
+fn finalize_project(
+    output: &mut Value,
+    context: &MergeContext<'_>,
+    sources: &GraphSources<'_>,
+    docs: [&Value; 3],
+    branch_order: [usize; 3],
+    extended: bool,
+) -> Result<(), LockfileError> {
+    metadata::retain_used_catalogs(output);
+    dedupe::reconcile(output, sources)?;
+    // pnpm omits empty graph sections, including when a frozen install writes
+    // an empty workspace lockfile. Keep that representation byte-stable.
+    for section in ["snapshots", "packages"] {
+        if graph::section(output, section).is_some_and(Map::is_empty) {
+            output.as_object_mut().unwrap().remove(section);
+        }
+    }
+    graph::prune(output, DocumentKind::Project, None)?;
+    if let Some(times) = metadata::publication_times(
+        output,
+        branch_order.map(|i| docs[i]),
+        Some(context.configuration),
+    ) {
+        output["time"] = times;
+    }
+    if extended || context.configuration.auto_dedupe {
+        graph::refresh_optional(output)?;
+    } else {
+        graph::refresh_merged_optional(output, docs)?;
+    }
+    let overrides = manifest::Overrides::new(output, context.configuration);
+    for (id, value) in context.manifests {
+        manifest::check(&overrides, id, Some(value), "merged")?;
+    }
+    Ok(())
 }
 
 fn opaque(specifier: &str) -> bool {
