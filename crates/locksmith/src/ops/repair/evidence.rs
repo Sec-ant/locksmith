@@ -1,26 +1,26 @@
 //! Obtain individual missing records from compatible parents or a resolved graph.
-use super::RepairContext;
+use super::ParentSlots;
 use crate::{
     Lockfile, LockfileError, MergeContext, MergeTarget, Value, WorkspaceConfig,
     model::error::missing, model::graph, model::manifest, model::patch, model::pin, model::schema,
     resolve,
 };
-use serde_json::json;
+use std::{borrow::Cow, cell::OnceCell, collections::HashSet};
 
 pub(super) struct Evidence<'a> {
     pub(super) lock: &'a Lockfile,
-    pub(super) context: &'a RepairContext<'a>,
-    resolved: Option<Lockfile>,
-    published: Option<Value>,
+    pub(super) context: &'a ParentSlots<'a>,
+    rules: OnceCell<manifest::Overrides<'a>>,
+    snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
 }
 
 impl<'a> Evidence<'a> {
-    pub(super) fn new(lock: &'a Lockfile, context: &'a RepairContext<'a>) -> Self {
+    pub(super) fn new(lock: &'a Lockfile, context: &'a ParentSlots<'a>) -> Self {
         Self {
             lock,
             context,
-            resolved: None,
-            published: None,
+            rules: OnceCell::new(),
+            snapshot_releases: OnceCell::new(),
         }
     }
 
@@ -38,57 +38,68 @@ impl<'a> Evidence<'a> {
         }
     }
 
-    pub(super) fn resolved(&mut self) -> Result<&Value, LockfileError> {
-        if self.context.parents.len() > 2 {
+    pub(super) fn resolved<'r>(
+        &self,
+        doc: &Value,
+        cache: &'r mut Option<Lockfile>,
+    ) -> Result<&'r Value, LockfileError> {
+        if self.context.parents.iter().skip(2).any(Option::is_some) {
             return Err(missing(
                 &["parents"],
                 "resolving this dependency requires a two-parent merge",
             ));
         }
-        if self.resolved.is_none() {
-            let current = (self.lock, self.context.configuration);
-            let (base, b) = self.context.parents.first().copied().unwrap_or(current);
-            let (other, t) = self.context.parents.get(1).copied().unwrap_or(current);
-            let context = self.merge_context([b, current.1, t]);
-            self.resolved = Some(resolve::resolve_project(
+        if cache.is_none() {
+            let parent = |index: usize| -> Result<_, LockfileError> {
+                let Some((lock, config)) = self.context.parents.get(index).copied().flatten()
+                else {
+                    return Ok((self.lock, Cow::Borrowed(doc), self.context.configuration));
+                };
+                let project = lock
+                    .project()
+                    .ok_or_else(|| missing(&["parents"], "expected a project lockfile"))?;
+                Ok((lock, compatible_artifacts(doc, project), config))
+            };
+            let (base, base_view, b) = parent(0)?;
+            let (other, other_view, t) = parent(1)?;
+            let context = self.merge_context([b, self.context.configuration, t]);
+            *cache = Some(resolve::resolve_project(
                 [base, self.lock, other],
+                [&base_view, doc, &other_view],
                 &context,
             )?);
         }
-        Ok(self
-            .resolved
-            .as_ref()
-            .unwrap()
-            .project()
-            .expect("resolved project"))
+        Ok(cache.as_ref().unwrap().project().expect("resolved project"))
     }
 
-    pub(super) fn record(&mut self, section: &str, key: &str) -> Result<Value, LockfileError> {
-        let current = self.lock.project().expect("project");
+    // Return a record that can be restored independently, deferring records
+    // which need the workspace's peer bindings to a single contextual solve.
+    pub(super) fn record(
+        &self,
+        doc: &Value,
+        section: &str,
+        key: &str,
+    ) -> Result<Option<Value>, LockfileError> {
+        let package = pin::package_key(key);
         let mut agreed = None;
-        for &(lock, config) in self.context.parents {
+        let mut local_candidate = false;
+        for &(lock, config) in self.context.parents.iter().flatten() {
             let Some(parent) = lock.project() else {
                 continue;
             };
-            if config.resolution != self.context.configuration.resolution
-                || config.override_tie_break != self.context.configuration.override_tie_break
-                || !manifest::same_overrides(current, parent)
-                || !patch::records_match(current, schema::rule_map(parent, "patchedDependencies"))
-            {
-                continue;
-            }
             let Some(record) = parent[section].get(key) else {
                 continue;
             };
-            let package = pin::package_key(key);
-            if section == "snapshots"
-                && let Some(resolution) = current["packages"][package].get("resolution")
-                && parent["packages"][package].get("resolution") != Some(resolution)
+            if section == "snapshots" && !same_artifact(doc, parent, package) {
+                continue;
+            }
+            local_candidate = true;
+            if config.resolution != self.context.configuration.resolution
+                || config.override_tie_break != self.context.configuration.override_tie_break
+                || !manifest::same_overrides(doc, parent)
+                || !patch::records_match(doc, schema::rule_map(parent, "patchedDependencies"))
             {
-                return Err(missing(
-                    &["packages", package, "resolution"],
-                    "parent snapshot belongs to a different package artifact",
-                ));
+                continue;
             }
             if agreed.is_some_and(|first| first != record) {
                 return Err(missing(
@@ -99,101 +110,90 @@ impl<'a> Evidence<'a> {
             agreed = Some(record);
         }
         if let Some(record) = agreed {
-            return Ok(record.clone());
+            return Ok(Some(record.clone()));
         }
-        let package = pin::package_key(key);
-        if let Some(publication) = self.context.registry.and_then(|r| r.releases.get(package)) {
-            if self.published.is_none() {
-                let config = self.context.configuration;
-                let ctx = self.merge_context([config; 3]);
-                self.published = Some(resolve::published::records(
-                    &ctx,
-                    current,
-                    [current; 3],
-                    [0, 1, 2],
-                    None,
-                )?);
-            }
-            let published = self.published.as_ref().expect("published records");
-            if section == "packages"
-                && let Some(record) = published["packages"].get(key)
-            {
-                return Ok(record.clone());
-            }
-            if section == "snapshots"
-                && let Some(record) = peer_only_snapshot(key, &publication.manifest, published)
-            {
-                return Ok(record);
-            }
-        } else if current["packages"].get(package).is_none()
-            && self.context.parents.iter().all(|(lock, _)| {
-                lock.project()
-                    .and_then(|p| p["packages"].get(package))
-                    .is_none()
-            })
-            && let Some(crate::RegistryRequest::Manifest { name, version }) =
-                crate::RegistryRequest::manifest(key)
+        if let Some(registry) = self
+            .context
+            .registry
+            .filter(|r| r.releases.contains_key(package))
         {
-            return Err(resolve::published::need_version(
-                &[section, key],
-                &name,
-                &version,
+            return resolve::published::locked_record(
+                doc,
                 self.context.configuration,
-                "missing locked release".into(),
-            ));
+                self.rules.get_or_init(|| {
+                    manifest::Overrides::new(
+                        self.lock.project().expect("project"),
+                        self.context.configuration,
+                    )
+                }),
+                registry,
+                section,
+                key,
+            );
         }
-        self.resolved()?[section].get(key).cloned().ok_or_else(|| {
-            missing(
+        // A sibling instance can witness the release's dependencies. Contextual
+        // resolution must still reconstruct this exact peer/patch identity.
+        if section == "snapshots" && key != package && self.can_rebind(doc, package) {
+            return Ok(None);
+        }
+        if !local_candidate
+            && let Some(error) = resolve::published::missing_locked(
                 &[section, key],
-                "no matching record with this exact peer and patch identity",
+                key,
+                self.context.configuration,
+                self.context.registry,
             )
-        })
+        {
+            return Err(error);
+        }
+        Ok(None)
+    }
+    fn can_rebind(&self, doc: &Value, package: &str) -> bool {
+        self.snapshot_releases
+            .get_or_init(|| {
+                self.context
+                    .parents
+                    .iter()
+                    .flatten()
+                    .map(|(lock, _)| *lock)
+                    .chain([self.lock])
+                    .filter_map(Lockfile::project)
+                    .filter_map(|source| {
+                        Some((
+                            source,
+                            graph::section(source, "snapshots")?
+                                .keys()
+                                .map(|id| pin::package_key(id))
+                                .collect(),
+                        ))
+                    })
+                    .collect()
+            })
+            .iter()
+            .any(|(source, keys)| keys.contains(package) && same_artifact(doc, source, package))
     }
 }
 
-// For a published leaf whose only edges are peers, the explicit lock key
-// supplies the whole binding environment. Hashes and transitive peer scopes
-// require a witnessed instance or the contextual resolver.
-fn peer_only_snapshot(key: &str, release: &Value, published: &Value) -> Option<Value> {
-    let pkg = pin::package_key(key);
-    if ["dependencies", "optionalDependencies"]
-        .iter()
-        .any(|field| graph::section(release, field).is_some_and(|m| !m.is_empty()))
-    {
-        return None;
-    }
-    let package = published["packages"].get(pkg)?;
-    let mut bindings = crate::peer::explicit_bindings(key)?;
-    let hash = bindings.remove("patch_hash");
-    let template = hash.map_or_else(|| pkg.to_owned(), |h| format!("{pkg}(patch_hash={h})"));
-    let skeleton = published["snapshots"].get(&template)?;
-    let peers = graph::section(package, "peerDependencies");
-    if ["dependencies", "optionalDependencies"]
-        .iter()
-        .flat_map(|g| {
-            graph::section(skeleton, g)
-                .into_iter()
-                .flat_map(|m| m.keys())
-        })
-        .any(|name| !peers.is_some_and(|p| p.contains_key(name)))
-    {
-        return None;
-    }
-    let mut result = json!({});
-    for (name, specifier) in peers.into_iter().flatten() {
-        let optional = package["peerDependenciesMeta"][name]["optional"] == true;
-        let Some(version) = bindings.remove(name.as_str()) else {
-            if optional { continue } else { return None }
+fn same_artifact(doc: &Value, parent: &Value, package: &str) -> bool {
+    doc["packages"][package]
+        .get("resolution")
+        .is_none_or(|r| parent["packages"][package].get("resolution") == Some(r))
+}
+
+// Retain the parent's evidence for unrelated releases when one artifact differs.
+fn compatible_artifacts<'a>(doc: &Value, parent: &'a Value) -> Cow<'a, Value> {
+    let mut view = Cow::Borrowed(parent);
+    for section in ["packages", "snapshots"] {
+        let Some(entries) = graph::section(parent, section) else {
+            continue;
         };
-        if !pin::matches_version(specifier.as_str()?, Some(pin::package_key(version))) {
-            return None;
+        let compatible = |key: &str| same_artifact(doc, parent, pin::package_key(key));
+        if entries.keys().any(|k| !compatible(k)) {
+            view.to_mut()[section]
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| compatible(k));
         }
-        let group = if optional {
-            "optionalDependencies"
-        } else {
-            "dependencies"
-        };
-        result[group][name] = json!(version);
     }
-    bindings.is_empty().then_some(result)
+    view
 }

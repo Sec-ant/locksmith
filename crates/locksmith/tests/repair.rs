@@ -158,6 +158,45 @@ fn repair_retains_a_prerelease_resolved_under_modern_npm_wildcard_shorthand() {
 }
 
 #[test]
+fn repair_reuses_only_the_recorded_tag_and_alias_target() {
+    let spec = "npm:tool@latest";
+    for (name, recorded, pin, valid) in [
+        ("tool", spec, "1.2.0", true),
+        ("compat", spec, "tool@1.2.0", true),
+        ("compat", spec, "other@1.2.0", false),
+        ("compat", "npm:tool@beta", "tool@1.2.0", false),
+    ] {
+        let target = if pin.starts_with("other@") {
+            "other"
+        } else {
+            "tool"
+        };
+        let key = format!("{target}@1.2.0");
+        let doc = json!({"lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{name:{"specifier":recorded,"version":pin}}}},
+            "packages":{&key:{"resolution":{}}},"snapshots":{&key:{}}
+        });
+        let text = format!("{doc}\n");
+        let result = repair(
+            &text,
+            &RepairContext {
+                manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{name:spec}}))]),
+                configuration: &WorkspaceConfig::default(),
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        if valid {
+            assert_eq!(result.unwrap().to_yaml(Default::default()).unwrap(), text);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn repair_keeps_a_qualified_numeric_alias_without_a_recorded_runner() {
     let input = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      tool: {specifier: 'npm:1', version: '1@2.0.0'}\npackages:\n  1@2.0.0: {resolution: {}}\nsnapshots:\n  1@2.0.0: {}\n";
     let result = repair(
@@ -512,25 +551,29 @@ fn changing_a_direct_provider_repairs_only_its_consumers_peer_identity() {
         ".".into(),
         json!({"dependencies":{"engine":"2.0.0","plugin":"1.0.0"}}),
     )]);
-    let repaired = repair(
-        &current.to_string(),
-        &RepairContext {
-            manifests: &manifests,
-            configuration: &WorkspaceConfig::default(),
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: false,
-        },
-    )
-    .unwrap();
-    let doc = repaired.project().unwrap();
-    assert_eq!(
-        doc["importers"]["."]["dependencies"]["plugin"]["version"],
-        "1.0.0(engine@2.0.0)"
-    );
-    assert_eq!(doc["packages"], current["packages"]);
-    assert_eq!(doc["snapshots"], current["snapshots"]);
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let mut missing = current.clone();
+    missing["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plugin@1.0.0(engine@2.0.0)");
+    for input in [&current, &missing] {
+        let repaired = repair(&input.to_string(), &ctx).unwrap();
+        let doc = repaired.project().unwrap();
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["plugin"]["version"],
+            "1.0.0(engine@2.0.0)"
+        );
+        assert_eq!(doc["packages"], current["packages"]);
+        assert_eq!(doc["snapshots"], current["snapshots"]);
+    }
 }
 
 #[test]
@@ -563,9 +606,9 @@ fn registry_evidence_restores_the_named_release_and_its_exact_optional_peer() {
     };
     assert_eq!(
         *request,
-        RegistryRequest::Version {
+        RegistryRequest::Manifest {
             name: "transport".into(),
-            selector: "3.0.0".into()
+            version: "3.0.0".into()
         }
     );
     let mut registry = RegistryMetadata::default();
@@ -917,5 +960,952 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
         repaired.project().unwrap()["snapshots"]
             .get(format!("pkg@1.0.0(patch_hash={hash})"))
             .is_some()
+    );
+}
+
+#[test]
+fn repair_apply_effective_rewrites_importer_when_pnpmfile_is_active() {
+    use locksmith::RepairInput;
+
+    let hook_checksum = "sha256-hcrgxuD4yzd6wArCpuECMwsXbpMreZHhRY4a0MX/XXA=";
+    let lock = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": hook_checksum,
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "dep": {"specifier": "^1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "dep@1.0.0": {"resolution": {"integrity": "sha512-dep1"}},
+            "dep@2.0.0": {"resolution": {"integrity": "sha512-dep2"}}
+        },
+        "snapshots": {
+            "dep@1.0.0": {},
+            "dep@2.0.0": {}
+        }
+    })
+    .to_string();
+    let cfg = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum": hook_checksum})).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies": {"dep": "2.0.0"}}))]);
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let input = RepairInput::parse(&lock).unwrap();
+
+    // Default apply rejects rewriting an importer when a pnpmfile is active.
+    assert!(matches!(
+        input.apply(&ctx),
+        Err(LockfileError::ResolutionRequired { path, .. }) if path == ["importers", "."]
+    ));
+
+    // apply_effective accepts caller-supplied post-hook declarations and updates the importer.
+    let repaired = input.apply_effective(&ctx).unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["importers"]["."]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+}
+
+#[test]
+fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catalog() {
+    for tag_spec in [
+        "npm:real-package@2-canary",
+        "npm:real-package@_canary",
+        "npm:real-package@-canary",
+        "npm:real-package@next!",
+        "npm:real-package@_",
+        "npm:real-package@--",
+        "npm:real-package@!",
+        "npm:real-package@()",
+        "npm:real-package@~",
+        "npm:real-package@.",
+    ] {
+        let tag_lock = json!({
+            "lockfileVersion": "9.0",
+            "importers": {
+                ".": {
+                    "dependencies": {
+                        "alias": {"specifier": tag_spec, "version": "real-package@1.2.3"}
+                    }
+                }
+            },
+            "packages": {
+                "real-package@1.2.3": {"resolution": {"integrity": "sha512-real"}}
+            },
+            "snapshots": {
+                "real-package@1.2.3": {}
+            }
+        })
+        .to_string();
+        let tag_out = repair(
+            &tag_lock,
+            &RepairContext {
+                manifests: &BTreeMap::from([(
+                    ".".into(),
+                    json!({"dependencies": {"alias": tag_spec}}),
+                )]),
+                configuration: &WorkspaceConfig::default(),
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tag_out
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            tag_lock,
+            "{tag_spec}"
+        );
+    }
+
+    for (url, pkg_key) in [
+        (
+            "https://registry.example/tool(1).tgz",
+            "tool@https://registry.example/tool(1).tgz",
+        ),
+        (
+            "https://registry.example/tool.tgz?build=(1)",
+            "tool@https://registry.example/tool.tgz?build=",
+        ),
+        (
+            "https://registry.example/tool.tgz?build=(peer@2.0.0)",
+            "tool@https://registry.example/tool.tgz?build=",
+        ),
+    ] {
+        let snap_key = format!("tool@{url}");
+        let tarball_lock = json!({
+            "lockfileVersion": "9.0",
+            "catalogs": {
+                "default": {
+                    "tool": {"specifier": url, "version": "1.2.3"}
+                }
+            },
+            "importers": {
+                ".": {
+                    "dependencies": {
+                        "tool": {"specifier": "catalog:", "version": url}
+                    }
+                }
+            },
+            "packages": {
+                pkg_key: {"resolution": {"tarball": url}, "version": "1.2.3"}
+            },
+            "snapshots": {
+                &snap_key: {}
+            }
+        });
+        let cfg = WorkspaceConfig::from_pnpm(&json!({"catalog": {"tool": url}})).unwrap();
+        let context = RepairContext {
+            manifests: &BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies": {"tool": "catalog:"}}),
+            )]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let tarball_out = repair(&tarball_lock.to_string(), &context).unwrap();
+        assert_eq!(
+            tarball_out
+                .to_yaml(locksmith::FormatOptions::default())
+                .unwrap(),
+            tarball_lock.to_string(),
+            "{url}"
+        );
+        let mut missing_package = tarball_lock.clone();
+        missing_package["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove(pkg_key);
+        let recovered = repair(
+            &missing_package.to_string(),
+            &RepairContext {
+                parents: &[(&tarball_out, &cfg)],
+                ..context
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.project().unwrap(), &tarball_lock);
+        let parent_context = RepairContext {
+            parents: &[(&tarball_out, &cfg)],
+            ..context
+        };
+        let mut wrong_header = tarball_lock.clone();
+        wrong_header["catalogs"]["default"]["tool"]["version"] = json!("9.9.9");
+        assert_eq!(
+            repair(&wrong_header.to_string(), &parent_context)
+                .unwrap()
+                .project()
+                .unwrap(),
+            &tarball_lock
+        );
+        assert!(repair(&wrong_header.to_string(), &context).is_err());
+        wrong_header["packages"] = json!({});
+        assert_eq!(
+            repair(&wrong_header.to_string(), &parent_context)
+                .unwrap()
+                .project()
+                .unwrap(),
+            &tarball_lock
+        );
+        let mut other_url = tarball_lock.clone();
+        other_url["catalogs"]["default"]["tool"]["specifier"] =
+            json!("https://elsewhere.example/tool.tgz");
+        let wrong_parent = Lockfile::parse(&other_url.to_string()).unwrap();
+        assert!(
+            repair(
+                &wrong_header.to_string(),
+                &RepairContext {
+                    parents: &[(&wrong_parent, &cfg)],
+                    ..context
+                }
+            )
+            .is_err()
+        );
+        for stale_importer in [false, true] {
+            let mut damaged = tarball_lock.clone();
+            damaged.as_object_mut().unwrap().remove("catalogs");
+            if stale_importer {
+                damaged["importers"]["."]["dependencies"]["tool"]["version"] =
+                    json!("https://registry.example/old.tgz");
+            }
+            let recovered = repair(&damaged.to_string(), &parent_context).unwrap();
+            assert_eq!(recovered.project().unwrap(), &tarball_lock);
+        }
+        for (field, wrong) in [
+            ("version", json!("2.0.0")),
+            (
+                "resolution",
+                json!({"tarball":"https://other.example/tool.tgz"}),
+            ),
+        ] {
+            let mut stale = tarball_lock.clone();
+            stale["packages"][pkg_key][field] = wrong;
+            assert!(
+                repair(&stale.to_string(), &context).is_err(),
+                "{field}: {url}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parent_snapshots_require_the_recorded_hook_and_its_extension_order() {
+    use md5::{Digest, Md5};
+    let rule = |name: &str| json!({"dependencies":{(name):"1"}});
+    let first = json!({"tool":rule("a"), "tool@1":rule("b")});
+    let reversed = json!({"tool@1":rule("b"), "tool":rule("a")});
+    let config = |rules| {
+        WorkspaceConfig::from_pnpm(&json!({
+            "pnpmfile":"policy.cjs", "pnpmfileChecksum":"active", "packageExtensions":rules
+        }))
+        .unwrap()
+    };
+    let target = config(&first);
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"1"}}))]);
+    let mut doc = json!({"lockfileVersion":"9.0","pnpmfileChecksum":"active",
+        "packageExtensionsChecksum":format!("{:x}", Md5::digest(first.to_string())),
+        "importers":{".":{"dependencies":{"tool":{"specifier":"1","version":"1.0.0"}}}},
+        "packages":{"tool@1.0.0":{"resolution":{}}},"snapshots":{"tool@1.0.0":{}}});
+    let mut parent_doc = doc.clone();
+    doc.as_object_mut().unwrap().remove("snapshots");
+    for (rules, recorded, reusable) in [
+        (&first, "active", true),
+        (&reversed, "active", false),
+        (&first, "stale", false),
+    ] {
+        parent_doc["pnpmfileChecksum"] = json!(recorded);
+        let parent = Lockfile::parse(&parent_doc.to_string()).unwrap();
+        let result = repair(
+            &doc.to_string(),
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &target,
+                parents: &[(&parent, &config(rules))],
+                patches: &BTreeMap::new(),
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        assert_eq!(result.is_ok(), reusable, "{result:?}");
+    }
+}
+
+#[test]
+fn repair_does_not_reuse_parent_snapshots_when_pnpmfile_path_moved() {
+    let script = "module.exports = {};\n";
+    let hook_checksum = "sha256-giK4Fp7obyXNzNhNNANABgrj8M/1Xi6p00TXwzJzO3E=";
+    let old_cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum": {"hooks/old/pnpmfile.cjs": script}}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    let new_script_cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum": {"hooks/new/pnpmfile.cjs": script}}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    // Caller context provides the new hook path alongside a checksum string.
+    let new_checksum_cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({
+            "pnpmfile": "hooks/new/pnpmfile.cjs",
+            "pnpmfileChecksum": hook_checksum
+        }),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    let parent_lock = Lockfile::parse(
+        &json!({
+            "lockfileVersion": "9.0",
+            "pnpmfileChecksum": hook_checksum,
+            "importers": {
+                ".": {
+                    "dependencies": {
+                        "widget": {"specifier": "1.0.0", "version": "1.0.0"}
+                    }
+                }
+            },
+            "packages": {
+                "widget@1.0.0": {"resolution": {"integrity": "sha512-widget"}},
+                "child@1.0.0": {"resolution": {"integrity": "sha512-child"}}
+            },
+            "snapshots": {
+                "widget@1.0.0": {"dependencies": {"child": "1.0.0"}},
+                "child@1.0.0": {}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let current = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": hook_checksum,
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "widget": {"specifier": "1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "widget@1.0.0": {"resolution": {"integrity": "sha512-widget"}}
+        },
+        "snapshots": {}
+    })
+    .to_string();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies": {"widget": "1.0.0"}}))]);
+    let checksum_config = |paths: serde_json::Value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"pnpmfile": paths, "pnpmfileChecksum": hook_checksum}),
+            &"10.34.9".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let old_checksum_cfg = checksum_config(json!("hooks/old/pnpmfile.cjs"));
+    let ordered = checksum_config(json!(["first.cjs", "second.cjs"]));
+    let unspecified = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum":hook_checksum}),
+        &"10.34.9".parse().unwrap(),
+    )
+    .unwrap();
+    let reversed = checksum_config(json!(["second.cjs", "first.cjs"]));
+    let disabled = |path| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"ignorePnpmfile":true,"pnpmfile":path,"pnpmfileChecksum":hook_checksum}),
+            &"10.34.9".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let disabled_old = disabled("hooks/old/pnpmfile.cjs");
+    let disabled_new = disabled("hooks/new/pnpmfile.cjs");
+    let mut disabled_doc: serde_json::Value = serde_json::from_str(&current).unwrap();
+    disabled_doc
+        .as_object_mut()
+        .unwrap()
+        .remove("pnpmfileChecksum");
+    let mut disabled_parent = parent_lock.project().unwrap().clone();
+    disabled_parent
+        .as_object_mut()
+        .unwrap()
+        .remove("pnpmfileChecksum");
+    let disabled_lock = Lockfile::parse(&disabled_parent.to_string()).unwrap();
+    let patches = BTreeMap::new();
+    let disabled_context = RepairContext {
+        manifests: &manifests,
+        configuration: &disabled_new,
+        patches: &patches,
+        parents: &[(&disabled_lock, &disabled_old)],
+        registry: None,
+        no_orphans: false,
+    };
+    assert!(repair(&disabled_doc.to_string(), &disabled_context).is_ok());
+    assert!(
+        repair(
+            &disabled_doc.to_string(),
+            &RepairContext {
+                parents: &[(&parent_lock, &old_checksum_cfg)],
+                ..disabled_context
+            }
+        )
+        .is_err()
+    );
+    for (parent, target, reusable) in [
+        (&old_cfg, &new_script_cfg, false),
+        (&old_cfg, &new_checksum_cfg, false),
+        (&old_checksum_cfg, &new_checksum_cfg, false),
+        (&ordered, &reversed, false),
+        (&ordered, &unspecified, false),
+        (&unspecified, &ordered, false),
+        (&old_checksum_cfg, &unspecified, false),
+        (&unspecified, &old_checksum_cfg, false),
+        (&unspecified, &unspecified, false),
+        (&old_checksum_cfg, &old_checksum_cfg, true),
+        (&ordered, &ordered, true),
+    ] {
+        let result = repair(
+            &current,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: target,
+                patches: &BTreeMap::new(),
+                parents: &[(&parent_lock, parent)],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        if reusable {
+            assert_eq!(
+                result.unwrap().project().unwrap()["snapshots"]["widget@1.0.0"]["dependencies"]["child"],
+                "1.0.0"
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn identity_proof_only_accepts_valid_hook_syntax() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    for (fields, valid) in [
+        ("{}", true),
+        ("{,}", false),
+        ("{readPackage: pkg => pkg,}", true),
+        ("{readPackage: class => class}", false),
+        ("{readPackage: (pkg)\n=> pkg}", false),
+        ("{readPackage: (arguments) => arguments}", false),
+    ] {
+        let source = format!("export const hooks = {fields};");
+        let cfg =
+            WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":{"hook.mjs":source}})).unwrap();
+        let digest = format!("sha256-{}", STANDARD.encode(Sha256::digest(&source)));
+        assert_eq!(
+            cfg.has_identity_pnpmfile(Some(&json!(digest))),
+            valid,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn global_pnpmfile_requires_a_string_when_enabled() {
+    for invalid in [json!(["policy.cjs"]), json!(17), json!(null)] {
+        assert!(
+            matches!(WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":invalid})),Err(LockfileError::InvalidDocument(s)) if s.contains("globalPnpmfile"))
+        );
+        assert!(
+            !WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":invalid,"ignorePnpmfile":true}))
+                .unwrap()
+                .resolution
+                .has_pnpmfile()
+        );
+    }
+    assert!(
+        !WorkspaceConfig::from_pnpm(&json!({"globalPnpmfile":""}))
+            .unwrap()
+            .resolution
+            .has_pnpmfile()
+    );
+}
+
+#[test]
+fn exact_manifest_repair_only_resolves_reachable_records() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let mut manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"a":"^1"}}))]);
+    let mut input = json!({"lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+        "snapshots":{"a@1.0.0":{},"orphan@1.0.0":{"dependencies":{"b":"1.0.0"}}}});
+    let mut registry = RegistryMetadata::default();
+    for (name, deps) in [("a", json!({})), ("b", json!({"c":"^1"}))] {
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":name,"version":"1.0.0","dependencies":deps,
+                "dist":{"integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+                "tarball":format!("https://registry.example/{name}/-/{name}-1.0.0.tgz")}}),
+                "https://registry.example/",
+                false,
+            )
+            .unwrap();
+    }
+    let run = |doc: &Value, manifests: &BTreeMap<String, Value>, no_orphans| {
+        repair(
+            &doc.to_string(),
+            &RepairContext {
+                manifests,
+                configuration: &WorkspaceConfig::default(),
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: Some(&registry),
+                no_orphans,
+            },
+        )
+    };
+    for prune in [false, true] {
+        let lock = run(&input, &manifests, prune).unwrap();
+        let doc = lock.project().unwrap();
+        assert!(doc["packages"]["a@1.0.0"]["resolution"]["integrity"].is_string());
+        assert_eq!(doc["snapshots"].get("orphan@1.0.0").is_some(), !prune);
+        assert!(doc["packages"].get("b@1.0.0").is_none());
+    }
+    input["importers"]["."]["dependencies"]["b"] = json!({"specifier":"^1","version":"1.0.0"});
+    manifests.get_mut(".").unwrap()["dependencies"]["b"] = json!("^1");
+    assert!(
+        matches!(run(&input, &manifests, true), Err(LockfileError::ResolutionRequired { request:Some(r),.. })
+        if *r == (RegistryRequest::Version{name:"c".into(),selector:"^1".into()}))
+    );
+    input["packages"]["c@1.0.0"] = json!({"resolution":{}});
+    input["snapshots"]["c@1.0.0"] = json!({});
+    let lock = run(&input, &manifests, true).unwrap();
+    let doc = lock.project().unwrap();
+    assert_eq!(doc["snapshots"]["b@1.0.0"]["dependencies"]["c"], "1.0.0");
+    assert!(doc["snapshots"].get("orphan@1.0.0").is_none());
+}
+
+#[test]
+fn repair_composes_parent_snapshots_with_exact_publications() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    const DIGEST: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let package = json!({"resolution":{"integrity":DIGEST}});
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"a":"^1"}}))]);
+    let config = WorkspaceConfig::default();
+    let full = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"a@1.0.0":package,"b@1.0.0":package,"c@1.0.0":package},
+        "snapshots":{"a@1.0.0":{"dependencies":{"b":"1.0.0"}},"b@1.0.0":{"dependencies":{"c":"1.0.0"}},"c@1.0.0":{}}});
+    let mut parent = full.clone();
+    parent["packages"]["b@1.0.0"]["resolution"]["integrity"] =
+        json!("sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+    parent["snapshots"]["b@1.0.0"] = json!({});
+    let parent = Lockfile::parse(&parent.to_string()).unwrap();
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "b".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"b","version":"1.0.0","dependencies":{"c":"^1"},
+            "dist":{"integrity":DIGEST,"tarball":"https://registry.example/b/-/b-1.0.0.tgz"}}),
+            "https://registry.example/",
+            false,
+        )
+        .unwrap();
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[(&parent, &config)],
+        registry: Some(&registry),
+        no_orphans: false,
+    };
+    for lost in [&["a@1.0.0"][..], &["b@1.0.0"], &["a@1.0.0", "b@1.0.0"]] {
+        let mut damaged = full.clone();
+        for key in lost {
+            damaged["snapshots"].as_object_mut().unwrap().remove(*key);
+        }
+        let result = repair(&damaged.to_string(), &ctx).unwrap();
+        assert_eq!(result.project(), Some(&full), "{lost:?}");
+    }
+}
+
+#[test]
+fn restoring_only_package_metadata_keeps_the_locked_tag_selection() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let digest = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut registry = RegistryMetadata::default();
+    let a = json!({"name":"a","version":"1.0.0","dependencies":{"b":"latest"},"engines":{"node":">=18"},
+        "dist":{"integrity":digest,"tarball":"https://registry.example/a/-/a-1.0.0.tgz"}});
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "a".into(),
+                version: "1.0.0".into(),
+            },
+            a.clone(),
+            "https://registry.example/",
+            false,
+        )
+        .unwrap();
+    let full = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"a@1.0.0":{"resolution":{"integrity":digest},"engines":{"node":">=18"}},"b@1.0.0":{"resolution":{"integrity":digest}}},
+        "snapshots":{"a@1.0.0":{"dependencies":{"b":"1.0.0"}},"b@1.0.0":{}}});
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"a":"^1"}}))]);
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: Some(&registry),
+        no_orphans: false,
+    };
+    let mut damaged = full.clone();
+    damaged["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("a@1.0.0");
+    assert_eq!(
+        repair(&damaged.to_string(), &ctx).unwrap().project(),
+        Some(&full)
+    );
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("a@1.0.0");
+    assert!(
+        matches!(repair(&damaged.to_string(),&ctx),Err(LockfileError::ResolutionRequired{request:Some(r),..}) if *r == (RegistryRequest::Version{name:"b".into(),selector:"latest".into()}))
+    );
+    // A second importer can require contextual resolution in the same repair.
+    // A previously selected release still has a witnessed snapshot in the target.
+    registry
+        .insert(
+            &RegistryRequest::Version {
+                name: "a".into(),
+                selector: "^1".into(),
+            },
+            a,
+            "https://registry.example/",
+            false,
+        )
+        .unwrap();
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "d".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"d","version":"1.0.0","dependencies":{"b":"^1"},
+            "dist":{"integrity":digest,"tarball":"https://registry.example/d/-/d-1.0.0.tgz"}}),
+            "https://registry.example/",
+            false,
+        )
+        .unwrap();
+    let mut manifests = manifests.clone();
+    manifests.insert("app".into(), json!({"dependencies":{"d":"^1"}}));
+    let mut expected = full.clone();
+    expected["importers"]["app"] =
+        json!({"dependencies":{"d":{"specifier":"^1","version":"1.0.0"}}});
+    expected["packages"]["d@1.0.0"] = json!({"resolution":{"integrity":digest}});
+    expected["snapshots"]["d@1.0.0"] = json!({"dependencies":{"b":"1.0.0"}});
+    let mut damaged = expected.clone();
+    damaged["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("a@1.0.0");
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("d@1.0.0");
+    let ctx = RepairContext {
+        manifests: &manifests,
+        registry: Some(&registry),
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[],
+        no_orphans: false,
+    };
+    assert_eq!(
+        repair(&damaged.to_string(), &ctx).unwrap().project(),
+        Some(&expected)
+    );
+}
+
+const INTEGRITY: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+fn publication(
+    registry: &mut locksmith::RegistryMetadata,
+    (name, version): (&str, &str),
+    declarations: Value,
+) {
+    let mut raw = json!({"name":name,"version":version,"dist":{"integrity":INTEGRITY,"tarball":format!("https://registry.example/{name}/-/{name}-{version}.tgz")}});
+    raw.as_object_mut()
+        .unwrap()
+        .extend(declarations.as_object().unwrap().clone());
+    registry
+        .insert(
+            &locksmith::RegistryRequest::Manifest {
+                name: name.into(),
+                version: version.into(),
+            },
+            raw,
+            "https://registry.example/",
+            false,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_global_hook_path_cannot_attest_a_parent_snapshot() {
+    use locksmith::{RegistryMetadata, RepairInput};
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"globalPnpmfile":"policy.cjs"}),
+        &"10.11.1".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"1.0.0"}}))]);
+    let package = json!({"resolution":{"integrity":INTEGRITY}});
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"tool":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"tool@1.0.0":package,"old@1.0.0":package,"new@1.0.0":package},
+        "snapshots":{"tool@1.0.0":{"dependencies":{"old":"1.0.0"}},"old@1.0.0":{},"new@1.0.0":{}}});
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    let duplicates = format!(
+        "lockfileVersion: '9.0'\nimporters: {}\npackages: {}\nsnapshots:\n  old@1.0.0: {{}}\n  new@1.0.0: {{}}\n  tool@1.0.0: {{dependencies: {{old: 1.0.0}}}}\n  tool@1.0.0: {{dependencies: {{new: 1.0.0}}}}\n",
+        doc["importers"], doc["packages"]
+    );
+    for (cfg, reusable) in [(&WorkspaceConfig::default(), true), (&config, false)] {
+        let merge = locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [cfg; 3],
+            configuration: cfg,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        assert_eq!(
+            RepairInput::parse_with_merge_witness(&duplicates, [&parent; 3], &merge).is_ok(),
+            reusable
+        );
+    }
+    doc["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool@1.0.0");
+    let input = RepairInput::parse(&doc.to_string()).unwrap();
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[(&parent, &config)],
+        registry: None,
+        no_orphans: false,
+    };
+    assert!(input.apply_effective(&ctx).is_err());
+    let mut effective = RegistryMetadata::for_pnpmfile();
+    publication(
+        &mut effective,
+        ("tool", "1.0.0"),
+        json!({"dependencies":{"new":"1.0.0"}}),
+    );
+    for parents in [ctx.parents, &[]] {
+        let result = input
+            .apply_effective(&RepairContext {
+                parents,
+                registry: Some(&effective),
+                ..ctx
+            })
+            .unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["tool@1.0.0"]["dependencies"],
+            json!({"new":"1.0.0"})
+        );
+    }
+}
+
+#[test]
+fn missing_direct_peer_instances_use_the_locked_publication() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let config = WorkspaceConfig::default();
+    for (name, recorded, spec, version) in [
+        ("tool", "^1", "^1", "1.0.0"),
+        ("alias", "npm:tool@^1", "npm:tool@^1", "1.0.0"),
+        ("tool", "1.0.0-beta.1", "*", "1.0.0-beta.1"),
+    ] {
+        let release = format!("tool@{version}");
+        let key = format!("{release}(host@2.0.0)");
+        let reference = if name == "tool" {
+            format!("{version}(host@2.0.0)")
+        } else {
+            key.clone()
+        };
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{name:spec,"host":"2.0.0"}}),
+        )]);
+        let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{name:{"specifier":recorded,"version":reference},"host":{"specifier":"2.0.0","version":"2.0.0"}}}},
+            "packages":{&release:{"resolution":{"integrity":INTEGRITY},"peerDependencies":{"host":"*"}},"host@2.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}}},
+            "snapshots":{"host@2.0.0":{},"child@1.0.0":{}}});
+        let ctx = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let request = RegistryRequest::Manifest {
+            name: "tool".into(),
+            version: version.into(),
+        };
+        assert!(
+            matches!(repair(&doc.to_string(),&ctx),Err(LockfileError::ResolutionRequired{request:Some(r),..}) if *r == request)
+        );
+        // A different release satisfying the range cannot displace the current pin.
+        doc["packages"]["tool@1.1.0"] = doc["packages"][&release].clone();
+        doc["snapshots"]["tool@1.1.0(host@2.0.0)"] = json!({"dependencies":{"host":"2.0.0"}});
+        let mut registry = RegistryMetadata::default();
+        publication(
+            &mut registry,
+            ("tool", version),
+            json!({"dependencies":{"child":"^1"},"peerDependencies":{"host":"*"}}),
+        );
+        let lock = repair(
+            &doc.to_string(),
+            &RepairContext {
+                registry: Some(&registry),
+                ..ctx
+            },
+        )
+        .unwrap();
+        let result = lock.project().unwrap();
+        doc["importers"]["."]["dependencies"][name]["specifier"] = json!(spec);
+        assert_eq!(result["importers"], doc["importers"]);
+        assert_eq!(
+            result["snapshots"][&key]["dependencies"],
+            json!({"host":"2.0.0","child":"1.0.0"})
+        );
+        // The same release can still rebind offline to a witnessed peer instance.
+        doc["snapshots"][&key] = result["snapshots"][&key].clone();
+        doc["importers"]["."]["dependencies"][name]["version"] =
+            reference.replace("host@2.0.0", "host@1.0.0").into();
+        let rebound = repair(&doc.to_string(), &ctx).unwrap();
+        assert_eq!(
+            rebound.project().unwrap()["importers"]["."]["dependencies"][name]["version"],
+            reference
+        );
+    }
+}
+
+#[test]
+fn contextual_repair_requests_the_missing_child_even_with_a_deferred_parent_record() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let data = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"},"z":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"a@1.0.0":{"resolution":{"integrity":INTEGRITY}},"z@1.0.0":{"resolution":{"integrity":INTEGRITY}}},"snapshots":{}});
+    let source = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"z":{"specifier":"^1","version":"1.0.0"}}}},
+        "overrides":{"unrelated":"1.0.0"},"packages":{"z@1.0.0":data["packages"]["z@1.0.0"]},"snapshots":{"z@1.0.0":{}}});
+    let parent = Lockfile::parse(&source.to_string()).unwrap();
+    let pc = WorkspaceConfig::from_pnpm(&json!({"overrides":source["overrides"]})).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"a":"^1","z":"^1"}}))]);
+    let mut registry = RegistryMetadata::default();
+    publication(
+        &mut registry,
+        ("a", "1.0.0"),
+        json!({"dependencies":{"child":"^1"}}),
+    );
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[(&parent, &pc)],
+        registry: None,
+        no_orphans: false,
+    };
+    let request = RegistryRequest::Version {
+        name: "child".into(),
+        selector: "^1".into(),
+    };
+    let run = |r: &RegistryMetadata| {
+        repair(
+            &data.to_string(),
+            &RepairContext {
+                registry: Some(r),
+                ..ctx
+            },
+        )
+    };
+    assert!(
+        matches!(run(&registry),Err(LockfileError::ResolutionRequired{request:Some(r),..}) if *r == request)
+    );
+    registry.insert(&request,json!({"name":"child","version":"1.4.0","dist":{"integrity":INTEGRITY,"tarball":"https://registry.example/child/-/child-1.4.0.tgz"}}),"https://registry.example/",false).unwrap();
+    let lock = run(&registry).unwrap();
+    let result = lock.project().unwrap();
+    assert_eq!(
+        result["snapshots"]["a@1.0.0"]["dependencies"]["child"],
+        "1.4.0"
+    );
+    assert_eq!(
+        result["snapshots"]["z@1.0.0"],
+        source["snapshots"]["z@1.0.0"]
+    );
+}
+
+#[test]
+fn an_unusable_parent_does_not_change_the_requested_transitive_release() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let package = json!({"resolution":{"integrity":INTEGRITY}});
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"a@1.0.0":package,"z@1.0.0":package},
+        "snapshots":{"a@1.0.0":{"dependencies":{"z":"1.0.0"}},"z@1.0.0":{}}});
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    doc["snapshots"].as_object_mut().unwrap().remove("z@1.0.0");
+    let config = WorkspaceConfig::from_pnpm(&json!({"dedupePeerDependents":false})).unwrap();
+    let ctx = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"a":"^1"}}))]),
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[(&parent, &config)],
+        registry: None,
+        no_orphans: false,
+    };
+    let request = RegistryRequest::Manifest {
+        name: "z".into(),
+        version: "1.0.0".into(),
+    };
+    let error = repair(&doc.to_string(), &ctx).unwrap_err();
+    assert!(
+        matches!(&error,LockfileError::ResolutionRequired{request:Some(r),..} if **r==request),
+        "{error:?}"
+    );
+    let mut registry = RegistryMetadata::default();
+    publication(&mut registry, ("z", "1.0.0"), json!({}));
+    assert_eq!(
+        repair(
+            &doc.to_string(),
+            &RepairContext {
+                registry: Some(&registry),
+                ..ctx
+            }
+        )
+        .unwrap()
+        .project(),
+        parent.project()
     );
 }

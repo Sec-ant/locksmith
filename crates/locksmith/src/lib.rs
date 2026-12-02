@@ -38,10 +38,12 @@ mod yaml;
 pub use lockfile::{FormatOptions, Lockfile, ValidateOptions};
 pub use model::config::{
     ExtensionChecksum, LinkedPeerEncoding, LockSettings, OptionalPeerScope, OverrideTieBreak,
-    PatchEncoding, ResolutionSettings, WorkspaceConfig,
+    PatchEncoding, ResolutionSettings, WorkspaceConfig, pnpmfile_paths, workspace_file_path,
 };
 pub use model::error::{Conflict, ConflictKind, LockfileError, PeerIssue, ValidationIssue};
-pub use model::graph::DependencyClosure;
+pub use model::graph::{DependencyClosure, same_snapshot};
+pub use model::manifest::root_override;
+pub use model::pin::package_key;
 pub use model::registry::{RegistryMetadata, RegistryRequest};
 pub use model::schema::DocumentKind;
 pub use node_semver::Version;

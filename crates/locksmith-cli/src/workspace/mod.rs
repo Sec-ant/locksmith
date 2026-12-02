@@ -2,18 +2,19 @@ mod discovery;
 mod npmrc;
 mod patterns;
 
+use locksmith::workspace_file_path;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
-    path::{Component, Path},
+    path::Path,
 };
 
 use serde_json::{Value, json};
 
 use crate::{Result, git::Blobs};
 
-pub(crate) use discovery::{Members, manifests};
+pub(crate) use discovery::{Members, manifests, manifests_with_depth};
 
 pub const MANIFEST_NAMES: [&str; 3] = ["package.json", "package.json5", "package.yaml"];
 
@@ -105,6 +106,7 @@ pub(crate) fn parse_manifest(path: &str, text: &str) -> Result<Value> {
 
 pub struct Project {
     pub root: Value,
+    pub has_root_manifest: bool,
     pub config: Value,
     pub workspace: bool,
     pub pnpm_version: Option<node_semver::Version>,
@@ -153,46 +155,112 @@ impl Project {
         prefix: &str,
         recorded_version: Option<node_semver::Version>,
     ) -> Result<Self> {
-        Self::from_files(recorded_version, |path| {
-            blobs.read(tree, &format!("{prefix}{path}"))
+        Self::read_with_depth(blobs, tree, prefix, recorded_version, 0)
+    }
+
+    pub fn read_with_depth(
+        blobs: &mut Blobs,
+        tree: &str,
+        prefix: &str,
+        recorded_version: Option<node_semver::Version>,
+        max_parent_depth: usize,
+    ) -> Result<Self> {
+        Self::read_for_context(blobs, tree, prefix, recorded_version, max_parent_depth)?
+            .require_workspace()
+    }
+
+    pub fn read_for_context(
+        blobs: &mut Blobs,
+        tree: &str,
+        prefix: &str,
+        recorded_version: Option<node_semver::Version>,
+        max_parent_depth: usize,
+    ) -> Result<Self> {
+        Self::from_files_with_depth(recorded_version, max_parent_depth, |path, hook| {
+            let repo_path = repo_relative(prefix, path, max_parent_depth)?;
+            if hook {
+                blobs.read_limit(tree, &repo_path, crate::hooks::MAX_HOOK_BYTES)
+            } else {
+                blobs.read(tree, &repo_path)
+            }
         })
     }
 
-    pub fn from_files(
+    pub fn from_files_with_depth(
         recorded_version: Option<node_semver::Version>,
-        mut read: impl FnMut(&str) -> Result<Option<String>>,
+        max_parent_depth: usize,
+        mut read: impl FnMut(&str, bool) -> Result<Option<String>>,
     ) -> Result<Self> {
-        let root = read_manifest(".", &mut read)?.ok_or("missing root package manifest")?;
+        let manifest = read_manifest(".", |p| read(p, false))?;
+        let has_root_manifest = manifest.is_some();
+        let root = manifest.unwrap_or_else(|| json!({}));
         let recorded_version = if recorded_version.is_none()
             && pnpm_version(&root).is_none_or(|v| {
                 v.major() < 11 && root["devEngines"].get("packageManager").is_some()
             }) {
-            read("pnpm-lock.yaml")?
+            read("pnpm-lock.yaml", false)?
                 .as_deref()
                 .and_then(locksmith::RepairInput::recorded_pnpm_version)
         } else {
             recorded_version
         };
-        Self::from_manifest(root, recorded_version, read)
+        let mut project =
+            Self::from_manifest_with_depth(root, recorded_version, max_parent_depth, read)?;
+        project.has_root_manifest = has_root_manifest;
+        Ok(project)
+    }
+
+    pub fn require_workspace(self) -> Result<Self> {
+        if !self.has_root_manifest && !self.workspace {
+            return Err("missing root package manifest".into());
+        }
+        Ok(self)
     }
 
     pub fn from_manifest(
         root: Value,
         recorded_version: Option<node_semver::Version>,
-        mut read: impl FnMut(&str) -> Result<Option<String>>,
+        read: impl FnMut(&str, bool) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        Self::from_manifest_with_depth(root, recorded_version, 0, read)
+    }
+
+    pub fn from_manifest_with_depth(
+        root: Value,
+        recorded_version: Option<node_semver::Version>,
+        max_parent_depth: usize,
+        read: impl FnMut(&str, bool) -> Result<Option<String>>,
     ) -> Result<Self> {
         let version = locksmith::WorkspaceConfig::project_pnpm_version(&root, recorded_version);
-        let (mut config, workspace) = settings(&root, version.as_ref(), &mut read)?;
+        Self::for_version(root, version, max_parent_depth, read)
+    }
+
+    pub fn for_version(
+        root: Value,
+        version: Option<node_semver::Version>,
+        max_parent_depth: usize,
+        mut read: impl FnMut(&str, bool) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        let (mut config, workspace) = settings(&root, version.as_ref(), |p| read(p, false))?;
         // The core uses hook identity to select already-locked evidence. A
         // newly composed hook with no matching source must remain unresolved.
+        // Only file contents read at this revision can attest to a repository hook.
+        config
+            .as_object_mut()
+            .expect("workspace settings")
+            .remove("pnpmfileChecksum");
         let mut hooks = serde_json::Map::new();
         let candidates = if config["ignorePnpmfile"] == true {
             Vec::new()
         } else {
-            hook_candidates(&config, version.as_ref().map(|v| v.major()))?
+            hook_candidates_with_depth(
+                &config,
+                version.as_ref().map(|v| v.major()),
+                max_parent_depth,
+            )?
         };
         for name in candidates {
-            if let Some(contents) = read(&name)? {
+            if let Some(contents) = read(&name, true)? {
                 hooks.insert(name, Value::String(contents));
                 if config.get("pnpmfile").is_none() {
                     break;
@@ -204,6 +272,7 @@ impl Project {
         }
         Ok(Self {
             root,
+            has_root_manifest: true,
             config,
             workspace,
             pnpm_version: version,
@@ -287,18 +356,56 @@ pub fn settings(
             config.as_object_mut().unwrap().extend(settings);
         }
     }
+    if let Some(rules) = config.get_mut("overrides").and_then(Value::as_object_mut) {
+        for (selector, spec) in rules {
+            if let Some(name) = spec.as_str().and_then(|s| s.strip_prefix('$')) {
+                *spec = Value::from(locksmith::root_override(Some(root), selector, name)?);
+            }
+        }
+    }
+    if config["globalPnpmfile"] == "" {
+        config
+            .as_object_mut()
+            .expect("workspace settings")
+            .remove("globalPnpmfile");
+    }
     Ok((config, workspace.is_some()))
+}
+
+pub fn parent_depth(lock_dir: &Path, workspace_root: Option<&Path>) -> Result<usize> {
+    let Some(root) = workspace_root else {
+        return Ok(0);
+    };
+    let canonical_lock = lock_dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", lock_dir.display()))?;
+    let rel = canonical_lock.strip_prefix(root).map_err(|_| {
+        format!(
+            "lockfile directory {} is outside --workspace-root {}",
+            lock_dir.display(),
+            root.display()
+        )
+    })?;
+    Ok(rel.components().count())
 }
 
 pub fn patches(
     config: &locksmith::WorkspaceConfig,
     prefix: &str,
+    read: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<BTreeMap<String, String>> {
+    repo_patches_with_depth(config, prefix, 0, read)
+}
+
+pub fn patches_with_depth(
+    config: &locksmith::WorkspaceConfig,
+    max_parent_depth: usize,
     mut read: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<BTreeMap<String, String>> {
     let mut patches = BTreeMap::new();
     for path in config.patches.iter().flat_map(|m| m.values()) {
         if !patches.contains_key(path) {
-            let file = format!("{prefix}{}", relative(path)?);
+            let file = workspace_file_path(path, max_parent_depth)?;
             let contents =
                 read(&file)?.ok_or_else(|| format!("missing configured patch {file}"))?;
             patches.insert(path.clone(), contents);
@@ -307,63 +414,70 @@ pub fn patches(
     Ok(patches)
 }
 
-pub fn relative(path: &str) -> Result<String> {
-    let mut parts = Vec::new();
-    for component in Path::new(path).components() {
-        match component {
-            Component::Normal(s) => parts.push(s.to_str().unwrap()),
-            Component::CurDir => (),
-            _ => {
-                return Err(format!(
-                    "expected a workspace-relative configuration path, got {path:?}"
-                )
-                .into());
-            }
+pub fn repo_patches_with_depth(
+    config: &locksmith::WorkspaceConfig,
+    prefix: &str,
+    max_parent_depth: usize,
+    mut read: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<BTreeMap<String, String>> {
+    let mut patches = BTreeMap::new();
+    for path in config.patches.iter().flat_map(|m| m.values()) {
+        if !patches.contains_key(path) {
+            let file = repo_relative(prefix, path, max_parent_depth)?;
+            let contents =
+                read(&file)?.ok_or_else(|| format!("missing configured patch {file}"))?;
+            patches.insert(path.clone(), contents);
         }
     }
-    if parts.is_empty() {
-        return Err("empty workspace file path".into());
-    }
-    Ok(parts.join("/"))
+    Ok(patches)
 }
 
-fn hook_candidates(config: &Value, major: Option<u64>) -> Result<Vec<String>> {
-    match config.get("pnpmfile") {
-        Some(Value::String(s)) => Ok(vec![relative(s)?]),
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|s| relative(s.as_str().ok_or("pnpmfile expects paths")?))
-            .collect(),
-        Some(_) => Err("pnpmfile expects a path or a list of paths".into()),
-        None if major.is_some_and(|v| v < 11) => Ok(vec![".pnpmfile.cjs".into()]),
-        None => Ok(DEFAULT_HOOK_FILES.into_iter().map(str::to_owned).collect()),
+pub fn repo_relative(prefix: &str, path: &str, max_parent_depth: usize) -> Result<String> {
+    let relative = workspace_file_path(path, max_parent_depth)?;
+    let mut base: Vec<_> = prefix.split('/').filter(|p| !p.is_empty()).collect();
+    for part in relative.split('/') {
+        if part == ".." {
+            base.pop().ok_or_else(|| {
+                format!("configuration path {path:?} escapes the repository root")
+            })?;
+        } else {
+            base.push(part);
+        }
     }
+    Ok(base.join("/"))
 }
 
-pub fn hook_paths(config: &Value) -> Result<Vec<String>> {
-    if config["ignorePnpmfile"] == true {
-        return Ok(Vec::new());
-    }
+fn hook_candidates_with_depth(
+    config: &Value,
+    major: Option<u64>,
+    max_parent_depth: usize,
+) -> Result<Vec<String>> {
     if config.get("pnpmfile").is_some() {
-        return hook_candidates(config, None);
+        Ok(hook_paths_with_depth(config, max_parent_depth)?)
+    } else if major.is_some_and(|v| v < 11) {
+        Ok(vec![".pnpmfile.cjs".into()])
+    } else {
+        Ok(DEFAULT_HOOK_FILES.into_iter().map(str::to_owned).collect())
     }
-    Ok(config["pnpmfileChecksum"]
-        .as_object()
-        .into_iter()
-        .flat_map(|files| files.keys().cloned())
-        .collect())
 }
+
+pub use locksmith::pnpmfile_paths as hook_paths_with_depth;
 
 pub fn file_inputs(config: &Value) -> Result<Vec<String>> {
-    let mut paths = hook_paths(config)?;
+    file_inputs_with_depth(config, 0)
+}
+
+pub fn file_inputs_with_depth(config: &Value, max_parent_depth: usize) -> Result<Vec<String>> {
+    let mut paths = hook_paths_with_depth(config, max_parent_depth)?;
     if let Some(patches) = config.get("patchedDependencies") {
         for path in patches
             .as_object()
             .ok_or("patchedDependencies expects a mapping")?
             .values()
         {
-            paths.push(relative(
+            paths.push(workspace_file_path(
                 path.as_str().ok_or("patch path must be a string")?,
+                max_parent_depth,
             )?);
         }
     }

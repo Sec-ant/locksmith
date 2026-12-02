@@ -90,6 +90,16 @@ impl Blobs {
     }
 
     pub fn read(&mut self, tree: &str, path: &str) -> Result<Option<String>> {
+        self.read_limit(tree, path, usize::MAX)
+    }
+
+    pub fn read_limit(&mut self, tree: &str, path: &str, limit: usize) -> Result<Option<String>> {
+        self.read_bytes(tree, path, limit)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|e| format!("{tree}:{path}: {e}").into()))
+            .transpose()
+    }
+
+    pub fn read_bytes(&mut self, tree: &str, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let mut location = TreePath::new(tree);
         if !location.follow(self, path.as_bytes())?.inside(path)? {
             return Ok(None);
@@ -98,7 +108,10 @@ impl Blobs {
         if entry.kind != ObjectKind::Blob {
             return Err(format!("expected a Git blob at {tree}:{path}").into());
         }
-        self.read_object(&entry.id)
+        let bytes = self
+            .bytes(&entry.id, limit)?
+            .ok_or_else(|| format!("missing Git blob {} at {tree}:{path}", entry.id))?;
+        Ok(Some(bytes))
     }
 
     pub fn linked_object(
@@ -112,7 +125,7 @@ impl Blobs {
             return Ok(None);
         }
         let mut ancestors = BTreeSet::from([location.physical_path()]);
-        for part in path.split('/') {
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
             if !location.follow(self, part.as_bytes())?.inside(path)?
                 || (location.current().kind == ObjectKind::Tree
                     && !ancestors.insert(location.physical_path()))
@@ -120,13 +133,25 @@ impl Blobs {
                 return Ok(None);
             }
         }
-        let target = location.current();
-        Ok(Some(LinkedObject {
-            kind: target.kind,
-            id: target.id.clone(),
-            physical_path: location.physical_path(),
-            links: location.links,
-        }))
+        Ok(Some(location.object()))
+    }
+
+    /// A file lookup may revisit a directory through ".." or a finite symlink path.
+    pub fn file_object(
+        &mut self,
+        tree: &str,
+        prefix: &str,
+        path: &str,
+    ) -> Result<Option<LinkedObject>> {
+        let mut location = TreePath::new(tree);
+        if !location.follow(self, prefix.as_bytes())?.inside(prefix)? {
+            return Ok(None);
+        }
+        location.floor = location.parts.len();
+        Ok(location
+            .follow(self, path.as_bytes())?
+            .inside(path)?
+            .then(|| location.object()))
     }
 
     pub fn check_linked_conflicts(
@@ -162,6 +187,7 @@ impl Destination {
 
 struct TreePath {
     root: TreeEntry,
+    floor: usize,
     parts: Vec<(Vec<u8>, TreeEntry)>,
     links: usize,
 }
@@ -169,12 +195,22 @@ struct TreePath {
 impl TreePath {
     fn new(tree: &str) -> Self {
         Self {
+            floor: 0,
             root: TreeEntry {
                 kind: ObjectKind::Tree,
                 id: tree.to_owned(),
             },
             parts: Vec::new(),
             links: 0,
+        }
+    }
+
+    fn object(&self) -> LinkedObject {
+        LinkedObject {
+            kind: self.current().kind,
+            id: self.current().id.clone(),
+            physical_path: self.physical_path(),
+            links: self.links,
         }
     }
 
@@ -201,9 +237,10 @@ impl TreePath {
             match part {
                 b"" | b"." => continue,
                 b".." => {
-                    if self.parts.pop().is_none() {
+                    if self.parts.len() == self.floor {
                         return Ok(Destination::Outside);
                     }
+                    self.parts.pop();
                     continue;
                 }
                 _ => (),
@@ -231,7 +268,9 @@ impl TreePath {
                 if self.links > 40 {
                     return Ok(Destination::Missing);
                 }
-                let target = blobs.bytes(&entry.id)?.ok_or("missing Git symlink blob")?;
+                let target = blobs
+                    .bytes(&entry.id, 64 * 1024)?
+                    .ok_or("missing Git symlink blob")?;
                 if target.is_empty() {
                     return Ok(Destination::Missing);
                 }

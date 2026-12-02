@@ -92,16 +92,14 @@ impl WorkspaceConfig {
                         Some(locked) => locked == url,
                         None => {
                             // pnpm omits a registry's conventional tarball URL, even when explicitly configured.
-                            let bare = name.rsplit('/').next().unwrap();
                             let base = name
                                 .split_once('/')
                                 .and_then(|(scope, _)| self.config_registries.get(scope))
                                 .or_else(|| self.config_registries.get("default"))
                                 .map_or("https://registry.npmjs.org", String::as_str);
                             url.as_str()
-                                == Some(&format!(
-                                    "{}/{name}/-/{bare}-{version}.tgz",
-                                    base.trim_end_matches('/')
+                                == Some(&crate::model::registry::registry_tarball(
+                                    base, name, version,
                                 ))
                         }
                     }

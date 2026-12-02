@@ -22,31 +22,75 @@ pub fn manifests(
     tree: &str,
     prefix: &str,
 ) -> Result<BTreeMap<String, Value>> {
+    manifests_with_depth(project, blobs, tree, prefix, 0)
+}
+
+pub fn manifests_with_depth(
+    project: &Project,
+    blobs: &mut Blobs,
+    tree: &str,
+    prefix: &str,
+    max_parent_depth: usize,
+) -> Result<BTreeMap<String, Value>> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("committed_manifests");
-    let mut manifests = BTreeMap::from([(".".into(), project.root.clone())]);
+    let mut manifests = if project.has_root_manifest {
+        BTreeMap::from([(".".into(), project.root.clone())])
+    } else {
+        BTreeMap::new()
+    };
     if project.workspace {
-        let members = Members::new(project)?;
+        let members = Members::new_with_depth(project, max_parent_depth, Path::new(prefix))?;
         if members.include.is_empty() {
             return Ok(manifests);
         }
         let mut paths = BTreeMap::new();
-        let root = format!("{tree}:{}", prefix.trim_end_matches('/'));
-        members.committed_paths(&root, "", tree, prefix, &mut paths, blobs)?;
-        git::prefetch_manifests(paths.values().map(|(_, id)| id.as_str()))?;
+        for (parent_prefix, descend) in &members.descend {
+            let parent_levels = if parent_prefix.is_empty() {
+                0
+            } else {
+                parent_prefix.split('/').count()
+            };
+            let mut base: Vec<&str> = prefix
+                .trim_end_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parent_levels > base.len() {
+                return Err(format!(
+                    "workspace glob escapes the repository root: {parent_prefix:?}"
+                )
+                .into());
+            }
+            base.truncate(base.len() - parent_levels);
+            let base_prefix = if base.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", base.join("/"))
+            };
+            let root = format!("{tree}:{}", base_prefix.trim_end_matches('/'));
+            members.committed_paths(
+                &root,
+                parent_prefix,
+                tree,
+                &base_prefix,
+                descend,
+                &mut paths,
+                blobs,
+            )?;
+        }
+        git::prefetch_manifests(paths.values().map(|(_, _, id)| id.as_str()))?;
         if !blobs.conflicts.is_empty() {
             blobs.check_linked_conflicts(
                 tree,
-                paths
-                    .iter()
-                    .map(|(id, (name, _))| format!("{prefix}{id}/{name}")),
+                paths.values().map(|(blob_path, _, _)| blob_path.clone()),
             )?;
         }
-        for (id, (name, oid)) in paths {
+        for (id, (blob_path, _, oid)) in paths {
             let text = blobs
                 .read_object(&oid)?
-                .ok_or_else(|| format!("missing manifest at {tree}:{prefix}{id}/{name}"))?;
-            let manifest = parse_manifest(&format!("{prefix}{id}/{name}"), &text)?;
+                .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
+            let manifest = parse_manifest(&blob_path, &text)?;
             manifests.insert(id, manifest);
         }
     }
@@ -59,7 +103,16 @@ const GLOB_OPTIONS: MatchOptions = MatchOptions {
     require_literal_leading_dot: true,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walker {
+    FastGlob,
+    TinyGlobby,
+    Native,
+}
+
 pub struct Members {
+    walker: Walker,
+    root: PathBuf,
     include: Vec<Pattern>,
     exclude: Vec<Pattern>,
     descend: BTreeMap<String, Vec<Pattern>>,
@@ -68,13 +121,20 @@ pub struct Members {
 }
 impl Members {
     pub fn new(project: &Project) -> Result<Self> {
-        Self::from_patterns(project, false)
+        Self::new_with_depth(project, 0, Path::new(""))
     }
 
-    fn from_patterns(project: &Project, on_disk: bool) -> Result<Self> {
+    pub fn new_with_depth(project: &Project, max_parent_depth: usize, root: &Path) -> Result<Self> {
+        let walker = match project.pnpm_version.as_ref() {
+            Some(v) if v < &node_semver::Version::from((10, 6, 0)) => Walker::FastGlob,
+            Some(v) if v.major() < 12 => Walker::TinyGlobby,
+            _ => Walker::Native,
+        };
         let mut this = Self {
             include: vec![],
             exclude: vec![],
+            walker,
+            root: root.to_owned(),
             descend: BTreeMap::new(),
             excluded_trees: Vec::new(),
             component_patterns: BTreeMap::new(),
@@ -94,18 +154,17 @@ impl Members {
             Some(v) => serde_json::from_value(v.clone())?,
         };
         for value in patterns {
-            let (patterns, pattern) = match value.strip_prefix('!') {
-                Some(p) => (&mut this.exclude, p),
-                None => (&mut this.include, value.as_str()),
-            };
+            let excluded = value.starts_with('!');
+            let pattern = value.strip_prefix('!').unwrap_or(value.as_str());
             if pattern.contains(['(', ')', '\\']) || pattern.starts_with(['!', '/']) {
                 return Err(format!("unsupported workspace glob {value:?}").into());
             }
             for alternative in patterns::expand(
                 pattern,
-                value.starts_with('!'),
+                excluded,
                 project.pnpm_version.as_ref(),
-                on_disk,
+                max_parent_depth,
+                root,
             )? {
                 let parts = patterns::components(&alternative);
                 if !parts.is_empty() {
@@ -115,22 +174,27 @@ impl Members {
                                 .insert(part.into(), Pattern::new(part)?);
                         }
                     }
-                    patterns.push(Pattern::new(&format!("{}/package.json", parts.join("/")))?);
-                    if !value.starts_with('!') {
+                    let joined = parts.join("/");
+                    let compiled = Pattern::new(&format!("{joined}/package.json"))?;
+                    if !excluded {
                         let parents = parts.iter().take_while(|&&p| p == "..").count();
+                        this.include.push(compiled);
                         let descend = this.descend.entry(parts[..parents].join("/")).or_default();
                         for (index, part) in parts.iter().enumerate().skip(parents) {
                             if index + 1 < parts.len() || *part == "**" {
                                 descend.push(Pattern::new(&parts[..=index].join("/"))?);
                             }
                         }
-                    } else if let Some(prefix) = parts.strip_suffix(&["**"]) {
-                        let tree = if prefix.is_empty() {
-                            "**".to_owned()
-                        } else {
-                            prefix.join("/")
-                        };
-                        this.excluded_trees.push(Pattern::new(&tree)?);
+                    } else {
+                        this.exclude.push(compiled);
+                        if let Some(prefix) = parts.strip_suffix(&["**"]) {
+                            let tree = if prefix.is_empty() {
+                                "**".to_owned()
+                            } else {
+                                prefix.join("/")
+                            };
+                            this.excluded_trees.push(Pattern::new(&tree)?);
+                        }
                     }
                 }
             }
@@ -145,14 +209,14 @@ impl Members {
         if self.include.is_empty() {
             return Ok(directories);
         }
-        let mut args = vec![
+        let args = [
             "ls-files",
             "-zcv",
             "--stage",
             "--others",
             "--exclude-standard",
         ];
-        let exclude;
+        let mut exclude = None;
         if !self.include.iter().any(|p| p.as_str().contains("**"))
             && let Some(depth) = self
                 .include
@@ -163,89 +227,106 @@ impl Members {
             // Patterns include the manifest filename. Git's exclude is rooted
             // at the repository, so count the workspace prefix as well.
             let first_unused_depth = prefix.matches('/').count() + depth + 1;
-            exclude = format!("--exclude={}/", "/*".repeat(first_unused_depth));
-            args.push(&exclude);
+            exclude = Some(format!("--exclude={}/", "/*".repeat(first_unused_depth)));
         }
         let root = std::env::current_dir()?.canonicalize()?;
-        let descend = self.descend.get("").map_or(&[][..], Vec::as_slice);
-        git::stream_paths(&args, |paths| {
-            // An indexed regular file may have become a directory symlink in the worktree.
-            let changed = git::output_bytes(&[
-                "diff-files",
-                "--relative",
-                "--name-only",
-                "-z",
-                "--diff-filter=T",
-                "--",
-                ".",
-            ])?;
-            let changed: BTreeSet<_> = changed.split(|&b| b == 0).collect();
-            let mut record = Vec::new();
-            loop {
-                record.clear();
-                if paths.read_until(0, &mut record)? == 0 {
-                    break;
+        for (parent, descend) in &self.descend {
+            let from = if parent.is_empty() { "." } else { parent };
+            let base = root
+                .ancestors()
+                .nth(parent.split('/').filter(|p| !p.is_empty()).count())
+                .ok_or("workspace glob escapes the filesystem root")?;
+            let mut command = vec!["-C", from];
+            command.extend(args);
+            command.extend(exclude.as_deref());
+            git::stream_paths(&command, |paths| {
+                // An indexed regular file may have become a directory symlink in the worktree.
+                let changed = git::output_bytes(&[
+                    "-C",
+                    from,
+                    "diff-files",
+                    "--relative",
+                    "--name-only",
+                    "-z",
+                    "--diff-filter=T",
+                    "--",
+                    ".",
+                ])?;
+                let changed: BTreeSet<_> = changed.split(|&b| b == 0).collect();
+                let mut record = Vec::new();
+                loop {
+                    record.clear();
+                    if paths.read_until(0, &mut record)? == 0 {
+                        break;
+                    }
+                    let record = record.strip_suffix(b"\0").unwrap_or(&record);
+                    if record.is_empty() {
+                        continue;
+                    }
+                    let (path, possible_link) = if let Some(path) = record.strip_prefix(b"? ") {
+                        (path, true)
+                    } else {
+                        let tab = record
+                            .iter()
+                            .position(|&b| b == b'\t')
+                            .ok_or("invalid git ls-files entry")?;
+                        let path = &record[tab + 1..];
+                        (
+                            path,
+                            record.get(2..8) == Some(b"120000")
+                                || changed.contains(path)
+                                || record[0].is_ascii_lowercase()
+                                || record[0] == b'S',
+                        )
+                    };
+                    let Ok(git_path) = std::str::from_utf8(path) else {
+                        continue;
+                    };
+                    let logical;
+                    let path = if parent.is_empty() {
+                        git_path
+                    } else {
+                        logical = format!("{parent}/{git_path}");
+                        &logical
+                    };
+                    if let Some((id, name)) = path.rsplit_once('/')
+                        && MANIFEST_NAMES.contains(&name)
+                        && self.contains(id)
+                    {
+                        directories.insert(importer_id(&root, id));
+                    }
+                    // Git lists a directory symlink itself, never its member manifests.
+                    if !possible_link || !self.may_visit(path, descend) {
+                        continue;
+                    }
+                    let link = base.join(git_path);
+                    match fs::symlink_metadata(&link) {
+                        Ok(meta) if meta.file_type().is_symlink() => {}
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                    let Some(target) = linked_directory(&link)? else {
+                        continue;
+                    };
+                    let mut ancestors: BTreeSet<_> =
+                        link.ancestors().skip(1).map(Path::to_owned).collect();
+                    if ancestors.insert(target.clone()) {
+                        self.visit(
+                            &target,
+                            path,
+                            descend,
+                            &mut ancestors,
+                            false,
+                            &mut |id, _| {
+                                directories.insert(importer_id(&root, id));
+                            },
+                        )?;
+                    }
                 }
-                let record = record.strip_suffix(b"\0").unwrap_or(&record);
-                if record.is_empty() {
-                    continue;
-                }
-                let (path, possible_link) = if let Some(path) = record.strip_prefix(b"? ") {
-                    (path, true)
-                } else {
-                    let tab = record
-                        .iter()
-                        .position(|&b| b == b'\t')
-                        .ok_or("invalid git ls-files entry")?;
-                    let path = &record[tab + 1..];
-                    (
-                        path,
-                        record.get(2..8) == Some(b"120000")
-                            || changed.contains(path)
-                            || record[0].is_ascii_lowercase()
-                            || record[0] == b'S',
-                    )
-                };
-                let Ok(path) = std::str::from_utf8(path) else {
-                    continue;
-                };
-                if let Some((id, name)) = path.rsplit_once('/')
-                    && MANIFEST_NAMES.contains(&name)
-                    && self.contains(id)
-                {
-                    directories.insert(id.to_owned());
-                }
-                // Git lists a directory symlink itself, never its member manifests.
-                if !possible_link || !self.may_visit(path, descend) {
-                    continue;
-                }
-                let link = root.join(path);
-                match fs::symlink_metadata(&link) {
-                    Ok(meta) if meta.file_type().is_symlink() => {}
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                }
-                let Some(target) = linked_directory(&link)? else {
-                    continue;
-                };
-                let mut ancestors: BTreeSet<_> =
-                    link.ancestors().skip(1).map(Path::to_owned).collect();
-                if ancestors.insert(target.clone()) {
-                    self.visit(
-                        &target,
-                        path,
-                        descend,
-                        &mut ancestors,
-                        false,
-                        &mut |id, _| {
-                            directories.insert(id.to_owned());
-                        },
-                    )?;
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         Ok(directories)
     }
 
@@ -253,10 +334,11 @@ impl Members {
     pub fn directories_on_disk(
         project: &Project,
         root: &Path,
+        max_parent_depth: usize,
     ) -> Result<BTreeMap<String, PathBuf>> {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("disk_member_discovery");
-        let members = Self::from_patterns(project, true)?;
+        let members = Self::new_with_depth(project, max_parent_depth, root)?;
         let mut found = BTreeMap::new();
         for (id, descend) in &members.descend {
             let path = root.join(id).canonicalize()?;
@@ -267,11 +349,8 @@ impl Members {
                 descend,
                 &mut ancestors,
                 true,
-                &mut |id, directory| {
-                    let id = importer_id(root, id);
-                    if !id.is_empty() {
-                        found.insert(id, directory.to_owned());
-                    }
+                &mut |raw_id, directory| {
+                    found.insert(importer_id(root, raw_id), directory.to_owned());
                 },
             )?;
         }
@@ -401,13 +480,15 @@ impl Members {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn committed_paths(
         &self,
         object: &str,
         alias: &str,
         tree: &str,
         prefix: &str,
-        found: &mut BTreeMap<String, (String, String)>,
+        descend: &[Pattern],
+        found: &mut BTreeMap<String, (String, String, String)>,
         blobs: &mut Blobs,
     ) -> Result<()> {
         let listing = git::output_bytes(&["ls-tree", "-rz", "--full-tree", object])?;
@@ -430,21 +511,28 @@ impl Members {
             } else {
                 format!("{alias}/{path}")
             };
+            // The scan starts at the ancestor selected by any leading ../ components.
+            let relative = logical.trim_start_matches("../");
+            let blob_path = format!("{prefix}{relative}");
             let manifest = logical
                 .rsplit_once('/')
-                .filter(|(id, name)| MANIFEST_NAMES.contains(name) && self.contains(id));
+                .filter(|(_, name)| MANIFEST_NAMES.contains(name))
+                .and_then(|(id, name)| {
+                    let normalized = importer_id(&self.root, id);
+                    self.matches_normalized(id, &normalized)
+                        .then_some((normalized, name))
+                });
             let manifest = manifest.filter(|(id, name)| {
                 found
-                    .get(*id)
-                    .is_none_or(|(preferred, _)| *name < preferred.as_str())
+                    .get(id)
+                    .is_none_or(|(_, preferred, _)| *name < preferred.as_str())
             });
             if kind == git::ObjectKind::Symlink {
-                let descend = self.descend.get("").map_or(&[][..], Vec::as_slice);
                 let directory = self.may_visit(&logical, descend);
                 if manifest.is_none() && !directory {
                     continue;
                 }
-                let Some(target) = blobs.linked_object(tree, prefix, &logical)? else {
+                let Some(target) = blobs.linked_object(tree, prefix, relative)? else {
                     continue;
                 };
                 if target.kind == git::ObjectKind::Tree && directory {
@@ -458,7 +546,7 @@ impl Members {
                         .collect();
                     let cache_key = (
                         parent.to_owned(),
-                        target.physical_path,
+                        target.physical_path.clone(),
                         target.links,
                         name.starts_with('.'),
                         pattern_matches,
@@ -467,50 +555,94 @@ impl Members {
                         continue;
                     }
                     let start = found.len();
-                    self.committed_paths(&target.id, &logical, tree, prefix, found, blobs)?;
+                    self.committed_paths(
+                        &target.id, &logical, tree, prefix, descend, found, blobs,
+                    )?;
                     if found.len() == start && blobs.conflicts.is_empty() {
                         empty_links.insert(cache_key);
                     }
                 } else if target.kind == git::ObjectKind::Blob
                     && let Some((id, name)) = manifest
                 {
-                    Self::record_manifest(found, id, name, &target.id);
+                    Self::record_manifest(found, &id, &blob_path, name, &target.id);
                 }
             } else if let Some((id, name)) = manifest {
-                Self::record_manifest(found, id, name, oid);
+                Self::record_manifest(found, &id, &blob_path, name, oid);
             }
         }
         Ok(())
     }
 
     fn record_manifest(
-        found: &mut BTreeMap<String, (String, String)>,
+        found: &mut BTreeMap<String, (String, String, String)>,
         id: &str,
+        blob_path: &str,
         name: &str,
         oid: &str,
     ) {
         let record = found
             .entry(id.to_owned())
-            .or_insert_with(|| (name.to_owned(), oid.to_owned()));
-        if name < record.0.as_str() {
-            *record = (name.to_owned(), oid.to_owned());
+            .or_insert_with(|| (blob_path.to_owned(), name.to_owned(), oid.to_owned()));
+        if name < record.1.as_str() {
+            *record = (blob_path.to_owned(), name.to_owned(), oid.to_owned());
         }
     }
 
     fn may_visit(&self, path: &str, descend: &[Pattern]) -> bool {
-        let matches = |p: &Pattern| p.matches_with(path, GLOB_OPTIONS);
-        !excluded_directory(path)
-            && !self.excluded_trees.iter().any(matches)
-            && (descend.iter().any(matches) || self.contains(path))
+        if excluded_directory(path) {
+            return false;
+        }
+        // Parent-relative paths may re-enter the workspace. Prune a subtree only
+        // in the same coordinate system that the runner uses for exclusions.
+        let normalized;
+        let exclude_path = if self.walker != Walker::FastGlob && path.starts_with("../") {
+            normalized = importer_id(&self.root, path);
+            normalized.as_str()
+        } else {
+            path
+        };
+        !self
+            .excluded_trees
+            .iter()
+            .any(|p| p.matches_with(exclude_path, GLOB_OPTIONS))
+            && (descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path))
     }
 
     pub fn contains(&self, dir: &str) -> bool {
-        if excluded_directory(dir) {
+        if dir.starts_with("../") || dir == ".." {
+            self.matches_normalized(dir, &importer_id(&self.root, dir))
+        } else {
+            self.matches_normalized(dir, dir)
+        }
+    }
+
+    fn matches_normalized(&self, raw_dir: &str, normalized_dir: &str) -> bool {
+        if normalized_dir.is_empty() || excluded_directory(raw_dir) {
             return false;
         }
-        let path = format!("{dir}/package.json");
-        let matches = |p: &Pattern| p.matches_with(&path, GLOB_OPTIONS);
-        self.include.iter().any(matches) && !self.exclude.iter().any(matches)
+        // fast-glob filters each pattern's traversal before deduplicating matches.
+        // tinyglobby matches cwd-relative paths. pnpm's native walker expands each
+        // include and then applies its excludes to the resulting importer IDs.
+        let raw = format!("{raw_dir}/package.json");
+        let normalized;
+        let relative = if raw_dir == normalized_dir || self.walker == Walker::FastGlob {
+            raw.as_str()
+        } else {
+            normalized = format!("{normalized_dir}/package.json");
+            normalized.as_str()
+        };
+        let include = if self.walker == Walker::TinyGlobby {
+            relative
+        } else {
+            &raw
+        };
+        self.include
+            .iter()
+            .any(|p| p.matches_with(include, GLOB_OPTIONS))
+            && !self
+                .exclude
+                .iter()
+                .any(|p| p.matches_with(relative, GLOB_OPTIONS))
     }
 }
 
@@ -540,6 +672,13 @@ fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
 
 /// Normalize a parent-relative glob match without resolving symlinks in its importer ID.
 fn importer_id(root: &Path, path: &str) -> String {
+    retrace(root, path, false)
+}
+
+pub(super) fn retrace(root: &Path, path: &str, pattern: bool) -> String {
+    if !path.starts_with("../") && path != ".." {
+        return path.to_owned();
+    }
     let mut parts = path.split('/').peekable();
     let mut base = root;
     while parts.next_if_eq(&"..").is_some() {
@@ -550,10 +689,12 @@ fn importer_id(root: &Path, path: &str) -> String {
         .expect("workspace ancestor")
         .components()
         .peekable();
-    while from
-        .peek()
-        .is_some_and(|part| parts.peek().is_some_and(|name| part.as_os_str() == *name))
-    {
+    while from.peek().is_some_and(|part| {
+        parts.peek().is_some_and(|name| {
+            part.as_os_str() == *name
+                && !(pattern && name.contains(['*', '?', '[', '{', '(', '\\']))
+        })
+    }) {
         from.next();
         parts.next();
     }

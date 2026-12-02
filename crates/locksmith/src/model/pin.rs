@@ -1,8 +1,44 @@
 //! Interpret dependency specifiers and the package locators recorded in a lockfile.
 use crate::WorkspaceConfig;
 
-pub(crate) fn package_key(snapshot: &str) -> &str {
-    snapshot.split_once('(').map_or(snapshot, |(key, _)| key)
+fn is_suffix_token(token: &str) -> bool {
+    token.starts_with("patch_hash=")
+        || token.contains('@')
+        || crate::model::checksum::HashStyle::recognize(token).is_some()
+}
+
+/// Split the last balanced parenthesized group, including nested peer contexts.
+fn trailing_group(reference: &str) -> Option<(&str, &str)> {
+    let before_close = reference.strip_suffix(')')?;
+    let mut depth = 1;
+    for (i, byte) in before_close.bytes().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i > 0).then(|| (&reference[..i], &before_close[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// pnpm removes all trailing groups when deriving a packages key from a snapshot.
+#[must_use]
+pub fn package_key(mut snapshot: &str) -> &str {
+    while let Some((base, _)) = trailing_group(snapshot) {
+        snapshot = base;
+    }
+    snapshot
+}
+
+pub(crate) fn without_last_peer_suffix(reference: &str) -> Option<&str> {
+    trailing_group(reference)
+        .filter(|(_, token)| is_suffix_token(token))
+        .map(|(base, _)| base)
 }
 
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
@@ -35,6 +71,23 @@ pub(crate) fn alias(specifier: &str) -> Option<(&str, &str)> {
             .filter(|(name, _)| !name.is_empty())
             .unwrap_or((alias, "*")),
     )
+}
+
+pub(crate) fn is_dist_tag(selector: &str) -> bool {
+    !selector.is_empty()
+        && selector
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-!~*'()".contains(&c))
+}
+
+/// A recorded tag can witness its own importer pin, including a self-alias with a bare version.
+pub(crate) fn recorded_tag_alias(name: &str, specifier: &str, reference: &str) -> bool {
+    alias(specifier).is_some_and(|(target, selector)| {
+        is_dist_tag(selector)
+            && selector.parse::<node_semver::Range>().is_err()
+            && version_from_pin(name, target, package_key(reference))
+                .is_some_and(|v| v.parse::<node_semver::Version>().is_ok())
+    })
 }
 
 /// Use the runner's alias rules when known. With no version, a plain pin
@@ -73,6 +126,24 @@ impl WorkspaceConfig {
         }
     }
 
+    pub(crate) fn catalog_specifier<'a>(
+        &'a self,
+        name: &str,
+        specifier: &'a str,
+    ) -> Option<&'a str> {
+        let Some(catalog) = specifier.strip_prefix("catalog:") else {
+            return Some(specifier);
+        };
+        self.catalogs
+            .get(if catalog.is_empty() {
+                "default"
+            } else {
+                catalog
+            })?
+            .get(name)
+            .map(String::as_str)
+    }
+
     pub(crate) fn registry_request<'a>(
         &self,
         name: &'a str,
@@ -95,6 +166,36 @@ pub(crate) fn selector(value: &str) -> (&str, Option<&str>) {
         .skip(1)
         .find(|(_, c)| *c == '@')
         .map_or((value, None), |(i, _)| (&value[..i], Some(&value[i + 1..])))
+}
+
+// A recorded tag witnesses its own selection. A retained wildcard also
+// accepts a locked prerelease that would not be selected by a new range lookup.
+pub(crate) fn retains_declared_release(
+    name: &str,
+    specifier: &str,
+    range: &str,
+    reference: &str,
+    recorded: Option<&str>,
+    config: &WorkspaceConfig,
+) -> bool {
+    let same = recorded == Some(specifier);
+    if reference.starts_with("link:") {
+        return same;
+    }
+    if same && recorded_tag_alias(name, specifier, reference) {
+        return true;
+    }
+    let range = pinned_specifier(range, reference, Some(config));
+    if range == "*"
+        && version_from_pin(name, name, package_key(reference))
+            .is_some_and(|v| v.parse::<node_semver::Version>().is_ok())
+    {
+        return true;
+    }
+    if range.starts_with("npm:") || range.parse::<node_semver::Range>().is_ok() {
+        return range_accepts(name, range, reference);
+    }
+    same
 }
 
 pub(crate) fn range_accepts(name: &str, specifier: &str, reference: &str) -> bool {

@@ -125,7 +125,7 @@ pub(super) fn apply(
     };
     let overrides = manifest::Overrides::new(donor, after);
     let override_edits = changed_override_edges(docs, before, &names, &overrides);
-    let policy = config::ResolutionCompatibility::new(&before.resolution, &after.resolution, base);
+    let policy = config::ResolutionCompatibility::new(before, after, base);
     let affected = if changes_extensions || !override_edits.is_empty() {
         super::affected_by(base, |key| {
             let pkg = pin::package_key(key);
@@ -624,10 +624,12 @@ impl Projector<'_> {
                 && !unconditional
                 && old_edge != installed_edge
                 && old_edge.is_some()
-                && self
-                    .registry
-                    .is_some_and(|r| !r.unavailable_manifests.contains(pkg))
-                && self.config.resolution.pnpmfile_checksum.is_none()
+                && self.registry.is_some_and(|r| {
+                    !r.unavailable_manifests.contains(pkg)
+                        && (r.hook_processed
+                            || !self.config.resolution.has_pnpmfile()
+                                && base.get("pnpmfileChecksum").is_none())
+                })
                 && patch::hash_in_key(old).is_none()
             {
                 let group = installed_edge.or(old_edge).unwrap().0;
@@ -676,7 +678,6 @@ impl Projector<'_> {
                     });
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
-                        && self.config.resolution.pnpmfile_checksum.is_none()
                         && patch::hash_in_key(old).is_none()
                         && declaration.is_some_and(|d| d != spec)
                         && rules[0].contains_key(name)
@@ -685,6 +686,16 @@ impl Projector<'_> {
                         && let Some(pin) =
                             self.peers
                                 .exact_override([old, next], self.config, name, spec)
+                        && (!self.config.resolution.has_pnpmfile()
+                            || resolve::published::hook_requires_dependency(
+                                self.registry,
+                                self.config,
+                                &self.overrides,
+                                donor,
+                                pkg,
+                                name,
+                                spec,
+                            )?)
                     {
                         recovered = pin;
                         installed_edge = Some(("dependencies", recovered.as_str()));

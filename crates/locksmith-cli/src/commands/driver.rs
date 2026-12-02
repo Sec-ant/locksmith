@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-use locksmith::MergeContext;
+use locksmith::{Lockfile, MergeContext};
 
 use crate::{
     ExitStatus, Result,
@@ -238,6 +238,99 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
     }
 }
 
+/// A source can witness published records when its hook sees the same inputs.
+/// Importers use the declarations produced by executing the target hook.
+fn check_hook_declarations(
+    result: &Lockfile,
+    sources: &merge::Sources,
+    context: &MergeContext<'_>,
+    revisions: &[String; 3],
+    merged_tree: &str,
+    lock_path: &str,
+    hooks: &crate::hooks::Hooks,
+) -> Result<()> {
+    let Some(project) = result.project() else {
+        return Ok(());
+    };
+    let hook = &context.configuration.resolution.pnpmfile_checksum;
+    if !context.configuration.resolution.has_pnpmfile() {
+        if project.get("pnpmfileChecksum").is_some() {
+            return Err("source for the recorded pnpmfile is unavailable; merge with the effective workspace declarations".into());
+        }
+        return Ok(());
+    };
+    if !context
+        .configuration
+        .matches_pnpmfile(project.get("pnpmfileChecksum"))
+    {
+        return Err(
+            "pnpmfileChecksum differs; merge with the effective workspace declarations".into(),
+        );
+    }
+    if !hooks.reads_packages()
+        || context
+            .configuration
+            .has_identity_pnpmfile(project.get("pnpmfileChecksum"))
+    {
+        return Ok(());
+    }
+    let parsed;
+    let locks = match sources {
+        merge::Sources::Parsed(locks) => locks.each_ref().map(Some),
+        merge::Sources::Yaml(text) => {
+            parsed = text.each_ref().map(|yaml| Lockfile::parse(yaml).ok());
+            parsed.each_ref().map(Option::as_ref)
+        }
+    };
+    let inputs = crate::hooks::ParentInputs::new(context.configuration);
+    let mut witnesses = Vec::new();
+    for ((lock, config), revision) in locks.into_iter().zip(context.configurations).zip(revisions) {
+        let Some(source) = lock.and_then(Lockfile::project) else {
+            continue;
+        };
+        if &config.resolution.pnpmfile_checksum != hook
+            || source["pnpmfileChecksum"] != project["pnpmfileChecksum"]
+        {
+            continue;
+        }
+        if inputs
+            .witness(
+                source.get("pnpmfileChecksum"),
+                revision,
+                merged_tree,
+                lock_path,
+                || Ok(config),
+            )?
+            .is_some()
+        {
+            witnesses.push(source);
+        }
+    }
+    // A readPackage hook can also rewrite a published package's children.
+    // Records from a side with different inputs cannot witness those edges.
+    if witnesses.len() < locks.len() {
+        for section in ["packages", "snapshots"] {
+            for (id, record) in project[section].as_object().into_iter().flatten() {
+                if !witnesses.iter().any(|w| {
+                    w[section].get(id).is_some_and(|source| {
+                        if section == "snapshots" {
+                            locksmith::same_snapshot(source, record)
+                        } else {
+                            source == record
+                        }
+                    })
+                }) {
+                    return Err(format!(
+                        "pnpmfile may transform {section} / {id}; merge with the effective workspace declarations and verified package records"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve(
     files: [&OsString; 3],
     path: &str,
@@ -252,7 +345,7 @@ fn resolve(
     let [base, ours, theirs] = revisions
         .each_ref()
         .map(|r| Project::read(&mut blobs, r, prefix, None));
-    let sources = [base?, ours?, theirs?];
+    let mut sources = [base?, ours?, theirs?];
     let root_conflict = workspace::CONFIG_FILES
         .iter()
         .any(|p| conflicts.contains(format!("{prefix}{p}").as_bytes()));
@@ -273,19 +366,32 @@ fn resolve(
             locksmith::MergeTarget::Theirs => "theirs",
         }
     ));
-    let mut read = |path: &str| blobs.read(&tree, &format!("{prefix}{path}"));
-    let (root_name, root) =
-        workspace::read_named_manifest(".", &mut read)?.ok_or("missing root package manifest")?;
-    let (project, config, merge) =
+    let mut read = |path: &str, hook: bool| {
+        blobs.read_limit(
+            &tree,
+            &format!("{prefix}{path}"),
+            if hook {
+                crate::hooks::MAX_HOOK_BYTES
+            } else {
+                usize::MAX
+            },
+        )
+    };
+    let (root_name, root) = workspace::read_named_manifest(".", |p| read(p, false))?
+        .ok_or("missing root package manifest")?;
+    let ((project, hooks), config, merge) =
         target.workspace_for_candidate(Some(&root), locks.inputs(), |lock| -> Result<_> {
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
-            let project = Project::from_manifest(root.clone(), version, &mut read)?;
+            let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
+            let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts, ui)?;
             let config =
-                project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc"))?;
-            Ok((project, config))
+                project.bootstrap_configuration(lock.map(Into::into), || read(".npmrc", false))?;
+            Ok(((project, hooks), config))
         })?;
     let dependency_inputs = project_conflicts(&conflicts, prefix, &[&project])?;
-    let manifests = workspace::manifests(&project, &mut blobs, &tree, prefix)?;
+    hooks.prepare()?;
+    let mut manifests = workspace::manifests(&project, &mut blobs, &tree, prefix)?;
+    hooks.manifests(&mut manifests)?;
     if !blobs.conflicts.is_empty() {
         blobs.check_linked_conflicts(
             &tree,
@@ -296,6 +402,9 @@ fn resolve(
                 })
                 .map(|p| format!("{prefix}{p}")),
         )?;
+    }
+    for (source, revision) in sources.iter_mut().zip(revisions) {
+        crate::hooks::Hooks::configure_git(source, revision, prefix, 0, &BTreeSet::new(), ui)?;
     }
     let [base, ours, theirs] = sources.each_ref().map(|p| p.configuration());
     let configurations = [base?, ours?, theirs?];
@@ -326,6 +435,8 @@ fn resolve(
         settings: settings.as_deref(),
         credentials: credentials.as_deref(),
     });
-    let result = merge::with_context(&merge, &context, &project.config, network, ui)?;
+    let result = merge::with_context(&merge, &context, &project.config, &hooks, network, ui)?;
+    check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;
+    hooks.check_lock(&result)?;
     Ok(result.to_yaml(locksmith::FormatOptions::default())?)
 }

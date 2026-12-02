@@ -94,6 +94,15 @@ pub struct Cli {
     )]
     pub directory: Option<PathBuf>,
 
+    /// Allow workspace globs, patches, and hooks to ascend up to DIR (e.g. Rush subspaces)
+    #[arg(
+        long = "workspace-root",
+        value_name = "DIR",
+        global = true,
+        help_heading = "Global options"
+    )]
+    pub workspace_root: Option<PathBuf>,
+
     /// Control colored output
     #[arg(
         long,
@@ -254,9 +263,13 @@ pub struct ConvergeArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct RepairArgs {
-    /// Commit to repair
-    #[arg(value_name = "REF", default_value = "HEAD")]
-    pub reference: String,
+    /// Commit (defaults to HEAD) or lockfile path (with --context) to repair
+    #[arg(value_name = "REF")]
+    pub reference: Option<String>,
+
+    /// Read effective workspace manifests, configuration, and patches from JSON
+    #[arg(long, value_name = "FILE")]
+    pub context: Option<PathBuf>,
 
     /// Query the configured registry for missing release metadata
     #[arg(long)]

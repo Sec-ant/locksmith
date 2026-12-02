@@ -5,15 +5,23 @@ use crate::{
     model::pin, model::schema, resolve,
 };
 use serde_json::{Map, json};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+pub(super) type TarballPins = BTreeMap<(String, String), Vec<(String, &'static str)>>;
 
 pub(super) fn repair<'a>(
     doc: &'a Value,
     metadata: &Value,
-    evidence: &mut Evidence<'_>,
+    evidence: &Evidence<'_>,
+    effective_manifests: bool,
+    tarball_pins: &mut TarballPins,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
     let mut result = Cow::Borrowed(doc);
+    let mut donor = None;
     let mut used_catalogs = BTreeSet::new();
     let links = crate::model::workspace_links::WorkspaceLinks::new(
         context.manifests,
@@ -21,7 +29,7 @@ pub(super) fn repair<'a>(
     );
     let overrides = manifest::Overrides::new(metadata, context.configuration);
     let allow_importer_edit = |id: &str| {
-        if context.configuration.resolution.pnpmfile_checksum.is_some() {
+        if !effective_manifests && context.configuration.resolution.has_pnpmfile() {
             return Err(missing(
                 &["importers", id],
                 "pnpmfile may transform this manifest; repairing its importer requires the effective declarations",
@@ -79,21 +87,17 @@ pub(super) fn repair<'a>(
             let catalog = spec
                 .strip_prefix("catalog:")
                 .map(|c| if c.is_empty() { "default" } else { c });
-            let range = if let Some(catalog) = catalog {
-                let range = context
+            let range = match catalog {
+                Some(catalog) => context
                     .configuration
-                    .catalogs
-                    .get(catalog)
-                    .and_then(|c| c.get(name))
+                    .catalog_specifier(name, &spec)
                     .ok_or_else(|| {
                         missing(
                             &["catalogs", catalog, name],
                             "final workspace has no declaration",
                         )
-                    })?;
-                range.as_str()
-            } else {
-                &spec
+                    })?,
+                None => &spec,
             };
             let prior = old[group].get(name).or_else(|| {
                 schema::DEPENDENCY_GROUPS
@@ -108,6 +112,7 @@ pub(super) fn repair<'a>(
             } else {
                 None
             };
+            let tarball = catalog.is_some() && catalog::is_tarball_url(range);
             let retained = prior.and_then(|dep| dep["version"].as_str()).filter(|v| {
                 if let Some((link, _)) = &workspace_link {
                     return crate::model::workspace_links::same_link_pin(link, v);
@@ -115,12 +120,20 @@ pub(super) fn repair<'a>(
                 if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
                     return false;
                 }
-                fits(
+                if let Some(catalog) = catalog.filter(|_| tarball) {
+                    return metadata["catalogs"][catalog][name]["version"]
+                        .as_str()
+                        .is_some_and(|version| {
+                            catalog::tarball_record_matches(doc, name, range, v, version)
+                                != Some(false)
+                        });
+                }
+                pin::retains_declared_release(
                     name,
+                    &spec,
                     range,
                     v,
-                    prior.and_then(|d| d["specifier"].as_str()) == Some(spec.as_ref()),
-                    doc,
+                    prior.and_then(|d| d["specifier"].as_str()),
                     context.configuration,
                 )
             });
@@ -129,7 +142,7 @@ pub(super) fn repair<'a>(
                 update_catalog(
                     &mut result,
                     metadata,
-                    context.configuration,
+                    context,
                     catalog,
                     name,
                     range,
@@ -138,10 +151,10 @@ pub(super) fn repair<'a>(
                 )?;
             }
             let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
-                let key = graph::snapshot_key(name, pin, graph::section(doc, "snapshots"));
+                let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
                 doc["packages"].get(pin::package_key(&key)).is_some()
                     && doc["snapshots"].get(&key).is_none()
-                    && context.parents.iter().all(|(lock, _)| {
+                    && context.parents.iter().flatten().all(|(lock, _)| {
                         lock.project()
                             .and_then(|p| p["snapshots"].get(&key))
                             .is_none()
@@ -150,7 +163,8 @@ pub(super) fn repair<'a>(
             let version = match retained {
                 Some(v) if !dangling => v,
                 prior => {
-                    let candidate = evidence.resolved()?["importers"][id][group][name]["version"]
+                    let candidate = evidence.resolved(doc, &mut donor)?["importers"][id][group]
+                        [name]["version"]
                         .as_str()
                         .ok_or_else(|| {
                             missing(
@@ -167,6 +181,12 @@ pub(super) fn repair<'a>(
                     candidate
                 }
             };
+            if let Some(catalog) = catalog.filter(|_| tarball && !version.starts_with("link:")) {
+                tarball_pins
+                    .entry((catalog.into(), name.into()))
+                    .or_default()
+                    .push((id.clone(), group));
+            }
             if old[group][name]["specifier"].as_str() != Some(&spec)
                 || old[group][name]["version"].as_str() != Some(version)
             {
@@ -216,11 +236,52 @@ pub(super) fn repair<'a>(
     Ok(result)
 }
 
+// A missing package can leave multiple provisional catalog versions. Select one
+// header against all its consumers once their package records have been restored.
+pub(super) fn check_tarballs(
+    result: &mut Cow<'_, Value>,
+    context: &super::ParentSlots<'_>,
+    pins: TarballPins,
+) -> Result<(), LockfileError> {
+    for ((catalog, name), consumers) in pins {
+        let url = &context.configuration.catalogs[&catalog][&name];
+        let matches = |entry: &Value| {
+            catalog::entry_version(url, entry).is_some_and(|version| {
+                consumers.iter().all(|(id, group)| {
+                    result["importers"][id][*group][&name]["version"]
+                        .as_str()
+                        .is_some_and(|pin| {
+                            catalog::tarball_record_matches(result, &name, url, pin, version)
+                                == Some(true)
+                        })
+                })
+            })
+        };
+        if matches(&result["catalogs"][&catalog][&name]) {
+            continue;
+        }
+        let entry = context
+            .parents
+            .iter()
+            .flatten()
+            .filter_map(|(lock, _)| lock.project()?["catalogs"][&catalog].get(&name))
+            .find(|entry| matches(entry))
+            .ok_or_else(|| {
+                missing(
+                    &["catalogs", &catalog, &name],
+                    "locked tarball does not match the catalog URL and version",
+                )
+            })?;
+        result.to_mut()["catalogs"][&catalog][&name] = entry.clone();
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_catalog(
     result: &mut Cow<'_, Value>,
     metadata: &Value,
-    config: &crate::WorkspaceConfig,
+    context: &super::ParentSlots<'_>,
     catalog: &str,
     name: &str,
     range: &str,
@@ -229,6 +290,7 @@ fn update_catalog(
 ) -> Result<(), LockfileError> {
     // pnpm accepts a satisfied importer even when the lock contains
     // no snapshot for this catalog entry.
+    let config = context.configuration;
     let current = result["catalogs"][catalog].get(name);
     let entry_fits = |entry: &Value| {
         if workspace_link.is_some() {
@@ -237,11 +299,25 @@ fn update_catalog(
             catalog_fits(range, entry)
         }
     };
-    if retained.is_none() || current.is_some_and(|entry| !entry_fits(entry)) {
+    let tarball = catalog::is_tarball_url(range);
+    let needs_entry = match current {
+        Some(entry) => {
+            !entry_fits(entry)
+                || if tarball {
+                    metadata["catalogs"][catalog][name]
+                        .get("version")
+                        .is_some_and(|v| v != &entry["version"])
+                } else {
+                    retained.is_none()
+                }
+        }
+        None => tarball || retained.is_none(),
+    };
+    if needs_entry {
         let proposed = metadata["catalogs"][catalog].get(name);
         let entry = if let Some(entry) = proposed.filter(|e| entry_fits(e)) {
             entry.clone()
-        } else if let Some(pin) = retained {
+        } else if let Some(pin) = retained.filter(|_| !tarball) {
             let version = if let Some((_, pkg)) = workspace_link {
                 pkg.and_then(|p| p["version"].as_str())
                     .filter(|v| catalog::version_fits(range, v, Some(range)))
@@ -262,6 +338,7 @@ fn update_catalog(
                 name,
                 range,
                 config,
+                context.registry,
                 "missing catalog resolution".into(),
             ));
         };
@@ -275,7 +352,7 @@ fn update_catalog(
 fn prune_catalogs(
     doc: &Value,
     result: &mut Cow<'_, Value>,
-    context: &super::RepairContext<'_>,
+    context: &super::ParentSlots<'_>,
     used_catalogs: &BTreeSet<(String, String)>,
 ) -> Result<(), LockfileError> {
     // pnpm compares every catalog snapshot in the lock with the workspace,
@@ -320,28 +397,4 @@ fn prune_catalogs(
 
 fn catalog_fits(spec: &str, entry: &Value) -> bool {
     catalog::entry_version(spec, entry).is_some()
-}
-
-fn fits(
-    name: &str,
-    range: &str,
-    version: &str,
-    same_spec: bool,
-    doc: &Value,
-    config: &crate::WorkspaceConfig,
-) -> bool {
-    if version.starts_with("link:") {
-        return same_spec;
-    }
-    let range = pin::pinned_specifier(range, version, Some(config));
-    if range == "*"
-        && pin::version_from_pin(name, name, pin::package_key(version))
-            .is_some_and(|release| release.parse::<node_semver::Version>().is_ok())
-    {
-        return true;
-    }
-    if range.starts_with("npm:") || range.parse::<node_semver::Range>().is_ok() {
-        return catalog::accepts_pin(name, range, version, doc, Some(config));
-    }
-    same_spec
 }

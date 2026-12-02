@@ -22,7 +22,7 @@ use crate::{
 /// Parents are (lock, effective configuration) pairs. Their order does not
 /// authorize replacing a valid pin in the current lock.
 #[derive(Debug, Clone, Copy)]
-pub struct RepairContext<'a> {
+pub struct RepairContext<'a, P = (&'a Lockfile, &'a WorkspaceConfig)> {
     /// Final manifests keyed by importer path, including the root at `.`.
     pub manifests: &'a BTreeMap<String, Value>,
     /// Effective configuration for the lock being repaired.
@@ -30,16 +30,37 @@ pub struct RepairContext<'a> {
     /// Patch contents keyed by declared workspace-relative path.
     pub patches: &'a BTreeMap<String, String>,
     /// Additional locked graphs and the effective configuration of each graph.
-    pub parents: &'a [(&'a Lockfile, &'a WorkspaceConfig)],
+    pub parents: &'a [P],
     /// Optional published metadata supplied by the caller for missing resolutions.
     pub registry: Option<&'a RegistryMetadata>,
     /// Prune all `snapshots` and `packages` unreachable from workspace `importers`.
     pub no_orphans: bool,
 }
 
+impl<P> RepairContext<'_, P> {
+    /// Use different parent evidence with the same workspace and registry inputs.
+    #[must_use]
+    pub fn with_parents<'p, Q>(&'p self, parents: &'p [Q]) -> RepairContext<'p, Q> {
+        RepairContext {
+            parents,
+            configuration: self.configuration,
+            manifests: self.manifests,
+            patches: self.patches,
+            registry: self.registry,
+            no_orphans: self.no_orphans,
+        }
+    }
+}
+
+type Parent<'a> = (&'a Lockfile, &'a WorkspaceConfig);
+type ParentSlots<'a> = RepairContext<'a, Option<Parent<'a>>>;
+
 /// A parsed repair source that can be reused when more evidence becomes available.
 #[derive(Debug, Clone)]
-pub struct RepairInput(Lockfile);
+pub struct RepairInput {
+    lock: Lockfile,
+    rootless: bool,
+}
 
 /// Repair the supplied YAML against the final workspace. A healthy input is
 /// returned byte-for-byte. Missing or ambiguous evidence produces an error.
@@ -98,7 +119,10 @@ impl RepairInput {
     /// # Errors
     /// Malformed YAML, unsupported versions or conflicting duplicate records return an error.
     pub fn parse(text: &str) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, None).map(Self)
+        Lockfile::parse_for_repair(text, None).map(|lock| Self {
+            lock,
+            rootless: false,
+        })
     }
 
     /// Use a reconciled lock to select an existing copy of a conflicting
@@ -110,7 +134,10 @@ impl RepairInput {
         text: &str,
         reference: &Lockfile,
     ) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, reference.project()).map(Self)
+        Lockfile::parse_for_repair(text, reference.project()).map(|lock| Self {
+            lock,
+            rootless: false,
+        })
     }
 
     /// Reconcile the source projects to select existing copies of conflicting snapshots.
@@ -123,8 +150,23 @@ impl RepairInput {
         locks: [&Lockfile; 3],
         context: &MergeContext<'_>,
     ) -> Result<Self, LockfileError> {
-        let witness = resolve::resolve_project(locks, context)?;
+        if !can_witness_parents(context.configuration)
+            || !context
+                .configurations
+                .iter()
+                .all(|source| compatible_hook_extensions(context.configuration, source))
+        {
+            return Self::parse(text);
+        }
+        let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
         Self::parse_with_snapshot_reference(text, &witness)
+    }
+
+    /// Allow this repair to omit the root importer for a workspace known to have no root manifest.
+    #[must_use]
+    pub fn allow_rootless(mut self) -> Self {
+        self.rootless = true;
+        self
     }
 
     /// Check the source's bootstrap against the current workspace.
@@ -135,15 +177,11 @@ impl RepairInput {
         self.prepare_bootstrap(context).map(|_| ())
     }
 
-    fn prepare_bootstrap(
+    fn prepare_bootstrap<P>(
         &self,
-        context: &RepairContext<'_>,
+        context: &RepairContext<'_, P>,
     ) -> Result<Option<Value>, LockfileError> {
-        let lock = &self.0;
-        let root = context
-            .manifests
-            .get(".")
-            .ok_or_else(|| missing(&["manifests", "."], "the root manifest is required"))?;
+        let lock = &self.lock;
         if !context
             .configuration
             .matches_config_dependencies(lock.environment())
@@ -177,7 +215,14 @@ impl RepairInput {
                 return Err(LockfileError::InvalidGraph(issues));
             }
         }
-        lock.check_package_manager(root, Some(context.configuration))?;
+        if let Some(root) = context.manifests.get(".") {
+            lock.check_package_manager(root, Some(context.configuration))?;
+        } else if !self.rootless {
+            return Err(missing(
+                &["importers", "."],
+                "missing root package manifest",
+            ));
+        }
         Ok(env_pruned)
     }
 
@@ -186,18 +231,61 @@ impl RepairInput {
     /// # Errors
     /// Returns the workspace, graph and resolution errors described by [`repair`].
     pub fn apply(&self, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
-        let lock = &self.0;
+        self.apply_inner(context, false)
+    }
+
+    /// Repair the original source using caller-supplied effective manifests
+    /// (for example after running a pnpmfile hook).
+    ///
+    /// # Errors
+    /// Returns the workspace, graph and resolution errors described by [`repair`].
+    pub fn apply_effective(&self, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
+        self.apply_inner(context, true)
+    }
+
+    /// Repair effective manifests with explicit gaps in the ordered parent evidence.
+    /// An unavailable base keeps its slot even when the other parent is usable.
+    ///
+    /// # Errors
+    /// Returns the same workspace and resolution errors as [`Self::apply_effective`].
+    pub fn apply_effective_with_parent_slots(
+        &self,
+        context: &ParentSlots<'_>,
+    ) -> Result<Lockfile, LockfileError> {
+        self.apply_inner(context, true)
+    }
+
+    fn apply_inner<'a, P: Copy + Into<Option<Parent<'a>>>>(
+        &self,
+        context: &RepairContext<'a, P>,
+        effective_manifests: bool,
+    ) -> Result<Lockfile, LockfileError> {
+        let parents: Vec<_> = if can_witness_parents(context.configuration) {
+            context
+                .parents
+                .iter()
+                .map(|p| {
+                    (*p).into().filter(|(lock, source)| {
+                        compatible_hook_extensions(context.configuration, source)
+                            && lock.project().is_none_or(|doc| {
+                                source.matches_pnpmfile(doc.get("pnpmfileChecksum"))
+                            })
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let context = &context.with_parents(&parents);
+        let lock = &self.lock;
         let doc = lock
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
         let env_pruned = self.prepare_bootstrap(context)?;
-        let mut evidence = Evidence::new(lock, context);
+        let evidence = Evidence::new(lock, context);
         let current = (lock, context.configuration);
-        let sources = [
-            current,
-            context.parents.first().copied().unwrap_or(current),
-            context.parents.get(1).copied().unwrap_or(current),
-        ];
+        let parent = |i: usize| context.parents.get(i).copied().flatten().unwrap_or(current);
+        let sources = [current, parent(0), parent(1)];
         let docs = sources.map(|(lock, _)| {
             lock.project()
                 .ok_or_else(|| missing(&["parents"], "expected a project lockfile"))
@@ -210,14 +298,21 @@ impl RepairInput {
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
         )?;
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
-        let mut result = importers::repair(doc, &metadata, &mut evidence)?;
+        let mut tarball_pins = importers::TarballPins::new();
+        let mut result = importers::repair(
+            doc,
+            &metadata,
+            &evidence,
+            effective_manifests,
+            &mut tarball_pins,
+        )?;
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         loop {
             let closure = match graph::closure(&result, DocumentKind::Project, &roots) {
                 Ok(closure) => closure,
                 Err(_) => {
-                    fill_missing(&mut result, &mut evidence)?;
+                    fill_missing(&mut result, &evidence)?;
                     graph::closure(&result, DocumentKind::Project, &roots)?
                 }
             };
@@ -240,7 +335,7 @@ impl RepairInput {
             if matches!(result, Cow::Borrowed(_)) {
                 break;
             }
-            let edits = peers::affected(&result, &mut evidence)?;
+            let edits = peers::affected(&result, &evidence)?;
             if edits.is_empty() {
                 break;
             }
@@ -254,6 +349,7 @@ impl RepairInput {
                 ));
             }
         }
+        importers::check_tarballs(&mut result, context, tarball_pins)?;
         if context.no_orphans {
             let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
             let has_project_orphans = graph::section(&result, "snapshots")
@@ -284,34 +380,92 @@ impl RepairInput {
     }
 }
 
-fn fill_missing(
-    doc: &mut Cow<'_, Value>,
-    evidence: &mut Evidence<'_>,
-) -> Result<(), LockfileError> {
+// pnpm excludes global hook contents from its checksum. A local digest
+// without a path cannot attest to the location of relative imports either.
+fn can_witness_parents(config: &WorkspaceConfig) -> bool {
+    let resolution = &config.resolution;
+    !resolution.parameters.contains_key("globalPnpmfile")
+        && (resolution.parameters.contains_key("pnpmfile")
+            || !resolution
+                .pnpmfile_checksum
+                .as_ref()
+                .is_some_and(Value::is_string))
+}
+
+fn compatible_hook_extensions(target: &WorkspaceConfig, source: &WorkspaceConfig) -> bool {
+    !target.resolution.has_pnpmfile() || target.matches_hook_extensions(source)
+}
+
+fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
     for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
         enqueue(doc, "importers", id, record, &mut pending)?;
     }
-    while let Some(key) = pending.pop_first() {
-        if seen.contains(&key) {
-            continue;
+    let mut donor: Option<Lockfile> = None;
+    while !pending.is_empty() {
+        let mut deferred = BTreeSet::new();
+        while let Some(key) = pending.pop_first() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            for (section, id) in [
+                ("packages", pin::package_key(&key)),
+                ("snapshots", key.as_str()),
+            ] {
+                if doc[section].get(id).is_some() {
+                    continue;
+                }
+                if let Some(record) = evidence.record(doc, section, id)? {
+                    if donor.as_ref().is_some_and(|d| {
+                        d.project().expect("resolved project")[section].get(id) != Some(&record)
+                    }) {
+                        donor = None;
+                    }
+                    doc.to_mut()[section][id] = record;
+                } else {
+                    deferred.insert((section, id.to_owned()));
+                }
+            }
+            if let Some(snapshot) = doc["snapshots"].get(&key) {
+                enqueue(doc, "snapshots", &key, snapshot, &mut pending)?;
+            }
         }
-        if doc["snapshots"].get(&key).is_none() {
-            doc.to_mut()["snapshots"][&key] = evidence.record("snapshots", &key)?;
+        if deferred.is_empty() {
+            break;
         }
-        let pkg = pin::package_key(&key);
-        if doc["packages"].get(pkg).is_none() {
-            doc.to_mut()["packages"][pkg] = evidence.record("packages", pkg)?;
+        // Importer repairs already contain the desired pins. They cannot serve
+        // as independent evidence for reconstructing those same instances.
+        let source = evidence.lock.project().expect("parsed project");
+        let original_importers = &source["importers"];
+        if donor.is_none() && doc["importers"] != *original_importers {
+            let slot = &mut doc.to_mut()["importers"];
+            let repaired = std::mem::replace(slot, original_importers.clone());
+            let result = evidence.resolved(doc, &mut donor);
+            doc.to_mut()["importers"] = repaired;
+            result?;
         }
-        enqueue(
-            doc,
-            "snapshots",
-            &key,
-            &doc["snapshots"][&key],
-            &mut pending,
-        )?;
-        seen.insert(key);
+        let resolved = evidence.resolved(doc, &mut donor)?;
+        for (section, key) in deferred {
+            let record = resolved[section].get(&key).ok_or_else(|| {
+                crate::resolve::published::missing_locked(
+                    &[section, &key],
+                    &key,
+                    evidence.context.configuration,
+                    evidence.context.registry,
+                )
+                .unwrap_or_else(|| {
+                    missing(
+                        &[section, &key],
+                        "no matching record with this exact peer and patch identity",
+                    )
+                })
+            })?;
+            doc.to_mut()[section][&key] = record.clone();
+            if section == "snapshots" {
+                enqueue(doc, section, &key, record, &mut pending)?;
+            }
+        }
     }
     Ok(())
 }
@@ -336,15 +490,7 @@ fn enqueue(
         if version.starts_with("link:") {
             continue;
         }
-        let key = graph::snapshot_key(name, version, snapshots);
-        let key = if !snapshots.is_some_and(|m| m.contains_key(&key))
-            && crate::RegistryRequest::manifest(version).is_some()
-        {
-            version.to_owned()
-        } else {
-            key
-        };
-        pending.insert(key);
+        pending.insert(graph::repair_snapshot_key(name, version, snapshots));
     }
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));

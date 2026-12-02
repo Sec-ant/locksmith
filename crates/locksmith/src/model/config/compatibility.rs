@@ -59,6 +59,12 @@ pub(crate) fn optional_patterns(
 }
 
 impl ResolutionSettings {
+    /// Whether pnpm may run a local or global hook while resolving dependencies.
+    #[must_use]
+    pub fn has_pnpmfile(&self) -> bool {
+        self.pnpmfile_checksum.is_some() || self.parameters.contains_key("globalPnpmfile")
+    }
+
     pub(crate) fn ignored_optional_dependencies_match(
         &self,
         document: &Value,
@@ -110,7 +116,7 @@ fn wildcard(pattern: &str, value: &str) -> bool {
     true
 }
 
-const EXTENSION_GROUPS: [&str; 4] = [
+pub(crate) const EXTENSION_GROUPS: [&str; 4] = [
     "dependencies",
     "optionalDependencies",
     "peerDependencies",
@@ -156,14 +162,39 @@ pub(crate) struct ResolutionCompatibility<'a> {
 
 impl<'a> ResolutionCompatibility<'a> {
     pub(crate) fn new(
-        source: &'a ResolutionSettings,
-        target: &'a ResolutionSettings,
+        source: &'a WorkspaceConfig,
+        target: &'a WorkspaceConfig,
         document: &'a Value,
     ) -> Self {
+        let recorded = document.get("pnpmfileChecksum");
+        let source_hook_matches = source.matches_pnpmfile(recorded);
+        let source = &source.resolution;
+        let target = &target.resolution;
         let affects_resolution = |(key, value): &(&String, &Value)| {
             // The flag controls recording and frozen checks; it changes no pins.
             key.as_str() != INCLUDE_RESOLUTION_SETTINGS
+                && key.as_str() != "pnpmfile"
                 && (key.as_str() != "linkWorkspacePackages" || *value == "deep")
+        };
+        // A one-file checksum covers the content, not its path. Moving the file
+        // can change what its relative imports load.
+        let hook_paths_match = match (
+            source.parameters.get("pnpmfile"),
+            target.parameters.get("pnpmfile"),
+        ) {
+            (Some(paths), None) | (None, Some(paths)) => {
+                source.pnpmfile_checksum.is_none()
+                    && target.pnpmfile_checksum.is_none()
+                    && paths.as_array().is_some_and(|p| p.len() <= 1)
+            }
+            (source, target) => source == target,
+        };
+        let hook_contents_match = match (&source.pnpmfile_checksum, &target.pnpmfile_checksum) {
+            (Some(Value::String(_)), Some(Value::Object(_)))
+            | (Some(Value::Object(_)), Some(Value::String(_))) => {
+                crate::model::checksum::hooks_match(target.pnpmfile_checksum.as_ref(), recorded)
+            }
+            (source, target) => source == target,
         };
         let global = source.lock == target.lock
             && source.dedupe_peer_dependents == target.dedupe_peer_dependents
@@ -171,7 +202,9 @@ impl<'a> ResolutionCompatibility<'a> {
             && source.workspace_root_peers == target.workspace_root_peers
             && source.inject_workspace_packages == target.inject_workspace_packages
             && source.ignored_optional_dependencies == target.ignored_optional_dependencies
-            && source.pnpmfile_checksum == target.pnpmfile_checksum
+            && source_hook_matches
+            && hook_paths_match
+            && hook_contents_match
             && source
                 .parameters
                 .iter()
@@ -207,8 +240,7 @@ impl<'a> ResolutionCompatibility<'a> {
                 if !result.unchanged(key)
                     && let Some(additions) = result.additional_dependencies(key)
                     && (additions.is_empty()
-                        || (source.pnpmfile_checksum.is_none()
-                            && document.get("pnpmfileChecksum").is_none()))
+                        || (!source.has_pnpmfile() && document.get("pnpmfileChecksum").is_none()))
                 {
                     result.additions.insert(key, additions);
                 }

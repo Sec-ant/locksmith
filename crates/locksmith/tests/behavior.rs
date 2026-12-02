@@ -639,6 +639,132 @@ fn schema_version_spelling_does_not_create_a_conflict() {
 }
 
 #[test]
+fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_catalog() {
+    let url = "https://registry.example/tool(1).tgz";
+    let key = format!("tool@{url}");
+    let mut value = graph(
+        json!({".":{"dependencies":{"tool":{"specifier":"catalog:", "version":url}}}}),
+        json!({&key:{}}),
+    );
+    value["catalogs"] = json!({"default":{"tool":{"specifier":url,"version":"1.2.3"}}});
+    value["packages"][&key] = json!({"resolution":{"tarball":url},"version":"1.2.3"});
+    let validate = |doc| lock(doc).validate(locksmith::ValidateOptions::default());
+    validate(value.clone()).unwrap();
+    let mut redirected = value.clone();
+    redirected["catalogs"]["default"]["tool"]["specifier"] =
+        json!("https://REGISTRY.example:443/dir/../tool(1).tgz");
+    redirected["packages"][&key]["resolution"] = json!({"tarball":"https://cdn.example/content.tgz",
+        "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="});
+    validate(redirected.clone()).unwrap();
+    for (field, bad) in [
+        ("integrity", "sha256-invalid"),
+        ("tarball", "file:tool.tgz"),
+    ] {
+        let mut invalid = redirected.clone();
+        invalid["packages"][&key]["resolution"][field] = json!(bad);
+        assert!(validate(invalid).is_err(), "{field}");
+    }
+
+    // Aliased tarball URL recorded as `real-package@URL` in the importer and packages section.
+    let alias_url = "https://registry.example/real-package(1).tgz";
+    let alias_key = format!("real-package@{alias_url}");
+    let mut aliased = graph(
+        json!({".":{"dependencies":{"alias":{"specifier":"catalog:", "version":&alias_key}}}}),
+        json!({&alias_key:{}}),
+    );
+    aliased["catalogs"] = json!({"default":{"alias":{"specifier":alias_url,"version":"1.2.3"}}});
+    aliased["packages"][&alias_key] = json!({"resolution":{"tarball":alias_url},"version":"1.2.3"});
+    validate(aliased).unwrap();
+
+    // Tarball URL ending with `)` in pnpm 10's exact lockfile shape:
+    // `packages` strips the trailing `(1)` while `snapshots` and `resolution.tarball` keep it.
+    let paren_url = "https://registry.example/tool.tgz?build=(1)";
+    let paren_doc = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": paren_url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": paren_url}
+                }
+            }
+        },
+        "packages": {
+            "tool@https://registry.example/tool.tgz?build=": {
+                "resolution": {"tarball": paren_url},
+                "version": "1.2.3"
+            }
+        },
+        "snapshots": {
+            format!("tool@{paren_url}"): {}
+        }
+    });
+    validate(paren_doc.clone()).unwrap();
+    let mut shadow = paren_doc;
+    let normalized = "tool@https://registry.example/tool.tgz?build=";
+    shadow["packages"][format!("tool@{paren_url}")] = shadow["packages"][normalized].clone();
+    shadow["packages"][normalized]["version"] = json!("9.9.9");
+    assert!(validate(shadow).is_err());
+
+    // The catalog URL ends with a literal peer-shaped group. Only groups
+    // appended after the complete declared URL identify peer instances.
+    let literal = "https://registry.example/tool.tgz?build=(peer@2.0.0)";
+    for suffix in ["", "(host@3.0.0)", "(host@3.0.0)(peer@4.0.0)"] {
+        let reference = format!("@scope/tool@{literal}{suffix}");
+        let mut doc = graph(
+            json!({".":{"dependencies":{"alias":{"specifier":"catalog:","version":reference}}}}),
+            json!({&reference:{}}),
+        );
+        doc["catalogs"] = json!({"default":{"alias":{"specifier":literal,"version":"1.2.3"}}});
+        doc["packages"]["@scope/tool@https://registry.example/tool.tgz?build="] =
+            json!({"resolution":{"tarball":literal},"version":"1.2.3"});
+        validate(doc.clone()).unwrap();
+        doc["catalogs"]["default"]["alias"]["specifier"] =
+            json!("https://registry.example/tool.tgz?build=(other@2.0.0)");
+        assert!(validate(doc).is_err());
+    }
+
+    // Percent-encoded parentheses in the importer pin and packages key also validate.
+    let encoded_url = "https://registry.example/tool.tgz?build=%281%29";
+    let encoded_key = format!("tool@{encoded_url}");
+    let encoded_doc = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": paren_url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": encoded_url}
+                }
+            }
+        },
+        "packages": {
+            &encoded_key: {
+                "resolution": {"tarball": paren_url},
+                "version": "1.2.3"
+            }
+        },
+        "snapshots": {
+            &encoded_key: {}
+        }
+    });
+    validate(encoded_doc).unwrap();
+
+    let mut wrong_release = value.clone();
+    wrong_release["catalogs"]["default"]["tool"]["version"] = json!("1.2.4");
+    assert!(validate(wrong_release).is_err());
+    value["catalogs"]["default"]["tool"]["specifier"] = json!("https://registry.example/other.tgz");
+    assert!(validate(value).is_err());
+}
+
+#[test]
 fn catalogs_support_scoped_npm_aliases() {
     let mut value = graph(
         json!({"app":{"dependencies":{"compiler":{"specifier":"catalog:tools","version":"@scope/compiler@6.0.2"}}}}),

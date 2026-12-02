@@ -1532,6 +1532,75 @@ fn an_exact_override_restores_the_required_extension_in_each_consumers_peer_scop
         result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
 
+    let global = |mut config: WorkspaceConfig| {
+        config
+            .resolution
+            .parameters
+            .insert("globalPnpmfile".into(), json!("policy.cjs"));
+        config
+    };
+    let before_hook = global(before.clone());
+    let after_hook = global(after.clone());
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let host_integrity = |lock: &Lockfile| {
+        let mut doc = lock.project().unwrap().clone();
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = json!(integrity);
+        parse(doc)
+    };
+    let check = |registry: Option<&locksmith::RegistryMetadata>| {
+        converge(
+            &host_integrity(&base),
+            &host_integrity(&installed),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before_hook),
+                configuration: Some(&after_hook),
+                registry,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(check(None).is_err());
+    for keeps_edge in [true, false] {
+        let mut effective = locksmith::RegistryMetadata::for_pnpmfile();
+        let mut raw = json!({"name":"host","version":"1.0.0","peerDependencies":{"ui":"*"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}});
+        if keeps_edge {
+            raw["dependencies"] = json!({"addon":"1.0.0"});
+        }
+        effective
+            .insert(
+                &locksmith::RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                raw,
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let got = check(Some(&effective));
+        if keeps_edge {
+            let out = got.unwrap();
+            for ui in ["1.0.0", "2.0.0"] {
+                assert_eq!(
+                    out.project().unwrap()["snapshots"][format!("host@1.0.0(ui@{ui})")]["dependencies"]
+                        ["addon"],
+                    format!("2.0.0(ui@{ui})")
+                );
+            }
+            after_hook
+                .verify_converged_publications(
+                    &out,
+                    &host_integrity(&base),
+                    &host_integrity(&installed),
+                    Some(&effective),
+                )
+                .unwrap();
+        } else {
+            assert!(got.is_err());
+        }
+    }
     let base = make(false, false);
     let installed = make(true, false);
     installed
@@ -1799,4 +1868,66 @@ fn catalog_projection_rejects_links_to_the_wrong_existing_destination() {
             Err(LockfileError::ResolutionRequired { path, .. }) if path == ["importers", "app", "dependencies", "dep"]
         ));
     }
+}
+
+#[test]
+fn a_qualified_override_can_retain_a_baseline_pin_using_the_hook_processed_declaration() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let before = WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"hook"})).unwrap();
+    let overrides = json!({"parent>child@^1":"^1"});
+    let after =
+        WorkspaceConfig::from_pnpm(&json!({"pnpmfileChecksum":"hook","overrides":overrides}))
+            .unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let make = |child: &str, updated: bool| {
+        let mut doc = json!({"lockfileVersion":"9.0","pnpmfileChecksum":"hook","importers":{".":{"dependencies":{"parent":{"specifier":"1","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},format!("child@{child}"):{"resolution":{"integrity":integrity}}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"child":child}},format!("child@{child}"): {}}});
+        if updated {
+            doc["overrides"] = overrides.clone();
+        }
+        parse(doc)
+    };
+    let base = make("1.0.0", false);
+    let candidate = make("1.1.0", true);
+    let req = RegistryRequest::Manifest {
+        name: "parent".into(),
+        version: "1.0.0".into(),
+    };
+    let mut effective = RegistryMetadata::for_pnpmfile();
+    let run = |registry: &RegistryMetadata| {
+        converge(
+            &base,
+            &candidate,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                registry: Some(registry),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(
+        matches!(run(&effective), Err(LockfileError::ResolutionRequired{request:Some(r),..}) if *r==req)
+    );
+    let raw = json!({"name":"parent","version":"1.0.0","dependencies":{"child":"^1"},"dist":{"integrity":integrity,"tarball":"https://example.org/parent/-/parent-1.0.0.tgz"}});
+    for (mut registry, pin) in [
+        (RegistryMetadata::default(), "1.1.0"),
+        (effective.clone(), "1.0.0"),
+    ] {
+        registry
+            .insert(&req, raw.clone(), "https://example.org/", false)
+            .unwrap();
+        assert_eq!(
+            run(&registry).unwrap().project().unwrap()["snapshots"]["parent@1.0.0"]["dependencies"]
+                ["child"],
+            pin
+        );
+    }
+    effective.skip_manifest("parent", "1.0.0");
+    assert_eq!(
+        run(&effective).unwrap().project().unwrap()["snapshots"]["parent@1.0.0"]["dependencies"]["child"],
+        "1.1.0"
+    );
 }

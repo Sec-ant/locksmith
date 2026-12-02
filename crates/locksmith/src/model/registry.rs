@@ -60,11 +60,12 @@ impl RegistryRequest {
 
     pub(crate) fn version(name: &str, specifier: &str) -> Option<Self> {
         let (name, selector) = pin::alias(specifier).unwrap_or((name, specifier));
-        (valid_name(name) && (selector.parse::<node_semver::Range>().is_ok() || tag(selector)))
-            .then(|| Self::Version {
-                name: name.into(),
-                selector: selector.into(),
-            })
+        (valid_name(name)
+            && (selector.parse::<node_semver::Range>().is_ok() || pin::is_dist_tag(selector)))
+        .then(|| Self::Version {
+            name: name.into(),
+            selector: selector.into(),
+        })
     }
 
     pub(crate) fn manifest(key: &str) -> Option<Self> {
@@ -93,16 +94,53 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
-fn tag(selector: &str) -> bool {
-    selector.starts_with(|c: char| c.is_ascii_alphabetic())
-        && selector
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+// A registry may record the conventional tarball URL in just one of two
+// locks. Keep its explicit locator when combining verified peer instances.
+pub(crate) fn shared_registry_tarball<'a>(
+    release: &str,
+    a: &'a Value,
+    b: &'a Value,
+) -> Option<&'a Value> {
+    let (implicit, explicit) = if a.get("tarball").is_some() {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let integrity = implicit.get("integrity")?;
+    if implicit.as_object()?.len() != 1
+        || explicit.as_object()?.len() != 2
+        || explicit.get("integrity")? != integrity
+        || !integrity
+            .as_str()?
+            .split_ascii_whitespace()
+            .any(valid_digest)
+    {
+        return None;
+    }
+    let RegistryRequest::Manifest { name, version } = RegistryRequest::manifest(release)? else {
+        return None;
+    };
+    let tarball = explicit.get("tarball")?;
+    let url = url::Url::parse(tarball.as_str()?).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path().ends_with(&registry_tarball("", &name, &version)))
+    .then_some(tarball)
+}
+
+pub(super) fn registry_tarball(registry: &str, name: &str, version: &str) -> String {
+    let bare = name.rsplit('/').next().expect("package name");
+    let base = registry.trim_end_matches('/');
+    format!("{base}/{name}/-/{bare}-{version}.tgz")
 }
 
 /// Published releases and selected versions available as additional resolution evidence.
 #[derive(Debug, Default, Clone)]
 pub struct RegistryMetadata {
+    pub(crate) hook_processed: bool,
     pub(crate) unavailable_manifests: BTreeSet<String>,
     pub(crate) releases: BTreeMap<String, Publication>,
     selections: Selections,
@@ -118,6 +156,16 @@ pub(crate) struct Publication {
 }
 
 impl RegistryMetadata {
+    /// Create a registry evidence set whose caller runs the target workspace's
+    /// readPackage hook on every release before inserting it.
+    #[must_use]
+    pub fn for_pnpmfile() -> Self {
+        Self {
+            hook_processed: true,
+            ..Self::default()
+        }
+    }
+
     /// Record an unsuccessful original-manifest lookup during convergence.
     /// The installed edge remains usable, and other packages can still converge.
     pub fn skip_manifest(&mut self, name: &str, version: &str) {
@@ -213,7 +261,7 @@ impl RegistryMetadata {
             RegistryRequest::Manifest { .. } => version == selector,
             RegistryRequest::Version { .. } => match selector.parse::<node_semver::Range>() {
                 Ok(_) => selector == "*" || pin::matches_version(selector, Some(version)),
-                Err(_) => tag(selector),
+                Err(_) => pin::is_dist_tag(selector),
             },
         };
         if !valid {
@@ -249,11 +297,7 @@ impl RegistryMetadata {
         {
             return Err(invalid("invalid HTTP(S) distribution URL"));
         }
-        let bare = name.rsplit('/').next().expect("name");
-        let expected = format!(
-            "{}/{name}/-/{bare}-{version}.tgz",
-            registry.trim_end_matches('/')
-        );
+        let expected = registry_tarball(registry, name, version);
         let normalized = tarball;
         if include_tarball
             || expected.split_once("://").map(|(_, url)| url)
@@ -291,7 +335,7 @@ impl RegistryMetadata {
     }
 }
 
-fn valid_digest(token: &str) -> bool {
+pub(super) fn valid_digest(token: &str) -> bool {
     let Some((algorithm, digest)) = token.split_once('-') else {
         return false;
     };

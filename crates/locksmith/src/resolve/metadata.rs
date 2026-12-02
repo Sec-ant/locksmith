@@ -57,10 +57,7 @@ pub(crate) fn check_repair_configuration(
     ) {
         return Err(mismatch("packageExtensionsChecksum"));
     }
-    if !crate::model::checksum::hooks_match(
-        cfg.resolution.pnpmfile_checksum.as_ref(),
-        doc.get("pnpmfileChecksum"),
-    ) {
+    if !cfg.matches_pnpmfile(doc.get("pnpmfileChecksum")) {
         return Err(mismatch("pnpmfileChecksum"));
     }
     if !cfg.matches_optional_header_for_repair(doc)? {
@@ -156,6 +153,9 @@ pub(crate) fn resolve(
             if source_values[side] != value {
                 return false;
             }
+            if field == "pnpmfileChecksum" {
+                return config.matches_pnpmfile(docs[side].get(lock_field));
+            }
             if field == "packageExtensions"
                 && let Some(encoding) = config.extension_checksum
                 && let Some(hash) = docs[side].get(lock_field).and_then(Value::as_str)
@@ -193,10 +193,12 @@ pub(crate) fn resolve(
                 )),
             }
         } else {
-            return Err(missing(
-                &[field],
-                "no input contains metadata for the final configuration",
-            ));
+            let reason = if field == "pnpmfileChecksum" {
+                "no input lockfile records the hook for the effective workspace declarations; regenerate a source lockfile with pnpm"
+            } else {
+                "no input contains metadata for the final configuration"
+            };
+            return Err(missing(&[field], reason));
         };
         if let Some(value) = recorded {
             output[lock_field] = value;
@@ -205,6 +207,7 @@ pub(crate) fn resolve(
         }
     }
     let catalogs = &config.catalogs;
+    let mut tarball_refs = [None, None, None];
     let mut versions = std::array::from_fn::<_, 3, _>(|_| None);
     for (catalog, entries) in catalogs {
         for (name, specifier) in entries {
@@ -220,6 +223,26 @@ pub(crate) fn resolve(
                     if pin::alias(recorded).map(|(n, _)| n) != pin::alias(effective).map(|(n, _)| n)
                     {
                         return None;
+                    }
+                    if catalog::is_tarball_url(effective) {
+                        let doc = docs[*side];
+                        let refs = tarball_refs[*side]
+                            .get_or_insert_with(|| catalog::tarball_references(doc));
+                        if catalog::tarball_record_matches(doc, name, effective, effective, version)
+                            == Some(false)
+                            || refs
+                                .get(&(catalog.as_str(), name.as_str()))
+                                .is_some_and(|refs| {
+                                    refs.iter().any(|r| {
+                                        catalog::tarball_snapshot_key(name, effective, r).is_some()
+                                            && catalog::tarball_record_matches(
+                                                doc, name, effective, r, version,
+                                            ) == Some(false)
+                                    })
+                                })
+                        {
+                            return None;
+                        }
                     }
                     catalog::version_fits(effective, version, Some(recorded))
                         .then(|| json!({"specifier":specifier,"version":version}))

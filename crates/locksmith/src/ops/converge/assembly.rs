@@ -52,7 +52,7 @@ pub(super) fn from_edges(
         protect(baseline, Some(chosen), "snapshots", key, &mut conflicts);
     }
     for key in selected.packages.intersection(&protected.packages) {
-        if same_package(&baseline["packages"][key], &current["packages"][key]) {
+        if graph::same_package(&baseline["packages"][key], &current["packages"][key]) {
             continue;
         }
         protect(
@@ -73,7 +73,7 @@ pub(super) fn from_edges(
         replace_entry(output, current, "snapshots", key);
     }
     for key in &selected.packages {
-        if !same_package(&output["packages"][key], &current["packages"][key]) {
+        if !graph::same_package(&output["packages"][key], &current["packages"][key]) {
             replace_entry(output, current, "packages", key);
         }
     }
@@ -102,17 +102,6 @@ pub(super) fn from_edges(
         return Err(LockfileError::Conflicts(conflicts));
     }
     Ok(result)
-}
-
-// A registry deprecation notice may change after the immutable artifact was published.
-pub(super) fn same_package(a: &Value, b: &Value) -> bool {
-    a == b
-        || a["resolution"]["integrity"].is_string()
-            && a.get("deprecated") != b.get("deprecated")
-            && [a, b].into_iter().all(|doc| {
-                doc.as_object()
-                    .is_some_and(|m| m.keys().all(|k| k == "deprecated" || a.get(k) == b.get(k)))
-            })
 }
 
 fn copy_optional(record: &mut Value, source: &Value) {
@@ -176,7 +165,8 @@ fn retain_children(
     let overrides = crate::model::manifest::Overrides::new(base, config);
     let mut versions = None;
     let lookup = options.registry.is_some()
-        && base.get("pnpmfileChecksum").is_none()
+        && ((!config.resolution.has_pnpmfile() && base.get("pnpmfileChecksum").is_none())
+            || options.registry.is_some_and(|data| data.hook_processed))
         && (base.get("packageExtensionsChecksum").is_none()
             || config.resolution.package_extensions.is_some());
     for key in selected {
@@ -190,7 +180,7 @@ fn retain_children(
             continue;
         };
         let pkg = &candidate["packages"][parent];
-        let witnessed = !old.is_null() && same_package(pkg, &base["packages"][parent]);
+        let witnessed = !old.is_null() && graph::same_package(pkg, &base["packages"][parent]);
         if !pkg["resolution"]["integrity"].is_string()
             || (!witnessed && patch::hash_in_key(key).is_some())
         {

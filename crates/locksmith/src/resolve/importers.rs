@@ -1,7 +1,7 @@
 //! Select workspace pins, then bind each importer to its final peer providers.
 use super::{GraphSources, MergeContext, opaque, peer_names};
 use crate::{
-    LockfileError, Value,
+    LockfileError, RegistryRequest, Value,
     model::graph,
     model::manifest,
     model::patch,
@@ -10,7 +10,7 @@ use crate::{
     model::workspace_links::{WorkspaceLinks, injected, same_link_pin},
     peer,
 };
-use crate::{model::catalog::accepts_pin, model::error::missing, model::pin::reference};
+use crate::{model::catalog::accepts_pin_from, model::error::missing, model::pin::reference};
 use serde_json::{Map, json};
 use std::{
     borrow::Cow,
@@ -39,7 +39,6 @@ pub(super) fn select(
     preferences: &super::preference::Preferences,
     additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<SelectedImporters, LockfileError> {
-    let docs = sources.documents();
     let mut importers = Map::new();
     let selector = PinSelector {
         context,
@@ -86,7 +85,7 @@ pub(super) fn select(
                 .unwrap_or(context.configuration)
                 .resolution
                 .workspace_root_peers;
-            peer::importer_providers(&docs[side]["importers"], id, global)
+            peer::importer_providers(sources.inputs[side].previous_importers, id, global)
         });
         selector.adopt_configured_roots(
             id,
@@ -139,6 +138,7 @@ struct ImporterDependency<'a> {
     id: &'a str,
     name: &'a str,
     specifier: &'a str,
+    release: Option<&'a str>,
 }
 
 struct PinSelector<'a, 'graph> {
@@ -212,7 +212,14 @@ impl PinSelector<'_, '_> {
             && !sources.inputs[target].matches_configuration
             && sources.inputs[target].unchanged_rules
             && let Some(pin) = super::preference::dependency(docs[target], id, name)
-            && accepts_pin(name, specifier, pin, output, Some(configuration))
+            && accepts_pin_from(
+                name,
+                specifier,
+                pin,
+                output,
+                docs[target],
+                Some(configuration),
+            )
         {
             let key = graph::snapshot_key(name, pin, graph::section(docs[target], "snapshots"));
             if sources.inputs[target].compatibility.unchanged(&key)
@@ -227,24 +234,75 @@ impl PinSelector<'_, '_> {
                 }));
             }
         }
-        let dependency = ImporterDependency {
+        let mut dependency = ImporterDependency {
             id,
             name,
             specifier,
+            release: None,
         };
+        // Repair may rebind peers of a retained release. Only a new or
+        // incompatible declaration allows the registry to select another release.
+        let retained = if sources.repair && local.is_none() {
+            self.retained_release(dependency)
+        } else {
+            None
+        };
+        dependency.release = retained.as_deref();
         let selected = self
             .locked_pin(dependency, local, alternative)
-            .or_else(|| self.published_pin(name, specifier))
+            .or_else(|| match dependency.release {
+                Some(key) => self.publication_pin(name, key),
+                None => self.published_pin(name, specifier),
+            })
             .ok_or_else(|| {
+                let path = ["importers", id, group, name];
+                if let Some(key) = retained {
+                    return super::published::missing_locked(
+                        &path,
+                        &key,
+                        configuration,
+                        sources.registry,
+                    )
+                    .unwrap_or_else(|| missing(&path, "missing instance of the locked release"));
+                }
                 super::published::need_version(
-                    &["importers", id, group, name],
+                    &path,
                     name,
                     specifier,
                     configuration,
+                    sources.registry,
                     format!("no locked resolution satisfies {specifier}"),
                 )
             })?;
         Ok(preferred_local(&selected.key).unwrap_or(selected))
+    }
+
+    fn retained_release(&self, dependency: ImporterDependency<'_>) -> Option<String> {
+        let doc = self.sources.inputs[self.context.target.index()].document;
+        let importer = doc["importers"].get(dependency.id)?;
+        let snapshots = graph::section(doc, "snapshots");
+        let dep = schema::DEPENDENCY_GROUPS
+            .iter()
+            .find_map(|group| importer[*group].get(dependency.name))?;
+        let reference = dep["version"].as_str()?;
+        let key = graph::repair_snapshot_key(dependency.name, reference, snapshots);
+        let config = self.context.configuration;
+        let range = config.catalog_specifier(dependency.name, dependency.specifier)?;
+        let release = pin::package_key(&key);
+        let request = RegistryRequest::version(
+            dependency.name,
+            pin::pinned_specifier(range, reference, Some(config)),
+        )?;
+        (RegistryRequest::manifest(release)?.name() == request.name()
+            && pin::retains_declared_release(
+                dependency.name,
+                dependency.specifier,
+                range,
+                reference,
+                dep["specifier"].as_str(),
+                config,
+            ))
+        .then(|| release.to_owned())
     }
 
     fn locked_pin(
@@ -312,11 +370,7 @@ impl PinSelector<'_, '_> {
         pass: CandidatePass,
         unpatched: &mut Option<Pin>,
     ) -> Option<Pin> {
-        let ImporterDependency {
-            id,
-            name,
-            specifier,
-        } = dependency;
+        let ImporterDependency { id, name, .. } = dependency;
         let source = &self.sources.inputs[side];
         let importer = source.document.get("importers")?.get(id)?;
         let snapshots = graph::section(source.document, "snapshots");
@@ -327,21 +381,26 @@ impl PinSelector<'_, '_> {
             let Some(reference) = dep.get("version").and_then(Value::as_str) else {
                 continue;
             };
-            let matches_specifier = local.is_some_and(|pin| same_link_pin(pin, reference))
-                || accepts_pin(
-                    name,
-                    specifier,
-                    reference,
-                    self.output,
-                    Some(self.context.configuration),
-                )
-                || dep.get("specifier").and_then(Value::as_str) == Some(specifier)
-                    && opaque(specifier);
-            if !matches_specifier {
-                continue;
-            }
             let key = graph::snapshot_key(name, reference, snapshots);
-            if !source.compatibility.accepts(&key)
+            let matches_specifier = match dependency.release {
+                Some(release) => pin::package_key(&key) == release,
+                None => {
+                    local.is_some_and(|pin| same_link_pin(pin, reference))
+                        || accepts_pin_from(
+                            name,
+                            dependency.specifier,
+                            reference,
+                            self.output,
+                            source.document,
+                            Some(self.context.configuration),
+                        )
+                        || dep["specifier"].as_str() == Some(dependency.specifier)
+                            && (opaque(dependency.specifier)
+                                || pin::recorded_tag_alias(name, dependency.specifier, reference))
+                }
+            };
+            if !matches_specifier
+                || !source.compatibility.accepts(&key)
                 || source.compatibility.unchanged(&key) == matches!(pass, CandidatePass::Rebuild)
             {
                 continue;
@@ -353,6 +412,26 @@ impl PinSelector<'_, '_> {
                     reference: reference.to_owned(),
                     borrowed: false,
                 });
+            }
+            // The importer already pinned this release. A fetched publication can
+            // fill its missing snapshot without asking the registry to select again.
+            if self.sources.repair
+                && self.sources.registry.is_some()
+                && !snapshots.is_some_and(|map| map.contains_key(&key))
+            {
+                let published = self.sources.inputs[super::PUBLISHED].document;
+                let candidate =
+                    graph::snapshot_key(name, reference, graph::section(published, "snapshots"));
+                if published["snapshots"].get(&candidate).is_some()
+                    && self.sources.authorized_patch(&candidate, self.output)
+                {
+                    return Some(Pin {
+                        side: super::PUBLISHED,
+                        key: candidate,
+                        reference: reference.into(),
+                        borrowed: true,
+                    });
+                }
             }
             if source
                 .document
@@ -387,6 +466,7 @@ impl PinSelector<'_, '_> {
             id,
             name,
             specifier,
+            ..
         } = dependency;
         let docs = self.sources.documents();
         let mainline = docs[self.context.target.index()];
@@ -407,11 +487,12 @@ impl PinSelector<'_, '_> {
                 continue;
             }
             let version = reference(name, key);
-            if accepts_pin(
+            if accepts_pin_from(
                 name,
                 specifier,
                 &version,
                 self.output,
+                docs[side],
                 Some(self.context.configuration),
             ) {
                 return Some(Pin {
@@ -451,6 +532,9 @@ impl PinSelector<'_, '_> {
             configuration.registry_request(name, catalog_specifier.unwrap_or(specifier));
         for &(side, key) in self.sources.candidates().get(actual).into_iter().flatten() {
             if side == super::PUBLISHED
+                || dependency
+                    .release
+                    .is_some_and(|r| r != pin::package_key(key))
                 || !self.matches_pass(side, pass)
                 || self.sources.inputs[side].compatibility.unchanged(key)
                     == matches!(pass, CandidatePass::Rebuild)
@@ -458,7 +542,15 @@ impl PinSelector<'_, '_> {
                 continue;
             }
             let version = reference(name, key);
-            if accepts_pin(name, specifier, &version, self.output, Some(configuration))
+            if (dependency.release.is_some()
+                || accepts_pin_from(
+                    name,
+                    specifier,
+                    &version,
+                    self.output,
+                    self.sources.inputs[side].document,
+                    Some(configuration),
+                ))
                 && let Ok(desired) = self.sources.desired_patch(key, self.output)
             {
                 let pin = Pin {
@@ -479,21 +571,14 @@ impl PinSelector<'_, '_> {
     fn published_pin(&self, name: &str, specifier: &str) -> Option<Pin> {
         let registry = self.sources.registry?;
         let configuration = self.context.configuration;
-        let effective = specifier
-            .strip_prefix("catalog:")
-            .and_then(|catalog| {
-                configuration
-                    .catalogs
-                    .get(if catalog.is_empty() {
-                        "default"
-                    } else {
-                        catalog
-                    })?
-                    .get(name)
-            })
-            .map_or(specifier, String::as_str);
+        let effective = configuration.catalog_specifier(name, specifier)?;
         let (actual, selector) = configuration.registry_request(name, effective);
         let choice = registry.selected_direct(actual, selector)?;
+        self.publication_pin(name, choice)
+    }
+
+    fn publication_pin(&self, name: &str, choice: &str) -> Option<Pin> {
+        let (actual, _) = choice.rsplit_once('@')?;
         self.sources
             .candidates()
             .get(actual)?

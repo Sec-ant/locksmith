@@ -81,11 +81,13 @@ pub(crate) fn with_context(
     merge: &locksmith::ContextualMerge<'_>,
     context: &MergeContext<'_>,
     raw: &Value,
+    hooks: &crate::hooks::Hooks,
     network: Option<ProjectRc<'_>>,
     ui: &Ui,
 ) -> Result<Lockfile> {
     let result = crate::registry::resolve(
         crate::registry::Lookup::Merge,
+        hooks,
         network,
         raw,
         context
@@ -180,6 +182,7 @@ pub fn from_file<P: AsRef<Path>>(
         &merge,
         &context,
         &settings,
+        &crate::hooks::Hooks::default(),
         allow_network.then_some(ProjectRc::Working),
         ui,
     )?;

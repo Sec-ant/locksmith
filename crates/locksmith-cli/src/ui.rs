@@ -88,6 +88,12 @@ impl Ui {
         self.write_stderr_label("error", style, message);
     }
 
+    pub fn hook_log(&self, message: &str) {
+        if !self.quiet {
+            eprintln!("{message}");
+        }
+    }
+
     pub fn warning(&self, message: impl fmt::Display) {
         if self.quiet {
             return;

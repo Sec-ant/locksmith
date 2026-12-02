@@ -234,6 +234,40 @@ fn final_catalog_decides_the_pin_and_new_consumers_use_that_pin() {
 }
 
 #[test]
+fn a_catalog_url_selects_the_package_and_snapshot_from_a_matching_side() {
+    let url = "https://registry.example/tool.tgz";
+    let key = format!("tool@{url}");
+    let make = |version: &str, child: &str| {
+        let doc = json!({"lockfileVersion":"9.0","catalogs":{"default":{"tool":{"specifier":url,"version":"2.0.0"}}},
+            "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":url}}}},
+            "packages":{&key:{"resolution":{"tarball":url},"version":version},format!("child@{child}"):{"resolution":{}}},
+            "snapshots":{&key:{"dependencies":{"child":child}},format!("child@{child}"): {}}});
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let stale = make("1.0.0", "1.0.0");
+    let current = make("2.0.0", "2.0.0");
+    let config = cfg(&json!({"catalog":{"tool":url}}));
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]),
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let result = merge(&stale, &stale, &current, Some(&context)).unwrap();
+    assert_eq!(
+        result.project().unwrap()["packages"][&key]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        result.project().unwrap()["snapshots"][&key]["dependencies"]["child"],
+        "2.0.0"
+    );
+    assert!(merge(&stale, &stale, &stale, Some(&context)).is_err());
+}
+
+#[test]
 fn same_snapshot_regular_dependency_disagreement_uses_the_target_graph() {
     let make = |runtime: u8| {
         let mut data: Value = lock(1, 1, false).project().unwrap().clone();
@@ -1520,5 +1554,193 @@ fn failing_all_bootstraps_returns_target_branch_error() {
             matches!(&err, LockfileError::WorkspaceInput(msg) if msg == expected),
             "expected {expected}, got {err}"
         );
+    }
+}
+
+#[test]
+fn peer_instances_sharing_a_package_require_a_single_artifact() {
+    let first = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let second = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+    let url = "https://registry.example/tool.tgz";
+    let key = format!("tool@{url}");
+    let empty = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+    let base = Lockfile::parse(&empty.to_string()).unwrap();
+    let branch = |id: &str, version: &str, digest: &str| {
+        let mut doc = empty.clone();
+        doc["catalogs"] = json!({"default":{"tool":{"specifier":url,"version":"1.0.0"}}});
+        doc["importers"][id]["dependencies"] = json!({"tool":{"specifier":"catalog:","version":format!("{url}(host@{version})")},"host":{"specifier":version,"version":version}});
+        doc["packages"] = json!({&key:{"version":"1.0.0","resolution":{"tarball":url,"integrity":digest},"peerDependencies":{"host":"*"}},format!("host@{version}"):{"resolution":{}}});
+        doc["snapshots"] = json!({format!("{key}(host@{version})"):{"dependencies":{"host":version}},format!("host@{version}"):{}});
+        if digest == second {
+            doc["snapshots"][format!("{key}(host@{version})")]["dependencies"]["extra"] =
+                json!("1.0.0");
+            doc["packages"]["extra@1.0.0"] = json!({"resolution":{}});
+            doc["snapshots"]["extra@1.0.0"] = json!({});
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let manifests = BTreeMap::from([
+        (".".into(), json!({})),
+        (
+            "a".into(),
+            json!({"dependencies":{"tool":"catalog:","host":"1.0.0"}}),
+        ),
+        (
+            "b".into(),
+            json!({"dependencies":{"tool":"catalog:","host":"2.0.0"}}),
+        ),
+    ]);
+    let config = cfg(&json!({"catalog":{"tool":url}}));
+    let ours = branch("a", "1.0.0", first);
+    for target in [MergeTarget::Ours, MergeTarget::Theirs] {
+        let ctx = MergeContext {
+            target,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        for (digest, agrees) in [(first, true), (second, false)] {
+            let result = merge(&base, &ours, &branch("b", "2.0.0", digest), Some(&ctx));
+            if agrees {
+                let lock = result.unwrap();
+                for version in ["1.0.0", "2.0.0"] {
+                    assert_eq!(
+                        lock.project().unwrap()["snapshots"][format!("{key}(host@{version})")]["dependencies"]
+                            ["host"],
+                        version
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(result,Err(LockfileError::ResolutionRequired{path,..}) if path == ["packages",&key,"resolution"])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn peer_instances_keep_the_recorded_registry_tarball_for_the_same_release() {
+    let empty = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+    let base = Lockfile::parse(&empty.to_string()).unwrap();
+    let digest = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let tarball = "https://registry.example/npm/@scope/tool/-/tool-1.0.0.tgz";
+    let branch = |id: &str, host: &str, resolution: Value| {
+        let mut doc = empty.clone();
+        let tool = format!("@scope/tool@1.0.0(host@{host})");
+        doc["importers"][id]["dependencies"] = json!({
+            "@scope/tool":{"specifier":"1.0.0","version":format!("1.0.0(host@{host})")},
+            "host":{"specifier":host,"version":host}
+        });
+        doc["packages"] = json!({"@scope/tool@1.0.0":{"resolution":resolution,"peerDependencies":{"host":"*"}},format!("host@{host}"):{"resolution":{}}});
+        doc["snapshots"] = json!({tool:{"dependencies":{"host":host}},format!("host@{host}"):{}});
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let manifests = BTreeMap::from([
+        (".".into(), json!({})),
+        (
+            "a".into(),
+            json!({"dependencies":{"@scope/tool":"1.0.0","host":"1.0.0"}}),
+        ),
+        (
+            "b".into(),
+            json!({"dependencies":{"@scope/tool":"1.0.0","host":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::default();
+    let ctx = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configuration: &config,
+        configurations: [&config; 3],
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let implicit = json!({"integrity":digest});
+    let explicit = json!({"integrity":digest,"tarball":tarball});
+    for (a, b) in [(&implicit, &explicit), (&explicit, &implicit)] {
+        let lock = merge(
+            &base,
+            &branch("a", "1.0.0", a.clone()),
+            &branch("b", "2.0.0", b.clone()),
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            lock.project().unwrap()["packages"]["@scope/tool@1.0.0"]["resolution"],
+            explicit
+        );
+    }
+    for (a, b) in [
+        (
+            implicit.clone(),
+            json!({"integrity":digest,"tarball":"https://registry.example/unrelated.tgz"}),
+        ),
+        (
+            implicit,
+            json!({"integrity":"sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=","tarball":tarball}),
+        ),
+        (
+            explicit,
+            json!({"integrity":digest,"tarball":"https://mirror.example/@scope/tool/-/tool-1.0.0.tgz"}),
+        ),
+        (json!({}), json!({"tarball":tarball})),
+    ] {
+        let result = merge(
+            &base,
+            &branch("a", "1.0.0", a),
+            &branch("b", "2.0.0", b),
+            Some(&ctx),
+        );
+        assert!(
+            matches!(result, Err(LockfileError::ResolutionRequired { path, .. })
+                if path == ["packages", "@scope/tool@1.0.0", "resolution"])
+        );
+    }
+}
+
+#[test]
+fn hook_headers_and_package_edges_need_a_source_witnessing_the_configured_hook() {
+    let manifest = json!({"dependencies":{"parent":"1.0.0"}});
+    let make = |checksum: Option<&str>, child: &str| {
+        let mut doc = json!({
+            "lockfileVersion":"9.0", "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":"sha512-parent"}},
+                        format!("child@{child}"):{"resolution":{"integrity":format!("sha512-{child}")}}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"child":child}}, format!("child@{child}"):{}}
+        });
+        if let Some(hash) = checksum {
+            doc["pnpmfileChecksum"] = json!(hash);
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    for active in [false, true] {
+        let expected = active.then_some("verified-target-checksum");
+        let config = if active {
+            cfg(&json!({"pnpmfileChecksum":expected}))
+        } else {
+            cfg(&json!({}))
+        };
+        let stale = make(Some("obsolete-checksum"), "2.0.0");
+        let valid = make(expected, "1.0.0");
+        let context = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &BTreeMap::from([(".".into(), manifest.clone())]),
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let result = merge(&valid, &stale, &valid, Some(&context)).unwrap();
+        let doc = result.project().unwrap();
+        assert_eq!(doc["pnpmfileChecksum"].as_str(), expected);
+        assert_eq!(
+            doc["snapshots"]["parent@1.0.0"]["dependencies"]["child"],
+            "1.0.0"
+        );
+        assert!(merge(&stale, &stale, &stale, Some(&context)).is_err());
     }
 }

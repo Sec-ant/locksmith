@@ -20,6 +20,12 @@ doc = false
 bench-profile = ["locksmith/bench-profile"]
 
 [dependencies]
+oxc_allocator = "0.102.0"
+oxc_ast = "0.102.0"
+oxc_parser = { version = "0.102.0", default-features = false }
+oxc_span = "0.102.0"
+rquickjs = { version = "0.11", features = ["loader"] }
+llrt_path = "0.8.1-beta"
 anstream = "1"
 anstyle = "1"
 clap = { version = "4", features = ["derive", "wrap_help", "color", "suggestions", "env"] }
@@ -38,6 +44,9 @@ tempfile.workspace = true
 ureq = "3"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 base64.workspace = true
+cap-std = "3"
+cap-fs-ext = "3"
+sugar_path = "3.0.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -46,4 +55,5 @@ libc = "0.2"
 mimalloc = { version = "0.1.52", features = ["v2", "no_thp"] }
 
 [dev-dependencies]
+sha2.workspace = true
 percent-encoding = "2"

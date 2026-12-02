@@ -53,6 +53,13 @@ pub(super) fn legacy_settings(
                 {
                     config["peersSuffixMaxLength"] = json!(unquoted.parse::<usize>()?)
                 }
+                "global-pnpmfile" if unquoted.is_empty() => {
+                    config
+                        .as_object_mut()
+                        .expect("workspace settings")
+                        .remove("globalPnpmfile");
+                }
+                "global-pnpmfile" => config["globalPnpmfile"] = json!(unquoted),
                 "pnpmfile" => config["pnpmfile"] = json!(unquoted),
                 _ => (),
             }
