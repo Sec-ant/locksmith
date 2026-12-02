@@ -82,3 +82,12 @@ fn parses_and_retains_comments_on_yaml_document_markers() {
         );
     }
 }
+
+#[test]
+fn reads_both_lockfile_documents_with_inline_flow_mappings() {
+    let text = "--- {lockfileVersion: '9.0', importers: {'.': {packageManagerDependencies: {}}}}\n--- {lockfileVersion: '9.0', importers: {app: {}}}\n";
+    let lock = Lockfile::parse(text).unwrap();
+    assert!(lock.environment().is_some());
+    assert!(lock.project().unwrap()["importers"]["app"].is_object());
+    assert_eq!(lock.to_yaml(Default::default()).unwrap(), text);
+}

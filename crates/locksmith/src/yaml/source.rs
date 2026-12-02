@@ -427,9 +427,14 @@ pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
             .map_or(text.len(), |newline| offset + newline + 1);
         let suffix = text[offset + 3..end].trim_end_matches(['\r', '\n']);
         let indicator = suffix.trim_start_matches([' ', '\t']);
-        if indicator.is_empty() || (suffix.starts_with([' ', '\t']) && indicator.starts_with('#')) {
+        if suffix.is_empty() || suffix.starts_with([' ', '\t']) {
             parts.push(start..offset);
-            start = end;
+            // A flow collection can start on the same line as its document marker.
+            start = if indicator.is_empty() || indicator.starts_with('#') {
+                end
+            } else {
+                offset + 3 + suffix.len() - indicator.len()
+            };
         }
     }
     parts.push(start..text.len());
