@@ -10,9 +10,9 @@ This document explains the problem Locksmith solves, how a pnpm v9 lockfile repr
 
 ## 1. Why a lockfile is not a text file
 
-Git merges `pnpm-lock.yaml` as YAML text. A three-way text merge can produce a file that parses but no longer describes a valid dependency graph:
+Git merges `pnpm-lock.yaml` as YAML text. A three-way text merge can introduce syntax errors or change the dependency graph:
 
-- **Duplicate snapshots.** Both branches add the same snapshot key with different contents. YAML permits the duplicate; pnpm does not.
+- **Duplicate snapshots.** Both branches add the same snapshot key with different contents. YAML requires unique mapping keys, so pnpm rejects the merged file.
 - **Stale importer declarations.** A manifest changes, but the importer still points to the old version.
 - **Missing records.** The text merge drops a package or snapshot that another record still references.
 - **Wrong peer bindings.** A snapshot key encodes its peer providers. Text can keep a snapshot whose key and body no longer match the consumers that selected it.
