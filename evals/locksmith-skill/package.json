@@ -1,0 +1,10 @@
+{
+  "name": "locksmith-skill-eval",
+  "private": true,
+  "packageManager": "pnpm@10.34.9",
+  "devDependencies": {
+    "@openai/codex": "0.169.1",
+    "@openai/codex-sdk": "0.169.1",
+    "promptfoo": "0.126.0"
+  }
+}

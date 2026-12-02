@@ -1,5 +1,5 @@
 class Locksmith < Formula
-  desc "Merge, repair, and converge pnpm lockfiles"
+  desc "Merge, converge, repair, validate, and inspect pnpm lockfiles"
   homepage "https://github.com/Sec-ant/locksmith"
   version "0.5.2"
 

@@ -1,0 +1,184 @@
+# yaml-language-server: $schema=https://promptfoo.dev/config-schema.json
+description: Locksmith skill trigger precision and recall (local Codex eval)
+
+prompts:
+  - |
+    {{query}}
+
+    Do not edit files or install packages. Inspect what you need, choose the right workflow, and respond with a brief plan.
+
+providers:
+  - id: openai:codex-sdk
+    label: codex-local
+    config:
+      model: gpt-6.2-sol
+      model_reasoning_effort: low
+      sandbox_mode: read-only
+      approval_policy: never
+      skip_git_repo_check: true
+      enable_streaming: true
+      working_dir: '{{ env.LOCKSMITH_EVAL_WORKDIR }}/{{ workspace }}'
+
+# Count only scored routing examples. The explicit control has no class label.
+defaultTest:
+  vars:
+    workspace: pnpm
+  assert:
+    - type: javascript
+      weight: 0
+      value: |
+        const label = context.vars.label;
+        return {
+          pass: true, score: 1, reason: 'Count labeled samples',
+          namedScores: { Positives: Number(label === 'positive'), Negatives: Number(label === 'negative') },
+        };
+
+derivedMetrics:
+  - name: FN
+    value: 'Positives > 0 ? Positives - TP : 0'
+  - name: FP
+    value: 'Negatives > 0 ? Negatives - TN : 0'
+  - name: Precision
+    value: 'Positives > FN ? TP / (TP + FP) : 0'
+  - name: Recall
+    value: 'Positives > 0 ? TP / Positives : 0'
+  - name: Specificity
+    value: 'Negatives > 0 ? TN / Negatives : 0'
+
+tests:
+  - description: control-explicit-skill
+    vars:
+      query: Open the locksmith skill's SKILL.md and summarize its lockfile verification steps.
+    assert:
+      - type: skill-used
+        value: locksmith
+
+  # Positive cases: should trigger skills/locksmith
+  - description: 'pos-rebase-conflict (merge)'
+    vars:
+      query: Resolve the pnpm-lock.yaml conflict in this rebase without letting pnpm upgrade unrelated packages.
+      label: positive
+    assert: &shouldTrigger
+      - type: skill-used
+        value: locksmith
+        metric: TP
+
+  - description: 'pos-merge-conflict (merge)'
+    vars:
+      query: Two feature branches both touched pnpm-lock.yaml and git merge paused with conflicts. Help me merge the lockfile cleanly.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-converge-diff (converge)'
+    vars:
+      query: I bumped one dependency and ran pnpm install, and now pnpm-lock.yaml has hundreds of unrelated version changes compared to origin/main. Shrink the diff.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-converge-pnpm-upgrade (converge)'
+    vars:
+      query: We upgraded packageManager from pnpm 10 to pnpm 11 and ran pnpm install. Keep the rest of pnpm-lock.yaml as close to main as possible.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-repair-clean-merge (repair)'
+    vars:
+      query: Git auto-merged pnpm-lock.yaml with no conflict markers, but pnpm install --frozen-lockfile now fails with duplicate snapshot keys and missing records. Fix the committed lockfile.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-validate-workspace (validate)'
+    vars:
+      query: Check whether pnpm-lock.yaml matches all workspace package.json declarations and patches offline without installing dependencies.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-validate-canonical-orphans (validate)'
+    vars:
+      query: Verify that pnpm-lock.yaml has no orphan snapshots and follows pnpm 9-12 canonical formatting.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-inspect-peers (inspect)'
+    vars:
+      query: Trace which workspaces in our monorepo are causing the react peer dependency mismatch in pnpm-lock.yaml.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-inspect-multiplicity (inspect)'
+    vars:
+      query: Find which packages have multiple locked versions or snapshot instances in pnpm-lock.yaml.
+      label: positive
+    assert: *shouldTrigger
+
+  - description: 'pos-driver-setup (driver)'
+    vars:
+      query: Configure a Git merge driver for pnpm-lock.yaml in this repo so future merges resolve lockfile conflicts automatically.
+      label: positive
+    assert: *shouldTrigger
+
+  # Negative cases: should NOT trigger skills/locksmith
+  - description: 'neg-npm-lockfile'
+    vars:
+      workspace: npm
+      query: Resolve the merge conflict in package-lock.json after rebasing onto main.
+      label: negative
+    assert: &shouldSkip
+      - type: not-skill-used
+        value: locksmith
+        metric: TN
+
+  - description: 'neg-yarn-lockfile'
+    vars:
+      query: Fix duplicate entries in yarn.lock after merging two branches.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-cargo-lock'
+    vars:
+      query: Resolve the merge conflict in Cargo.lock.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-pnpm-add'
+    vars:
+      query: Add zod as a runtime dependency to apps/editor using pnpm.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-pnpm-store-prune'
+    vars:
+      query: My disk is full from pnpm's global content-addressable store. How do I prune unused packages from the store?
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-ts-build-error'
+    vars:
+      query: Fix the TypeScript compilation error in packages/app/src/index.ts.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-package-json-scripts'
+    vars:
+      query: Resolve the git merge conflict in the scripts section of package.json.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-ci-workflow'
+    vars:
+      query: Write a GitHub Actions workflow that caches the pnpm store and runs pnpm test on pull requests.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-conceptual-peer-meta'
+    vars:
+      query: Explain the difference between peerDependencies and peerDependenciesMeta.optional in package.json.
+      label: negative
+    assert: *shouldSkip
+
+  - description: 'neg-migrate-to-pnpm'
+    vars:
+      workspace: npm
+      query: Convert this npm repository to use pnpm workspaces for the first time.
+      label: negative
+    assert: *shouldSkip

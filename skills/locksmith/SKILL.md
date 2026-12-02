@@ -1,37 +1,52 @@
 ---
 name: locksmith
-description: Resolves, repairs, and validates pnpm lockfiles, including checking whether a lockfile matches its workspace without installing dependencies. Also reduces unrelated lockfile changes after pnpm install and inspects peer bindings and package instances.
+description: >-
+  Merges, converges, repairs, validates, and inspects pnpm 9–12 lockfiles.
+  Use when resolving pnpm-lock.yaml merge or rebase conflicts, configuring its Git merge driver,
+  reducing unrelated changes after pnpm install, repairing duplicate or missing records,
+  checking a lockfile against its workspace, or tracing peer warnings and duplicate package instances.
+  For routine dependency additions, use pnpm directly.
 ---
 
 # Locksmith
 
-Locksmith preserves pins and peer bindings allowed by the dependency declarations. It supports `lockfileVersion: '9.0'` (pnpm 9–12).
+Locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`, pnpm 9–12) and keeps every pin and peer binding that the workspace declarations still accept.
 
-For peer warnings or excess instances in an existing lockfile, run `locksmith inspect --json` from the workspace. Read the declaration and binding alongside `examplePath`. A null path means no workspace reaches that binding. Check `reason` on unknown findings. Matching locked versions are candidates for review.
+| Task | Command |
+| --- | --- |
+| Resolve a lockfile merge or rebase conflict | `locksmith merge` (or Git driver) |
+| Reduce unrelated diff after `pnpm install` | `locksmith converge <baseline_ref>` |
+| Fix stale, duplicate, or missing records after a clean merge | `locksmith repair [ref]` |
+| Check lockfile syntax, references, or workspace alignment | `locksmith validate [--workspace]` |
+| Trace peer warnings or multiple locked instances | `locksmith inspect --json` |
+
+## Shared rules
+
+- **Workspace discovery**: Locate the pnpm workspace that owns the lockfile, check `git status --short`, and review manifest, configuration, and patch changes first. Pass `--workspace-root <DIR>` when hooks, patches, or workspace globs ascend above the lockfile directory (for example, Rush subspaces).
+- **CLI availability**: From the workspace root, use `./node_modules/.bin/locksmith` when the project has installed `es-locksmith`. Use that executable for the commands below. For a Homebrew or Cargo installation, use `locksmith` on `PATH`. Verify the executable with `--version`. See the [installation instructions](https://github.com/Sec-ant/locksmith#install).
+- **Scratch directory**: Put extracted inputs and candidate outputs in an absolute scratch directory (`scratch=$(mktemp -d)`). Verify candidates before copying them into the worktree, then clean up scratch files.
+- **Network access**: Pass `--allow-network` by default where supported so Locksmith can fetch missing release metadata using the project's registry settings and credentials. Omit it when the user or environment requires offline operation.
+- **Formatting and orphans**: Pass `--no-orphans` (`converge`, `repair`, `validate`) to prune or reject unreachable `snapshots` and `packages`. Pass `--canonical` (`merge`, `converge`, `repair`, `validate`) to emit or enforce pnpm 9–12 canonical key order and YAML formatting while preserving `overrides` order.
+
+## Inspect peer bindings
+
+Run `locksmith inspect --json` from the workspace root (or pass a standalone lockfile with `--pnpm-version <VERSION>`). Read each finding's declaration and binding alongside `examplePath` (`null` means unreachable from any workspace). Check `reason` on `unknown` findings, and treat `matchingVersionsInLock` as review candidates.
 
 ## Validate a lockfile
 
-Run `locksmith validate "$lockfile"` for a read-only check of YAML and internal dependency references. Use `locksmith validate --workspace "$lockfile"` to also check workspace members, dependency declarations, and recorded settings and patches. Add `--no-orphans` to reject unreachable `snapshots` or `packages`, `--canonical` to enforce pnpm 9–12 canonical key order and YAML formatting (preserving `overrides` order), and `--json` (or `--format json`) for structured output. The file defaults to `pnpm-lock.yaml`. The workspace mode reads inputs beside that file, so place a scratch candidate beside the matching workspace inputs before using it.
+Run `locksmith validate "$lockfile"` (defaults to `pnpm-lock.yaml`) for an offline check of YAML structure, duplicate keys, and internal references. Add `--workspace` to also verify workspace members, dependency declarations, recorded settings, patches, and active `pnpmfile` outputs without installing packages. Because `--workspace` reads files beside the target lockfile, place a scratch candidate beside matching workspace inputs before validating it.
 
-For a pnpm 9 lockfile, pass the project's exact version with `locksmith validate --canonical --pnpm-version 9.15.9 "$lockfile"`, replacing `9.15.9` with the project's version. Only `--workspace` reads the root `package.json`, so `locksmith validate --workspace --canonical "$lockfile"` can infer the pnpm version from the workspace.
+For a standalone pnpm 9 lockfile, pass the project's version with `--canonical --pnpm-version <VERSION>`. With `--workspace --canonical`, Locksmith infers the pnpm version from the root `package.json`.
 
-Both modes work offline. Exit `0` means the check passed, `1` means an invalid lockfile or workspace mismatch, and `2` means the check could not complete, for example when a pnpmfile may change the effective manifests. In a merge gate, check the lockfile from the final merge candidate. Package availability and artifact integrity are checked during installation.
-
-## Workspace operations
-
-Find the pnpm workspace that owns the lockfile. Check `git status --short` and the relevant manifest, configuration, and patch changes. Use the project's pnpm version. If `locksmith --version` fails because the CLI is missing, see the [installation instructions](https://github.com/Sec-ant/locksmith#install).
-
-Use an absolute scratch directory (`scratch=$(mktemp -d)`) for inputs and output. Inspect candidates after a successful exit and clean up scratch files after verification.
-
-Enable `--allow-network` by default where supported. Locksmith queries the project's configured registry for missing metadata as needed, using the project's credentials. Omit the flag when the task or environment requires offline operation.
+Both modes run offline and accept `--json` / `--format json`. Exit `0` means valid, `1` means invalid content or a workspace mismatch, and `2` means the check could not complete (for example, an unavailable hook, unsupported runtime input, or unsupported lockfile version). In a merge gate, validate the final merge candidate; `pnpm install --frozen-lockfile` still checks package availability and integrity.
 
 ## Resolve a merge or rebase
 
-Use `git rev-parse --show-toplevel` to locate the current checkout, including in a linked worktree. For a pending merge or rebase, run `git ls-files -u -- "$lock_path"` there with the repository-relative lockfile path. Resolve conflicts in dependency declarations, settings, and patches before selecting pins.
+Use `git rev-parse --show-toplevel` to locate the checkout (works in linked worktrees). For a pending merge or rebase, run `git ls-files -u -- "$lock_path"` with the repo-relative path. Resolve conflicts in `package.json`, `pnpm-workspace.yaml`, `.npmrc`, and patches before selecting pins.
 
-For a worktree-only fix, copy the verified candidate to the lockfile and leave its unmerged index stages in place. Run `git add` or continue the merge or rebase only when the user explicitly asks for that action.
+For a worktree-only fix, copy the verified candidate to the lockfile and leave unmerged index stages intact. Run `git add` or continue the merge/rebase only when explicitly asked.
 
-When stages 1, 2, and 3 exist, extract the three inputs into a scratch directory. Git's stage order applies during rebase too.
+When stages 1, 2, and 3 exist, extract them into `$scratch` (Git uses the same stage order during rebase):
 
 ```sh
 git show ":1:$lock_path" > "$scratch/base.yaml" &&
@@ -39,9 +54,9 @@ git show ":2:$lock_path" > "$scratch/ours.yaml" &&
 git show ":3:$lock_path" > "$scratch/theirs.yaml"
 ```
 
-Outside a pending operation, use the lockfiles from the common ancestor and the two branch tips. Prefer a contextual merge when workspace inputs are available. Build `context.json` with the [merge context reference](references/merge-context.md).
+Outside a pending operation, use the common ancestor and both branch tips. Prefer a contextual merge whenever workspace inputs exist; read [references/merge-context.md](references/merge-context.md) to construct `context.json`.
 
-Set `workspace_root` to the absolute path of the workspace that owns the lockfile, then run:
+Run from the workspace root (`$workspace_root`):
 
 ```sh
 cd "$workspace_root" &&
@@ -49,32 +64,33 @@ locksmith merge "$scratch/base.yaml" "$scratch/ours.yaml" "$scratch/theirs.yaml"
   --context "$scratch/context.json" --allow-network > "$scratch/candidate.yaml"
 ```
 
-Manual worktree resolutions require explicit context because the Git driver derives context from input revisions. With only three lockfiles, run `locksmith merge base.yaml ours.yaml theirs.yaml > "$scratch/candidate.yaml"`. If that reports a conflict, obtain the final declarations before choosing pins.
+Manual worktree merges require `--context` because only the Git driver derives context from revisions. With three lockfiles alone, run `locksmith merge base.yaml ours.yaml theirs.yaml > "$scratch/candidate.yaml"`; if it reports a conflict, gather the final workspace declarations and retry with `--context`.
 
-If a Git driver left the lockfile unmerged, review its diagnostic even when the text has no conflict markers. For [automatic driver setup](https://github.com/Sec-ant/locksmith#configure-the-git-merge-driver), run `locksmith driver setup` (or `locksmith driver setup --allow-network --apply`), inspect `git check-attr merge -- "$lock_path"`, and note that linked worktrees share `git config --local` settings.
+If the Git merge driver leaves the lockfile unmerged, read its diagnostic even when the file has no conflict markers. To configure the driver, run `locksmith driver setup` (or `locksmith driver setup --allow-network --apply`), check `git check-attr merge -- "$lock_path"`, and remember that linked worktrees share `git config --local`. See [Git driver setup](https://github.com/Sec-ant/locksmith#configure-the-git-merge-driver).
 
 ## Reduce lockfile churn after an install
 
-From the workspace root, choose the commit that contains the lockfile and declarations from before the dependency edit. After the project's normal `pnpm install`, run:
+From the workspace root, pick the commit holding the pre-edit lockfile and manifests. After running the project's normal `pnpm install`, run:
 
 ```sh
 locksmith converge --allow-network "$baseline_ref" -o "$scratch/candidate.yaml"
 ```
 
-Use `--diff` to preview changes directly, `--check` in CI, or `--write` to update `pnpm-lock.yaml` in place. Add `--no-orphans` to prune pre-existing unreachable records and `--canonical` to emit pnpm 9–12 canonical formatting. Each lockfile must match its own declarations. For a pnpm major upgrade, use the pre-upgrade baseline and the lock installed with the new version. Keep the exact `packageManager` in both root manifests. If overlapping overrides select a different release, check their order under the new pnpm version. If convergence rejects a workspace setting, membership, `.npmrc`, or patch change, check the baseline and merge parent. Keep and verify the pnpm-generated lock when the rejected change is intentional.
+Use `--diff` to preview, `--check` in CI, or `--write` to update `pnpm-lock.yaml` in place. Both baseline and installed lockfiles must match their own manifests and settings. For a pnpm major upgrade, use the pre-upgrade baseline and the lockfile installed under the new pnpm version, keeping the exact `packageManager` field in both root manifests. If overlapping `overrides` pick a different release, check their order under the new pnpm version. If convergence rejects an intentional workspace setting, membership, `.npmrc`, or patch change, verify and keep the pnpm-generated lockfile.
 
 ## Repair a committed lockfile
 
-From the workspace root, run this for stale, duplicate, or missing records after a clean text merge:
+From the workspace root, fix stale, duplicate, or missing records after a clean text merge (`HEAD` by default, or pass a commit `[ref]`):
 
 ```sh
 locksmith repair --allow-network "$ref" -o "$scratch/candidate.yaml"
 ```
 
-Repair reads the lockfile, manifests, and settings from the selected commit (`HEAD` by default), and can recover records from its parents. Add `--no-orphans` to prune unreachable `snapshots` and `packages` (including broken orphans that would otherwise fail `validate`), and `--canonical` to emit pnpm 9–12 canonical formatting (`merge` also accepts `--canonical`). Verify against that same commit for a review-only repair. Use `validate --workspace` to check an uncommitted lock against its worktree inputs.
+`repair` reads the lockfile, manifests, and settings at that commit and recovers missing records from agreeing parents (or registry metadata with `--allow-network`). For a standalone lockfile outside Git, pass its path with `--context FILE`. Verify a review-only repair against that same commit, or run `validate --workspace` against uncommitted worktree inputs.
 
 ## Review and verify
 
-- For merge, repair, and converge, exit code `1` indicates unresolved dependency evidence, a merge conflict, or a peer policy failure. Read stderr for the failing input.
-- Review versions and peer bindings against the intended manifest changes. Compare with the baseline or relevant stage if the working lock still has conflict markers. For `git diff --no-index`, status `1` means the files differ.
-- Run `locksmith validate` on the candidate to check internal references. To verify pnpm's manifest and settings checks, place the candidate at `pnpm-lock.yaml` in a scratch workspace with the matching manifests, settings, and patches, then run `pnpm install --frozen-lockfile --lockfile-only --ignore-scripts`. Add `--offline` for offline work. After verification, deliver or apply the candidate as requested.
+1. Check exit status: for `merge`, `converge`, and `repair`, exit `1` means a conflict, unresolved dependency evidence, unmet peer policy, or `--check` mismatch; read stderr for the failing input.
+2. Inspect the diff against the baseline or stage (`git diff --no-index` exits `1` when files differ) and confirm only intended versions and peer bindings changed.
+3. Run `locksmith validate "$scratch/candidate.yaml"` to verify internal references.
+4. To verify pnpm's own manifest and settings checks, place the candidate as `pnpm-lock.yaml` in a scratch copy with matching manifests, settings, and patches, and run `pnpm install --frozen-lockfile --lockfile-only --ignore-scripts` (add `--offline` for offline runs). Apply or return the candidate only after verification passes.

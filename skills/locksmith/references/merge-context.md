@@ -1,12 +1,12 @@
 # Build merge context
 
-Run `locksmith merge --context` from the affected pnpm workspace root so registry resolution can use its `.npmrc`. Use the same base, ours, and theirs revisions for both the lockfiles and the source settings.
+Run `locksmith merge --context` from the affected pnpm workspace root so registry lookups use its `.npmrc`. Use the same `base`, `ours`, and `theirs` revisions for both the lockfiles and the source configurations.
 
-- For an ordinary two-branch merge, use the common ancestor, `HEAD`, and the incoming tip. In a paused merge, the incoming tip is `MERGE_HEAD`.
-- For a paused rebase replaying a single-parent commit, use `REBASE_HEAD^`, `HEAD`, and `REBASE_HEAD`. In a rebase, stage 2 is the branch being rebased onto plus commits already replayed, and stage 3 is the commit being replayed.
-- Take final inputs from the resolved worktree. Include the root `package.json` and each final workspace member's `package.json`, keyed by its path relative to the workspace root. Include the root manifest's `packageManager` when present.
+- **Two-branch merge**: use the common ancestor, `HEAD`, and the incoming tip (`MERGE_HEAD` during a paused merge).
+- **Paused rebase (single-parent commit)**: use `REBASE_HEAD^`, `HEAD`, and `REBASE_HEAD`. During a rebase, stage 2 is the target branch plus already-replayed commits, and stage 3 is the commit being replayed.
+- **Final inputs**: read the resolved worktree. Include the root `package.json` under `"."` and each workspace member's `package.json` under its path relative to the workspace root. Keep the root manifest's `packageManager` field when present.
 
-Use this JSON shape for a single-package project with no pnpm settings or patches. Replace the sample manifest and use the actual settings from each revision.
+Template for a single-package workspace with no pnpm settings or patches:
 
 ```json
 {
@@ -20,6 +20,9 @@ Use this JSON shape for a single-package project with no pnpm settings or patche
 }
 ```
 
-`target` is `ours` or `theirs` and breaks ties between admissible pins. Use the intended mainline side when known. The `configurations` array is ordered base, ours, theirs. During a pnpm upgrade, copy each revision’s root `packageManager` string into its entry so Locksmith can select peer bindings from the matching pnpm version. Each entry and the final `configuration` hold effective pnpm settings, including catalogs, overrides and package extensions where present. The Git driver starts with `package.json`'s `pnpm` object, applies recognized legacy `.npmrc` settings for pnpm <11 (or an unspecified version), then overlays `pnpm-workspace.yaml`. Keep registry credentials in the project's normal pnpm auth configuration.
+- `target`: `"ours"` or `"theirs"`; breaks ties between valid pins (use the intended mainline side when known).
+- `configurations`: effective pnpm settings for `[base, ours, theirs]` in order. During a pnpm upgrade, copy each revision's root `packageManager` string into its entry so Locksmith selects peer bindings for the matching pnpm version.
+- `configuration`: final merged pnpm settings (including `catalogs`, `overrides`, and `packageExtensions` where present). The Git driver merges `package.json`'s `pnpm` field, recognized legacy `.npmrc` settings for pnpm <11 (or unspecified version), and `pnpm-workspace.yaml` in that order. Keep registry credentials in the normal `.npmrc` auth config.
+- `patches`: map each configured `patchedDependencies` path to its final file contents (omit when unused).
 
-For patched dependencies, include the final `patchedDependencies` settings and map each configured patch path to its final file contents in `patches`. For custom `.pnpmfile` hooks, the driver records hook contents by path in `pnpmfileChecksum`. See the [CLI workspace reader](https://github.com/Sec-ant/locksmith/blob/main/crates/locksmith-cli/src/workspace/mod.rs) for exact settings handling when those inputs affect resolution.
+For custom `.pnpmfile` hooks, the driver records hook contents by path in `pnpmfileChecksum`. See [crates/locksmith-cli/src/workspace/mod.rs](https://github.com/Sec-ant/locksmith/blob/main/crates/locksmith-cli/src/workspace/mod.rs) for exact settings resolution.
