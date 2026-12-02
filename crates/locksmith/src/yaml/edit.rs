@@ -6,12 +6,14 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::Map;
-use serde_saphyr::Spanned;
+use serde_saphyr::{
+    Spanned,
+    granit_parser::{Event, Parser},
+};
 
 use super::format as yaml;
 use super::source::{
-    FLOW_MAP_CLOSE, FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options,
-    standalone_block,
+    FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options, standalone_block,
 };
 use crate::{DocumentKind, LockfileError, Value};
 
@@ -327,7 +329,15 @@ fn edit_flow(
     new: &Map<String, Value>,
 ) -> Option<()> {
     let Locations(keys) = serde_saphyr::from_str_with_options(raw, options(raw.len())).ok()?;
-    let close = raw.rfind(FLOW_MAP_CLOSE)?;
+    // The last mapping end closes the root. A later '}' in a comment is ordinary text.
+    let mut close = None;
+    for event in Parser::new_from_str(raw) {
+        let (event, span) = event.ok()?;
+        if event == Event::MappingEnd {
+            close = span.start.byte_offset();
+        }
+    }
+    let close = close?;
     let mut entries = Vec::new();
     for key in keys {
         let range = span_range(&key)?;

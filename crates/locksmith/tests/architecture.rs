@@ -109,6 +109,12 @@ fn root_exports(lib: &syn::File) -> BTreeMap<String, String> {
 #[derive(Default)]
 struct CrateReferences(BTreeSet<String>);
 
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg") && attr.parse_args::<Ident>().is_ok_and(|name| name == "test")
+    })
+}
+
 impl<'ast> Visit<'ast> for CrateReferences {
     fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
         if path.ident == "crate" {
@@ -150,10 +156,14 @@ impl<'ast> Visit<'ast> for CrateReferences {
             Use(i) => &i.attrs,
             _ => return visit::visit_item(self, item),
         };
-        if !attrs.iter().any(|a| {
-            a.path().is_ident("cfg") && a.parse_args::<Ident>().is_ok_and(|id| id == "test")
-        }) {
+        if !is_test_only(attrs) {
             visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        if !is_test_only(&method.attrs) {
+            visit::visit_impl_item_fn(self, method);
         }
     }
 }
@@ -199,6 +209,7 @@ fn equivalent_imports_refer_to_the_same_architecture_layer() {
         "use crate::{lockfile::{Lockfile as Local}};",
         "use crate::Lockfile;",
         "fn check(_: &crate::PublicLock) {}",
+        "impl Probe { fn check(_: &crate::Lockfile) {} }",
     ] {
         assert_eq!(
             referenced_layers(source, source, &exports),
@@ -210,7 +221,10 @@ fn equivalent_imports_refer_to_the_same_architecture_layer() {
         #[cfg(test)] mod tests { use crate::Lockfile; }
         #[cfg(test)] use crate::Lockfile;
         #[cfg(test)] fn example(_: crate::Lockfile) {}
-        use crate::LockfileError;
+        impl Probe {
+            #[cfg(test)] fn check(_: &crate::Lockfile) {}
+            fn production(_: &crate::LockfileError) {}
+        }
     ";
     assert_eq!(
         referenced_layers(source, &strip_comments_and_tests(source), &exports),

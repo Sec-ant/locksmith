@@ -65,9 +65,9 @@ fn run(text: &str, range: &str, parent: Option<&Lockfile>) -> Result<String, Loc
 
 #[test]
 fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
-    let block = "%YAML 1.2\n---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\nextra: !!str 42 # retained\n";
+    let block = "%YAML 1.2\n---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\nextra: !!str 42 # retained }\n";
     let flow =
-        "%YAML 1.2\n--- {lockfileVersion: '9.0', importers: {'.': {}}, extra: '42'} # retained\n";
+        "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {}}} # retained }\n";
     for original in [block, flow] {
         let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
         let repaired = repair(
@@ -85,7 +85,7 @@ fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
         .to_yaml(Default::default())
         .unwrap();
         assert!(repaired.starts_with(original.lines().next().unwrap()));
-        assert!(repaired.contains("# retained"));
+        assert!(repaired.ends_with("# retained }\n"));
         let lock = Lockfile::parse(&repaired).unwrap();
         assert_eq!(lock.project().unwrap()["extra"], "42");
         assert!(lock.project().unwrap()["importers"]["apps/new"].is_object());

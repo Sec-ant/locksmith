@@ -443,9 +443,8 @@ fn directive_preamble(text: &str) -> Option<usize> {
         } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
             // A following directives document needs an explicit end to the preceding document.
             let suffix = line.strip_prefix("...")?.trim_end();
-            if !suffix.is_empty()
-                && !(suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#'))
-            {
+            let comment = suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#');
+            if !(suffix.is_empty() || comment) {
                 return None;
             }
             break;
@@ -539,7 +538,6 @@ pub(crate) fn options(bytes: usize) -> serde_saphyr::Options {
 }
 
 pub(super) const FLOW_MAP_OPEN: char = '{';
-pub(super) const FLOW_MAP_CLOSE: char = '}';
 
 pub(super) fn standalone_block(raw: &str, indent: usize) -> bool {
     !raw.is_empty()
