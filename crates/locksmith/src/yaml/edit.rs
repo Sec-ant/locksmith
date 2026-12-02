@@ -362,11 +362,9 @@ fn flow_entry_ranges(raw: &str, original: &Map<String, Value>) -> Option<(Vec<Fl
                 return None;
             }
             TokenType::Value if depth == 1 => {
-                let value = raw
-                    .get(span.start.byte_offset()?..)?
-                    .strip_prefix(':')?
-                    .trim_start();
-                let start = raw.len() - value.len();
+                // An implicit null has no token. Insert immediately after the colon
+                // so any following whitespace and comments stay together.
+                let start = span.start.byte_offset()? + 1;
                 pending = Some(FlowEntry {
                     start: key.take()?.1,
                     value: start..start,
@@ -405,6 +403,9 @@ fn edit_flow(
             } else if let (Some(old), Some(new)) = (previous.as_object(), next.as_object()) {
                 edit_flow(&mut result, token, old, new)?;
             } else {
+                if token.is_empty() {
+                    result.push(' ');
+                }
                 result.push_str(&serde_json::to_string(next).ok()?);
             }
             written = true;

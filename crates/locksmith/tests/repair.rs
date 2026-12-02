@@ -588,6 +588,30 @@ fn keeps_the_comma_and_comment_after_a_changed_flow_value() {
 }
 
 #[test]
+fn fills_an_implicit_flow_value_without_consuming_the_following_text() {
+    let lock = LOCK.replace("^1.0.0", "1.0.0");
+    let (before, after) = lock
+        .split_once("      chosen:\n        specifier: 'catalog:'\n        version: 1.0.1")
+        .unwrap();
+    for (keys, suffix) in [
+        ("{version:", " # pin\n        , specifier: 'catalog:'}"),
+        ("{specifier: 'catalog:', version:", "  # pin\n        }"),
+        ("{specifier: 'catalog:', version:", "}"),
+    ] {
+        let prefix = format!("{before}      chosen: {keys}");
+        let suffix = format!("{suffix}{after}");
+        let repaired = run(&format!("{prefix}{suffix}"), "1.0.0", None).unwrap();
+        assert!(repaired.starts_with(&prefix));
+        assert!(repaired.ends_with(&suffix));
+        let lock = Lockfile::parse(&repaired).unwrap();
+        assert_eq!(
+            lock.project().unwrap()["importers"]["."]["dependencies"]["chosen"]["version"],
+            "1.0.0"
+        );
+    }
+}
+
+#[test]
 fn changing_a_direct_provider_repairs_only_its_consumers_peer_identity() {
     let current = json!({
         "lockfileVersion":"9.0",
