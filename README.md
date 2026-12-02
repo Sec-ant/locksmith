@@ -144,7 +144,7 @@ Inspection reads the lockfile and adjacent workspace settings offline. The CLI r
 - `validate` is silent on success (`0`) in text mode, or emits a structured JSON report with `--json` / `--format json`. It returns `1` for invalid lockfile content or a workspace mismatch in `--workspace` mode, and `2` when it cannot complete the check, including when the lockfile format version is unsupported.
 - Shell completions and manual pages are available via `locksmith completions <shell>` and `locksmith man [command]`.
 - For other commands, exit code `1` means a conflict, an unresolved dependency choice, or an unmet peer requirement. Other errors use `2`.
-- The Git driver returns `1` on failure and writes Git's text merge of the three inputs to the lockfile, so you can resolve the conflict manually. Even when the text merges cleanly, Git keeps the lock unmerged so you can review the reported dependency.
+- If semantic resolution fails, the Git driver writes Git's text merge of the three inputs to the lockfile and returns `1`. Git keeps the lock unmerged so you can review the reported dependency even when the text merges cleanly. The driver returns `2` if the path is invalid or it cannot produce or write the result.
 
 ## Optional registry access
 
