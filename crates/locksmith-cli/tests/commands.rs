@@ -4510,6 +4510,40 @@ fn converge_and_repair_support_output_write_diff_and_check_modes() {
 }
 
 #[test]
+fn validate_workspace_exit_status_is_independent_of_output_format() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("package.json"),
+        r#"{"name":"probe","version":"1.0.0","packageManager":"pnpm@10.34.9"}"#,
+    )
+    .unwrap();
+    let lock = workspace.path().join("pnpm-lock.yaml");
+    for (contents, status) in [
+        (None, 2),
+        (Some("lockfileVersion: '8.0'\n"), 2),
+        (
+            Some(
+                "lockfileVersion: '9.0'\nsettings: {autoInstallPeers: true, excludeLinksFromLockfile: false, peersSuffixMaxLength: 999}\nimporters: {'.': {}}\n",
+            ),
+            1,
+        ),
+    ] {
+        if let Some(text) = contents {
+            fs::write(&lock, text).unwrap();
+        }
+        for format in [&[][..], &["--json"][..], &["--format", "json"][..]] {
+            let output = Command::new(CLI)
+                .current_dir(workspace.path())
+                .args(["validate", "--workspace"])
+                .args(format)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(status), "{}", report(&output));
+        }
+    }
+}
+
+#[test]
 fn validate_json_directory_flag_driver_setup_completions_and_man_work() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("ws");

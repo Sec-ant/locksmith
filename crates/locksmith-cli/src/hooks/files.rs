@@ -10,12 +10,10 @@ use std::{
 use crate::{
     Result,
     git::{self, Blobs},
-    workspace,
+    workspace::{self, MAX_HOOK_BYTES},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, OpenOptions};
-
-pub(crate) const MAX_HOOK_BYTES: usize = 64 * 1024 * 1024;
 
 fn git_path(path: &Path) -> Result<String> {
     path.iter()

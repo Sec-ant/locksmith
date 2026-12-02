@@ -98,7 +98,8 @@ impl<'a> ParentInputs<'a> {
             if !plain_blob(&mut blobs, revision, &path)? {
                 return Ok(None);
             }
-            let Some(body) = blobs.read_limit(revision, &path, super::MAX_HOOK_BYTES)? else {
+            let Some(body) = blobs.read_limit(revision, &path, crate::workspace::MAX_HOOK_BYTES)?
+            else {
                 return Ok(None);
             };
             let data: Value = serde_json::from_str(body.strip_prefix('\u{feff}').unwrap_or(&body))?;

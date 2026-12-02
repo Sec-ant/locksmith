@@ -34,7 +34,12 @@ pub fn run(
         ui,
     )?;
     hooks.prepare()?;
-    let config = project.bootstrap_configuration(Some(text.as_str().into()), || git.npmrc())?;
+    let config = super::bootstrap_configuration(
+        project.configuration()?,
+        &project.config,
+        Some(text.as_str().into()),
+        || git.npmrc(),
+    )?;
     let patches = workspace::repo_patches_with_depth(&config, &git.prefix, git.depth, |file| {
         git.blobs.read(&git.commit, file)
     })?;
@@ -119,7 +124,7 @@ pub fn from_file(
     let version = RepairInput::recorded_pnpm_version(&text);
     let config = WorkspaceConfig::from_pnpm_context(&settings, root, version.clone())?;
     let mut config =
-        workspace::bootstrap_configuration(config, &settings, Some(text.as_str().into()), || {
+        super::bootstrap_configuration(config, &settings, Some(text.as_str().into()), || {
             match &mut git_source {
                 Some(git) => git.npmrc(),
                 None => registry::working_rc(),

@@ -26,6 +26,8 @@ pub const CONFIG_FILES: &[&str] = &[
     ".npmrc",
 ];
 
+pub(crate) const MAX_HOOK_BYTES: usize = 64 * 1024 * 1024;
+
 pub const DEFAULT_HOOK_FILES: [&str; 2] = [".pnpmfile.mjs", ".pnpmfile.cjs"];
 
 pub fn check_conflicts(
@@ -120,33 +122,12 @@ pub(super) fn apply_manager_policy(config: &mut locksmith::WorkspaceConfig) {
     }
 }
 
-pub(super) fn bootstrap_configuration(
-    mut config: locksmith::WorkspaceConfig,
-    raw: &Value,
-    lock: Option<locksmith::MergeInput<'_>>,
-    read_rc: impl FnOnce() -> Result<Option<String>>,
-) -> Result<locksmith::WorkspaceConfig> {
-    apply_manager_policy(&mut config);
-    config
-        .config_registries
-        .extend(crate::registry::bootstrap_registries(raw, lock, read_rc)?);
-    Ok(config)
-}
-
 impl Project {
     pub fn configuration(&self) -> Result<locksmith::WorkspaceConfig> {
         Ok(match &self.pnpm_version {
             Some(v) => locksmith::WorkspaceConfig::from_pnpm_version(&self.config, v)?,
             None => locksmith::WorkspaceConfig::from_pnpm(&self.config)?,
         })
-    }
-
-    pub fn bootstrap_configuration(
-        &self,
-        lock: Option<locksmith::MergeInput<'_>>,
-        read_rc: impl FnOnce() -> Result<Option<String>>,
-    ) -> Result<locksmith::WorkspaceConfig> {
-        bootstrap_configuration(self.configuration()?, &self.config, lock, read_rc)
     }
 
     pub fn read(
@@ -179,7 +160,7 @@ impl Project {
         Self::from_files_with_depth(recorded_version, max_parent_depth, |path, hook| {
             let repo_path = repo_relative(prefix, path, max_parent_depth)?;
             if hook {
-                blobs.read_limit(tree, &repo_path, crate::hooks::MAX_HOOK_BYTES)
+                blobs.read_limit(tree, &repo_path, MAX_HOOK_BYTES)
             } else {
                 blobs.read(tree, &repo_path)
             }

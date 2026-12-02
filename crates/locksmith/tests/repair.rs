@@ -64,6 +64,38 @@ fn run(text: &str, range: &str, parent: Option<&Lockfile>) -> Result<String, Loc
 }
 
 #[test]
+fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
+    let block = "%YAML 1.2\n---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\nextra: !!str 42 # retained }\n";
+    let flow =
+        "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {}}} # retained }\n";
+    let tagged = "%YAML 1.2\n--- {lockfileVersion: '9.0', importers: {'.': {}}, !!str extra: '42', note: ['雪 # }']} # retained }\n";
+    let commented = "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {} # importer\n  }} # retained }\n";
+    for original in [block, flow, tagged, commented] {
+        let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
+        let repaired = repair(
+            original,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &WorkspaceConfig::default(),
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap()
+        .to_yaml(Default::default())
+        .unwrap();
+        let (prefix, suffix) = original.split_once("{'.': {}").unwrap();
+        assert!(repaired.starts_with(prefix));
+        assert!(repaired.ends_with(suffix));
+        let lock = Lockfile::parse(&repaired).unwrap();
+        assert_eq!(lock.project().unwrap()["extra"], "42");
+        assert!(lock.project().unwrap()["importers"]["apps/new"].is_object());
+    }
+}
+
+#[test]
 fn parent_projects_can_restore_a_pin_without_selecting_a_bootstrap_from_them() {
     let environment = json!({"lockfileVersion":"9.0",
         "importers":{".":{"packageManagerDependencies":{"pnpm":{"specifier":"12.20.0","version":"12.20.0"}}}},
@@ -537,6 +569,46 @@ fn rewrites_only_the_invalid_scalar_in_a_flow_mapping() {
     );
     assert!(output.contains("chosen: {specifier: 'catalog:', version:"));
     assert!(output.ends_with(input.split_once("packages:").unwrap().1));
+}
+
+#[test]
+fn keeps_the_comma_and_comment_after_a_changed_flow_value() {
+    let input = LOCK.replace("^1.0.0", "1.0.0").replace(
+        "      chosen:\n        specifier: 'catalog:'\n        version: 1.0.1",
+        "      chosen: {version: # pin\n        '1.0.1', # keep this pin\n        specifier: 'catalog:'} # tail",
+    );
+    let output = run(&input, "1.0.0", None).unwrap();
+    assert!(output.contains("chosen: {version: # pin\n        "));
+    assert!(output.contains(", # keep this pin\n        specifier: 'catalog:'} # tail"));
+    let lock = Lockfile::parse(&output).unwrap();
+    assert_eq!(
+        lock.project().unwrap()["importers"]["."]["dependencies"]["chosen"]["version"],
+        "1.0.0"
+    );
+}
+
+#[test]
+fn fills_an_implicit_flow_value_without_consuming_the_following_text() {
+    let lock = LOCK.replace("^1.0.0", "1.0.0");
+    let (before, after) = lock
+        .split_once("      chosen:\n        specifier: 'catalog:'\n        version: 1.0.1")
+        .unwrap();
+    for (keys, suffix) in [
+        ("{version:", " # pin\n        , specifier: 'catalog:'}"),
+        ("{specifier: 'catalog:', version:", "  # pin\n        }"),
+        ("{specifier: 'catalog:', version:", "}"),
+    ] {
+        let prefix = format!("{before}      chosen: {keys}");
+        let suffix = format!("{suffix}{after}");
+        let repaired = run(&format!("{prefix}{suffix}"), "1.0.0", None).unwrap();
+        assert!(repaired.starts_with(&prefix));
+        assert!(repaired.ends_with(&suffix));
+        let lock = Lockfile::parse(&repaired).unwrap();
+        assert_eq!(
+            lock.project().unwrap()["importers"]["."]["dependencies"]["chosen"]["version"],
+            "1.0.0"
+        );
+    }
 }
 
 #[test]

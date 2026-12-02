@@ -128,11 +128,30 @@ impl Source {
             // Lockfiles in large workspaces exceed the YAML library's default
             // 250k nodes. Scale raw-input budgets with the file, while retaining
             // its depth and alias-expansion limits.
-            let mut parsed: ParsedMap =
-                serde_saphyr::from_str_with_options(part, options(part.len()))?;
+            let directives = part.starts_with('%');
+            let mut opts = options(part.len());
+            // Edited submappings are parsed independently, so tag handles cannot
+            // refer to declarations outside the edited range.
+            if directives
+                && let Some(directive) = part
+                    .lines()
+                    .take_while(|line| !line.starts_with("---"))
+                    .filter_map(|line| line.strip_prefix('%')?.split_ascii_whitespace().next())
+                    .find(|name| *name != "YAML")
+            {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "unsupported YAML directive %{directive}"
+                )));
+            }
+            opts.reject_unsupported_tags = directives;
+            let mut parsed: ParsedMap = serde_saphyr::from_str_with_options(part, opts)?;
             let kind = document_kind(&mut parsed.value, &documents)?;
             crate::model::schema::check_document_declarations(kind, &parsed.value)?;
-            layouts.insert(kind, layout(Arc::clone(&normalized), range, &parsed));
+            // Composed output writes its own document markers. The original
+            // directive and marker must stay together when copying a source.
+            if !directives {
+                layouts.insert(kind, layout(Arc::clone(&normalized), range, &parsed));
+            }
             documents.insert(kind, Arc::new(Value::Object(parsed.value)));
         }
         if documents.is_empty() {
@@ -413,6 +432,27 @@ impl<'de> Deserialize<'de> for TextKey {
     }
 }
 
+// Directives belong to the following document and remain visible to the YAML parser.
+fn directive_preamble(text: &str) -> Option<usize> {
+    let mut offset = text.len();
+    let mut first = None;
+    for line in text.split_inclusive('\n').rev() {
+        offset -= line.len();
+        if line.starts_with('%') {
+            first = Some(offset);
+        } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            // A following directives document needs an explicit end to the preceding document.
+            let suffix = line.strip_prefix("...")?.trim_end();
+            let comment = suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#');
+            if !(suffix.is_empty() || comment) {
+                return None;
+            }
+            break;
+        }
+    }
+    first
+}
+
 pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -427,9 +467,20 @@ pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
             .map_or(text.len(), |newline| offset + newline + 1);
         let suffix = text[offset + 3..end].trim_end_matches(['\r', '\n']);
         let indicator = suffix.trim_start_matches([' ', '\t']);
+        if (suffix.is_empty() || suffix.starts_with([' ', '\t']))
+            && let Some(directives) = directive_preamble(&text[start..offset])
+        {
+            parts.push(start..start + directives);
+            start += directives;
+            continue;
+        }
         if indicator.is_empty() || (suffix.starts_with([' ', '\t']) && indicator.starts_with('#')) {
             parts.push(start..offset);
             start = end;
+        } else if suffix.starts_with([' ', '\t']) && indicator.starts_with(FLOW_MAP_OPEN) {
+            // A flow mapping can share the marker line. A block mapping must start on a new line.
+            parts.push(start..offset);
+            start = offset + 3 + suffix.len() - indicator.len();
         }
     }
     parts.push(start..text.len());
@@ -487,7 +538,6 @@ pub(crate) fn options(bytes: usize) -> serde_saphyr::Options {
 }
 
 pub(super) const FLOW_MAP_OPEN: char = '{';
-pub(super) const FLOW_MAP_CLOSE: char = '}';
 
 pub(super) fn standalone_block(raw: &str, indent: usize) -> bool {
     !raw.is_empty()
@@ -628,10 +678,12 @@ impl Source {
             return true;
         }
         if !preserve_spelling
-            && self.layouts[&kind]
-                .rewritten_sections
-                .iter()
-                .any(|section| section == key)
+            && self.layouts.get(&kind).is_some_and(|layout| {
+                layout
+                    .rewritten_sections
+                    .iter()
+                    .any(|section| section == key)
+            })
         {
             return false;
         }

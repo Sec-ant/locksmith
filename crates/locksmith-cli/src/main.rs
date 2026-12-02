@@ -33,7 +33,7 @@ impl fmt::Display for UsageError {
 
 impl Error for UsageError {}
 
-/// Silent non-zero exit (exit code 1) used when `--check` or `--json` already reported the failure.
+/// Exit status for a command that has already reported its result.
 #[derive(Debug)]
 pub(crate) struct ExitStatus(pub(crate) u8);
 
@@ -134,10 +134,6 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let driver = matches!(
-        command,
-        Command::Driver(ref d) if matches!(d.command, args::DriverCommand::Run(_))
-    );
     let validating = matches!(command, Command::Validate(_));
     let result = commands::run(command, workspace_root.as_deref(), &ui);
     #[cfg(feature = "bench-profile")]
@@ -156,21 +152,24 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             ui.print_error(&*error);
-            match error.downcast_ref::<LockfileError>() {
-                Some(
-                    LockfileError::Conflicts(_)
-                    | LockfileError::ResolutionRequired { .. }
-                    | LockfileError::UnmetPeers(_),
-                ) => ExitCode::from(1),
-                Some(
-                    LockfileError::Parse(_)
-                    | LockfileError::InvalidDocument(_)
-                    | LockfileError::InvalidGraph(_)
-                    | LockfileError::ManifestMismatch { .. },
-                ) if validating => ExitCode::from(1),
-                _ if driver => ExitCode::from(2),
-                _ => ExitCode::from(2),
-            }
+            ExitCode::from(error_status(error.as_ref(), validating))
         }
+    }
+}
+
+fn error_status(error: &(dyn Error + 'static), validating: bool) -> u8 {
+    match error.downcast_ref::<LockfileError>() {
+        Some(
+            LockfileError::Conflicts(_)
+            | LockfileError::ResolutionRequired { .. }
+            | LockfileError::UnmetPeers(_),
+        ) => 1,
+        Some(
+            LockfileError::Parse(_)
+            | LockfileError::InvalidDocument(_)
+            | LockfileError::InvalidGraph(_)
+            | LockfileError::ManifestMismatch { .. },
+        ) if validating => 1,
+        _ => 2,
     }
 }

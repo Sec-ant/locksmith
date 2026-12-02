@@ -382,30 +382,18 @@ impl Traversal<'_> {
     }
 }
 
-fn check_package(
-    document: &Value,
+fn check_package_record(
+    package: &Value,
     kind: DocumentKind,
-    snapshot: &str,
+    key: &str,
     issues: &mut Vec<ValidationIssue>,
 ) {
-    let key = pin::package_key(snapshot);
-    let package = document.get("packages").and_then(|map| map.get(key));
-    match package {
-        None => issues.push(issue(
+    if !package.get("resolution").is_some_and(Value::is_object) {
+        issues.push(issue(
             kind,
-            &["snapshots", snapshot],
-            format!("missing package {key}"),
-        )),
-        Some(package)
-            if !package.is_object() || !package.get("resolution").is_some_and(Value::is_object) =>
-        {
-            issues.push(issue(
-                kind,
-                &["packages", key, "resolution"],
-                "expected a resolution mapping",
-            ));
-        }
-        _ => {}
+            &["packages", key, "resolution"],
+            "expected a resolution mapping",
+        ));
     }
 }
 
@@ -416,7 +404,16 @@ fn check_snapshot(
     patches: &patch::PatchIndex<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
-    check_package(document, kind, key, issues);
+    let package_key = pin::package_key(key);
+    if let Some(package) = document["packages"].get(package_key) {
+        check_package_record(package, kind, package_key, issues);
+    } else {
+        issues.push(issue(
+            kind,
+            &["snapshots", key],
+            format!("missing package {package_key}"),
+        ));
+    }
     let message = match patch::checked_hash_in_key(key) {
         Err(message) => message,
         Ok(actual)
@@ -563,7 +560,7 @@ pub(crate) fn validate_with_unresolved_snapshots(
         }
     }
     for (key, package) in section(document, "packages").into_iter().flatten() {
-        check_package(document, kind, key, &mut issues);
+        check_package_record(package, kind, key, &mut issues);
         check_package_peers(kind, key, package, &mut issues);
     }
     issues.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.message.cmp(&b.message)));
@@ -869,7 +866,14 @@ pub(crate) fn prune_scoped(
     }
     let mut issues = Vec::new();
     for key in &old_packages {
-        check_package(document, kind, key, &mut issues);
+        match document["packages"].get(key) {
+            Some(package) => check_package_record(package, kind, key, &mut issues),
+            None => issues.push(issue(
+                kind,
+                &["packages", key],
+                format!("missing package {key}"),
+            )),
+        }
     }
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));

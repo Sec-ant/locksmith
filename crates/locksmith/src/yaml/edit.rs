@@ -6,12 +6,14 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::Map;
-use serde_saphyr::Spanned;
+use serde_saphyr::{
+    Spanned,
+    granit_parser::{self, Scanner, StrInput, TokenType},
+};
 
 use super::format as yaml;
 use super::source::{
-    FLOW_MAP_CLOSE, FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options,
-    standalone_block,
+    FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options, standalone_block,
 };
 use crate::{DocumentKind, LockfileError, Value};
 
@@ -205,7 +207,14 @@ fn edit_map<'a>(
     let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
         return false;
     };
-    if raw.trim_start().starts_with(FLOW_MAP_OPEN) {
+    let flow = raw.trim_start().starts_with(FLOW_MAP_OPEN)
+        || (raw.starts_with('%')
+            && serde_saphyr::from_str_with_options::<Spanned<IgnoredAny>>(raw, options(raw.len()))
+                .ok()
+                .and_then(|root| span_range(&root))
+                .and_then(|range| raw.get(range.start..))
+                .is_some_and(|root| root.starts_with(FLOW_MAP_OPEN)));
+    if flow {
         return edit_flow(out, raw, old, new).is_some();
     }
     let Some(entries) = blocks(raw, path.len()) else {
@@ -270,7 +279,8 @@ fn edit_entry<'a>(
         out.push_str(source);
         return;
     }
-    if let Some(header) = header_end(source)
+    let header = header_end(source);
+    if let Some(header) = header
         && value.as_object().is_some_and(|map| !map.is_empty())
     {
         let offset = out.len();
@@ -283,8 +293,7 @@ fn edit_entry<'a>(
         }
         out.truncate(offset);
     }
-    if header_end(source).is_none()
-        && let Some((start, _)) = source.match_indices(FLOW_MAP_OPEN).next()
+    if let Some(start) = source[..header.unwrap_or(source.len())].find(FLOW_MAP_OPEN)
         && let (Some(old), Some(new)) = (before.as_object(), value.as_object())
     {
         let saved = out.len();
@@ -311,58 +320,97 @@ fn edit_entry<'a>(
     out.push_str(&source[end..]);
 }
 
-// Flow mappings (including JSON lockfiles) retain each unchanged pair. The
-// parser locates quoted keys, so commas and colons in a key or value are data.
+struct FlowEntry {
+    start: usize,
+    value: Range<usize>,
+}
+
+// Key tokens include tags and anchors. The value's tokens exclude the comma and
+// surrounding comments so an edit can copy that text directly from the source.
+fn flow_entry_ranges(raw: &str, original: &Map<String, Value>) -> Option<(Vec<FlowEntry>, usize)> {
+    let mut names = original.keys();
+    let mut entries = Vec::with_capacity(original.len());
+    let mut key = None;
+    let mut pending: Option<FlowEntry> = None;
+    let mut depth = 0;
+    let mut close = None;
+    let options = granit_parser::options! { emit_comments: false };
+    for token in Scanner::with_options(StrInput::new(raw), options) {
+        let (span, token) = token.ok()?.into_parts();
+        if depth == 1 && matches!(token, TokenType::FlowEntry | TokenType::FlowMappingEnd) {
+            entries.extend(pending.take());
+        } else if let Some(entry) = &mut pending {
+            let range = span.byte_range()?;
+            if entry.value.is_empty() {
+                entry.value.start = range.start;
+            }
+            entry.value.end = range.end;
+        }
+        match token {
+            TokenType::DocumentEnd | TokenType::StreamEnd => {}
+            _ if close.is_some() => return None,
+            TokenType::FlowMappingStart | TokenType::FlowSequenceStart => depth += 1,
+            TokenType::FlowMappingEnd if depth == 1 => close = Some(span.start.byte_offset()?),
+            TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => depth -= 1,
+            TokenType::Key if depth == 1 => {
+                key = Some((names.next()?.as_str(), span.start.byte_offset()?))
+            }
+            // A YAML merge key can expand to names absent from the source mapping.
+            TokenType::Scalar(_, text)
+                if depth == 1 && key.is_some_and(|(name, _)| name != text) =>
+            {
+                return None;
+            }
+            TokenType::Value if depth == 1 => {
+                // An implicit null has no token. Insert immediately after the colon
+                // so any following whitespace and comments stay together.
+                let start = span.start.byte_offset()? + 1;
+                pending = Some(FlowEntry {
+                    start: key.take()?.1,
+                    value: start..start,
+                });
+            }
+            _ => {}
+        }
+    }
+    (entries.len() == original.len()).then_some((entries, close?))
+}
+
 fn edit_flow(
     out: &mut String,
     raw: &str,
     old: &Map<String, Value>,
     new: &Map<String, Value>,
 ) -> Option<()> {
-    let Locations(keys) = serde_saphyr::from_str_with_options(raw, options(raw.len())).ok()?;
-    let close = raw.rfind(FLOW_MAP_CLOSE)?;
-    let mut entries = Vec::new();
-    for key in keys {
-        let range = span_range(&key)?;
-        let rest = raw
-            .get(range.end..)?
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start();
-        entries.push((key.value, range.start, raw.len() - rest.len()));
-    }
-    if entries.len() != old.len() || entries.iter().any(|(name, _, _)| !old.contains_key(name)) {
-        return None;
-    }
+    let (entries, close) = flow_entry_ranges(raw, old)?;
     let mut result = String::new();
-    let first = entries.first().map_or(close, |e| e.1);
+    let first = entries.first().map_or(close, |entry| entry.start);
     result.push_str(raw.get(..first)?);
     let mut written = false;
     let mut separator = ", ";
     let mut trailing = "";
-    for (i, (name, start, value_start)) in entries.iter().enumerate() {
-        let end = entries.get(i + 1).map_or(close, |e| e.1);
-        let body = raw.get(*value_start..end)?;
-        let token = body
-            .trim_end()
-            .strip_suffix(',')
-            .unwrap_or(body.trim_end())
-            .trim_end();
+    // The original map retains the source order of its decoded keys.
+    for (i, ((name, previous), entry)) in old.iter().zip(&entries).enumerate() {
+        let end = entries.get(i + 1).map_or(close, |entry| entry.start);
+        let token = raw.get(entry.value.clone())?;
         if let Some(next) = new.get(name) {
             if written {
                 result.push_str(separator);
             }
-            result.push_str(raw.get(*start..*value_start)?);
-            if &old[name] == next {
+            result.push_str(raw.get(entry.start..entry.value.start)?);
+            if previous == next {
                 result.push_str(token);
-            } else if let (Some(old), Some(new)) = (old[name].as_object(), next.as_object()) {
+            } else if let (Some(old), Some(new)) = (previous.as_object(), next.as_object()) {
                 edit_flow(&mut result, token, old, new)?;
             } else {
+                if token.is_empty() {
+                    result.push(' ');
+                }
                 result.push_str(&serde_json::to_string(next).ok()?);
             }
             written = true;
         }
-        let suffix = &body[token.len()..];
+        let suffix = raw.get(entry.value.end..end)?;
         if i + 1 == entries.len() {
             trailing = suffix;
         } else {

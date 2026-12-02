@@ -64,7 +64,7 @@ impl ParsedLockfile {
     pub fn document(&self, kind: String) -> AsyncTask<Job<Option<BTreeMap<String, Value>>>> {
         let lock = self.0.clone();
         job(move || {
-            let kind = locksmith::DocumentKind::parse(&kind)?;
+            let kind = kind.parse()?;
             Ok(lock.document(kind).map(|doc| {
                 doc.as_object()
                     .expect("parsed document")

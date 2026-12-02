@@ -28,7 +28,6 @@ use crate::{
     workspace::{self, Project},
 };
 use files::Files;
-pub(crate) use files::MAX_HOOK_BYTES;
 
 pub(crate) fn working_source(
     cwd: &Path,

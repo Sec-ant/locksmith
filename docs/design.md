@@ -10,9 +10,9 @@ This document explains the problem Locksmith solves, how a pnpm v9 lockfile repr
 
 ## 1. Why a lockfile is not a text file
 
-Git merges `pnpm-lock.yaml` as YAML text. A three-way text merge can produce a file that parses but no longer describes a valid dependency graph:
+Git merges `pnpm-lock.yaml` as YAML text. A three-way text merge can introduce syntax errors or change the dependency graph:
 
-- **Duplicate snapshots.** Both branches add the same snapshot key with different contents. YAML permits the duplicate; pnpm does not.
+- **Duplicate snapshots.** Both branches add the same snapshot key with different contents. YAML requires unique mapping keys, so pnpm rejects the merged file.
 - **Stale importer declarations.** A manifest changes, but the importer still points to the old version.
 - **Missing records.** The text merge drops a package or snapshot that another record still references.
 - **Wrong peer bindings.** A snapshot key encodes its peer providers. Text can keep a snapshot whose key and body no longer match the consumers that selected it.
@@ -159,7 +159,7 @@ Git calls the driver with `%O %A %B %P`: the base lock, ours, theirs, and the lo
 
 During a rebase, the driver uses the replayed commit's original parent as the base and the current rebased `HEAD` as ours. It checks that Git's lockfiles match those revisions before using the merged workspace.
 
-On failure, the driver writes Git's text merge of the three inputs to the lockfile and returns `1`. Git keeps the lock unmerged, so the developer can resolve the conflict or review the dependency named in the diagnostic. This matters when the text merges cleanly but the graph does not: the diagnostic still blocks the merge until someone confirms the result.
+When semantic resolution fails, the driver writes Git's text merge of the three inputs to the lockfile and returns `1`. If the driver cannot produce or write the result, it returns `2`. Git keeps the lock unmerged, so the developer can resolve the conflict or review the dependency named in the diagnostic. This matters when the text merges cleanly but the graph does not: the diagnostic still blocks the merge until someone confirms the result.
 
 ### Duplicate snapshots in raw YAML
 
@@ -292,7 +292,7 @@ Duplicate snapshot recovery is a search over interpretations. The budget bounds 
 
 ### Determinism and validation
 
-By default, unchanged records are reused rather than re-rendered and matching source bytes are returned directly. Passing `--canonical` (`FormatOptions { canonical: true }` / `ValidateOptions { canonical: true, .. }`) enforces pnpm 9–12 canonical key order (`ROOT_KEYS`, `ORDERED_KEYS`, and UTF-16 code-unit lexicographic order inside sections) and canonical YAML formatting (LF line endings, 2-space indent, single-quote scalar rules, single-line flow keys) across both project and environment documents. Override order is always preserved because it affects precedence. Whenever Locksmith renders YAML, it verifies the output against the intended document; an output mismatch is an error.
+By default, unchanged records are reused rather than re-rendered and matching source bytes are returned directly. Passing `--canonical` (`FormatOptions { canonical: true, ..Default::default() }` / `ValidateOptions { canonical: true, ..Default::default() }`) enforces pnpm 9–12 canonical key order (`ROOT_KEYS`, `ORDERED_KEYS`, and UTF-16 code-unit lexicographic order inside sections) and canonical YAML formatting (LF line endings, 2-space indent, single-quote scalar rules, single-line flow keys) across both project and environment documents. Override order is always preserved because it affects precedence. Whenever Locksmith renders YAML, it verifies the output against the intended document; an output mismatch is an error.
 
 ### Supported formats
 
@@ -302,7 +302,7 @@ Locksmith does not install packages, does not support older lockfile formats, an
 
 ### Failure contract
 
-On success, `merge`, `converge`, and `repair` write YAML to stdout unless `-o`/`--output`, `-w`/`--write`, `--diff`, or `--check` is passed. `inspect` writes a text or JSON report (`--json` / `--format json`), including when it finds unmet peers. `validate` is silent on success in text mode, supports `--json` / `--format json`, and returns `1` for an invalid lock or workspace mismatch. For the other standalone commands, `1` indicates a conflict, unresolved selection, unmet peer requirement, or a `--check` mismatch. Errors that prevent a command from completing use `2`. Diagnostics and TTY progress updates go to stderr (controlled via `-q`/`--quiet`, `-v`/`--verbose`, `--color`, `NO_COLOR`, and `FORCE_COLOR`). `driver run` is the Git merge driver entry point (configured via `driver setup`): on failure it returns `1` and writes Git’s text merge to the lockfile, leaving the conflict for the user.
+On success, `merge`, `converge`, and `repair` write YAML to stdout by default. All three accept `-o`/`--output`. The `converge` and `repair` commands also accept `-w`/`--write`, `--diff`, and `--check`. `inspect` writes a text or JSON report (`--json` / `--format json`), including when it finds unmet peers. `validate` is silent on success in text mode, supports `--json` / `--format json`, and returns `1` for an invalid lock or workspace mismatch. For the other standalone commands, `1` indicates a conflict, unresolved selection, unmet peer requirement, or a `--check` mismatch. Errors that prevent a command from completing use `2`. Diagnostics and TTY progress updates go to stderr (controlled via `-q`/`--quiet`, `-v`/`--verbose`, `--color`, `NO_COLOR`, and `FORCE_COLOR`). Git invokes `driver run` through the configuration printed by `driver setup`. After a semantic failure, the driver returns `1` once it writes Git’s text merge to the lockfile. An invalid lockfile path or a failure to run Git or write the output returns `2`.
 
 ### Code map
 

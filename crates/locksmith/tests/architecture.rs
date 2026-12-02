@@ -1,8 +1,13 @@
 //! Enforce core layer boundaries and Rust <-> Node contract parity.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+};
+
+use syn::{
+    Ident, UseTree,
+    visit::{self, Visit},
 };
 
 fn repo_root() -> PathBuf {
@@ -63,6 +68,170 @@ fn strip_comments_and_tests(text: &str) -> String {
         .join("\n")
 }
 
+// The first name identifies the source module; the last is its name after any rename.
+fn use_bindings(tree: &UseTree, root: Option<&Ident>, bind: &mut impl FnMut(&Ident, &Ident)) {
+    match tree {
+        UseTree::Path(path) => {
+            let root = root
+                .or_else(|| (path.ident != "crate" && path.ident != "self").then_some(&path.ident));
+            use_bindings(&path.tree, root, bind);
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                use_bindings(item, root, bind);
+            }
+        }
+        UseTree::Name(name) => bind(root.unwrap_or(&name.ident), &name.ident),
+        UseTree::Rename(name) => bind(root.unwrap_or(&name.ident), &name.rename),
+        UseTree::Glob(_) => {
+            if let Some(root) = root {
+                bind(root, root);
+            }
+        }
+    }
+}
+
+fn root_exports(lib: &syn::File) -> BTreeMap<String, String> {
+    let mut exports = BTreeMap::new();
+    for item in &lib.items {
+        if let syn::Item::Use(item) = item {
+            use_bindings(&item.tree, None, &mut |root, name| {
+                let layer = root.to_string();
+                if layer_rank(&layer).is_some() {
+                    exports.insert(name.to_string(), layer);
+                }
+            });
+        }
+    }
+    exports
+}
+
+#[derive(Default)]
+struct CrateReferences(BTreeSet<String>);
+
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg") && attr.parse_args::<Ident>().is_ok_and(|name| name == "test")
+    })
+}
+
+impl<'ast> Visit<'ast> for CrateReferences {
+    fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+        if path.ident == "crate" {
+            use_bindings(&path.tree, None, &mut |root, _| {
+                self.0.insert(root.to_string());
+            });
+        } else {
+            visit::visit_use_path(self, path);
+        }
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut names = path.segments.iter();
+        if names.next().is_some_and(|s| s.ident == "crate")
+            && let Some(name) = names.next()
+        {
+            self.0.insert(name.ident.to_string());
+        }
+        visit::visit_path(self, path);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::Item::*;
+        let attrs = match item {
+            Const(i) => &i.attrs,
+            Enum(i) => &i.attrs,
+            ExternCrate(i) => &i.attrs,
+            Fn(i) => &i.attrs,
+            ForeignMod(i) => &i.attrs,
+            Impl(i) => &i.attrs,
+            Macro(i) => &i.attrs,
+            Mod(i) => &i.attrs,
+            Static(i) => &i.attrs,
+            Struct(i) => &i.attrs,
+            Trait(i) => &i.attrs,
+            TraitAlias(i) => &i.attrs,
+            Type(i) => &i.attrs,
+            Union(i) => &i.attrs,
+            Use(i) => &i.attrs,
+            _ => return visit::visit_item(self, item),
+        };
+        if !is_test_only(attrs) {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        if !is_test_only(&method.attrs) {
+            visit::visit_impl_item_fn(self, method);
+        }
+    }
+}
+
+fn referenced_layers(
+    raw: &str,
+    body: &str,
+    exports: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut refs = CrateReferences::default();
+    refs.visit_file(&syn::parse_file(raw).unwrap());
+    // Keep checking explicit crate::layer paths inside macro bodies, which syn does not visit.
+    for path in body.split("crate::").skip(1) {
+        let name = path
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        if layer_rank(name).is_some() {
+            refs.0.insert(name.to_owned());
+        }
+    }
+    refs.0
+        .into_iter()
+        .filter_map(|name| {
+            if layer_rank(&name).is_some() {
+                Some(name)
+            } else {
+                exports.get(&name).cloned()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn equivalent_imports_refer_to_the_same_architecture_layer() {
+    let lib = syn::parse_quote! {
+        pub use lockfile::{Lockfile, Lockfile as PublicLock};
+        pub use model::error::LockfileError;
+    };
+    let exports = root_exports(&lib);
+    for source in [
+        "use crate::lockfile::Lockfile;",
+        "use crate::{lockfile::{Lockfile as Local}};",
+        "use crate::Lockfile;",
+        "fn check(_: &crate::PublicLock) {}",
+        "impl Probe { fn check(_: &crate::Lockfile) {} }",
+    ] {
+        assert_eq!(
+            referenced_layers(source, source, &exports),
+            BTreeSet::from(["lockfile".into()]),
+            "{source}"
+        );
+    }
+    let source = "
+        #[cfg(test)] mod tests { use crate::Lockfile; }
+        #[cfg(test)] use crate::Lockfile;
+        #[cfg(test)] fn example(_: crate::Lockfile) {}
+        impl Probe {
+            #[cfg(test)] fn check(_: &crate::Lockfile) {}
+            fn production(_: &crate::LockfileError) {}
+        }
+    ";
+    assert_eq!(
+        referenced_layers(source, &strip_comments_and_tests(source), &exports),
+        BTreeSet::from(["model".into()])
+    );
+}
+
 #[test]
 fn core_respects_six_layer_dag_and_lockfile_encapsulation() {
     let root = repo_root();
@@ -71,6 +240,8 @@ fn core_respects_six_layer_dag_and_lockfile_encapsulation() {
     collect_rs_files(&core_src, &mut files);
     files.sort();
 
+    let lib = fs::read_to_string(core_src.join("lib.rs")).unwrap();
+    let exports = root_exports(&syn::parse_file(&lib).unwrap());
     let mut errors = Vec::new();
     for path in files {
         let Some(src_layer) = file_layer(&core_src, &path) else {
@@ -81,26 +252,17 @@ fn core_respects_six_layer_dag_and_lockfile_encapsulation() {
         let body = strip_comments_and_tests(&raw);
         let rel = path.strip_prefix(&root).unwrap().display();
 
-        for target in ["model", "yaml", "lockfile", "peer", "resolve", "ops"] {
-            let needle = format!("crate::{target}");
-            let mut rest = body.as_str();
-            while let Some(pos) = rest.find(&needle) {
-                let after = rest.as_bytes().get(pos + needle.len()).copied();
-                let boundary = after.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
-                if boundary {
-                    let target_rank = layer_rank(target).unwrap();
-                    if target_rank > src_rank {
-                        errors.push(format!(
-                            "{rel}: reverse-layer import {needle} from layer {src_layer}"
-                        ));
-                    }
-                    if matches!(src_layer, "peer" | "resolve" | "ops") && target == "yaml" {
-                        errors.push(format!(
-                            "{rel}: layer {src_layer} must not bypass lockfile.rs to import crate::yaml"
-                        ));
-                    }
-                }
-                rest = &rest[pos + needle.len()..];
+        for target in referenced_layers(&raw, &body, &exports) {
+            let rank = layer_rank(&target).unwrap();
+            if rank > src_rank {
+                errors.push(format!(
+                    "{rel}: reverse-layer reference to {target} from layer {src_layer}"
+                ));
+            }
+            if matches!(src_layer, "peer" | "resolve" | "ops") && target == "yaml" {
+                errors.push(format!(
+                    "{rel}: layer {src_layer} must not bypass lockfile.rs to import crate::yaml"
+                ));
             }
         }
 
