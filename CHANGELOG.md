@@ -1,3 +1,9 @@
+## 0.5.3 (2026-12-02)
+
+### Fixes
+
+- Guide agents through pnpm lockfile tasks with the project-local `locksmith` CLI and publish the matching command examples on crates.io and npm.
+
 ## 0.5.2 (2026-12-02)
 
 ### Features
