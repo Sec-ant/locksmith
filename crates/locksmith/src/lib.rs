@@ -4,7 +4,9 @@
 //! comparison or `Some(&context)` to select records using the final workspace settings
 //! and manifests. [`converge`] retains changes required by manifest and workspace edits and
 //! restores unrelated baseline pins. [`repair`] fixes broken records against final workspace inputs.
-//! Call [`inspect`] for peer bindings, workspace reachability and package instances.
+//! Call [`Lockfile::validate`] (with [`ValidateOptions`]) to check graph references, orphan records,
+//! and canonical formatting, [`Lockfile::to_yaml`] (with [`FormatOptions`]) to render YAML, and
+//! [`inspect`] for peer bindings, workspace reachability and package instances.
 //!
 //! Supports the default `lockfileVersion: '9.0'` format written by pnpm 9–12,
 //! including pnpm 11/12's separate environment document. Experimental lockfile

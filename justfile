@@ -4,12 +4,12 @@ set default-list
 setup:
     #!/usr/bin/env bash
     set -euo pipefail
-    tools_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)/locksmith-tools"
-    export PATH="$tools_dir:$PATH"
-    if ! command -v prek >/dev/null; then
-        curl -fsSL https://github.com/j178/prek/releases/download/v0.5.11/prek-installer.sh | PREK_UNMANAGED_INSTALL="$tools_dir" sh
+    prek_version=0.5.11
+    tools_dir="$(git rev-parse --path-format=absolute --git-common-dir)/locksmith-tools/prek-$prek_version"
+    if [[ ! -x "$tools_dir/prek" ]]; then
+        curl -fsSL "https://github.com/j178/prek/releases/download/v$prek_version/prek-installer.sh" | PREK_UNMANAGED_INSTALL="$tools_dir" sh
     fi
-    prek install --install-hooks --allow-missing-config
+    "$tools_dir/prek" install --install-hooks --allow-missing-config
 
 # Format the Rust workspace.
 fmt:
@@ -72,6 +72,39 @@ test:
 # Run the same changeset and Rust checks as CI.
 check: check-changesets fmt-check lint doc-check test
 
-# Run the native pnpm integration tests with pnpm on PATH or the given PNPM_BIN.
-test-pnpm:
-    PNPM_BIN="${PNPM_BIN:-pnpm}" cargo test --test pnpm --test registry --locked -- --ignored --nocapture --test-threads=1
+# Run integration tests with an exact pnpm release, or a supplied PNPM_BIN.
+[positional-arguments]
+test-pnpm version="10.34.9":
+    #!/bin/sh
+    set -eu
+    if [ -z "${PNPM_BIN:-}" ]; then
+        PNPM_BIN=$(npm exec --yes --package="pnpm@$1" -- sh -c 'command -v pnpm')
+    fi
+    export PNPM_BIN
+    cargo test --test pnpm --test registry --locked -- --ignored --nocapture --test-threads=1
+
+# Validate the skill with the pinned, clone-local agnix.
+lint-skill:
+    #!/bin/sh
+    set -eu
+    tools_dir="$(git rev-parse --path-format=absolute --git-common-dir)/locksmith-tools"
+    cargo install --root "$tools_dir" --locked agnix-cli --version '=0.62.1'
+    "$tools_dir/bin/agnix" skills/locksmith
+
+[private]
+_skill-eval-deps:
+    cd evals/locksmith-skill && corepack pnpm install --frozen-lockfile
+
+# Sign in with the same Codex CLI used for the evaluation.
+eval-skill-login: _skill-eval-deps
+    evals/locksmith-skill/node_modules/.bin/codex login
+
+# Measure skill selection with the local Codex login.
+[positional-arguments]
+eval-skill *args: _skill-eval-deps
+    sh evals/locksmith-skill/run.sh "$@"
+
+# Open results from local Promptfoo runs.
+[positional-arguments]
+eval-skill-view *args: _skill-eval-deps
+    evals/locksmith-skill/node_modules/.bin/promptfoo view "$@"

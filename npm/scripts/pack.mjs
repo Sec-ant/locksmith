@@ -50,7 +50,8 @@ for (const name of ['index.cjs', 'index.mjs', 'index.d.ts', 'platform.cjs', 'cli
 const sourceUrl = pkg.repository.url.replace(/^git\+/, '').replace(/\.git$/, '') + '/blob/' + gitHead + '/';
 const readme = readFileSync('README.md', 'utf8').replace(/\]\(([^)#]+)(#[^)]*)?\)/g, (link, path, anchor = '') => {
   if (path.includes('://')) return link;
-  const target = path === 'npm/index.d.ts' ? './index.d.ts' : new URL(path, sourceUrl).href;
+  const repoPath = path.replace(/^\//, '');
+  const target = repoPath === 'npm/index.d.ts' ? './index.d.ts' : new URL(repoPath, sourceUrl).href;
   return '](' + target + anchor + ')';
 });
 writeFileSync(join(root, 'README.md'), readme);

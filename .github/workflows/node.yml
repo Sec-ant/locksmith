@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ${{ inputs.commit && format('node-release-{0}-{1}-{2}', inputs.commit, github.run_id, github.run_attempt) || format('node-{0}', github.event.pull_request.number || github.ref) }}
-  cancel-in-progress: ${{ !inputs.commit && github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ inputs.commit == '' && github.event_name == 'pull_request' }}
 
 jobs:
   package:
@@ -46,7 +46,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: ${{ !endsWith(matrix.platform, '-musl') }}
         with:
-          node-version: 22
+          node-version-file: .node-version
       - name: Install the GNU/Linux build tools
         if: endsWith(matrix.platform, '-gnu')
         run: |
@@ -75,19 +75,32 @@ jobs:
       - name: Build and install on Alpine
         if: endsWith(matrix.platform, '-musl')
         run: |
+          docker build -t locksmith-musl - <<'DOCKERFILE'
+          FROM rust:1.89.0-alpine3.22@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 AS rust
+          FROM node:24.23.0-alpine3.23@sha256:5628fc5dfc8988bba1d56977ef27a39c4d42e3f33f6cf59c207e19e1379c8b35
+          COPY --from=rust /usr/local/cargo /usr/local/cargo
+          COPY --from=rust /usr/local/rustup /usr/local/rustup
+          ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH
+          RUN apk add --no-cache build-base git perl
+          DOCKERFILE
           docker run --rm -v "$PWD:/src" -w /src -e CARGO_PROFILE_RELEASE_STRIP -e LOCKSMITH_PLATFORM \
-            rust:1.89.0-alpine3.22@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 sh -ec '
-              apk add --no-cache build-base git nodejs npm perl
+            locksmith-musl sh -ec '
+              test "$(node -p process.versions.node)" = "$(cat .node-version)"
               git config --global --add safe.directory /src
               export RUSTFLAGS="-C target-feature=-crt-static"
               npm --prefix npm run build
               npm --prefix npm test'
-      - name: Verify installation with pnpm
+      - name: Set up Node 22 for the consumer compatibility test
+        if: matrix.platform == 'linux-x64-gnu'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.0.0'
+      - name: Verify pnpm installation and TypeScript declarations on Node 22
         if: matrix.platform == 'linux-x64-gnu'
         run: |
-          npm install --global pnpm@10.34.9
-          npm install --prefix "$RUNNER_TEMP/typecheck" typescript@5.9.3
-          LOCKSMITH_TSC="$RUNNER_TEMP/typecheck/node_modules/typescript/bin/tsc" npm --prefix npm test -- pnpm
+          npm install --prefix "$RUNNER_TEMP/consumer-tools" pnpm@10.34.9 typescript@5.9.3
+          export PATH="$RUNNER_TEMP/consumer-tools/node_modules/.bin:$PATH"
+          LOCKSMITH_TSC="$RUNNER_TEMP/consumer-tools/node_modules/typescript/bin/tsc" npm --prefix npm test -- pnpm
       - name: Package the tested CLI for GitHub Releases and Homebrew
         if: inputs.commit && (startsWith(matrix.platform, 'darwin-') || endsWith(matrix.platform, '-gnu'))
         shell: bash

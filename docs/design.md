@@ -1,12 +1,12 @@
 # How Locksmith works
 
-This document explains the problem Locksmith solves, how a pnpm v9 lockfile represents a dependency graph, and how `merge`, `converge`, and `repair` change that graph. It assumes you have used pnpm but have not read `pnpm-lock.yaml` closely. Installation and command usage are in the [README](../README.md).
+This document explains the problem Locksmith solves, how a pnpm v9 lockfile represents a dependency graph, and how `merge`, `converge`, and `repair` change that graph. It assumes you have used pnpm but have not read `pnpm-lock.yaml` closely. Installation and command usage are in the [README](../README.md); `pnpmfile` hook rules and pnpm version edge cases are in [Hooks and compatibility](hooks-and-compatibility.md).
 
 ## Architecture overview
 
 [![Locksmith system architecture and data flow](diagrams/locksmith-architecture.svg)](diagrams/locksmith-architecture.svg)
 
-[SVG](diagrams/locksmith-architecture.svg) · [High-resolution PNG](diagrams/locksmith-architecture.png)
+[SVG](diagrams/locksmith-architecture.svg) | [High-resolution PNG](diagrams/locksmith-architecture.png)
 
 ## 1. Why a lockfile is not a text file
 
@@ -34,7 +34,7 @@ A v9 lockfile is a graph in three layers. Importers point into snapshots, snapsh
 
 [![pnpm v9.0 lockfile three-layer dependency graph](diagrams/lockfile-graph.svg)](diagrams/lockfile-graph.svg)
 
-[SVG](diagrams/lockfile-graph.svg) · [High-resolution PNG](diagrams/lockfile-graph.png)
+[SVG](diagrams/lockfile-graph.svg) | [High-resolution PNG](diagrams/lockfile-graph.png)
 
 ### Importers
 
@@ -266,9 +266,9 @@ Baseline: `foo@1.0.0` depends on `leaf@1.0.0`; the app also depends on `bar@1.0.
 
 ## 6. Tradeoffs and boundaries
 
-### Three commands
+### Separate commands
 
-Each operation has a different preference model. `merge` prefers the target branch, `converge` prefers the baseline, and `repair` prefers the current lock. The inputs also differ: three locks, two locks plus manifest changes, or one lock plus workspace evidence. A single command would need a mode switch that obscures these differences.
+Each writing operation has a different preference model and input shape: `merge` prefers the target branch across three lockfiles, `converge` prefers the baseline across two lockfiles plus manifest changes, and `repair` prefers the current lockfile using workspace evidence. Read-only checks stay separate as `validate` and `inspect`. Combining them behind mode flags would obscure these differences.
 
 ### No I/O in the library
 
