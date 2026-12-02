@@ -15,6 +15,14 @@ pub enum DocumentKind {
     Project,
 }
 
+impl std::str::FromStr for DocumentKind {
+    type Err = LockfileError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl DocumentKind {
     /// Canonical lowercase identifier for machine-readable diagnostics and bindings.
     #[must_use]

@@ -179,6 +179,14 @@ pub enum MergeTarget {
     Theirs,
 }
 
+impl std::str::FromStr for MergeTarget {
+    type Err = LockfileError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl MergeTarget {
     /// Canonical lowercase identifier (`"ours"` or `"theirs"`).
     #[must_use]

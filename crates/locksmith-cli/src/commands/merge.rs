@@ -140,11 +140,9 @@ pub fn from_file<P: AsRef<Path>>(
         configuration: settings,
         patches,
     } = serde_json::from_slice(&fs::read(path)?)?;
-    let target = match target.as_str() {
-        "ours" => MergeTarget::Ours,
-        "theirs" => MergeTarget::Theirs,
-        _ => return Err("context.target must be ours or theirs".into()),
-    };
+    let target: MergeTarget = target
+        .parse()
+        .map_err(|_| "context.target must be ours or theirs")?;
     let root = manifests.get(".").ok_or("missing root manifest")?;
     let inputs = Sources::read(files)?;
     let locks = inputs.inputs();
