@@ -8,7 +8,7 @@ use serde::{
 use serde_json::Map;
 use serde_saphyr::{
     Spanned,
-    granit_parser::{Scanner, StrInput, TokenType},
+    granit_parser::{self, Scanner, StrInput, TokenType},
 };
 
 use super::format as yaml;
@@ -331,7 +331,8 @@ fn flow_entry_ranges(
     let mut key = None;
     let mut depth = 0;
     let mut close = None;
-    for token in Scanner::new(StrInput::new(raw)) {
+    let options = granit_parser::options! { emit_comments: false };
+    for token in Scanner::with_options(StrInput::new(raw), options) {
         let (span, token) = token.ok()?.into_parts();
         match token {
             TokenType::DocumentEnd | TokenType::StreamEnd => {}
