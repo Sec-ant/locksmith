@@ -1,0 +1,385 @@
+//! Resolve the source paths we use for layer checks, including facade re-exports.
+use std::collections::{BTreeMap, BTreeSet};
+
+use proc_macro2::{TokenStream, TokenTree};
+use syn::{
+    Item, Meta, Token, UseTree,
+    punctuated::Punctuated,
+    visit::{self, Visit},
+};
+
+type Path = Vec<String>;
+
+#[derive(Default)]
+pub(super) struct Symbols {
+    definitions: BTreeMap<Path, Path>,
+    imports: BTreeMap<Path, Path>,
+}
+
+fn qualify(scope: &[String], relative: &[String]) -> Path {
+    let mut names = relative.iter().peekable();
+    let mut base = scope.to_owned();
+    match names.peek().map(|s| s.as_str()) {
+        Some("locksmith") => {
+            names.next();
+            base = vec!["locksmith".into()];
+        }
+        Some("crate") => {
+            names.next();
+            base.truncate(1);
+        }
+        Some("self") => {
+            names.next();
+        }
+        Some("super") => {
+            while names.next_if(|s| *s == "super").is_some() {
+                assert!(base.len() > 1, "super outside crate root: {scope:?}");
+                base.pop();
+            }
+        }
+        _ => {}
+    }
+    base.extend(names.cloned());
+    base
+}
+
+fn imports(tree: &UseTree, prefix: &mut Path, visit: &mut impl FnMut(&[String], &str)) {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            imports(&path.tree, prefix, visit);
+            prefix.pop();
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                imports(item, prefix, visit);
+            }
+        }
+        UseTree::Glob(_) => visit(prefix, "*"),
+        _ => {
+            let (original, alias) = match tree {
+                UseTree::Name(i) => (&i.ident, &i.ident),
+                UseTree::Rename(i) => (&i.ident, &i.rename),
+                _ => unreachable!(),
+            };
+            if original == "self" {
+                let name = if alias == "self" {
+                    prefix.last().unwrap().clone()
+                } else {
+                    alias.to_string()
+                };
+                visit(prefix, &name);
+            } else {
+                prefix.push(original.to_string());
+                visit(prefix, &alias.to_string());
+                prefix.pop();
+            }
+        }
+    }
+}
+
+fn requires_tests(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") || list.path.is_ident("any") => {
+            let terms = list
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .unwrap();
+            if list.path.is_ident("all") {
+                terms.iter().any(requires_tests)
+            } else {
+                terms.iter().all(requires_tests)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg") && requires_tests(&attr.parse_args::<Meta>().unwrap())
+    })
+}
+
+fn attributes(item: &Item) -> &[syn::Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+impl Symbols {
+    pub(super) fn index(&mut self, scope: &[String], items: &[Item]) {
+        self.definitions.insert(scope.to_owned(), scope.to_owned());
+        for item in items.iter().filter(|i| !test_only(attributes(i))) {
+            let name = match item {
+                Item::Mod(i) => {
+                    let mut inner = scope.to_owned();
+                    inner.push(i.ident.to_string());
+                    if let Some((_, items)) = &i.content {
+                        self.index(&inner, items);
+                    }
+                    continue;
+                }
+                Item::Use(i) => {
+                    imports(&i.tree, &mut vec![], &mut |source, alias| {
+                        if alias != "*" && alias != "_" {
+                            let mut alias_path = scope.to_owned();
+                            alias_path.push(alias.into());
+                            self.imports.insert(alias_path, qualify(scope, source));
+                        } else if alias == "*"
+                            && scope.len() == 1
+                            && !matches!(i.vis, syn::Visibility::Inherited)
+                        {
+                            panic!(
+                                "enumerate crate-root re-exports so that their layer can be checked"
+                            );
+                        }
+                    });
+                    continue;
+                }
+                Item::Const(i) => &i.ident,
+                Item::Enum(i) => &i.ident,
+                Item::Fn(i) => &i.sig.ident,
+                Item::Static(i) => &i.ident,
+                Item::Struct(i) => &i.ident,
+                Item::Trait(i) => &i.ident,
+                Item::TraitAlias(i) => &i.ident,
+                Item::Type(i) => &i.ident,
+                Item::Union(i) => &i.ident,
+                Item::Macro(i) if i.ident.is_some() => i.ident.as_ref().unwrap(),
+                _ => continue,
+            };
+            let mut ident = scope.to_vec();
+            ident.push(name.to_string());
+            self.definitions.insert(ident, scope.to_owned());
+        }
+    }
+
+    fn owner(&self, path: &[String]) -> Option<&Path> {
+        let mut path = path.to_owned();
+        let mut seen = BTreeSet::new();
+        loop {
+            if let Some(owner) = self.definitions.get(&path) {
+                return Some(owner);
+            }
+            // An imported type or module can prefix an associated item path.
+            let prefix = (2..=path.len())
+                .rev()
+                .find(|len| self.imports.contains_key(&path[..*len]));
+            let Some(prefix) = prefix else {
+                return (2..path.len())
+                    .rev()
+                    .find_map(|len| self.definitions.get(&path[..len]));
+            };
+            if !seen.insert(path[..prefix].to_vec()) {
+                return None;
+            }
+            let mut target = self.imports[&path[..prefix]].clone();
+            target.extend_from_slice(&path[prefix..]);
+            path = target;
+        }
+    }
+}
+
+pub(super) struct References<'a> {
+    pub(super) symbols: &'a Symbols,
+    pub(super) scope: Path,
+    pub(super) targets: BTreeSet<Path>,
+}
+
+impl References<'_> {
+    fn record(&mut self, path: &[String]) {
+        let qualified = qualify(&self.scope, path);
+        // Even a lower-layer type creates a dependency on a higher module if the
+        // caller explicitly selects the re-export through that higher module.
+        for length in 2..=qualified.len() {
+            let prefix = &qualified[..length];
+            if self
+                .symbols
+                .definitions
+                .get(prefix)
+                .is_some_and(|owner| owner == prefix)
+            {
+                self.targets.insert(prefix.to_owned());
+            }
+        }
+        if let Some(owner) = self.symbols.owner(&qualified) {
+            self.targets.insert(owner.clone());
+        }
+    }
+
+    fn macro_paths(&mut self, tokens: TokenStream) {
+        let tokens = tokens.into_iter().collect::<Vec<_>>();
+        for (i, token) in tokens.iter().enumerate() {
+            if let TokenTree::Group(group) = token {
+                self.macro_paths(group.stream());
+            }
+            let TokenTree::Ident(first) = token else {
+                continue;
+            };
+            if first == "use" {
+                let statement: TokenStream = tokens[i..]
+                    .iter()
+                    .take_while(|t| !matches!(t, TokenTree::Punct(p) if p.as_char() == ';'))
+                    .cloned()
+                    .chain(";".parse::<TokenStream>().unwrap())
+                    .collect();
+                if let Ok(item) = syn::parse2::<syn::ItemUse>(statement) {
+                    self.visit_item_use(&item);
+                }
+            }
+            // A path inside an expression macro is an opaque token stream to syn.
+            let mut path = vec![first.to_string()];
+            let mut tail = &tokens[i + 1..];
+            while let [
+                TokenTree::Punct(a),
+                TokenTree::Punct(b),
+                TokenTree::Ident(ident),
+                rest @ ..,
+            ] = tail
+            {
+                if a.as_char() != ':' || b.as_char() != ':' {
+                    break;
+                }
+                path.push(ident.to_string());
+                tail = rest;
+            }
+            if path.len() > 1 {
+                self.record(&path);
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for References<'_> {
+    // A visibility restriction names a scope, not a consumed API.
+    fn visit_visibility(&mut self, _: &'ast syn::Visibility) {}
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !test_only(attributes(item)) {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_impl_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if let Some((_, items)) = &item.content {
+            self.scope.push(item.ident.to_string());
+            for item in items {
+                self.visit_item(item);
+            }
+            self.scope.pop();
+        }
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        imports(&item.tree, &mut vec![], &mut |path, _| self.record(path));
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.record(
+            &path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>(),
+        );
+        visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.visit_path(&mac.path);
+        self.macro_paths(mac.tokens.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_paths_and_macro_arguments_resolve_to_the_defining_module() {
+        let root = vec!["locksmith".to_owned()];
+        let client = vec!["locksmith".into(), "client".into()];
+        let engine = vec!["locksmith".into(), "engine".into()];
+        let mut symbols = Symbols::default();
+        symbols.index(
+            &root,
+            &syn::parse_file(
+                "
+            mod engine { pub struct Record; }
+            mod facade { pub use crate::engine::Record as Entry; }
+            pub use facade::Entry as Public;
+        ",
+            )
+            .unwrap()
+            .items,
+        );
+
+        for input in [
+            "use crate::engine::Record;",
+            "use crate::{\nengine::{Record as Local},\n};",
+            "use super::{Public as Local};",
+            "fn f(_: crate::Public) {}",
+            "inspect!(vec![crate::Public::new()]);",
+            "make_items! { use crate::{Public}; }",
+            "mod inner { use super::super::Public; }",
+            "#[cfg(test)] mod only_tests {} fn production(_: crate::Public) {}",
+        ] {
+            let mut refs = References {
+                symbols: &symbols,
+                scope: client.clone(),
+                targets: BTreeSet::new(),
+            };
+            refs.visit_file(&syn::parse_file(input).unwrap());
+            assert_eq!(refs.targets, BTreeSet::from([engine.clone()]), "{input}");
+        }
+        let mut named_facade = References {
+            symbols: &symbols,
+            scope: client.clone(),
+            targets: BTreeSet::new(),
+        };
+        named_facade.visit_file(&syn::parse_file("fn f(_: crate::facade::Entry) {}").unwrap());
+        assert_eq!(
+            named_facade.targets,
+            BTreeSet::from([engine, vec!["locksmith".into(), "facade".into()]])
+        );
+        let mut refs = References {
+            symbols: &symbols,
+            scope: client,
+            targets: BTreeSet::new(),
+        };
+        refs.visit_file(
+            &syn::parse_file(
+                r#"
+            // use crate::Public;
+            pub(crate) fn log() { log!("crate::Public"); }
+            #[cfg(all(test, unix))] mod tests { use crate::Public; }
+            impl Example { #[cfg(test)] fn test(_: crate::Public) {} }
+        "#,
+            )
+            .unwrap(),
+        );
+        assert!(refs.targets.is_empty());
+    }
+}

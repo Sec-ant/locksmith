@@ -1,0 +1,13 @@
+[package]
+name = "source-checks"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }

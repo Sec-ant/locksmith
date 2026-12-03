@@ -69,8 +69,12 @@ test:
     cargo test --workspace --all-targets --locked
     cargo test --workspace --exclude locksmith-node --doc --locked
 
+# Check production dependencies and the Rust/Node source contracts.
+check-sources:
+    cargo run --locked --quiet -p source-checks
+
 # Run the same changeset and Rust checks as CI.
-check: check-changesets fmt-check lint doc-check test
+check: check-changesets fmt-check check-sources lint doc-check test
 
 # Run integration tests with an exact pnpm release, or a supplied PNPM_BIN.
 [positional-arguments]

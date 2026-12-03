@@ -34,7 +34,6 @@ url = "2"
 
 [dev-dependencies]
 proptest.workspace = true
-syn = { version = "2", features = ["full", "visit"] }
 tempfile.workspace = true
 
 [[bench]]
