@@ -127,6 +127,7 @@ fn converge_and_repair_support_output_write_diff_and_check_modes() {
     r.write("pnpm-lock.yaml", &drifted.to_string());
 
     // --check reports drift with exit code 1 and does not modify the file.
+    let original = fs::read(&path).unwrap();
     let drift_check = r.cmd(CLI, &["converge", "HEAD", "--check"]);
     assert_eq!(
         drift_check.status.code(),
@@ -136,6 +137,8 @@ fn converge_and_repair_support_output_write_diff_and_check_modes() {
     );
     assert!(drift_check.stdout.is_empty());
     assert!(String::from_utf8_lossy(&drift_check.stderr).contains("would change"));
+
+    assert_eq!(fs::read(&path).unwrap(), original);
 
     // --diff prints unified diff without modifying pnpm-lock.yaml.
     let diff = r.cmd(CLI, &["converge", "HEAD", "--diff", "--color=never"]);
@@ -147,6 +150,7 @@ fn converge_and_repair_support_output_write_diff_and_check_modes() {
         diff_text.contains("1.5.0") && diff_text.contains("1.0.0"),
         "{diff_text}"
     );
+    assert_eq!(fs::read(&path).unwrap(), original);
 
     // -o writes atomically to another file.
     let out_file = r.0.path().join("out.yaml");

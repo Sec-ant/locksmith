@@ -32,7 +32,8 @@ fn a_missing_package_is_requested_once_for_multiple_selectors() {
     );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("404"));
-    assert_eq!(registry.finish().len(), 1);
+    let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/missing"]);
 }
 
 #[test]
@@ -70,11 +71,18 @@ fn merge_retries_a_throttled_prefetch_after_the_batch() {
             "--context",
             "ctx",
             "--allow-network",
+            "--verbose",
         ],
     );
-    let mut paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
-    paths.sort_unstable();
-    assert_eq!(paths, ["/one", "/two", "/two"]);
+    let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
+    assert!(
+        paths == ["/one", "/two", "/two"] || paths == ["/two", "/one", "/two"],
+        "{paths:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("prefetching registry metadata for 2 packages")
+    );
     let graph = output(result);
     assert_eq!(
         graph["importers"]["."]["dependencies"]["one"]["version"],
