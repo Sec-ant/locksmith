@@ -221,15 +221,9 @@ fn workspace_consumers_follow_changed_library_without_sibling_drift() {
     output
         .validate(locksmith::ValidateOptions::default())
         .unwrap();
-    assert_eq!(
-        output.project().unwrap()["importers"]["app"]["dependencies"]["bar"]["version"],
-        "1.0.0"
-    );
-    assert!(
-        output.project().unwrap()["snapshots"]
-            .get("foo@2.0.0")
-            .is_some()
-    );
+    let importers = &output.project().unwrap()["importers"];
+    assert_eq!(importers["lib"]["dependencies"]["foo"]["version"], "2.0.0");
+    assert_eq!(importers["app"]["dependencies"]["bar"]["version"], "1.0.0");
 }
 
 #[test]

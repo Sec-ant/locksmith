@@ -294,13 +294,18 @@ fn unreachable_graph_conflicts_are_pruned_but_reachable_ones_are_reported() {
     ours["snapshots"]["pkg@1.0.0"]["optional"] = json!(true);
     let mut theirs = base_value.clone();
     theirs["snapshots"]["pkg@1.0.0"]["optional"] = json!(false);
-    merge(
+    let merged = merge(
         &lock(base_value.clone()),
         &lock(ours.clone()),
         &lock(theirs.clone()),
         None,
     )
     .unwrap();
+    assert!(
+        merged.project().unwrap()["snapshots"]
+            .get("pkg@1.0.0")
+            .is_none()
+    );
     for value in [&mut ours, &mut theirs] {
         value["importers"]["app"] = json!({"dependencies":{"pkg":dep("1.0.0")}});
     }

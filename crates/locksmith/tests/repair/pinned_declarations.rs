@@ -323,7 +323,7 @@ fn repair_preserves_unused_workspace_link_catalog_entries() {
 }
 
 #[test]
-fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catalog() {
+fn repair_preserves_aliased_dist_tag_pins() {
     for tag_spec in [
         "npm:real-package@2-canary",
         "npm:real-package@_canary",
@@ -376,7 +376,10 @@ fn repair_preserves_digit_leading_alias_dist_tag_and_parenthesized_tarball_catal
             "{tag_spec}"
         );
     }
+}
 
+#[test]
+fn repair_preserves_and_recovers_parenthesized_catalog_tarballs() {
     for (url, pkg_key) in [
         (
             "https://registry.example/tool(1).tgz",

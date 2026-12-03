@@ -90,8 +90,8 @@ fn published_sibling_dependencies_are_requested_in_one_batch() {
 fn terminal_peer_errors_take_precedence_over_pending_registry_requests() {
     let mut registry = RegistryMetadata::default();
     for (name, group, dependency, spec) in [
-        ("a", "peerDependencies", "p", "catalog:missing"),
-        ("b", "dependencies", "q", "1.0.0"),
+        ("a", "dependencies", "q", "1.0.0"),
+        ("b", "peerDependencies", "p", "catalog:missing"),
     ] {
         let request = RegistryRequest::Version {
             name: name.into(),
@@ -121,7 +121,7 @@ fn terminal_peer_errors_take_precedence_over_pending_registry_requests() {
         matches!(
             errors.as_slice(),
             [LockfileError::ResolutionRequired { path, request: None, .. }]
-                if path == &["snapshots", "a@1.0.0", "p"]
+                if path == &["snapshots", "b@1.0.0", "p"]
         ),
         "{errors:?}"
     );

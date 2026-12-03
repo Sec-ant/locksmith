@@ -236,7 +236,8 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
 
     // Even a dependency missing from just one of the two installed instances
     // must be checked against the same effective release.
-    doc["snapshots"]["wrapper@1.0.0(host@2.0.0)"]["dependencies"] = json!({});
+    let broken_instance = "wrapper@1.0.0(host@2.0.0)";
+    doc["snapshots"][broken_instance]["dependencies"] = json!({});
     let stale = parse(&doc);
     doc["packages"]["wrapper@1.0.0"]
         .as_object_mut()
@@ -247,7 +248,8 @@ fn convergence_checks_each_installed_peer_instance_against_one_publication() {
         .unwrap_err();
     assert!(matches!(
         errors.as_slice(),
-        [LockfileError::ResolutionRequired { request: None, .. }]
+        [LockfileError::ResolutionRequired { path, request: None, .. }]
+            if path.starts_with(&["snapshots".into(), broken_instance.into()])
     ));
 }
 
