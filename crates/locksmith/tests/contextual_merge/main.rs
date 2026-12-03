@@ -2,6 +2,7 @@ use locksmith::{Lockfile, Value, WorkspaceConfig};
 use serde_json::json;
 
 mod extensions;
+mod file_alias_evidence;
 mod identity;
 mod member_resolution;
 mod overrides;

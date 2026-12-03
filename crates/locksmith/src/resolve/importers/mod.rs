@@ -385,7 +385,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                 if !needs_rebinding {
                     continue;
                 }
-                let existing = self
+                let rebound = self
                     .importer_witness(
                         id,
                         name,
@@ -394,31 +394,42 @@ impl<'graph> PinSelector<'_, 'graph> {
                         &previous_bindings,
                         &provider_bindings,
                     )
-                    .or_else(|| {
-                        if preferences.contains(id, name) {
-                            self.alternative_witness(pin, &provider_bindings, peers)
-                        } else {
-                            None
+                    .and_then(|existing| {
+                        if let Some(binding) = existing {
+                            return Ok(binding);
                         }
+                        if preferences.contains(id, name)
+                            && let Some(binding) =
+                                self.alternative_witness(pin, &provider_bindings, peers)
+                        {
+                            return Ok(binding);
+                        }
+                        peers
+                            .rebind_importer_changes(
+                                pin.side,
+                                &pin.key,
+                                changes,
+                                &providers,
+                                &previous_bindings[pin.side],
+                            )
+                            .map(|key| (pin.side, key))
+                            .ok_or_else(|| {
+                                missing(
+                                    &["importers", id, name],
+                                    "peer bindings cannot be rebuilt from the supplied graphs",
+                                )
+                            })
                     });
-                let (resolved_side, rebound) = if let Some(existing) = existing {
-                    existing
-                } else {
-                    let Some(key) = peers.rebind_importer_changes(
-                        pin.side,
-                        &pin.key,
-                        changes,
-                        &providers,
-                        &previous_bindings[pin.side],
-                    ) else {
-                        unresolved.get_or_insert(name);
+                let (resolved_side, rebound) = match rebound {
+                    Ok(binding) => binding,
+                    Err(error) => {
+                        unresolved.get_or_insert(error);
                         // Another root may still change the scope on the next pass.
                         if let Some(previous) = current.get(name.as_str()) {
                             next.insert(name.as_str(), previous.clone());
                         }
                         continue;
-                    };
-                    (pin.side, key)
+                    }
                 };
                 let hash = sources
                     .desired_patch(&rebound, output)
@@ -439,11 +450,8 @@ impl<'graph> PinSelector<'_, 'graph> {
             let settled = next == current;
             peers.finish_pass(settled && unresolved.is_none());
             if settled {
-                if let Some(name) = unresolved {
-                    return Err(missing(
-                        &["importers", id, name],
-                        "peer bindings cannot be rebuilt from the supplied graphs",
-                    ));
+                if let Some(error) = unresolved {
+                    return Err(error);
                 }
                 patched.append(&mut next);
                 return Ok(patched);
@@ -471,41 +479,27 @@ impl<'graph> PinSelector<'_, 'graph> {
         names: &BTreeSet<String>,
         previous_bindings: &[Cow<'_, Providers>; 4],
         provider_bindings: &Providers,
-    ) -> Option<(usize, String)> {
+    ) -> Result<Option<(usize, String)>, LockfileError> {
         let docs = self.sources.documents();
-        // Reuse a locked instance of the same artifact when an importer
-        // actually used it under the selected providers. An opaque peer
-        // suffix also has this witness; reconstruct only mixed contexts.
-        self.sources.order.iter().find_map(|&other| {
-            let reference = super::preference::dependency(docs[other], id, name)?;
-            let key =
-                graph::snapshot_key(name, reference, graph::section(docs[other], "snapshots"));
-            if pin::package_key(&key) != pin::package_key(&pin.key)
-                || patch::hash_in_key(&key) != patch::hash_in_key(&pin.key)
-                || !self.sources.inputs[other].compatibility.accepts(&key)
-                || docs[other]["packages"][pin::package_key(&key)]
-                    != docs[pin.side]["packages"][pin::package_key(&pin.key)]
-                || docs[other].get("snapshots")?.get(&key).is_none()
-            {
-                return None;
+        // A locked importer can establish even an opaque binding when every
+        // peer it used has the same provider in the selected scope.
+        for side in self.sources.order {
+            let same_provider =
+                |peer: &String| previous_bindings[side].get(peer) == provider_bindings.get(peer);
+            if !names.iter().all(same_provider) {
+                continue;
             }
-            if key != pin.key
-                && !super::preference::ordinary_edges_match(
-                    docs[pin.side],
-                    &pin.key,
-                    docs[other],
-                    &key,
-                    true,
-                )
-            {
-                return None;
+            let witness =
+                super::importer_witness((docs[pin.side], &pin.key), docs[side], id, name, |key| {
+                    (self.sources.inputs[side].compatibility.accepts(key)
+                        && peer_names(docs[side], key).iter().all(same_provider))
+                    .then_some(())
+                })?;
+            if let Some((key, ())) = witness {
+                return Ok(Some((side, key)));
             }
-            let same_scope = peer_names(docs[other], &key)
-                .iter()
-                .chain(names)
-                .all(|peer| previous_bindings[other].get(peer) == provider_bindings.get(peer));
-            same_scope.then_some((other, key))
-        })
+        }
+        Ok(None)
     }
 
     fn alternative_witness(
@@ -525,7 +519,10 @@ impl<'graph> PinSelector<'_, 'graph> {
                 (key != pin.key
                     && pin::package_key(key) == locator
                     && patch::hash_in_key(key) == patch::hash_in_key(&pin.key)
-                    && docs[side]["packages"][locator] == docs[pin.side]["packages"][locator]
+                    && graph::same_package(
+                        &docs[side]["packages"][locator],
+                        &docs[pin.side]["packages"][locator],
+                    )
                     && peers.witnesses_scope(side, (pin.side, &pin.key), key, provider_bindings)
                     && super::preference::ordinary_edges_match(
                         docs[pin.side],
