@@ -702,3 +702,164 @@ fn witnessed_recursive_peers_publish_the_concrete_edges_of_the_cycle() {
         );
     }
 }
+
+fn shared_optional_instance(host: bool, optional_branch: &str) -> Value {
+    let bound = "1.0.0(host@2.0.0)";
+    let root = if host { bound } else { "1.0.0" };
+    let mut doc = json!({
+        "lockfileVersion":"9.0","importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":root}}}},
+        "packages":{},"snapshots":{"host@2.0.0":{},
+            format!("widget@{root}"): {},
+            format!("left@{root}"):{"dependencies":{"plugin":root},"transitivePeerDependencies":["host"]},
+            "right@1.0.0":{"dependencies":{"host":"2.0.0","plugin":bound}},
+            format!("plugin@{bound}"):{"optionalDependencies":{"host":"2.0.0"}}
+        }
+    });
+    for name in ["widget", "left", "right", "plugin", "host"] {
+        let release = if name == "host" { "2.0.0" } else { "1.0.0" };
+        doc["packages"][format!("{name}@{release}")] =
+            json!({"resolution":{"integrity":format!("sha512-{name}")}});
+        if matches!(name, "widget" | "plugin") {
+            doc["packages"][format!("{name}@{release}")]["peerDependencies"] = json!({"host":"*"});
+            doc["packages"][format!("{name}@{release}")]["peerDependenciesMeta"] =
+                json!({"host":{"optional":true}});
+        }
+    }
+    if host {
+        doc["importers"]["."]["dependencies"]["host"] =
+            json!({"specifier":"2.0.0","version":"2.0.0"});
+        doc["snapshots"][format!("widget@{root}")]["optionalDependencies"]["host"] = "2.0.0".into();
+    } else {
+        doc["snapshots"]["plugin@1.0.0"] = json!({});
+    }
+    for (name, pin) in [("left", root), ("right", "1.0.0")] {
+        let optional = name == optional_branch || optional_branch == "both";
+        let group = if optional {
+            "optionalDependencies"
+        } else {
+            "dependencies"
+        };
+        doc["snapshots"][format!("widget@{root}")][group][name] = pin.into();
+        if optional {
+            doc["snapshots"][format!("{name}@{pin}")]["optional"] = true.into();
+            if !host || optional_branch == "both" {
+                let plugin = if name == "left" { root } else { bound };
+                doc["snapshots"][format!("plugin@{plugin}")]["optional"] = true.into();
+            }
+        }
+    }
+    doc
+}
+
+#[test]
+fn coalescing_projected_instances_derives_optionality_from_all_final_paths() {
+    let plugin = "plugin@1.0.0(host@2.0.0)";
+    for optional in ["left", "right", "both"] {
+        let mut base = shared_optional_instance(false, optional);
+        let mut candidate = shared_optional_instance(true, optional);
+        for doc in [&mut base, &mut candidate] {
+            doc["packages"]["extra@1.0.0"] = json!({"resolution":{"integrity":"sha512-extra-one"}});
+            doc["snapshots"]["extra@1.0.0"] = json!({});
+            doc["snapshots"][plugin]["dependencies"]["extra"] = "extra@1.0.0".into();
+        }
+        base["snapshots"]["plugin@1.0.0"]["dependencies"]["extra"] = "1.0.0".into();
+        for conflicting_group in [false, true] {
+            let mut conflicting = base.clone();
+            let record = &mut conflicting["snapshots"][plugin];
+            if conflicting_group {
+                record.as_object_mut().unwrap().remove("dependencies");
+                record["optionalDependencies"]["extra"] = "1.0.0".into();
+            } else {
+                record["dependencies"]["extra"] = "2.0.0".into();
+                conflicting["packages"]["extra@2.0.0"] =
+                    json!({"resolution":{"integrity":"sha512-extra-two"}});
+                conflicting["snapshots"]["extra@2.0.0"] = json!({});
+            }
+            assert!(matches!(
+                try_install(conflicting, candidate.clone()),
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
+        let result = install(base, candidate);
+        assert_eq!(
+            result.project().unwrap()["snapshots"][plugin]
+                .get("optional")
+                .and_then(Value::as_bool),
+            (optional == "both").then_some(true)
+        );
+    }
+}
+
+#[test]
+fn a_candidate_local_peer_cannot_witness_the_retained_parents_inherited_provider() {
+    for host in [true, false] {
+        let base = optional_host_graph(!host, "1.0.0", "1.0.0");
+        let mut candidate = optional_host_graph(host, "1.0.0", "1.0.0");
+        let inherited_middle = if host {
+            "1.0.0(host@2.0.0)(renderer@1.0.0)"
+        } else {
+            "1.0.0(renderer@1.0.0)"
+        };
+        let local_middle = "1.0.0(renderer@1.0.0)";
+        let inherited_plugin = if host {
+            "1.0.0(host@2.0.0)(palette@1.0.0)(renderer@1.0.0)"
+        } else {
+            "1.0.0(palette@1.0.0)(renderer@1.0.0)"
+        };
+        let local_plugin = "1.0.0(host@3.0.0)(palette@1.0.0)(renderer@1.0.0)";
+        let widget = if host {
+            "widget@1.0.0(host@2.0.0)(renderer@1.0.0)"
+        } else {
+            "widget@1.0.0(renderer@1.0.0)"
+        };
+        let snapshots = candidate["snapshots"].as_object_mut().unwrap();
+        let mut middle = snapshots
+            .remove(&format!("middle@{inherited_middle}"))
+            .unwrap();
+        middle["optionalDependencies"]["host"] = "3.0.0".into();
+        middle["dependencies"]["plugin"] = local_plugin.into();
+        middle["dependencies"]["middle"] = local_middle.into();
+        middle["transitivePeerDependencies"] = json!(["renderer"]);
+        snapshots.insert(format!("middle@{local_middle}"), middle);
+        snapshots.get_mut(widget).unwrap()["dependencies"]["middle"] = local_middle.into();
+        let good = snapshots
+            .remove(&format!("plugin@{inherited_plugin}"))
+            .unwrap();
+        let mut local = good.clone();
+        local["optionalDependencies"]["host"] = "3.0.0".into();
+        snapshots.insert(format!("plugin@{local_plugin}"), local);
+        snapshots.insert("host@3.0.0".into(), json!({"optional":true}));
+        candidate["packages"]["host@3.0.0"] = json!({"resolution":{"integrity":"sha512-host-3"}});
+        assert!(matches!(
+            try_install(base.clone(), candidate.clone()),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+        candidate["snapshots"][format!("plugin@{inherited_plugin}")] = good;
+        for name in ["plugin", "held-plugin"] {
+            let mut witnessed = candidate.clone();
+            witnessed["importers"]["."]["dependencies"][name] = if name == "plugin" {
+                json!({"specifier":"1.0.0","version":inherited_plugin})
+            } else {
+                json!({"specifier":"npm:plugin@1.0.0","version":format!("plugin@{inherited_plugin}")})
+            };
+            let result = install(base.clone(), witnessed);
+            let snapshots = &result.project().unwrap()["snapshots"];
+            assert_eq!(
+                snapshots[widget]["dependencies"]["middle"],
+                inherited_middle
+            );
+            let middle = &snapshots[format!("middle@{inherited_middle}")];
+            assert!(middle["optionalDependencies"].get("host").is_none());
+            assert_eq!(
+                middle["transitivePeerDependencies"],
+                json!(["host", "renderer"])
+            );
+            assert_eq!(middle["dependencies"]["plugin"], inherited_plugin);
+            assert_eq!(
+                snapshots[format!("plugin@{inherited_plugin}")]["optionalDependencies"]["host"]
+                    .as_str(),
+                host.then_some("2.0.0")
+            );
+        }
+    }
+}

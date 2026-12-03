@@ -1,4 +1,4 @@
-use serde_json::{Map, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
@@ -42,7 +42,7 @@ pub(super) fn from_edges(
             copy_optional(record, previous);
         }
         let chosen = edits.get(key).unwrap_or(installed);
-        if same_record((previous, 0), (chosen, 1), snapshots) {
+        if super::snapshot_equivalence::same_record((previous, 0), (chosen, 1), snapshots) {
             continue;
         }
         let release = pin::package_key(key);
@@ -75,7 +75,7 @@ pub(super) fn from_edges(
     // edge can point into its original graph or at a newly selected provider.
     let mut generated = BTreeMap::new();
     for (key, records) in rebound.snapshots {
-        for (source, mut body) in records {
+        for (source, body) in records {
             let (chosen, side) = if protected.snapshots.contains(&key) {
                 (&baseline["snapshots"][&key], 0)
             } else if selected.snapshots.contains(&key) {
@@ -86,8 +86,8 @@ pub(super) fn from_edges(
                 generated.insert(key.clone(), (source, body));
                 continue;
             };
-            copy_optional(&mut body, chosen);
-            if !same_record((chosen, side), (&body, source), snapshots) {
+            if !super::snapshot_equivalence::same_record((chosen, side), (&body, source), snapshots)
+            {
                 conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
             }
         }
@@ -134,58 +134,6 @@ fn copy_optional(record: &mut Value, source: &Value) {
     } else {
         record.as_object_mut().expect("snapshot").remove("optional");
     }
-}
-
-// Keep dependency groups, names and all metadata exact. pnpm can spell an
-// edge relative to its name or as a complete snapshot ID.
-fn same_record(
-    (left, left_side): (&Value, usize),
-    (right, right_side): (&Value, usize),
-    snapshots: [Option<&Map<String, Value>>; 2],
-) -> bool {
-    let target = |side: usize, name: &str, reference: &str| {
-        let key = graph::snapshot_key(name, reference, snapshots[side]);
-        if snapshots[side].is_some_and(|map| map.contains_key(&key)) {
-            key
-        } else {
-            // A rebound provider or restored child may come from the other input.
-            graph::snapshot_key(name, reference, snapshots[1 - side])
-        }
-    };
-    let same_reference = |name: &str, a: &str, b: &str| {
-        if a.starts_with("link:") || b.starts_with("link:") {
-            return a == b;
-        }
-        if a == b
-            && (left_side == right_side
-                || !snapshots.iter().flatten().any(|map| map.contains_key(a)))
-        {
-            return true;
-        }
-        target(left_side, name, a) == target(right_side, name, b)
-    };
-    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-        return false;
-    };
-    left.len() == right.len()
-        && left.iter().all(|(field, value)| {
-            let Some(other) = right.get(field) else {
-                return false;
-            };
-            if !matches!(field.as_str(), "dependencies" | "optionalDependencies") {
-                return value == other;
-            }
-            let (Some(a), Some(b)) = (value.as_object(), other.as_object()) else {
-                return false;
-            };
-            a.len() == b.len()
-                && a.iter().all(|(name, reference)| {
-                    reference
-                        .as_str()
-                        .zip(b.get(name).and_then(Value::as_str))
-                        .is_some_and(|(a, b)| same_reference(name, a, b))
-                })
-        })
 }
 
 fn shared_conflict(section: &str, key: &str, old: &Value, new: &Value) -> Conflict {

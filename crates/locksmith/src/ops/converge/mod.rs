@@ -7,6 +7,7 @@ mod manifest_changes;
 mod projection;
 mod retained_graph;
 mod root_providers;
+mod snapshot_equivalence;
 mod witness_closure;
 
 /// Before/after package.json values supplied by the caller. `None` denotes

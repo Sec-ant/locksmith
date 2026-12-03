@@ -1,6 +1,8 @@
 //! Assemble peer-bound instances from an ordinary dependency graph and its locked witness.
 mod identities;
 
+use identities::{Changes, Evidence};
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     rc::Rc,
@@ -51,26 +53,57 @@ struct Input {
 }
 
 impl Projection<'_> {
-    fn changes(&self, peers: &mut peer::Merger<'_>, input: &Input) -> Option<BTreeSet<String>> {
+    fn changes(
+        &self,
+        peers: &mut peer::Merger<'_>,
+        key: &str,
+        witness: Option<&str>,
+        inherited: &Rc<BTreeSet<String>>,
+    ) -> Option<Changes> {
+        if inherited.is_empty() {
+            return Some(Changes::new());
+        }
         let [doc, other] = [self.docs[self.side], self.docs[1 - self.side]];
-        let key = input.key.as_str();
         let mut names = binding_names(doc, key);
-        if let Some(witness) = input.witness.as_deref() {
+        if let Some(witness) = witness {
             names.extend(binding_names(other, witness));
         }
-        names.retain(|n| input.inherited.contains(n));
+        names.retain(|n| inherited.contains(n));
         if names.is_empty() {
-            return Some(names);
+            return Some(Changes::new());
         }
-        let witness = input.witness.as_deref()?;
+        let witness = witness?;
         let old = peers.original_context(self.side, key, &self.previous[self.side])?;
         let seen = peers.original_context(1 - self.side, witness, &self.previous[1 - self.side])?;
-        names.retain(|n| {
-            old.get(n) == self.original.get(n)
-                && seen.get(n) == self.observed.get(n)
-                && old.get(n) != self.desired.get(n)
-        });
-        if !names.is_empty()
+        let witness_scope = child_scope(
+            inherited,
+            &other["snapshots"][witness],
+            &other["packages"][pin::package_key(witness)],
+        )?;
+        let mut changes = Changes::new();
+        for name in names {
+            if old.get(&name) != self.original.get(&name)
+                || old.get(&name) == self.desired.get(&name)
+            {
+                continue;
+            }
+            let witnessed = seen.get(&name) == self.observed.get(&name);
+            let external = doc["packages"][pin::package_key(key)]["peerDependencies"]
+                .get(&name)
+                .is_none()
+                && graph::transitive(&doc["snapshots"][key]).any(|n| n == name);
+            let evidence = if external && (!witnessed || !witness_scope.contains(&name)) {
+                // A candidate's local provider hides its descendants' external interface,
+                // including when both roots report the inherited optional peer as absent.
+                Evidence::Descendants
+            } else if witnessed {
+                Evidence::Witness
+            } else {
+                return None;
+            };
+            changes.insert(name, evidence);
+        }
+        if !changes.is_empty()
             && !graph::same_package(
                 &doc["packages"][pin::package_key(key)],
                 &other["packages"][pin::package_key(witness)],
@@ -78,7 +111,7 @@ impl Projection<'_> {
         {
             return None;
         }
-        Some(names)
+        Some(changes)
     }
 
     pub(super) fn project(
@@ -106,7 +139,12 @@ impl Projection<'_> {
         let mut nodes = Vec::new();
         let mut counterparts = None;
         while let Some(input) = pending.pop_front() {
-            let changes = self.changes(peers, &input)?;
+            let changes = self.changes(
+                peers,
+                &input.key,
+                input.witness.as_deref(),
+                &input.inherited,
+            )?;
             let mut edges = Vec::new();
             let package = &doc["packages"][pin::package_key(&input.key)];
             let original = doc["snapshots"].get(&input.key)?;
@@ -118,7 +156,8 @@ impl Projection<'_> {
             let inherited = child_scope(&input.inherited, original, package)?;
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
-                    if package["peerDependencies"].get(name).is_some() && changes.contains(name) {
+                    if package["peerDependencies"].get(name).is_some() && changes.contains_key(name)
+                    {
                         continue;
                     }
                     let reference = value.as_str()?;
@@ -134,20 +173,22 @@ impl Projection<'_> {
                                 graph::matching_child_instances([doc, other], name, reference, next)
                                     .map(|(_, k)| k)
                             });
-                    if new.is_none()
-                        && binding_names(doc, &old)
-                            .iter()
-                            .any(|n| inherited.contains(n))
+                    if self
+                        .changes(peers, &old, new.as_deref(), &inherited)
+                        .is_none()
                     {
-                        // An unchanged release can be reached again through a cycle
-                        // whose intermediate ordinary child differs in the other lock.
+                        // Check other paired paths first, including cycle entries.
                         let matches = counterparts.get_or_insert_with(|| {
                             corresponding_instances(doc, key, other, witness)
                         });
-                        new = match matches.get(&old) {
-                            Some(keys) if keys.len() == 1 => keys.first().cloned(),
-                            Some(_) => return None,
-                            None => self.importer_child(peers, &old, name, &inherited),
+                        let mut alternatives =
+                            matches.get(&old).into_iter().flatten().filter(|k| {
+                                self.changes(peers, &old, Some(k), &inherited).is_some()
+                            });
+                        new = match (alternatives.next(), alternatives.next()) {
+                            (Some(k), None) => Some(k.clone()),
+                            (None, None) => self.importer_child(peers, &old, name, &inherited),
+                            _ => return None,
                         };
                     }
                     let child = Input {
@@ -230,14 +271,14 @@ impl Projection<'_> {
 
     fn apply_peers(
         &self,
-        changes: &BTreeSet<String>,
+        changes: &Changes,
         package: &Value,
         candidate: &Value,
         body: &mut Value,
         supplied: &mut Vec<String>,
     ) -> Option<()> {
         let other = self.docs[1 - self.side];
-        for name in changes {
+        for name in changes.keys() {
             if package["peerDependencies"].get(name).is_none() {
                 continue;
             }
@@ -299,13 +340,12 @@ fn child_scope(
     Some(inherited)
 }
 
-fn update_transitive(
-    body: &mut Value,
-    candidate: &Value,
-    changes: &BTreeSet<String>,
-) -> Option<()> {
+fn update_transitive(body: &mut Value, candidate: &Value, changes: &Changes) -> Option<()> {
     let field = "transitivePeerDependencies";
-    for name in changes {
+    for (name, evidence) in changes {
+        if *evidence == Evidence::Descendants {
+            continue;
+        }
         let old = graph::transitive(body).any(|n| n == name);
         let observed = graph::transitive(candidate).any(|n| n == name);
         if old == observed {

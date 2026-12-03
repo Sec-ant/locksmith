@@ -16,10 +16,18 @@ pub(super) struct Edge {
     pub(super) target: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Witness,
+    Descendants,
+}
+
+pub(super) type Changes = BTreeMap<String, Evidence>;
+
 pub(super) struct Snapshot {
     pub(super) key: String,
     pub(super) witness: Option<String>,
-    pub(super) changes: BTreeSet<String>,
+    pub(super) changes: Changes,
     pub(super) edges: Vec<Edge>,
     pub(super) body: Value,
 }
@@ -51,7 +59,8 @@ impl Context<'_> {
         let doc = self.docs[self.side];
         let nested = nodes.iter().any(|node| {
             let own = &doc["packages"][pin::package_key(&node.key)]["peerDependencies"];
-            node.edges.iter().any(|edge| own.get(&edge.name).is_some())
+            node.changes.values().any(|e| *e == Evidence::Descendants)
+                || node.edges.iter().any(|edge| own.get(&edge.name).is_some())
         });
         if nested {
             self.resolve_providers(peers, &nodes, &original, &mut keys)?;
@@ -68,6 +77,7 @@ impl Context<'_> {
         }
         let root = keys[0].clone();
         let mut records = BTreeMap::new();
+        let snapshots = self.docs.map(|doc| graph::section(doc, "snapshots"));
         for (i, node) in nodes.into_iter().enumerate() {
             let mut body = node.body;
             for edge in node.edges {
@@ -77,7 +87,13 @@ impl Context<'_> {
                 }
             }
             match records.entry(keys[i].clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) if entry.get() != &body => {
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if !super::super::snapshot_equivalence::same_record(
+                        (entry.get(), self.side),
+                        (&body, self.side),
+                        snapshots,
+                    ) =>
+                {
                     return None;
                 }
                 entry => {
@@ -206,8 +222,29 @@ impl Context<'_> {
         }
         let old = peers.original_context(self.side, selected, &self.previous[self.side])?;
         let mut target = (*old).clone();
-        for name in &node.changes {
-            if let Some(value) = self.desired.get(name) {
+        let reference = |name: &str, source: &Provider| match source {
+            Provider::Selected(i) => pin::reference(name, &keys[*i]),
+            Provider::Locked(reference) => reference.clone(),
+        };
+        for (name, evidence) in &node.changes {
+            let desired = self.desired.get(name);
+            if *evidence == Evidence::Descendants {
+                let confirmed = match (desired, sources.get(name)) {
+                    (Some(value), Some(providers)) => providers.iter().all(|source| {
+                        peer::same_binding(
+                            value,
+                            &reference(name, source),
+                            self.config.resolution.lock.dedupe_peers,
+                        )
+                    }),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !confirmed {
+                    return None;
+                }
+            }
+            if let Some(value) = desired {
                 target.insert(name.clone(), value.clone());
             } else {
                 target.remove(name);
@@ -219,10 +256,7 @@ impl Context<'_> {
             }
             let mut values: BTreeSet<_> = providers
                 .iter()
-                .map(|source| match source {
-                    Provider::Selected(i) => pin::reference(name, &keys[*i]),
-                    Provider::Locked(reference) => reference.clone(),
-                })
+                .map(|source| reference(name, source))
                 .collect();
             if values.len() != 1 && self.config.resolution.lock.dedupe_peers {
                 // A flattened transitive binding can denote one release shared
