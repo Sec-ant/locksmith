@@ -347,8 +347,8 @@ impl<'graph> PinSelector<'_, 'graph> {
                 if !used_sources[side] {
                     return BTreeMap::new();
                 }
-                let previous = &previous_scopes[side];
-                providers
+                let previous = &previous_bindings[side];
+                provider_bindings
                     .iter()
                     .filter(|(peer, value)| previous.get(*peer) != Some(*value))
                     .map(|(peer, value)| (peer.clone(), value.clone()))
@@ -363,7 +363,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                 }
                 let names = peer_names(docs[pin.side], &pin.key);
                 let changes = if pin.borrowed {
-                    &providers
+                    provider_bindings.as_ref()
                 } else {
                     &changed_providers[pin.side]
                 };
@@ -400,11 +400,12 @@ impl<'graph> PinSelector<'_, 'graph> {
                 let (resolved_side, rebound) = if let Some(existing) = existing {
                     existing
                 } else {
-                    let Some(key) = peers.recontextualize_source(
+                    let Some(key) = peers.rebind_importer_changes(
                         pin.side,
                         &pin.key,
                         changes,
-                        &previous_scopes[pin.side],
+                        &providers,
+                        &previous_bindings[pin.side],
                     ) else {
                         unresolved.get_or_insert(name);
                         continue;

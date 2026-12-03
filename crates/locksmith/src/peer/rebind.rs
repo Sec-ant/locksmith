@@ -40,7 +40,13 @@ impl<'a> Merger<'a> {
         let (side, key) = origin
             .as_ref()
             .map_or((side, key), |(side, key)| (*side, key.as_str()));
-        self.recontextualize_bindings(side, key, source, providers, previous_providers)
+        self.recontextualize_bindings(
+            side,
+            key,
+            source,
+            &canonical_providers(providers),
+            previous_providers,
+        )
     }
 
     pub(crate) fn recontextualize_source(
@@ -51,7 +57,43 @@ impl<'a> Merger<'a> {
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
         let source = self.original_bindings(side, key, previous_providers)?;
-        self.recontextualize_bindings(side, key, source, providers, previous_providers)
+        self.recontextualize_bindings(
+            side,
+            key,
+            source,
+            &canonical_providers(providers),
+            previous_providers,
+        )
+    }
+
+    /// Apply the changed names from the complete importer scope. Expanding aliases
+    /// again on that subset could shadow an unchanged, explicitly named provider.
+    pub(crate) fn rebind_importer_changes(
+        &mut self,
+        side: usize,
+        key: &str,
+        changes: &BTreeMap<String, String>,
+        declared: &BTreeMap<String, String>,
+        previous_providers: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        let source = self.original_bindings(side, key, previous_providers)?;
+        // Some pnpm releases resolve the real name of a file alias from the
+        // registry. A directory pin cannot replace that independent artifact
+        // unless a locked importer already witnessed the required context.
+        let mut changes = Cow::Borrowed(changes);
+        for (name, binding) in source.peers.iter() {
+            if let Some(provider) = changes.get(name)
+                && provider.starts_with("file:")
+                && !declared.contains_key(name)
+                && !binding.starts_with("file:")
+            {
+                if previous_providers.get(name) != Some(provider) {
+                    return None;
+                }
+                changes.to_mut().remove(name);
+            }
+        }
+        self.recontextualize_bindings(side, key, source, &changes, previous_providers)
     }
 
     fn recontextualize_bindings(
@@ -63,7 +105,6 @@ impl<'a> Merger<'a> {
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
         let mut target = std::rc::Rc::unwrap_or_clone(source.peers);
-        let providers = canonical_providers(providers);
         for (name, binding) in &mut target {
             if name != "patch_hash"
                 && let Some(provider) = providers.get(name)

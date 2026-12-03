@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Resolve aliased peer providers by package name when a local `file:` path contains an `@` character.
+Rebind peers supplied by renamed file dependencies during contextual merges, including directories with `@` in their paths.
