@@ -34,21 +34,18 @@ pub(crate) fn canonical_providers(
 ) -> Cow<'_, BTreeMap<String, String>> {
     let mut result = Cow::Borrowed(providers);
     for value in providers.values() {
-        if value.starts_with("link:") {
+        let Some((name, version)) = alias_binding(value) else {
+            continue;
+        };
+        if providers.contains_key(name) {
             continue;
         }
-        if let Some((name, _)) = pin::package_key(value).rsplit_once('@') {
-            if providers.contains_key(name) {
-                continue;
-            }
-            let version = &value[name.len() + 1..];
-            let replace = result.get(name).is_none_or(|old| {
-                matches!((pin::package_key(old).parse::<node_semver::Version>(), pin::package_key(version).parse::<node_semver::Version>()),
-                    (Ok(old), Ok(new)) if new > old)
-            });
-            if replace {
-                result.to_mut().insert(name.into(), version.into());
-            }
+        let replace = result.get(name).is_none_or(|old| {
+            matches!((pin::package_key(old).parse::<node_semver::Version>(), pin::package_key(version).parse::<node_semver::Version>()),
+                (Ok(old), Ok(new)) if new > old)
+        });
+        if replace {
+            result.to_mut().insert(name.into(), version.into());
         }
     }
     result
@@ -73,20 +70,33 @@ pub(crate) fn bound_reference<'a>(
 }
 
 pub(crate) fn canonical_binding<'a>(name: &'a str, reference: &'a str) -> (&'a str, &'a str) {
+    alias_binding(reference).unwrap_or((name, reference))
+}
+
+fn alias_binding(reference: &str) -> Option<(&str, &str)> {
     if reference.starts_with("link:") || reference.starts_with("file:") {
-        return (name, reference);
+        return None;
     }
     let key = pin::package_key(reference);
-    if let Some((actual, _)) = key.split_once("@file:").or_else(|| key.rsplit_once('@')) {
-        (actual, &reference[actual.len() + 1..])
-    } else {
-        (name, reference)
-    }
+    let (name, _) = key.split_once("@file:").or_else(|| key.rsplit_once('@'))?;
+    Some((name, &reference[name.len() + 1..]))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bound_reference;
+    use super::{bound_reference, canonical_providers};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn file_package_alias_supplies_the_named_peer_even_with_an_at_sign_in_the_path() {
+        let providers = BTreeMap::from([
+            ("compat".into(), "@org/real@file:vendor/pkg@1.0.0".into()),
+            ("local".into(), "file:vendor/local@2.0.0".into()),
+        ]);
+        let mut expected = providers.clone();
+        expected.insert("@org/real".into(), "file:vendor/pkg@1.0.0".into());
+        assert_eq!(canonical_providers(&providers).as_ref(), &expected);
+    }
 
     #[test]
     fn aliased_peer_fallback_preserves_the_selected_package_reference() {
