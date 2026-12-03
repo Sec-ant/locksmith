@@ -394,7 +394,12 @@ fn duplicate_scope_routes_must_agree_in_either_declaration_order() {
         &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
     );
     for (expanded, shorthand, compatible) in [
-        (json!({"scopes":["@org"]}), &scoped, true),
+        (json!({"scopes":["@org"]}), scoped.as_str(), true),
+        (
+            json!({"scopes":["@org"]}),
+            scoped.trim_end_matches('/'),
+            true,
+        ),
         (json!({"scopes":["@org"]}), &legacy, false),
         (
             json!({"scopes":["@org"],"prefix":"internal"}),
@@ -444,5 +449,5 @@ fn duplicate_scope_routes_must_agree_in_either_declaration_order() {
         }
     }
     let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
-    assert_eq!(paths, ["/scoped/@org/lib", "/scoped/@org/lib"]);
+    assert_eq!(paths, ["/scoped/@org/lib"; 4]);
 }
