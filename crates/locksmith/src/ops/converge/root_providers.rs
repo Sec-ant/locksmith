@@ -243,6 +243,7 @@ fn select(
             [Some((other, docs[other]))],
             id,
             name,
+            resolve::WitnessUse::ProjectBindings,
             |other, k| peers.original_context(other, k, &previous[other]),
         )?
     } else {

@@ -34,13 +34,24 @@ impl From<ConflictingAliases> for LockfileError {
     }
 }
 
+/// How the caller uses the ordinary dependency pins of an importer witness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WitnessUse {
+    /// The full snapshot may be adopted, so its ordinary children must select the same releases.
+    AdoptSnapshot,
+    /// Borrow peer bindings while keeping the selected ordinary graph and its release pins.
+    ProjectBindings,
+}
+
 /// Search a declaration in source priority order. Other names may witness its
 /// binding only when all eligible inputs lack a direct match and their aliases agree.
+/// The caller determines whether the selected ordinary graph is retained or adopted.
 pub(crate) fn importer_witness<T, const N: usize>(
     (source, key): (&Value, &str),
     mut inputs: [Option<(usize, &Value)>; N],
     id: &str,
     name: &str,
+    usage: WitnessUse,
     mut evidence: impl FnMut(usize, &str) -> Option<T>,
 ) -> Result<Option<(String, T)>, ConflictingAliases> {
     let locator = pin::package_key(key);
@@ -60,7 +71,12 @@ pub(crate) fn importer_witness<T, const N: usize>(
         if pin::package_key(&snapshot) != locator
             || patch::hash_in_key(&snapshot) != patch
             || !snapshots.is_some_and(|s| s.contains_key(&snapshot))
-            || !ordinary_edges_match(source, key, other, &snapshot, true)
+            || !children_match(source, key, other, &snapshot, |name, left, right| {
+                graph::matching_child_instances([source, other], name, left, right).is_some()
+                    || (usage == WitnessUse::ProjectBindings
+                        && source["packages"][locator]["resolution"]["integrity"].is_string()
+                        && can_keep_child([source, other], name, left, right))
+            })
         {
             return None;
         }
@@ -110,6 +126,20 @@ pub(crate) fn importer_witness<T, const N: usize>(
         }
     }
     Ok(witness)
+}
+
+// Different registry releases can witness the parent's bindings when the
+// caller retains the old child and separately proves any changed peers.
+fn can_keep_child([source, candidate]: [&Value; 2], name: &str, left: &str, right: &str) -> bool {
+    let old = graph::snapshot_key(name, left, graph::section(source, "snapshots"));
+    let new = graph::snapshot_key(name, right, graph::section(candidate, "snapshots"));
+    source["snapshots"].get(&old).is_some()
+        && candidate["snapshots"].get(&new).is_some()
+        && source["packages"][pin::package_key(&old)]["resolution"]["integrity"].is_string()
+        && patch::hash_in_key(&old) == patch::hash_in_key(&new)
+        && crate::RegistryRequest::manifest(&old)
+            .zip(crate::RegistryRequest::manifest(&new))
+            .is_some_and(|(a, b)| a.name() == b.name())
 }
 
 pub(super) fn ordinary_edges_match(

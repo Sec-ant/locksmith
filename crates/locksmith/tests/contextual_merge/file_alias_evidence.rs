@@ -133,6 +133,28 @@ fn importer_peer_evidence_can_come_from_another_name_for_the_same_release() {
 }
 
 #[test]
+fn a_merge_witness_cannot_replace_the_selected_consumers_ordinary_release() {
+    let mut retained = importer_with_registry_peer("1.0.0", "1.0.0", "1.0.0");
+    let mut witness = importer_with_registry_peer("2.0.0", "2.0.0", "1.0.0");
+    let updated = importer_with_registry_peer("2.0.0", "2.0.0", "2.0.0");
+    for (doc, host, leaf) in [
+        (&mut retained, "1.0.0", "1.0.0"),
+        (&mut witness, "2.0.0", "1.1.0"),
+    ] {
+        doc["packages"][format!("leaf@{leaf}")] =
+            json!({"resolution":{"integrity":format!("sha512-leaf-{leaf}")}});
+        doc["snapshots"][format!("leaf@{leaf}")] = json!({});
+        doc["snapshots"][format!("widget@1.0.0(host@{host})")]["dependencies"]["leaf"] =
+            leaf.into();
+    }
+    let result = merge_inputs(&witness, &updated, &retained, MergeTarget::Theirs);
+    assert!(matches!(
+        result,
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
+}
+
+#[test]
 fn competing_aliases_without_a_matching_direct_pin_require_resolution() {
     let mut base = importer_with_registry_peer("2.0.0", "2.0.0", "2.0.0");
     add_widget_alias(&mut base, "legacy-widget", "2.0.0");

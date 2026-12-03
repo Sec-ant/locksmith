@@ -283,6 +283,7 @@ impl Projection<'_> {
             [Some((other, self.docs[other]))],
             self.importer,
             name,
+            crate::resolve::WitnessUse::ProjectBindings,
             |i, key| peers.original_context(i, key, &self.previous[i]),
         ) else {
             return None;

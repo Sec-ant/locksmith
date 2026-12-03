@@ -510,14 +510,20 @@ impl<'graph> PinSelector<'_, 'graph> {
                 .all(|peer| same_provider(side, peer))
                 .then_some((side, docs[side]))
         });
-        let witness =
-            super::importer_witness((docs[pin.side], &pin.key), inputs, id, name, |side, key| {
+        let witness = super::importer_witness(
+            (docs[pin.side], &pin.key),
+            inputs,
+            id,
+            name,
+            super::WitnessUse::AdoptSnapshot,
+            |side, key| {
                 (self.sources.inputs[side].compatibility.accepts(key)
                     && peer_names(docs[side], key)
                         .iter()
                         .all(|peer| same_provider(side, peer)))
                 .then_some(side)
-            })?;
+            },
+        )?;
         Ok(witness.map(|(key, side)| (side, key)))
     }
 
