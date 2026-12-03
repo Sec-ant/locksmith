@@ -310,7 +310,7 @@ A Git driver and a developer running `locksmith merge --context` supply inputs d
 
 ![Module dependencies in the Rust library, CLI and Node addon](diagrams/module-layers.svg)
 
-Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the direct edges, including cross-crate destinations and the optional benchmark timers. The independent Node build script only configures N-API linking.
+Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the explicit source-path and Cargo dependencies, including cross-crate destinations and the optional benchmark timers. It also compiles the lower core layers in isolation wherever a higher layer adds inherent methods to their types. A lower-layer call to one of those methods fails even when Rust infers the receiver type. The independent Node build script only configures N-API linking.
 
 | Functional requirement (FR) | Design parameter (DP) | Example of the contract |
 | --- | --- | --- |
