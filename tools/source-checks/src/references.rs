@@ -300,7 +300,9 @@ impl<'a> References<'a> {
 
     fn macro_paths(&mut self, tokens: TokenStream) {
         let tokens = tokens.into_iter().collect::<Vec<_>>();
-        for (i, token) in tokens.iter().enumerate() {
+        let mut position = 0;
+        while let Some(token) = tokens.get(position) {
+            position += 1;
             if let TokenTree::Group(group) = token {
                 self.macro_paths(group.stream());
             }
@@ -308,7 +310,7 @@ impl<'a> References<'a> {
                 continue;
             };
             if first == "use" {
-                let statement: TokenStream = tokens[i..]
+                let statement: TokenStream = tokens[position - 1..]
                     .iter()
                     .take_while(|t| !matches!(t, TokenTree::Punct(p) if p.as_char() == ';'))
                     .cloned()
@@ -320,19 +322,18 @@ impl<'a> References<'a> {
             }
             // A path inside an expression macro is an opaque token stream to syn.
             let mut path = vec![first.to_string()];
-            let mut tail = &tokens[i + 1..];
             while let [
                 TokenTree::Punct(a),
                 TokenTree::Punct(b),
                 TokenTree::Ident(ident),
-                rest @ ..,
-            ] = tail
+                ..,
+            ] = &tokens[position..]
             {
                 if a.as_char() != ':' || b.as_char() != ':' {
                     break;
                 }
                 path.push(ident.to_string());
-                tail = rest;
+                position += 3;
             }
             if path.len() > 1 {
                 self.record(&path);
@@ -407,6 +408,26 @@ impl<'ast> Visit<'ast> for References<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macro_path_suffixes_do_not_resolve_as_separate_references() {
+        let root = vec![String::from("locksmith")];
+        let mut symbols = Symbols::default();
+        let lib = syn::parse_file(
+            "mod engine { pub struct Entry; } pub use engine::Entry as Public;
+             mod unrelated { pub struct Entry; }
+             mod client { pub use crate::unrelated::Entry as Public; mod inner {} }",
+        )
+        .unwrap();
+        symbols.index(&root, &lib.items);
+        let scope = vec![String::from("locksmith"), "client".into(), "inner".into()];
+        let mut refs = References::new(&symbols, &scope);
+        refs.visit_file(&syn::parse_file("call!(super::super::Public::new());").unwrap());
+        let engine = vec![String::from("locksmith"), "engine".into()];
+        let unrelated = vec![String::from("locksmith"), "unrelated".into()];
+        assert!(refs.targets.contains(&engine));
+        assert!(!refs.targets.contains(&unrelated));
+    }
 
     #[test]
     fn imports_paths_and_macro_arguments_resolve_to_the_defining_module() {

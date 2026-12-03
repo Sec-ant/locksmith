@@ -38,19 +38,25 @@ fn crate_root(lib: &syn::File, src: &Path, cut: &str) -> String {
         imports(&item.tree, &mut vec![], &mut |path, alias| {
             let head = path
                 .iter()
-                .find(|part| !matches!(part.as_str(), "self" | "crate"))
-                .unwrap();
-            if !unavailable.contains(head) {
-                for attr in &item.attrs {
-                    writeln!(code, "{}", attr.to_token_stream()).unwrap();
-                }
-                writeln!(
-                    code,
-                    "{} use {} as {alias};",
-                    item.vis.to_token_stream(),
-                    path.join("::")
-                )
-                .unwrap();
+                .find(|part| !matches!(part.as_str(), "self" | "crate"));
+            if path.is_empty() || head.is_some_and(|name| unavailable.contains(name)) {
+                return;
+            }
+            // A glob imports the module's contents; a root alias such as
+            // `use crate as root` is valid even without a named module.
+            if alias == "*" && head.is_none() {
+                return;
+            }
+            for attr in &item.attrs {
+                writeln!(code, "{}", attr.to_token_stream()).unwrap();
+            }
+            let vis = item.vis.to_token_stream();
+            let leading = item.leading_colon.to_token_stream();
+            let source = path.join("::");
+            if alias == "*" {
+                writeln!(code, "{vis} use {leading}{source}::*;").unwrap();
+            } else {
+                writeln!(code, "{vis} use {leading}{source} as {alias};").unwrap();
             }
         });
     }
@@ -104,6 +110,32 @@ pub(super) fn check(workspace: &Metadata, lib: &syn::File, cuts: &BTreeSet<Strin
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_probe_preserves_root_aliases_and_lower_module_globs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        let lib = syn::parse_file(
+            "mod model; mod ops; use crate::{model::*, ops::Higher}; use crate as root;",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("model.rs"),
+            "pub struct Lower; fn lower(_: crate::root::Lower) {}",
+        )
+        .unwrap();
+        fs::write(dir.join("probe.rs"), crate_root(&lib, dir, "ops")).unwrap();
+        let result = Command::new("rustc")
+            .current_dir(dir)
+            .args(["--edition=2024", "--emit=metadata", "probe.rs"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 
     #[test]
     fn rustc_resolves_dot_calls_on_their_actual_receivers() {
