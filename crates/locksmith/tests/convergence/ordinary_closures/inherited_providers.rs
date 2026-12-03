@@ -226,3 +226,62 @@ fn a_shared_peer_locator_requires_one_artifact_for_the_retained_and_adopted_root
         "{result:?}"
     );
 }
+
+#[test]
+fn mixed_peer_contexts_preserve_the_link_encoding_witnessed_in_the_lock() {
+    // pnpm 10 and 11 both use lockfile v9. Only the peer suffix distinguishes
+    // a linked directory named "con" when the renderer stays at its old version.
+    let graph = |renderer: &str, token: Option<&str>| {
+        let host = token.map(|t| format!("(host@{t})")).unwrap_or_default();
+        let widget = format!("1.0.0{host}(renderer@{renderer})");
+        let key = format!("widget@{widget}");
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{
+                "renderer":{"specifier":"*","version":renderer},
+                "widget":{"specifier":"1.0.0","version":widget}
+            }},"con":{}},
+            "packages":{
+                "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},
+                    "peerDependencies":{"host":"*","renderer":"*"},
+                    "peerDependenciesMeta":{"host":{"optional":true}}},
+                format!("renderer@{renderer}"):{"resolution":{"integrity":"sha512-renderer"}}
+            },
+            "snapshots":{&key:{"dependencies":{"renderer":renderer}},format!("renderer@{renderer}"):{}}
+        });
+        if token.is_some() {
+            doc["importers"]["."]["dependencies"]["host"] =
+                json!({"specifier":"link:con","version":"link:con"});
+            doc["snapshots"][key]["optionalDependencies"] = json!({"host":"link:con"});
+        }
+        doc
+    };
+    let base = graph("1.0.0", None);
+    for (pnpm, token) in [("10.34.9", "con+"), ("11.28.12", "con")] {
+        let candidate = graph("2.0.0", Some(token));
+        let expected = graph("1.0.0", Some(token));
+        for declared in [None, Some("10.34.9"), Some("11.28.12")] {
+            let config = declared.map(|v| {
+                locksmith::WorkspaceConfig::from_pnpm_context(
+                    &json!({"packageManager":format!("pnpm@{v}")}),
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            let result = super::try_install_with(base.clone(), candidate.clone(), config.as_ref());
+            if declared.is_none_or(|v| v == pnpm) {
+                assert_eq!(
+                    result.unwrap().project(),
+                    Some(&expected),
+                    "{pnpm} {declared:?}"
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LockfileError::ResolutionRequired { .. })
+                ));
+            }
+        }
+    }
+}

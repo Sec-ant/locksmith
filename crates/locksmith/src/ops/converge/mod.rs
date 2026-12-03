@@ -29,6 +29,8 @@ pub struct ConvergeOptions<'a> {
     /// Effective configuration at the baseline ref. Omit when the configuration is unchanged.
     pub baseline_configuration: Option<&'a crate::WorkspaceConfig>,
     /// Effective configuration used to generate the installed candidate.
+    /// When omitted, combining two locked peer contexts requires their snapshot
+    /// keys to determine a unique identity for the resulting linked peers.
     pub configuration: Option<&'a crate::WorkspaceConfig>,
     /// Final patch contents keyed by their workspace-relative paths for pnpm migrations.
     pub patches: Option<&'a BTreeMap<String, String>>,

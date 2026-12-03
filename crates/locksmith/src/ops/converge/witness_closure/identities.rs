@@ -325,7 +325,7 @@ impl Context<'_> {
         if target == *seen {
             return Some(witness.into());
         }
-        peer::projected_identity(
+        peers.projected_identity(
             [selected, witness],
             [&old, &seen],
             &target,
