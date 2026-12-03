@@ -14,6 +14,7 @@ type Path = Vec<String>;
 pub(super) struct Symbols {
     externs: BTreeMap<String, BTreeMap<String, String>>,
     definitions: BTreeMap<Path, Path>,
+    inherent_methods: Vec<(Path, Path, String)>,
     imports: BTreeMap<Path, Path>,
 }
 
@@ -164,6 +165,23 @@ impl Symbols {
                     });
                     continue;
                 }
+                Item::Impl(i) if i.trait_.is_none() => {
+                    if let syn::Type::Path(ty) = &*i.self_ty {
+                        let ty = self.qualify(scope, &segments(&ty.path));
+                        for member in &i.items {
+                            if let syn::ImplItem::Fn(method) = member
+                                && !test_only(&method.attrs)
+                            {
+                                self.inherent_methods.push((
+                                    scope.to_vec(),
+                                    ty.clone(),
+                                    method.sig.ident.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Item::Const(i) => &i.ident,
                 Item::Enum(i) => &i.ident,
                 Item::Fn(i) => &i.sig.ident,
@@ -182,21 +200,29 @@ impl Symbols {
         }
     }
 
-    fn owner(&self, path: &[String]) -> Option<&Path> {
-        let mut path = path.to_owned();
+    /// An inherent method may be implemented above its type's defining module.
+    /// Resolve the impl's self type after imports from every module are indexed.
+    pub(super) fn resolve_methods(&mut self) {
+        for (module, ty, name) in std::mem::take(&mut self.inherent_methods) {
+            if let Some(mut path) = self.expand(ty) {
+                path.push(name);
+                self.definitions.insert(path, module);
+            }
+        }
+    }
+
+    fn expand(&self, mut path: Path) -> Option<Path> {
         let mut seen = BTreeSet::new();
         loop {
-            if let Some(owner) = self.definitions.get(&path) {
-                return Some(owner);
+            if self.definitions.contains_key(&path) {
+                return Some(path);
             }
             // An imported type or module can prefix an associated item path.
             let prefix = (2..=path.len())
                 .rev()
                 .find(|len| self.imports.contains_key(&path[..*len]));
             let Some(prefix) = prefix else {
-                return (2..path.len())
-                    .rev()
-                    .find_map(|len| self.definitions.get(&path[..len]));
+                return Some(path);
             };
             if !seen.insert(path[..prefix].to_vec()) {
                 return None;
@@ -206,17 +232,47 @@ impl Symbols {
             path = target;
         }
     }
+    fn owner(&self, path: Path) -> Option<&Path> {
+        let path = self.expand(path)?;
+        (1..=path.len()).rev().find_map(|len| {
+            let owner = self.definitions.get(&path[..len])?;
+            // An unknown external path has no in-workspace owner.
+            (len == path.len() || owner != &path[..len]).then_some(owner)
+        })
+    }
+}
+
+fn segments(path: &syn::Path) -> Path {
+    path.segments.iter().map(|s| s.ident.to_string()).collect()
 }
 
 pub(super) struct References<'a> {
-    pub(super) symbols: &'a Symbols,
-    pub(super) scope: Path,
+    symbols: &'a Symbols,
+    scope: Path,
+    self_type: Option<Path>,
     pub(super) targets: BTreeSet<Path>,
 }
 
-impl References<'_> {
+impl<'a> References<'a> {
+    pub(super) fn new(symbols: &'a Symbols, scope: &[String]) -> Self {
+        Self {
+            symbols,
+            scope: scope.to_vec(),
+            self_type: None,
+            targets: BTreeSet::new(),
+        }
+    }
+
     fn record(&mut self, path: &[String]) {
-        let qualified = self.symbols.qualify(&self.scope, path);
+        let qualified = if path.first().is_some_and(|first| first == "Self")
+            && let Some(ty) = &self.self_type
+        {
+            let mut qualified = ty.clone();
+            qualified.extend_from_slice(&path[1..]);
+            qualified
+        } else {
+            self.symbols.qualify(&self.scope, path)
+        };
         // Even a lower-layer type creates a dependency on a higher module if the
         // caller explicitly selects the re-export through that higher module.
         for length in 2..=qualified.len() {
@@ -230,7 +286,7 @@ impl References<'_> {
                 self.targets.insert(prefix.to_owned());
             }
         }
-        if let Some(owner) = self.symbols.owner(&qualified) {
+        if let Some(owner) = self.symbols.owner(qualified) {
             self.targets.insert(owner.clone());
         }
     }
@@ -288,6 +344,28 @@ impl<'ast> Visit<'ast> for References<'_> {
         }
     }
 
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let ty = match item.self_ty.as_ref() {
+            syn::Type::Path(ty) => Some(self.symbols.qualify(&self.scope, &segments(&ty.path))),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.self_type, ty);
+        visit::visit_item_impl(self, item);
+        self.self_type = outer;
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        if let Some(qself) = &expr.qself
+            && qself.position == 0
+            && let syn::Type::Path(ty) = &*qself.ty
+        {
+            let mut path = segments(&ty.path);
+            path.extend(segments(&expr.path));
+            self.record(&path);
+        }
+        visit::visit_expr_path(self, expr);
+    }
+
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
         if !test_only(&item.attrs) {
             visit::visit_impl_item_fn(self, item);
@@ -309,13 +387,7 @@ impl<'ast> Visit<'ast> for References<'_> {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        self.record(
-            &path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect::<Vec<_>>(),
-        );
+        self.record(&segments(path));
         visit::visit_path(self, path);
     }
 
@@ -341,6 +413,7 @@ mod tests {
                 "
             mod engine { pub struct Record; }
             mod facade { pub use crate::engine::Record as Entry; }
+            mod workflow { impl crate::Public { pub fn run() {} } }
             pub use facade::Entry as Public;
         ",
             )
@@ -348,6 +421,18 @@ mod tests {
             .items,
         );
 
+        symbols.resolve_methods();
+        let workflow = vec!["locksmith".into(), "workflow".into()];
+        for call in ["crate::Public::run()", "<crate::Public>::run()"] {
+            let mut refs = References::new(&symbols, &client);
+            refs.visit_file(&syn::parse_file(&format!("fn f() {{ {call}; }}")).unwrap());
+            assert!(refs.targets.contains(&workflow), "{call}");
+        }
+        let mut local_impl = References::new(&symbols, &client);
+        local_impl.visit_file(
+            &syn::parse_file("impl crate::Public { fn local() { Self::run(); } }").unwrap(),
+        );
+        assert!(local_impl.targets.contains(&workflow));
         for input in [
             "use crate::engine::Record;",
             "use crate::{\nengine::{Record as Local},\n};",
@@ -358,29 +443,17 @@ mod tests {
             "mod inner { use super::super::Public; }",
             "#[cfg(test)] mod only_tests {} fn production(_: crate::Public) {}",
         ] {
-            let mut refs = References {
-                symbols: &symbols,
-                scope: client.clone(),
-                targets: BTreeSet::new(),
-            };
+            let mut refs = References::new(&symbols, &client);
             refs.visit_file(&syn::parse_file(input).unwrap());
             assert_eq!(refs.targets, BTreeSet::from([engine.clone()]), "{input}");
         }
-        let mut named_facade = References {
-            symbols: &symbols,
-            scope: client.clone(),
-            targets: BTreeSet::new(),
-        };
+        let mut named_facade = References::new(&symbols, &client);
         named_facade.visit_file(&syn::parse_file("fn f(_: crate::facade::Entry) {}").unwrap());
         assert_eq!(
             named_facade.targets,
             BTreeSet::from([engine, vec!["locksmith".into(), "facade".into()]])
         );
-        let mut refs = References {
-            symbols: &symbols,
-            scope: client,
-            targets: BTreeSet::new(),
-        };
+        let mut refs = References::new(&symbols, &client);
         refs.visit_file(
             &syn::parse_file(
                 r#"

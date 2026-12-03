@@ -84,15 +84,12 @@ fn check_layers(root: &Path) -> bool {
         }
     }
 
+    symbols.resolve_methods();
     let mut edges = BTreeMap::<_, BTreeSet<_>>::new();
     let mut violations = BTreeSet::new();
     for (file, module, ast) in &modules {
         let (package, source) = layer(module);
-        let mut refs = References {
-            scope: module.clone(),
-            symbols: &symbols,
-            targets: BTreeSet::new(),
-        };
+        let mut refs = References::new(&symbols, module);
         refs.visit_file(ast);
         for dependency in &refs.targets {
             let (other_package, target) = layer(dependency);
