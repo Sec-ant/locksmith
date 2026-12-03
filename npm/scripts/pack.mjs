@@ -44,7 +44,8 @@ const { scripts, ...pkg } = JSON.parse(readFileSync('npm/package.json', 'utf8'))
 const gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 const version = execFileSync(join(binaries, os === 'win32' ? 'locksmith.exe' : 'locksmith'), ['--version'], { encoding: 'utf8' }).trim();
 if (version !== `locksmith ${pkg.version}`) throw new Error(`npm version ${pkg.version} does not match ${version}`);
-for (const name of ['index.cjs', 'index.mjs', 'index.d.ts', 'platform.cjs', 'cli.cjs']) {
+const entrypoints = ['index.cjs', 'index.mjs', 'index.d.ts', 'platform.cjs', 'cli.cjs'];
+for (const name of entrypoints) {
   copyFileSync(join('npm', name), join(root, name));
 }
 const sourceUrl = pkg.repository.url.replace(/^git\+/, '').replace(/\.git$/, '') + '/blob/' + gitHead + '/';
@@ -59,14 +60,15 @@ const optionalDependencies = Object.fromEntries(Object.values(targets).map(targe
 function manifest(dir, data) {
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...data, gitHead }, null, 2) + '\n');
 }
-manifest(root, { ...pkg, optionalDependencies });
+const cli = os === 'win32' ? 'locksmith.exe' : 'locksmith';
+manifest(root, { ...pkg, files: [...entrypoints, 'LICENSE.yaml'], optionalDependencies });
 manifest(native, {
   name: platformName(parts), version: pkg.version, license: pkg.license, repository: pkg.repository,
   description: `Native Locksmith addon and CLI for ${parts.join(' ')}`,
+  files: [cli, 'locksmith.node', 'LICENSE.yaml'],
   os: [os], cpu: [cpu], ...(os === 'linux' ? { libc: [abi === 'gnu' ? 'glibc' : 'musl'] } : {}),
 });
 const library = { win32: 'locksmith_node.dll', darwin: 'liblocksmith_node.dylib', linux: 'liblocksmith_node.so' }[os];
-const cli = os === 'win32' ? 'locksmith.exe' : 'locksmith';
 copyFileSync(join(binaries, library), join(native, 'locksmith.node'));
 copyFileSync(join(binaries, cli), join(native, cli));
 
