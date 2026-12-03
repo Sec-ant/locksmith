@@ -360,10 +360,7 @@ impl Traversal<'_> {
         from: &str,
         issues: &mut Vec<ValidationIssue>,
     ) {
-        self.named.clear();
-        self.named.push_str(name);
-        self.named.push('@');
-        self.named.push_str(reference);
+        schema::write_snapshot_key(&mut self.named, name, reference);
         match self.snapshots.and_then(|entries| {
             entries
                 .get_key_value(&self.named)
@@ -582,10 +579,7 @@ fn check_references(
         if reference.starts_with("link:") {
             continue;
         }
-        named.clear();
-        named.push_str(name);
-        named.push('@');
-        named.push_str(reference);
+        schema::write_snapshot_key(&mut named, name, reference);
         if !snapshots.is_some_and(|map| map.contains_key(&named) || map.contains_key(reference)) {
             issues.push(issue(
                 kind,
@@ -645,10 +639,7 @@ pub(crate) fn reachable(document: &Value) -> DependencyClosure {
                     importers.push_back(target);
                 }
             } else {
-                named.clear();
-                named.push_str(name);
-                named.push('@');
-                named.push_str(reference);
+                schema::write_snapshot_key(&mut named, name, reference);
                 if let Some((snap_key, snap_record)) = snapshots.and_then(|entries| {
                     entries
                         .get_key_value(&named)

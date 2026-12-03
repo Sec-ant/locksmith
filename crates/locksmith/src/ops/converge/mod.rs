@@ -510,10 +510,7 @@ fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String
                 .flatten()
             {
                 if let Some(reference) = reference.as_str() {
-                    scratch.clear();
-                    scratch.push_str(name);
-                    scratch.push('@');
-                    scratch.push_str(reference);
+                    schema::write_snapshot_key(&mut scratch, name, reference);
                     if let Some(target) =
                         index.get(scratch.as_str()).or_else(|| index.get(reference))
                     {

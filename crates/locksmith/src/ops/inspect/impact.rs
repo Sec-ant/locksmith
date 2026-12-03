@@ -3,7 +3,10 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::{ExternalLink, LinkSource, PeerGroup};
-use crate::{DocumentKind, LockfileError, Value, model::graph};
+use crate::{
+    DocumentKind, LockfileError, Value,
+    model::{graph, schema},
+};
 use indexmap::IndexMap;
 use petgraph::{
     algo::kosaraju_scc,
@@ -41,6 +44,8 @@ impl<'a> Impact<'a> {
         let mut direct = vec![Vec::new(); roots.len()];
         let mut external_links = BTreeSet::new();
         let mut issues = Vec::new();
+        let mut edges = Vec::new();
+        let mut named = String::new();
         for (section, kind, nodes) in [
             ("importers", LinkSource::Importer, &workspaces),
             ("snapshots", LinkSource::Snapshot, &snapshots),
@@ -48,7 +53,6 @@ impl<'a> Impact<'a> {
             for (&key, &from) in nodes {
                 let record = &doc[section][key];
                 let is_workspace = kind == LinkSource::Importer;
-                let mut edges = Vec::new();
                 for (group, name, pin) in graph::references(
                     record,
                     DocumentKind::Project,
@@ -71,8 +75,11 @@ impl<'a> Impact<'a> {
                         };
                         *target
                     } else {
-                        let id = graph::snapshot_key(name, pin, graph::section(doc, "snapshots"));
-                        snapshots[id.as_str()] // validated by inspect()
+                        schema::write_snapshot_key(&mut named, name, pin);
+                        *snapshots
+                            .get(named.as_str())
+                            .or_else(|| snapshots.get(pin))
+                            .expect("inspect validated each snapshot reference")
                     };
                     if is_workspace {
                         direct[from.index()].push(target);
@@ -86,7 +93,7 @@ impl<'a> Impact<'a> {
                 }
                 edges.sort_unstable();
                 edges.dedup();
-                for to in edges.into_iter().rev() {
+                for to in edges.drain(..).rev() {
                     graph.add_edge(from, to, ());
                 }
             }
