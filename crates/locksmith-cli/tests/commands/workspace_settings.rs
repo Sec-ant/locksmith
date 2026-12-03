@@ -1,0 +1,752 @@
+use super::*;
+
+#[test]
+fn validate_uses_the_recorded_manager_for_settings_and_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    write_input(
+        root,
+        ".npmrc",
+        "auto-install-peers=false\nignore-pnpmfile=true\n",
+    );
+    let project = json!({"lockfileVersion": "9.0", "importers": {".": {}}});
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        with_recorded_manager("11.28.12", &format!("{project}\n")),
+    );
+    check_workspace(root, 0, ());
+
+    write_input(root, ".pnpmfile.mjs", "export const hooks = {}\n");
+    let result = check_workspace(root, 1, ());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("pnpmfileChecksum differs"));
+}
+
+#[test]
+fn validate_rejects_a_dedupe_peers_setting_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: []\ndedupePeers: true\n",
+    );
+    for (settings, status) in [
+        ("", 1),
+        ("settings: {dedupePeers: false}\n", 1),
+        ("settings: {dedupePeers: true}\n", 0),
+    ] {
+        write_input(
+            root,
+            "pnpm-lock.yaml",
+            format!("lockfileVersion: '9.0'\n{settings}importers: {{.: {{}}}}\n"),
+        );
+        check_workspace(root, status, settings);
+    }
+}
+
+#[test]
+fn validate_reads_pnpm9_peer_suffix_limit_from_npmrc() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({
+            "packageManager": "pnpm@9.15.9",
+            "pnpm": {"peersSuffixMaxLength": 32}
+        }),
+    );
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: []\npeersSuffixMaxLength: 48\n",
+    );
+    let mut lock = json!({"lockfileVersion": "9.0", "importers": {".": {}}});
+    write_input(root, "pnpm-lock.yaml", &lock);
+    check_workspace(
+        root,
+        0,
+        "pnpm 9 ignores the limit in package.json and workspace YAML",
+    );
+
+    write_input(
+        root,
+        ".npmrc",
+        "peers-suffix-max-length=64 # peer suffix limit\n",
+    );
+    let result = check_workspace(root, 1, "missing the limit configured in .npmrc");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("peersSuffixMaxLength"));
+
+    lock["settings"] = json!({"peersSuffixMaxLength": 64});
+    write_input(root, "pnpm-lock.yaml", &lock);
+    check_workspace(root, 0, "the lock records the .npmrc value");
+
+    write_input(
+        root,
+        ".npmrc",
+        "peers-suffix-max-length=\"72\" ; updated limit\n",
+    );
+    let result = check_workspace(root, 1, "the peer suffix limit changed");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("peersSuffixMaxLength"));
+
+    lock["settings"]["peersSuffixMaxLength"] = json!(72);
+    write_input(root, "pnpm-lock.yaml", &lock);
+    check_workspace(root, 0, "the lock records the quoted .npmrc value");
+}
+
+#[test]
+fn validate_reads_peer_suffix_limit_from_supported_sources() {
+    for (version, limit) in [
+        ("9.2.0", None),
+        ("9.3.0", Some(64)),
+        ("10.5.2", Some(64)),
+        ("10.6.0", Some(48)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_input(
+            root,
+            "package.json",
+            json!({
+                "packageManager": format!("pnpm@{version}"),
+                "pnpm": {"peersSuffixMaxLength": 32}
+            }),
+        );
+        let mut lock = json!({"lockfileVersion": "9.0", "importers": {".": {}}});
+        write_input(root, "pnpm-lock.yaml", &lock);
+        check_workspace(root, 0, version);
+
+        write_input(root, ".npmrc", "peers-suffix-max-length=64\n");
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            "packages: []\npeersSuffixMaxLength: 48\n",
+        );
+        let result = check_workspace(root, i32::from(limit.is_some()), version);
+        if let Some(limit) = limit {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("peersSuffixMaxLength"));
+            lock["settings"] = json!({"peersSuffixMaxLength": limit});
+            write_input(root, "pnpm-lock.yaml", &lock);
+            check_workspace(root, 0, version);
+        }
+    }
+}
+
+#[test]
+fn validate_rejects_mismatched_recorded_resolution_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut lock = json!({"lockfileVersion": "9.0", "importers": {".": {}}});
+    for (version, field, default, configured) in [
+        (
+            "10.33.2",
+            "injectWorkspacePackages",
+            json!(false),
+            json!(true),
+        ),
+        ("10.33.2", "peersSuffixMaxLength", json!(1000), json!(750)),
+        ("12.15.0", "addMissingPeerTypes", json!(false), json!(true)),
+    ] {
+        write_input(
+            root,
+            "package.json",
+            json!({"packageManager": format!("pnpm@{version}")}),
+        );
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            format!("packages: []\npmOnFail: ignore\n{field}: {configured}\n"),
+        );
+        for (value, status) in [
+            (json!({}), 1),
+            (json!({field: default}), 1),
+            (json!({field: configured}), 0),
+        ] {
+            lock["settings"] = value;
+            write_input(root, "pnpm-lock.yaml", &lock);
+            let result = check_workspace(root, status, field);
+            if status == 1 {
+                assert!(String::from_utf8_lossy(&result.stderr).contains(field));
+            }
+        }
+    }
+}
+
+#[test]
+fn validate_compares_pnpm12_recorded_resolution_and_integrity_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({"packageManager": "pnpm@12.15.0"}),
+    );
+    let workspace = "packages: []\npmOnFail: ignore\n";
+    let enabled = "lockfile: {includeResolutionSettings: true, integrityTarget: tar}\n";
+    let lock = json!({"lockfileVersion": "9.0", "importers": {".": {}}, "settings": {
+        "autoDedupe": false,
+        "dedupeInjectedDeps": true,
+        "dedupePeerDependents": true,
+        "linkWorkspacePackages": false,
+        "integrityTarget": "tar"
+    }});
+    write_input(root, "pnpm-lock.yaml", &lock);
+    write_input(root, "pnpm-workspace.yaml", format!("{workspace}{enabled}"));
+    check_workspace(root, 0, "matching settings");
+
+    for (field, configured) in [
+        ("autoDedupe", "true"),
+        ("dedupeInjectedDeps", "false"),
+        ("dedupePeerDependents", "false"),
+        ("linkWorkspacePackages", "deep"),
+    ] {
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            format!("{workspace}{enabled}{field}: {configured}\n"),
+        );
+        let result = check_workspace(root, 1, field);
+        assert!(String::from_utf8_lossy(&result.stderr).contains(field));
+    }
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        format!("{workspace}lockfile: {{integrityTarget: tar}}\nautoDedupe: true\n"),
+    );
+    check_workspace(root, 0, "resolution settings are no longer checked");
+
+    write_input(root, "pnpm-workspace.yaml", workspace);
+    let result = check_workspace(root, 1, "changed integrity target");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("integrityTarget"));
+
+    let mut unrecorded = lock;
+    unrecorded["settings"] = json!({"integrityTarget": "tar"});
+    write_input(root, "pnpm-lock.yaml", &unrecorded);
+    write_input(root, "pnpm-workspace.yaml", format!("{workspace}{enabled}"));
+    let result = check_workspace(root, 1, "enabled but absent settings");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("autoDedupe"));
+}
+
+#[test]
+fn validate_detects_added_changed_and_removed_package_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", r#"{"packageManager":"pnpm@10.33.2"}"#);
+    // Generated by pnpm 10.33.2 for the extension below.
+    let checksum = "sha256-gFzag6IRsulpdTRdkb1wLQgmLSEoJT1a56wBrteXILs=";
+    let extension = "packageExtensions:\n  'unused-probe@*':\n    dependencies: {dummy: '1.0.0'}\n";
+    let changed = extension.replace("1.0.0", "2.0.0");
+    for (recorded, configured, status) in [
+        (Some(checksum), extension, 0),
+        (None, extension, 1),
+        (Some(checksum), changed.as_str(), 1),
+        (Some(checksum), "", 1),
+        (None, "packageExtensions: {}\n", 0),
+        (None, "packageExtensions: null\n", 0),
+        (Some(checksum), "packageExtensions: null\n", 1),
+    ] {
+        let mut lock = json!({"lockfileVersion": "9.0", "importers": {".": {}}});
+        if let Some(recorded) = recorded {
+            lock["packageExtensionsChecksum"] = json!(recorded);
+        }
+        write_input(root, "pnpm-lock.yaml", &lock);
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            format!("packages: []\n{configured}"),
+        );
+        let result = check_workspace(root, status, ());
+        if status == 1 {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("packageExtensionsChecksum"));
+        }
+    }
+}
+
+#[test]
+fn validate_compares_patch_declarations_and_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let contents = "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+new\n";
+    // Recorded by pnpm 10.33.2 and 12.15.0 for the patch above.
+    let hash = "39d1d17e986e1d5203cab3cb5cf582396a95b3b12c3d7ae535677c53afca149c";
+    for (manifest, record) in [
+        (
+            json!({"packageManager":"pnpm@10.33.2"}),
+            json!({"hash":hash,"path":"probe.patch"}),
+        ),
+        (json!({}), json!(hash)),
+    ] {
+        let lock = json!({"lockfileVersion":"9.0","importers":{".":{}},"patchedDependencies":{"unused@1.0.0":record}});
+        write_input(root, "package.json", &manifest);
+        write_input(root, "pnpm-lock.yaml", &lock);
+        write_input(root, "probe.patch", contents);
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            "packages: []\npatchedDependencies: {'unused@1.0.0': ./probe.patch}\n",
+        );
+        check_workspace(root, 0, ());
+
+        write_input(root, "probe.patch", contents.replace("+new", "+edited"));
+        let result = check_workspace(root, 1, ());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("patchedDependencies"));
+
+        write_input(root, "pnpm-workspace.yaml", "packages: []\n");
+        let result = check_workspace(root, 1, ());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("patchedDependencies"));
+    }
+}
+
+#[test]
+fn workspace_commands_share_the_environment_manager_policy() {
+    let repo = Repo::new();
+    let manifest = json!({"packageManager":"pnpm@12.21.0"});
+    repo.write("package.json", &manifest.to_string());
+    repo.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters: {.: {}}\n",
+    );
+    for (workspace, settings, policies) in [
+        (
+            "packages: []\n",
+            json!({}),
+            [None, Some(("pnpm_config_pm_on_fail", "ignore"))],
+        ),
+        (
+            "packages: []\npmOnFail: ignore\n",
+            json!({"pmOnFail":"ignore"}),
+            [Some(("PNPM_CONFIG_PM_ON_FAIL", "download")), None],
+        ),
+    ] {
+        repo.write("pnpm-workspace.yaml", workspace);
+        repo.write(
+            "context.json",
+            &json!({"target":"ours","manifests":{".":manifest},
+                "configuration":settings,"configurations":[{},{},{}],"patches":{}
+            })
+            .to_string(),
+        );
+        repo.commit("record the manager policy");
+        for (policy, required_pin) in policies.into_iter().zip([true, false]) {
+            for args in [
+                &["validate", "--workspace"][..],
+                &["repair", "HEAD"],
+                &["converge", "HEAD"],
+                &[
+                    "merge",
+                    "pnpm-lock.yaml",
+                    "pnpm-lock.yaml",
+                    "pnpm-lock.yaml",
+                    "--context",
+                    "context.json",
+                ],
+            ] {
+                let mut command = registry_command(repo.0.path());
+                if let Some((name, value)) = policy {
+                    command.env(name, value);
+                }
+                let out = command.args(args).output().unwrap();
+                assert_eq!(
+                    out.status.success(),
+                    !required_pin,
+                    "{args:?}: {}",
+                    report(&out)
+                );
+                if required_pin {
+                    assert!(
+                        report(&out).contains("packageManagerDependencies"),
+                        "{}",
+                        report(&out)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn validate_compares_ignored_optional_dependencies_as_an_unordered_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    for (recorded, configured, status) in [
+        ("", "[]", 0),
+        ("", "[fsevents]", 1),
+        (
+            "ignoredOptionalDependencies: [fsevents, canvas]\n",
+            "[canvas, fsevents]",
+            0,
+        ),
+        ("ignoredOptionalDependencies: [fsevents]\n", "[]", 1),
+    ] {
+        write_input(
+            root,
+            "pnpm-lock.yaml",
+            format!("lockfileVersion: '9.0'\n{recorded}importers: {{.: {{}}}}\n"),
+        );
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            format!("packages: []\nignoredOptionalDependencies: {configured}\n"),
+        );
+        let result = check_workspace(root, status, ());
+        if status == 1 {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("ignoredOptionalDependencies")
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_rejects_reordered_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    let rules = [
+        "  'foo@^1.0.0': '2.0.0'\n",
+        "  'foo@>=1.0.0 <2.0.0': '3.0.0'\n",
+    ];
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        format!(
+            "lockfileVersion: '9.0'\nimporters: {{.: {{}}}}\noverrides:\n{}{}",
+            rules[0], rules[1]
+        ),
+    );
+    for (first, second, status) in [(rules[0], rules[1], 0), (rules[1], rules[0], 1)] {
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            format!("packages: []\noverrides:\n{first}{second}"),
+        );
+        let result = check_workspace(root, status, ());
+        if status == 1 {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("overrides differ"));
+        }
+    }
+}
+
+#[test]
+fn validate_uses_the_effective_project_scoped_optional_peers_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({"packageManager":"pnpm@12.21.0"}),
+    );
+    for (configured, dedupe, recorded, status) in [
+        (false, true, true, 1),
+        (true, true, false, 1),
+        (true, true, true, 0),
+        (true, false, false, 0),
+        (true, false, true, 1),
+    ] {
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            json!({"packages":[],"pmOnFail":"ignore",
+            "projectScopedOptionalPeers":configured,"dedupePeerDependents":dedupe}),
+        );
+        let mut lock = json!({"lockfileVersion":"9.0","settings":{},"importers":{".":{}}});
+        if recorded {
+            lock["settings"]["projectScopedOptionalPeers"] = json!(true);
+        }
+        write_input(root, "pnpm-lock.yaml", lock);
+        check_workspace(root, status, (configured, dedupe, recorded));
+    }
+}
+
+#[test]
+fn validate_ignores_a_newer_peer_header_on_versions_that_do_not_check_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: []\npmOnFail: ignore",
+    );
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        json!({"lockfileVersion":"9.0",
+        "settings":{"projectScopedOptionalPeers":true},"importers":{".":{}}}),
+    );
+    for (version, status) in [
+        ("9.15.9", 0),
+        ("10.34.9", 0),
+        ("11.28.12", 0),
+        ("12.18.0", 0),
+        ("12.19.0", 1),
+    ] {
+        write_input(
+            root,
+            "package.json",
+            json!({"packageManager":format!("pnpm@{version}")}),
+        );
+        check_workspace(root, status, version);
+    }
+}
+
+#[test]
+fn package_json_overrides_apply_only_to_the_pnpm_versions_that_read_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: []\npmOnFail: ignore",
+    );
+    for (version, legacy) in [
+        ("9.15.9", true),
+        ("10.34.9", true),
+        ("11.28.12", false),
+        ("12.21.0", false),
+    ] {
+        let rules = json!({"lib":"5.0.0"});
+        write_input(
+            root,
+            "package.json",
+            json!({"packageManager":format!("pnpm@{version}"),"pnpm":{"overrides":rules}}),
+        );
+        let mut lock = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+        if legacy {
+            lock["overrides"] = rules;
+        }
+        write_input(root, "pnpm-lock.yaml", lock);
+        check_workspace(root, 0, version);
+    }
+}
+
+#[test]
+fn workspace_validation_uses_the_effective_registry_for_implicit_config_tarballs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: []\nconfigDependencies:\n  tool:\n    integrity: 1.0.0+sha512-fixture\n    tarball: https://private.example/tool/-/tool-1.0.0.tgz\n",
+    );
+    let boot = json!({"lockfileVersion":"9.0","importers":{".":{"configDependencies":{"tool":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"tool@1.0.0":{"resolution":{"integrity":"sha512-fixture"}}},"snapshots":{"tool@1.0.0":{}}});
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        format!("---\n{boot}\n---\nlockfileVersion: '9.0'\nimporters: {{.: {{}}}}\n"),
+    );
+    for (registry, valid) in [
+        ("https://private.example", true),
+        ("https://other.example", false),
+    ] {
+        let out = registry_command(root)
+            .env("pnpm_config_registry", registry)
+            .args(["validate", "--workspace"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), valid, "{}", report(&out));
+    }
+    write_input(
+        root,
+        "global/pnpm/config.yaml",
+        "registry: https://private.example\n",
+    );
+    let out = registry_command(root)
+        .env("XDG_CONFIG_HOME", root.join("global"))
+        .args(["validate", "--workspace"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+
+    let repo = Repo::new();
+    repo.write("package.json", "{}");
+    repo.write("pnpm-workspace.yaml", "packages: []\n");
+    repo.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters: {.: {}}\n",
+    );
+    repo.commit("no config dependencies");
+    for file in ["pnpm-workspace.yaml", "pnpm-lock.yaml"] {
+        repo.write(file, &fs::read_to_string(root.join(file)).unwrap());
+    }
+    let converge = |host| {
+        registry_command(repo.0.path())
+            .env("pnpm_config_registry", host)
+            .args(["converge", "HEAD"])
+            .output()
+            .unwrap()
+    };
+    let out = converge("https://private.example");
+    assert!(out.status.success(), "{}", report(&out));
+    let mismatch = converge("https://other.example");
+    assert!(!mismatch.status.success());
+    assert!(
+        report(&mismatch).contains("bootstrap graph differs from the configuration dependencies"),
+        "{}",
+        report(&mismatch)
+    );
+
+    repo.commit("record the config dependency and implicit tarball");
+    let unchanged = converge("https://private.example");
+    assert!(unchanged.status.success(), "{}", report(&unchanged));
+    assert_eq!(
+        unchanged.stdout,
+        fs::read(root.join("pnpm-lock.yaml")).unwrap()
+    );
+
+    let mut stale = boot.clone();
+    stale["packages"]["tool@1.0.0"]["resolution"]["tarball"] =
+        json!("https://other.example/tool/-/tool-1.0.0.tgz");
+    repo.write(
+        "pnpm-lock.yaml",
+        &format!("---\n{stale}\n---\nlockfileVersion: '9.0'\nimporters: {{.: {{}}}}\n"),
+    );
+    repo.commit("record a stale bootstrap artifact");
+    let candidate = fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+    repo.write("pnpm-lock.yaml", &candidate);
+    let converged = converge("https://private.example");
+    assert!(converged.status.success(), "{}", report(&converged));
+    let lock = Lockfile::try_from(String::from_utf8(converged.stdout).unwrap()).unwrap();
+    assert_eq!(
+        lock.environment(),
+        Lockfile::parse(&candidate).unwrap().environment()
+    );
+
+    let cfg = fs::read_to_string(root.join("pnpm-workspace.yaml")).unwrap();
+    repo.write(
+        "pnpm-workspace.yaml",
+        &format!("{cfg}\nregistries: {{default: 'https://other.example'}}\n"),
+    );
+    let changed = converge("https://private.example");
+    assert!(!changed.status.success());
+    assert!(
+        report(&changed).contains("changed workspace setting registries"),
+        "{}",
+        report(&changed)
+    );
+
+    let mut explicit = boot.clone();
+    for (url, valid) in [
+        ("https://private.example/tool/-/tool-1.0.0.tgz", true),
+        ("https://other.example/custom", false),
+    ] {
+        explicit["packages"]["tool@1.0.0"]["resolution"]["tarball"] = json!(url);
+        write_input(
+            root,
+            "pnpm-lock.yaml",
+            format!("---\n{explicit}\n---\nlockfileVersion: '9.0'\nimporters: {{.: {{}}}}\n"),
+        );
+        let out = registry_command(root)
+            .env("npm_config_userconfig", root)
+            .args(["validate", "--workspace"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), valid, "{url}: {}", report(&out));
+        if !valid {
+            assert!(
+                report(&out).contains("configDependencies differ"),
+                "{}",
+                report(&out)
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_can_select_an_explicit_bootstrap_when_another_candidate_needs_registry_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let url = "https://private.example/tool/-/tool-1.0.0.tgz";
+    let settings = json!({
+        "configDependencies": {"tool": {"integrity": "1.0.0+sha512-fixture", "tarball": url}}
+    });
+    let context = json!({
+        "target": "ours",
+        "manifests": {".": {}},
+        "configurations": [settings, settings, settings],
+        "configuration": settings,
+        "patches": {}
+    });
+    write_input(root, "ctx", context.to_string());
+    let mut boot = json!({
+        "lockfileVersion": "9.0",
+        "importers": {".": {"configDependencies": {"tool": {"specifier": "1.0.0", "version": "1.0.0"}}}},
+        "packages": {"tool@1.0.0": {"resolution": {"integrity": "sha512-fixture"}}},
+        "snapshots": {"tool@1.0.0": {}}
+    });
+    let lock =
+        |env: &Value| format!("---\n{env}\n---\nlockfileVersion: '9.0'\nimporters: {{.: {{}}}}\n");
+    write_input(root, "implicit", lock(&boot));
+    boot["packages"]["tool@1.0.0"]["resolution"]["tarball"] = json!(url);
+    write_input(root, "explicit", lock(&boot));
+    for (ours, theirs) in [("explicit", "implicit"), ("implicit", "explicit")] {
+        let out = registry_command(root)
+            .env("npm_config_userconfig", root)
+            .args(["merge", "implicit", ours, theirs, "--context", "ctx"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", report(&out));
+        let result = Lockfile::parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(
+            result.environment().unwrap()["packages"]["tool@1.0.0"]["resolution"]["tarball"],
+            url
+        );
+    }
+
+    boot["packages"]["tool@1.0.0"]["resolution"]["tarball"] =
+        json!("https://other.example/tool/-/tool-1.0.0.tgz");
+    write_input(root, "wrong", lock(&boot));
+    let out = registry_command(root)
+        .env("npm_config_userconfig", root)
+        .args(["merge", "implicit", "wrong", "wrong", "--context", "ctx"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+    assert!(out.stdout.is_empty());
+    let diagnostic = report(&out);
+    assert!(
+        diagnostic.contains("no bootstrap graph matches"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains(root.to_str().unwrap()), "{diagnostic}");
+}
+
+#[test]
+fn workspace_validation_distinguishes_invalid_and_quoted_lock_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    for (settings, workspace, valid) in [
+        (json!("default"), json!({}), false),
+        (json!({"autoInstallPeers":"fales"}), json!({}), false),
+        (json!({"autoInstallPeers":"false"}), json!({}), false),
+        (
+            json!({"autoInstallPeers":"false"}),
+            json!({"autoInstallPeers":false}),
+            true,
+        ),
+    ] {
+        write_input(
+            root,
+            "pnpm-lock.yaml",
+            json!({"lockfileVersion":"9.0","settings":settings,"importers":{".":{}}}).to_string(),
+        );
+        write_input(root, "pnpm-workspace.yaml", workspace.to_string());
+        let out = Command::new(CLI)
+            .current_dir(root)
+            .args(["validate", "--workspace"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if valid { 0 } else { 1 }),
+            "{settings}: {}",
+            report(&out)
+        );
+    }
+}

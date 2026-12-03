@@ -1,0 +1,563 @@
+use super::*;
+
+#[test]
+fn repair_skips_undecodable_parent_locks_but_requires_readable_git_objects() {
+    let repo = Repo::new();
+    let file = "pnpm-lock.yaml";
+    let donor = repo.git(&["rev-parse", "HEAD"]);
+    let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let mut damaged = graph(original.as_bytes());
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("left@1.0.0")
+        .unwrap();
+    repo.write(file, &damaged.to_string());
+    repo.git(&["add", file]);
+    let tree = repo.git(&["write-tree"]);
+    let repair = |first: &str| {
+        let merge = repo.git(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            first,
+            "-p",
+            donor.trim(),
+            "-m",
+            "damaged merge",
+        ]);
+        repo.cmd(CLI, &["repair", merge.trim()])
+    };
+
+    fs::write(repo.0.path().join(file), [0xff]).unwrap();
+    repo.commit("undecodable parent");
+    let first = repo.git(&["rev-parse", "HEAD"]);
+    let recovered = repair(first.trim());
+    assert!(recovered.status.success(), "{}", report(&recovered));
+    assert_eq!(graph(&recovered.stdout), graph(original.as_bytes()));
+    let warning = String::from_utf8_lossy(&recovered.stderr);
+    assert!(
+        warning.contains(first.trim()) && warning.contains("utf-8"),
+        "{warning}"
+    );
+
+    repo.write(file, "absent from the Git object database");
+    let missing = repo.git(&["hash-object", file]);
+    repo.git(&[
+        "update-index",
+        "--cacheinfo",
+        "100644",
+        missing.trim(),
+        file,
+    ]);
+    let incomplete = repo.git(&["write-tree", "--missing-ok"]);
+    let first = repo.git(&["commit-tree", incomplete.trim(), "-m", "unavailable blob"]);
+    let failed = repair(first.trim());
+    assert!(
+        !failed.status.success() && failed.stdout.is_empty(),
+        "{}",
+        report(&failed)
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains(missing.trim()),
+        "{}",
+        report(&failed)
+    );
+}
+
+#[test]
+fn repair_uses_the_selected_commit_and_recovers_a_missing_parent_record() {
+    let repo = Repo::new();
+    let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let mut damaged: Value = serde_json::from_str(&original).unwrap();
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("left@1.0.0")
+        .unwrap();
+    repo.write("pnpm-lock.yaml", &damaged.to_string());
+    repo.commit("drop one live snapshot");
+    repo.write("package.json", "{unfinished");
+    repo.write("pnpm-lock.yaml", "working tree edits");
+    let out = repo.cmd(CLI, &["repair"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout), graph(original.as_bytes()));
+    assert_eq!(
+        fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap(),
+        b"working tree edits"
+    );
+    let out = repo.cmd(CLI, &["repair", "HEAD^"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(out.stdout, original.as_bytes());
+
+    // The current HEAD supplies credentials only when the selected revision needs a registry.
+    let member = repo.git(&["show", "HEAD:apps/web/package.json"]);
+    fs::write(repo.0.path().join(".npmrc"), [0xff]).unwrap();
+    repo.commit("change current credentials after the damaged revision");
+    repo.write(
+        "context.json",
+        &json!({"manifests":{".":{}, "apps/web":serde_json::from_str::<Value>(&member).unwrap()}})
+            .to_string(),
+    );
+    for args in [
+        &["repair", "HEAD^", "--allow-network"][..],
+        &[
+            "repair",
+            "HEAD^",
+            "--context",
+            "context.json",
+            "--allow-network",
+        ],
+    ] {
+        let out = repo.cmd(CLI, args);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(graph(&out.stdout), graph(original.as_bytes()));
+    }
+}
+
+#[test]
+fn repair_uses_the_recorded_pnpm_version_for_workspace_configuration() {
+    let repo = Repo::new();
+    let project = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let version = "12.15.0";
+    let lock = with_recorded_manager(version, &project);
+    repo.write(
+        "package.json",
+        &json!({"devEngines": {"packageManager": {"name": "pnpm", "version": version, "onFail": "download"}}}).to_string(),
+    );
+    repo.write(".npmrc", "auto-install-peers=false\n");
+    repo.write("pnpm-lock.yaml", &lock);
+    repo.commit("record pnpm in the lock alongside a legacy setting");
+
+    let out = repo.cmd(CLI, &["repair"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(out.stdout, lock.as_bytes());
+}
+
+#[test]
+fn repair_uses_merge_parents_to_resolve_a_conflicting_snapshot() {
+    const LOCK: &str = "pnpm-lock.yaml";
+    let repo = Repo::new();
+    repo.write("package.json", "{}");
+    repo.write("pnpm-workspace.yaml", "packages: ['apps/*']\n");
+    repo.write(".npmrc", "auto-install-peers=false\n");
+    repo.write("apps/web/package.json", "{}");
+    repo.write(
+        LOCK,
+        &with_recorded_manager(
+            "12.15.0",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  apps/web: {}\n",
+        ),
+    );
+    repo.commit("start without widget");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+
+    let snapshot =
+        |version: &str| format!("  widget@1.0.0:\n    dependencies:\n      child: {version}\n");
+    let lock = |version: &str, snapshots: &str| {
+        let project = format!(
+            "# preserve the merged lock's formatting\n\
+lockfileVersion: '9.0'\n\
+importers:\n  .: {{}}\n  apps/web:\n    dependencies:\n      widget: {{specifier: 1.0.0, version: 1.0.0}}\n\
+packages:\n  child@1.0.0: {{resolution: {{integrity: sha512-child-one}}}}\n  child@2.0.0: {{resolution: {{integrity: sha512-child-two}}}}\n  widget@1.0.0: {{resolution: {{integrity: sha512-widget}}}}\n\
+snapshots:\n  child@1.0.0: {{}}\n  child@2.0.0: {{}}\n{snapshots}"
+        );
+        with_recorded_manager(version, &project)
+    };
+    let ours = snapshot("1.0.0");
+    let theirs = snapshot("2.0.0");
+    for (branch, snapshot) in [("main", &ours), ("topic", &theirs)] {
+        repo.git(&["switch", branch]);
+        repo.write(
+            "apps/web/package.json",
+            r#"{"dependencies":{"widget":"1.0.0"}}"#,
+        );
+        repo.write(LOCK, &lock("12.15.0", snapshot));
+        repo.commit(branch);
+    }
+    repo.git(&["switch", "main"]);
+    repo.git(&["merge", "-s", "ours", "--no-commit", "topic"]);
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.16.0"}"#);
+    let damaged = lock("12.16.0", &format!("{theirs}{ours}"));
+    repo.write(LOCK, &damaged);
+    repo.commit("keep both snapshots in the merge result");
+    let out = repo.cmd(CLI, &["repair"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(out.stdout, lock("12.16.0", &ours).as_bytes());
+    assert_eq!(repo.git(&["show", "HEAD:pnpm-lock.yaml"]), damaged);
+
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.17.0"}"#);
+    repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+    let out = repo.cmd(CLI, &["repair"]);
+    assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+    assert!(out.stdout.is_empty());
+    assert!(
+        report(&out).contains("bootstrap graph does not match the declared pnpm@12.17.0"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
+fn repair_reports_bootstrap_errors_before_loading_parent_projects() {
+    let repo = Repo::new();
+    let project = "lockfileVersion: '9.0'\nimporters: {.: {}}\n";
+    repo.git(&["rm", "package.json"]);
+    repo.write("pnpm-workspace.yaml", "packages: []\n");
+    repo.write("pnpm-lock.yaml", &with_recorded_manager("12.18.0", project));
+    repo.commit("record a lock without a manifest");
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.21.0"}"#);
+    repo.write("pnpm-lock.yaml", &with_recorded_manager("12.20.0", project));
+    repo.commit("restore the manifest with a different manager");
+
+    let out = repo.cmd(CLI, &["repair"]);
+    assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+    assert!(out.stdout.is_empty());
+    assert!(
+        report(&out).contains("bootstrap graph does not match the declared pnpm@12.21.0"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
+fn repair_reports_ambiguous_duplicates_without_emitting_yaml() {
+    let repo = Repo::new();
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters: {}\nsnapshots:\n  x@1.0.0: {}\n  x@1.0.0: {dependencies: {y: 2.0.0}}\n");
+    repo.commit("ambiguous duplicate");
+    let out = repo.cmd(CLI, &["repair"]);
+    assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("x@1.0.0"));
+}
+
+#[test]
+fn repair_and_converge_honor_ignored_pnpmfiles_and_legacy_resolutions() {
+    let repo = Repo::new();
+    let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    repo.write(".npmrc", "ignore-pnpmfile=true\n");
+    repo.write(".pnpmfile.cjs", "module.exports = { hooks: {} };\n");
+    repo.commit("ignore the workspace hook");
+    let check = |expected: &str| {
+        for args in [["repair", "HEAD"], ["converge", "HEAD"]] {
+            let out = repo.cmd(CLI, &args);
+            assert!(out.status.success(), "{}", report(&out));
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+    };
+    check(&original);
+
+    repo.write(
+        "package.json",
+        &json!({"private":true,"packageManager":"pnpm@10.34.9",
+            "resolutions":{"left":"2.0.0","right":"^1.0.0"},
+            "pnpm":{"overrides":{"left":"1.0.0"}}})
+        .to_string(),
+    );
+    let mut lock: Value = serde_json::from_str(&original).unwrap();
+    lock["overrides"] = json!({"left":"1.0.0","right":"^1.0.0"});
+    let text = lock.to_string();
+    repo.write("pnpm-lock.yaml", &text);
+    repo.commit("use legacy resolutions with an explicit override");
+    check(&text);
+}
+
+#[test]
+fn repair_keeps_the_active_hooks_dependencies() {
+    let repo = Repo::new();
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.21.0"}"#);
+    repo.write(
+        ".pnpmfile.mjs",
+        "export const hooks = { readPackage(pkg) {return pkg} }\n",
+    );
+    repo.write(".pnpmfile.cjs", "module.exports = {};\n");
+    // pnpm 12 records the SHA-256 of the selected .mjs hook.
+    let mut lock: Value =
+        serde_json::from_str(&repo.git(&["show", "HEAD:pnpm-lock.yaml"])).unwrap();
+    lock["pnpmfileChecksum"] = json!("sha256-hcrgxuD4yzd6wArCpuECMwsXbpMreZHhRY4a0MX/XXA=");
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record active hook");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+
+    repo.write(
+        "apps/web/package.json",
+        r#"{"name":"web","dependencies":{"left":"1.0.0"}}"#,
+    );
+    repo.commit("static declarations differ from the locked importer");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert!(
+        graph(&out.stdout)["importers"]["apps/web"]
+            .get("devDependencies")
+            .is_none()
+    );
+}
+
+#[test]
+fn repair_uses_the_hook_setting_supported_by_each_pnpm_version() {
+    let repo = Repo::new();
+    let lock: Value = serde_json::from_str(&repo.git(&["show", "HEAD:pnpm-lock.yaml"])).unwrap();
+    repo.write(".pnpmfile.cjs", "module.exports = { hooks: {} };\n");
+
+    // The checksums and active hooks below come from native pnpm lockfiles.
+    const MD5: &str = "sfyfo37yjh2vk573iqozpdqqfa";
+    const SHA256: &str = "sha256-dS522kUCN9FHUHk8JODaJjlMeNKVaNv8hwk1JhcGjEY=";
+    let sources = [
+        ("manifest", "", ""),
+        ("npmrc", "ignore-pnpmfile=true\n", ""),
+        (
+            "npmrc inline comments",
+            "ignore-pnpmfile=true ; disable the hook\nignore-pnpmfile=false # keep the hook\n",
+            "",
+        ),
+        ("workspace YAML", "", "ignorePnpmfile: true\n"),
+        (
+            "workspace YAML over npmrc",
+            "ignore-pnpmfile=true\n",
+            "ignorePnpmfile: false\n",
+        ),
+    ];
+    for (version, checksum, active_hooks) in [
+        ("10.34.9", SHA256, [true, false, true, false, true]),
+        ("9.15.9", MD5, [true, false, true, true, false]),
+        ("10.5.0", SHA256, [true, false, true, true, false]),
+        ("10.6.0", SHA256, [true, false, true, false, true]),
+        ("11.0.0", SHA256, [true, true, true, false, true]),
+        ("12.21.0", SHA256, [true, true, true, false, true]),
+    ] {
+        repo.write(
+            "package.json",
+            &json!({"private":true,"packageManager":format!("pnpm@{version}"),
+                "pnpm":{"ignorePnpmfile":true}})
+            .to_string(),
+        );
+        for ((source, npmrc, yaml), active) in sources.into_iter().zip(active_hooks) {
+            repo.write(".npmrc", npmrc);
+            repo.write(
+                "pnpm-workspace.yaml",
+                &format!("packages: ['apps/*']\npmOnFail: ignore\n{yaml}"),
+            );
+            let mut recorded = lock.clone();
+            if active {
+                recorded["pnpmfileChecksum"] = json!(checksum);
+            }
+            let text = recorded.to_string();
+            repo.write("pnpm-lock.yaml", &text);
+            repo.commit("record the effective pnpm hook");
+            let out = repo.cmd(CLI, &["repair", "HEAD"]);
+            assert!(
+                out.status.success(),
+                "{version}, {source}: {}",
+                report(&out)
+            );
+            assert_eq!(out.stdout, text.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn repair_with_context_repairs_importers_for_pnpmfile_workspaces_and_standalone_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let hook_checksum = "sha256-hcrgxuD4yzd6wArCpuECMwsXbpMreZHhRY4a0MX/XXA=";
+    let lock = json!({
+        "lockfileVersion": "9.0",
+        "pnpmfileChecksum": hook_checksum,
+        "importers": {
+            ".": {},
+            "apps/web": {
+                "dependencies": {
+                    "dep": {"specifier": "^1.0.0", "version": "1.0.0"}
+                }
+            }
+        },
+        "packages": {
+            "dep@1.0.0": {"resolution": {"integrity": "sha512-dep1"}},
+            "dep@2.0.0": {"resolution": {"integrity": "sha512-dep2"}}
+        },
+        "snapshots": {
+            "dep@1.0.0": {},
+            "dep@2.0.0": {}
+        }
+    });
+    write_input(root, "pnpm-lock.yaml", &lock);
+    let context = json!({
+        "manifests": {
+            ".": {"private": true},
+            "apps/web": {"name": "web", "dependencies": {"dep": "2.0.0"}}
+        },
+        "configuration": {"pnpmfileChecksum": hook_checksum}
+    });
+    write_input(root, "repair-ctx.json", &context);
+
+    // Works outside Git on a standalone lockfile path with effective declarations.
+    let out = Command::new(CLI)
+        .current_dir(root)
+        .args(["repair", "pnpm-lock.yaml", "--context", "repair-ctx.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    let repaired = graph(&out.stdout);
+    assert_eq!(
+        repaired["importers"]["apps/web"]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+
+    // Also works against a Git commit when passed `HEAD --context`.
+    let repo = Repo::new();
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("lock with active pnpmfile");
+    repo.write("repair-ctx.json", &context.to_string());
+    let git_out = repo.cmd(CLI, &["repair", "HEAD", "--context", "repair-ctx.json"]);
+    assert!(git_out.status.success(), "{}", report(&git_out));
+    assert_eq!(
+        graph(&git_out.stdout)["importers"]["apps/web"]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+
+    // A complete effective context needs no readPackage replay when no later hook
+    // consumes its state, even when this revision's raw manifests cannot be read.
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let hook = "exports.hooks={readPackage(){throw Error('raw input unavailable')}}";
+    let digest = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+    );
+    let mut local_lock = lock.clone();
+    local_lock["pnpmfileChecksum"] = json!(digest);
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("pnpm-lock.yaml", &local_lock.to_string());
+    repo.commit("readPackage requires an external workspace input");
+    let mut effective = context.clone();
+    effective["configuration"]["pnpmfileChecksum"] = json!(digest);
+    effective["manifests"]["."]["packageManager"] = json!("pnpm@10.34.9");
+    repo.write("repair-ctx.json", &effective.to_string());
+    let raw = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !raw.status.success()
+            && String::from_utf8_lossy(&raw.stderr).contains("raw input unavailable")
+    );
+    for extra in [vec![], vec!["--allow-network"]] {
+        let mut args = vec!["repair", "HEAD", "--context", "repair-ctx.json"];
+        args.extend(extra);
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(
+            graph(&out.stdout)["importers"],
+            graph(&git_out.stdout)["importers"]
+        );
+    }
+
+    // Standalone --write updates the target file path in place.
+    let sub_lock = root.join("nested/custom.yaml");
+    write_input(root, "nested/custom.yaml", &lock);
+    let write_out = Command::new(CLI)
+        .current_dir(root)
+        .args([
+            "repair",
+            "nested/custom.yaml",
+            "--context",
+            "repair-ctx.json",
+            "--write",
+        ])
+        .output()
+        .unwrap();
+    assert!(write_out.status.success(), "{}", report(&write_out));
+    assert_eq!(
+        graph(&fs::read(&sub_lock).unwrap())["importers"]["apps/web"]["dependencies"]["dep"],
+        json!({"specifier": "2.0.0", "version": "2.0.0"})
+    );
+}
+
+#[test]
+fn omitted_repair_reference_uses_git_even_with_a_file_named_head() {
+    let repo = Repo::new();
+    let lock = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let member = repo.git(&["show", "HEAD:apps/web/package.json"]);
+    repo.write(
+        "ctx.json",
+        &json!({"manifests":{".":{},"apps/web":serde_json::from_str::<Value>(&member).unwrap()}})
+            .to_string(),
+    );
+    repo.write("HEAD", "invalid lockfile");
+    let out = repo.cmd(CLI, &["repair", "--context", "ctx.json"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout), graph(lock.as_bytes()));
+    for path in ["HEAD", "./HEAD"] {
+        let out = repo.cmd(CLI, &["repair", path, "--context", "ctx.json"]);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{}",
+            report(&out)
+        );
+    }
+}
+
+#[test]
+fn rootless_context_must_explicitly_allow_removing_the_root_importer() {
+    let repo = Repo::new();
+    repo.write(
+        "small.yaml",
+        r#"{"lockfileVersion":"9.0","importers":{".":{},"apps/web":{}}}"#,
+    );
+    for rootless in [false, true] {
+        let mut context = json!({"manifests":{"apps/web":{"name":"web"}}});
+        if rootless {
+            context["rootless"] = json!(true);
+        }
+        repo.write("context.json", &context.to_string());
+        let out = repo.cmd(CLI, &["repair", "small.yaml", "--context", "context.json"]);
+        if rootless {
+            assert!(out.status.success(), "{}", report(&out));
+            assert_eq!(graph(&out.stdout)["importers"], json!({"apps/web":{}}));
+        } else {
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && report(&out).contains("missing root package manifest"),
+                "{}",
+                report(&out)
+            );
+        }
+    }
+}
+
+#[test]
+fn repair_preserves_unreachable_metadata_gaps_during_after_all_resolved() {
+    let repo = Repo::new();
+    let url = "https://example.test/tool(v1).tgz";
+    let key = format!("tool@{url}");
+    let hook = "exports.hooks={afterAllResolved(lock){if(!lock.packages['tool@https://example.test/tool(v1).tgz']?.resolution.tarball)throw Error('missing tarball');return lock}}";
+    repo.write("pnpm-workspace.yaml", "packages: []");
+    repo.write(
+        "package.json",
+        &json!({"name":"root","packageManager":"pnpm@10.33.2","dependencies":{"tool":url}})
+            .to_string(),
+    );
+    repo.write(".pnpmfile.cjs", hook);
+    let mut lock = json!({"lockfileVersion":"9.0","pnpmfileChecksum":sha256_hook(hook),"importers":{".":{"dependencies":{"tool":{"specifier":url,"version":url}}}},"packages":{&key:{"resolution":{"tarball":url},"version":"1.0.0"}},"snapshots":{&key:{},"orphan@1.0.0":{}}});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("record tarball and unrelated orphan");
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(out.stdout, lock.to_string().as_bytes());
+    lock["packages"] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.git(&["add", "."]);
+    // An isolated root commit supplies no parent from which to recover the metadata.
+    let tree = repo.git(&["write-tree"]);
+    let commit = repo.git(&[
+        "commit-tree",
+        tree.trim(),
+        "-m",
+        "missing reachable metadata",
+    ]);
+    let out = repo.cmd(CLI, &["repair", commit.trim()]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty(),
+        "{}",
+        report(&out)
+    );
+}

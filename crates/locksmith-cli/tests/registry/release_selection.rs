@@ -1,0 +1,379 @@
+use super::*;
+
+#[test]
+fn registry_selection_uses_scope_auth_release_age_and_a_single_metadata_request() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let doc = json!({"name":"@org/lib","dist-tags":{"latest":"1.2.0"},"time":{"1.0.0":"2020-01-01T00:00:00Z","1.1.0":"2020-01-02T00:00:00Z","1.2.0":"2099-01-01T00:00:00Z"},"versions":{"1.0.0":{},"1.1.0":{},"1.2.0":{}}});
+    let registry = Registry::serve(BTreeMap::from([("@org/lib", doc)]));
+    let address = registry.base.trim_start_matches("http:");
+    fs::write(
+        root.join("ci-auth.ini"),
+        format!("{address}/private/:@org:_authToken=${{CI_REGISTRY_TOKEN}}\n{address}/:_authToken=other\n"),
+    )
+    .unwrap();
+    let cfg = json!({"minimumReleaseAge":1440, "registries":{format!("{}/private/", registry.base):{"scopes":["@org"]}, format!("{}/public/",registry.base):{"scopes":["@"]}}});
+    let ctx = json!({"target":"ours","manifests":{".":{"dependencies":{"a":"npm:@org/lib@^1","b":"npm:@org/lib@1.0.0"}}},"patches":{},"configurations":[cfg,cfg,cfg],"configuration":cfg});
+    write(root, "ctx", &ctx);
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let mut args = vec!["merge", "lock", "lock", "lock", "--context", "ctx"];
+    let offline = run(root, CLI, &args);
+    assert_eq!(offline.status.code(), Some(1));
+    assert!(offline.stdout.is_empty());
+    args.push("--allow-network");
+    let graph = output(
+        command(root, CLI)
+            .args(args)
+            .env("PNPM_CONFIG_NPMRC_AUTH_FILE", "ci-auth.ini")
+            .env("CI_REGISTRY_TOKEN", "scoped")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["a"]["version"],
+        "@org/lib@1.1.0"
+    );
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["b"]["version"],
+        "@org/lib@1.0.0"
+    );
+    assert!(!root.join("node_modules").exists());
+    let requests = registry.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/private/@org/lib");
+    assert_eq!(requests[0].auth.as_deref(), Some("Bearer scoped"));
+}
+
+#[test]
+fn merge_resolves_partial_upper_bounds_with_boolean_deprecation_metadata() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "widget",
+        json!({"name":"widget","dist-tags":{"latest":"28.0.0"},
+            "versions":{"27.2.0":{"deprecated":false},"28.0.0":{}}}),
+    )]));
+    let config = json!({"registry":registry.base});
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours","manifests":{".":{"dependencies":{"widget":"<=27"}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+    );
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let graph = output(run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    ));
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["widget"]["version"],
+        "27.2.0"
+    );
+    assert!(
+        graph["packages"]["widget@27.2.0"]
+            .get("deprecated")
+            .is_none()
+    );
+    assert_eq!(registry.finish().len(), 1);
+}
+
+#[test]
+fn existing_catalog_entries_follow_the_active_runners_npm_range_semantics() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "catalogs":{"default":{"pkg":{"specifier":"npm:1","version":"3.0.0"}}},
+        "packages":{"1@3.0.0":{"resolution":{}},"pkg@1.2.0":{"resolution":{}}},
+        "snapshots":{"1@3.0.0":{},"pkg@1.2.0":{}}}),
+    );
+    let config = json!({"catalog":{"pkg":"npm:1"},"pmOnFail":"ignore"});
+    for (runner, version, pin) in [
+        ("11.0.9", "3.0.0", "1@3.0.0"),
+        ("12.21.0", "1.2.0", "1.2.0"),
+    ] {
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{"packageManager":format!("pnpm@{runner}"),"dependencies":{"pkg":"catalog:"}}},"configuration":config,"configurations":[config,config,config],"patches":{}}),
+        );
+        let graph = output(run(
+            root,
+            CLI,
+            &["merge", "lock", "lock", "lock", "--context", "ctx"],
+        ));
+        assert_eq!(
+            graph["catalogs"]["default"]["pkg"],
+            json!({"specifier":"npm:1","version":version}),
+            "{runner}"
+        );
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["pkg"]["version"], pin,
+            "{runner}"
+        );
+    }
+}
+
+#[test]
+fn npm_ranges_select_the_package_named_by_the_runner_and_keep_the_written_specifier() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        ("pkg", json!({"name":"pkg","versions":{"1.2.0":{}}})),
+        ("1", json!({"name":"1","versions":{"3.0.0":{}}})),
+    ]));
+    let config = json!({"registry":registry.base,"minimumReleaseAge":0,"pmOnFail":"ignore"});
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for (runner, specifier, pin) in [
+        ("12.0.0", "npm:^1", "1.2.0"),
+        ("11.1.0", "npm:1", "1.2.0"),
+        ("11.0.9", "npm:1", "1@3.0.0"),
+        ("12.0.0", "catalog:", "1.2.0"),
+    ] {
+        let mut config = config.clone();
+        if specifier == "catalog:" {
+            config["catalog"] = json!({"pkg":"npm:^1"});
+        }
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours",
+            "manifests":{".":{"packageManager":format!("pnpm@{runner}"),"dependencies":{"pkg":specifier}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+        );
+        let graph = output(run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        ));
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["pkg"],
+            json!({"specifier":specifier,"version":pin}),
+            "{runner}"
+        );
+        write(root, "populated", &graph);
+        let offline = output(run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "populated",
+                "populated",
+                "populated",
+                "--context",
+                "ctx",
+            ],
+        ));
+        assert_eq!(offline, graph, "{runner}");
+    }
+    let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/pkg", "/pkg", "/1", "/pkg"]);
+}
+
+#[test]
+fn a_published_alias_can_supply_its_parents_auto_installed_peer() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "parent",
+            json!({"name":"parent","versions":{"1.0.0":{
+                "dependencies":{"alias":"npm:p@1.0.0"}, "peerDependencies":{"p":"^1.0.0"}
+            }}}),
+        ),
+        (
+            "p",
+            json!({"name":"p","dist-tags":{"latest":"1.1.0"},"versions":{"1.0.0":{},"1.1.0":{}}}),
+        ),
+    ]));
+    let config = json!({"registry":registry.base, "minimumReleaseAge":0,
+        "trustPolicy":"no-downgrade", "trustPolicyExclude":["parent@1.0.0","p@1.0.0"]});
+    let mut context = json!({"target":"ours","manifests":{".":{"dependencies":{"parent":"1.0.0"}}},
+        "configuration":config,"configurations":[config,config,config],"patches":{}});
+    write(root, "ctx", &context);
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let merge = || {
+        run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        )
+    };
+    let graph = output(merge());
+    let pin = graph["importers"]["."]["dependencies"]["parent"]["version"]
+        .as_str()
+        .unwrap();
+    let deps = &graph["snapshots"][format!("parent@{pin}")]["dependencies"];
+    assert_eq!(deps["alias"], "p@1.0.0");
+    assert_eq!(deps["p"], "1.0.0");
+    assert!(graph["packages"].get("p@1.1.0").is_none());
+    context["configuration"]["trustPolicyExclude"] = json!(["parent@1.0.0"]);
+    write(root, "ctx", &context);
+    let rejected = merge();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("p@1.0.0 requires publication trust evidence")
+    );
+    assert_eq!(registry.finish().len(), 4);
+}
+
+#[test]
+fn lowest_direct_mode_separates_direct_and_transitive_attempts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "wrapper",
+            json!({"name": "wrapper", "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {"dependencies": {"dep": "^1"}}}}),
+        ),
+        (
+            "dep",
+            json!({"name": "dep", "dist-tags": {"latest": "1.2.0"}, "versions": {"1.0.0": {}, "1.2.0": {}}}),
+        ),
+    ]));
+    let config = json!({"registry": registry.base, "minimumReleaseAge": 0, "resolutionMode": "lowest-direct"});
+    write(
+        root,
+        "ctx",
+        &json!({
+            "target": "ours",
+            "manifests": {".": {"dependencies": {"wrapper": "1.0.0", "dep": "^1"}}},
+            "configuration": config,
+            "configurations": [config, config, config],
+            "patches": {}
+        }),
+    );
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion": "9.0", "importers": {".": {}}}),
+    );
+    let graph = output(run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    ));
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["dep"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        graph["snapshots"]["wrapper@1.0.0"]["dependencies"]["dep"],
+        "1.2.0"
+    );
+    let _ = registry.finish();
+}
+
+#[test]
+fn project_rc_exclusion_and_missing_time_settings_apply_during_lookup() {
+    for (excluded, ignore_missing_time) in [(true, false), (false, true), (false, false)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let registry = Registry::serve(BTreeMap::from([(
+            "123",
+            json!({"name": "123", "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {}}}),
+        )]));
+        fs::write(
+        root.join(".npmrc"),
+        format!(
+            "registry={}\nminimum-release-age=1440\nminimum-release-age-exclude={}\nminimum-release-age-ignore-missing-time={ignore_missing_time}\ntrust-policy=no-downgrade\ntrust-policy-exclude=123\n",
+            registry.base, if excluded { "123" } else { "other" }
+        ),
+    )
+    .unwrap();
+        write(
+            root,
+            "package.json",
+            &json!({"dependencies": {"123": "1.0.0"}}),
+        );
+        write(
+            root,
+            "pnpm-lock.yaml",
+            &json!({"lockfileVersion": "9.0", "importers": {".": {}}}),
+        );
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        ] {
+            assert!(run(root, "git", &args).status.success());
+        }
+        let result = run(root, CLI, &["repair", "HEAD", "--allow-network"]);
+        let requests = registry.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/123");
+        if excluded || ignore_missing_time {
+            let graph = output(result);
+            assert_eq!(
+                graph["importers"]["."]["dependencies"]["123"]["version"],
+                "1.0.0"
+            );
+        } else {
+            assert_eq!(result.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("missing publish time for 123@1.0.0")
+            );
+        }
+    }
+}
