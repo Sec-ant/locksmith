@@ -22,7 +22,7 @@ Locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`
 
 ## Shared rules
 
-- **Workspace discovery**: Locate the pnpm workspace that owns the lockfile, check `git status --short`, and review manifest, configuration, and patch changes first. Pass `--workspace-root <DIR>` when hooks, patches, or workspace globs ascend above the lockfile directory (for example, Rush subspaces).
+- **Workspace discovery**: Locate the pnpm workspace that owns the lockfile, check `git status --short`, and review manifest, configuration, and patch changes first. For `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, pass `--workspace-root <DIR>` when workspace inputs ascend above the lockfile directory (for example, Rush subspaces).
 - **CLI availability**: From the workspace root, use `./node_modules/.bin/locksmith` when the project has installed `es-locksmith`. Use that executable for the commands below. For a Homebrew or Cargo installation, use `locksmith` on `PATH`. Verify the executable with `--version`. See the [installation instructions](https://github.com/Sec-ant/locksmith#install).
 - **Scratch directory**: Put extracted inputs and candidate outputs in an absolute scratch directory (`scratch=$(mktemp -d)`). Verify candidates before copying them into the worktree, then clean up scratch files.
 - **Network access**: Pass `--allow-network` by default where supported so Locksmith can fetch missing release metadata using the project's registry settings and credentials. Omit it when the user or environment requires offline operation.
@@ -36,7 +36,7 @@ Run `locksmith inspect --json` from the workspace root (or pass a standalone loc
 
 Run `locksmith validate "$lockfile"` (defaults to `pnpm-lock.yaml`) for an offline check of YAML structure, duplicate keys, and internal references. Add `--workspace` to also verify workspace members, dependency declarations, recorded settings, patches, and active `pnpmfile` outputs without installing packages. Because `--workspace` reads files beside the target lockfile, place a scratch candidate beside matching workspace inputs before validating it.
 
-For a standalone pnpm 9 lockfile, pass the project's version with `--canonical --pnpm-version <VERSION>`. With `--workspace --canonical`, Locksmith infers the pnpm version from the root `package.json`.
+For a standalone pnpm 9 lockfile, pass the project's version with `--canonical --pnpm-version <VERSION>`. With `--workspace --canonical`, Locksmith infers the pnpm version from the root manifest and the version recorded in the lockfile.
 
 Both modes run offline and accept `--json` / `--format json`. Exit `0` means valid, `1` means invalid content or a workspace mismatch, and `2` means the check could not complete (for example, an unavailable hook, unsupported runtime input, or unsupported lockfile version). In a merge gate, validate the final merge candidate; `pnpm install --frozen-lockfile` still checks package availability and integrity.
 
@@ -83,7 +83,7 @@ Use `--diff` to preview, `--check` in CI, or `--write` to update `pnpm-lock.yaml
 From the workspace root, fix stale, duplicate, or missing records after a clean text merge (`HEAD` by default, or pass a commit `[ref]`):
 
 ```sh
-locksmith repair --allow-network "$ref" -o "$scratch/candidate.yaml"
+locksmith repair --allow-network -o "$scratch/candidate.yaml"
 ```
 
 `repair` reads the lockfile, manifests, and settings at that commit and recovers missing records from agreeing parents (or registry metadata with `--allow-network`). For a standalone lockfile outside Git, pass its path with `--context FILE`. Verify a review-only repair against that same commit, or run `validate --workspace` against uncommitted worktree inputs.
