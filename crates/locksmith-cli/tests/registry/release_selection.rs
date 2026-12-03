@@ -379,50 +379,70 @@ fn project_rc_exclusion_and_missing_time_settings_apply_during_lookup() {
 }
 
 #[test]
-fn conflicting_scope_routes_are_rejected_in_either_declaration_order() {
+fn duplicate_scope_routes_must_agree_in_either_declaration_order() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let registry = Registry::serve(BTreeMap::new());
+    let registry = Registry::serve(BTreeMap::from([(
+        "@org/lib",
+        json!({"name":"@org/lib", "versions":{"1.0.0":{}}}),
+    )]));
     let scoped = format!("{}/scoped/", registry.base);
-    let fallback = format!("{}/legacy/", registry.base);
+    let legacy = format!("{}/legacy/", registry.base);
     write(
         root,
         "lock",
-        &json!({"lockfileVersion":"9.0", "importers":{".":{}}}),
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
     );
-    for registries in [
-        json!({&scoped: {"scopes":["@org"]}, "@org": &fallback}),
-        json!({"@org": &fallback, &scoped: {"scopes":["@org"]}}),
+    for (expanded, shorthand, compatible) in [
+        (json!({"scopes":["@org"]}), &scoped, true),
+        (json!({"scopes":["@org"]}), &legacy, false),
+        (
+            json!({"scopes":["@org"],"prefix":"internal"}),
+            &scoped,
+            false,
+        ),
     ] {
-        let config = json!({"registries": registries});
-        write(
-            root,
-            "ctx",
-            &json!({
-                "target":"ours",
-                "manifests":{".":{"dependencies":{"lib":"npm:@org/lib@^1"}}},
-                "configurations":[config,config,config], "configuration":config
-            }),
-        );
-        let out = run(
-            root,
-            CLI,
-            &[
-                "merge",
-                "lock",
-                "lock",
-                "lock",
-                "--context",
+        for registries in [
+            json!({&scoped: &expanded, "@org": shorthand}),
+            json!({"@org": shorthand, &scoped: &expanded}),
+        ] {
+            let config = json!({"registries":registries});
+            write(
+                root,
                 "ctx",
-                "--allow-network",
-            ],
-        );
-        assert_eq!(out.status.code(), Some(1));
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(
-            stderr.contains("multiple registries configured for @org"),
-            "{stderr}"
-        );
+                &json!({
+                    "target":"ours", "manifests":{".":{"dependencies":{"lib":"npm:@org/lib@^1"}}},
+                    "configurations":[config,config,config], "configuration":config
+                }),
+            );
+            let out = run(
+                root,
+                CLI,
+                &[
+                    "merge",
+                    "lock",
+                    "lock",
+                    "lock",
+                    "--context",
+                    "ctx",
+                    "--allow-network",
+                ],
+            );
+            if compatible {
+                assert_eq!(
+                    output(out)["importers"]["."]["dependencies"]["lib"]["version"],
+                    "@org/lib@1.0.0"
+                );
+            } else {
+                assert_eq!(out.status.code(), Some(1));
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert!(
+                    stderr.contains("multiple registries configured for @org"),
+                    "{stderr}"
+                );
+            }
+        }
     }
-    assert!(registry.finish().is_empty());
+    let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/scoped/@org/lib", "/scoped/@org/lib"]);
 }

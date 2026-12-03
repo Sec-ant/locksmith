@@ -323,12 +323,11 @@ impl RegistrySettings {
     fn routes(config: &Value) -> Result<Routes> {
         let mut routes = BTreeMap::new();
         let mut register = |scope: &str, url: &str, qualified: bool| -> Result<()> {
-            if routes
-                .insert(scope.to_owned(), (url.to_owned(), qualified))
-                .is_some()
-            {
+            let route = (url.to_owned(), qualified);
+            if routes.get(scope).is_some_and(|existing| existing != &route) {
                 return Err(format!("multiple registries configured for {scope}").into());
             }
+            routes.insert(scope.to_owned(), route);
             Ok(())
         };
         if let Some(registries) = config.get("registries") {
