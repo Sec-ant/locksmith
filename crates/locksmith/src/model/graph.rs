@@ -64,6 +64,23 @@ pub(crate) fn repair_snapshot_key(
     }
 }
 
+/// Resolve both forms of an edge in their own snapshots and compare the package and patch.
+pub(crate) fn matching_child_instances(
+    [doc, other]: [&Value; 2],
+    name: &str,
+    left: &str,
+    right: &str,
+) -> Option<(String, String)> {
+    if left.starts_with("link:") || right.starts_with("link:") {
+        return (left == right).then(|| (left.into(), right.into()));
+    }
+    let a = snapshot_key(name, left, section(doc, "snapshots"));
+    let b = snapshot_key(name, right, section(other, "snapshots"));
+    (pin::package_key(&a) == pin::package_key(&b)
+        && patch::hash_in_key(&a) == patch::hash_in_key(&b))
+    .then_some((a, b))
+}
+
 // A registry can update its deprecation notice after publishing the immutable artifact.
 pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
     a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")

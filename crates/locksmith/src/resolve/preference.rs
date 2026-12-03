@@ -119,87 +119,15 @@ pub(super) fn ordinary_edges_match(
     candidate: &str,
     preserve_versions: bool,
 ) -> bool {
-    children_match(
-        doc,
-        key,
-        other,
-        candidate,
-        |_| true,
-        |name, left, right| {
-            !preserve_versions || corresponding_children([doc, other], name, left, right).is_some()
-        },
-    )
-}
-
-/// A witness body can keep pointing into the selected source graph when all
-/// its ordinary edges address the same snapshots there.
-pub(crate) fn same_ordinary_targets(
-    doc: &Value,
-    source: &str,
-    other: &Value,
-    witness: &str,
-) -> bool {
-    children_match(
-        doc,
-        source,
-        other,
-        witness,
-        |_| true,
-        |name, a, b| {
-            corresponding_children([doc, other], name, a, b)
-                .is_some_and(|(left, right)| left == right)
-        },
-    )
-}
-
-/// Check the ordinary artifacts and edges before taking a whole peer instance
-/// from another input. An optional peer can change the shape of that instance.
-pub(crate) fn ordinary_closure_matches(
-    doc: &Value,
-    key: &str,
-    other: &Value,
-    witness: &str,
-    changed_peer: impl Fn(&str) -> bool,
-) -> bool {
-    let mut pending = vec![(key.to_owned(), witness.to_owned())];
-    let mut seen = HashSet::new();
-    while let Some(pair) = pending.pop() {
-        if !seen.insert(pair.clone()) {
-            continue;
-        }
-        let (left, right) = pair;
-        if !graph::same_package(
-            &doc["packages"][pin::package_key(&left)],
-            &other["packages"][pin::package_key(&right)],
-        ) || !children_match(doc, &left, other, &right, &changed_peer, |name, a, b| {
-            let Some(children) = corresponding_children([doc, other], name, a, b) else {
-                return false;
-            };
-            if !a.starts_with("link:") {
-                pending.push(children);
-            }
-            true
-        }) {
-            return false;
-        }
+    if doc["packages"][pin::package_key(key)].get("resolution")
+        != other["packages"][pin::package_key(candidate)].get("resolution")
+    {
+        return false;
     }
-    true
-}
-
-fn corresponding_children(
-    [doc, other]: [&Value; 2],
-    name: &str,
-    left: &str,
-    right: &str,
-) -> Option<(String, String)> {
-    if left.starts_with("link:") || right.starts_with("link:") {
-        return (left == right).then(|| (left.into(), right.into()));
-    }
-    let a = graph::snapshot_key(name, left, graph::section(doc, "snapshots"));
-    let b = graph::snapshot_key(name, right, graph::section(other, "snapshots"));
-    (pin::package_key(&a) == pin::package_key(&b)
-        && patch::hash_in_key(&a) == patch::hash_in_key(&b))
-    .then_some((a, b))
+    children_match(doc, key, other, candidate, |name, left, right| {
+        !preserve_versions
+            || graph::matching_child_instances([doc, other], name, left, right).is_some()
+    })
 }
 
 fn children_match(
@@ -207,18 +135,12 @@ fn children_match(
     key: &str,
     other: &Value,
     candidate: &str,
-    ignore_peer: impl Fn(&str) -> bool,
     mut matches: impl FnMut(&str, &str, &str) -> bool,
 ) -> bool {
     let package = &doc["packages"][pin::package_key(key)];
-    if package.get("resolution") != other["packages"][pin::package_key(candidate)].get("resolution")
-    {
-        return false;
-    }
     let current = &doc["snapshots"][key];
     let candidate = &other["snapshots"][candidate];
-    let compare =
-        |name: &str| package["peerDependencies"].get(name).is_none() || !ignore_peer(name);
+    let compare = |name: &str| package["peerDependencies"].get(name).is_none();
     for group in ["dependencies", "optionalDependencies"] {
         for (name, value) in graph::section(current, group).into_iter().flatten() {
             if compare(name)

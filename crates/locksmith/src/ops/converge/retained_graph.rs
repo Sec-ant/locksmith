@@ -20,11 +20,14 @@ pub(super) fn from_edges(
     let baseline = base.project().expect("converge checked project document");
     let current = donor.project().expect("converge checked project document");
     let [mut baseline_peers, candidate_peers] = rebound.peer_roots;
-    let selected = graph::closure_from_edges(current, adopted, &candidate_peers)?;
+    let [retained_packages, adopted_packages] = rebound.packages;
+    let mut selected = graph::closure_from_edges(current, adopted, &candidate_peers)?;
+    selected.packages.extend(adopted_packages);
     let (mut edits, restored) =
         retain_children(baseline, current, &selected.snapshots, options, affected)?;
     baseline_peers.extend(restored);
-    let protected = graph::closure_from_edges(baseline, retained, &baseline_peers)?;
+    let mut protected = graph::closure_from_edges(baseline, retained, &baseline_peers)?;
+    protected.packages.extend(retained_packages);
     let snapshots = [baseline, current].map(|doc| graph::section(doc, "snapshots"));
     let mut conflicts = Vec::new();
     for key in selected.snapshots.intersection(&protected.snapshots) {
@@ -70,21 +73,23 @@ pub(super) fn from_edges(
     }
     // Check collisions while both source indexes are available. A generated
     // edge can point into its original graph or at a newly selected provider.
-    let mut generated = rebound.snapshots;
-    generated.retain(|key, (source, body)| {
-        let (chosen, side) = if protected.snapshots.contains(key) {
-            (&baseline["snapshots"][key], 0)
-        } else if selected.snapshots.contains(key) {
-            (edits.get(key).unwrap_or(&current["snapshots"][key]), 1)
+    let mut generated = BTreeMap::new();
+    for (key, (source, mut body)) in rebound.snapshots {
+        let (chosen, side) = if protected.snapshots.contains(&key) {
+            (&baseline["snapshots"][&key], 0)
+        } else if selected.snapshots.contains(&key) {
+            (edits.get(&key).unwrap_or(&current["snapshots"][&key]), 1)
+        } else if let Some((side, prior)) = generated.get(&key) {
+            (prior, *side)
         } else {
-            return true;
+            generated.insert(key, (source, body));
+            continue;
         };
-        copy_optional(body, chosen);
-        if !same_record((chosen, side), (body, *source), snapshots) {
-            conflicts.push(shared_conflict("snapshots", key, chosen, body));
+        copy_optional(&mut body, chosen);
+        if !same_record((chosen, side), (&body, source), snapshots) {
+            conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
         }
-        false
-    });
+    }
     let mut result = base.into_converged(donor);
     // Projection already owns this graph. Only a borrowed input needs a copy.
     let output = result

@@ -233,7 +233,6 @@ fn adding_an_optional_peer_keeps_ordinary_children_from_the_selected_source() {
 
     // The optional peer can change the ordinary child's instance too. Its
     // underlying release and cyclic children are still the original artifacts.
-    candidate["packages"]["inner@1.0.0"] = base["packages"]["inner@1.0.0"].clone();
     for doc in [&mut base, &mut candidate] {
         doc["packages"]["leaf@1.0.0"]["peerDependencies"] = json!({"host":"*"});
         doc["packages"]["leaf@1.0.0"]["peerDependenciesMeta"] = json!({"host":{"optional":true}});
@@ -246,9 +245,43 @@ fn adding_an_optional_peer_keeps_ordinary_children_from_the_selected_source() {
     snapshots.insert(format!("leaf@{new_leaf}"), leaf);
     snapshots.get_mut(root).unwrap()["dependencies"]["leaf"] = new_leaf.into();
     snapshots.get_mut("inner@1.0.0").unwrap()["dependencies"]["leaf"] = new_leaf.into();
-    let result = install(base, candidate);
-    assert_eq!(
-        result.project().unwrap()["snapshots"][root]["dependencies"]["leaf"],
-        new_leaf
-    );
+    for cyclic in [false, true] {
+        let (mut retained, mut installed) = (base.clone(), candidate.clone());
+        if !cyclic {
+            for document in [&mut retained, &mut installed] {
+                document["snapshots"]["inner@1.0.0"] = json!({});
+            }
+        }
+        // A refreshed ordinary artifact can declare a different child, too.
+        // This install only changes the consumer's peer provider.
+        installed["packages"]["extra@1.0.0"] = json!({"resolution":{"integrity":"sha512-extra"}});
+        installed["snapshots"]["extra@1.0.0"] = json!({});
+        installed["snapshots"]["inner@1.0.0"]["dependencies"]["extra"] = "1.0.0".into();
+        let mut conflicting = installed.clone();
+        conflicting["importers"]["."]["dependencies"]["also-inner"] = json!({
+            "specifier":"npm:inner@1.0.0", "version":"inner@1.0.0"
+        });
+        assert!(
+            matches!(try_install(retained.clone(), conflicting), Err(LockfileError::Conflicts(conflicts))
+            if conflicts.iter().any(|c| c.kind == ConflictKind::SharedDependency && c.path == ["packages", "inner@1.0.0"]))
+        );
+        let result = install(retained, installed);
+        let result = result.project().unwrap();
+        assert_eq!(result["snapshots"][root]["dependencies"]["leaf"], new_leaf);
+        assert_eq!(
+            result["snapshots"][format!("leaf@{new_leaf}")]["optionalDependencies"]["host"],
+            "2.0.0"
+        );
+        assert_eq!(
+            result["packages"]["inner@1.0.0"],
+            base["packages"]["inner@1.0.0"]
+        );
+        assert!(result["snapshots"].get("extra@1.0.0").is_none());
+        if cyclic {
+            assert_eq!(
+                result["snapshots"]["inner@1.0.0"]["dependencies"]["leaf"],
+                new_leaf
+            );
+        }
+    }
 }

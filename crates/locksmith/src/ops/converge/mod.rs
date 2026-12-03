@@ -7,6 +7,7 @@ mod manifest_changes;
 mod projection;
 mod retained_graph;
 mod root_providers;
+mod witness_closure;
 
 /// Before/after package.json values supplied by the caller. `None` denotes
 /// addition/deletion. Include unchanged local dependency manifests when their
