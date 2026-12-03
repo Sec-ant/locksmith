@@ -1,4 +1,5 @@
 //! Resolve the identities of selected providers before publishing the edges that use them.
+use super::inherited_scope::local_names;
 use crate::{
     Value, WorkspaceConfig,
     model::{graph, pin},
@@ -333,24 +334,6 @@ impl Context<'_> {
             doc,
         )
     }
-}
-
-/// Ordinary dependencies, including aliased providers, shadow the enclosing scope.
-pub(super) fn local_names<'a>(
-    body: &'a Value,
-    package: &'a Value,
-) -> impl Iterator<Item = &'a str> {
-    ["dependencies", "optionalDependencies"]
-        .into_iter()
-        .flat_map(|group| graph::section(body, group).into_iter().flatten())
-        .filter(|(name, _)| package["peerDependencies"].get(*name).is_none())
-        .filter_map(|(name, value)| {
-            Some([
-                name.as_str(),
-                peer::canonical_binding(name, value.as_str()?).0,
-            ])
-        })
-        .flatten()
 }
 
 fn set_transitive(body: &mut Value, name: &str, exposed: bool) -> Option<()> {

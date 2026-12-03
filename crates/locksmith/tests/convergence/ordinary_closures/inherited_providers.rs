@@ -228,6 +228,46 @@ fn a_shared_peer_locator_requires_one_artifact_for_the_retained_and_adopted_root
 }
 
 #[test]
+fn two_paths_to_a_retained_consumer_can_observe_different_importer_scopes() {
+    let (mut base, mut candidate, unbound_plugin) = with_local_candidate(false, true, 0);
+    let unbound = "1.0.0(renderer@1.0.0)";
+    let bound = "1.0.0(host@2.0.0)(renderer@1.0.0)";
+    let plugin = "1.0.0(palette@1.0.0)(renderer@1.0.0)";
+    candidate["snapshots"][format!("plugin@{plugin}")] = unbound_plugin;
+    candidate["importers"]["."]["dependencies"]["held-plugin"] =
+        json!({"specifier":"npm:plugin@1.0.0","version":format!("plugin@{plugin}")});
+    candidate["packages"]["host@2.0.0"] = base["packages"]["host@2.0.0"].clone();
+    candidate["snapshots"]["host@2.0.0"] = json!({});
+    for (doc, middle) in [(&mut base, bound), (&mut candidate, unbound)] {
+        doc["packages"]["fixed@1.0.0"] = json!({"resolution":{"integrity":"sha512-fixed"}});
+        doc["snapshots"][format!("fixed@{unbound}")] = json!({
+            "dependencies":{"middle":middle,"compat":"host@2.0.0"},
+            "transitivePeerDependencies":["renderer"]
+        });
+        doc["snapshots"][format!("widget@{middle}")]["dependencies"]["fixed"] = unbound.into();
+    }
+    let result = install(base, candidate);
+    let snapshots = &result.project().unwrap()["snapshots"];
+    assert_eq!(
+        snapshots[format!("widget@{unbound}")]["dependencies"]["middle"],
+        unbound
+    );
+    assert_eq!(
+        snapshots[format!("fixed@{unbound}")]["dependencies"]["middle"],
+        bound
+    );
+    for (middle, host) in [(unbound, None), (bound, Some("2.0.0"))] {
+        let plugin = snapshots[format!("middle@{middle}")]["dependencies"]["plugin"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            snapshots[format!("plugin@{plugin}")]["optionalDependencies"]["host"].as_str(),
+            host
+        );
+    }
+}
+
+#[test]
 fn mixed_peer_contexts_preserve_the_link_encoding_witnessed_in_the_lock() {
     // pnpm 10 and 11 both use lockfile v9. Only the peer suffix distinguishes
     // a linked directory named "con" when the renderer stays at its old version.

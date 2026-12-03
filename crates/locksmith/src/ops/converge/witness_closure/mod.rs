@@ -1,5 +1,9 @@
 //! Assemble peer-bound instances from an ordinary dependency graph and its locked witness.
 mod identities;
+mod inherited_scope;
+
+pub(super) use inherited_scope::binding_names;
+use inherited_scope::{local_names, observable_names};
 
 use identities::{Changes, Evidence};
 
@@ -12,25 +16,9 @@ use crate::{
     Value,
     model::{graph, pin},
     peer,
-    resolve::peer_names,
 };
 
 type Bindings = BTreeMap<String, String>;
-
-pub(super) fn binding_names(doc: &Value, key: &str) -> BTreeSet<String> {
-    let mut names = peer_names(doc, key);
-    if key.contains('(')
-        && let Some(bindings) = peer::explicit_bindings(key)
-    {
-        names.extend(
-            bindings
-                .into_keys()
-                .filter(|n| *n != "patch_hash")
-                .map(str::to_owned),
-        );
-    }
-    names
-}
 
 /// The witness supplies evidence for changes in this root's enclosing scope.
 /// Other bindings and the ordinary dependency graph belong to the selected input.
@@ -148,23 +136,28 @@ impl Projection<'_> {
         supplied: &mut Vec<String>,
     ) -> Option<(String, BTreeMap<String, Value>)> {
         let [doc, other] = [self.docs[self.side], self.docs[1 - self.side]];
-        let inherited = self
+        let changed: BTreeSet<_> = self
             .original
             .keys()
             .chain(self.desired.keys())
             .filter(|n| self.original.get(*n) != self.desired.get(*n))
             .cloned()
             .collect();
+        let changed = Rc::new(changed);
+        let mut relevant: Option<HashMap<String, Rc<BTreeSet<String>>>> = None;
         let root = Input {
             key: key.into(),
             witness: Some(witness.into()),
-            inherited: Rc::new(inherited),
+            inherited: changed.clone(),
         };
         let mut pending = VecDeque::from([root.clone()]);
         let mut ids = HashMap::from([(root, 0)]);
         let mut nodes = Vec::new();
         let mut counterparts = None;
-        while let Some(input) = pending.pop_front() {
+        while let Some(mut input) = pending.pop_front() {
+            if let Some(names) = &relevant {
+                input.inherited = intersect_scope(&input.inherited, &names[&input.key]);
+            }
             let changes = self.changes(
                 peers,
                 &input.key,
@@ -180,6 +173,19 @@ impl Projection<'_> {
                 .and_then(|key| other["snapshots"].get(key));
             let mut body = original.clone();
             let inherited = child_scope(&input.inherited, original, package);
+            if relevant.is_none() && !Rc::ptr_eq(&inherited, &input.inherited) {
+                // Until the first shadow, every queued state has the same scope.
+                // Index those visits by observable names before the paths diverge.
+                let names = observable_names(doc, key, &changed)?;
+                ids = ids
+                    .into_iter()
+                    .map(|(mut input, id)| {
+                        input.inherited = names[&input.key].clone();
+                        (input, id)
+                    })
+                    .collect();
+                relevant = Some(names);
+            }
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
                     if package["peerDependencies"].get(name).is_some() && changes.contains_key(name)
@@ -192,6 +198,10 @@ impl Projection<'_> {
                     }
                     let old =
                         graph::snapshot_key(name, reference, graph::section(doc, "snapshots"));
+                    let inherited = relevant.as_ref().map_or_else(
+                        || inherited.clone(),
+                        |names| intersect_scope(&inherited, &names[&old]),
+                    );
                     let mut new =
                         candidate
                             .and_then(|r| r[group][name].as_str())
@@ -220,7 +230,7 @@ impl Projection<'_> {
                     let child = Input {
                         key: old,
                         witness: new,
-                        inherited: inherited.clone(),
+                        inherited,
                     };
                     let next_id = ids.len();
                     let target = *ids.entry(child.clone()).or_insert_with(|| {
@@ -346,13 +356,23 @@ impl Projection<'_> {
     }
 }
 
+fn intersect_scope(a: &Rc<BTreeSet<String>>, b: &Rc<BTreeSet<String>>) -> Rc<BTreeSet<String>> {
+    if b.is_subset(a) {
+        b.clone()
+    } else if a.is_subset(b) {
+        a.clone()
+    } else {
+        Rc::new(a.intersection(b).cloned().collect())
+    }
+}
+
 fn child_scope(
     inherited: &Rc<BTreeSet<String>>,
     original: &Value,
     package: &Value,
 ) -> Rc<BTreeSet<String>> {
     let mut scope = inherited.clone();
-    for name in identities::local_names(original, package) {
+    for name in local_names(original, package) {
         if scope.contains(name) {
             Rc::make_mut(&mut scope).remove(name);
         }
