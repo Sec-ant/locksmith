@@ -3,10 +3,12 @@ use serde_json::json;
 
 mod extensions;
 mod identity;
+mod member_resolution;
 mod overrides;
 mod patches;
 mod policy;
 mod providers;
+mod runner_selection;
 mod workspace;
 
 fn lock(a: u8, b: u8, cycle: bool) -> Lockfile {
