@@ -428,6 +428,86 @@ fn peer_only_snapshot(
     bindings.is_empty().then_some(result)
 }
 
+// Only reachable gaps may use manifest evidence. A range selected from the
+// registry can also supply a snapshot for a new dependency.
+fn required_releases<'r>(
+    registry: &'r RegistryMetadata,
+    repair: Option<&Value>,
+    context: &MergeContext<'_>,
+    rules: &manifest::Overrides<'_>,
+    metadata: &Value,
+) -> Result<BTreeMap<&'r String, bool>, LockfileError> {
+    let mut keys: BTreeMap<_, bool> = registry
+        .selected_releases()
+        .map(|key| (key, true))
+        .collect();
+    let Some(doc) = repair.filter(|_| keys.len() < registry.releases.len()) else {
+        return Ok(keys);
+    };
+    let config = context.configuration;
+    let snapshots = graph::section(doc, "snapshots");
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for (id, manifest) in context.manifests {
+        if let Some(record) = doc["importers"].get(id) {
+            let declared = manifest::declarations(manifest, rules, id)?;
+            pending.extend(
+                graph::references(
+                    record,
+                    crate::DocumentKind::Project,
+                    "importers",
+                    id,
+                    true,
+                    &mut Vec::new(),
+                )
+                .into_iter()
+                .filter(|(group, name, reference)| {
+                    !schema::DEPENDENCY_GROUPS.contains(group)
+                        || declared.get(*name).is_some_and(|(_, spec)| {
+                            let recorded = record[*group][*name]["specifier"].as_str();
+                            recorded == Some(spec.as_ref())
+                                || config.catalog_specifier(name, spec).is_some_and(|range| {
+                                    pin::retains_declared_release(
+                                        name, spec, range, reference, recorded, config,
+                                    )
+                                })
+                                || spec.starts_with("catalog:")
+                                    && accepts_pin(name, spec, reference, metadata, Some(config))
+                        })
+                }),
+            );
+        }
+    }
+    while let Some((_, name, reference)) = pending.pop() {
+        if reference.starts_with("link:") {
+            continue;
+        }
+        let key = graph::repair_snapshot_key(name, reference, snapshots);
+        if visited.contains(&key) {
+            continue;
+        }
+        let release = pin::package_key(&key);
+        let snapshot = doc["snapshots"].get(&key);
+        if (snapshot.is_none() || doc["packages"].get(release).is_none())
+            && let Some((release, _)) = registry.releases.get_key_value(release)
+        {
+            *keys.entry(release).or_default() |= snapshot.is_none();
+        }
+        if let Some(snapshot) = snapshot {
+            pending.extend(graph::references(
+                snapshot,
+                crate::DocumentKind::Project,
+                "snapshots",
+                &key,
+                false,
+                &mut Vec::new(),
+            ));
+        }
+        visited.insert(key);
+    }
+    Ok(keys)
+}
+
 pub(super) fn records(
     context: &MergeContext<'_>,
     metadata: &Value,
@@ -441,79 +521,7 @@ pub(super) fn records(
     };
     let config = context.configuration;
     let rules = manifest::Overrides::new(metadata, config);
-    let mut keys: BTreeMap<_, bool> = registry
-        .selected_releases()
-        .map(|key| (key, true))
-        .collect();
-    if let Some(doc) = repair.filter(|_| keys.len() < registry.releases.len()) {
-        // A manifest is evidence for an existing pin, never a range selection.
-        let snapshots = graph::section(doc, "snapshots");
-        let mut visited = std::collections::HashSet::new();
-        let mut pending = Vec::new();
-        for (id, manifest) in context.manifests {
-            if let Some(record) = doc["importers"].get(id) {
-                let declared = manifest::declarations(manifest, &rules, id)?;
-                pending.extend(
-                    graph::references(
-                        record,
-                        crate::DocumentKind::Project,
-                        "importers",
-                        id,
-                        true,
-                        &mut Vec::new(),
-                    )
-                    .into_iter()
-                    .filter(|(group, name, reference)| {
-                        !schema::DEPENDENCY_GROUPS.contains(group)
-                            || declared.get(*name).is_some_and(|(_, spec)| {
-                                let recorded = record[*group][*name]["specifier"].as_str();
-                                recorded == Some(spec.as_ref())
-                                    || config.catalog_specifier(name, spec).is_some_and(|range| {
-                                        pin::retains_declared_release(
-                                            name, spec, range, reference, recorded, config,
-                                        )
-                                    })
-                                    || spec.starts_with("catalog:")
-                                        && accepts_pin(
-                                            name,
-                                            spec,
-                                            reference,
-                                            metadata,
-                                            Some(config),
-                                        )
-                            })
-                    }),
-                );
-            }
-        }
-        while let Some((_, name, reference)) = pending.pop() {
-            if reference.starts_with("link:") {
-                continue;
-            }
-            let key = graph::repair_snapshot_key(name, reference, snapshots);
-            if visited.contains(&key) {
-                continue;
-            }
-            let release = pin::package_key(&key);
-            let snapshot = doc["snapshots"].get(&key);
-            if (snapshot.is_none() || doc["packages"].get(release).is_none())
-                && let Some((release, _)) = registry.releases.get_key_value(release)
-            {
-                *keys.entry(release).or_default() |= snapshot.is_none();
-            }
-            if let Some(snapshot) = snapshot {
-                pending.extend(graph::references(
-                    snapshot,
-                    crate::DocumentKind::Project,
-                    "snapshots",
-                    &key,
-                    false,
-                    &mut Vec::new(),
-                ));
-            }
-            visited.insert(key);
-        }
-    }
+    let keys = required_releases(registry, repair, context, &rules, metadata)?;
     if keys.is_empty() {
         return Ok(Value::Null);
     }
