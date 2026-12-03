@@ -8,8 +8,8 @@ use std::{
 };
 
 use crate::{
-    Result,
     git::{self, Blobs},
+    status::Result,
     workspace::{self, MAX_HOOK_BYTES},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};

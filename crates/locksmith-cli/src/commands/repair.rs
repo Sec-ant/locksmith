@@ -1,10 +1,11 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use crate::{
-    Result, git,
+    git,
     hooks::Hooks,
     policy::Policy,
     registry,
+    status::Result,
     ui::Ui,
     workspace::{self, Project},
 };
@@ -14,7 +15,7 @@ use locksmith::{
 };
 use serde::Deserialize;
 
-pub fn run(
+pub(super) fn run(
     reference: &str,
     allow_network: bool,
     no_orphans: bool,
@@ -34,7 +35,7 @@ pub fn run(
         ui,
     )?;
     hooks.prepare()?;
-    let config = super::bootstrap_configuration(
+    let config = crate::resolution::bootstrap_configuration(
         project.configuration()?,
         &project.config,
         Some(text.as_str().into()),
@@ -95,7 +96,7 @@ struct GitSource {
     pending_members: Option<Project>,
 }
 
-pub fn from_file(
+pub(super) fn from_file(
     reference: &str,
     standalone: bool,
     context_path: &Path,
@@ -123,13 +124,15 @@ pub fn from_file(
     };
     let version = RepairInput::recorded_pnpm_version(&text);
     let config = WorkspaceConfig::from_pnpm_context(&settings, root, version.clone())?;
-    let mut config =
-        super::bootstrap_configuration(config, &settings, Some(text.as_str().into()), || {
-            match &mut git_source {
-                Some(git) => git.npmrc(),
-                None => registry::working_rc(),
-            }
-        })?;
+    let mut config = crate::resolution::bootstrap_configuration(
+        config,
+        &settings,
+        Some(text.as_str().into()),
+        || match &mut git_source {
+            Some(git) => git.npmrc(),
+            None => registry::working_rc(),
+        },
+    )?;
     let explicit_parents: Vec<ParentEvidence> = file_parents
         .into_iter()
         .map(|parent| -> Result<_> {

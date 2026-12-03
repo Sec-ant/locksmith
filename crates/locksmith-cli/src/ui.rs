@@ -14,7 +14,7 @@ use locksmith::LockfileError;
 use similar::TextDiff;
 use tempfile::Builder;
 
-use crate::Result;
+use crate::status::Result;
 
 const DEFAULT_ISSUE_LIMIT: usize = 10;
 

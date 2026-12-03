@@ -12,7 +12,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{Result, git::Blobs};
+use crate::{git::Blobs, status::Result};
 
 pub(crate) use discovery::{Members, manifests, manifests_with_depth};
 

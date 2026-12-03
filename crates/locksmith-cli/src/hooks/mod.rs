@@ -23,7 +23,7 @@ use serde_json::Value;
 use sugar_path::SugarPath;
 
 use crate::{
-    Result,
+    status::Result,
     ui::Ui,
     workspace::{self, Project},
 };

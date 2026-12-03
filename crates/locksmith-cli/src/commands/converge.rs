@@ -10,9 +10,9 @@ use locksmith::{Lockfile, ManifestChange};
 use serde_json::Value;
 
 use crate::{
-    Result,
     git::{self, Blobs},
     policy::Policy,
+    status::Result,
     ui::Ui,
     workspace::{self, Members, Project},
 };
@@ -25,7 +25,7 @@ fn working_file(path: &str) -> Result<Option<String>> {
     }
 }
 
-pub fn run(
+pub(super) fn run(
     reference: &str,
     allow_network: bool,
     no_orphans: bool,
@@ -63,7 +63,7 @@ pub fn run(
     let working_text = fs::read_to_string("pnpm-lock.yaml")?;
     let mut base_config = project.configuration()?;
     workspace::apply_manager_policy(&mut base_config);
-    let config = super::bootstrap_configuration(
+    let config = crate::resolution::bootstrap_configuration(
         working.configuration()?,
         &working.config,
         Some(working_text.as_str().into()),
@@ -137,7 +137,7 @@ pub fn run(
         std::thread::scope(|scope| -> Result<_> {
             let parallel = candidate_text
                 .as_ref()
-                .is_some_and(|text| crate::parallel_parse(text.len() as u64));
+                .is_some_and(|text| crate::lock_inputs::parallel_parse(text.len() as u64));
             let baseline = scope.spawn(move || Lockfile::try_from(baseline_text));
             let manifests =
                 || workspace_manifests(&project, &working, blobs, tree, prefix, max_depth);

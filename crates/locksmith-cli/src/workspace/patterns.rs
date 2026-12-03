@@ -1,8 +1,8 @@
 //! Workspace glob variants searched by pnpm's different directory walkers.
-use crate::Result;
+use crate::status::Result;
 use glob::Pattern;
 use node_semver::Version;
-use std::{iter::Peekable, str::CharIndices};
+use std::{iter::Peekable, path::Path, str::CharIndices};
 
 const MAX_ALTERNATIVES: usize = 1024;
 
@@ -44,7 +44,7 @@ pub(super) fn expand(
     negative: bool,
     runner: Option<&Version>,
     max_parent_depth: usize,
-    root: &std::path::Path,
+    root: &Path,
 ) -> Result<Vec<String>> {
     let overflow = || format!("too many alternatives in workspace glob {pattern:?}");
     let javascript = runner.is_some_and(|v| v.major() < 12);
@@ -56,7 +56,7 @@ pub(super) fn expand(
         // tinyglobby 0.2.14 also folds literal components that retrace the
         // ascent. Brace expansion and wildcard matching happen afterwards.
         normalized = if runner.is_some_and(|v| v >= &Version::from((10, 11, 1))) {
-            super::discovery::retrace(root, &path, true)
+            retrace(root, &path, true)
         } else {
             path
         };
@@ -208,4 +208,33 @@ pub(super) fn components(pattern: &str) -> Vec<&str> {
     }
     parts.push(&pattern[start..]);
     parts
+}
+
+pub(super) fn retrace(root: &Path, path: &str, pattern: bool) -> String {
+    if !path.starts_with("../") && path != ".." {
+        return path.to_owned();
+    }
+    let mut parts = path.split('/').peekable();
+    let mut base = root;
+    while parts.next_if_eq(&"..").is_some() {
+        base = base.parent().unwrap_or(base);
+    }
+    let mut from = root
+        .strip_prefix(base)
+        .expect("workspace ancestor")
+        .components()
+        .peekable();
+    while from.peek().is_some_and(|part| {
+        parts.peek().is_some_and(|name| {
+            part.as_os_str() == *name
+                && !(pattern && name.contains(['*', '?', '[', '{', '(', '\\']))
+        })
+    }) {
+        from.next();
+        parts.next();
+    }
+    std::iter::repeat_n("..", from.count())
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join("/")
 }

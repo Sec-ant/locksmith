@@ -11,12 +11,12 @@ use locksmith::{
 };
 
 use crate::{
-    Result,
+    status::Result,
     ui::{Ui, plural},
     workspace,
 };
 
-pub fn run(
+pub(super) fn run(
     file: &Path,
     override_version: Option<node_semver::Version>,
     json: bool,

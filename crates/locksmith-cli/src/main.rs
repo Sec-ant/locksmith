@@ -1,9 +1,9 @@
 //! Command-line adapters for the in-memory locksmith library.
-use std::{env, error::Error, ffi::OsString, fmt, process::ExitCode};
+use std::{env, ffi::OsString, process::ExitCode};
 
 use args::{Cli, Command};
 use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
-use locksmith::LockfileError;
+use status::{ExitStatus, UsageError, error_status};
 use ui::{ColorChoice, Ui};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -14,40 +14,13 @@ mod args;
 mod commands;
 mod git;
 mod hooks;
+mod lock_inputs;
 mod policy;
 mod registry;
+mod resolution;
+mod status;
 mod ui;
 mod workspace;
-
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-/// Explicit CLI usage error (exit code 2).
-#[derive(Debug)]
-pub(crate) struct UsageError(pub(crate) String);
-
-impl fmt::Display for UsageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Error for UsageError {}
-
-/// Exit status for a command that has already reported its result.
-#[derive(Debug)]
-pub(crate) struct ExitStatus(pub(crate) u8);
-
-impl fmt::Display for ExitStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "exited with status {}", self.0)
-    }
-}
-
-impl Error for ExitStatus {}
-
-fn parallel_parse(bytes: u64) -> bool {
-    bytes >= 128 * 1024 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3)
-}
 
 /// Pre-scan argv for `--color <WHEN>` / `--color=<WHEN>` so clap's own help and parse
 /// diagnostics honor the requested color mode before full argument parsing succeeds.
@@ -154,22 +127,5 @@ fn main() -> ExitCode {
             ui.print_error(&*error);
             ExitCode::from(error_status(error.as_ref(), validating))
         }
-    }
-}
-
-fn error_status(error: &(dyn Error + 'static), validating: bool) -> u8 {
-    match error.downcast_ref::<LockfileError>() {
-        Some(
-            LockfileError::Conflicts(_)
-            | LockfileError::ResolutionRequired { .. }
-            | LockfileError::UnmetPeers(_),
-        ) => 1,
-        Some(
-            LockfileError::Parse(_)
-            | LockfileError::InvalidDocument(_)
-            | LockfileError::InvalidGraph(_)
-            | LockfileError::ManifestMismatch { .. },
-        ) if validating => 1,
-        _ => 2,
     }
 }

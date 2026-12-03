@@ -2,7 +2,8 @@
 //! need to be UTF-8; symlink targets and merge-tree conflict paths are raw bytes.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Blobs, Result, output_bytes};
+use super::{Blobs, output_bytes};
+use crate::status::Result;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectKind {
