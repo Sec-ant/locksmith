@@ -322,13 +322,22 @@ impl RegistrySettings {
 
     fn routes(config: &Value) -> Result<Routes> {
         let mut routes = BTreeMap::new();
+        let mut register = |scope: &str, url: &str, qualified: bool| -> Result<()> {
+            if routes
+                .insert(scope.to_owned(), (url.to_owned(), qualified))
+                .is_some()
+            {
+                return Err(format!("multiple registries configured for {scope}").into());
+            }
+            Ok(())
+        };
         if let Some(registries) = config.get("registries") {
             for (key, entry) in registries
                 .as_object()
                 .ok_or("registries must be a mapping")?
             {
                 if let Some(url) = entry.as_str() {
-                    routes.insert(key.to_owned(), (url.to_owned(), false));
+                    register(key, url, false)?;
                 } else {
                     let scopes = entry
                         .get("scopes")
@@ -337,17 +346,7 @@ impl RegistrySettings {
                     for route in scopes.into_iter().flatten() {
                         let route = route.as_str().ok_or("invalid registry scope")?;
                         let route = if route == "@" { "default" } else { route };
-                        if routes
-                            .insert(
-                                route.to_owned(),
-                                (key.to_owned(), entry.get("prefix").is_some()),
-                            )
-                            .is_some()
-                        {
-                            return Err(
-                                format!("multiple registries configured for {route}").into()
-                            );
-                        }
+                        register(route, key, entry.get("prefix").is_some())?;
                     }
                 }
             }

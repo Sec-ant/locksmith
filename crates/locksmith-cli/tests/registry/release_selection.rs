@@ -377,3 +377,52 @@ fn project_rc_exclusion_and_missing_time_settings_apply_during_lookup() {
         }
     }
 }
+
+#[test]
+fn conflicting_scope_routes_are_rejected_in_either_declaration_order() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::new());
+    let scoped = format!("{}/scoped/", registry.base);
+    let fallback = format!("{}/legacy/", registry.base);
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0", "importers":{".":{}}}),
+    );
+    for registries in [
+        json!({&scoped: {"scopes":["@org"]}, "@org": &fallback}),
+        json!({"@org": &fallback, &scoped: {"scopes":["@org"]}}),
+    ] {
+        let config = json!({"registries": registries});
+        write(
+            root,
+            "ctx",
+            &json!({
+                "target":"ours",
+                "manifests":{".":{"dependencies":{"lib":"npm:@org/lib@^1"}}},
+                "configurations":[config,config,config], "configuration":config
+            }),
+        );
+        let out = run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("multiple registries configured for @org"),
+            "{stderr}"
+        );
+    }
+    assert!(registry.finish().is_empty());
+}
