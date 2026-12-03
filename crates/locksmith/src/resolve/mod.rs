@@ -10,6 +10,8 @@ pub(crate) mod published;
 mod rebuild;
 mod rewrite;
 
+pub(crate) use preference::importer_witness;
+
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::error::missing, model::graph,
     model::manifest, model::patch, model::pin, model::schema, peer,

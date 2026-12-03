@@ -6,8 +6,7 @@ use std::{
 use serde_json::Map;
 
 use crate::{
-    LockfileError, Value, WorkspaceConfig, model::graph, model::patch, model::pin, model::schema,
-    peer, resolve,
+    LockfileError, Value, WorkspaceConfig, model::graph, model::pin, model::schema, peer, resolve,
 };
 
 type Providers = BTreeMap<String, String>;
@@ -212,28 +211,19 @@ fn select(
     let original = peers
         .original_context(side, &key, &previous[side])
         .ok_or_else(unresolved)?;
-    let alternate = super::importer_dependency(docs[other], id, name)
-        .and_then(|(_, dep)| dep["version"].as_str())
-        .map(|r| {
-            (
-                r,
-                graph::snapshot_key(name, r, graph::section(docs[other], "snapshots")),
-            )
-        })
-        .filter(|(_, k)| {
-            pin::package_key(k) == pin::package_key(&key)
-                && patch::hash_in_key(k) == patch::hash_in_key(&key)
-                && docs[side]["packages"][pin::package_key(&key)]
-                    == docs[other]["packages"][pin::package_key(k)]
-        })
-        .and_then(|(r, k)| {
-            peers
-                .original_context(other, &k, &previous[other])
-                .map(|bindings| (r, k, bindings))
-        });
+    let can_witness = names
+        .iter()
+        .any(|n| changed.contains(n.as_str()) && scope.bindings.get(n) == previous[other].get(n));
+    let alternate = if can_witness {
+        resolve::importer_witness((docs[side], &key), docs[other], id, name, |k| {
+            peers.original_context(other, k, &previous[other])
+        })?
+    } else {
+        None
+    };
     let mut desired = (*original).clone();
     for n in names.iter().filter(|n| changed.contains(n.as_str())) {
-        if let Some((_, _, bindings)) = &alternate
+        if let Some((_, bindings)) = &alternate
             && scope.bindings.get(n) == previous[other].get(n)
         {
             if let Some(value) = bindings.get(n) {
@@ -255,31 +245,33 @@ fn select(
     if desired == *original {
         return Ok(None);
     }
-    if let Some((r, _, bindings)) = &alternate
+    if let Some((k, bindings)) = &alternate
         && **bindings == desired
     {
+        let reference = pin::reference(name, k);
         return Ok(Some(Bound {
             side: other,
-            witness: (*r).into(),
-            reference: (*r).into(),
+            witness: reference.clone(),
+            reference,
         }));
     }
     // Rebinding needs a witnessed set of peers. The other lock can supply
     // that set when this edit adds or removes an optional provider.
     let (side, key, witness) = if original.keys().eq(desired.keys()) {
-        (side, key, pin.reference.as_str())
+        (side, key, pin.reference.clone())
     } else {
-        let (r, k, _) = alternate
-            .filter(|(_, _, bindings)| bindings.keys().eq(desired.keys()))
+        let (k, _) = alternate
+            .filter(|(_, bindings)| bindings.keys().eq(desired.keys()))
             .ok_or_else(unresolved)?;
-        (other, k, r)
+        let witness = pin::reference(name, &k);
+        (other, k, witness)
     };
     let rebound = peers
         .rebind(side, &key, &desired, &previous[side])
         .ok_or_else(unresolved)?;
     Ok(Some(Bound {
         side,
-        witness: witness.into(),
+        witness,
         reference: pin::reference(name, &rebound),
     }))
 }
