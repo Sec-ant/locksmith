@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
@@ -25,6 +25,7 @@ pub(super) fn from_edges(
         retain_children(baseline, current, &selected.snapshots, options, affected)?;
     baseline_peers.extend(restored);
     let protected = graph::closure_from_edges(baseline, retained, &baseline_peers)?;
+    let snapshots = [baseline, current].map(|doc| graph::section(doc, "snapshots"));
     let mut conflicts = Vec::new();
     for key in selected.snapshots.intersection(&protected.snapshots) {
         let previous = &baseline["snapshots"][key];
@@ -38,6 +39,9 @@ pub(super) fn from_edges(
             copy_optional(record, previous);
         }
         let chosen = edits.get(key).unwrap_or(installed);
+        if same_record((previous, 0), (chosen, 1), snapshots) {
+            continue;
+        }
         let release = pin::package_key(key);
         // Both paths selected the same immutable parent instance. Its earlier
         // child peer bindings remain usable when all releases are the same and
@@ -51,20 +55,36 @@ pub(super) fn from_edges(
             edits.insert(key.clone(), previous.clone());
             continue;
         }
-        protect(baseline, Some(chosen), "snapshots", key, &mut conflicts);
+        conflicts.push(shared_conflict("snapshots", key, previous, chosen));
     }
     for key in selected.packages.intersection(&protected.packages) {
         if graph::same_package(&baseline["packages"][key], &current["packages"][key]) {
             continue;
         }
-        protect(
-            baseline,
-            current["packages"].get(key),
+        conflicts.push(shared_conflict(
             "packages",
             key,
-            &mut conflicts,
-        );
+            &baseline["packages"][key],
+            &current["packages"][key],
+        ));
     }
+    // Check collisions while both source indexes are available. A generated
+    // edge can point into its original graph or at a newly selected provider.
+    let mut generated = rebound.snapshots;
+    generated.retain(|key, (source, body)| {
+        let (chosen, side) = if protected.snapshots.contains(key) {
+            (&baseline["snapshots"][key], 0)
+        } else if selected.snapshots.contains(key) {
+            (edits.get(key).unwrap_or(&current["snapshots"][key]), 1)
+        } else {
+            return true;
+        };
+        copy_optional(body, chosen);
+        if !same_record((chosen, side), (body, *source), snapshots) {
+            conflicts.push(shared_conflict("snapshots", key, chosen, body));
+        }
+        false
+    });
     let mut result = base.into_converged(donor);
     // Projection already owns this graph. Only a borrowed input needs a copy.
     let output = result
@@ -82,13 +102,8 @@ pub(super) fn from_edges(
     for (key, body) in edits {
         output["snapshots"][key] = body;
     }
-    for (key, mut body) in rebound.snapshots {
-        if protected.snapshots.contains(&key) || selected.snapshots.contains(&key) {
-            copy_optional(&mut body, &output["snapshots"][&key]);
-            protect(output, Some(&body), "snapshots", &key, &mut conflicts);
-        } else {
-            output["snapshots"][key] = body;
-        }
+    for (key, (_, body)) in generated {
+        output["snapshots"][key] = body;
     }
     graph::complete(
         output,
@@ -114,23 +129,66 @@ fn copy_optional(record: &mut Value, source: &Value) {
     }
 }
 
-fn protect(
-    base: &Value,
-    new: Option<&Value>,
-    section: &str,
-    key: &str,
-    conflicts: &mut Vec<Conflict>,
-) {
-    let old = base.get(section).and_then(|map| map.get(key));
-    if old != new {
-        conflicts.push(Conflict {
-            document: DocumentKind::Project,
-            path: vec![section.into(), key.into()],
-            kind: ConflictKind::SharedDependency,
-            base: old.cloned(),
-            ours: old.cloned(),
-            theirs: new.cloned(),
-        });
+// Keep dependency groups, names and all metadata exact. pnpm can spell an
+// edge relative to its name or as a complete snapshot ID.
+fn same_record(
+    (left, left_side): (&Value, usize),
+    (right, right_side): (&Value, usize),
+    snapshots: [Option<&Map<String, Value>>; 2],
+) -> bool {
+    let target = |side: usize, name: &str, reference: &str| {
+        let key = graph::snapshot_key(name, reference, snapshots[side]);
+        if snapshots[side].is_some_and(|map| map.contains_key(&key)) {
+            key
+        } else {
+            // A rebound provider or restored child may come from the other input.
+            graph::snapshot_key(name, reference, snapshots[1 - side])
+        }
+    };
+    let same_reference = |name: &str, a: &str, b: &str| {
+        if a.starts_with("link:") || b.starts_with("link:") {
+            return a == b;
+        }
+        if a == b
+            && (left_side == right_side
+                || !snapshots.iter().flatten().any(|map| map.contains_key(a)))
+        {
+            return true;
+        }
+        target(left_side, name, a) == target(right_side, name, b)
+    };
+    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+        return false;
+    };
+    left.len() == right.len()
+        && left.iter().all(|(field, value)| {
+            let Some(other) = right.get(field) else {
+                return false;
+            };
+            if !matches!(field.as_str(), "dependencies" | "optionalDependencies") {
+                return value == other;
+            }
+            let (Some(a), Some(b)) = (value.as_object(), other.as_object()) else {
+                return false;
+            };
+            a.len() == b.len()
+                && a.iter().all(|(name, reference)| {
+                    reference
+                        .as_str()
+                        .zip(b.get(name).and_then(Value::as_str))
+                        .is_some_and(|(a, b)| same_reference(name, a, b))
+                })
+        })
+}
+
+fn shared_conflict(section: &str, key: &str, old: &Value, new: &Value) -> Conflict {
+    Conflict {
+        document: DocumentKind::Project,
+        path: vec![section.into(), key.into()],
+        kind: ConflictKind::SharedDependency,
+        base: Some(old.clone()),
+        ours: Some(old.clone()),
+        theirs: Some(new.clone()),
     }
 }
 

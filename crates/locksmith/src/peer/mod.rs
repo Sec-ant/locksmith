@@ -109,6 +109,13 @@ impl<'a> Merger<'a> {
         self.generated
     }
 
+    pub(crate) fn into_rebound_records(self) -> impl Iterator<Item = (String, (usize, Value))> {
+        self.generated.into_iter().map(move |(key, record)| {
+            let side = self.origins[&key].side;
+            (key, (side, record))
+        })
+    }
+
     pub(crate) fn origin_key<'k>(&'k self, key: &'k str) -> &'k str {
         self.origins.get(key).map_or(key, |origin| &origin.original)
     }

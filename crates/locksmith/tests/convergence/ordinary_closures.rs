@@ -1,5 +1,5 @@
 use super::{change, parse};
-use locksmith::{Lockfile, ValidateOptions, converge};
+use locksmith::{ConflictKind, Lockfile, LockfileError, ValidateOptions, converge};
 use serde_json::{Value, json};
 
 const DIRECTORY: &str = "file:vendor/host";
@@ -40,7 +40,7 @@ fn graph(peer: &str, declaration: Option<(&str, &str)>, leaf_reference: &str) ->
     doc
 }
 
-fn install(base: Value, candidate: Value) -> Lockfile {
+fn try_install(base: Value, candidate: Value) -> Result<Lockfile, LockfileError> {
     let manifest = |doc: &Value| {
         let roots = doc["importers"]["."]["dependencies"].as_object().unwrap();
         let specs = roots
@@ -63,10 +63,13 @@ fn install(base: Value, candidate: Value) -> Lockfile {
         &candidate,
         &[change(".", &before, &after)],
         Default::default(),
-    )
-    .unwrap();
+    )?;
     result.validate(validate).unwrap();
-    result
+    Ok(result)
+}
+
+fn install(base: Value, candidate: Value) -> Lockfile {
+    try_install(base, candidate).unwrap()
 }
 
 #[test]
@@ -110,6 +113,88 @@ fn ordinary_references_in_a_witness_resolve_in_their_own_graph() {
         assert_eq!(
             doc["packages"]["leaf@1.0.0"]["resolution"]["integrity"],
             "sha512-leaf"
+        );
+    }
+}
+
+fn add_widget_alias(candidate: &mut Value, peer: &str) {
+    candidate["importers"]["."]["dependencies"]["also-widget"] = json!({
+        "specifier":"npm:widget@1.0.0","version":format!("widget@1.0.0(host@{peer})")
+    });
+}
+
+fn make_leaf_optional(snapshot: &mut Value) {
+    let leaf = snapshot["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("leaf")
+        .unwrap();
+    snapshot["optionalDependencies"]["leaf"] = leaf;
+}
+
+#[test]
+fn sharing_a_snapshot_accepts_equivalent_child_references() {
+    for (peer, declaration) in [("1.0.0", None), (DIRECTORY, Some(("compat", DIRECTORY)))] {
+        let widget = format!("widget@1.0.0(host@{peer})");
+        for (before, after) in [("1.0.0", "leaf@1.0.0"), ("leaf@1.0.0", "1.0.0")] {
+            for group in ["dependencies", "optionalDependencies"] {
+                let mut baseline = graph("1.0.0", None, before);
+                let mut candidate = graph(peer, declaration, after);
+                add_widget_alias(&mut candidate, peer);
+                if group == "optionalDependencies" {
+                    make_leaf_optional(&mut baseline["snapshots"]["widget@1.0.0(host@1.0.0)"]);
+                    make_leaf_optional(&mut candidate["snapshots"][&widget]);
+                }
+                let result = install(baseline, candidate);
+                let doc = result.project().unwrap();
+                let roots = &doc["importers"]["."]["dependencies"];
+                assert_eq!(roots["also-widget"]["version"], widget);
+                assert_eq!(roots["widget"]["version"], format!("1.0.0(host@{peer})"));
+                assert!(doc["snapshots"][&widget][group].get("leaf").is_some());
+                assert!(
+                    result
+                        .workspace_closure()
+                        .unwrap()
+                        .snapshots
+                        .contains("leaf@1.0.0")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sharing_a_rebound_snapshot_rejects_different_targets_groups_and_metadata() {
+    let widget = "widget@1.0.0(host@2.0.0)";
+    let baseline = graph("1.0.0", Some(("host", "1.0.0")), "1.0.0");
+    for variant in ["target", "group", "metadata"] {
+        let mut candidate = graph("2.0.0", Some(("host", "2.0.0")), "leaf@1.0.0");
+        add_widget_alias(&mut candidate, "2.0.0");
+        match variant {
+            "target" => {
+                candidate["packages"]["leaf@2.0.0"] =
+                    json!({"resolution":{"integrity":"sha512-new"}});
+                candidate["snapshots"]["leaf@2.0.0"] = json!({"dependencies":{"leaf":"1.0.0"}});
+                candidate["snapshots"][widget]["dependencies"]["leaf"] = "2.0.0".into();
+            }
+            "group" => {
+                make_leaf_optional(&mut candidate["snapshots"][widget]);
+            }
+            "metadata" => {
+                candidate["snapshots"][widget]["transitivePeerDependencies"] = json!(["extra"]);
+            }
+            _ => unreachable!(),
+        }
+        let error = try_install(baseline.clone(), candidate).unwrap_err();
+        let LockfileError::Conflicts(conflicts) = error else {
+            panic!("expected a shared snapshot conflict for {variant}, got {error}");
+        };
+        assert!(
+            conflicts.iter().any(|conflict| {
+                conflict.kind == ConflictKind::SharedDependency
+                    && conflict.path == ["snapshots", widget]
+            }),
+            "{variant}: {conflicts:?}"
         );
     }
 }

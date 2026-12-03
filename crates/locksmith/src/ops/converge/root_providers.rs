@@ -32,7 +32,7 @@ struct Pin {
 }
 
 pub(super) struct ReboundGraph {
-    pub(super) snapshots: BTreeMap<String, Value>,
+    pub(super) snapshots: BTreeMap<String, (usize, Value)>,
     pub(super) peer_roots: [BTreeSet<String>; 2],
 }
 
@@ -176,7 +176,7 @@ pub(super) fn bind(
         }
     }
     Ok(ReboundGraph {
-        snapshots: peers.into_generated(),
+        snapshots: peers.into_rebound_records().collect(),
         peer_roots,
     })
 }
