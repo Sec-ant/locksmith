@@ -1,11 +1,11 @@
 ---
 name: locksmith
 description: >-
-  Merges, converges, repairs, validates, and inspects pnpm 9–12 lockfiles.
+  Merges, converges, repairs, validates, and inspects an existing pnpm 9–12 lockfile.
   Use when resolving pnpm-lock.yaml merge or rebase conflicts, configuring its Git merge driver,
   reducing unrelated changes after pnpm install, repairing duplicate or missing records,
   checking a lockfile against its workspace, or tracing peer warnings and duplicate package instances.
-  For routine dependency additions, use pnpm directly.
+  Use pnpm directly to set up a workspace, migrate from npm, or add a dependency.
 ---
 
 # Locksmith
