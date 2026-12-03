@@ -1,140 +1,23 @@
 //! Resolve the final workspace against locked graphs and supplied release metadata.
 mod assembly;
-pub(crate) mod bootstrap;
 mod dedupe;
+pub(crate) mod environment_selection;
 pub(crate) mod extensions;
 mod importers;
 pub(crate) mod metadata;
 mod preference;
 pub(crate) mod published;
 mod rebuild;
-pub(crate) mod recovery;
 mod rewrite;
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::error::missing, model::graph,
     model::manifest, model::patch, model::pin, model::schema, peer,
 };
+use crate::{MergeContext, MergeTarget};
 use serde_json::{Map, json};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-
-/// A parsed lockfile or its original YAML text.
-#[derive(Clone, Copy, Debug)]
-pub enum MergeInput<'a> {
-    /// Reuse an already parsed lockfile.
-    Parsed(&'a Lockfile),
-    /// Parse the supplied YAML as part of the merge.
-    Yaml(&'a str),
-}
-
-impl<'a> MergeInput<'a> {
-    pub(crate) fn bootstrap(self) -> (Option<Cow<'a, Lockfile>>, Vec<String>) {
-        match self {
-            Self::Parsed(lock) => (Some(Cow::Borrowed(lock)), Vec::new()),
-            Self::Yaml(text) => recovery::bootstrap_lockfile(text)
-                .map(|(lock, duplicates)| (Some(Cow::Owned(lock)), duplicates))
-                .unwrap_or_default(),
-        }
-    }
-
-    /// Read the recorded runner from the bootstrap document, including recoverable YAML inputs.
-    #[must_use]
-    pub fn recorded_pnpm_version(self) -> Option<node_semver::Version> {
-        self.bootstrap()
-            .0
-            .as_deref()
-            .and_then(Lockfile::recorded_pnpm_version)
-    }
-
-    /// Return explicitly declared tarballs whose matching bootstrap release omits its URL.
-    /// Adapters need registry settings only for these packages.
-    #[must_use]
-    pub fn implicit_config_tarballs(self, declarations: &Map<String, Value>) -> Vec<&str> {
-        let (lock, _) = self.bootstrap();
-        let Some(env) = lock.as_deref().and_then(Lockfile::environment) else {
-            return Vec::new();
-        };
-        let Some(entries) = env["importers"]["."]["configDependencies"].as_object() else {
-            return Vec::new();
-        };
-        if declarations.len() != entries.len() {
-            return Vec::new();
-        }
-        declarations
-            .iter()
-            .filter_map(|(name, dep)| {
-                dep.get("tarball")?.as_str()?;
-                let (version, integrity) = dep.get("integrity")?.as_str()?.split_once('+')?;
-                let resolution = crate::model::config::locked_config_resolution(
-                    env,
-                    name,
-                    entries.get(name)?,
-                    version,
-                    integrity,
-                )?;
-                resolution.get("tarball").is_none().then_some(name.as_str())
-            })
-            .collect()
-    }
-}
-
-impl<'a> From<&'a Lockfile> for MergeInput<'a> {
-    fn from(lock: &'a Lockfile) -> Self {
-        Self::Parsed(lock)
-    }
-}
-
-impl<'a> From<&'a str> for MergeInput<'a> {
-    fn from(text: &'a str) -> Self {
-        Self::Yaml(text)
-    }
-}
-
-/// The three inputs of a contextual merge, including the bootstrap graph selected
-/// while loading the final workspace. Reuse this value when adding registry evidence.
-#[derive(Debug, Clone, Copy)]
-pub struct ContextualMerge<'a> {
-    pub(crate) inputs: [MergeInput<'a>; 3],
-    pub(crate) bootstrap: Option<usize>,
-}
-
-impl ContextualMerge<'_> {
-    /// Merge these inputs against the supplied workspace.
-    ///
-    /// # Errors
-    /// Returns the contextual errors described by [`crate::merge`].
-    pub fn merge(&self, context: &MergeContext<'_>) -> Result<Lockfile, LockfileError> {
-        match self.inputs {
-            [
-                MergeInput::Parsed(b),
-                MergeInput::Parsed(o),
-                MergeInput::Parsed(t),
-            ] => resolve([b, o, t], context, self.bootstrap),
-            inputs => recovery::resolve(inputs, context, self.bootstrap),
-        }
-    }
-
-    /// Collect independent registry requests when the inputs have already been parsed.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::merge`]. An error other than missing registry evidence
-    /// is reported on its own.
-    pub fn merge_with_requests(
-        &self,
-        context: &MergeContext<'_>,
-    ) -> Result<Lockfile, Vec<LockfileError>> {
-        match self.inputs {
-            [
-                MergeInput::Parsed(b),
-                MergeInput::Parsed(o),
-                MergeInput::Parsed(t),
-            ] => resolve_with_requests([b, o, t], context, self.bootstrap),
-            _ => self.merge(context).map_err(|error| vec![error]),
-        }
-    }
-}
 
 type PeerRequirements = BTreeMap<String, BTreeSet<String>>;
 #[derive(Clone, Copy)]
@@ -167,50 +50,7 @@ struct RepairedSnapshot {
     extended: bool,
 }
 
-/// The preferred branch when several locked candidates are equally suitable.
-///
-/// Each dependency is selected separately. This preference applies to ties
-/// throughout the merge, so a single result can contain pins from both branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MergeTarget {
-    /// Prefer the first branch over the second for equally suitable pins.
-    Ours,
-    /// Prefer the second branch over the first for equally suitable pins.
-    Theirs,
-}
-
-impl std::str::FromStr for MergeTarget {
-    type Err = LockfileError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse(value)
-    }
-}
-
 impl MergeTarget {
-    /// Canonical lowercase identifier (`"ours"` or `"theirs"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ours => "ours",
-            Self::Theirs => "theirs",
-        }
-    }
-
-    /// Parse a canonical merge target (`"ours"` or `"theirs"`).
-    ///
-    /// # Errors
-    /// Returns [`LockfileError::InvalidDocument`] for unknown names.
-    pub fn parse(target: &str) -> Result<Self, LockfileError> {
-        match target {
-            "ours" => Ok(Self::Ours),
-            "theirs" => Ok(Self::Theirs),
-            _ => Err(LockfileError::InvalidDocument(format!(
-                "unknown merge target: {target}"
-            ))),
-        }
-    }
-
     fn other_index(self) -> usize {
         match self {
             Self::Ours => Source::Theirs as usize,
@@ -224,27 +64,6 @@ impl MergeTarget {
             Self::Theirs => Source::Theirs as usize,
         }
     }
-}
-
-/// Final workspace intent. Configurations are normalized workspace data
-/// (base, ours, theirs); `configuration` is their resolved final value.
-/// Manifests contain every final workspace importer, including the root `.`.
-/// Patch contents are keyed by their workspace-relative configured paths.
-/// Callers expand workspace globs and read files; the library performs no I/O.
-#[derive(Clone, Copy, Debug)]
-pub struct MergeContext<'a> {
-    /// Branch with priority when compatible pins tie.
-    pub target: MergeTarget,
-    /// Final package manifests keyed by importer path, including `.`.
-    pub manifests: &'a BTreeMap<String, Value>,
-    /// Effective configurations for the common ancestor, first branch and second branch, in that order.
-    pub configurations: [&'a crate::WorkspaceConfig; 3],
-    /// Effective workspace configuration after merging the manifests and settings.
-    pub configuration: &'a crate::WorkspaceConfig,
-    /// Final patch contents keyed by their declared workspace-relative paths.
-    pub patches: &'a BTreeMap<String, String>,
-    /// Published release data supplied by the caller. Locked graphs take precedence.
-    pub registry: Option<&'a crate::RegistryMetadata>,
 }
 
 /// Merge using final manifests/configuration and an explicit target preference.
@@ -319,22 +138,6 @@ impl<'a> MissingRequests<'a> {
 
     fn finish(self) -> Result<(), LockfileError> {
         self.first.map_or(Ok(()), Err)
-    }
-}
-
-impl MergeContext<'_> {
-    /// Merge parsed locks and report independent registry requests from the same resolution phase together.
-    /// The caller can supply the requested registry metadata in one pass. A workspace loaded
-    /// by [`MergeTarget`] can reuse its bootstrap selection through [`crate::ContextualMerge::merge_with_requests`].
-    ///
-    /// # Errors
-    /// Returns the errors of [`crate::merge`]. A failure unrelated to missing
-    /// registry metadata is reported on its own.
-    pub fn merge_with_requests(
-        &self,
-        locks: [&Lockfile; 3],
-    ) -> Result<Lockfile, Vec<LockfileError>> {
-        resolve_with_requests(locks, self, None)
     }
 }
 
@@ -467,7 +270,7 @@ fn resolve_sources(
         metadata::check_repair_configuration(docs[2], &metadata, context.configuration)?;
     }
     let environment = match bootstrap {
-        Bootstrap::Select(selected) => Some(bootstrap::environment_source(
+        Bootstrap::Select(selected) => Some(environment_selection::environment_source(
             locks.map(Some),
             context.target,
             context.manifests.get("."),

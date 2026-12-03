@@ -1,12 +1,11 @@
 //! Read-only diagnostics and inspection for a validated project lockfile.
 mod impact;
-pub(crate) mod peers;
+mod peer_diagnostics;
+pub use peer_diagnostics::{PeerRules, inspect_peers};
 
-use crate::{
-    Disposition, Lockfile, LockfileError, PeerRules, PeerStatus, Value, model::graph, model::pin,
-};
+use crate::{Disposition, Lockfile, LockfileError, PeerStatus, Value, model::graph, model::pin};
 use node_semver::Version;
-use peers as diagnostics;
+
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -175,7 +174,7 @@ pub fn inspect(
     let mut versions = BTreeMap::<&str, BTreeSet<Version>>::new();
     let mut releases = BTreeMap::<&str, Vec<LockedRelease>>::new();
     for (id, package) in graph::section(doc, "packages").into_iter().flatten() {
-        let (name, v) = diagnostics::package_identity(id, package);
+        let (name, v) = peer_diagnostics::package_identity(id, package);
         let version = v.and_then(|s| Version::parse(s).ok());
         let text = version.as_ref().map(ToString::to_string);
         if let Some(v) = version {
@@ -199,7 +198,7 @@ pub fn inspect(
         })
         .collect();
     let mut groups = BTreeMap::<PeerRequirement, Vec<PeerBinding>>::new();
-    for record in diagnostics::scan(lock, rules, manifests) {
+    for record in peer_diagnostics::scan(lock, rules, manifests) {
         let issue = record.issue;
         let requirement = PeerRequirement {
             status: record.status,
@@ -221,7 +220,8 @@ pub fn inspect(
         .into_iter()
         .map(|(requirement, mut bindings)| {
             bindings.sort_by(|a, b| a.snapshot.cmp(&b.snapshot));
-            let range = diagnostics::PeerRange::new(&requirement.wanted, rules.version_matching);
+            let range =
+                peer_diagnostics::PeerRange::new(&requirement.wanted, rules.version_matching);
             let matching_versions_in_lock = versions
                 .get(requirement.provider.as_str())
                 .into_iter()

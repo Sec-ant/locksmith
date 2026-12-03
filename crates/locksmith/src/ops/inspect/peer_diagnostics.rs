@@ -3,8 +3,8 @@
 use crate::peer::range;
 use crate::{Lockfile, LockfileError, PeerIssue, Value, model::graph, model::pin, model::schema};
 use node_semver::Version;
-pub(crate) use range::PeerRange;
-pub use range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
+pub(super) use range::PeerRange;
+use range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
 use std::collections::BTreeMap;
 
 /// Version matching and workspace exceptions used to evaluate peer requirements.
@@ -70,17 +70,17 @@ pub fn inspect_peers(
     issues
 }
 
-pub(crate) struct Record {
-    pub issue: PeerIssue,
-    pub status: PeerStatus,
-    pub reason: Option<UnknownReason>,
-    pub disposition: Disposition,
-    pub provider: String,
-    pub version: Option<String>,
-    pub exception: Option<String>,
+pub(super) struct Record {
+    pub(super) issue: PeerIssue,
+    pub(super) status: PeerStatus,
+    pub(super) reason: Option<UnknownReason>,
+    pub(super) disposition: Disposition,
+    pub(super) provider: String,
+    pub(super) version: Option<String>,
+    pub(super) exception: Option<String>,
 }
 
-pub(crate) fn package_identity<'a>(key: &'a str, record: &'a Value) -> (&'a str, Option<&'a str>) {
+pub(super) fn package_identity<'a>(key: &'a str, record: &'a Value) -> (&'a str, Option<&'a str>) {
     let (name, locator) = pin::selector(key);
     (
         record["name"].as_str().unwrap_or(name),
@@ -88,7 +88,7 @@ pub(crate) fn package_identity<'a>(key: &'a str, record: &'a Value) -> (&'a str,
     )
 }
 
-pub(crate) fn scan(
+pub(super) fn scan(
     lock: &Lockfile,
     rules: &PeerRules,
     manifests: Option<&BTreeMap<String, Value>>,

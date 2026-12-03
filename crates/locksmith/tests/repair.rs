@@ -1981,3 +1981,40 @@ fn an_unusable_parent_does_not_change_the_requested_transitive_release() {
         parent.project()
     );
 }
+
+#[test]
+fn repair_no_orphans_emptying_block_sections_with_flow_entries_succeeds() {
+    let orphan_yaml = "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n  orphan@1.0.0: {resolution: {integrity: sha512-orphan}}\nsnapshots:\n  orphan@1.0.0: {}\n";
+    let mut manifests = BTreeMap::new();
+    manifests.insert(".".into(), json!({}));
+    let config = WorkspaceConfig::default();
+    let patches = BTreeMap::new();
+    let repaired = locksmith::repair(
+        orphan_yaml,
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let canonical = repaired
+        .to_yaml(locksmith::FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let parsed = Lockfile::parse(&canonical).unwrap();
+    parsed
+        .validate(locksmith::ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(parsed.project().unwrap()["packages"], json!({}));
+    assert_eq!(parsed.project().unwrap()["snapshots"], json!({}));
+}

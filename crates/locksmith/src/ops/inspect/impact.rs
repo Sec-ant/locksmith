@@ -15,11 +15,11 @@ pub(super) struct Impact<'a> {
     roots: Vec<NodeIndex>,
     direct: Vec<Vec<NodeIndex>>,
     snapshots: IndexMap<&'a str, NodeIndex>,
-    pub external_links: BTreeSet<ExternalLink>,
+    pub(super) external_links: BTreeSet<ExternalLink>,
 }
 
 impl<'a> Impact<'a> {
-    pub fn build(doc: &'a Value) -> Result<Self, LockfileError> {
+    pub(super) fn build(doc: &'a Value) -> Result<Self, LockfileError> {
         #[cfg(feature = "bench-profile")]
         let _span = crate::profile::span("inspect_graph");
         let mut graph = DiGraph::new();
@@ -107,7 +107,7 @@ impl<'a> Impact<'a> {
         })
     }
 
-    pub fn attribute(&self, groups: &mut [PeerGroup]) -> usize {
+    pub(super) fn attribute(&self, groups: &mut [PeerGroup]) -> usize {
         // One multi-source BFS supplies a shortest witness for every reachable
         // snapshot. Stable node and edge order also breaks equal-length ties.
         let mut previous = vec![None; self.graph.node_count()];

@@ -12,4 +12,5 @@ pub(crate) mod schema;
 pub(crate) mod config;
 pub(crate) mod graph;
 pub(crate) mod manifest;
+pub(super) mod merge_context;
 pub(crate) mod workspace_links;

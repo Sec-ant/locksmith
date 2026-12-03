@@ -1,7 +1,7 @@
 //! Repair an existing lock without preferring an earlier branch's legal pins.
 mod evidence;
-mod importers;
-mod peers;
+mod importer_pins;
+mod peer_dependents;
 
 use evidence::Evidence;
 
@@ -11,11 +11,8 @@ use std::{
 };
 
 use crate::{
-    DocumentKind, Lockfile, LockfileError, RegistryMetadata, Value, WorkspaceConfig,
-    model::error::missing,
-    model::graph,
-    model::pin,
-    resolve::{self, MergeContext},
+    DocumentKind, Lockfile, LockfileError, MergeContext, RegistryMetadata, Value, WorkspaceConfig,
+    model::error::missing, model::graph, model::pin, resolve,
 };
 
 /// Final workspace inputs and optional evidence for missing records.
@@ -109,7 +106,7 @@ impl RepairInput {
     /// project document needs repair.
     #[must_use]
     pub fn recorded_pnpm_version(text: &str) -> Option<node_semver::Version> {
-        crate::resolve::recovery::bootstrap_lockfile(text)?
+        Lockfile::bootstrap_document(text)?
             .0
             .recorded_pnpm_version()
     }
@@ -298,8 +295,8 @@ impl RepairInput {
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
         )?;
         resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
-        let mut tarball_pins = importers::TarballPins::new();
-        let mut result = importers::repair(
+        let mut tarball_pins = importer_pins::TarballPins::new();
+        let mut result = importer_pins::repair(
             doc,
             &metadata,
             &evidence,
@@ -335,7 +332,7 @@ impl RepairInput {
             if matches!(result, Cow::Borrowed(_)) {
                 break;
             }
-            let edits = peers::affected(&result, &evidence)?;
+            let edits = peer_dependents::affected(&result, &evidence)?;
             if edits.is_empty() {
                 break;
             }
@@ -349,7 +346,7 @@ impl RepairInput {
                 ));
             }
         }
-        importers::check_tarballs(&mut result, context, tarball_pins)?;
+        importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
         if context.no_orphans {
             let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
             let has_project_orphans = graph::section(&result, "snapshots")

@@ -1,11 +1,75 @@
+//! Merge branch graphs against a common ancestor and optional workspace settings.
+mod alternatives;
+mod workspace_selection;
+
 use std::{borrow::Cow, collections::BTreeSet};
 
 use serde_json::{Map, json};
 
 use crate::{
-    Conflict, ConflictKind, ContextualMerge, DocumentKind, Lockfile, LockfileError, MergeInput,
-    Value, model::graph, model::schema,
+    Conflict, ConflictKind, DocumentKind, Lockfile, LockfileError, MergeContext, MergeInput, Value,
+    model::graph, model::schema,
 };
+
+/// The three inputs of a contextual merge, including the bootstrap graph selected
+/// while loading the final workspace. Reuse this value when adding registry evidence.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextualMerge<'a> {
+    inputs: [MergeInput<'a>; 3],
+    bootstrap: Option<usize>,
+}
+
+impl ContextualMerge<'_> {
+    /// Merge these inputs against the supplied workspace.
+    ///
+    /// # Errors
+    /// Returns the contextual errors described by [`crate::merge`].
+    pub fn merge(&self, context: &MergeContext<'_>) -> Result<Lockfile, LockfileError> {
+        match self.inputs {
+            [
+                MergeInput::Parsed(b),
+                MergeInput::Parsed(o),
+                MergeInput::Parsed(t),
+            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap),
+            inputs => alternatives::resolve(inputs, context, self.bootstrap),
+        }
+    }
+
+    /// Collect independent registry requests when the inputs have already been parsed.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::merge`]. An error other than missing registry evidence
+    /// is reported on its own.
+    pub fn merge_with_requests(
+        &self,
+        context: &MergeContext<'_>,
+    ) -> Result<Lockfile, Vec<LockfileError>> {
+        match self.inputs {
+            [
+                MergeInput::Parsed(b),
+                MergeInput::Parsed(o),
+                MergeInput::Parsed(t),
+            ] => crate::resolve::resolve_with_requests([b, o, t], context, self.bootstrap),
+            _ => self.merge(context).map_err(|error| vec![error]),
+        }
+    }
+}
+
+impl MergeContext<'_> {
+    /// Merge parsed locks and report independent registry requests from the same resolution phase together.
+    /// The caller can supply the requested registry metadata in one pass. A workspace loaded
+    /// by [`crate::MergeTarget`] can reuse its bootstrap selection through [`crate::ContextualMerge::merge_with_requests`].
+    ///
+    /// # Errors
+    /// Returns the errors of [`crate::merge`]. A failure unrelated to missing
+    /// registry metadata is reported on its own.
+    pub fn merge_with_requests(
+        &self,
+        locks: [&Lockfile; 3],
+    ) -> Result<Lockfile, Vec<LockfileError>> {
+        crate::resolve::resolve_with_requests(locks, self, None)
+    }
+}
 
 /// Merge two branches using their common ancestor. With context, resolve pins and
 /// peers against the final manifests and workspace settings. Without context,

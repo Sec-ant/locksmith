@@ -2,7 +2,7 @@
 //! graphs would give one instance incompatible contents.
 use std::collections::{BTreeSet, HashSet};
 
-use super::{ChangeSet, ManifestChange, assembly};
+use super::{ChangeSet, ManifestChange, retained_graph};
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, WorkspaceConfig, model::catalog, model::config,
     model::graph, model::manifest, model::patch, model::pin, model::schema, peer, resolve,
@@ -139,7 +139,7 @@ fn restorations<'a>(
                     let ordinary = locks
                         .into_iter()
                         .zip(&targets)
-                        .all(|(d, k)| assembly::ordinary(d, k));
+                        .all(|(d, k)| retained_graph::ordinary(d, k));
                     if !ordinary {
                         if !root || pkg != pin::package_key(&targets[1]) {
                             continue;
@@ -178,7 +178,7 @@ fn restorations<'a>(
                         if absent {
                             plan.missing.insert(old_key.clone());
                         }
-                    } else if !assembly::ordinary(donor, old_key) {
+                    } else if !retained_graph::ordinary(donor, old_key) {
                         continue;
                     }
                     plan.edges

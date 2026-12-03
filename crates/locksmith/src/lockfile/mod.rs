@@ -1,3 +1,10 @@
+//! Parsed lockfile documents, preservation of source text and validation.
+mod input;
+pub use input::MergeInput;
+
+/// Maximum number of candidate graphs examined for duplicate snapshots in a merge.
+pub(crate) const MAX_COMBINATIONS: usize = 16;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -630,7 +637,7 @@ impl Lockfile {
         })
     }
 
-    pub(crate) fn first_document_slice(text: &str) -> Option<&str> {
+    fn first_document_slice(text: &str) -> Option<&str> {
         let text = text.trim_start_matches('\u{feff}');
         let ranges = crate::yaml::source::document_ranges(text);
         ranges.first().map(|range| &text[range.clone()])
@@ -784,42 +791,5 @@ snapshots:
             lock.edit_project(&after),
             Err(LockfileError::InvalidDocument(_))
         ));
-    }
-
-    #[test]
-    fn repair_no_orphans_emptying_block_sections_with_flow_entries_succeeds() {
-        let orphan_yaml = "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n  orphan@1.0.0: {resolution: {integrity: sha512-orphan}}\nsnapshots:\n  orphan@1.0.0: {}\n";
-        let mut manifests = BTreeMap::new();
-        manifests.insert(".".into(), json!({}));
-        let config = WorkspaceConfig::default();
-        let patches = BTreeMap::new();
-        let repaired = crate::repair(
-            orphan_yaml,
-            &crate::RepairContext {
-                manifests: &manifests,
-                configuration: &config,
-                patches: &patches,
-                parents: &[],
-                registry: None,
-                no_orphans: true,
-            },
-        )
-        .unwrap();
-        let canonical = repaired
-            .to_yaml(FormatOptions {
-                canonical: true,
-                ..Default::default()
-            })
-            .unwrap();
-        let parsed = Lockfile::parse(&canonical).unwrap();
-        parsed
-            .validate(ValidateOptions {
-                no_orphans: true,
-                canonical: true,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(parsed.project().unwrap()["packages"], json!({}));
-        assert_eq!(parsed.project().unwrap()["snapshots"], json!({}));
     }
 }
