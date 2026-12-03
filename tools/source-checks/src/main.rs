@@ -1,6 +1,7 @@
 //! Check dependency direction in the production crates and the Rust/Node packaging contract.
 mod contracts;
 mod layers;
+mod prefixes;
 mod references;
 mod workspace;
 
@@ -28,7 +29,8 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn check_layers(root: &Path) -> bool {
     let mut modules = Vec::new();
     let mut symbols = Symbols::default();
-    let workspace_ok = workspace::check_dependencies(root, &mut symbols);
+    let workspace = workspace::Metadata::load(root);
+    let workspace_ok = workspace.check_dependencies(&mut symbols);
     let crates = root.join("crates");
     for entry in fs::read_dir(&crates).unwrap() {
         let path = entry.unwrap().path();
@@ -84,7 +86,16 @@ fn check_layers(root: &Path) -> bool {
         }
     }
 
-    symbols.resolve_methods();
+    let cuts: BTreeSet<_> = symbols
+        .resolve_methods()
+        .into_iter()
+        .filter_map(|(ty, implementation)| {
+            let (package, name) = layer(&implementation);
+            let (_, defining) = layer(&ty);
+            (package == Package::Core && package.level(name) > package.level(defining))
+                .then(|| name.to_owned())
+        })
+        .collect();
     let mut edges = BTreeMap::<_, BTreeSet<_>>::new();
     let mut violations = BTreeSet::new();
     for (file, module, ast) in &modules {
@@ -139,7 +150,11 @@ fn check_layers(root: &Path) -> bool {
         modules.len(),
         violations.len()
     );
-    workspace_ok && violations.is_empty()
+    let core = modules
+        .iter()
+        .find(|(_, module, _)| module.as_slice() == ["locksmith"])
+        .unwrap();
+    workspace_ok && violations.is_empty() && prefixes::check(&workspace, &core.2, &cuts)
 }
 
 fn main() -> ExitCode {

@@ -56,7 +56,7 @@ impl Symbols {
     }
 }
 
-fn imports(tree: &UseTree, prefix: &mut Path, visit: &mut impl FnMut(&[String], &str)) {
+pub(super) fn imports(tree: &UseTree, prefix: &mut Path, visit: &mut impl FnMut(&[String], &str)) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(path.ident.to_string());
@@ -202,13 +202,20 @@ impl Symbols {
 
     /// An inherent method may be implemented above its type's defining module.
     /// Resolve the impl's self type after imports from every module are indexed.
-    pub(super) fn resolve_methods(&mut self) {
+    pub(super) fn resolve_methods(&mut self) -> BTreeSet<(Path, Path)> {
+        let mut extensions = BTreeSet::new();
         for (module, ty, name) in std::mem::take(&mut self.inherent_methods) {
             if let Some(mut path) = self.expand(ty) {
+                if let Some(owner) = self.definitions.get(&path)
+                    && owner.get(1) != module.get(1)
+                {
+                    extensions.insert((owner.clone(), module.clone()));
+                }
                 path.push(name);
                 self.definitions.insert(path, module);
             }
         }
+        extensions
     }
 
     fn expand(&self, mut path: Path) -> Option<Path> {
