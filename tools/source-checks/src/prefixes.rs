@@ -8,7 +8,7 @@ use syn::Item;
 
 use crate::{
     layers::Package,
-    references::{Symbols, imports},
+    references::{Symbols, imports, test_only},
     workspace::Metadata,
 };
 
@@ -42,7 +42,9 @@ fn crate_root(lib: &syn::File, src: &Path, cut: &str) -> String {
     let scope = vec![Package::Core.directory().to_owned()];
     let mut names = Symbols::default();
     for item in &lib.items {
-        if let Item::Use(item) = item {
+        if let Item::Use(item) = item
+            && !test_only(&item.attrs)
+        {
             imports(&item.tree, &mut vec![], &mut |path, alias| {
                 names.add_named_import(&scope, path, alias)
             });
@@ -125,6 +127,15 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn compile(dir: &Path, source: &str) -> std::process::Output {
+        fs::write(dir.join("probe.rs"), source).unwrap();
+        Command::new("rustc")
+            .current_dir(dir)
+            .args(["--edition=2024", "--emit=metadata", "probe.rs"])
+            .output()
+            .unwrap()
+    }
+
     #[test]
     fn a_probe_preserves_root_aliases_and_lower_module_globs() {
         let fixture = tempfile::tempdir().unwrap();
@@ -138,17 +149,50 @@ mod tests {
             "pub struct Lower; fn lower(_: crate::root::Lower) {}",
         )
         .unwrap();
-        fs::write(dir.join("probe.rs"), crate_root(&lib, dir, "ops")).unwrap();
-        let result = Command::new("rustc")
-            .current_dir(dir)
-            .args(["--edition=2024", "--emit=metadata", "probe.rs"])
-            .output()
-            .unwrap();
+        let result = compile(dir, &crate_root(&lib, dir, "ops"));
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[test]
+    fn a_test_only_alias_does_not_replace_the_production_binding() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        fs::write(
+            dir.join("model.rs"),
+            "pub struct Shared; fn consumer(_: crate::Shared) {}",
+        )
+        .unwrap();
+        fs::write(dir.join("ops.rs"), "pub struct Shared;").unwrap();
+
+        for (production, tests, test_cfg) in [
+            ("model", "ops", "test"),
+            ("ops", "model", "all(test, any(unix, windows))"),
+        ] {
+            let root = format!(
+                "mod model; mod ops;
+                 #[cfg(not(test))] use {production} as selected;
+                 #[cfg({test_cfg})] use {tests} as selected;
+                 use selected::Shared;"
+            );
+            assert!(
+                compile(dir, &format!("{root} fn main() {{}}"))
+                    .status
+                    .success()
+            );
+            let lib = syn::parse_file(&root).unwrap();
+            let result = compile(dir, &crate_root(&lib, dir, "ops"));
+            let errors = String::from_utf8_lossy(&result.stderr);
+            if production == "model" {
+                assert!(result.status.success(), "{errors}");
+            } else {
+                assert!(!result.status.success());
+                assert!(errors.contains("crate::Shared"), "{errors}");
+            }
+        }
     }
 
     #[test]
@@ -162,21 +206,14 @@ mod tests {
             "impl crate::model::Config { pub fn verify(&self) {} }",
         )
         .unwrap();
-        let compile = |cut| {
-            fs::write(dir.join("probe.rs"), crate_root(&lib, dir, cut)).unwrap();
-            Command::new("rustc")
-                .current_dir(dir)
-                .args(["--edition=2024", "--emit=metadata", "probe.rs"])
-                .output()
-                .unwrap()
-        };
+        let probe = |cut| compile(dir, &crate_root(&lib, dir, cut));
 
         fs::write(
             dir.join("model.rs"),
             format!("{model} fn call(x: Unrelated) {{ x.verify() }}"),
         )
         .unwrap();
-        assert!(compile("resolve").status.success());
+        assert!(probe("resolve").status.success());
 
         fs::write(
             dir.join("model.rs"),
@@ -184,10 +221,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            compile("ops").status.success(),
+            probe("ops").status.success(),
             "method is available in the full program"
         );
-        let cut = compile("resolve");
+        let cut = probe("resolve");
         assert!(!cut.status.success());
         assert!(String::from_utf8_lossy(&cut.stderr).contains("E0599"));
     }

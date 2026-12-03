@@ -108,7 +108,7 @@ fn requires_tests(meta: &Meta) -> bool {
     }
 }
 
-fn test_only(attrs: &[syn::Attribute]) -> bool {
+pub(super) fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg") && requires_tests(&attr.parse_args::<Meta>().unwrap())
     })
