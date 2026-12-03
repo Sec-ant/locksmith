@@ -36,6 +36,24 @@ fn merge_inputs(
     theirs: &Value,
     target: MergeTarget,
 ) -> Result<Lockfile, LockfileError> {
+    merge_for_manifest(
+        base,
+        ours,
+        theirs,
+        target,
+        json!({"dependencies":{
+            "compat":"file:vendor/host-2.0.0","widget":"1.0.0"
+        }}),
+    )
+}
+
+fn merge_for_manifest(
+    base: &Value,
+    ours: &Value,
+    theirs: &Value,
+    target: MergeTarget,
+    manifest: Value,
+) -> Result<Lockfile, LockfileError> {
     let parse = |doc: &Value| {
         let lock = Lockfile::parse(&doc.to_string()).unwrap();
         lock.validate(ValidateOptions {
@@ -45,12 +63,7 @@ fn merge_inputs(
         .unwrap();
         lock
     };
-    let manifests = BTreeMap::from([(
-        ".".into(),
-        json!({"dependencies":{
-            "compat":"file:vendor/host-2.0.0","widget":"1.0.0"
-        }}),
-    )]);
+    let manifests = BTreeMap::from([(".".into(), manifest)]);
     let config = cfg(&json!({"autoInstallPeers":false}));
     merge(
         &parse(base),
@@ -193,4 +206,75 @@ fn conflicting_alias_evidence_in_separate_inputs_requires_resolution() {
             Err(LockfileError::ResolutionRequired { path, .. }) if path == ["importers", ".", "widget"]
         ));
     }
+}
+
+#[test]
+fn retrying_with_a_new_transitive_peer_cannot_discard_conflicting_alias_evidence() {
+    let mut retained = importer_with_registry_peer("1.0.0", "1.0.0", "1.0.0");
+    let empty = importer_with_registry_peer("2.0.0", "2.0.0", "2.0.0");
+    let mut first = empty.clone();
+    add_widget_alias(&mut first, "old-widget", "3.0.0");
+    let mut second = empty.clone();
+    add_widget_alias(&mut second, "legacy-widget", "4.0.0");
+
+    // The same ordinary child has an optional peer present in just one source.
+    let with_helper = "widget@1.0.0(helper@1.0.0)(host@4.0.0)";
+    let mut body = second["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("widget@1.0.0(host@4.0.0)")
+        .unwrap();
+    body["transitivePeerDependencies"] = json!(["helper"]);
+    second["snapshots"][with_helper] = body;
+    second["importers"]["."]["devDependencies"]["legacy-widget"]["version"] = json!(with_helper);
+    for (input, key, child) in [
+        (&mut retained, "widget@1.0.0(host@1.0.0)", "1.0.0"),
+        (&mut first, "widget@1.0.0(host@3.0.0)", "1.0.0"),
+        (&mut second, with_helper, "1.0.0(helper@1.0.0)"),
+    ] {
+        input["snapshots"][key]["dependencies"]["child"] = json!(child);
+        input["packages"]["child@1.0.0"] = json!({
+            "resolution":{"integrity":"sha512-child"}, "peerDependencies":{"helper":"*"},
+            "peerDependenciesMeta":{"helper":{"optional":true}}
+        });
+        input["snapshots"][format!("child@{child}")] = if child == "1.0.0" {
+            json!({})
+        } else {
+            json!({"dependencies":{"helper":"1.0.0"}})
+        };
+    }
+    let mut empty_with_helper = empty.clone();
+    for input in [&mut empty_with_helper, &mut second] {
+        input["importers"]["."]["dependencies"]["helper"] =
+            json!({"specifier":"1.0.0","version":"1.0.0"});
+        input["packages"]["helper@1.0.0"] = json!({"resolution":{"integrity":"sha512-helper"}});
+        input["snapshots"]["helper@1.0.0"] = json!({});
+    }
+    let merge = |base, other| {
+        merge_for_manifest(
+            base,
+            other,
+            &retained,
+            MergeTarget::Theirs,
+            json!({"dependencies":{"compat":"file:vendor/host-2.0.0","widget":"1.0.0","helper":"1.0.0"}}),
+        )
+    };
+    for (base, other, expected) in [
+        (&first, &empty_with_helper, "1.0.0(host@3.0.0)"),
+        (&empty, &second, "1.0.0(helper@1.0.0)(host@4.0.0)"),
+    ] {
+        let lock = merge(base, other).unwrap();
+        assert_eq!(
+            lock.project().unwrap()["importers"]["."]["dependencies"]["widget"]["version"],
+            expected
+        );
+    }
+    let outcomes = [(&first, &second), (&second, &first)].map(|(base, other)| {
+        merge(base, other).map(|lock| {
+            lock.project().unwrap()["importers"]["."]["dependencies"]["widget"]["version"].clone()
+        })
+    });
+    assert!(outcomes.iter().all(|result| matches!(
+        result, Err(LockfileError::ResolutionRequired { path, .. }) if path == &["importers", ".", "widget"]
+    )), "{outcomes:?}");
 }

@@ -210,6 +210,19 @@ enum Bootstrap<'a> {
     ProjectOnly([&'a Value; 3]),
 }
 
+// An alternate input can supply missing evidence. Once providers have settled,
+// changing the consumer cannot resolve contradictory evidence for that consumer.
+enum AttemptError {
+    MayRetry(LockfileError),
+    ConflictingAliases(preference::ConflictingAliases),
+}
+
+impl From<LockfileError> for AttemptError {
+    fn from(error: LockfileError) -> Self {
+        Self::MayRetry(error)
+    }
+}
+
 fn resolve_sources(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
@@ -416,8 +429,13 @@ fn resolve_sources(
             errors.clear();
         }
         match attempt(&preferences, additional.as_deref_mut()) {
-            Err(error) if preferences.extend(&error, branches, context) => continue,
-            result => return result,
+            Ok(lock) => return Ok(lock),
+            Err(AttemptError::ConflictingAliases(error)) => return Err(error.into()),
+            Err(AttemptError::MayRetry(error)) => {
+                if !preferences.extend(&error, branches, context) {
+                    return Err(error);
+                }
+            }
         }
     }
 }

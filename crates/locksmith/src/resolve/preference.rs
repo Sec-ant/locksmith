@@ -19,6 +19,21 @@ pub(super) fn dependency<'a>(doc: &'a Value, id: &str, name: &str) -> Option<&'a
         .find_map(|g| importer.get(*g)?.get(name)?.get("version")?.as_str())
 }
 
+/// Two otherwise eligible aliases identify different instances of the same consumer.
+pub(crate) struct ConflictingAliases {
+    importer: String,
+    name: String,
+}
+
+impl From<ConflictingAliases> for LockfileError {
+    fn from(conflict: ConflictingAliases) -> Self {
+        missing(
+            &["importers", &conflict.importer, &conflict.name],
+            "importer aliases witness different peer bindings",
+        )
+    }
+}
+
 /// Search a declaration in source priority order. Other names may witness its
 /// binding only when all eligible inputs lack a direct match and their aliases agree.
 pub(crate) fn importer_witness<T, const N: usize>(
@@ -27,7 +42,7 @@ pub(crate) fn importer_witness<T, const N: usize>(
     id: &str,
     name: &str,
     mut evidence: impl FnMut(usize, &str) -> Option<T>,
-) -> Result<Option<(String, T)>, LockfileError> {
+) -> Result<Option<(String, T)>, ConflictingAliases> {
     let locator = pin::package_key(key);
     let patch = patch::hash_in_key(key);
     let mut candidate = |side, other: &Value, declaration: &str, reference: &str| {
@@ -84,10 +99,10 @@ pub(crate) fn importer_witness<T, const N: usize>(
                         .as_ref()
                         .is_some_and(|(previous, _)| previous != &found.0)
                     {
-                        return Err(missing(
-                            &["importers", id, name],
-                            "importer aliases witness different peer bindings",
-                        ));
+                        return Err(ConflictingAliases {
+                            importer: id.to_owned(),
+                            name: name.to_owned(),
+                        });
                     }
                     witness.get_or_insert(found);
                 }

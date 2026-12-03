@@ -1,6 +1,6 @@
 //! Select workspace pins, then bind each importer to its final peer providers.
 mod pin_selection;
-use super::{GraphSources, MergeContext, peer_names};
+use super::{AttemptError, GraphSources, MergeContext, peer_names, preference::ConflictingAliases};
 use crate::{
     LockfileError, Value, model::graph, model::manifest, model::patch, model::pin, model::schema,
     model::workspace_links::WorkspaceLinks, peer,
@@ -32,7 +32,7 @@ pub(super) fn select(
     peers: &mut peer::Merger<'_>,
     preferences: &super::preference::Preferences,
     additional: Option<&mut Vec<LockfileError>>,
-) -> Result<SelectedImporters, LockfileError> {
+) -> Result<SelectedImporters, AttemptError> {
     let mut importers = Map::new();
     let selector = PinSelector {
         context,
@@ -316,7 +316,7 @@ impl<'graph> PinSelector<'_, 'graph> {
         previous_scopes: &[Providers; 4],
         preferences: &super::preference::Preferences,
         peers: &mut peer::Merger<'_>,
-    ) -> Result<BTreeMap<&'roots str, String>, LockfileError> {
+    ) -> Result<BTreeMap<&'roots str, String>, AttemptError> {
         let Self {
             sources, output, ..
         } = self;
@@ -387,14 +387,16 @@ impl<'graph> PinSelector<'_, 'graph> {
                 if !needs_rebinding && (!pin.borrowed || names.is_empty()) {
                     continue;
                 }
-                let existing = self.importer_witness(
-                    id,
-                    name,
-                    pin,
-                    &names,
-                    &previous_bindings,
-                    &provider_bindings,
-                );
+                let existing = self
+                    .importer_witness(
+                        id,
+                        name,
+                        pin,
+                        &names,
+                        &previous_bindings,
+                        &provider_bindings,
+                    )
+                    .map_err(AttemptError::ConflictingAliases);
                 if !needs_rebinding && matches!(existing, Ok(None)) {
                     continue;
                 }
@@ -422,12 +424,23 @@ impl<'graph> PinSelector<'_, 'graph> {
                                 &["importers", id, name],
                                 "peer bindings cannot be rebuilt from the supplied graphs",
                             )
+                            .into()
                         })
                 });
                 let (resolved_side, rebound) = match rebound {
                     Ok(binding) => binding,
                     Err(error) => {
-                        unresolved.get_or_insert(error);
+                        if unresolved.is_none()
+                            || matches!(
+                                (&unresolved, &error),
+                                (
+                                    Some(AttemptError::MayRetry(_)),
+                                    AttemptError::ConflictingAliases(_)
+                                )
+                            )
+                        {
+                            unresolved = Some(error);
+                        }
                         // Another root may still change the scope on the next pass.
                         if let Some(previous) = current.get(name.as_str()) {
                             next.insert(name.as_str(), previous.clone());
@@ -468,7 +481,8 @@ impl<'graph> PinSelector<'_, 'graph> {
                 return Err(missing(
                     &["importers", id, name],
                     "peer identities do not reach a stable context",
-                ));
+                )
+                .into());
             }
             remaining -= 1;
             current = next;
@@ -483,7 +497,7 @@ impl<'graph> PinSelector<'_, 'graph> {
         names: &BTreeSet<String>,
         previous_bindings: &[Cow<'_, Providers>; 4],
         provider_bindings: &Providers,
-    ) -> Result<Option<(usize, String)>, LockfileError> {
+    ) -> Result<Option<(usize, String)>, ConflictingAliases> {
         let docs = self.sources.documents();
         // A locked importer can establish even an opaque binding when every
         // peer it used has the same provider in the selected scope.
