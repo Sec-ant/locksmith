@@ -15,14 +15,16 @@ pub(super) fn from_edges(
     [retained, adopted]: [&Value; 2],
     options: crate::ConvergeOptions<'_>,
     affected: [&BTreeSet<String>; 2],
-    generated: BTreeMap<String, Value>,
+    rebound: super::root_providers::ReboundGraph,
 ) -> Result<Lockfile, LockfileError> {
     let baseline = base.project().expect("converge checked project document");
     let current = donor.project().expect("converge checked project document");
-    let selected = graph::closure_from_importers(current, adopted)?;
+    let [mut baseline_peers, candidate_peers] = rebound.peer_roots;
+    let selected = graph::closure_from_edges(current, adopted, &candidate_peers)?;
     let (mut edits, restored) =
         retain_children(baseline, current, &selected.snapshots, options, affected)?;
-    let protected = graph::closure_from_edges(baseline, retained, &restored)?;
+    baseline_peers.extend(restored);
+    let protected = graph::closure_from_edges(baseline, retained, &baseline_peers)?;
     let mut conflicts = Vec::new();
     for key in selected.snapshots.intersection(&protected.snapshots) {
         let previous = &baseline["snapshots"][key];
@@ -80,7 +82,7 @@ pub(super) fn from_edges(
     for (key, body) in edits {
         output["snapshots"][key] = body;
     }
-    for (key, mut body) in generated {
+    for (key, mut body) in rebound.snapshots {
         if protected.snapshots.contains(&key) || selected.snapshots.contains(&key) {
             copy_optional(&mut body, &output["snapshots"][&key]);
             protect(output, Some(&body), "snapshots", &key, &mut conflicts);

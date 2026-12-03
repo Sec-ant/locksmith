@@ -250,13 +250,6 @@ pub(crate) fn closure(
 
 /// Traverse references from a caller-selected set of importer edges while
 /// borrowing the package graph. Used to combine baseline and candidate edges.
-pub(crate) fn closure_from_importers(
-    document: &Value,
-    importers: &Value,
-) -> Result<DependencyClosure, LockfileError> {
-    closure_from_edges(document, importers, &BTreeSet::new())
-}
-
 pub(crate) fn closure_from_edges(
     document: &Value,
     importers: &Value,
