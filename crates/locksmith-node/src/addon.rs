@@ -161,6 +161,7 @@ pub fn merge(
     let inputs = [base, ours, theirs].map(Input::from);
     job(move || {
         let format: Format = decode(options.unwrap_or_else(|| json!({})))?;
+        let format = FormatOptions::from(format);
         let [b, o, t] = inputs.each_ref().map(Input::merge_input);
         let (lock, pnpm_major) = match context {
             Some(raw) => decode::<Merge>(raw)?.apply(b, o, t)?,
