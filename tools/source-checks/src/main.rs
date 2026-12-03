@@ -2,6 +2,7 @@
 mod contracts;
 mod layers;
 mod references;
+mod workspace;
 
 use layers::{Package, layer, module_path};
 use references::{References, Symbols};
@@ -27,6 +28,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn check_layers(root: &Path) -> bool {
     let mut modules = Vec::new();
     let mut symbols = Symbols::default();
+    let workspace_ok = workspace::check_dependencies(root, &mut symbols);
     let crates = root.join("crates");
     for entry in fs::read_dir(&crates).unwrap() {
         let path = entry.unwrap().path();
@@ -140,7 +142,7 @@ fn check_layers(root: &Path) -> bool {
         modules.len(),
         violations.len()
     );
-    violations.is_empty()
+    workspace_ok && violations.is_empty()
 }
 
 fn main() -> ExitCode {

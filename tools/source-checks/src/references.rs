@@ -12,35 +12,47 @@ type Path = Vec<String>;
 
 #[derive(Default)]
 pub(super) struct Symbols {
+    externs: BTreeMap<String, BTreeMap<String, String>>,
     definitions: BTreeMap<Path, Path>,
     imports: BTreeMap<Path, Path>,
 }
 
-fn qualify(scope: &[String], relative: &[String]) -> Path {
-    let mut names = relative.iter().peekable();
-    let mut base = scope.to_owned();
-    match names.peek().map(|s| s.as_str()) {
-        Some("locksmith") => {
-            names.next();
-            base = vec!["locksmith".into()];
-        }
-        Some("crate") => {
-            names.next();
-            base.truncate(1);
-        }
-        Some("self") => {
-            names.next();
-        }
-        Some("super") => {
-            while names.next_if(|s| *s == "super").is_some() {
-                assert!(base.len() > 1, "super outside crate root: {scope:?}");
-                base.pop();
-            }
-        }
-        _ => {}
+impl Symbols {
+    pub(super) fn add_extern(&mut self, package: &str, alias: &str, target: &str) {
+        self.externs
+            .entry(package.to_owned())
+            .or_default()
+            .insert(alias.to_owned(), target.to_owned());
     }
-    base.extend(names.cloned());
-    base
+
+    fn qualify(&self, scope: &[String], relative: &[String]) -> Path {
+        let mut names = relative.iter().peekable();
+        let mut base = scope.to_owned();
+        match names.peek().map(|s| s.as_str()) {
+            Some("crate") => {
+                names.next();
+                base.truncate(1);
+            }
+            Some("self") => {
+                names.next();
+            }
+            Some("super") => {
+                while names.next_if(|s| *s == "super").is_some() {
+                    assert!(base.len() > 1, "super outside crate root: {scope:?}");
+                    base.pop();
+                }
+            }
+            Some(first) => {
+                if let Some(target) = self.externs.get(&scope[0]).and_then(|deps| deps.get(first)) {
+                    names.next();
+                    base = vec![target.clone()];
+                }
+            }
+            None => {}
+        }
+        base.extend(names.cloned());
+        base
+    }
 }
 
 fn imports(tree: &UseTree, prefix: &mut Path, visit: &mut impl FnMut(&[String], &str)) {
@@ -140,7 +152,7 @@ impl Symbols {
                         if alias != "*" && alias != "_" {
                             let mut alias_path = scope.to_owned();
                             alias_path.push(alias.into());
-                            self.imports.insert(alias_path, qualify(scope, source));
+                            self.imports.insert(alias_path, self.qualify(scope, source));
                         } else if alias == "*"
                             && scope.len() == 1
                             && !matches!(i.vis, syn::Visibility::Inherited)
@@ -204,7 +216,7 @@ pub(super) struct References<'a> {
 
 impl References<'_> {
     fn record(&mut self, path: &[String]) {
-        let qualified = qualify(&self.scope, path);
+        let qualified = self.symbols.qualify(&self.scope, path);
         // Even a lower-layer type creates a dependency on a higher module if the
         // caller explicitly selects the re-export through that higher module.
         for length in 2..=qualified.len() {
