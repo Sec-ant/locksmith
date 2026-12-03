@@ -11,7 +11,7 @@ use crate::{
 
 use super::{
     Merger, Origin, SavedRecord, bindings::Bindings, bound_reference, canonical_binding,
-    canonical_providers, identity::context,
+    canonical_providers, file_alias_needs_witness, identity::context,
 };
 
 impl<'a> Merger<'a> {
@@ -77,15 +77,10 @@ impl<'a> Merger<'a> {
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
         let source = self.original_bindings(side, key, previous_providers)?;
-        // Some pnpm releases resolve the real name of a file alias from the
-        // registry. A directory pin cannot replace that independent artifact
-        // unless a locked importer already witnessed the required context.
         let mut changes = Cow::Borrowed(changes);
         for (name, binding) in source.peers.iter() {
             if let Some(provider) = changes.get(name)
-                && provider.starts_with("file:")
-                && !declared.contains_key(name)
-                && !binding.starts_with("file:")
+                && file_alias_needs_witness(declared, name, provider, binding)
             {
                 if previous_providers.get(name) != Some(provider) {
                     return None;

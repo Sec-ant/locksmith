@@ -25,7 +25,8 @@ pub(crate) use identity::{
 pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
-    bound_reference, canonical_binding, canonical_providers, importer_providers,
+    bound_reference, canonical_binding, canonical_providers, file_alias_needs_witness,
+    importer_providers,
 };
 pub(crate) use rebind::same_releases;
 

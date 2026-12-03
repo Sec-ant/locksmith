@@ -51,6 +51,17 @@ pub(crate) fn canonical_providers(
     result
 }
 
+/// A file alias can coexist with a registry peer under its real name. Switching
+/// that peer to the directory requires evidence from the locked consumer.
+pub(crate) fn file_alias_needs_witness(
+    declared: &BTreeMap<String, String>,
+    name: &str,
+    provider: &str,
+    binding: &str,
+) -> bool {
+    provider.starts_with("file:") && !declared.contains_key(name) && !binding.starts_with("file:")
+}
+
 pub(crate) fn bound_reference<'a>(
     name: &str,
     actual: &str,

@@ -244,12 +244,7 @@ fn select(
         } else if let Some(provider) = scope.bindings.get(n)
             && let Some(binding) = original.get(n)
         {
-            // pnpm can bind the real name of a file alias to a registry artifact.
-            // Only the same consumer in the final scope can witness that switch.
-            if provider.starts_with("file:")
-                && !scope.declared.contains_key(n)
-                && !binding.starts_with("file:")
-            {
+            if peer::file_alias_needs_witness(scope.declared, n, provider, binding) {
                 return Err(unresolved());
             }
             desired.insert(n.clone(), provider.clone());
