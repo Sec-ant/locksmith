@@ -91,26 +91,42 @@ pub(super) fn imports(tree: &UseTree, prefix: &mut Path, visit: &mut impl FnMut(
     }
 }
 
-fn requires_tests(meta: &Meta) -> bool {
+// An ordinary build sets neither test flag. Other options can vary across
+// production targets and features; retain any branch whose result is unknown.
+fn production_cfg(meta: &Meta) -> Option<bool> {
     match meta {
-        Meta::Path(path) => path.is_ident("test"),
-        Meta::List(list) if list.path.is_ident("all") || list.path.is_ident("any") => {
+        Meta::Path(path) if path.is_ident("test") || path.is_ident("doctest") => Some(false),
+        Meta::List(list)
+            if list.path.is_ident("all")
+                || list.path.is_ident("any")
+                || list.path.is_ident("not") =>
+        {
             let terms = list
                 .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
                 .unwrap();
-            if list.path.is_ident("all") {
-                terms.iter().any(requires_tests)
-            } else {
-                terms.iter().all(requires_tests)
+            if list.path.is_ident("not") {
+                return production_cfg(terms.first()?).map(|value| !value);
             }
+            let all = list.path.is_ident("all");
+            let mut result = Some(all);
+            for term in &terms {
+                match production_cfg(term) {
+                    // False decides all(...); true decides any(...).
+                    Some(value) if value != all => return Some(value),
+                    None => result = None,
+                    _ => {}
+                }
+            }
+            result
         }
-        _ => false,
+        _ => None,
     }
 }
 
 pub(super) fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg") && requires_tests(&attr.parse_args::<Meta>().unwrap())
+        attr.path().is_ident("cfg")
+            && production_cfg(&attr.parse_args::<Meta>().unwrap()) == Some(false)
     })
 }
 
@@ -424,6 +440,22 @@ impl<'ast> Visit<'ast> for References<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_dependent_imports_remain_in_the_production_graph() {
+        for (predicate, excluded) in [
+            ("any(test, unix)", false),
+            ("not(any(doctest, feature = \"scoped\"))", false),
+            ("not(test,)", false),
+            ("not(all(doctest, unix))", false),
+            ("not(any(not(test), unix))", true),
+            ("any(test, doctest)", true),
+        ] {
+            let import: syn::ItemUse =
+                syn::parse_str(&format!("#[cfg({predicate})] use crate::ops::Shared;")).unwrap();
+            assert_eq!(test_only(&import.attrs), excluded, "{predicate}");
+        }
+    }
 
     #[test]
     fn crate_roots_require_named_imports_and_reexports() {

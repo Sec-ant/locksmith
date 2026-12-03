@@ -170,6 +170,7 @@ mod tests {
 
         for (production, tests, test_cfg) in [
             ("model", "ops", "test"),
+            ("model", "ops", "any(test, doctest)"),
             ("ops", "model", "all(test, any(unix, windows))"),
         ] {
             let root = format!(
