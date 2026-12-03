@@ -326,6 +326,123 @@ fn optional_host_graph(host: bool, renderer: &str, local: &str) -> Value {
     doc
 }
 
+fn held_leaf_inputs() -> (Value, Value) {
+    let mut base = optional_host_graph(false, "1.0.0", "1.0.0");
+    let mut candidate = optional_host_graph(true, "2.0.0", "2.0.0");
+    for doc in [&mut base, &mut candidate] {
+        doc["packages"]["leaf@1.0.0"] = json!({
+            "resolution":{"integrity":"sha512-original-leaf"},
+            "peerDependencies":{"host":"*"},"peerDependenciesMeta":{"host":{"optional":true}}
+        });
+    }
+    candidate["snapshots"]["leaf@1.0.0(host@2.0.0)"] =
+        json!({"optionalDependencies":{"host":"2.0.0"}});
+    candidate["importers"]["."]["dependencies"]["held-leaf"] =
+        json!({"specifier":"npm:leaf@1.0.0", "version":"leaf@1.0.0(host@2.0.0)"});
+    (base, candidate)
+}
+
+#[test]
+fn an_importer_alias_witnesses_a_retained_descendant_after_its_direct_edge_drifts() {
+    for existing_alias in [true, false] {
+        let (mut base, candidate) = held_leaf_inputs();
+        if existing_alias {
+            base["importers"]["."]["dependencies"]["held-leaf"] =
+                json!({"specifier":"npm:leaf@1.0.0","version":"leaf@1.0.0"});
+        }
+        let result = install(base.clone(), candidate);
+        let doc = result.project().unwrap();
+        let middle = &doc["snapshots"]["middle@1.0.0(host@2.0.0)(renderer@1.0.0)"];
+        assert_eq!(middle["dependencies"]["leaf"], "1.0.0(host@2.0.0)");
+        assert_eq!(
+            doc["snapshots"]["leaf@1.0.0(host@2.0.0)"]["optionalDependencies"]["host"],
+            "2.0.0"
+        );
+        assert_eq!(
+            doc["packages"]["leaf@1.0.0"],
+            base["packages"]["leaf@1.0.0"]
+        );
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["held-leaf"]["version"],
+            "leaf@1.0.0(host@2.0.0)"
+        );
+    }
+}
+
+#[test]
+fn descendant_witnesses_respect_artifacts_alias_agreement_and_importer_scope() {
+    let (base, candidate) = held_leaf_inputs();
+    for problem in [
+        "integrity",
+        "other importer",
+        "local palette",
+        "ambiguous aliases",
+        "other host",
+    ] {
+        let (mut base, mut candidate) = (base.clone(), candidate.clone());
+        match problem {
+            "integrity" => {
+                candidate["packages"]["leaf@1.0.0"]["resolution"]["integrity"] =
+                    "sha512-changed".into();
+            }
+            "other importer" => {
+                let alias = candidate["importers"]["."]["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("held-leaf")
+                    .unwrap();
+                candidate["importers"]["apps/other"] = json!({"dependencies":{"held-leaf":alias}});
+                base["importers"]["apps/other"] = json!({"dependencies":{"held-leaf":{
+                    "specifier":"npm:leaf@1.0.0", "version":"leaf@1.0.0"
+                }}});
+            }
+            "local palette" => {
+                for (doc, original, palette) in [
+                    (&mut base, "leaf@1.0.0", "1.0.0"),
+                    (&mut candidate, "leaf@1.0.0(host@2.0.0)", "2.0.0"),
+                ] {
+                    doc["packages"]["leaf@1.0.0"]["peerDependencies"]["palette"] = "*".into();
+                    let mut body = doc["snapshots"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(original)
+                        .unwrap();
+                    body["dependencies"]["palette"] = palette.into();
+                    doc["snapshots"][format!("{original}(palette@{palette})")] = body;
+                }
+                base["snapshots"]["middle@1.0.0(renderer@1.0.0)"]["dependencies"]["leaf"] =
+                    "1.0.0(palette@1.0.0)".into();
+                candidate["importers"]["."]["dependencies"]["held-leaf"]["version"] =
+                    "leaf@1.0.0(host@2.0.0)(palette@2.0.0)".into();
+            }
+            _ => {
+                candidate["packages"]["host@3.0.0"] =
+                    json!({"resolution":{"integrity":"sha512-other-host"}});
+                candidate["snapshots"]["host@3.0.0"] = json!({});
+                candidate["snapshots"]["leaf@1.0.0(host@3.0.0)"] =
+                    json!({"optionalDependencies":{"host":"3.0.0"}});
+                let alias = if problem == "other host" {
+                    candidate["snapshots"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("leaf@1.0.0(host@2.0.0)");
+                    "held-leaf"
+                } else {
+                    "other-leaf"
+                };
+                candidate["importers"]["."]["dependencies"][alias] =
+                    json!({"specifier":"npm:leaf@1.0.0","version":"leaf@1.0.0(host@3.0.0)"});
+            }
+        }
+        let result = try_install(base, candidate);
+        assert!(
+            matches!(&result, Err(LockfileError::ResolutionRequired {path,..})
+            if path == &["importers", ".", "dependencies", "widget"]),
+            "{problem}: {result:?}"
+        );
+    }
+}
+
 #[test]
 fn adding_a_peer_projects_the_retained_cycle_under_the_final_root_identity() {
     let mut base = optional_host_graph(false, "1.0.0", "1.0.0");

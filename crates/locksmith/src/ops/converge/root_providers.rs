@@ -298,6 +298,7 @@ fn select(
         .ok_or_else(unresolved)?;
     let config = scope.config.map(Cow::Borrowed).unwrap_or_default();
     let projection = super::witness_closure::Projection {
+        importer: id,
         config: &config,
         docs,
         side,

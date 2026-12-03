@@ -32,6 +32,7 @@ pub(super) fn binding_names(doc: &Value, key: &str) -> BTreeSet<String> {
 /// Other bindings and the ordinary dependency graph belong to the selected input.
 pub(super) struct Projection<'a> {
     pub(super) docs: [&'a Value; 2],
+    pub(super) importer: &'a str,
     pub(super) side: usize,
     pub(super) config: &'a crate::WorkspaceConfig,
     pub(super) previous: &'a [Bindings; 2],
@@ -174,11 +175,11 @@ impl Projection<'_> {
                         let matches = counterparts.get_or_insert_with(|| {
                             corresponding_instances(doc, key, other, witness)
                         });
-                        if let Some(keys) = matches.get(&old)
-                            && keys.len() == 1
-                        {
-                            new = keys.first().cloned();
-                        }
+                        new = match matches.get(&old) {
+                            Some(keys) if keys.len() == 1 => keys.first().cloned(),
+                            Some(_) => return None,
+                            None => self.importer_child(peers, &old, name, &inherited),
+                        };
                     }
                     let child = Input {
                         key: old,
@@ -210,6 +211,44 @@ impl Projection<'_> {
             }
         }
         Some((reference, records))
+    }
+
+    // An importer declaration can witness a retained child whose incoming
+    // ordinary edge drifted. Local peers must agree too: the alias lives at
+    // the importer, while the original edge may sit below another provider.
+    fn importer_child(
+        &self,
+        peers: &mut peer::Merger<'_>,
+        source: &str,
+        name: &str,
+        inherited: &BTreeSet<String>,
+    ) -> Option<String> {
+        let side = self.side;
+        let other = 1 - side;
+        let Ok(Some((witness, bindings))) = crate::resolve::importer_witness(
+            (self.docs[side], source),
+            [Some((other, self.docs[other]))],
+            self.importer,
+            name,
+            |i, key| peers.original_context(i, key, &self.previous[i]),
+        ) else {
+            return None;
+        };
+        let old = peers.original_context(side, source, &self.previous[side])?;
+        let mut names = binding_names(self.docs[side], source);
+        names.extend(binding_names(self.docs[other], &witness));
+        names
+            .into_iter()
+            .all(|name| {
+                let local = old.get(&name);
+                let expected = if inherited.contains(&name) && local == self.original.get(&name) {
+                    self.observed.get(&name)
+                } else {
+                    local
+                };
+                bindings.get(&name) == expected
+            })
+            .then_some(witness)
     }
 
     fn apply_peers(
