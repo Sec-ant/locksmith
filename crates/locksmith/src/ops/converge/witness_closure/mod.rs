@@ -1,6 +1,8 @@
 //! Assemble peer-bound instances from an ordinary dependency graph and its locked witness.
+mod identities;
+
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     rc::Rc,
 };
 
@@ -48,66 +50,48 @@ struct Input {
     inherited: Rc<BTreeSet<String>>,
 }
 
-struct Instance {
-    key: String,
+struct Edge {
+    group: &'static str,
+    name: String,
+    target: usize,
+}
+
+struct Node {
+    input: Input,
     changes: BTreeSet<String>,
+    edges: Vec<Edge>,
+    body: Value,
 }
 
 impl Projection<'_> {
-    fn instance(&self, peers: &mut peer::Merger<'_>, input: &Input) -> Option<Instance> {
+    fn changes(&self, peers: &mut peer::Merger<'_>, input: &Input) -> Option<BTreeSet<String>> {
         let [doc, other] = [self.docs[self.side], self.docs[1 - self.side]];
         let key = input.key.as_str();
-        let mut instance = Instance {
-            key: key.into(),
-            changes: BTreeSet::new(),
-        };
         let mut names = binding_names(doc, key);
         if let Some(witness) = input.witness.as_deref() {
             names.extend(binding_names(other, witness));
         }
-        if !names.iter().any(|n| input.inherited.contains(n)) {
-            return Some(instance);
+        names.retain(|n| input.inherited.contains(n));
+        if names.is_empty() {
+            return Some(names);
         }
         let witness = input.witness.as_deref()?;
         let old = peers.original_context(self.side, key, &self.previous[self.side])?;
         let seen = peers.original_context(1 - self.side, witness, &self.previous[1 - self.side])?;
-        let mut target = (*old).clone();
-        for name in names.intersection(&input.inherited) {
-            // A locally supplied peer or a different automatic binding is not
-            // evidence that this child inherited the root's provider.
-            if old.get(name) != self.original.get(name) || seen.get(name) != self.observed.get(name)
-            {
-                continue;
-            }
-            if let Some(binding) = self.desired.get(name) {
-                target.insert(name.clone(), binding.clone());
-            } else {
-                target.remove(name);
-            }
-            if target.get(name) != old.get(name) {
-                instance.changes.insert(name.clone());
-            }
-        }
-        if !instance.changes.is_empty() {
-            if !graph::same_package(
+        names.retain(|n| {
+            old.get(n) == self.original.get(n)
+                && seen.get(n) == self.observed.get(n)
+                && old.get(n) != self.desired.get(n)
+        });
+        if !names.is_empty()
+            && !graph::same_package(
                 &doc["packages"][pin::package_key(key)],
                 &other["packages"][pin::package_key(witness)],
-            ) {
-                return None;
-            }
-            instance.key = if target == *seen {
-                witness.into()
-            } else {
-                peer::projected_identity(
-                    [key, witness],
-                    [&old, &seen],
-                    &target,
-                    self.config,
-                    other,
-                )?
-            };
+            )
+        {
+            return None;
         }
-        Some(instance)
+        Some(names)
     }
 
     pub(super) fn project(
@@ -130,13 +114,13 @@ impl Projection<'_> {
             witness: Some(witness.into()),
             inherited: Rc::new(inherited),
         };
-        let initial = self.instance(peers, &root)?;
-        let reference = initial.key.clone();
-        let mut visited = HashSet::from([root.clone()]);
-        let mut pending = vec![(root, initial)];
-        let mut records = BTreeMap::new();
+        let mut pending = VecDeque::from([root.clone()]);
+        let mut ids = HashMap::from([(root, 0)]);
+        let mut nodes = Vec::new();
         let mut counterparts = None;
-        while let Some((input, instance)) = pending.pop() {
+        while let Some(input) = pending.pop_front() {
+            let changes = self.changes(peers, &input)?;
+            let mut edges = Vec::new();
             let package = &doc["packages"][pin::package_key(&input.key)];
             let original = doc["snapshots"].get(&input.key)?;
             let candidate = input
@@ -147,9 +131,7 @@ impl Projection<'_> {
             let inherited = child_scope(&input.inherited, original, package)?;
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
-                    if package["peerDependencies"].get(name).is_some()
-                        && instance.changes.contains(name)
-                    {
+                    if package["peerDependencies"].get(name).is_some() && changes.contains(name) {
                         continue;
                     }
                     let reference = value.as_str()?;
@@ -186,36 +168,36 @@ impl Projection<'_> {
                         witness: new,
                         inherited: inherited.clone(),
                     };
-                    let next = self.instance(peers, &child)?;
-                    if next.key != child.key {
-                        body[group][name] = pin::reference(name, &next.key).into();
-                    }
-                    if visited.insert(child.clone()) {
-                        pending.push((child, next));
-                    }
+                    let next_id = ids.len();
+                    let target = *ids.entry(child.clone()).or_insert_with(|| {
+                        pending.push_back(child);
+                        next_id
+                    });
+                    edges.push(Edge {
+                        group,
+                        name: name.clone(),
+                        target,
+                    });
                 }
             }
             if let Some(record) = candidate
-                && !instance.changes.is_empty()
+                && !changes.is_empty()
             {
-                self.apply_peers(&instance, package, record, &mut body, supplied)?;
-                update_transitive(&mut body, record, &instance.changes)?;
+                self.apply_peers(&changes, package, record, &mut body, supplied)?;
+                update_transitive(&mut body, record, &changes)?;
             }
-            match records.entry(instance.key) {
-                std::collections::btree_map::Entry::Occupied(entry) if entry.get() != &body => {
-                    return None;
-                }
-                entry => {
-                    entry.or_insert(body);
-                }
-            }
+            nodes.push(Node {
+                input,
+                changes,
+                edges,
+                body,
+            });
         }
-        Some((reference, records))
+        drop(ids);
+        drop(counterparts);
+        self.assemble(peers, nodes)
     }
 
-    // An importer declaration can witness a retained child whose incoming
-    // ordinary edge drifted. Local peers must agree too: the alias lives at
-    // the importer, while the original edge may sit below another provider.
     fn importer_child(
         &self,
         peers: &mut peer::Merger<'_>,
@@ -253,14 +235,14 @@ impl Projection<'_> {
 
     fn apply_peers(
         &self,
-        instance: &Instance,
+        changes: &BTreeSet<String>,
         package: &Value,
         candidate: &Value,
         body: &mut Value,
         supplied: &mut Vec<String>,
     ) -> Option<()> {
         let other = self.docs[1 - self.side];
-        for name in &instance.changes {
+        for name in changes {
             if package["peerDependencies"].get(name).is_none() {
                 continue;
             }

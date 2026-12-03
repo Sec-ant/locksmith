@@ -296,7 +296,14 @@ fn select(
     let (witness, bindings) = alternate
         .filter(|(_, bindings)| bindings.keys().eq(desired.keys()))
         .ok_or_else(unresolved)?;
-    let config = scope.config.map(Cow::Borrowed).unwrap_or_default();
+    let config = match scope.config {
+        Some(config) => Cow::Borrowed(config),
+        None => {
+            let mut config = WorkspaceConfig::default();
+            config.resolution.lock = crate::LockSettings::from_document(docs[1], None)?;
+            Cow::Owned(config)
+        }
+    };
     let projection = super::witness_closure::Projection {
         importer: id,
         config: &config,

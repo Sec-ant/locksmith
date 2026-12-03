@@ -1,5 +1,8 @@
 use super::{change, parse};
-use locksmith::{ConflictKind, Lockfile, LockfileError, ValidateOptions, converge};
+use locksmith::{
+    ConflictKind, ConvergeOptions, Lockfile, LockfileError, ValidateOptions, WorkspaceConfig,
+    converge,
+};
 use serde_json::{Value, json};
 
 const DIRECTORY: &str = "file:vendor/host";
@@ -41,6 +44,14 @@ fn graph(peer: &str, declaration: Option<(&str, &str)>, leaf_reference: &str) ->
 }
 
 fn try_install(base: Value, candidate: Value) -> Result<Lockfile, LockfileError> {
+    try_install_with(base, candidate, None)
+}
+
+fn try_install_with(
+    base: Value,
+    candidate: Value,
+    config: Option<&WorkspaceConfig>,
+) -> Result<Lockfile, LockfileError> {
     let manifest = |doc: &Value| {
         let roots = doc["importers"]["."]["dependencies"].as_object().unwrap();
         let specs = roots
@@ -62,7 +73,11 @@ fn try_install(base: Value, candidate: Value) -> Result<Lockfile, LockfileError>
         &base,
         &candidate,
         &[change(".", &before, &after)],
-        Default::default(),
+        ConvergeOptions {
+            baseline_configuration: config,
+            configuration: config,
+            ..Default::default()
+        },
     )?;
     result.validate(validate).unwrap();
     Ok(result)
@@ -550,4 +565,140 @@ fn an_ordinary_local_provider_shadows_a_new_importer_peer_for_its_children() {
         doc["snapshots"][format!("plugin@{plugin}")]["optionalDependencies"]["host"],
         "1.0.0"
     );
+}
+
+fn nested_provider_graph(host: bool, flat: bool, renderer: &str) -> Value {
+    let host_suffix = if host { "(host@2.0.0)" } else { "" };
+    let palette = format!("1.0.0{host_suffix}");
+    let encode = |name: &str, reference: &str| {
+        format!("({name}@{})", if flat { "1.0.0" } else { reference })
+    };
+    let plugin = format!(
+        "1.0.0{host_suffix}{}(renderer@{renderer})",
+        encode("palette", &palette)
+    );
+    let observer = format!("1.0.0{}", encode("plugin", &plugin));
+    let middle = format!("1.0.0{host_suffix}(renderer@{renderer})");
+    let wrapper = observer.clone();
+    let mut doc = json!({
+        "lockfileVersion":"9.0","settings":{"dedupePeers":flat},
+        "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":middle}}}},
+        "packages":{},"snapshots":{
+            format!("widget@{middle}"):{"dependencies":{"middle":middle,"renderer":renderer}},
+            format!("middle@{middle}"):{"dependencies":{"palette":palette,"plugin":plugin,"wrapper":wrapper},"transitivePeerDependencies":["host","renderer"]},
+            format!("wrapper@{wrapper}"):{"dependencies":{"observer":observer},"transitivePeerDependencies":["plugin"]},
+            format!("observer@{observer}"):{"dependencies":{"plugin":plugin}},
+            format!("plugin@{plugin}"):{"dependencies":{"palette":palette,"renderer":renderer}},
+            format!("palette@{palette}"): {}
+        }
+    });
+    for (name, peers) in [
+        ("widget", vec!["host", "renderer"]),
+        ("palette", vec!["host"]),
+        ("plugin", vec!["host", "palette", "renderer"]),
+        ("observer", vec!["plugin"]),
+        ("middle", vec![]),
+        ("wrapper", vec![]),
+    ] {
+        let package = &mut doc["packages"][format!("{name}@1.0.0")];
+        *package = json!({"resolution":{"integrity":format!("sha512-{name}")}});
+        for peer in peers {
+            package["peerDependencies"][peer] = "*".into();
+            if peer == "host" {
+                package["peerDependenciesMeta"][peer] = json!({"optional":true});
+            }
+        }
+    }
+    doc["packages"][format!("renderer@{renderer}")] =
+        json!({"resolution":{"integrity":format!("sha512-renderer-{renderer}")}});
+    doc["snapshots"][format!("renderer@{renderer}")] = json!({});
+    if host {
+        doc["importers"]["."]["dependencies"]["host"] =
+            json!({"specifier":"2.0.0","version":"2.0.0"});
+        doc["packages"]["host@2.0.0"] = json!({"resolution":{"integrity":"sha512-host"}});
+        doc["snapshots"]["host@2.0.0"] = json!({});
+        for (name, version) in [("widget", middle), ("plugin", plugin), ("palette", palette)] {
+            doc["snapshots"][format!("{name}@{version}")]["optionalDependencies"]["host"] =
+                "2.0.0".into();
+        }
+    }
+    doc
+}
+
+#[test]
+fn every_peer_edge_and_consumer_identity_use_the_final_nested_provider() {
+    for flat in [false, true] {
+        let mut config = WorkspaceConfig::default();
+        config.resolution.lock.dedupe_peers = flat;
+        for (from, to, candidate_renderer) in [
+            (false, true, "1.0.0"),
+            (true, false, "1.0.0"),
+            (false, true, "2.0.0"),
+        ] {
+            let expected = nested_provider_graph(to, flat, "1.0.0");
+            for requested in [Some(&config), None] {
+                let result = try_install_with(
+                    nested_provider_graph(from, flat, "1.0.0"),
+                    nested_provider_graph(to, flat, candidate_renderer),
+                    requested,
+                )
+                .unwrap();
+                assert_eq!(
+                    result.project().unwrap()["snapshots"],
+                    expected["snapshots"],
+                    "flat={flat}, host={to}, installed renderer={candidate_renderer}, configured={}",
+                    requested.is_some()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn witnessed_recursive_peers_publish_the_concrete_edges_of_the_cycle() {
+    let graph = |host: bool| {
+        let suffix = if host { "(host@2.0.0)" } else { "" };
+        let a = format!("1.0.0(b@1.0.0){suffix}");
+        let b = format!("1.0.0(a@1.0.0){suffix}");
+        let widget = format!("1.0.0{suffix}");
+        let mut doc = json!({
+            "lockfileVersion":"9.0", "settings":{"dedupePeers":false},
+            "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":widget}}}},
+            "packages":{},"snapshots":{
+                format!("widget@{widget}"):{"dependencies":{"a":a,"b":b}},
+                format!("a@{a}"):{"dependencies":{"b":b}},
+                format!("b@{b}"):{"dependencies":{"a":a}}
+            }
+        });
+        for (name, reference) in [("widget", widget), ("a", a), ("b", b)] {
+            doc["packages"][format!("{name}@1.0.0")] = json!({"resolution":{"integrity":format!("sha512-{name}")},
+                "peerDependencies":{"host":"*"}, "peerDependenciesMeta":{"host":{"optional":true}}});
+            if host {
+                doc["snapshots"][format!("{name}@{reference}")]["optionalDependencies"]["host"] =
+                    "2.0.0".into();
+            }
+        }
+        doc["packages"]["a@1.0.0"]["peerDependencies"]["b"] = "*".into();
+        doc["packages"]["b@1.0.0"]["peerDependencies"]["a"] = "*".into();
+        if host {
+            doc["importers"]["."]["dependencies"]["host"] =
+                json!({"specifier":"2.0.0","version":"2.0.0"});
+            doc["packages"]["host@2.0.0"] = json!({"resolution":{"integrity":"sha512-host"}});
+            doc["snapshots"]["host@2.0.0"] = json!({});
+        }
+        doc
+    };
+    for (from, to) in [(false, true), (true, false)] {
+        let candidate = graph(to);
+        let result = try_install_with(
+            graph(from),
+            candidate.clone(),
+            Some(&WorkspaceConfig::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"],
+            candidate["snapshots"]
+        );
+    }
 }
