@@ -1,7 +1,6 @@
 //! Resolve the identities of selected providers before publishing the edges that use them.
-use super::{Node, Projection};
 use crate::{
-    Value,
+    Value, WorkspaceConfig,
     model::{graph, pin},
     peer,
 };
@@ -11,6 +10,28 @@ use petgraph::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) struct Edge {
+    pub(super) group: &'static str,
+    pub(super) name: String,
+    pub(super) target: usize,
+}
+
+pub(super) struct Snapshot {
+    pub(super) key: String,
+    pub(super) witness: Option<String>,
+    pub(super) changes: BTreeSet<String>,
+    pub(super) edges: Vec<Edge>,
+    pub(super) body: Value,
+}
+
+pub(super) struct Context<'a> {
+    pub(super) docs: [&'a Value; 2],
+    pub(super) side: usize,
+    pub(super) previous: &'a [BTreeMap<String, String>; 2],
+    pub(super) desired: &'a BTreeMap<String, String>,
+    pub(super) config: &'a WorkspaceConfig,
+}
+
 #[derive(Clone, PartialEq, Eq, Ord, PartialOrd)]
 enum Provider {
     Selected(usize),
@@ -19,17 +40,17 @@ enum Provider {
 
 type Sources = BTreeMap<String, BTreeSet<Provider>>;
 
-impl Projection<'_> {
+impl Context<'_> {
     pub(super) fn assemble(
         &self,
         peers: &mut peer::Merger<'_>,
-        nodes: Vec<Node>,
+        nodes: Vec<Snapshot>,
     ) -> Option<(String, BTreeMap<String, Value>)> {
-        let original: Vec<_> = nodes.iter().map(|n| n.input.key.clone()).collect();
+        let original: Vec<_> = nodes.iter().map(|n| n.key.clone()).collect();
         let mut keys = original.clone();
         let doc = self.docs[self.side];
         let nested = nodes.iter().any(|node| {
-            let own = &doc["packages"][pin::package_key(&node.input.key)]["peerDependencies"];
+            let own = &doc["packages"][pin::package_key(&node.key)]["peerDependencies"];
             node.edges.iter().any(|edge| own.get(&edge.name).is_some())
         });
         if nested {
@@ -70,7 +91,7 @@ impl Projection<'_> {
     fn resolve_providers(
         &self,
         peers: &mut peer::Merger<'_>,
-        nodes: &[Node],
+        nodes: &[Snapshot],
         original: &[String],
         keys: &mut [String],
     ) -> Option<()> {
@@ -108,12 +129,7 @@ impl Projection<'_> {
             if !fits(keys, peers) {
                 for i in &component {
                     let i = i.index();
-                    keys[i] = nodes[i]
-                        .input
-                        .witness
-                        .as_ref()
-                        .unwrap_or(&original[i])
-                        .clone();
+                    keys[i] = nodes[i].witness.as_ref().unwrap_or(&original[i]).clone();
                 }
                 if !fits(keys, peers) {
                     return None;
@@ -126,13 +142,13 @@ impl Projection<'_> {
 
     /// A direct peer edge identifies a concrete provider. An ordinary child
     /// contributes the same provider to each transitive peer its parent exposes.
-    fn providers(&self, nodes: &[Node]) -> Vec<Sources> {
+    fn providers(&self, nodes: &[Snapshot]) -> Vec<Sources> {
         let doc = self.docs[self.side];
         let mut sources = vec![Sources::new(); nodes.len()];
         let mut parents = vec![Vec::new(); nodes.len()];
         let mut pending = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
-            let own = &doc["packages"][pin::package_key(&node.input.key)]["peerDependencies"];
+            let own = &doc["packages"][pin::package_key(&node.key)]["peerDependencies"];
             for edge in &node.edges {
                 if own.get(&edge.name).is_none() {
                     parents[edge.target].push(i);
@@ -178,12 +194,12 @@ impl Projection<'_> {
     fn final_key(
         &self,
         peers: &mut peer::Merger<'_>,
-        node: &Node,
+        node: &Snapshot,
         sources: &Sources,
         original: &[String],
         keys: &[String],
     ) -> Option<String> {
-        let selected = node.input.key.as_str();
+        let selected = node.key.as_str();
         let changed = |provider: &Provider| matches!(provider, Provider::Selected(i) if keys[*i] != original[*i]);
         if node.changes.is_empty() && !sources.values().flatten().any(changed) {
             return Some(selected.into());
@@ -227,7 +243,6 @@ impl Projection<'_> {
         let other = 1 - self.side;
         let doc = self.docs[other];
         let observed = node
-            .input
             .witness
             .as_deref()
             .filter(|w| {

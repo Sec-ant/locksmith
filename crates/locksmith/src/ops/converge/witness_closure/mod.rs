@@ -50,19 +50,6 @@ struct Input {
     inherited: Rc<BTreeSet<String>>,
 }
 
-struct Edge {
-    group: &'static str,
-    name: String,
-    target: usize,
-}
-
-struct Node {
-    input: Input,
-    changes: BTreeSet<String>,
-    edges: Vec<Edge>,
-    body: Value,
-}
-
 impl Projection<'_> {
     fn changes(&self, peers: &mut peer::Merger<'_>, input: &Input) -> Option<BTreeSet<String>> {
         let [doc, other] = [self.docs[self.side], self.docs[1 - self.side]];
@@ -173,7 +160,7 @@ impl Projection<'_> {
                         pending.push_back(child);
                         next_id
                     });
-                    edges.push(Edge {
+                    edges.push(identities::Edge {
                         group,
                         name: name.clone(),
                         target,
@@ -186,8 +173,9 @@ impl Projection<'_> {
                 self.apply_peers(&changes, package, record, &mut body, supplied)?;
                 update_transitive(&mut body, record, &changes)?;
             }
-            nodes.push(Node {
-                input,
+            nodes.push(identities::Snapshot {
+                key: input.key,
+                witness: input.witness,
                 changes,
                 edges,
                 body,
@@ -195,7 +183,14 @@ impl Projection<'_> {
         }
         drop(ids);
         drop(counterparts);
-        self.assemble(peers, nodes)
+        identities::Context {
+            docs: self.docs,
+            side: self.side,
+            previous: self.previous,
+            desired: self.desired,
+            config: self.config,
+        }
+        .assemble(peers, nodes)
     }
 
     fn importer_child(
