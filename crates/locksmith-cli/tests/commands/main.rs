@@ -3,7 +3,7 @@ mod converge_install;
 mod git_tree_reads;
 mod hook_evidence;
 mod hook_runtime;
-mod inspection;
+mod inspection_inputs;
 mod merge_driver;
 mod output_modes;
 mod revision_repair;
