@@ -328,6 +328,9 @@ impl<'graph> PinSelector<'_, 'graph> {
             used_sources[pin.side] = true;
         }
         let previous_bindings = previous_scopes.each_ref().map(peer::canonical_providers);
+        // A root can return to its input scope after another provider settles.
+        // Keep its patched starting pin while provisional passes change it.
+        let mut starting_pins = BTreeMap::<&str, Pin>::new();
         // Provider changes propagate at most one root dependency per pass in an
         // acyclic peer graph. Existing coherent cycles settle without changes.
         let mut unsettled = None;
@@ -379,6 +382,13 @@ impl<'graph> PinSelector<'_, 'graph> {
                     names.iter().any(|peer| changes.contains_key(peer))
                 };
                 if !needs_rebinding {
+                    if let Some(starting) = starting_pins.remove(name.as_str()) {
+                        let entry = roots.get_mut(name).unwrap();
+                        if entry.reference != starting.reference {
+                            unsettled = Some(name);
+                        }
+                        *entry = starting;
+                    }
                     continue;
                 }
                 let existing = self
@@ -423,14 +433,18 @@ impl<'graph> PinSelector<'_, 'graph> {
                             "patch identity requires the original peer bindings",
                         )
                     })?;
-                let version = reference(name, &rebound);
                 let entry = roots.get_mut(name).unwrap();
-                if entry.reference != version {
+                let next = Pin {
+                    side: resolved_side,
+                    reference: reference(name, &rebound),
+                    key: rebound,
+                    borrowed: entry.borrowed,
+                };
+                let previous = std::mem::replace(entry, next);
+                if previous.reference != entry.reference {
+                    starting_pins.entry(name).or_insert(previous);
                     unsettled = Some(name);
                 }
-                entry.side = resolved_side;
-                entry.reference = version;
-                entry.key = rebound;
             }
             peers.finish_pass(unsettled.is_none() && unresolved.is_none());
             if unsettled.is_none() {
