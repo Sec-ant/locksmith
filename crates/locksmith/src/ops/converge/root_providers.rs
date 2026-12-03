@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde_json::Map;
 
@@ -9,11 +12,16 @@ use crate::{
 
 type Providers = BTreeMap<String, String>;
 
+struct FinalScope<'a> {
+    declared: &'a Providers,
+    bindings: Cow<'a, Providers>,
+}
+
 fn providers(importers: &Value, id: &str, inherit: bool) -> Providers {
     let scope = peer::importer_providers(importers, id, inherit);
     match peer::canonical_providers(&scope) {
-        std::borrow::Cow::Borrowed(_) => scope,
-        std::borrow::Cow::Owned(canonical) => canonical,
+        Cow::Borrowed(_) => scope,
+        Cow::Owned(canonical) => canonical,
     }
 }
 
@@ -86,12 +94,16 @@ pub(super) fn bind(
             }
         }
         for pass in 0..=roots.len() {
-            let scope = providers(importers, &id, inherit);
+            let declared = peer::importer_providers(importers, &id, inherit);
+            let scope = FinalScope {
+                bindings: peer::canonical_providers(&declared),
+                declared: &declared,
+            };
             let changed = previous.each_ref().map(|before| {
                 before
                     .keys()
-                    .chain(scope.keys())
-                    .filter(|n| before.get(*n) != scope.get(*n))
+                    .chain(scope.bindings.keys())
+                    .filter(|n| before.get(*n) != scope.bindings.get(*n))
                     .map(String::as_str)
                     .collect::<BTreeSet<_>>()
             });
@@ -165,7 +177,7 @@ fn select(
     id: &str,
     pin: &Pin,
     previous: &[Providers; 2],
-    scope: &Providers,
+    scope: &FinalScope<'_>,
     changed: &BTreeSet<&str>,
 ) -> Result<Option<Bound>, LockfileError> {
     if changed.is_empty() {
@@ -222,18 +234,26 @@ fn select(
     let mut desired = (*original).clone();
     for n in names.iter().filter(|n| changed.contains(n.as_str())) {
         if let Some((_, _, bindings)) = &alternate
-            && scope.get(n) == previous[other].get(n)
+            && scope.bindings.get(n) == previous[other].get(n)
         {
             if let Some(value) = bindings.get(n) {
                 desired.insert(n.clone(), value.clone());
             } else {
                 desired.remove(n);
             }
-        } else if let Some(provider) = scope.get(n)
-            && original.contains_key(n)
+        } else if let Some(provider) = scope.bindings.get(n)
+            && let Some(binding) = original.get(n)
         {
+            // pnpm can bind the real name of a file alias to a registry artifact.
+            // Only the same consumer in the final scope can witness that switch.
+            if provider.starts_with("file:")
+                && !scope.declared.contains_key(n)
+                && !binding.starts_with("file:")
+            {
+                return Err(unresolved());
+            }
             desired.insert(n.clone(), provider.clone());
-        } else if scope.contains_key(n) || original.contains_key(n) {
+        } else if scope.bindings.contains_key(n) || original.contains_key(n) {
             return Err(unresolved());
         }
     }

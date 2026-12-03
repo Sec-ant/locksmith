@@ -532,3 +532,72 @@ fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independe
         json!({"transitivePeerDependencies":["host"]});
     assert!(converge(&base, &parse(invalid), &[], options).is_err());
 }
+
+#[test]
+fn a_file_alias_needs_a_locked_witness_to_replace_a_registry_peer() {
+    let manifest = |alias: Option<&str>| {
+        let mut root = json!({"dependencies":{"widget":"^1"}});
+        if let Some(alias) = alias {
+            root["dependencies"]["compat"] = json!(alias);
+        }
+        root
+    };
+    let make = |widget: &str, alias: Option<&str>, peer: &str| {
+        let widget_pin = format!("{widget}(@org/real@{peer})");
+        let peer_key = format!("@org/real@{peer}");
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"widget":{"specifier":"^1","version":widget_pin}}}},
+            "packages":{
+                format!("widget@{widget}"):{"resolution":{"integrity":format!("sha512-widget-{widget}")},"peerDependencies":{"@org/real":"*"}},
+                &peer_key:{"resolution":{"integrity":format!("sha512-registry-{peer}")}}
+            },
+            "snapshots":{format!("widget@{widget_pin}"):{"dependencies":{"@org/real":peer}},&peer_key:{}}
+        });
+        if let Some(alias) = alias {
+            let key = format!("@org/real@{alias}");
+            doc["importers"]["."]["dependencies"]["compat"] =
+                json!({"specifier":alias,"version":key});
+            doc["packages"][&key] = json!({"resolution":{"directory":alias.strip_prefix("file:").unwrap(),"type":"directory"}});
+            doc["snapshots"][&key] = json!({});
+        }
+        parse(doc)
+    };
+    let old = "file:vendor/pkg@1.0.0";
+    let new = "file:vendor/pkg@2.0.0";
+    let after = manifest(Some(new));
+    let base = make("1.0.0", None, "1.0.0");
+    let added = manifest(None);
+    let install = |base: &locksmith::Lockfile, candidate: &locksmith::Lockfile, before| {
+        converge(
+            base,
+            candidate,
+            &[change(".", before, &after)],
+            Default::default(),
+        )
+    };
+    // pnpm can bind the peer to a registry release even though the importer
+    // selects a local directory. A refreshed widget cannot witness the older one.
+    for peer in ["2.0.0", new] {
+        let refreshed = make("1.1.0", Some(new), peer);
+        assert!(matches!(
+            install(&base, &refreshed, &added),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+        let witnessed = make("1.0.0", Some(new), peer);
+        assert_eq!(
+            install(&base, &witnessed, &added).unwrap().project(),
+            witnessed.project()
+        );
+    }
+    let original_file = make("1.0.0", Some(old), old);
+    let before = manifest(Some(old));
+    let refreshed = make("1.1.0", Some(new), new);
+    assert_eq!(
+        install(&original_file, &refreshed, &before)
+            .unwrap()
+            .project(),
+        make("1.0.0", Some(new), new).project(),
+    );
+}
