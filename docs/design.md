@@ -310,13 +310,13 @@ A Git driver and a developer running `locksmith merge --context` supply inputs d
 
 ![Module dependencies in the Rust library, CLI and Node addon](diagrams/module-layers.svg)
 
-Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Both adapters also call the public Rust API. Run `just check-sources` for the direct edges, including cross-crate destinations and the optional benchmark timers. The independent Node build script only configures N-API linking.
+Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the direct edges, including cross-crate destinations and the optional benchmark timers. The independent Node build script only configures N-API linking.
 
 | Functional requirement (FR) | Design parameter (DP) | Example of the contract |
 | --- | --- | --- |
 | 1. Interpret pnpm graph records and workspace rules | [Domain model](../crates/locksmith/src/model/) | Follow a workspace link, normalize an override or report an invalid edge. |
 | 2. Read and write pnpm YAML without losing reusable source blocks | [YAML codec](../crates/locksmith/src/yaml/) | Preserve comments on an untouched entry and verify a rewritten block against its value. |
-| 3. Give callers an immutable, validated document handle | [Lockfile and merge inputs](../crates/locksmith/src/lockfile/) | Parse once, select the environment or project document and render the result. |
+| 3. Give callers an immutable document handle with on-demand validation | [Lockfile and merge inputs](../crates/locksmith/src/lockfile/) | Parse once, select the environment or project document and render the result. |
 | 4. Interpret and reconcile peer bindings | [Peer engine](../crates/locksmith/src/peer/) | Determine which locked provider satisfies a peer range. |
 | 5. Resolve compatible records from locked or supplied evidence | [Shared resolution engine](../crates/locksmith/src/resolve/) | Select importer pins and rebuild affected instances for merge, convergence or repair. |
 | 6. Apply a requested operation to the graph | [Public workflows](../crates/locksmith/src/ops/) | Merge branches, minimize install drift, repair missing records or inspect reachability. |
