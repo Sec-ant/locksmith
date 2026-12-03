@@ -316,6 +316,8 @@ A Git driver and a developer running `locksmith merge --context` supply inputs d
 
 Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the explicit source-path and Cargo dependencies, including cross-crate destinations and the optional benchmark timers. It also compiles the lower core layers in isolation wherever a higher layer adds inherent methods to their types. This checks inferred receiver calls against the methods available below the boundary. The independent Node build script only configures N-API linking.
 
+The architecture check requires named imports and re-exports at each production crate root. A private root import is visible to descendant modules, so the checker needs its name to trace a use such as `crate::Helper` to the defining layer. Nested modules may use glob imports.
+
 | Functional requirement (FR) | Design parameter (DP) | Example of the contract |
 | --- | --- | --- |
 | 1. Interpret pnpm graph records and workspace rules | [Domain model](../crates/locksmith/src/model/) | Follow a workspace link, normalize an override or report an invalid edge. |

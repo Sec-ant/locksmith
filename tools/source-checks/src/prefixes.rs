@@ -6,7 +6,11 @@ use std::{collections::BTreeSet, fmt::Write, path::Path, process::Command};
 use quote::ToTokens;
 use syn::Item;
 
-use crate::{layers::Package, references::imports, workspace::Metadata};
+use crate::{
+    layers::Package,
+    references::{Symbols, imports},
+    workspace::Metadata,
+};
 
 fn crate_root(lib: &syn::File, src: &Path, cut: &str) -> String {
     let mut unavailable = BTreeSet::new();
@@ -33,18 +37,28 @@ fn crate_root(lib: &syn::File, src: &Path, cut: &str) -> String {
         )
         .unwrap();
     }
+    // Only root aliases can hide the first module of a use path. Resolve
+    // them without following re-exports inside the modules removed by the cut.
+    let scope = vec![Package::Core.directory().to_owned()];
+    let mut names = Symbols::default();
+    for item in &lib.items {
+        if let Item::Use(item) = item {
+            imports(&item.tree, &mut vec![], &mut |path, alias| {
+                names.add_named_import(&scope, path, alias)
+            });
+        }
+    }
     for item in &lib.items {
         let Item::Use(item) = item else { continue };
         imports(&item.tree, &mut vec![], &mut |path, alias| {
-            let head = path
-                .iter()
-                .find(|part| !matches!(part.as_str(), "self" | "crate"));
+            let origin = names.import_path(&scope, path);
+            let head = origin.as_ref().and_then(|p| p.get(1));
             if path.is_empty() || head.is_some_and(|name| unavailable.contains(name)) {
                 return;
             }
             // A glob imports the module's contents; a root alias such as
             // `use crate as root` is valid even without a named module.
-            if alias == "*" && head.is_none() {
+            if alias == "*" && origin.as_ref().is_some_and(|path| path.len() == 1) {
                 return;
             }
             for attr in &item.attrs {
@@ -116,7 +130,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path();
         let lib = syn::parse_file(
-            "mod model; mod ops; use crate::{model::*, ops::Higher}; use crate as root;",
+            "mod model; mod ops; use crate as root; use root::{model::*, ops::Higher};",
         )
         .unwrap();
         fs::write(

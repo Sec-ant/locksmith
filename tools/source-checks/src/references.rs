@@ -136,6 +136,18 @@ fn attributes(item: &Item) -> &[syn::Attribute] {
 }
 
 impl Symbols {
+    pub(super) fn add_named_import(&mut self, scope: &[String], source: &[String], alias: &str) {
+        if !matches!(alias, "*" | "_") {
+            let mut name = scope.to_owned();
+            name.push(alias.into());
+            self.imports.insert(name, self.qualify(scope, source));
+        }
+    }
+
+    pub(super) fn import_path(&self, scope: &[String], source: &[String]) -> Option<Path> {
+        self.expand(self.qualify(scope, source))
+    }
+
     pub(super) fn index(&mut self, scope: &[String], items: &[Item]) {
         self.definitions.insert(scope.to_owned(), scope.to_owned());
         for item in items.iter().filter(|i| !test_only(attributes(i))) {
@@ -150,18 +162,14 @@ impl Symbols {
                 }
                 Item::Use(i) => {
                     imports(&i.tree, &mut vec![], &mut |source, alias| {
-                        if alias != "*" && alias != "_" {
-                            let mut alias_path = scope.to_owned();
-                            alias_path.push(alias.into());
-                            self.imports.insert(alias_path, self.qualify(scope, source));
-                        } else if alias == "*"
-                            && scope.len() == 1
-                            && !matches!(i.vis, syn::Visibility::Inherited)
-                        {
+                        if alias == "*" && scope.len() == 1 {
                             panic!(
-                                "enumerate crate-root re-exports so that their layer can be checked"
+                                "list the names imported from {}::* in the {} crate root so their layers can be checked",
+                                source.join("::"),
+                                scope[0]
                             );
                         }
+                        self.add_named_import(scope, source, alias);
                     });
                     continue;
                 }
@@ -218,34 +226,45 @@ impl Symbols {
         extensions
     }
 
-    fn expand(&self, mut path: Path) -> Option<Path> {
-        let mut seen = BTreeSet::new();
-        loop {
-            if self.definitions.contains_key(&path) {
-                return Some(path);
-            }
-            // An imported type or module can prefix an associated item path.
-            let prefix = (2..=path.len())
+    fn expand(&self, path: Path) -> Option<Path> {
+        self.expand_imports(path, &mut BTreeSet::new())
+    }
+
+    fn expand_imports<'a>(
+        &'a self,
+        mut path: Path,
+        active: &mut BTreeSet<&'a Path>,
+    ) -> Option<Path> {
+        while !self.definitions.contains_key(&path) {
+            // Resolve the alias itself before following the rest of the path.
+            // A later segment can legitimately refer to the same root alias.
+            let Some((alias, source)) = (2..=path.len())
                 .rev()
-                .find(|len| self.imports.contains_key(&path[..*len]));
-            let Some(prefix) = prefix else {
-                return Some(path);
+                .find_map(|length| self.imports.get_key_value(&path[..length]))
+            else {
+                break;
             };
-            if !seen.insert(path[..prefix].to_vec()) {
+            if !active.insert(alias) {
                 return None;
             }
-            let mut target = self.imports[&path[..prefix]].clone();
-            target.extend_from_slice(&path[prefix..]);
+            let mut target = self.expand_imports(source.clone(), active)?;
+            active.remove(alias);
+            if target == *alias {
+                break;
+            }
+            target.extend_from_slice(&path[alias.len()..]);
             path = target;
         }
+        Some(path)
     }
     fn owner(&self, path: Path) -> Option<&Path> {
         let path = self.expand(path)?;
-        (1..=path.len()).rev().find_map(|len| {
-            let owner = self.definitions.get(&path[..len])?;
-            // An unknown external path has no in-workspace owner.
-            (len == path.len() || owner != &path[..len]).then_some(owner)
-        })
+        // A named root import may come from a module that uses a nested glob.
+        // Its module is still required even if the member was generated or
+        // forwarded. The crate namespace alone supplies no evidence of an edge.
+        (2..=path.len())
+            .rev()
+            .find_map(|length| self.definitions.get(&path[..length]))
     }
 }
 
@@ -282,15 +301,12 @@ impl<'a> References<'a> {
         };
         // Even a lower-layer type creates a dependency on a higher module if the
         // caller explicitly selects the re-export through that higher module.
-        for length in 2..=qualified.len() {
-            let prefix = &qualified[..length];
-            if self
-                .symbols
-                .definitions
-                .get(prefix)
-                .is_some_and(|owner| owner == prefix)
+        for length in 2..qualified.len() {
+            if let Some(prefix) = self.symbols.expand(qualified[..length].to_vec())
+                && prefix.len() > 1
+                && self.symbols.definitions.get(&prefix) == Some(&prefix)
             {
-                self.targets.insert(prefix.to_owned());
+                self.targets.insert(prefix);
             }
         }
         if let Some(owner) = self.symbols.owner(qualified) {
@@ -408,6 +424,73 @@ impl<'ast> Visit<'ast> for References<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crate_roots_require_named_imports_and_reexports() {
+        let root = vec!["locksmith".into()];
+        for declaration in [
+            "use ops::*;",
+            "pub(crate) use self::ops::*;",
+            "use crate::r#type::*;",
+            "pub use crate::{ops::*, model::Lower};",
+        ] {
+            let lib = syn::parse_file(declaration).unwrap();
+            let result = std::panic::catch_unwind(|| Symbols::default().index(&root, &lib.items));
+            assert!(result.is_err(), "accepted wildcard import: {declaration}");
+        }
+    }
+
+    #[test]
+    fn named_root_aliases_keep_their_owner_and_nested_globs_are_allowed() {
+        let root = vec!["locksmith".into()];
+        let scope = vec!["locksmith".into(), "client".into()];
+        let lib = syn::parse_file(
+            "mod model { pub struct Lower; } use crate as root;
+             use self::root::model::Lower as Exposed;
+             mod client { use crate::model::*; fn lower(_: Lower) {} }",
+        )
+        .unwrap();
+        let mut symbols = Symbols::default();
+        symbols.index(&root, &lib.items);
+        for input in [
+            "fn f(_: super::Exposed) {}",
+            "fn f(_: crate::root::Exposed) {}",
+            "use crate::model::*; fn f(_: Lower) {}",
+        ] {
+            let mut refs = References::new(&symbols, &scope);
+            refs.visit_file(&syn::parse_file(input).unwrap());
+            refs.targets.remove(&scope);
+            assert_eq!(
+                refs.targets,
+                BTreeSet::from([vec!["locksmith".into(), "model".into()]])
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_module_path_through_a_root_alias_keeps_its_layer() {
+        let root = vec!["locksmith".into()];
+        let model = vec!["locksmith".into(), "model".into()];
+        let ops = vec!["locksmith".into(), "ops".into()];
+        let lib = syn::parse_file(
+            "mod model { pub struct Lower; }
+             mod ops { pub use crate::model::Lower; mod nested { pub struct Higher; } pub use nested::*; }
+             use crate as root; use root::ops::Higher as Forwarded;",
+        ).unwrap();
+        let mut symbols = Symbols::default();
+        symbols.index(&root, &lib.items);
+        for (input, targets) in [
+            (
+                "fn f(_: crate::root::ops::Lower) {}",
+                BTreeSet::from([ops.clone(), model.clone()]),
+            ),
+            ("fn f(_: crate::Forwarded) {}", BTreeSet::from([ops])),
+        ] {
+            let mut refs = References::new(&symbols, &model);
+            refs.visit_file(&syn::parse_file(input).unwrap());
+            assert_eq!(refs.targets, targets, "{input}");
+        }
+    }
 
     #[test]
     fn macro_path_suffixes_do_not_resolve_as_separate_references() {
