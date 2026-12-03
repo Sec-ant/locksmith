@@ -285,3 +285,152 @@ fn adding_an_optional_peer_keeps_ordinary_children_from_the_selected_source() {
         }
     }
 }
+
+fn optional_host_graph(host: bool, renderer: &str, local: &str) -> Value {
+    let inherited = if host { "(host@2.0.0)" } else { "" };
+    let widget = format!("1.0.0{inherited}(renderer@{renderer})");
+    let middle = format!("1.0.0{inherited}(renderer@{renderer})");
+    let plugin = format!("1.0.0{inherited}(palette@{local})(renderer@{renderer})");
+    let mut doc = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":widget}}}},
+        "packages":{
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"host":"*","renderer":"*"},"peerDependenciesMeta":{"host":{"optional":true}}},
+            "plugin@1.0.0":{"resolution":{"integrity":"sha512-plugin"},"peerDependencies":{"host":"*","palette":"*","renderer":"*"},"peerDependenciesMeta":{"host":{"optional":true}}},
+            "middle@1.0.0":{"resolution":{"integrity":"sha512-middle"}}
+        },
+        "snapshots":{
+            format!("widget@{widget}"):{"dependencies":{"middle":middle,"renderer":renderer}},
+            format!("middle@{middle}"):{"dependencies":{"leaf":local,"palette":local,"plugin":plugin,"middle":middle},"transitivePeerDependencies":["host","renderer"]},
+            format!("plugin@{plugin}"):{"dependencies":{"palette":local,"renderer":renderer}},
+            format!("leaf@{local}"):{}
+        }
+    });
+    for (name, version) in [("leaf", local), ("palette", local), ("renderer", renderer)] {
+        let key = format!("{name}@{version}");
+        doc["packages"][&key] = json!({"resolution":{"integrity":format!("sha512-{key}")}});
+        if name != "leaf" {
+            doc["snapshots"][key] = json!({});
+        }
+    }
+    if host {
+        doc["importers"]["."]["dependencies"]["host"] =
+            json!({"specifier":"2.0.0","version":"2.0.0"});
+        doc["packages"]["host@2.0.0"] = json!({"resolution":{"integrity":"sha512-host"}});
+        doc["snapshots"]["host@2.0.0"] = json!({});
+        for (name, reference) in [("widget", widget), ("plugin", plugin)] {
+            doc["snapshots"][format!("{name}@{reference}")]["optionalDependencies"]["host"] =
+                "2.0.0".into();
+        }
+    }
+    doc
+}
+
+#[test]
+fn adding_a_peer_projects_the_retained_cycle_under_the_final_root_identity() {
+    let mut base = optional_host_graph(false, "1.0.0", "1.0.0");
+    let mut candidate = optional_host_graph(true, "2.0.0", "2.0.0");
+    for (doc, leaf) in [(&mut base, "leaf@1.0.0"), (&mut candidate, "leaf@2.0.0")] {
+        let middle = doc["snapshots"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .find_map(|k| k.strip_prefix("middle@"))
+            .unwrap()
+            .to_owned();
+        doc["snapshots"][leaf] = json!({
+            "dependencies":{"middle":middle},
+            "transitivePeerDependencies":["z-optional", "a-optional", "z-optional"]
+        });
+    }
+    let result = install(base, candidate);
+    let doc = result.project().unwrap();
+    let root = "1.0.0(host@2.0.0)(renderer@1.0.0)";
+    let middle = "1.0.0(host@2.0.0)(renderer@1.0.0)";
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["widget"]["version"],
+        root
+    );
+    assert_eq!(
+        doc["snapshots"][format!("widget@{root}")]["dependencies"]["middle"],
+        middle
+    );
+    assert_eq!(
+        doc["snapshots"][format!("middle@{middle}")]["dependencies"]["leaf"],
+        "1.0.0"
+    );
+    assert_eq!(
+        doc["snapshots"][format!("middle@{middle}")]["dependencies"]["middle"],
+        middle
+    );
+    let leaf = &doc["snapshots"]["leaf@1.0.0"];
+    assert_eq!(leaf["dependencies"]["middle"], middle);
+    assert_eq!(
+        leaf["transitivePeerDependencies"],
+        json!(["z-optional", "a-optional", "z-optional"])
+    );
+    assert!(doc["snapshots"].get("leaf@2.0.0").is_none());
+}
+
+#[test]
+fn an_inherited_peer_updates_a_child_identity_and_keeps_its_local_peer() {
+    let base = optional_host_graph(false, "1.0.0", "1.0.0");
+    let candidate = optional_host_graph(true, "1.0.0", "2.0.0");
+    let result = install(base, candidate);
+    let doc = result.project().unwrap();
+    let middle = &doc["snapshots"]["middle@1.0.0(host@2.0.0)(renderer@1.0.0)"]["dependencies"];
+    let plugin = "1.0.0(host@2.0.0)(palette@1.0.0)(renderer@1.0.0)";
+    assert_eq!(middle["palette"], "1.0.0");
+    assert_eq!(middle["plugin"], plugin);
+    let body = &doc["snapshots"][format!("plugin@{plugin}")];
+    assert_eq!(body["dependencies"]["palette"], "1.0.0");
+    assert_eq!(body["optionalDependencies"]["host"], "2.0.0");
+}
+
+#[test]
+fn an_ordinary_local_provider_shadows_a_new_importer_peer_for_its_children() {
+    let mut base = optional_host_graph(false, "1.0.0", "1.0.0");
+    let mut candidate = optional_host_graph(true, "1.0.0", "2.0.0");
+    let middle = "1.0.0(renderer@1.0.0)";
+    for (doc, local) in [(&mut base, "1.0.0"), (&mut candidate, "2.0.0")] {
+        let snapshots = doc["snapshots"].as_object_mut().unwrap();
+        let mut take = |package: &str| {
+            let key = snapshots
+                .keys()
+                .find(|k| k.starts_with(package))
+                .unwrap()
+                .clone();
+            (key.clone(), snapshots.remove(&key).unwrap())
+        };
+        let (widget_key, mut widget) = take("widget@");
+        let (_, mut parent) = take("middle@");
+        let (_, mut child) = take("plugin@");
+        let plugin = format!("1.0.0(host@{local})(palette@{local})(renderer@1.0.0)");
+        widget["dependencies"]["middle"] = middle.into();
+        parent["dependencies"]["middle"] = middle.into();
+        parent["dependencies"]["host"] = local.into();
+        parent["dependencies"]["plugin"] = plugin.as_str().into();
+        parent["transitivePeerDependencies"] = json!(["renderer"]);
+        child["optionalDependencies"]["host"] = local.into();
+        snapshots.insert(widget_key, widget);
+        snapshots.insert(format!("middle@{middle}"), parent);
+        snapshots.insert(format!("plugin@{plugin}"), child);
+        snapshots.insert(format!("host@{local}"), json!({}));
+        doc["packages"][format!("host@{local}")] =
+            json!({"resolution":{"integrity":format!("sha512-host-{local}")}});
+    }
+    let result = install(base, candidate);
+    let doc = result.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["host"]["version"],
+        "2.0.0"
+    );
+    let parent = &doc["snapshots"][format!("middle@{middle}")]["dependencies"];
+    let plugin = "1.0.0(host@1.0.0)(palette@1.0.0)(renderer@1.0.0)";
+    assert_eq!(parent["host"], "1.0.0");
+    assert_eq!(parent["plugin"], plugin);
+    assert_eq!(
+        doc["snapshots"][format!("plugin@{plugin}")]["optionalDependencies"]["host"],
+        "1.0.0"
+    );
+}

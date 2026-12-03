@@ -74,20 +74,22 @@ pub(super) fn from_edges(
     // Check collisions while both source indexes are available. A generated
     // edge can point into its original graph or at a newly selected provider.
     let mut generated = BTreeMap::new();
-    for (key, (source, mut body)) in rebound.snapshots {
-        let (chosen, side) = if protected.snapshots.contains(&key) {
-            (&baseline["snapshots"][&key], 0)
-        } else if selected.snapshots.contains(&key) {
-            (edits.get(&key).unwrap_or(&current["snapshots"][&key]), 1)
-        } else if let Some((side, prior)) = generated.get(&key) {
-            (prior, *side)
-        } else {
-            generated.insert(key, (source, body));
-            continue;
-        };
-        copy_optional(&mut body, chosen);
-        if !same_record((chosen, side), (&body, source), snapshots) {
-            conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
+    for (key, records) in rebound.snapshots {
+        for (source, mut body) in records {
+            let (chosen, side) = if protected.snapshots.contains(&key) {
+                (&baseline["snapshots"][&key], 0)
+            } else if selected.snapshots.contains(&key) {
+                (edits.get(&key).unwrap_or(&current["snapshots"][&key]), 1)
+            } else if let Some((side, prior)) = generated.get(&key) {
+                (prior, *side)
+            } else {
+                generated.insert(key.clone(), (source, body));
+                continue;
+            };
+            copy_optional(&mut body, chosen);
+            if !same_record((chosen, side), (&body, source), snapshots) {
+                conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
+            }
         }
     }
     let mut result = base.into_converged(donor);

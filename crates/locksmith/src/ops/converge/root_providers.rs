@@ -12,6 +12,7 @@ use crate::{
 type Providers = BTreeMap<String, String>;
 
 struct FinalScope<'a> {
+    config: Option<&'a WorkspaceConfig>,
     declared: &'a Providers,
     bindings: Cow<'a, Providers>,
 }
@@ -31,10 +32,25 @@ struct Pin {
     reference: String,
 }
 
+#[derive(Default)]
 pub(super) struct ReboundGraph {
-    pub(super) snapshots: Vec<(String, (usize, Value))>,
+    pub(super) snapshots: BTreeMap<String, Vec<(usize, Value)>>,
     pub(super) peer_roots: [BTreeSet<String>; 2],
     pub(super) packages: [BTreeSet<String>; 2],
+}
+
+impl ReboundGraph {
+    // Many workspace importers can inherit the same root provider. Keep a
+    // distinct body from the same source so assembly can check the collision.
+    fn record(&mut self, key: String, side: usize, body: Value) {
+        let records = self.snapshots.entry(key).or_default();
+        if !records
+            .iter()
+            .any(|(source, record)| *source == side && *record == body)
+        {
+            records.push((side, body));
+        }
+    }
 }
 
 struct Bound {
@@ -53,9 +69,7 @@ pub(super) fn bind(
     config: Option<&WorkspaceConfig>,
 ) -> Result<ReboundGraph, LockfileError> {
     let inherit = config.is_none_or(|c| c.resolution.workspace_root_peers);
-    let mut peer_roots: [BTreeSet<String>; 2] = Default::default();
-    let mut packages: [BTreeSet<String>; 2] = Default::default();
-    let mut snapshots = Vec::new();
+    let mut rebound = ReboundGraph::default();
     let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), None]);
     if let Some(config) = config {
         peers.configure_context(
@@ -104,6 +118,7 @@ pub(super) fn bind(
         for pass in 0..=roots.len() {
             let declared = peer::importer_providers(importers, &id, inherit);
             let scope = FinalScope {
+                config,
                 bindings: peer::canonical_providers(&declared),
                 declared: &declared,
             };
@@ -151,7 +166,7 @@ pub(super) fn bind(
                     return Err(error);
                 }
                 for (pin, bound) in next {
-                    peer_roots[1 - pin.side].extend(bound.peer_roots);
+                    rebound.peer_roots[1 - pin.side].extend(bound.peer_roots);
                     if let Some(records) = bound.witness {
                         // This root no longer takes a whole closure from either input.
                         let source = if pin.side == 0 {
@@ -165,8 +180,8 @@ pub(super) fn bind(
                             .remove(&pin.name)
                             .unwrap();
                         for (key, record) in records {
-                            packages[pin.side].insert(pin::package_key(&key).to_owned());
-                            snapshots.push((key, (pin.side, record)));
+                            rebound.packages[pin.side].insert(pin::package_key(&key).to_owned());
+                            rebound.record(key, pin.side, record);
                         }
                     }
                 }
@@ -180,12 +195,10 @@ pub(super) fn bind(
             }
         }
     }
-    snapshots.extend(peers.into_rebound_records());
-    Ok(ReboundGraph {
-        snapshots,
-        peer_roots,
-        packages,
-    })
+    for (key, (side, body)) in peers.into_rebound_records() {
+        rebound.record(key, side, body);
+    }
+    Ok(rebound)
 }
 
 fn select(
@@ -208,15 +221,7 @@ fn select(
         &pin.reference,
         graph::section(docs[side], "snapshots"),
     );
-    let mut names = resolve::peer_names(docs[side], &key);
-    if let Some(explicit) = peer::explicit_bindings(&key) {
-        names.extend(
-            explicit
-                .keys()
-                .filter(|n| **n != "patch_hash")
-                .map(|n| (*n).to_owned()),
-        );
-    }
+    let names = super::witness_closure::binding_names(docs[side], &key);
     if !names.iter().any(|n| changed.contains(n.as_str())) {
         return Ok(None);
     }
@@ -291,26 +296,22 @@ fn select(
     let (witness, bindings) = alternate
         .filter(|(_, bindings)| bindings.keys().eq(desired.keys()))
         .ok_or_else(unresolved)?;
-    let records = super::witness_closure::project(
-        docs[side],
-        &key,
-        docs[other],
-        &witness,
-        |n| original.get(n) != desired.get(n),
-        &mut peer_roots,
-    )
-    .ok_or_else(unresolved)?;
-    let reference = if *bindings == desired {
-        pin::reference(name, &witness)
-    } else {
-        let rebound = peers
-            .rebind(other, &witness, &desired, &previous[other])
-            .ok_or_else(unresolved)?;
-        pin::reference(name, &rebound)
+    let config = scope.config.map(Cow::Borrowed).unwrap_or_default();
+    let projection = super::witness_closure::Projection {
+        config: &config,
+        docs,
+        side,
+        previous,
+        original: &original,
+        observed: &bindings,
+        desired: &desired,
     };
+    let (rebound, records) = projection
+        .project(peers, &key, &witness, &mut peer_roots)
+        .ok_or_else(unresolved)?;
     Ok(Some(Bound {
         witness: Some(records),
-        reference,
+        reference: pin::reference(name, &rebound),
         peer_roots,
     }))
 }
