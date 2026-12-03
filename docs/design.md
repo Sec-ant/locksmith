@@ -6,7 +6,7 @@ This document explains the problem Locksmith solves, how a pnpm v9 lockfile repr
 
 [![Locksmith system architecture and data flow](diagrams/locksmith-architecture.svg)](diagrams/locksmith-architecture.svg)
 
-[SVG](diagrams/locksmith-architecture.svg) | [High-resolution PNG](diagrams/locksmith-architecture.png)
+[SVG](diagrams/locksmith-architecture.svg) | [High-resolution PNG](diagrams/locksmith-architecture.png) | [Module layers and dependencies](#code-map)
 
 ## 1. Why a lockfile is not a text file
 
@@ -306,13 +306,32 @@ On success, `merge`, `converge`, and `repair` write YAML to stdout by default. A
 
 ### Code map
 
-`crates/locksmith/src/` is organized as a strict layered DAG (`model` → `yaml` → `lockfile` → `peer` → `resolve` → `ops`):
+A Git driver and a developer running `locksmith merge --context` supply inputs differently. Both call the CLI resolution adapter and use the same Rust merge workflow. A Node application can supply the same three lockfiles and workspace settings in memory. The core accepts documents, manifests and registry evidence as values. The adapters own Git access, disk reads, hook execution and fetching additional evidence.
 
-| Layer | Key modules | Responsibility |
+![Module dependencies in the Rust library, CLI and Node addon](diagrams/module-layers.svg)
+
+Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Both adapters also call the public Rust API. Run `just check-sources` for the direct edges, including cross-crate destinations and the optional benchmark timers. The independent Node build script only configures N-API linking.
+
+| Functional requirement (FR) | Design parameter (DP) | Example of the contract |
 | --- | --- | --- |
-| `model` | `graph`, `config` (`bootstrap`, `compatibility`), `manifest`, `pin`, `schema` (`DocumentKind`), `catalog`, `patch`, `checksum`, `workspace_links`, `registry`, `error` (`PeerIssue`) | Three-layer graph, reachability, workspace rules, checksums, and error types |
-| `yaml` | `source`, `edit`, `format`, `scalars`, `implicit`, `verify` | Raw YAML span parsing, source-reusing emission, in-place text edits, and output self-verification |
-| `lockfile` | `lockfile.rs` | `Lockfile` container bridging `model` and `yaml` (parsing, rendering, validation, and bootstrap checks) |
-| `peer` | `identity`, `index`, `providers`, `context`, `range`, `bindings` (`search`), `rebind`, `exact`, `three_way` | Peer-encoded snapshot identity, peer range policies, cross-source indexing, provider matching, and rebinding |
-| `resolve` | `metadata`, `bootstrap`, `published`, `importers`, `preference`, `assembly`, `rewrite`, `extensions`, `dedupe`, `recovery`, `rebuild` (`environment`, `requirements`) | Shared contextual resolution engine (`MergeInput`, `ContextualMerge`) and duplicate-snapshot recovery |
-| `ops` | `merge`, `converge` (`projection`), `repair`, `inspect` (`peers`, `impact`) | Public workflows (`merge`, `converge`, `repair`, `inspect` / `inspect_peers`) |
+| 1. Interpret pnpm graph records and workspace rules | [Domain model](../crates/locksmith/src/model/) | Follow a workspace link, normalize an override or report an invalid edge. |
+| 2. Read and write pnpm YAML without losing reusable source blocks | [YAML codec](../crates/locksmith/src/yaml/) | Preserve comments on an untouched entry and verify a rewritten block against its value. |
+| 3. Give callers an immutable, validated document handle | [Lockfile and merge inputs](../crates/locksmith/src/lockfile/) | Parse once, select the environment or project document and render the result. |
+| 4. Interpret and reconcile peer bindings | [Peer engine](../crates/locksmith/src/peer/) | Determine which locked provider satisfies a peer range. |
+| 5. Resolve compatible records from locked or supplied evidence | [Shared resolution engine](../crates/locksmith/src/resolve/) | Select importer pins and rebuild affected instances for merge, convergence or repair. |
+| 6. Apply a requested operation to the graph | [Public workflows](../crates/locksmith/src/ops/) | Merge branches, minimize install drift, repair missing records or inspect reachability. |
+| 7. Run those operations in a host application | [CLI](../crates/locksmith-cli/src/) and [Node addon](../crates/locksmith-node/src/) | Translate command arguments or JavaScript values into inputs, then return an exit status or settle a promise. |
+
+The design matrix records which design parameters an FR relies on, including prerequisites. A change to the YAML representation can affect the document handle and the workflows that use it. Peer range evaluation can be exercised directly on model values. Benchmark instrumentation and re-export facades have no independent user requirement.
+
+| FR ＼ DP | 1 Model | 2 YAML | 3 Document | 4 Peers | 5 Resolution | 6 Workflows | 7 Adapters |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 1 Graph and rules | × | | | | | | |
+| 2 YAML fidelity | × | × | | | | | |
+| 3 Document access | × | × | × | | | | |
+| 4 Peer semantics | × | | | × | | | |
+| 5 Record selection | × | × | × | × | × | | |
+| 6 Graph operations | × | × | × | × | × | × | |
+| 7 Host integration | × | × | × | × | × | × | × |
+
+`model/merge_context.rs` holds the inputs shared by resolution and workflows. The lockfile module joins the data model to the YAML codec. Within `ops/merge/`, `workspace_selection.rs` chooses the bootstrap graph and `alternatives.rs` compares interpretations of duplicate snapshots. Rebuilding and selecting records belongs to `resolve/`. The [Rust facade](../crates/locksmith/src/lib.rs) exports these capabilities under the public API names.
