@@ -119,6 +119,8 @@ The root project selects `a@3.0.0`, `b@2.0.0`, and one instance of `lib@1.0.0`. 
 
 Reachability matters. Only importers are entry points. A package or snapshot that no importer can reach is dead weight, and a missing record on a reachable path makes the lockfile invalid. Merge prunes records that no importer reaches. By default, scoped convergence preserves unrelated orphans from the baseline and repair leaves unreachable records in place; passing `--no-orphans` (`no_orphans: true`) prunes all unreachable `snapshots` and `packages` from both project and environment documents. The standalone validator checks references in every record and rejects unreachable records when `--no-orphans` is set.
 
+A local directory and a registry release can supply different artifacts with the same package name and version. For example, an importer can declare `compat` as a file alias for `@org/real`, while a plugin asks for `@org/real` as a peer. When the alias changes, contextual merge and convergence use the locked binding for that same plugin artifact in the selected provider scope. A plugin already bound to the directory can follow the directory change. If the plugin previously used a registry release and the inputs do not establish its new binding, the operation returns `ResolutionRequired`.
+
 ## 3. merge
 
 `merge` combines a common ancestor with two branch locks. It has two modes: a contextual merge driven by the final workspace declarations, and a three-way comparison when no declarations are available. The Git driver uses the contextual mode.
@@ -142,6 +144,8 @@ The contextual merge treats the final manifests as the source of truth:
 3. Follow each selected record through its dependencies. A candidate is eligible only if its peer context can be satisfied by the consumer's selected dependencies.
 4. Assemble the reachable graph: copy the selected snapshots and packages, rebind peers to the selected providers, apply overrides and patches, and apply package extensions.
 5. Validate the result. A missing version or release declaration produces `ResolutionRequired` with a `RegistryRequest`; the caller can supply metadata and retry.
+
+One selected root can itself provide a peer to another. Merge propagates changes until the root references agree with the bindings they supply. Only the settled pass contributes generated snapshots to the result. A root whose provider returns to its starting context keeps its starting pin, including its selected patch.
 
 When several locked candidates are equally suitable, the target branch breaks the tie. The Git driver uses the ref configured in `locksmith.mainline`. The ref must resolve to a commit. With that setting unset, the driver uses the branch pointed to by `origin/HEAD` and its local counterpart. A mainline tip takes precedence over a commit on mainline history. Other ties keep `ours`, including when no mainline is available.
 
