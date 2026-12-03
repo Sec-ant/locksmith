@@ -1,6 +1,7 @@
+//! Decode JavaScript options and map them to core workspace inputs.
 use std::collections::BTreeMap;
 
-use super::Result;
+use crate::diagnostic::{self, Result};
 use locksmith::{
     Lockfile, LockfileError, PeerRules, PeerVersionMatching, RegistryMetadata, RegistryRequest,
     Value, WorkspaceConfig,
@@ -19,11 +20,11 @@ pub(super) fn decode<T: DeserializeOwned>(raw: Value) -> Result<T> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Validate {
     #[serde(default)]
-    pub no_orphans: bool,
+    no_orphans: bool,
     #[serde(default)]
-    pub canonical: bool,
+    canonical: bool,
     #[serde(default)]
-    pub pnpm_major: Option<u64>,
+    pnpm_major: Option<u64>,
 }
 
 impl From<Validate> for locksmith::ValidateOptions {
@@ -40,9 +41,9 @@ impl From<Validate> for locksmith::ValidateOptions {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Format {
     #[serde(default)]
-    pub canonical: bool,
+    canonical: bool,
     #[serde(default)]
-    pub pnpm_major: Option<u64>,
+    pnpm_major: Option<u64>,
 }
 
 impl From<Format> for locksmith::FormatOptions {
@@ -179,7 +180,7 @@ pub(super) struct Converge {
     #[serde(default)]
     no_orphans: bool,
     #[serde(default)]
-    pub canonical: bool,
+    pub(super) canonical: bool,
 }
 
 impl Converge {
@@ -286,7 +287,7 @@ pub(super) struct Repair {
     #[serde(default)]
     rootless: bool,
     #[serde(default)]
-    pub canonical: bool,
+    pub(super) canonical: bool,
 }
 
 impl Repair {
@@ -358,7 +359,7 @@ impl PeerOptions {
     pub(super) fn peers(self, lock: &Lockfile) -> Result<Vec<Value>> {
         lock.validate(locksmith::ValidateOptions::default())?;
         let rules = self.rules(lock)?;
-        Ok(super::diagnostic::peers(locksmith::inspect_peers(
+        Ok(diagnostic::peers(locksmith::inspect_peers(
             lock,
             &rules,
             self.manifests.as_ref(),
