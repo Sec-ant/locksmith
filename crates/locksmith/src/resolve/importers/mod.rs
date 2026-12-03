@@ -17,7 +17,6 @@ pub(super) struct SelectedImporters {
     pub(super) configured_sources: BTreeMap<String, usize>,
 }
 
-#[derive(Clone)]
 struct Pin {
     side: usize,
     reference: String,
@@ -90,14 +89,11 @@ pub(super) fn select(
             &mut configured,
             peers,
         );
-        let original = roots.clone();
-        selector.repatch_roots(id, &mut roots, peers)?;
-        selector.stabilize_root_bindings(
+        let references = selector.stabilized_references(
             id,
-            &mut roots,
+            &roots,
             &importers,
             &previous_scopes,
-            &original,
             preferences,
             peers,
         )?;
@@ -105,7 +101,10 @@ pub(super) fn select(
             if record.get(group).is_none() {
                 record[group] = json!({});
             }
-            record[group][name] = json!({"specifier":specifier,"version":roots[name].reference});
+            let version = references
+                .get(name)
+                .unwrap_or_else(|| &roots[name].reference);
+            record[group][name] = json!({"specifier":specifier,"version":version});
         }
         importers.insert(id.clone(), record);
     }
@@ -278,15 +277,16 @@ impl<'graph> PinSelector<'_, 'graph> {
         }
     }
 
-    fn repatch_roots(
+    fn patched_references<'roots>(
         &self,
         id: &str,
-        roots: &mut BTreeMap<String, Pin>,
+        roots: &'roots BTreeMap<String, Pin>,
         peers: &mut peer::Merger<'_>,
-    ) -> Result<(), LockfileError> {
+    ) -> Result<BTreeMap<&'roots str, String>, LockfileError> {
         let Self {
             sources, output, ..
         } = self;
+        let mut patched = BTreeMap::new();
         for (name, pin) in roots {
             if pin.reference.starts_with("link:") {
                 continue;
@@ -297,53 +297,54 @@ impl<'graph> PinSelector<'_, 'graph> {
             if hash == patch::hash_in_key(&pin.key) {
                 continue;
             }
-            pin.key = peers.repatch(pin.side, &pin.key, hash).ok_or_else(|| {
+            let key = peers.repatch(pin.side, &pin.key, hash).ok_or_else(|| {
                 missing(
                     &["importers", id, name],
                     "patch identity requires the original peer bindings",
                 )
             })?;
-            pin.reference = reference(name, &pin.key);
+            patched.insert(name.as_str(), reference(name, &key));
         }
-        Ok(())
+        Ok(patched)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stabilize_root_bindings(
+    fn stabilized_references<'roots>(
         &self,
         id: &str,
-        roots: &mut BTreeMap<String, Pin>,
+        roots: &'roots BTreeMap<String, Pin>,
         importers: &Map<String, Value>,
         previous_scopes: &[Providers; 4],
-        original: &BTreeMap<String, Pin>,
         preferences: &super::preference::Preferences,
         peers: &mut peer::Merger<'_>,
-    ) -> Result<(), LockfileError> {
+    ) -> Result<BTreeMap<&'roots str, String>, LockfileError> {
         let Self {
             sources, output, ..
         } = self;
         let docs = sources.documents();
         let mut used_sources = [false; 4];
-        for pin in original.values().filter(|pin| !pin.borrowed) {
+        for pin in roots.values().filter(|pin| !pin.borrowed) {
             used_sources[pin.side] = true;
         }
         let previous_bindings = previous_scopes.each_ref().map(peer::canonical_providers);
-        // A root can return to its input scope after another provider settles.
-        // Keep its patched starting pin while provisional passes change it.
-        let mut starting_pins = BTreeMap::<&str, Pin>::new();
+        let mut patched = self.patched_references(id, roots, peers)?;
+        // Each pass starts from the patched input pins. Only peer references that
+        // differ from that starting point enter the next provider scope.
+        let mut current = BTreeMap::<&str, String>::new();
         // Provider changes propagate at most one root dependency per pass in an
         // acyclic peer graph. Existing coherent cycles settle without changes.
-        let mut unsettled = None;
-        for _ in 0..=roots.len() {
+        let mut remaining = roots.len();
+        loop {
             let mut providers = Providers::new();
             for (name, reference) in workspace_root_providers(id, importers, self.context) {
                 providers.insert(name, reference);
             }
-            providers.extend(
-                roots
-                    .iter()
-                    .map(|(name, pin)| (name.clone(), peer::root_provider(id, &pin.reference))),
-            );
+            providers.extend(roots.iter().map(|(name, pin)| {
+                let version = current
+                    .get(name.as_str())
+                    .or_else(|| patched.get(name.as_str()))
+                    .unwrap_or(&pin.reference);
+                (name.clone(), peer::root_provider(id, version))
+            }));
             let provider_bindings = peer::canonical_providers(&providers);
             // Roots selected from the same input see the same provider changes during this pass.
             let changed_providers: [BTreeMap<_, _>; 4] = std::array::from_fn(|side| {
@@ -357,10 +358,10 @@ impl<'graph> PinSelector<'_, 'graph> {
                     .map(|(peer, value)| (peer.clone(), value.clone()))
                     .collect::<BTreeMap<_, _>>()
             });
-            unsettled = None;
+            let mut next = BTreeMap::new();
             let mut unresolved = None;
             peers.begin_pass();
-            for (name, pin) in original {
+            for (name, pin) in roots {
                 if pin.reference.starts_with("link:") {
                     continue;
                 }
@@ -382,13 +383,6 @@ impl<'graph> PinSelector<'_, 'graph> {
                     names.iter().any(|peer| changes.contains_key(peer))
                 };
                 if !needs_rebinding {
-                    if let Some(starting) = starting_pins.remove(name.as_str()) {
-                        let entry = roots.get_mut(name).unwrap();
-                        if entry.reference != starting.reference {
-                            unsettled = Some(name);
-                        }
-                        *entry = starting;
-                    }
                     continue;
                 }
                 let existing = self
@@ -418,6 +412,10 @@ impl<'graph> PinSelector<'_, 'graph> {
                         &previous_bindings[pin.side],
                     ) else {
                         unresolved.get_or_insert(name);
+                        // Another root may still change the scope on the next pass.
+                        if let Some(previous) = current.get(name.as_str()) {
+                            next.insert(name.as_str(), previous.clone());
+                        }
                         continue;
                     };
                     (pin.side, key)
@@ -433,37 +431,36 @@ impl<'graph> PinSelector<'_, 'graph> {
                             "patch identity requires the original peer bindings",
                         )
                     })?;
-                let entry = roots.get_mut(name).unwrap();
-                let next = Pin {
-                    side: resolved_side,
-                    reference: reference(name, &rebound),
-                    key: rebound,
-                    borrowed: entry.borrowed,
-                };
-                let previous = std::mem::replace(entry, next);
-                if previous.reference != entry.reference {
-                    starting_pins.entry(name).or_insert(previous);
-                    unsettled = Some(name);
+                let version = reference(name, &rebound);
+                if &version != patched.get(name.as_str()).unwrap_or(&pin.reference) {
+                    next.insert(name.as_str(), version);
                 }
             }
-            peers.finish_pass(unsettled.is_none() && unresolved.is_none());
-            if unsettled.is_none() {
+            let settled = next == current;
+            peers.finish_pass(settled && unresolved.is_none());
+            if settled {
                 if let Some(name) = unresolved {
                     return Err(missing(
                         &["importers", id, name],
                         "peer bindings cannot be rebuilt from the supplied graphs",
                     ));
                 }
-                break;
+                patched.append(&mut next);
+                return Ok(patched);
             }
+            if remaining == 0 {
+                let name = roots
+                    .keys()
+                    .rfind(|name| current.get(name.as_str()) != next.get(name.as_str()))
+                    .expect("unsettled root");
+                return Err(missing(
+                    &["importers", id, name],
+                    "peer identities do not reach a stable context",
+                ));
+            }
+            remaining -= 1;
+            current = next;
         }
-        if let Some(name) = unsettled {
-            return Err(missing(
-                &["importers", id, name],
-                "peer identities do not reach a stable context",
-            ));
-        }
-        Ok(())
     }
 
     fn importer_witness(
