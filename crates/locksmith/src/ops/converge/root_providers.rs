@@ -215,9 +215,13 @@ fn select(
         .iter()
         .any(|n| changed.contains(n.as_str()) && scope.bindings.get(n) == previous[other].get(n));
     let alternate = if can_witness {
-        resolve::importer_witness((docs[side], &key), docs[other], id, name, |k| {
-            peers.original_context(other, k, &previous[other])
-        })?
+        resolve::importer_witness(
+            (docs[side], &key),
+            [Some((other, docs[other]))],
+            id,
+            name,
+            |other, k| peers.original_context(other, k, &previous[other]),
+        )?
     } else {
         None
     };

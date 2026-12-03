@@ -19,26 +19,18 @@ pub(super) fn dependency<'a>(doc: &'a Value, id: &str, name: &str) -> Option<&'a
         .find_map(|g| importer.get(*g)?.get(name)?.get("version")?.as_str())
 }
 
-/// Find a locked importer instance of the same artifact with compatible ordinary edges.
-/// A matching declaration witnesses its own binding. Other declarations can supply
-/// the instance only when they agree on its snapshot identity.
-pub(crate) fn importer_witness<T>(
+/// Search a declaration in source priority order. Other names may witness its
+/// binding only when all eligible inputs lack a direct match and their aliases agree.
+pub(crate) fn importer_witness<T, const N: usize>(
     (source, key): (&Value, &str),
-    other: &Value,
+    mut inputs: [Option<(usize, &Value)>; N],
     id: &str,
     name: &str,
-    mut evidence: impl FnMut(&str) -> Option<T>,
+    mut evidence: impl FnMut(usize, &str) -> Option<T>,
 ) -> Result<Option<(String, T)>, LockfileError> {
     let locator = pin::package_key(key);
-    let Some(package) = other["packages"].get(locator) else {
-        return Ok(None);
-    };
-    if !graph::same_package(&source["packages"][locator], package) {
-        return Ok(None);
-    }
-    let snapshots = graph::section(other, "snapshots");
     let patch = patch::hash_in_key(key);
-    let mut candidate = |declaration: &str, reference: &str| {
+    let mut candidate = |side, other: &Value, declaration: &str, reference: &str| {
         let release = pin::package_key(reference);
         if release != locator
             && locator
@@ -48,6 +40,7 @@ pub(crate) fn importer_witness<T>(
         {
             return None;
         }
+        let snapshots = graph::section(other, "snapshots");
         let snapshot = graph::snapshot_key(declaration, reference, snapshots);
         if pin::package_key(&snapshot) != locator
             || patch::hash_in_key(&snapshot) != patch
@@ -56,30 +49,48 @@ pub(crate) fn importer_witness<T>(
         {
             return None;
         }
-        let bindings = evidence(&snapshot)?;
+        let bindings = evidence(side, &snapshot)?;
         Some((snapshot, bindings))
     };
-    if let Some(witness) = dependency(other, id, name).and_then(|r| candidate(name, r)) {
-        return Ok(Some(witness));
+    let package = &source["packages"][locator];
+    for input in &mut inputs {
+        let Some((side, other)) = *input else {
+            continue;
+        };
+        if !other["packages"]
+            .get(locator)
+            .is_some_and(|entry| graph::same_package(package, entry))
+        {
+            *input = None;
+            continue;
+        }
+        if let Some(witness) =
+            dependency(other, id, name).and_then(|r| candidate(side, other, name, r))
+        {
+            return Ok(Some(witness));
+        }
     }
-    let importer = &other["importers"][id];
+
     let mut witness = None;
-    for group in schema::DEPENDENCY_GROUPS {
-        for (declaration, entry) in graph::section(importer, group).into_iter().flatten() {
-            if declaration != name
-                && let Some(reference) = entry["version"].as_str()
-                && let Some(found) = candidate(declaration, reference)
-            {
-                if witness
-                    .as_ref()
-                    .is_some_and(|(previous, _)| previous != &found.0)
+    for (side, other) in inputs.into_iter().flatten() {
+        let importer = &other["importers"][id];
+        for group in schema::DEPENDENCY_GROUPS {
+            for (declaration, entry) in graph::section(importer, group).into_iter().flatten() {
+                if declaration != name
+                    && let Some(reference) = entry["version"].as_str()
+                    && let Some(found) = candidate(side, other, declaration, reference)
                 {
-                    return Err(missing(
-                        &["importers", id, name],
-                        "importer aliases witness different peer bindings",
-                    ));
+                    if witness
+                        .as_ref()
+                        .is_some_and(|(previous, _)| previous != &found.0)
+                    {
+                        return Err(missing(
+                            &["importers", id, name],
+                            "importer aliases witness different peer bindings",
+                        ));
+                    }
+                    witness.get_or_insert(found);
                 }
-                witness = Some(found);
             }
         }
     }

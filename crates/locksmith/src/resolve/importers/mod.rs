@@ -382,44 +382,48 @@ impl<'graph> PinSelector<'_, 'graph> {
                 } else {
                     names.iter().any(|peer| changes.contains_key(peer))
                 };
-                if !needs_rebinding {
+                // A borrowed snapshot can already use the selected provider while
+                // importer declarations still disagree on which instance to use.
+                if !needs_rebinding && (!pin.borrowed || names.is_empty()) {
                     continue;
                 }
-                let rebound = self
-                    .importer_witness(
-                        id,
-                        name,
-                        pin,
-                        &names,
-                        &previous_bindings,
-                        &provider_bindings,
-                    )
-                    .and_then(|existing| {
-                        if let Some(binding) = existing {
-                            return Ok(binding);
-                        }
-                        if preferences.contains(id, name)
-                            && let Some(binding) =
-                                self.alternative_witness(pin, &provider_bindings, peers)
-                        {
-                            return Ok(binding);
-                        }
-                        peers
-                            .rebind_importer_changes(
-                                pin.side,
-                                &pin.key,
-                                changes,
-                                &providers,
-                                &previous_bindings[pin.side],
+                let existing = self.importer_witness(
+                    id,
+                    name,
+                    pin,
+                    &names,
+                    &previous_bindings,
+                    &provider_bindings,
+                );
+                if !needs_rebinding && matches!(existing, Ok(None)) {
+                    continue;
+                }
+                let rebound = existing.and_then(|existing| {
+                    if let Some(binding) = existing {
+                        return Ok(binding);
+                    }
+                    if preferences.contains(id, name)
+                        && let Some(binding) =
+                            self.alternative_witness(pin, &provider_bindings, peers)
+                    {
+                        return Ok(binding);
+                    }
+                    peers
+                        .rebind_importer_changes(
+                            pin.side,
+                            &pin.key,
+                            changes,
+                            &providers,
+                            &previous_bindings[pin.side],
+                        )
+                        .map(|key| (pin.side, key))
+                        .ok_or_else(|| {
+                            missing(
+                                &["importers", id, name],
+                                "peer bindings cannot be rebuilt from the supplied graphs",
                             )
-                            .map(|key| (pin.side, key))
-                            .ok_or_else(|| {
-                                missing(
-                                    &["importers", id, name],
-                                    "peer bindings cannot be rebuilt from the supplied graphs",
-                                )
-                            })
-                    });
+                        })
+                });
                 let (resolved_side, rebound) = match rebound {
                     Ok(binding) => binding,
                     Err(error) => {
@@ -483,23 +487,24 @@ impl<'graph> PinSelector<'_, 'graph> {
         let docs = self.sources.documents();
         // A locked importer can establish even an opaque binding when every
         // peer it used has the same provider in the selected scope.
-        for side in self.sources.order {
-            let same_provider =
-                |peer: &String| previous_bindings[side].get(peer) == provider_bindings.get(peer);
-            if !names.iter().all(same_provider) {
-                continue;
-            }
-            let witness =
-                super::importer_witness((docs[pin.side], &pin.key), docs[side], id, name, |key| {
-                    (self.sources.inputs[side].compatibility.accepts(key)
-                        && peer_names(docs[side], key).iter().all(same_provider))
-                    .then_some(())
-                })?;
-            if let Some((key, ())) = witness {
-                return Ok(Some((side, key)));
-            }
-        }
-        Ok(None)
+        let same_provider = |side: usize, peer: &String| {
+            previous_bindings[side].get(peer) == provider_bindings.get(peer)
+        };
+        let inputs = self.sources.order.map(|side| {
+            names
+                .iter()
+                .all(|peer| same_provider(side, peer))
+                .then_some((side, docs[side]))
+        });
+        let witness =
+            super::importer_witness((docs[pin.side], &pin.key), inputs, id, name, |side, key| {
+                (self.sources.inputs[side].compatibility.accepts(key)
+                    && peer_names(docs[side], key)
+                        .iter()
+                        .all(|peer| same_provider(side, peer)))
+                .then_some(side)
+            })?;
+        Ok(witness.map(|(key, side)| (side, key)))
     }
 
     fn alternative_witness(
