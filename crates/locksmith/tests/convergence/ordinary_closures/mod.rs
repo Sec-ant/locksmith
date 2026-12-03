@@ -1,3 +1,5 @@
+mod inherited_providers;
+
 use super::{change, parse};
 use locksmith::{
     ConflictKind, ConvergeOptions, Lockfile, LockfileError, ValidateOptions, WorkspaceConfig,
@@ -787,79 +789,5 @@ fn coalescing_projected_instances_derives_optionality_from_all_final_paths() {
                 .and_then(Value::as_bool),
             (optional == "both").then_some(true)
         );
-    }
-}
-
-#[test]
-fn a_candidate_local_peer_cannot_witness_the_retained_parents_inherited_provider() {
-    for host in [true, false] {
-        let base = optional_host_graph(!host, "1.0.0", "1.0.0");
-        let mut candidate = optional_host_graph(host, "1.0.0", "1.0.0");
-        let inherited_middle = if host {
-            "1.0.0(host@2.0.0)(renderer@1.0.0)"
-        } else {
-            "1.0.0(renderer@1.0.0)"
-        };
-        let local_middle = "1.0.0(renderer@1.0.0)";
-        let inherited_plugin = if host {
-            "1.0.0(host@2.0.0)(palette@1.0.0)(renderer@1.0.0)"
-        } else {
-            "1.0.0(palette@1.0.0)(renderer@1.0.0)"
-        };
-        let local_plugin = "1.0.0(host@3.0.0)(palette@1.0.0)(renderer@1.0.0)";
-        let widget = if host {
-            "widget@1.0.0(host@2.0.0)(renderer@1.0.0)"
-        } else {
-            "widget@1.0.0(renderer@1.0.0)"
-        };
-        let snapshots = candidate["snapshots"].as_object_mut().unwrap();
-        let mut middle = snapshots
-            .remove(&format!("middle@{inherited_middle}"))
-            .unwrap();
-        middle["optionalDependencies"]["host"] = "3.0.0".into();
-        middle["dependencies"]["plugin"] = local_plugin.into();
-        middle["dependencies"]["middle"] = local_middle.into();
-        middle["transitivePeerDependencies"] = json!(["renderer"]);
-        snapshots.insert(format!("middle@{local_middle}"), middle);
-        snapshots.get_mut(widget).unwrap()["dependencies"]["middle"] = local_middle.into();
-        let good = snapshots
-            .remove(&format!("plugin@{inherited_plugin}"))
-            .unwrap();
-        let mut local = good.clone();
-        local["optionalDependencies"]["host"] = "3.0.0".into();
-        snapshots.insert(format!("plugin@{local_plugin}"), local);
-        snapshots.insert("host@3.0.0".into(), json!({"optional":true}));
-        candidate["packages"]["host@3.0.0"] = json!({"resolution":{"integrity":"sha512-host-3"}});
-        assert!(matches!(
-            try_install(base.clone(), candidate.clone()),
-            Err(LockfileError::ResolutionRequired { .. })
-        ));
-        candidate["snapshots"][format!("plugin@{inherited_plugin}")] = good;
-        for name in ["plugin", "held-plugin"] {
-            let mut witnessed = candidate.clone();
-            witnessed["importers"]["."]["dependencies"][name] = if name == "plugin" {
-                json!({"specifier":"1.0.0","version":inherited_plugin})
-            } else {
-                json!({"specifier":"npm:plugin@1.0.0","version":format!("plugin@{inherited_plugin}")})
-            };
-            let result = install(base.clone(), witnessed);
-            let snapshots = &result.project().unwrap()["snapshots"];
-            assert_eq!(
-                snapshots[widget]["dependencies"]["middle"],
-                inherited_middle
-            );
-            let middle = &snapshots[format!("middle@{inherited_middle}")];
-            assert!(middle["optionalDependencies"].get("host").is_none());
-            assert_eq!(
-                middle["transitivePeerDependencies"],
-                json!(["host", "renderer"])
-            );
-            assert_eq!(middle["dependencies"]["plugin"], inherited_plugin);
-            assert_eq!(
-                snapshots[format!("plugin@{inherited_plugin}")]["optionalDependencies"]["host"]
-                    .as_str(),
-                host.then_some("2.0.0")
-            );
-        }
     }
 }

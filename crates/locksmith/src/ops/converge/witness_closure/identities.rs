@@ -42,6 +42,7 @@ pub(super) struct Context<'a> {
 
 #[derive(Clone, PartialEq, Eq, Ord, PartialOrd)]
 enum Provider {
+    Unbound,
     Selected(usize),
     Locked(String),
 }
@@ -52,7 +53,7 @@ impl Context<'_> {
     pub(super) fn assemble(
         &self,
         peers: &mut peer::Merger<'_>,
-        nodes: Vec<Snapshot>,
+        mut nodes: Vec<Snapshot>,
     ) -> Option<(String, BTreeMap<String, Value>)> {
         let original: Vec<_> = nodes.iter().map(|n| n.key.clone()).collect();
         let mut keys = original.clone();
@@ -63,7 +64,15 @@ impl Context<'_> {
                 || node.edges.iter().any(|edge| own.get(&edge.name).is_some())
         });
         if nested {
-            self.resolve_providers(peers, &nodes, &original, &mut keys)?;
+            let sources = self.providers(&nodes);
+            for (node, bindings) in nodes.iter_mut().zip(&sources) {
+                for (name, evidence) in &node.changes {
+                    if *evidence == Evidence::Descendants {
+                        set_transitive(&mut node.body, name, bindings.contains_key(name))?;
+                    }
+                }
+            }
+            self.resolve_providers(peers, &nodes, &sources, &original, &mut keys)?;
         } else {
             // A peer-free ordinary subtree needs no provider dependency graph.
             let sources = Sources::new();
@@ -108,10 +117,10 @@ impl Context<'_> {
         &self,
         peers: &mut peer::Merger<'_>,
         nodes: &[Snapshot],
+        sources: &[Sources],
         original: &[String],
         keys: &mut [String],
     ) -> Option<()> {
-        let sources = self.providers(nodes);
         let mut dependencies = DiGraph::<(), ()>::new();
         for _ in nodes {
             dependencies.add_node(());
@@ -156,34 +165,52 @@ impl Context<'_> {
         Some(())
     }
 
-    /// A direct peer edge identifies a concrete provider. An ordinary child
-    /// contributes the same provider to each transitive peer its parent exposes.
+    /// Propagate peer requests up retained ordinary edges until no new contribution
+    /// reaches a parent. Missing optional peers still contribute a declaration.
+    /// Local providers stop propagation, including on a path that closes a cycle.
     fn providers(&self, nodes: &[Snapshot]) -> Vec<Sources> {
         let doc = self.docs[self.side];
         let mut sources = vec![Sources::new(); nodes.len()];
         let mut parents = vec![Vec::new(); nodes.len()];
+        let mut exposed = Vec::with_capacity(nodes.len());
         let mut pending = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
-            let own = &doc["packages"][pin::package_key(&node.key)]["peerDependencies"];
+            let package = &doc["packages"][pin::package_key(&node.key)];
+            let own = &package["peerDependencies"];
+            let mut names: BTreeSet<_> = graph::transitive(&node.body)
+                .chain(
+                    node.changes
+                        .iter()
+                        .filter(|(_, evidence)| **evidence == Evidence::Descendants)
+                        .map(|(name, _)| name.as_str()),
+                )
+                .filter(|name| own.get(*name).is_none())
+                .collect();
+            if !names.is_empty() {
+                for local in local_names(&node.body, package) {
+                    names.remove(local);
+                }
+            }
+            exposed.push(names);
             for edge in &node.edges {
                 if own.get(&edge.name).is_none() {
                     parents[edge.target].push(i);
                 }
             }
             for (name, _) in own.as_object().into_iter().flatten() {
-                for group in ["dependencies", "optionalDependencies"] {
-                    if let Some(reference) = node.body[group][name].as_str() {
-                        let provider = node
-                            .edges
+                let provider = graph::dependency(&node.body, name).map_or(
+                    Provider::Unbound,
+                    |(group, reference)| {
+                        node.edges
                             .iter()
                             .find(|e| e.group == group && e.name == *name)
                             .map_or_else(
                                 || Provider::Locked(reference.into()),
                                 |e| Provider::Selected(e.target),
-                            );
-                        pending.push((i, name.clone(), provider));
-                    }
-                }
+                            )
+                    },
+                );
+                pending.push((i, name.clone(), provider));
             }
         }
         while let Some((i, name, provider)) = pending.pop() {
@@ -195,11 +222,7 @@ impl Context<'_> {
                 continue;
             }
             for &parent in &parents[i] {
-                let body = &nodes[parent].body;
-                if graph::transitive(body).any(|n| n == name)
-                    && body["dependencies"].get(&name).is_none()
-                    && body["optionalDependencies"].get(&name).is_none()
-                {
+                if exposed[parent].contains(name.as_str()) {
                     pending.push((parent, name.clone(), provider.clone()));
                 }
             }
@@ -223,24 +246,32 @@ impl Context<'_> {
         let old = peers.original_context(self.side, selected, &self.previous[self.side])?;
         let mut target = (*old).clone();
         let reference = |name: &str, source: &Provider| match source {
-            Provider::Selected(i) => pin::reference(name, &keys[*i]),
-            Provider::Locked(reference) => reference.clone(),
+            Provider::Unbound => None,
+            Provider::Selected(i) => Some((pin::reference(name, &keys[*i]), self.side)),
+            Provider::Locked(reference) => Some((reference.clone(), 1 - self.side)),
         };
         for (name, evidence) in &node.changes {
             let desired = self.desired.get(name);
             if *evidence == Evidence::Descendants {
-                let confirmed = match (desired, sources.get(name)) {
-                    (Some(value), Some(providers)) => providers.iter().all(|source| {
-                        peer::same_binding(
-                            value,
-                            &reference(name, source),
-                            self.config.resolution.lock.dedupe_peers,
-                        )
-                    }),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !confirmed {
+                let mut bound = false;
+                for (actual, side) in sources
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|source| reference(name, source))
+                {
+                    bound = true;
+                    if !super::super::snapshot_equivalence::same_reference(
+                        name,
+                        (desired?, 1 - self.side),
+                        (&actual, side),
+                        self.docs.map(|doc| graph::section(doc, "snapshots")),
+                        self.config.resolution.lock.dedupe_peers,
+                    ) {
+                        return None;
+                    }
+                }
+                if desired.is_some() != bound {
                     return None;
                 }
             }
@@ -256,7 +287,7 @@ impl Context<'_> {
             }
             let mut values: BTreeSet<_> = providers
                 .iter()
-                .map(|source| reference(name, source))
+                .filter_map(|source| reference(name, source).map(|(reference, _)| reference))
                 .collect();
             if values.len() != 1 && self.config.resolution.lock.dedupe_peers {
                 // A flattened transitive binding can denote one release shared
@@ -302,4 +333,43 @@ impl Context<'_> {
             doc,
         )
     }
+}
+
+/// Ordinary dependencies, including aliased providers, shadow the enclosing scope.
+pub(super) fn local_names<'a>(
+    body: &'a Value,
+    package: &'a Value,
+) -> impl Iterator<Item = &'a str> {
+    ["dependencies", "optionalDependencies"]
+        .into_iter()
+        .flat_map(|group| graph::section(body, group).into_iter().flatten())
+        .filter(|(name, _)| package["peerDependencies"].get(*name).is_none())
+        .filter_map(|(name, value)| {
+            Some([
+                name.as_str(),
+                peer::canonical_binding(name, value.as_str()?).0,
+            ])
+        })
+        .flatten()
+}
+
+fn set_transitive(body: &mut Value, name: &str, exposed: bool) -> Option<()> {
+    if graph::transitive(body).any(|n| n == name) == exposed {
+        return Some(());
+    }
+    let field = "transitivePeerDependencies";
+    if exposed {
+        body.as_object_mut()?
+            .entry(field)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()?
+            .push(name.into());
+    } else {
+        let entries = body[field].as_array_mut()?;
+        entries.retain(|v| v.as_str() != Some(name));
+        if entries.is_empty() {
+            body.as_object_mut()?.remove(field);
+        }
+    }
+    Some(())
 }

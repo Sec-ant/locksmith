@@ -53,6 +53,25 @@ struct Input {
 }
 
 impl Projection<'_> {
+    fn same_binding(
+        &self,
+        name: &str,
+        a: Option<&String>,
+        b: Option<&String>,
+        sides: [usize; 2],
+    ) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => super::snapshot_equivalence::same_reference(
+                name,
+                (a, sides[0]),
+                (b, sides[1]),
+                self.docs.map(|doc| graph::section(doc, "snapshots")),
+                false,
+            ),
+            _ => a.is_none() && b.is_none(),
+        }
+    }
+
     fn changes(
         &self,
         peers: &mut peer::Merger<'_>,
@@ -75,28 +94,35 @@ impl Projection<'_> {
         let witness = witness?;
         let old = peers.original_context(self.side, key, &self.previous[self.side])?;
         let seen = peers.original_context(1 - self.side, witness, &self.previous[1 - self.side])?;
-        let witness_scope = child_scope(
-            inherited,
-            &other["snapshots"][witness],
-            &other["packages"][pin::package_key(witness)],
-        )?;
         let mut changes = Changes::new();
         for name in names {
-            if old.get(&name) != self.original.get(&name)
-                || old.get(&name) == self.desired.get(&name)
-            {
+            let side = self.side;
+            if !self.same_binding(
+                &name,
+                old.get(&name),
+                self.original.get(&name),
+                [side, side],
+            ) || self.same_binding(
+                &name,
+                old.get(&name),
+                self.desired.get(&name),
+                [side, 1 - side],
+            ) {
                 continue;
             }
-            let witnessed = seen.get(&name) == self.observed.get(&name);
             let external = doc["packages"][pin::package_key(key)]["peerDependencies"]
                 .get(&name)
-                .is_none()
-                && graph::transitive(&doc["snapshots"][key]).any(|n| n == name);
-            let evidence = if external && (!witnessed || !witness_scope.contains(&name)) {
-                // A candidate's local provider hides its descendants' external interface,
-                // including when both roots report the inherited optional peer as absent.
+                .is_none();
+            let evidence = if external {
+                // The selected children own the transitive interface, even if a
+                // deeper local provider hid it from every ancestor in the witness.
                 Evidence::Descendants
-            } else if witnessed {
+            } else if self.same_binding(
+                &name,
+                seen.get(&name),
+                self.observed.get(&name),
+                [1 - side; 2],
+            ) {
                 Evidence::Witness
             } else {
                 return None;
@@ -153,7 +179,7 @@ impl Projection<'_> {
                 .as_deref()
                 .and_then(|key| other["snapshots"].get(key));
             let mut body = original.clone();
-            let inherited = child_scope(&input.inherited, original, package)?;
+            let inherited = child_scope(&input.inherited, original, package);
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
                     if package["peerDependencies"].get(name).is_some() && changes.contains_key(name)
@@ -212,7 +238,6 @@ impl Projection<'_> {
                 && !changes.is_empty()
             {
                 self.apply_peers(&changes, package, record, &mut body, supplied)?;
-                update_transitive(&mut body, record, &changes)?;
             }
             nodes.push(identities::Snapshot {
                 key: input.key,
@@ -259,12 +284,14 @@ impl Projection<'_> {
             .into_iter()
             .all(|name| {
                 let local = old.get(&name);
-                let expected = if inherited.contains(&name) && local == self.original.get(&name) {
-                    self.observed.get(&name)
+                let (expected, origin) = if inherited.contains(&name)
+                    && self.same_binding(&name, local, self.original.get(&name), [side; 2])
+                {
+                    (self.observed.get(&name), other)
                 } else {
-                    local
+                    (local, side)
                 };
-                bindings.get(&name) == expected
+                self.same_binding(&name, bindings.get(&name), expected, [other, origin])
             })
             .then_some(witness)
     }
@@ -323,49 +350,14 @@ fn child_scope(
     inherited: &Rc<BTreeSet<String>>,
     original: &Value,
     package: &Value,
-) -> Option<Rc<BTreeSet<String>>> {
-    let mut inherited = inherited.clone();
-    for group in ["dependencies", "optionalDependencies"] {
-        for (name, value) in graph::section(original, group).into_iter().flatten() {
-            if package["peerDependencies"].get(name).is_none() {
-                let actual = peer::canonical_binding(name, value.as_str()?).0;
-                for n in [name.as_str(), actual] {
-                    if inherited.contains(n) {
-                        Rc::make_mut(&mut inherited).remove(n);
-                    }
-                }
-            }
+) -> Rc<BTreeSet<String>> {
+    let mut scope = inherited.clone();
+    for name in identities::local_names(original, package) {
+        if scope.contains(name) {
+            Rc::make_mut(&mut scope).remove(name);
         }
     }
-    Some(inherited)
-}
-
-fn update_transitive(body: &mut Value, candidate: &Value, changes: &Changes) -> Option<()> {
-    let field = "transitivePeerDependencies";
-    for (name, evidence) in changes {
-        if *evidence == Evidence::Descendants {
-            continue;
-        }
-        let old = graph::transitive(body).any(|n| n == name);
-        let observed = graph::transitive(candidate).any(|n| n == name);
-        if old == observed {
-            continue;
-        }
-        if observed {
-            body.as_object_mut()?
-                .entry(field)
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()?
-                .push(name.as_str().into());
-        } else {
-            let entries = body[field].as_array_mut()?;
-            entries.retain(|value| value.as_str() != Some(name));
-            if entries.is_empty() {
-                body.as_object_mut()?.remove(field);
-            }
-        }
-    }
-    Some(())
+    scope
 }
 
 /// Follow corresponding edges in both inputs. A missing edge may reuse an

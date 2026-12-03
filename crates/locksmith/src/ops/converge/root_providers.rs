@@ -237,7 +237,7 @@ fn select(
     let can_witness = names
         .iter()
         .any(|n| changed.contains(n.as_str()) && scope.bindings.get(n) == previous[other].get(n));
-    let alternate = if can_witness {
+    let mut alternate = if can_witness {
         resolve::importer_witness(
             (docs[side], &key),
             [Some((other, docs[other]))],
@@ -249,12 +249,23 @@ fn select(
         None
     };
     let mut desired = (*original).clone();
+    let mut needs_descendants = false;
     let mut peer_roots = Vec::new();
     let snapshots = graph::section(docs[other], "snapshots");
     for n in names.iter().filter(|n| changed.contains(n.as_str())) {
-        if let Some((_, bindings)) = &alternate
+        if let Some((_, bindings)) = &mut alternate
             && scope.bindings.get(n) == previous[other].get(n)
         {
+            // An ordinary provider deeper in the candidate can hide this peer
+            // from its root. Only the retained children can prove that binding.
+            if !bindings.contains_key(n)
+                && graph::transitive(&docs[side]["snapshots"][&key]).any(|p| p == n)
+            {
+                needs_descendants = true;
+                if let Some(value) = scope.bindings.get(n) {
+                    std::rc::Rc::make_mut(bindings).insert(n.clone(), value.clone());
+                }
+            }
             if let Some(value) = bindings.get(n) {
                 if original.get(n) != Some(value) && !value.starts_with("link:") {
                     let peer = graph::snapshot_key(n, value, snapshots);
@@ -282,7 +293,8 @@ fn select(
     }
     // Rebind the selected consumer so its ordinary dependencies keep their
     // original graph. A locked peer can be reachable only through the witness.
-    if original.keys().eq(desired.keys())
+    if !needs_descendants
+        && original.keys().eq(desired.keys())
         && let Some(rebound) = peers.rebind(side, &key, &desired, &previous[side])
     {
         return Ok(Some(Bound {
