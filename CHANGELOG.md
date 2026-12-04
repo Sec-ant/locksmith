@@ -1,3 +1,14 @@
+## 0.5.4 (2026-12-04)
+
+### Fixes
+
+- Convergence preserves ordinary child pins when a retained package gains or loses a peer. Switching from a registry peer to an aliased local directory requires matching locked evidence. Local providers shadow inherited peers, and retained wrappers continue to expose unbound optional peers. Shared snapshots accept equivalent references and derive optionality from the final graph. When configuration is omitted, linked-peer identities use the encoding supported by the input locks.
+- Rebind peers supplied by renamed file dependencies during contextual merges, including directories with `@` in their paths.
+- Reduce temporary allocations when `inspect` traverses workspace dependencies.
+- Exclude leftover build files when packing the npm wrapper and native binaries.
+- Reject conflicting registry routes for the same scope before fetching package metadata, regardless of declaration order.
+- Keep the original importer pin when peer resolution returns to its starting provider context during a contextual merge.
+
 ## 0.5.3 (2026-12-02)
 
 ### Fixes
