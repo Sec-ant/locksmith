@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "es-locksmith"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64",
  "indexmap",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "locksmith-cli"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "locksmith-node"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "es-locksmith",
  "napi",
