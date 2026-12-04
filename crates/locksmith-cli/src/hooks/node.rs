@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::Result;
+use crate::status::Result;
 use serde::Deserialize;
 
 static RUNTIME: OnceLock<(String, String)> = OnceLock::new();

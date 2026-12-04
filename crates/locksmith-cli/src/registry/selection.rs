@@ -1,5 +1,5 @@
 use super::{Packument, Registry};
-use crate::Result;
+use crate::status::Result;
 use jiff::Timestamp;
 use node_semver::{Range, Version};
 use serde::Deserialize;

@@ -2,6 +2,8 @@ use locksmith::{LockfileError, PeerIssue, RegistryRequest, Value};
 use napi::{Env, Error, JsValue, bindgen_prelude::JsObjectValue};
 use serde_json::json;
 
+pub(super) type Result<T> = std::result::Result<T, LockfileError>;
+
 pub(super) fn peers(issues: Vec<PeerIssue>) -> Vec<Value> {
     issues
         .into_iter()

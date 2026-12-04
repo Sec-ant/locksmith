@@ -341,19 +341,20 @@ impl Projector<'_> {
                 } else {
                     let original = self.bindings(0, old)?;
                     let installed = self.bindings(1, next)?;
-                    peer::projected_identity(
-                        [old, next],
-                        [&original, &installed],
-                        &pins,
-                        self.config,
-                        self.docs[1],
-                    )
-                    .ok_or_else(|| {
-                        missing(
-                            &["snapshots", old],
-                            "installed identity does not verify the projected peer bindings",
+                    self.peers
+                        .projected_identity(
+                            [old, next],
+                            [&original, &installed],
+                            &pins,
+                            self.config,
+                            self.docs[1],
                         )
-                    })?
+                        .ok_or_else(|| {
+                            missing(
+                                &["snapshots", old],
+                                "installed identity does not verify the projected peer bindings",
+                            )
+                        })?
                 };
             }
         }

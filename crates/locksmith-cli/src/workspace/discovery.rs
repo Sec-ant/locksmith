@@ -10,8 +10,8 @@ use glob::{MatchOptions, Pattern};
 use serde_json::Value;
 
 use crate::{
-    Result,
     git::{self, Blobs},
+    status::Result,
 };
 
 use super::{MANIFEST_NAMES, Project, parse_manifest, patterns};
@@ -672,34 +672,5 @@ fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
 
 /// Normalize a parent-relative glob match without resolving symlinks in its importer ID.
 fn importer_id(root: &Path, path: &str) -> String {
-    retrace(root, path, false)
-}
-
-pub(super) fn retrace(root: &Path, path: &str, pattern: bool) -> String {
-    if !path.starts_with("../") && path != ".." {
-        return path.to_owned();
-    }
-    let mut parts = path.split('/').peekable();
-    let mut base = root;
-    while parts.next_if_eq(&"..").is_some() {
-        base = base.parent().unwrap_or(base);
-    }
-    let mut from = root
-        .strip_prefix(base)
-        .expect("workspace ancestor")
-        .components()
-        .peekable();
-    while from.peek().is_some_and(|part| {
-        parts.peek().is_some_and(|name| {
-            part.as_os_str() == *name
-                && !(pattern && name.contains(['*', '?', '[', '{', '(', '\\']))
-        })
-    }) {
-        from.next();
-        parts.next();
-    }
-    std::iter::repeat_n("..", from.count())
-        .chain(parts)
-        .collect::<Vec<_>>()
-        .join("/")
+    patterns::retrace(root, path, false)
 }

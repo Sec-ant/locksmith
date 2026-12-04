@@ -451,7 +451,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
- "syn 2.0.119",
  "tempfile",
  "thiserror 1.0.69",
  "url",
@@ -1926,6 +1925,18 @@ name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
+
+[[package]]
+name = "source-checks"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+]
 
 [[package]]
 name = "stable_deref_trait"

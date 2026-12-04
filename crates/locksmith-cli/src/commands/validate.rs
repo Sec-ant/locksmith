@@ -9,12 +9,12 @@ use locksmith::{Lockfile, LockfileError};
 use serde_json::json;
 
 use crate::{
-    ExitStatus, Result,
+    status::{ExitStatus, Result},
     ui::Ui,
     workspace::{self, Members, Project},
 };
 
-pub fn run(
+pub(super) fn run(
     file: &Path,
     check_workspace: bool,
     options: locksmith::ValidateOptions,
@@ -44,7 +44,7 @@ pub fn run(
             Ok(())
         }
         Err(error) => {
-            let code = crate::error_status(error.as_ref(), true);
+            let code = crate::status::error_status(error.as_ref(), true);
             let report = match error.downcast_ref::<LockfileError>() {
                 Some(LockfileError::InvalidGraph(issues)) => json!({
                     "ok": false,
@@ -143,7 +143,7 @@ fn check(
     let hooks =
         crate::hooks::Hooks::working(&mut project, &canonical_root, workspace_root, max_depth, ui)?;
     hooks.prepare()?;
-    let config = super::bootstrap_configuration(
+    let config = crate::resolution::bootstrap_configuration(
         project.configuration()?,
         &project.config,
         Some((&lock).into()),

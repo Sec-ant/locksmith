@@ -11,14 +11,14 @@ use std::{
 use locksmith::{Lockfile, MergeContext};
 
 use crate::{
-    ExitStatus, Result,
     args::DriverSetupArgs,
     git,
+    status::{ExitStatus, Result},
     ui::{Ui, write_atomic},
     workspace,
 };
 
-use super::merge;
+use crate::lock_inputs::Sources;
 use workspace::{Members, Project};
 
 fn project_conflicts(
@@ -123,7 +123,7 @@ fn detect_local_driver_bin() -> Option<String> {
     Some(full.to_string_lossy().into_owned())
 }
 
-pub fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
+pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
     let bin = match &args.bin {
         Some(bin) => bin.clone(),
         None if !args.global => detect_local_driver_bin().unwrap_or_else(|| "locksmith".into()),
@@ -190,7 +190,7 @@ pub fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
     Ok(())
 }
 
-pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> Result<()> {
+pub(super) fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> Result<()> {
     let prefix = path
         .strip_suffix("pnpm-lock.yaml")
         .filter(|p| p.is_empty() || p.ends_with('/'))
@@ -242,7 +242,7 @@ pub fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> R
 /// Importers use the declarations produced by executing the target hook.
 fn check_hook_declarations(
     result: &Lockfile,
-    sources: &merge::Sources,
+    sources: &Sources,
     context: &MergeContext<'_>,
     revisions: &[String; 3],
     merged_tree: &str,
@@ -276,8 +276,8 @@ fn check_hook_declarations(
     }
     let parsed;
     let locks = match sources {
-        merge::Sources::Parsed(locks) => locks.each_ref().map(Some),
-        merge::Sources::Yaml(text) => {
+        Sources::Parsed(locks) => locks.each_ref().map(Some),
+        Sources::Yaml(text) => {
             parsed = text.each_ref().map(|yaml| Lockfile::parse(yaml).ok());
             parsed.each_ref().map(Option::as_ref)
         }
@@ -357,7 +357,7 @@ fn resolve(
         .filter(|p| p.as_slice() != path.as_bytes())
         .cloned()
         .collect();
-    let locks = merge::Sources::read(files)?;
+    let locks = Sources::read(files)?;
     let target = git::preferred_target(&inputs)?;
     ui.verbose(format!(
         "git merge driver resolving {path} (preferred target: {})",
@@ -384,7 +384,7 @@ fn resolve(
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
             let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
             let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts, ui)?;
-            let config = super::bootstrap_configuration(
+            let config = crate::resolution::bootstrap_configuration(
                 project.configuration()?,
                 &project.config,
                 lock.map(Into::into),
@@ -439,7 +439,14 @@ fn resolve(
         settings: settings.as_deref(),
         credentials: credentials.as_deref(),
     });
-    let result = merge::with_context(&merge, &context, &project.config, &hooks, network, ui)?;
+    let result = crate::resolution::merge_with_context(
+        &merge,
+        &context,
+        &project.config,
+        &hooks,
+        network,
+        ui,
+    )?;
     check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;
     hooks.check_lock(&result)?;
     Ok(result.to_yaml(locksmith::FormatOptions::default())?)

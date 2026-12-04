@@ -7,7 +7,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
 };
 
-use super::Result;
+use crate::status::Result;
 
 mod tree;
 use tree::TreeEntry;

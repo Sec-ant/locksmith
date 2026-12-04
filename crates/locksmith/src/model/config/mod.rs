@@ -8,6 +8,7 @@ const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 mod bootstrap;
 mod compatibility;
 mod hooks;
+mod manifest_extensions;
 pub use hooks::{pnpmfile_paths, workspace_file_path};
 
 pub(crate) use bootstrap::locked_config_resolution;

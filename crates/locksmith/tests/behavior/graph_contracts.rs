@@ -1,0 +1,378 @@
+use super::{dep, graph, lock};
+use locksmith::{Lockfile, LockfileError, merge};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn workspace_validation_checks_pnpmfile_checksum_with_effective_manifests() {
+    // SHA-256 over the two distinct pnpmfile contents.
+    let recorded = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let changed = "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=";
+    let project = json!({"lockfileVersion": "9.0", "importers": {".": {}}});
+    let manifests = BTreeMap::from([(".".into(), json!({}))]);
+    for (lock_checksum, configured, matches) in [
+        (None, json!({}), true),
+        (Some(recorded), json!({"pnpmfileChecksum": recorded}), true),
+        (Some(recorded), json!({"pnpmfileChecksum": changed}), false),
+        (Some(recorded), json!({}), false),
+        (None, json!({"pnpmfileChecksum": recorded}), false),
+    ] {
+        let mut document = project.clone();
+        if let Some(checksum) = lock_checksum {
+            document["pnpmfileChecksum"] = json!(checksum);
+        }
+        let result = lock(document).validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &locksmith::WorkspaceConfig::from_pnpm(&configured).unwrap(),
+            &BTreeMap::new(),
+            locksmith::ValidateOptions::default(),
+            |_| Ok(None),
+        );
+        if matches {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(LockfileError::ManifestMismatch { message, .. })
+                    if message.contains("pnpmfileChecksum")
+            ));
+        }
+    }
+}
+
+#[test]
+fn patch_hashes_must_be_declared() {
+    let mut donor = graph(
+        json!({"app":{"dependencies":{"pkg":dep("1.0.0(patch_hash=abc)")}}}),
+        json!({"pkg@1.0.0(patch_hash=abc)":{}}),
+    );
+    assert!(
+        lock(donor.clone())
+            .validate(locksmith::ValidateOptions::default())
+            .is_err()
+    );
+    for patch in [
+        json!("abc"),
+        json!({"hash":"abc","path":"patches/pkg.patch"}),
+    ] {
+        donor["patchedDependencies"] = json!({"pkg@1.0.0":patch});
+        lock(donor.clone())
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_snapshot_patch_marker_needs_a_hash_and_closing_parenthesis() {
+    for reference in [
+        "1.0.0(patch_hash=abc",
+        "1.0.0(patch_hash=)",
+        "1.0.0(patch_hash=abc)(patch_hash=def)",
+        "1.0.0(host@1.0.0)(patch_hash=abc)",
+    ] {
+        let key = format!("pkg@{reference}");
+        let mut document = graph(
+            json!({".":{"dependencies":{"pkg":dep(reference)}}}),
+            json!({key:{}}),
+        );
+        assert!(
+            lock(document.clone())
+                .validate(locksmith::ValidateOptions::default())
+                .is_err(),
+            "{reference}"
+        );
+        document["patchedDependencies"] = json!({"pkg@1.0.0":"abc"});
+        assert!(
+            lock(document)
+                .validate(locksmith::ValidateOptions::default())
+                .is_err(),
+            "{reference}"
+        );
+    }
+}
+
+#[test]
+fn missing_snapshot_package_or_version_is_an_error() {
+    let baseline = graph(
+        json!({"app":{"dependencies":{"pkg":dep("1.0.0")}}}),
+        json!({"pkg@1.0.0":{}}),
+    );
+    for (section, key) in [("packages", "pkg@1.0.0"), ("snapshots", "pkg@1.0.0")] {
+        let mut broken = baseline.clone();
+        broken[section].as_object_mut().unwrap().remove(key);
+        assert!(
+            lock(broken)
+                .validate(locksmith::ValidateOptions::default())
+                .is_err()
+        );
+    }
+    let mut broken = baseline;
+    broken["importers"]["app"]["dependencies"]["pkg"]["version"] = json!(null);
+    assert!(
+        lock(broken)
+            .validate(locksmith::ValidateOptions::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_catalog() {
+    let url = "https://registry.example/tool(1).tgz";
+    let key = format!("tool@{url}");
+    let mut value = graph(
+        json!({".":{"dependencies":{"tool":{"specifier":"catalog:", "version":url}}}}),
+        json!({&key:{}}),
+    );
+    value["catalogs"] = json!({"default":{"tool":{"specifier":url,"version":"1.2.3"}}});
+    value["packages"][&key] = json!({"resolution":{"tarball":url},"version":"1.2.3"});
+    let validate = |doc| lock(doc).validate(locksmith::ValidateOptions::default());
+    validate(value.clone()).unwrap();
+    let mut redirected = value.clone();
+    redirected["catalogs"]["default"]["tool"]["specifier"] =
+        json!("https://REGISTRY.example:443/dir/../tool(1).tgz");
+    redirected["packages"][&key]["resolution"] = json!({"tarball":"https://cdn.example/content.tgz",
+        "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="});
+    validate(redirected.clone()).unwrap();
+    for (field, bad) in [
+        ("integrity", "sha256-invalid"),
+        ("tarball", "file:tool.tgz"),
+    ] {
+        let mut invalid = redirected.clone();
+        invalid["packages"][&key]["resolution"][field] = json!(bad);
+        assert!(validate(invalid).is_err(), "{field}");
+    }
+
+    // Aliased tarball URL recorded as `real-package@URL` in the importer and packages section.
+    let alias_url = "https://registry.example/real-package(1).tgz";
+    let alias_key = format!("real-package@{alias_url}");
+    let mut aliased = graph(
+        json!({".":{"dependencies":{"alias":{"specifier":"catalog:", "version":&alias_key}}}}),
+        json!({&alias_key:{}}),
+    );
+    aliased["catalogs"] = json!({"default":{"alias":{"specifier":alias_url,"version":"1.2.3"}}});
+    aliased["packages"][&alias_key] = json!({"resolution":{"tarball":alias_url},"version":"1.2.3"});
+    validate(aliased).unwrap();
+
+    // Tarball URL ending with `)` in pnpm 10's exact lockfile shape:
+    // `packages` strips the trailing `(1)` while `snapshots` and `resolution.tarball` keep it.
+    let paren_url = "https://registry.example/tool.tgz?build=(1)";
+    let paren_doc = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": paren_url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": paren_url}
+                }
+            }
+        },
+        "packages": {
+            "tool@https://registry.example/tool.tgz?build=": {
+                "resolution": {"tarball": paren_url},
+                "version": "1.2.3"
+            }
+        },
+        "snapshots": {
+            format!("tool@{paren_url}"): {}
+        }
+    });
+    validate(paren_doc.clone()).unwrap();
+    let mut shadow = paren_doc;
+    let normalized = "tool@https://registry.example/tool.tgz?build=";
+    shadow["packages"][format!("tool@{paren_url}")] = shadow["packages"][normalized].clone();
+    shadow["packages"][normalized]["version"] = json!("9.9.9");
+    assert!(validate(shadow).is_err());
+
+    // The catalog URL ends with a literal peer-shaped group. Only groups
+    // appended after the complete declared URL identify peer instances.
+    let literal = "https://registry.example/tool.tgz?build=(peer@2.0.0)";
+    for suffix in ["", "(host@3.0.0)", "(host@3.0.0)(peer@4.0.0)"] {
+        let reference = format!("@scope/tool@{literal}{suffix}");
+        let mut doc = graph(
+            json!({".":{"dependencies":{"alias":{"specifier":"catalog:","version":reference}}}}),
+            json!({&reference:{}}),
+        );
+        doc["catalogs"] = json!({"default":{"alias":{"specifier":literal,"version":"1.2.3"}}});
+        doc["packages"]["@scope/tool@https://registry.example/tool.tgz?build="] =
+            json!({"resolution":{"tarball":literal},"version":"1.2.3"});
+        validate(doc.clone()).unwrap();
+        doc["catalogs"]["default"]["alias"]["specifier"] =
+            json!("https://registry.example/tool.tgz?build=(other@2.0.0)");
+        assert!(validate(doc).is_err());
+    }
+
+    // Percent-encoded parentheses in the importer pin and packages key also validate.
+    let encoded_url = "https://registry.example/tool.tgz?build=%281%29";
+    let encoded_key = format!("tool@{encoded_url}");
+    let encoded_doc = json!({
+        "lockfileVersion": "9.0",
+        "catalogs": {
+            "default": {
+                "tool": {"specifier": paren_url, "version": "1.2.3"}
+            }
+        },
+        "importers": {
+            ".": {
+                "dependencies": {
+                    "tool": {"specifier": "catalog:", "version": encoded_url}
+                }
+            }
+        },
+        "packages": {
+            &encoded_key: {
+                "resolution": {"tarball": paren_url},
+                "version": "1.2.3"
+            }
+        },
+        "snapshots": {
+            &encoded_key: {}
+        }
+    });
+    validate(encoded_doc).unwrap();
+
+    let mut wrong_release = value.clone();
+    wrong_release["catalogs"]["default"]["tool"]["version"] = json!("1.2.4");
+    assert!(validate(wrong_release).is_err());
+    value["catalogs"]["default"]["tool"]["specifier"] = json!("https://registry.example/other.tgz");
+    assert!(validate(value).is_err());
+}
+
+#[test]
+fn catalogs_support_scoped_npm_aliases() {
+    let mut value = graph(
+        json!({"app":{"dependencies":{"compiler":{"specifier":"catalog:tools","version":"@scope/compiler@6.0.2"}}}}),
+        json!({"@scope/compiler@6.0.2":{}}),
+    );
+    value["catalogs"] =
+        json!({"tools":{"compiler":{"specifier":"npm:@scope/compiler@^6.0.0","version":"6.0.2"}}});
+    lock(value)
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
+}
+
+#[test]
+fn inspecting_peer_variants_preserves_legitimate_distinct_instances() {
+    let value = graph(
+        json!({"app":{"dependencies":{"ui":dep("1.0.0(peer@1.0.0)"),"plugin":dep("1.0.0")}}}),
+        json!({
+            "ui@1.0.0(peer@1.0.0)":{},"ui@1.0.0(peer@2.0.0)":{},
+            "plugin@1.0.0":{"dependencies":{"ui":"1.0.0(peer@2.0.0)"}}
+        }),
+    );
+    let lockfile = lock(value);
+    lockfile
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
+    let closure = lockfile.dependency_closure("app").unwrap();
+    assert_eq!(closure.variants()["ui@1.0.0"].len(), 2);
+    assert_eq!(closure.snapshots.len(), 3);
+    assert!(lockfile.dependency_closure("missing").is_err());
+}
+
+#[test]
+fn a_patch_for_another_package_does_not_authorize_the_hash() {
+    let mut value = graph(
+        json!({"app":{"dependencies":{"pkg":dep("1.0.0(patch_hash=abc)")}}}),
+        json!({"pkg@1.0.0(patch_hash=abc)":{}}),
+    );
+    value["patchedDependencies"] =
+        json!({"another@1.0.0":{"hash":"abc","path":"patches/another.patch"}});
+    assert!(
+        lock(value)
+            .validate(locksmith::ValidateOptions::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn aliases_peers_optional_dependencies_cycles_and_files_are_traversed() {
+    let mut value = graph(
+        json!({"app":{"dependencies":{"alias":dep("real@1.0.0(peer@2.0.0)"),"local":dep("file:../local")}}}),
+        json!({
+            "real@1.0.0(peer@2.0.0)":{"dependencies":{"peer":"2.0.0"},"optionalDependencies":{"optional":"1.0.0"}},
+            "peer@2.0.0":{"dependencies":{"real":"1.0.0(peer@2.0.0)"}},
+            "optional@1.0.0":{},"local@file:../local":{}
+        }),
+    );
+    value["packages"]["local@file:../local"]["resolution"] =
+        json!({"type":"directory","directory":"../local"});
+    let donor = lock(value);
+    let closure = donor.dependency_closure("app").unwrap();
+    assert_eq!(closure.snapshots.len(), 4);
+    donor
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
+}
+
+#[test]
+fn each_snapshot_must_use_the_patch_for_its_own_release() {
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "patchedDependencies":{"pkg@^1":"one","pkg@2.0.0":"two"},
+        "packages":{"pkg@1.0.0":{"resolution":{}},"pkg@2.0.0":{"resolution":{}}},
+        "snapshots":{"pkg@1.0.0(patch_hash=one)":{},"pkg@2.0.0(patch_hash=two)":{}}});
+    lock(doc.clone())
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
+    for wrong in [
+        "pkg@1.0.0(patch_hash=two)",
+        "pkg@2.0.0(patch_hash=one)",
+        "pkg@2.0.0",
+    ] {
+        doc["snapshots"] = json!({wrong:{}});
+        assert!(
+            lock(doc.clone())
+                .validate(locksmith::ValidateOptions::default())
+                .is_err(),
+            "{wrong}"
+        );
+    }
+}
+
+#[test]
+fn self_workspace_link_records_dot_path() {
+    let base = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}, app: {}}\n").unwrap();
+    let manifests = std::collections::BTreeMap::from([
+        (".".into(), json!({})),
+        (
+            "app".into(),
+            json!({"name": "app", "version": "1.0.0", "dependencies": {"app": "workspace:*"}}),
+        ),
+    ]);
+    let cfg = locksmith::WorkspaceConfig::default();
+    let merged = merge(
+        &base,
+        &base,
+        &base,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&cfg; 3],
+            configuration: &cfg,
+            patches: &std::collections::BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        merged.project().unwrap()["importers"]["app"]["dependencies"]["app"]["version"],
+        "link:."
+    );
+}
+
+#[test]
+fn validates_each_package_record_under_its_own_key() {
+    let lock = Lockfile::parse("lockfileVersion: '9.0'\npackages:\n  plugin@1.0.0: {resolution: {}}\n  plugin@1.0.0(host@1.0.0): null\n").unwrap();
+    let Err(LockfileError::InvalidGraph(issues)) = lock.validate(Default::default()) else {
+        panic!("expected an invalid package record");
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == ["packages", "plugin@1.0.0(host@1.0.0)", "resolution"])
+    );
+}

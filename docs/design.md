@@ -6,7 +6,7 @@ This document explains the problem Locksmith solves, how a pnpm v9 lockfile repr
 
 [![Locksmith system architecture and data flow](diagrams/locksmith-architecture.svg)](diagrams/locksmith-architecture.svg)
 
-[SVG](diagrams/locksmith-architecture.svg) | [High-resolution PNG](diagrams/locksmith-architecture.png)
+[SVG](diagrams/locksmith-architecture.svg) | [High-resolution PNG](diagrams/locksmith-architecture.png) | [Module layers and dependencies](#code-map)
 
 ## 1. Why a lockfile is not a text file
 
@@ -119,6 +119,8 @@ The root project selects `a@3.0.0`, `b@2.0.0`, and one instance of `lib@1.0.0`. 
 
 Reachability matters. Only importers are entry points. A package or snapshot that no importer can reach is dead weight, and a missing record on a reachable path makes the lockfile invalid. Merge prunes records that no importer reaches. By default, scoped convergence preserves unrelated orphans from the baseline and repair leaves unreachable records in place; passing `--no-orphans` (`no_orphans: true`) prunes all unreachable `snapshots` and `packages` from both project and environment documents. The standalone validator checks references in every record and rejects unreachable records when `--no-orphans` is set.
 
+A local directory and a registry release can supply different artifacts with the same package name and version. For example, an importer can declare `compat` as a file alias for `@org/real`, while a plugin asks for `@org/real` as a peer. When the alias changes, contextual merge and convergence use the locked binding for that same plugin artifact in the selected provider scope. Merge first checks the importer’s own declaration across the input locks in preference order. If only other dependency names in that importer provide evidence, their compatible snapshots must agree. An updated deprecation notice preserves the artifact identity of an otherwise identical, integrity-checked package. A plugin already bound to the directory can follow the directory change. If the plugin previously used a registry release and the inputs do not establish its new binding, the operation returns `ResolutionRequired`.
+
 ## 3. merge
 
 `merge` combines a common ancestor with two branch locks. It has two modes: a contextual merge driven by the final workspace declarations, and a three-way comparison when no declarations are available. The Git driver uses the contextual mode.
@@ -142,6 +144,8 @@ The contextual merge treats the final manifests as the source of truth:
 3. Follow each selected record through its dependencies. A candidate is eligible only if its peer context can be satisfied by the consumer's selected dependencies.
 4. Assemble the reachable graph: copy the selected snapshots and packages, rebind peers to the selected providers, apply overrides and patches, and apply package extensions.
 5. Validate the result. A missing version or release declaration produces `ResolutionRequired` with a `RegistryRequest`; the caller can supply metadata and retry.
+
+One selected root can itself provide a peer to another. Merge propagates changes until the root references agree with the bindings they supply. Only the settled pass contributes generated snapshots to the result. A root whose provider returns to its starting context keeps its starting pin, including its selected patch.
 
 When several locked candidates are equally suitable, the target branch breaks the tie. The Git driver uses the ref configured in `locksmith.mainline`. The ref must resolve to a commit. With that setting unset, the driver uses the branch pointed to by `origin/HEAD` and its local counterpart. A mainline tip takes precedence over a commit on mainline history. Other ties keep `ours`, including when no mainline is available.
 
@@ -211,7 +215,11 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
 1. For each importer dependency, keep the baseline pin when the new manifest range still accepts it. If the range no longer accepts it, take the installed candidate's pin.
 2. New dependencies take the installed candidate's pin and bring their required closure.
 3. Removed dependencies drop their now-unreachable records.
-4. Rebind peers per consumer. A consumer whose provider changed gets a new snapshot; unrelated consumers keep their baseline bindings. If a cycle or shared instance requires incompatible bindings, convergence keeps the installed peer assignments on those paths and can still restore unrelated child pins.
+4. Rebind peers per consumer. A change in provider can give the consumer a new snapshot identity. All incoming references must identify the instance that the consumer actually uses.
+   - An installed instance of the same artifact can witness a peer binding. Convergence keeps the retained ordinary graph. A refreshed pin for a peer-free registry child can therefore coexist with the new binding. Reusing an entire snapshot in a merge still requires matching ordinary child targets.
+   - A locally supplied peer shadows the enclosing provider. An unbound optional peer remains in the transitive declarations of every retained ancestor that exposes it. Shared subgraphs reuse a projection when their descendants observe the same inherited bindings.
+   - With no explicit workspace configuration, a mixed identity involving a linked peer must agree with the encoding evidenced by the input instances. If the evidence permits different output keys, convergence reports `ResolutionRequired`. The lockfile format version alone does not distinguish these encodings.
+   - Unrelated consumers keep their baseline bindings. If a cycle or shared instance requires incompatible bindings, convergence keeps the installed peer assignments on those paths and can still restore unrelated child pins.
 5. For workspace rule edits, identify the projects affected by each catalog, override, or package-extension change. Keep the installed edges where the new rule requires them and restore the rest. For an unchanged parent release with matching patch and peers, a locked instance is evidence for its child pins; for an upgraded parent, published dependency ranges can justify reusing an earlier child after integrity and override checks.
 6. Prune records made unreachable by the edit. Preserve pre-existing orphans outside its scope and check the resulting dependency graph.
 
@@ -306,13 +314,34 @@ On success, `merge`, `converge`, and `repair` write YAML to stdout by default. A
 
 ### Code map
 
-`crates/locksmith/src/` is organized as a strict layered DAG (`model` → `yaml` → `lockfile` → `peer` → `resolve` → `ops`):
+A Git driver and a developer running `locksmith merge --context` supply inputs differently. Both call the CLI resolution adapter and use the same Rust merge workflow. A Node application can supply the same three lockfiles and workspace settings in memory. The core accepts documents, manifests and registry evidence as values. The adapters own Git access, disk reads, hook execution and fetching additional evidence.
 
-| Layer | Key modules | Responsibility |
+![Module dependencies in the Rust library, CLI and Node addon](diagrams/module-layers.svg)
+
+Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the explicit source-path and Cargo dependencies, including cross-crate destinations and the optional benchmark timers. It also compiles the lower core layers in isolation wherever a higher layer adds inherent methods to their types. This checks inferred receiver calls against the methods available below the boundary. The independent Node build script only configures N-API linking.
+
+The architecture check requires named imports and re-exports at each production crate root. A private root import is visible to descendant modules, so the checker needs its name to trace a use such as `crate::Helper` to the defining layer. Nested modules may use glob imports.
+
+| Functional requirement (FR) | Design parameter (DP) | Example of the contract |
 | --- | --- | --- |
-| `model` | `graph`, `config` (`bootstrap`, `compatibility`), `manifest`, `pin`, `schema` (`DocumentKind`), `catalog`, `patch`, `checksum`, `workspace_links`, `registry`, `error` (`PeerIssue`) | Three-layer graph, reachability, workspace rules, checksums, and error types |
-| `yaml` | `source`, `edit`, `format`, `scalars`, `implicit`, `verify` | Raw YAML span parsing, source-reusing emission, in-place text edits, and output self-verification |
-| `lockfile` | `lockfile.rs` | `Lockfile` container bridging `model` and `yaml` (parsing, rendering, validation, and bootstrap checks) |
-| `peer` | `identity`, `index`, `providers`, `context`, `range`, `bindings` (`search`), `rebind`, `exact`, `three_way` | Peer-encoded snapshot identity, peer range policies, cross-source indexing, provider matching, and rebinding |
-| `resolve` | `metadata`, `bootstrap`, `published`, `importers`, `preference`, `assembly`, `rewrite`, `extensions`, `dedupe`, `recovery`, `rebuild` (`environment`, `requirements`) | Shared contextual resolution engine (`MergeInput`, `ContextualMerge`) and duplicate-snapshot recovery |
-| `ops` | `merge`, `converge` (`projection`), `repair`, `inspect` (`peers`, `impact`) | Public workflows (`merge`, `converge`, `repair`, `inspect` / `inspect_peers`) |
+| 1. Interpret pnpm graph records and workspace rules | [Domain model](../crates/locksmith/src/model/) | Follow a workspace link, normalize an override or report an invalid edge. |
+| 2. Read and write pnpm YAML without losing reusable source blocks | [YAML codec](../crates/locksmith/src/yaml/) | Preserve comments on an untouched entry and verify a rewritten block against its value. |
+| 3. Give callers an immutable document handle with on-demand validation | [Lockfile and merge inputs](../crates/locksmith/src/lockfile/) | Parse once, select the environment or project document and render the result. |
+| 4. Interpret and reconcile peer bindings | [Peer engine](../crates/locksmith/src/peer/) | Determine which locked provider satisfies a peer range. |
+| 5. Resolve compatible records from locked or supplied evidence | [Shared resolution engine](../crates/locksmith/src/resolve/) | Select importer pins and rebuild affected instances for merge, convergence or repair. |
+| 6. Apply a requested operation to the graph | [Public workflows](../crates/locksmith/src/ops/) | Merge branches, minimize install drift, repair missing records or inspect reachability. |
+| 7. Run those operations in a host application | [CLI](../crates/locksmith-cli/src/) and [Node addon](../crates/locksmith-node/src/) | Translate command arguments or JavaScript values into inputs, then return an exit status or settle a promise. |
+
+The design matrix records which design parameters an FR relies on, including prerequisites. A change to the YAML representation can affect the document handle and the workflows that use it. Peer range evaluation can be exercised directly on model values. Benchmark instrumentation and re-export facades have no independent user requirement.
+
+| FR ＼ DP | 1 Model | 2 YAML | 3 Document | 4 Peers | 5 Resolution | 6 Workflows | 7 Adapters |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 1 Graph and rules | × | | | | | | |
+| 2 YAML fidelity | × | × | | | | | |
+| 3 Document access | × | × | × | | | | |
+| 4 Peer semantics | × | | | × | | | |
+| 5 Record selection | × | × | × | × | × | | |
+| 6 Graph operations | × | × | × | × | × | × | |
+| 7 Host integration | × | × | × | × | × | × | × |
+
+`model/merge_context.rs` holds the inputs shared by resolution and workflows. The lockfile module joins the data model to the YAML codec. Within `ops/merge/`, `workspace_selection.rs` chooses the bootstrap graph and `alternatives.rs` compares interpretations of duplicate snapshots. Rebuilding and selecting records belongs to `resolve/`. The [Rust facade](../crates/locksmith/src/lib.rs) exports these capabilities under the public API names.

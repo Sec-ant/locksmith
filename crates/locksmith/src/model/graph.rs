@@ -64,6 +64,23 @@ pub(crate) fn repair_snapshot_key(
     }
 }
 
+/// Resolve both forms of an edge in their own snapshots and compare the package and patch.
+pub(crate) fn matching_child_instances(
+    [doc, other]: [&Value; 2],
+    name: &str,
+    left: &str,
+    right: &str,
+) -> Option<(String, String)> {
+    if left.starts_with("link:") || right.starts_with("link:") {
+        return (left == right).then(|| (left.into(), right.into()));
+    }
+    let a = snapshot_key(name, left, section(doc, "snapshots"));
+    let b = snapshot_key(name, right, section(other, "snapshots"));
+    (pin::package_key(&a) == pin::package_key(&b)
+        && patch::hash_in_key(&a) == patch::hash_in_key(&b))
+    .then_some((a, b))
+}
+
 // A registry can update its deprecation notice after publishing the immutable artifact.
 pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
     a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")
@@ -250,13 +267,6 @@ pub(crate) fn closure(
 
 /// Traverse references from a caller-selected set of importer edges while
 /// borrowing the package graph. Used to combine baseline and candidate edges.
-pub(crate) fn closure_from_importers(
-    document: &Value,
-    importers: &Value,
-) -> Result<DependencyClosure, LockfileError> {
-    closure_from_edges(document, importers, &BTreeSet::new())
-}
-
 pub(crate) fn closure_from_edges(
     document: &Value,
     importers: &Value,
@@ -360,10 +370,7 @@ impl Traversal<'_> {
         from: &str,
         issues: &mut Vec<ValidationIssue>,
     ) {
-        self.named.clear();
-        self.named.push_str(name);
-        self.named.push('@');
-        self.named.push_str(reference);
+        schema::write_snapshot_key(&mut self.named, name, reference);
         match self.snapshots.and_then(|entries| {
             entries
                 .get_key_value(&self.named)
@@ -582,10 +589,7 @@ fn check_references(
         if reference.starts_with("link:") {
             continue;
         }
-        named.clear();
-        named.push_str(name);
-        named.push('@');
-        named.push_str(reference);
+        schema::write_snapshot_key(&mut named, name, reference);
         if !snapshots.is_some_and(|map| map.contains_key(&named) || map.contains_key(reference)) {
             issues.push(issue(
                 kind,
@@ -645,10 +649,7 @@ pub(crate) fn reachable(document: &Value) -> DependencyClosure {
                     importers.push_back(target);
                 }
             } else {
-                named.clear();
-                named.push_str(name);
-                named.push('@');
-                named.push_str(reference);
+                schema::write_snapshot_key(&mut named, name, reference);
                 if let Some((snap_key, snap_record)) = snapshots.and_then(|entries| {
                     entries
                         .get_key_value(&named)

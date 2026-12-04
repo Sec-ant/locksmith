@@ -94,7 +94,7 @@ pub struct Cli {
     )]
     pub directory: Option<PathBuf>,
 
-    /// Allow workspace globs, patches, and hooks to ascend up to DIR (e.g. Rush subspaces)
+    /// Allow parent workspace paths in converge, revision repair, inspect, and validate --workspace
     #[arg(
         long = "workspace-root",
         value_name = "DIR",

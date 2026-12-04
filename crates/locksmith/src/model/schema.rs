@@ -218,15 +218,22 @@ pub(crate) fn snapshot_key(
     reference: &str,
     snapshots: Option<&Map<String, Value>>,
 ) -> String {
-    let mut named = String::with_capacity(name.len() + 1 + reference.len());
-    named.push_str(name);
-    named.push('@');
-    named.push_str(reference);
+    let mut named = String::new();
+    write_snapshot_key(&mut named, name, reference);
     if snapshots.is_some_and(|map| map.contains_key(reference) && !map.contains_key(&named)) {
         reference.into()
     } else {
         named
     }
+}
+
+/// Write the ordinary snapshot key into a reusable lookup buffer.
+pub(crate) fn write_snapshot_key(buffer: &mut String, name: &str, reference: &str) {
+    buffer.clear();
+    buffer.reserve(name.len() + 1 + reference.len());
+    buffer.push_str(name);
+    buffer.push('@');
+    buffer.push_str(reference);
 }
 
 pub(crate) fn linked_importer(from: &str, target: &str) -> String {

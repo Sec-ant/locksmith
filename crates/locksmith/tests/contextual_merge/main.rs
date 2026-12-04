@@ -2,11 +2,14 @@ use locksmith::{Lockfile, Value, WorkspaceConfig};
 use serde_json::json;
 
 mod extensions;
+mod file_alias_evidence;
 mod identity;
+mod member_resolution;
 mod overrides;
 mod patches;
 mod policy;
 mod providers;
+mod runner_selection;
 mod workspace;
 
 fn lock(a: u8, b: u8, cycle: bool) -> Lockfile {

@@ -10,8 +10,8 @@ use clap_complete::Generator;
 use clap_mangen::Man;
 
 use crate::{
-    ExitStatus, Result, UsageError,
     args::{Cli, Command, DriverCommand, MergeMode, OutputModeArgs},
+    status::{ExitStatus, Result, UsageError},
     ui::{Ui, write_atomic},
 };
 
@@ -21,19 +21,6 @@ mod inspect;
 mod merge;
 mod repair;
 mod validate;
-
-fn bootstrap_configuration(
-    mut config: locksmith::WorkspaceConfig,
-    raw: &serde_json::Value,
-    lock: Option<locksmith::MergeInput<'_>>,
-    read_rc: impl FnOnce() -> Result<Option<String>>,
-) -> Result<locksmith::WorkspaceConfig> {
-    crate::workspace::apply_manager_policy(&mut config);
-    config
-        .config_registries
-        .extend(crate::registry::bootstrap_registries(raw, lock, read_rc)?);
-    Ok(config)
-}
 
 pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
     match command {
@@ -45,7 +32,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
             } => {
                 let refs = [&files[0], &files[1], &files[2]];
                 let [base, ours, theirs] =
-                    merge::read_three(refs).map_err(|e| e as Box<dyn Error>)?;
+                    crate::lock_inputs::read_three(refs).map_err(|e| e as Box<dyn Error>)?;
                 let result = locksmith::merge(&base, &ours, &theirs, None)?;
                 emit_yaml(
                     &result.to_yaml(locksmith::FormatOptions {

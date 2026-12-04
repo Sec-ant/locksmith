@@ -44,7 +44,7 @@ During `validate --workspace`, a `workspace:` dependency must carry a local pin:
 
 Some pnpm releases reuse a frozen link after its target changes. Member discovery follows matching directory symlinks, including links whose targets sit outside the glob's starting directory.
 
-By default, hooks load inside the lockfile directory and workspace globs start there. Pass `--workspace-root <DIR>` to allow hooks, patches, and parent-relative globs up to that ancestor (resolved relative to `-C` when both are set).
+By default, hooks load inside the lockfile directory and workspace globs start there. During `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, pass `--workspace-root <DIR>` to allow parent-relative workspace paths up to that ancestor. With `-C`, the CLI resolves `DIR` relative to the selected directory. The Git merge driver uses the directory containing its lockfile as the workspace boundary.
 
 A workspace with `pnpm-workspace.yaml` may omit its root `package.json`. When a workspace omits `packages` and the pnpm version is unknown, Locksmith selects only the root package. Projects that rely on pnpm's pre-10.5 recursive default should declare their pnpm version in `packageManager`.
 

@@ -5,7 +5,7 @@ use locksmith::WorkspaceConfig;
 use serde_json::Value;
 
 use super::independence::{JsonInputs, publication_inputs};
-use crate::{Result, git};
+use crate::{git, status::Result};
 
 pub(crate) struct ParentInputs<'a> {
     target: &'a WorkspaceConfig,

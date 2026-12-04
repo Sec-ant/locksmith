@@ -1376,3 +1376,66 @@ fn cyclic_peers_keep_their_back_edges_short_and_their_shared_provider_qualified(
         .validate(locksmith::ValidateOptions::default())
         .unwrap();
 }
+
+#[test]
+fn a_retained_plugin_rebinds_a_peer_supplied_by_a_file_alias() {
+    let lock = |version: &str, plugin: &str, registry_peer: bool| {
+        let path = format!("vendor/pkg@{version}");
+        let directory = format!("file:{path}");
+        let provider = format!("@org/real@{directory}");
+        let peer = if registry_peer { version } else { &directory };
+        let plugin_pin = format!("file:{plugin}(@org/real@{peer})");
+        let mut doc = json!({
+            "lockfileVersion":"9.0", "settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{
+                "compat":{"specifier":directory,"version":provider},
+                "plugin":{"specifier":format!("file:{plugin}"),"version":plugin_pin}
+            }}},
+            "packages":{
+                &provider:{"resolution":{"directory":path,"type":"directory"}},
+                format!("plugin@file:{plugin}"):{"resolution":{"directory":plugin,"type":"directory"},"peerDependencies":{"@org/real":"*"}}
+            },
+            "snapshots":{&provider:{},format!("plugin@{plugin_pin}"):{"dependencies":{"@org/real":peer}}}
+        });
+        if registry_peer {
+            let key = format!("@org/real@{version}");
+            doc["packages"][&key] = json!({"resolution":{"integrity":"sha512-registry"}});
+            doc["snapshots"][&key] = json!({});
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{
+            "compat":"file:vendor/pkg@2.0.0","plugin":"file:vendor/plugin-next"
+        }}),
+    )]);
+    let config = cfg(&json!({"autoInstallPeers":false}));
+    let patches = BTreeMap::new();
+    let context = MergeContext {
+        target: MergeTarget::Theirs,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &patches,
+        registry: None,
+    };
+    for registry_peer in [false, true] {
+        let base = lock("1.0.0", "vendor/plugin", registry_peer);
+        let old = lock("1.0.0", "vendor/plugin-next", registry_peer);
+        let new = lock("2.0.0", "vendor/plugin", registry_peer);
+        let final_lock = lock("2.0.0", "vendor/plugin-next", registry_peer);
+        let mixed = merge(&base, &new, &old, Some(&context));
+        if registry_peer {
+            // The directory locator does not identify its independently resolved registry sibling.
+            assert!(matches!(
+                mixed,
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        } else {
+            assert_eq!(mixed.unwrap().project(), final_lock.project());
+        }
+        let witnessed = merge(&base, &final_lock, &old, Some(&context)).unwrap();
+        assert_eq!(witnessed.project(), final_lock.project());
+    }
+}

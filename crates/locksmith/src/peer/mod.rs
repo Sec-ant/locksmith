@@ -19,13 +19,12 @@ mod three_way;
 pub(crate) use bindings::optional_requirement;
 use bindings::{BindingGraph, Bindings, ConstructedBindings};
 pub(crate) use exact::same_binding;
-pub(crate) use identity::{
-    context as explicit_bindings, matches_bindings, projected_identity, root_provider,
-};
+pub(crate) use identity::{context as explicit_bindings, matches_bindings, root_provider};
 pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
-    bound_reference, canonical_binding, canonical_providers, importer_providers,
+    bound_reference, canonical_binding, canonical_providers, file_alias_needs_witness,
+    importer_providers,
 };
 pub(crate) use rebind::same_releases;
 
@@ -106,6 +105,13 @@ impl<'a> Merger<'a> {
 
     pub(crate) fn into_generated(self) -> BTreeMap<String, Value> {
         self.generated
+    }
+
+    pub(crate) fn into_rebound_records(self) -> impl Iterator<Item = (String, (usize, Value))> {
+        self.generated.into_iter().map(move |(key, record)| {
+            let side = self.origins[&key].side;
+            (key, (side, record))
+        })
     }
 
     pub(crate) fn origin_key<'k>(&'k self, key: &'k str) -> &'k str {

@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::Result;
+use crate::status::Result;
 
 // pnpm 9 and 10 also read these resolver and peer settings from project .npmrc.
 pub(super) fn legacy_settings(

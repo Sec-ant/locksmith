@@ -1,6 +1,9 @@
-//! Restrict a second choice of locked pins to the providers involved in a conflict.
+//! Select locked importer witnesses and restrict merge retries to providers involved in a conflict.
 use super::{MergeContext, peer_names};
-use crate::{LockfileError, Value, model::graph, model::pin, model::schema};
+use crate::{
+    LockfileError, Value, model::error::missing, model::graph, model::patch, model::pin,
+    model::schema,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Default)]
@@ -16,6 +19,129 @@ pub(super) fn dependency<'a>(doc: &'a Value, id: &str, name: &str) -> Option<&'a
         .find_map(|g| importer.get(*g)?.get(name)?.get("version")?.as_str())
 }
 
+/// Two otherwise eligible aliases identify different instances of the same consumer.
+pub(crate) struct ConflictingAliases {
+    importer: String,
+    name: String,
+}
+
+impl From<ConflictingAliases> for LockfileError {
+    fn from(conflict: ConflictingAliases) -> Self {
+        missing(
+            &["importers", &conflict.importer, &conflict.name],
+            "importer aliases witness different peer bindings",
+        )
+    }
+}
+
+/// How the caller uses the ordinary dependency pins of an importer witness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WitnessUse {
+    /// The full snapshot may be adopted, so its ordinary children must select the same releases.
+    AdoptSnapshot,
+    /// Borrow peer bindings while keeping the selected ordinary graph and its release pins.
+    ProjectBindings,
+}
+
+/// Search a declaration in source priority order. Other names may witness its
+/// binding only when all eligible inputs lack a direct match and their aliases agree.
+/// The caller determines whether the selected ordinary graph is retained or adopted.
+pub(crate) fn importer_witness<T, const N: usize>(
+    (source, key): (&Value, &str),
+    mut inputs: [Option<(usize, &Value)>; N],
+    id: &str,
+    name: &str,
+    usage: WitnessUse,
+    mut evidence: impl FnMut(usize, &str) -> Option<T>,
+) -> Result<Option<(String, T)>, ConflictingAliases> {
+    let locator = pin::package_key(key);
+    let patch = patch::hash_in_key(key);
+    let mut candidate = |side, other: &Value, declaration: &str, reference: &str| {
+        let release = pin::package_key(reference);
+        if release != locator
+            && locator
+                .strip_prefix(declaration)
+                .and_then(|v| v.strip_prefix('@'))
+                != Some(release)
+        {
+            return None;
+        }
+        let snapshots = graph::section(other, "snapshots");
+        let snapshot = graph::snapshot_key(declaration, reference, snapshots);
+        if pin::package_key(&snapshot) != locator
+            || patch::hash_in_key(&snapshot) != patch
+            || !snapshots.is_some_and(|s| s.contains_key(&snapshot))
+            || !children_match(source, key, other, &snapshot, |name, left, right| {
+                graph::matching_child_instances([source, other], name, left, right).is_some()
+                    || (usage == WitnessUse::ProjectBindings
+                        && source["packages"][locator]["resolution"]["integrity"].is_string()
+                        && can_keep_child([source, other], name, left, right))
+            })
+        {
+            return None;
+        }
+        let bindings = evidence(side, &snapshot)?;
+        Some((snapshot, bindings))
+    };
+    let package = &source["packages"][locator];
+    for input in &mut inputs {
+        let Some((side, other)) = *input else {
+            continue;
+        };
+        if !other["packages"]
+            .get(locator)
+            .is_some_and(|entry| graph::same_package(package, entry))
+        {
+            *input = None;
+            continue;
+        }
+        if let Some(witness) =
+            dependency(other, id, name).and_then(|r| candidate(side, other, name, r))
+        {
+            return Ok(Some(witness));
+        }
+    }
+
+    let mut witness = None;
+    for (side, other) in inputs.into_iter().flatten() {
+        let importer = &other["importers"][id];
+        for group in schema::DEPENDENCY_GROUPS {
+            for (declaration, entry) in graph::section(importer, group).into_iter().flatten() {
+                if declaration != name
+                    && let Some(reference) = entry["version"].as_str()
+                    && let Some(found) = candidate(side, other, declaration, reference)
+                {
+                    if witness
+                        .as_ref()
+                        .is_some_and(|(previous, _)| previous != &found.0)
+                    {
+                        return Err(ConflictingAliases {
+                            importer: id.to_owned(),
+                            name: name.to_owned(),
+                        });
+                    }
+                    witness.get_or_insert(found);
+                }
+            }
+        }
+    }
+    Ok(witness)
+}
+
+// Different registry releases can witness the parent's bindings when the
+// caller retains the old child and separately proves any changed peers.
+fn can_keep_child([source, candidate]: [&Value; 2], name: &str, left: &str, right: &str) -> bool {
+    let old = graph::snapshot_key(name, left, graph::section(source, "snapshots"));
+    let new = graph::snapshot_key(name, right, graph::section(candidate, "snapshots"));
+    source["snapshots"].get(&old).is_some()
+        && candidate["snapshots"].get(&new).is_some()
+        && source["packages"][pin::package_key(&old)]["resolution"]["integrity"].is_string()
+        && patch::hash_in_key(&old) == patch::hash_in_key(&new)
+        && crate::RegistryRequest::manifest(&old)
+            .zip(crate::RegistryRequest::manifest(&new))
+            .is_some_and(|(a, b)| a.name() == b.name())
+}
+
 pub(super) fn ordinary_edges_match(
     doc: &Value,
     key: &str,
@@ -23,33 +149,45 @@ pub(super) fn ordinary_edges_match(
     candidate: &str,
     preserve_versions: bool,
 ) -> bool {
-    let package = &doc["packages"][pin::package_key(key)];
-    if package.get("resolution") != other["packages"][pin::package_key(candidate)].get("resolution")
+    if doc["packages"][pin::package_key(key)].get("resolution")
+        != other["packages"][pin::package_key(candidate)].get("resolution")
     {
         return false;
     }
+    children_match(doc, key, other, candidate, |name, left, right| {
+        !preserve_versions
+            || graph::matching_child_instances([doc, other], name, left, right).is_some()
+    })
+}
+
+fn children_match(
+    doc: &Value,
+    key: &str,
+    other: &Value,
+    candidate: &str,
+    mut matches: impl FnMut(&str, &str, &str) -> bool,
+) -> bool {
+    let package = &doc["packages"][pin::package_key(key)];
     let current = &doc["snapshots"][key];
     let candidate = &other["snapshots"][candidate];
+    let compare = |name: &str| package["peerDependencies"].get(name).is_none();
     for group in ["dependencies", "optionalDependencies"] {
-        for (before, after) in [(current, candidate), (candidate, current)] {
-            for (name, reference) in graph::section(before, group).into_iter().flatten() {
-                if package
-                    .get("peerDependencies")
-                    .and_then(|p| p.get(name))
-                    .is_none()
-                    && after
-                        .get(group)
-                        .and_then(|g| g.get(name))
-                        .and_then(Value::as_str)
-                        .is_none_or(|next| {
-                            preserve_versions
-                                && Some(pin::package_key(next))
-                                    != reference.as_str().map(pin::package_key)
-                        })
-                {
-                    return false;
-                }
+        for (name, value) in graph::section(current, group).into_iter().flatten() {
+            if compare(name)
+                && !value
+                    .as_str()
+                    .zip(candidate[group][name].as_str())
+                    .is_some_and(|(a, b)| matches(name, a, b))
+            {
+                return false;
             }
+        }
+        if graph::section(candidate, group)
+            .into_iter()
+            .flatten()
+            .any(|(n, _)| compare(n) && current[group].get(n).is_none())
+        {
+            return false;
         }
     }
     true

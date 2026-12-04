@@ -7,6 +7,66 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn a_peer_consumer_keeps_its_original_pin_when_an_alias_returns_to_its_locked_scope() {
+    let input = |host: u8, plugin: u8, aliased: bool| {
+        let host = format!("{host}.0.0");
+        let real = format!("1.0.0(host@{host})");
+        let plugin_version = format!("{plugin}.0.0");
+        let consumer = format!("{plugin_version}(real@{real})");
+        let (name, specifier, provider) = if aliased {
+            ("compat", "npm:real@1.0.0", format!("real@{real}"))
+        } else {
+            ("real", "1.0.0", real.clone())
+        };
+        let doc = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{
+                "host":{"specifier":host,"version":host},
+                name:{"specifier":specifier,"version":provider},
+                "plugin":{"specifier":plugin_version,"version":consumer}
+            }}},
+            "packages":{
+                format!("host@{host}"):{"resolution":{"integrity":"sha512-host"}},
+                "real@1.0.0":{"resolution":{"integrity":"sha512-real"},"peerDependencies":{"host":"*"}},
+                format!("plugin@{plugin_version}"):{"resolution":{"integrity":"sha512-plugin"},"peerDependencies":{"real":"*"}}
+            },
+            "snapshots":{
+                format!("host@{host}"): {},
+                format!("real@{real}"):{"dependencies":{"host":host}},
+                format!("plugin@{consumer}"):{"dependencies":{"real":real}}
+            }
+        });
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"host":"1.0.0","compat":"npm:real@1.0.0","plugin":"2.0.0"}}),
+    )]);
+    let config = WorkspaceConfig::default();
+    let result = merge(
+        &input(1, 1, false),
+        &input(2, 1, true),
+        &input(1, 2, false),
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    result
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
+    let deps = &result.project().unwrap()["importers"]["."]["dependencies"];
+    assert_eq!(deps["compat"]["version"], "real@1.0.0(host@1.0.0)");
+    assert_eq!(deps["plugin"]["version"], "2.0.0(real@1.0.0(host@1.0.0))");
+}
+
+#[test]
 fn a_peer_consumer_keeps_its_providers_repaired_dependency_context() {
     let make = |lib: u8, runtime: u8| {
         let provider = if runtime == 2 {
