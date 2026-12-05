@@ -7,6 +7,11 @@ use crate::{DocumentKind, LockfileError, Value};
 
 pub(crate) const SECTIONS: [&str; 3] = ["importers", "packages", "snapshots"];
 
+fn blank_or_comment(line: &str) -> bool {
+    let content = line.trim_start_matches([' ', '\t', '\r', '\n']);
+    content.is_empty() || content.starts_with('#')
+}
+
 fn directive_preamble(text: &str) -> Option<usize> {
     let mut offset = text.len();
     let mut first = None;
@@ -16,7 +21,7 @@ fn directive_preamble(text: &str) -> Option<usize> {
         let content_start = offset + line.len() - directive.len();
         if directive.starts_with('%') {
             first = Some(content_start);
-        } else if directive.trim().is_empty() || directive.trim_start().starts_with('#') {
+        } else if blank_or_comment(directive) {
             if first.is_some() {
                 first = Some(content_start);
             }
@@ -26,6 +31,12 @@ fn directive_preamble(text: &str) -> Option<usize> {
                 return None;
             }
             break;
+        }
+        if directive.len() < line.len() {
+            // The BOM starts this document. Earlier comments belong to the preceding
+            // document, which still needs an explicit end before the directives.
+            let previous = text[..offset].lines().rfind(|line| !blank_or_comment(line));
+            return first.filter(|_| previous.is_none_or(is_document_end));
         }
     }
     first
@@ -48,7 +59,7 @@ pub(super) fn has_document_prefix(part: &str) -> bool {
 
 fn begins_with_directives(part: &str) -> bool {
     part.lines()
-        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .find(|line| !blank_or_comment(line))
         .is_some_and(|line| line.starts_with('%'))
 }
 
@@ -92,11 +103,7 @@ pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
         }
     }
     parts.push(start..text.len());
-    parts.retain(|range| {
-        !text[range.clone()]
-            .lines()
-            .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
-    });
+    parts.retain(|range| !text[range.clone()].lines().all(blank_or_comment));
     parts
 }
 

@@ -206,3 +206,26 @@ fn composing_project_changes_retains_an_unchanged_anchored_environment() {
     assert_eq!(normalized.environment(), lock.environment());
     assert_eq!(normalized.project(), lock.project());
 }
+
+#[test]
+fn a_bom_separates_environment_comments_from_project_directives() {
+    let env = "lockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\n...\n# environment tail\n";
+    for preamble in ["%YAML 1.2\n", "# project comment\n%YAML 1.2\n"] {
+        let source = |members: &str| {
+            format!(
+                "{env}\u{feff}{preamble}---\nlockfileVersion: '9.0'\nimporters:\n  .: {{}}\n{members}"
+            )
+        };
+        let [base, ours, theirs] = ["", "  apps/a: {}\n", "  apps/b: {}\n"].map(source);
+        let merged = merge(base.as_str(), ours.as_str(), theirs.as_str(), None).unwrap();
+        let output = merged.to_yaml(Default::default()).unwrap();
+        assert!(output.contains("...\n# environment tail\n---\n"));
+        let lock = Lockfile::parse(&output).unwrap();
+        for member in ["apps/a", "apps/b"] {
+            assert!(lock.project().unwrap()["importers"][member].is_object());
+        }
+        assert_eq!(lock.environment(), merged.environment());
+        assert_eq!(lock.project(), merged.project());
+        assert!(Lockfile::parse(&base.replace("...\n", "")).is_err());
+    }
+}
