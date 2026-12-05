@@ -5,6 +5,9 @@ description: >-
   Use when resolving pnpm-lock.yaml merge or rebase conflicts, configuring its Git merge driver,
   reducing unrelated changes after pnpm install, repairing duplicate or missing records,
   checking a lockfile against its workspace, or tracing peer warnings and duplicate package instances.
+  Read SKILL.md when planning or running these operations to select the required revisions
+  and distinguish offline lockfile checks from workspace checks. Match the lockfile the user
+  wants to work on, including in repositories containing more than one package manager.
   Use pnpm directly to set up a workspace, migrate from npm, or add a dependency.
 ---
 
