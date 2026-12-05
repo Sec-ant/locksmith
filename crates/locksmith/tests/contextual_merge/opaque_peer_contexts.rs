@@ -42,12 +42,17 @@ fn workspace_context_recovers_hashes_with_shadowed_transitive_peers() {
         registry: None,
     };
     let output = merge(&base, &ours, &theirs, Some(&context)).unwrap();
+    let data = output.project().unwrap();
+    let wrapper = data["importers"]["."]["dependencies"]["wrapper"]["version"]
+        .as_str()
+        .unwrap();
+    assert_eq!(wrapper, "1.0.0(06ce7e7c3b17c0697fd17d45286369ad)");
+    let local = data["snapshots"][format!("wrapper@{wrapper}")]["dependencies"]["local"]
+        .as_str()
+        .unwrap();
+    assert_eq!(local, "1.0.0(a@3.0.0)(b@2.0.0)");
     assert_eq!(
-        output.project().unwrap()["importers"]["."]["dependencies"]["wrapper"]["version"],
-        "1.0.0(06ce7e7c3b17c0697fd17d45286369ad)"
-    );
-    assert_eq!(
-        output.project().unwrap()["snapshots"]["local@1.0.0(a@3.0.0)(b@2.0.0)"]["dependencies"]["a"],
+        data["snapshots"][format!("local@{local}")]["dependencies"]["a"],
         "3.0.0"
     );
 }
@@ -266,6 +271,10 @@ fn an_existing_opaque_instance_is_reused_in_its_unchanged_provider_context() {
     result
         .validate(locksmith::ValidateOptions::default())
         .unwrap();
+    assert_eq!(
+        result.project().unwrap()["importers"]["."]["dependencies"]["a"]["version"],
+        "2.0.0"
+    );
     assert_eq!(
         result.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
         format!("1.0.0({suffix})")

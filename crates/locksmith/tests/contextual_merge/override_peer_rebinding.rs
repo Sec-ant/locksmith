@@ -645,6 +645,7 @@ fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
     let package = data["snapshots"][format!("wrapper@{wrapper}")]["dependencies"]["package"]
         .as_str()
         .unwrap();
+    assert_eq!(package, "2.0.0");
     assert_eq!(
         data["snapshots"][format!("package@{package}")]["dependencies"]["runtime"],
         "2.0.0"
