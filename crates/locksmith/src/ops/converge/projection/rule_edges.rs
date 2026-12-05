@@ -6,7 +6,7 @@ use super::{
     bindings::{Binding, Interface},
 };
 use crate::{
-    LockfileError, RegistryRequest, Value,
+    LockfileError, Value,
     model::{
         catalog, config,
         error::missing,
@@ -208,12 +208,8 @@ impl Projector<'_> {
             let fits = |spec: &str, pin: &str, doc: &Value| {
                 catalog::accepts_pin(name, spec, pin, doc, Some(self.config))
             };
-            let is_range = |spec: &str| {
-                self.config
-                    .registry_request(name, spec)
-                    .1
-                    .parse::<node_semver::Range>()
-                    .is_ok()
+            let checks_registry_pin = |spec: &str| {
+                spec.parse::<node_semver::Range>().is_ok() || pin::alias(spec).is_some()
             };
             let mut check_pin = old_edge.is_none() || unconditional;
             // A published declaration takes precedence over a package extension.
@@ -225,7 +221,7 @@ impl Projector<'_> {
                 && !peer_names.contains(name)
                 && let (Some((_, old_pin)), Some((group, pin)), Some(spec)) =
                     (old_edge, installed_edge, constraint.as_deref())
-                && is_range(spec)
+                && checks_registry_pin(spec)
                 && !fits(spec, pin, donor)
                 && !fits(spec, old_pin, base)
                 && (old_pin != pin
@@ -270,12 +266,13 @@ impl Projector<'_> {
                 check_pin = true;
             }
             // Snapshot edges carry the selected version, not the distribution tag.
-            if !peer_names.contains(name)
+            if check_pin
+                && !peer_names.contains(name)
                 && let (Some(spec), Some((_, installed_pin))) =
                     (constraint.as_deref(), installed_edge)
                 && let Some((target, selector)) = pin::alias(spec)
                 && pin::is_dist_tag(selector)
-                && !is_range(spec)
+                && selector.parse::<node_semver::Range>().is_err()
             {
                 if !pin::recorded_tag_alias(name, spec, installed_pin) {
                     return Err(missing(
@@ -288,13 +285,17 @@ impl Projector<'_> {
                 let selected = self
                     .registry
                     .and_then(|r| r.selected(target, selector))
-                    .ok_or_else(|| LockfileError::ResolutionRequired {
-                        path: ["snapshots", next, name].map(str::to_owned).into(),
-                        message: format!("registry selection is needed to verify {spec}"),
-                        request: RegistryRequest::version(name, spec).map(Box::new),
+                    .ok_or_else(|| {
+                        resolve::published::need_version(
+                            &["snapshots", next, name],
+                            name,
+                            spec,
+                            self.config,
+                            self.registry,
+                            format!("registry selection is needed to verify {spec}"),
+                        )
                     })?;
                 constraint = Some(format!("npm:{selected}").into());
-                check_pin = true;
             }
             if known.is_some() && constraint.is_none() && installed_edge.is_some() {
                 return Err(missing(
@@ -314,7 +315,7 @@ impl Projector<'_> {
                     }
                     !peer_names.contains(name)
                         && check_pin
-                        && is_range(spec)
+                        && checks_registry_pin(spec)
                         && !fits(spec, pin, donor)
                 });
                 if required_missing || wrong_pin {

@@ -697,3 +697,47 @@ fn a_published_alias_checks_its_target_and_selected_version() {
         }
     }
 }
+
+#[test]
+fn a_published_dependency_can_shadow_an_alias_tag_extension() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest};
+    let (before, base) = extension_edge("npm:real@^1", "other@3.0.0", None);
+    let request = RegistryRequest::Manifest {
+        name: "host".into(),
+        version: "1.0.0".into(),
+    };
+    let mut evidence = RegistryMetadata::default();
+    let published = json!({"name":"host","version":"1.0.0","dependencies":{"extra":"npm:other@^3"},
+        "dist":{"integrity": HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}});
+    evidence
+        .insert(&request, published, "https://example.org/", false)
+        .unwrap();
+    for installed in ["other@3.1.0", "other@3.0.0"] {
+        let (after, candidate) = extension_edge("npm:real@latest", installed, None);
+        let run = |registry| {
+            converge(
+                &base,
+                &candidate,
+                &[],
+                ConvergeOptions {
+                    baseline_configuration: Some(&before),
+                    configuration: Some(&after),
+                    registry,
+                    ..Default::default()
+                },
+            )
+        };
+        if installed == "other@3.0.0" {
+            assert!(run(None).is_ok());
+        } else {
+            assert!(
+                matches!(run(None), Err(LockfileError::ResolutionRequired {request:Some(r),..}) if *r==request)
+            );
+        }
+        let result = run(Some(&evidence)).unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
+            "other@3.0.0"
+        );
+    }
+}
