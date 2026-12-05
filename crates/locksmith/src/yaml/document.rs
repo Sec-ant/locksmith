@@ -12,8 +12,9 @@ fn directive_preamble(text: &str) -> Option<usize> {
     let mut first = None;
     for line in text.split_inclusive('\n').rev() {
         offset -= line.len();
-        if line.starts_with('%') {
-            first = Some(offset);
+        let directive = line.strip_prefix('\u{feff}').unwrap_or(line);
+        if directive.starts_with('%') {
+            first = Some(offset + line.len() - directive.len());
         } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
             // A following directives document needs an explicit end to the preceding document.
             let suffix = line.strip_prefix("...")?.trim_end();
@@ -44,17 +45,26 @@ pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
         if (suffix.is_empty() || suffix.starts_with([' ', '\t']))
             && let Some(directives) = directive_preamble(&text[start..offset])
         {
-            parts.push(start..start + directives);
-            start += directives;
+            let preamble = start + directives;
+            let preceding = text[start..preamble].trim_end_matches('\u{feff}');
+            parts.push(start..start + preceding.len());
+            start = preamble;
             continue;
         }
         if indicator.is_empty() || (suffix.starts_with([' ', '\t']) && indicator.starts_with('#')) {
             parts.push(start..offset);
             start = end;
-        } else if suffix.starts_with([' ', '\t']) && indicator.starts_with(FLOW_MAP_OPEN) {
-            // A flow mapping can share the marker line. A block mapping must start on a new line.
+        } else if suffix.starts_with([' ', '\t'])
+            && indicator.starts_with([FLOW_MAP_OPEN, '&', '!'])
+        {
+            // A flow mapping or node properties can follow the marker. Keep the marker
+            // with properties so the parser enforces placement of the mapping itself.
             parts.push(start..offset);
-            start = offset + 3 + suffix.len() - indicator.len();
+            start = if indicator.starts_with(FLOW_MAP_OPEN) {
+                offset + 3 + suffix.len() - indicator.len()
+            } else {
+                offset
+            };
         }
     }
     parts.push(start..text.len());

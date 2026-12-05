@@ -93,6 +93,28 @@ fn reads_both_lockfile_documents_with_inline_flow_mappings() {
 }
 
 #[test]
+fn reads_a_root_anchor_or_byte_order_mark_on_the_second_document() {
+    let environment =
+        "lockfileVersion: '9.0'\nimporters: {'.': {packageManagerDependencies: {}}}\n...\n";
+    let project = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
+    for marker in ["--- &project\n", "\u{feff}%YAML 1.2\n---\n"] {
+        let text = format!("{environment}{marker}{project}");
+        let lock = Lockfile::parse(&text).unwrap();
+        assert!(lock.environment().is_some());
+        assert!(lock.project().unwrap()["importers"]["app"].is_object());
+        assert_eq!(lock.to_yaml(Default::default()).unwrap(), text);
+        let changed = format!("{text}extra: true\n");
+        let changed = Lockfile::parse(&changed).unwrap();
+        let merged = merge(&lock, &changed, &lock, None).unwrap();
+        let output = merged.to_yaml(Default::default()).unwrap();
+        assert_eq!(
+            Lockfile::parse(&output).unwrap().project(),
+            changed.project()
+        );
+    }
+}
+
+#[test]
 fn rejects_a_block_mapping_on_the_document_marker_line() {
     assert!(Lockfile::parse("--- lockfileVersion: '9.0'\nimporters: {}\n").is_err());
 }

@@ -131,9 +131,12 @@ impl Source {
             let mut parsed: ParsedMap = serde_saphyr::from_str_with_options(part, opts)?;
             let kind = document_kind(&mut parsed.value, &documents)?;
             crate::model::schema::check_document_declarations(kind, &parsed.value)?;
-            // Composed output writes its own document markers. The original
-            // directive and marker must stay together when copying a source.
-            if !part.starts_with('%') {
+            // Composed output writes its own markers. Copying a directive or an
+            // explicit marker with node properties would introduce another document.
+            let explicit_marker = part
+                .strip_prefix("---")
+                .is_some_and(|s| s.starts_with([' ', '\t']));
+            if !part.starts_with('%') && !explicit_marker {
                 layouts.insert(kind, layout(Arc::clone(&normalized), range, &parsed));
             }
             documents.insert(kind, Arc::new(Value::Object(parsed.value)));
