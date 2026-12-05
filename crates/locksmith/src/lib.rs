@@ -29,7 +29,6 @@
 #[doc(hidden)]
 pub mod profile;
 
-// Strict layered DAG: model -> yaml -> lockfile -> peer -> resolve -> ops
 mod lockfile;
 mod model;
 mod ops;
@@ -45,13 +44,12 @@ pub use model::config::{
 pub use model::error::{Conflict, ConflictKind, LockfileError, PeerIssue, ValidationIssue};
 pub use model::graph::{DependencyClosure, same_snapshot};
 pub use model::manifest::root_override;
+pub use model::merge_context::{MergeContext, MergeTarget};
 pub use model::pin::package_key;
 pub use model::registry::{RegistryMetadata, RegistryRequest};
 pub use model::schema::DocumentKind;
 pub use node_semver::Version;
 pub use ops::converge::{ConvergeOptions, ManifestChange, converge};
-
-pub use model::merge_context::{MergeContext, MergeTarget};
 pub use ops::inspect::{
     ExternalLink, Inspection, InspectionSummary, LinkSource, LockedRelease, PackageInstances,
     PeerBinding, PeerGroup, PeerRequirement, PeerRules, inspect, inspect_peers,
