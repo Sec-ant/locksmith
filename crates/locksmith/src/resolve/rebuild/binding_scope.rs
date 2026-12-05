@@ -284,6 +284,47 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
         true
     }
 
+    pub(super) fn indirect_context(
+        &mut self,
+        key: &str,
+        scope: &Environment,
+        bindings: &Scope,
+    ) -> Context {
+        // A release shared by several descendants deliberately has no concrete
+        // instance. Keep its enclosing context in the key until children bind it.
+        let mut indirect = Vec::new();
+        for name in self
+            .required
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name)
+        {
+            let Some(value) = bindings.get(name) else {
+                continue;
+            };
+            if !value.starts_with("link:")
+                && !value.contains('(')
+                && !self.snapshots.contains_key(&graph::snapshot_key(
+                    name,
+                    value,
+                    Some(self.snapshots),
+                ))
+            {
+                indirect.extend(
+                    self.provider_dependencies
+                        .get(&self.environments.symbol(name))
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+        }
+        indirect.sort_unstable();
+        indirect.dedup();
+        self.environments.project(scope, &indirect)
+    }
+
     pub(super) fn input_context(&mut self, key: &str, scope: &Environment) -> Context {
         self.environments.project_reachable(
             scope,

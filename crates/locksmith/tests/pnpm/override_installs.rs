@@ -1,0 +1,607 @@
+use super::{cfg, install, override_tie_break};
+use locksmith::{Lockfile, LockfileError};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn changed_peer_overrides_match_fresh_resolution() {
+    use locksmith::{MergeContext, MergeTarget, merge};
+    use std::collections::BTreeMap;
+    for explicit_provider in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let prepare = |name: &str, dom: &str, react: &str| {
+            let dir = root.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let configuration =
+                json!({"packages":[],"dedupePeers":false,"overrides":{"react-dom>react":react}});
+            let mut manifest = json!({"name":"consumer","private":true,"dependencies":{"react-dom":dom},"pnpm":configuration});
+            if explicit_provider {
+                manifest["dependencies"]["react"] = json!("18.2.0");
+            }
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            fs::write(
+                dir.join("pnpm-workspace.yaml"),
+                serde_saphyr::to_string(&configuration).unwrap(),
+            )
+            .unwrap();
+            (dir, manifest, cfg(&configuration))
+        };
+        let (base, _, before) = prepare("base", "18.2.0", "18.2.0");
+        let (ours, _, after) = prepare("ours", "18.2.0", "18.3.1");
+        let (theirs, _, _) = prepare("theirs", "18.3.1", "18.2.0");
+        let (expected, _, _) = prepare("expected", "18.3.1", "18.3.1");
+        let locks = [&base, &ours, &theirs, &expected].map(|dir| {
+            install(dir, &store, false);
+            Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
+        });
+        let (dir, manifest, _) = prepare("merged", "18.3.1", "18.3.1");
+        let result = merge(
+            &locks[0],
+            &locks[1],
+            &locks[2],
+            Some(&MergeContext {
+                target: MergeTarget::Theirs,
+                manifests: &BTreeMap::from([(".".into(), manifest)]),
+                configurations: [&before, &after, &before],
+                configuration: &after,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        )
+        .unwrap();
+        for section in ["importers", "packages", "snapshots"] {
+            assert_eq!(
+                result.project().unwrap()[section],
+                locks[3].project().unwrap()[section],
+                "{section}, explicit provider: {explicit_provider}"
+            );
+        }
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
+        install(&dir, &store, true);
+    }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn generated_override_specifiers_match_raw_manifests() {
+    use locksmith::{ManifestChange, converge};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("workspace");
+    fs::create_dir(&dir).unwrap();
+    // pnpm 11+ reads this configuration from pnpm-workspace.yaml; older
+    // versions also accept the identical package.json pnpm setting below.
+    fs::write(
+        dir.join("pnpm-workspace.yaml"),
+        "packages:\n  - .\noverrides:\n  is-number: 7.0.0\n",
+    )
+    .unwrap();
+    let before = json!({"name":"override-test","private":true,"dependencies":{"is-number":"6.0.0"},"pnpm":{"overrides":{"is-number":"7.0.0"}}});
+    let mut after = before.clone();
+    after["dependencies"]["is-odd"] = json!("3.0.1");
+    fs::write(dir.join("package.json"), before.to_string()).unwrap();
+    install(&dir, &root.path().join("store"), false);
+    let baseline =
+        Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+    fs::write(dir.join("package.json"), after.to_string()).unwrap();
+    install(&dir, &root.path().join("store"), false);
+    let candidate =
+        Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+    let output = converge(
+        &baseline,
+        &candidate,
+        &[ManifestChange {
+            importer: ".",
+            before: Some(&before),
+            after: Some(&after),
+        }],
+        locksmith::ConvergeOptions {
+            baseline_configuration: None,
+            configuration: Some(&locksmith::WorkspaceConfig {
+                override_tie_break: override_tie_break(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        output.project().unwrap()["importers"]["."]["dependencies"]["is-number"]["specifier"],
+        "7.0.0"
+    );
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
+    install(&dir, &root.path().join("store"), true);
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn generated_override_upgrade_and_new_consumer_require_resolution() {
+    let root = tempfile::tempdir().unwrap();
+    let generate = |name: &str, version: &str, add_consumer: bool| {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            format!("packages:\n  - packages/*\noverrides:\n  is-number: {version}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            json!({"name":"override-merge-test","private":true,
+                "dependencies":{"is-number":"*"},
+                "pnpm":{"overrides":{"is-number":version}}})
+            .to_string(),
+        )
+        .unwrap();
+        if add_consumer {
+            fs::create_dir_all(dir.join("packages/app")).unwrap();
+            fs::write(
+                dir.join("packages/app/package.json"),
+                json!({"name":"new-consumer","private":true,"dependencies":{"is-number":"*"}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        install(&dir, &root.path().join("store"), false);
+        let lock =
+            Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+        lock.validate(locksmith::ValidateOptions::default())
+            .unwrap();
+        lock
+    };
+    let base = generate("base", "6.0.0", false);
+    let ours = generate("ours", "7.0.0", false);
+    let theirs = generate("theirs", "6.0.0", true);
+    assert!(matches!(
+        locksmith::merge(&base, &ours, &theirs, None),
+        Err(LockfileError::InvalidGraph(_))
+    ));
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn reordered_overrides_merge_without_a_frozen_install_rewrite() {
+    use locksmith::{MergeContext, MergeTarget, merge};
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let before = json!({"packages":["packages/*"],"overrides":{"is-number@^7":"5.0.0","is-number@7":"6.0.0"}});
+    let after = json!({"packages":["packages/*"],"overrides":{"is-number@7":"6.0.0","is-number@^7":"5.0.0"}});
+    let prepare = |name: &str, config: &Value| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({"private":true,"dependencies":{"is-number":"^7.0.0"},"pnpm":config});
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(config).unwrap(),
+        )
+        .unwrap();
+        (dir, manifest)
+    };
+    let (base_dir, _) = prepare("base", &before);
+    let (ours_dir, _) = prepare("ours", &after);
+    install(&base_dir, &store, false);
+    install(&ours_dir, &store, false);
+    let base =
+        Lockfile::parse(&fs::read_to_string(base_dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+    let ours =
+        Lockfile::parse(&fs::read_to_string(ours_dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+    let (base_version, ours_version) = match override_tie_break() {
+        locksmith::OverrideTieBreak::Last => ("6.0.0", "5.0.0"),
+        locksmith::OverrideTieBreak::First => ("5.0.0", "6.0.0"),
+        other => panic!("unexpected override tie break: {other:?}"),
+    };
+    assert_eq!(
+        base.project().unwrap()["importers"]["."]["dependencies"]["is-number"]["version"],
+        base_version
+    );
+    assert_eq!(
+        ours.project().unwrap()["importers"]["."]["dependencies"]["is-number"]["version"],
+        ours_version
+    );
+    let (dir, manifest) = prepare("merged", &after);
+    for (left, right) in [(&base, &ours), (&ours, &base)] {
+        let plain = merge(&base, left, right, None)
+            .unwrap()
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap();
+        assert_eq!(
+            plain,
+            ours.to_yaml(locksmith::FormatOptions::default()).unwrap()
+        );
+        fs::write(dir.join("pnpm-lock.yaml"), plain).unwrap();
+        install(&dir, &store, true);
+    }
+    let converged = locksmith::converge(
+        &ours,
+        &ours,
+        &[locksmith::ManifestChange {
+            importer: ".",
+            before: Some(&manifest),
+            after: Some(&manifest),
+        }],
+        locksmith::ConvergeOptions {
+            baseline_configuration: None,
+            configuration: Some(&locksmith::WorkspaceConfig {
+                override_tie_break: override_tie_break(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        converged
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        ours.to_yaml(locksmith::FormatOptions::default()).unwrap()
+    );
+    let manifests = BTreeMap::from([(".".into(), manifest)]);
+    let patches = BTreeMap::new();
+    let output = merge(
+        &base,
+        &ours,
+        &base,
+        Some(&MergeContext {
+            target: MergeTarget::Theirs,
+            manifests: &manifests,
+            configurations: [&cfg(&before), &cfg(&after), &cfg(&before)],
+            configuration: &cfg(&after),
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
+    install(&dir, &store, true);
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn override_upgrade_introduces_a_transitive_peer_under_the_final_provider() {
+    use locksmith::{MergeContext, MergeTarget, merge};
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let prepare = |name: &str, types: &str, zustand: &str| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let config = json!({"packages":["packages/*"],"overrides":{"zustand":zustand}});
+        let manifest = json!({"private":true,"dependencies":{
+            "@textea/json-viewer":"3.0.0","@types/react":types,"immer":"10.1.1",
+            "@emotion/react":"11.14.0","@emotion/styled":"11.14.0","@mui/material":"5.16.11",
+            "react":"18.2.0","react-dom":"18.2.0"
+        },"pnpm":config});
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        (dir, manifest, cfg(&config))
+    };
+    let (base_dir, _, before) = prepare("base", "18.0.26", "4.3.8");
+    let (ours_dir, _, after) = prepare("ours", "18.0.26", "4.5.7");
+    let (theirs_dir, _, _) = prepare("theirs", "18.2.0", "4.3.8");
+    let (expected_dir, _, _) = prepare("expected", "18.2.0", "4.5.7");
+    let locks = [&base_dir, &ours_dir, &theirs_dir, &expected_dir].map(|dir| {
+        install(dir, &store, false);
+        Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
+    });
+    let (dir, manifest, _) = prepare("merged", "18.2.0", "4.5.7");
+    let manifests = BTreeMap::from([(".".into(), manifest)]);
+    let patches = BTreeMap::new();
+    let output = merge(
+        &locks[0],
+        &locks[1],
+        &locks[2],
+        Some(&MergeContext {
+            target: MergeTarget::Theirs,
+            manifests: &manifests,
+            configurations: [&before, &after, &before],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let expected = locks[3].project().unwrap();
+    let expected_version =
+        expected["importers"]["."]["dependencies"]["@textea/json-viewer"]["version"]
+            .as_str()
+            .unwrap();
+    let data = output.project().unwrap();
+    assert_eq!(
+        data["importers"]["."]["dependencies"]["@textea/json-viewer"]["version"],
+        expected_version
+    );
+    let parent = format!("@textea/json-viewer@{expected_version}");
+    assert_eq!(data["snapshots"][&parent], expected["snapshots"][&parent]);
+    let child = format!(
+        "zustand@{}",
+        expected["snapshots"][&parent]["dependencies"]["zustand"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(data["snapshots"][&child], expected["snapshots"][&child]);
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
+    install(&dir, &store, true);
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn new_override_peers_propagate_through_an_injected_workspace_without_a_parent_witness() {
+    use locksmith::{MergeContext, MergeTarget, merge};
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let prepare = |name: &str, types: &str, zustand: &str, wrapper: bool| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".npmrc"), "dedupe-injected-deps=false\n").unwrap();
+        let config = json!({"packages":["packages/*"],"dedupeInjectedDeps":false,"overrides":{"zustand":zustand}});
+        let mut manifest = json!({"private":true,"dependencies":{
+            "@types/react":types,"immer":"10.1.1",
+            "@emotion/react":"11.14.0","@emotion/styled":"11.14.0","@mui/material":"5.16.11",
+            "react":"18.2.0","react-dom":"18.2.0"
+        },"pnpm":config});
+        let mut manifests = BTreeMap::new();
+        if wrapper {
+            manifest["dependencies"]["locksmith-wrapper"] = json!("workspace:*");
+            manifest["dependenciesMeta"] = json!({"locksmith-wrapper":{"injected":true}});
+            let package = json!({"name":"locksmith-wrapper","version":"1.0.0","dependencies":{"@textea/json-viewer":"3.0.0"}});
+            fs::create_dir_all(dir.join("packages/wrapper")).unwrap();
+            fs::write(
+                dir.join("packages/wrapper/package.json"),
+                package.to_string(),
+            )
+            .unwrap();
+            manifests.insert("packages/wrapper".into(), package);
+        } else {
+            manifest["dependencies"]["zustand"] = json!(zustand);
+        }
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        manifests.insert(".".into(), manifest);
+        (dir, manifests, cfg(&config))
+    };
+    let (base_dir, _, before) = prepare("base", "18.0.26", "4.3.8", true);
+    let (ours_dir, _, after) = prepare("ours", "18.0.26", "4.5.7", false);
+    let (theirs_dir, _, _) = prepare("theirs", "18.2.0", "4.3.8", true);
+    let (expected_dir, _, _) = prepare("expected", "18.2.0", "4.5.7", true);
+    let locks = [&base_dir, &ours_dir, &theirs_dir, &expected_dir].map(|dir| {
+        install(dir, &store, false);
+        Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
+    });
+    let (dir, manifests, _) = prepare("merged", "18.2.0", "4.5.7", true);
+    let patches = BTreeMap::new();
+    let output = merge(
+        &locks[0],
+        &locks[1],
+        &locks[2],
+        Some(&MergeContext {
+            target: MergeTarget::Theirs,
+            manifests: &manifests,
+            configurations: [&before, &after, &before],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let expected = locks[3].project().unwrap();
+    let actual = output.project().unwrap();
+    let version = expected["importers"]["."]["dependencies"]["locksmith-wrapper"]["version"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        actual["importers"]["."]["dependencies"]["locksmith-wrapper"]["version"],
+        version
+    );
+    let wrapper = format!("locksmith-wrapper@{version}");
+    let wrapper = expected["snapshots"]
+        .as_object()
+        .unwrap()
+        .get_key_value(&wrapper)
+        .or_else(|| {
+            expected["snapshots"]
+                .as_object()
+                .unwrap()
+                .get_key_value(version)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "injected workspace snapshot for {version}: {:?}",
+                expected["snapshots"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|key| key.contains("wrapper"))
+                    .collect::<Vec<_>>()
+            )
+        })
+        .0;
+    assert_eq!(actual["snapshots"][wrapper], expected["snapshots"][wrapper]);
+    let parent = format!(
+        "@textea/json-viewer@{}",
+        expected["snapshots"][wrapper]["dependencies"]["@textea/json-viewer"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(actual["snapshots"][&parent], expected["snapshots"][&parent]);
+    let child = format!(
+        "zustand@{}",
+        expected["snapshots"][&parent]["dependencies"]["zustand"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(actual["snapshots"][&child], expected["snapshots"][&child]);
+    fs::write(
+        dir.join("pnpm-lock.yaml"),
+        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+    )
+    .unwrap();
+    install(&dir, &store, true);
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and registry access"]
+fn catalog_range_overrides_and_publish_directory_match_a_fresh_install() {
+    use locksmith::{
+        ConvergeOptions, ManifestChange, MergeContext, MergeTarget, RepairContext, converge, merge,
+        repair,
+    };
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("workspace");
+    let store = root.path().join("store");
+    let settings = json!({
+        "packages": ["apps/*"],
+        "catalog": {"is-number":"^7"},
+        "catalogs": {"legacy":{"is-number":"^5"}, "current":{"is-number":"^7"}},
+        "overrides": {"is-number@7":"6.0.0"}
+    });
+    let mut manifests = BTreeMap::from([(
+        ".".to_owned(),
+        json!({"name":"root","private":true,"pnpm":{"overrides":settings["overrides"]}}),
+    )]);
+    for (name, specifier, publish) in [
+        (
+            "editor",
+            "catalog:",
+            json!({"directory":"dist","linkDirectory":false}),
+        ),
+        (
+            "reader",
+            "catalog:legacy",
+            json!({"directory":"dist","linkDirectory":true}),
+        ),
+        ("viewer", "catalog:current", json!({"linkDirectory":false})),
+    ] {
+        manifests.insert(
+            format!("apps/{name}"),
+            json!({"name":name,"dependencies":{"is-number":specifier},"publishConfig":publish}),
+        );
+    }
+    manifests.get_mut("apps/reader").unwrap()["dependencies"]["reader"] = json!("workspace:*");
+    let viewer = &mut manifests.get_mut("apps/viewer").unwrap()["dependencies"];
+    viewer["reader"] = json!("workspace:*");
+    viewer["relative"] = json!("workspace:../reader");
+    viewer["literal"] = json!("link:../reader");
+    let snapshot = |path: &Path, projects: &BTreeMap<String, Value>| {
+        fs::create_dir(path).unwrap();
+        for (id, manifest) in projects {
+            fs::create_dir_all(path.join(id)).unwrap();
+            fs::write(path.join(id).join("package.json"), manifest.to_string()).unwrap();
+        }
+        fs::write(
+            path.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        install(path, &store, false);
+        fs::read_to_string(path.join("pnpm-lock.yaml")).unwrap()
+    };
+    let mut previous = manifests.clone();
+    previous.get_mut("apps/editor").unwrap()["publishConfig"]["linkDirectory"] = json!(true);
+    previous.get_mut("apps/reader").unwrap()["publishConfig"]["linkDirectory"] = json!(false);
+    let stale = snapshot(&root.path().join("before"), &previous);
+    let native = snapshot(&dir, &manifests);
+    let expected = Lockfile::parse(&native).unwrap();
+    let config = cfg(&settings);
+    let patches = BTreeMap::new();
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &patches,
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    assert_eq!(
+        repair(&native, &context)
+            .unwrap()
+            .to_yaml(locksmith::FormatOptions::default())
+            .unwrap(),
+        native
+    );
+    let prior = Lockfile::parse(&stale).unwrap();
+    let merged = merge(
+        &prior,
+        &prior,
+        &prior,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let repaired = repair(&stale, &context).unwrap();
+    let changes = manifests
+        .iter()
+        .map(|(id, manifest)| ManifestChange {
+            importer: id,
+            before: previous.get(id),
+            after: Some(manifest),
+        })
+        .collect::<Vec<_>>();
+    let converged = converge(
+        &prior,
+        &expected,
+        &changes,
+        ConvergeOptions {
+            baseline_configuration: Some(&config),
+            configuration: Some(&config),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for lock in [merged, repaired, converged] {
+        assert!(
+            lock.dependency_closure("apps/viewer")
+                .unwrap()
+                .importers
+                .contains("apps/reader")
+        );
+        for field in ["importers", "catalogs"] {
+            assert_eq!(
+                lock.project().unwrap()[field],
+                expected.project().unwrap()[field]
+            );
+        }
+        fs::write(
+            dir.join("pnpm-lock.yaml"),
+            lock.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        )
+        .unwrap();
+        install(&dir, &store, true);
+    }
+}

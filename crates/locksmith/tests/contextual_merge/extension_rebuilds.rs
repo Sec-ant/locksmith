@@ -198,23 +198,28 @@ fn changed_extensions_rebind_nested_instances_and_propagate_new_peers() {
     );
 }
 
+fn transitive_peer_inputs(importer: &str) -> (Lockfile, Lockfile) {
+    let source = Lockfile::parse(&json!({
+        "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "importers":{importer:{"dependencies":{"wrapper":{"specifier":"1.0.0","version":"1.0.0(a@1.0.0)"},"a":{"specifier":"*","version":"1.0.0"},"b":{"specifier":"*","version":"1.0.0"}}}},
+        "packages":{"wrapper@1.0.0":{"resolution":{"integrity":"sha512-wrapper"}},"lib@1.0.0":{"resolution":{"integrity":"sha512-lib"},"peerDependencies":{"a":"*"}},"a@1.0.0":{"resolution":{"integrity":"sha512-a1"}},"b@1.0.0":{"resolution":{"integrity":"sha512-b1"}},"stable@1.0.0":{"resolution":{"integrity":"sha512-stable"}}},
+        "snapshots":{"wrapper@1.0.0(a@1.0.0)":{"dependencies":{"lib":"1.0.0(a@1.0.0)"},"transitivePeerDependencies":["a"]},"lib@1.0.0(a@1.0.0)":{"dependencies":{"a":"1.0.0","stable":"1.0.0"}},"a@1.0.0":{},"b@1.0.0":{},"stable@1.0.0":{}}
+    }).to_string()).unwrap();
+    let donor = Lockfile::parse(&json!({
+        "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},"packageExtensionsChecksum":"sha256-extended",
+        "importers":{importer:{"dependencies":{"a":{"specifier":"*","version":"2.0.0"},"b":{"specifier":"*","version":"2.0.0"},"extra":{"specifier":"1.0.0","version":"1.0.0(b@2.0.0)"}}}},
+        "packages":{"a@2.0.0":{"resolution":{"integrity":"sha512-a2"}},"b@2.0.0":{"resolution":{"integrity":"sha512-b2"}},"extra@1.0.0":{"resolution":{"integrity":"sha512-extra"},"peerDependencies":{"b":"*"}}},
+        "snapshots":{"a@2.0.0":{},"b@2.0.0":{},"extra@1.0.0(b@2.0.0)":{"dependencies":{"b":"2.0.0"}}}
+    }).to_string()).unwrap();
+    (source, donor)
+}
+
 #[test]
 fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
     for group in ["dependencies", "optionalDependencies"] {
         let before = WorkspaceConfig::default();
         let after = cfg(&json!({"packageExtensions":{"lib@1":{group:{"extra":"1.0.0"}}}}));
-        let source = Lockfile::parse(&json!({
-            "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
-            "importers":{".":{"dependencies":{"wrapper":{"specifier":"1.0.0","version":"1.0.0(a@1.0.0)"},"a":{"specifier":"*","version":"1.0.0"},"b":{"specifier":"*","version":"1.0.0"}}}},
-            "packages":{"wrapper@1.0.0":{"resolution":{"integrity":"sha512-wrapper"}},"lib@1.0.0":{"resolution":{"integrity":"sha512-lib"},"peerDependencies":{"a":"*"}},"a@1.0.0":{"resolution":{"integrity":"sha512-a1"}},"b@1.0.0":{"resolution":{"integrity":"sha512-b1"}},"stable@1.0.0":{"resolution":{"integrity":"sha512-stable"}}},
-            "snapshots":{"wrapper@1.0.0(a@1.0.0)":{"dependencies":{"lib":"1.0.0(a@1.0.0)"},"transitivePeerDependencies":["a"]},"lib@1.0.0(a@1.0.0)":{"dependencies":{"a":"1.0.0","stable":"1.0.0"}},"a@1.0.0":{},"b@1.0.0":{},"stable@1.0.0":{}}
-        }).to_string()).unwrap();
-        let donor = Lockfile::parse(&json!({
-            "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},"packageExtensionsChecksum":"sha256-extended",
-            "importers":{".":{"dependencies":{"a":{"specifier":"*","version":"2.0.0"},"b":{"specifier":"*","version":"2.0.0"},"extra":{"specifier":"1.0.0","version":"1.0.0(b@2.0.0)"}}}},
-            "packages":{"a@2.0.0":{"resolution":{"integrity":"sha512-a2"}},"b@2.0.0":{"resolution":{"integrity":"sha512-b2"}},"extra@1.0.0":{"resolution":{"integrity":"sha512-extra"},"peerDependencies":{"b":"*"}}},
-            "snapshots":{"a@2.0.0":{},"b@2.0.0":{},"extra@1.0.0(b@2.0.0)":{"dependencies":{"b":"2.0.0"}}}
-        }).to_string()).unwrap();
+        let (source, donor) = transitive_peer_inputs(".");
         let manifests = BTreeMap::from([(
             ".".into(),
             json!({"dependencies":{"wrapper":"1.0.0","a":"2.0.0","b":"2.0.0"}}),
@@ -250,6 +255,38 @@ fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
             "1.0.0"
         );
     }
+}
+
+#[test]
+fn rootless_repair_can_disambiguate_snapshots_using_project_scoped_peers() {
+    let id = "packages/app";
+    let (source, donor) = transitive_peer_inputs(id);
+    let mut before = WorkspaceConfig::default();
+    let mut after = cfg(&json!({"packageExtensions":{"lib@1":{"dependencies":{"extra":"1.0.0"}}}}));
+    for config in [&mut before, &mut after] {
+        config.resolution.optional_peer_scope = locksmith::OptionalPeerScope::Project;
+    }
+    let manifests = BTreeMap::from([(
+        id.into(),
+        json!({"dependencies":{"wrapper":"1.0.0","a":"2.0.0","b":"2.0.0"}}),
+    )]);
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&before, &before, &after],
+        configuration: &after,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let duplicates =
+        "lockfileVersion: '9.0'\nsnapshots:\n  b@2.0.0: {}\n  b@2.0.0: {optional: true}\n";
+    assert!(locksmith::RepairInput::parse(duplicates).is_err());
+    locksmith::RepairInput::parse_with_merge_witness(
+        duplicates,
+        [&source, &source, &donor],
+        &context,
+    )
+    .unwrap();
 }
 
 #[test]

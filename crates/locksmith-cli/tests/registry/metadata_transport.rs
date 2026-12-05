@@ -112,11 +112,23 @@ fn git_driver_resolves_a_missing_release_and_keeps_git_stages_on_registry_failur
         git(&["init", "-qb", "main"]);
         git(&["config", "user.name", "test"]);
         git(&["config", "user.email", "test@example.org"]);
-        git(&[
-            "config",
-            "merge.locksmith.driver",
-            &format!("'{CLI}' driver run %O %A %B %P --allow-network"),
-        ]);
+        let setup = run(
+            root,
+            CLI,
+            &[
+                "driver",
+                "setup",
+                "--apply",
+                "--allow-network",
+                "--bin",
+                CLI,
+            ],
+        );
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
         fs::write(
             root.join(".gitattributes"),
             "/pnpm-lock.yaml merge=locksmith\n",

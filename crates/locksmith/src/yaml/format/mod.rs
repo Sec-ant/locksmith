@@ -1,6 +1,11 @@
 //! pnpm lockfile YAML formatting for fields whose source bytes have changed.
 //! The scalar and collection writers are adapted from pnpm v12.14.0
 //! (pnpm/crates/lockfile/src/yaml_emit). See yaml/LICENSE.
+mod implicit;
+mod scalars;
+
+use super::INDENT;
+use scalars::{write_scalar, write_scalar_into};
 use serde_json::Value;
 use std::cmp::Ordering;
 
@@ -9,9 +14,6 @@ use std::cmp::Ordering;
 ///
 /// [fork-single-line-keys]: https://cdn.jsdelivr.net/npm/@zkochan/js-yaml@0.0.11/lib/dumper.js
 const SINGLE_LINE_KEYS: [&str; 4] = ["cpu", "engines", "os", "libc"];
-
-/// One indentation level, in spaces (`js-yaml`'s default `indent`).
-pub(super) const INDENT: usize = 2;
 
 /// Per-package / per-snapshot key priority, matching pnpm's lockfile
 /// key sort.
@@ -263,7 +265,7 @@ pub(crate) fn render_document(document: &Value, output: &mut String, pnpm9: bool
             output.push_str(if output.ends_with('\n') { "\n" } else { "\n\n" });
         }
         first_field = false;
-        if super::source::SECTIONS.contains(&key.as_str())
+        if super::document::SECTIONS.contains(&key.as_str())
             && value.as_object().is_some_and(|map| !map.is_empty())
         {
             output.push_str(key);
@@ -644,5 +646,3 @@ fn write_flow_sequence_into(
     }
     out.push(']');
 }
-
-use super::scalars::{write_scalar, write_scalar_into};

@@ -129,6 +129,51 @@ fn recover(text: &str, side: usize, overrides: bool) -> Result<Lockfile, Lockfil
 }
 
 #[test]
+fn contextual_merge_rejects_unsupported_yaml_tags_during_snapshot_recovery() {
+    let entries = "  a@1.0.0: {}\n  b@1.0.0: {}\n";
+    for duplicate in ["", "  a@1.0.0: {}\n"] {
+        let text = format!(
+            "%YAML 1.2\n---\n{}extra: !<tag:example.org,2026:rate> 42\n",
+            source(&format!("{entries}{duplicate}"))
+        );
+        assert!(Lockfile::parse(&text).is_err());
+        let result = recover(&text, 1, false);
+        assert!(matches!(result, Err(LockfileError::Parse(_))), "{result:?}");
+    }
+}
+
+#[test]
+fn snapshot_recovery_preserves_numeric_workspace_names_and_rejects_duplicate_paths() {
+    let input = "lockfileVersion: '9.0'\nimporters: {'.': {}, 123: {}, 0xB: {}}\npackages: {a@1.0.0: {resolution: {}}}\nsnapshots: {a@1.0.0: {}}\n";
+    let duplicated = input.replace(
+        "snapshots: {a@1.0.0: {}}",
+        "snapshots: {a@1.0.0: {}, a@1.0.0: {}}",
+    );
+    let config = WorkspaceConfig::default();
+    let manifests = [".", "123", "0xB"]
+        .map(|name| (name.to_owned(), json!({})))
+        .into();
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let expected = Lockfile::parse(input).unwrap();
+    let merged = merge(input, duplicated.as_str(), input, Some(&context)).unwrap();
+    assert_eq!(
+        merged.project().unwrap()["importers"],
+        expected.project().unwrap()["importers"]
+    );
+    for other in ["0xB", "11"] {
+        let invalid = duplicated.replace("123: {}", &format!("{other}: {{}}"));
+        assert!(merge(input, invalid.as_str(), input, Some(&context)).is_err());
+    }
+}
+
+#[test]
 fn valid_yaml_uses_the_same_merge_and_text_preservation_contract() {
     let text = source("  a@1.0.0: {}\n  b@1.0.0: {}\n");
     let lock = Lockfile::parse(&text).unwrap();

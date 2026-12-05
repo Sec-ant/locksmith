@@ -167,7 +167,7 @@ When semantic resolution fails, the driver writes Git's text merge of the three 
 
 ### Duplicate snapshots in raw YAML
 
-A text merge can leave the same snapshot key twice. When the input is raw YAML, Locksmith can recover from this without preferring the first or last occurrence. It parses the duplicate values as alternatives, tries each combination, and accepts the result only when every combination produces the same validated graph, including override precedence. The search is capped at 16 combinations. Beyond that, the input produces `ResolutionRequired` instead of unbounded work.
+A text merge can leave the same snapshot key twice. When the input is raw YAML, Locksmith can recover from this without preferring the first or last occurrence. It parses the duplicate values as alternatives, tries each combination, and accepts the result only when every combination produces the same validated graph, including override precedence. The search is capped at 16 combinations. Beyond that, the input produces `ResolutionRequired` instead of unbounded work. Recovery applies the same per-document YAML directives and tag rules as ordinary parsing.
 
 ### Merge context
 
@@ -318,7 +318,7 @@ A Git driver and a developer running `locksmith merge --context` supply inputs d
 
 ![Module dependencies in the Rust library, CLI and Node addon](diagrams/module-layers.svg)
 
-Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the explicit source-path and Cargo dependencies, including cross-crate destinations and the optional benchmark timers. It also compiles the lower core layers in isolation wherever a higher layer adds inherent methods to their types. This checks inferred receiver calls against the methods available below the boundary. The independent Node build script only configures N-API linking.
+Arrows point from a consumer to its dependency. The diagram omits edges implied by a longer path and shows dependencies within each production crate. Private files inside a layer can call one another. Both adapters also call the public Rust API. Run `just check-sources` for the explicit source-path and Cargo dependencies, including cross-crate destinations and the optional benchmark timers. It also compiles the lower core layers in isolation wherever a higher layer adds inherent methods to their types. This checks inferred receiver calls against the methods available below the boundary. The independent Node build script configures N-API linking. The CLI reads bootstrap versions through the document layer. Its `lockfiles.rs` owns filesystem reads and atomic writes, and `ui.rs` handles terminal output. Inside the Git adapter, `cat_file.rs` owns the batch protocol and child-process lifetime.
 
 The architecture check requires named imports and re-exports at each production crate root. A private root import is visible to descendant modules, so the checker needs its name to trace a use such as `crate::Helper` to the defining layer. Nested modules may use glob imports.
 
@@ -345,3 +345,5 @@ The design matrix records which design parameters an FR relies on, including pre
 | 7 Host integration | × | × | × | × | × | × | × |
 
 `model/merge_context.rs` holds the inputs shared by resolution and workflows. The lockfile module joins the data model to the YAML codec. Within `ops/merge/`, `workspace_selection.rs` chooses the bootstrap graph and `alternatives.rs` compares interpretations of duplicate snapshots. Rebuilding and selecting records belongs to `resolve/`. The [Rust facade](../crates/locksmith/src/lib.rs) exports these capabilities under the public API names.
+
+Ordinary YAML reads and duplicate-snapshot recovery share document boundaries, parsing budgets, and directive and tag rules. Recovery passes duplicate keys through to its visitor to collect alternatives and rejects YAML merge keys. The graph model keeps per-importer traversal separate from whole-workspace orphan detection. Every importer is already a root for the latter, so local links cannot add another root. Inside the resolution engine, `rebuild/importer_scopes.rs` prepares importer scopes. Convergence applies rule-driven edge changes in `projection/rule_edges.rs`.

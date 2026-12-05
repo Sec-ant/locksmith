@@ -57,7 +57,7 @@ Examples:
 
 const DRIVER_RUN_EXAMPLES: &str = "\
 Examples:
-  git config merge.locksmith.driver 'locksmith driver run %O %A %B %P'";
+  git config merge.locksmith.driver 'locksmith driver run -- %O %A %B %P'";
 
 /// Output format for reporting subcommands.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]

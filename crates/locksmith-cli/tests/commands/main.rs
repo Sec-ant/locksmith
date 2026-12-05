@@ -1,12 +1,14 @@
 //! End-to-end command tests with isolated workspaces and real Git repositories.
 mod converge_install;
+mod driver_hook_evidence;
 mod git_tree_reads;
-mod hook_evidence;
 mod hook_runtime;
 mod inspection_inputs;
 mod merge_driver;
 mod output_modes;
+mod repair_hook_evidence;
 mod revision_repair;
+mod runner_migration;
 mod validate_workspace;
 mod workspace_discovery;
 mod workspace_settings;
@@ -35,7 +37,7 @@ impl Repo {
         repo.git(&[
             "config",
             "merge.locksmith.driver",
-            &format!("'{}' driver run %O %A %B %P", CLI.replace('\'', "'\\''")),
+            &format!("'{}' driver run -- %O %A %B %P", CLI.replace('\'', "'\\''")),
         ]);
         repo.write(".gitattributes", "/pnpm-lock.yaml merge=locksmith\n");
         repo.write(

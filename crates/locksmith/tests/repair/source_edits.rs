@@ -10,7 +10,14 @@ fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
         "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {}}} # retained }\n";
     let tagged = "%YAML 1.2\n--- {lockfileVersion: '9.0', importers: {'.': {}}, !!str extra: '42', note: ['雪 # }']} # retained }\n";
     let commented = "%YAML 1.2\n--- {lockfileVersion: '9.0', extra: '42', importers: {'.': {} # importer\n  }} # retained }\n";
-    for original in [block, flow, tagged, commented] {
+    let anchored =
+        "--- &project {lockfileVersion: '9.0', extra: '42', importers: {'.': {}}} # retained }\n";
+    let terminated = "lockfileVersion: '9.0'\nextra: '42'\nimporters: {'.': {}}\n... # keep end\n";
+    let multiline =
+        "{lockfileVersion: '9.0', extra: '42', importers: {'.': {}}, note: [\n...\u{a0}\n]}\n";
+    for original in [
+        block, flow, tagged, commented, anchored, terminated, multiline,
+    ] {
         let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
         let repaired = repair(
             original,

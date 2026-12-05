@@ -1,7 +1,9 @@
 mod baseline_inputs;
 mod catalog_projection;
 mod configuration_projection;
+mod extension_rule_evidence;
 mod ordinary_closures;
+mod peer_witnesses;
 mod provider_changes;
 mod retained_pins;
 

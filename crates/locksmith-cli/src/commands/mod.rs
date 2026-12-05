@@ -11,8 +11,9 @@ use clap_mangen::Man;
 
 use crate::{
     args::{Cli, Command, DriverCommand, MergeMode, OutputModeArgs},
+    lockfiles::write_atomic,
     status::{ExitStatus, Result, UsageError},
-    ui::{Ui, write_atomic},
+    ui::Ui,
 };
 
 mod converge;
@@ -32,7 +33,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
             } => {
                 let refs = [&files[0], &files[1], &files[2]];
                 let [base, ours, theirs] =
-                    crate::lock_inputs::read_three(refs).map_err(|e| e as Box<dyn Error>)?;
+                    crate::lockfiles::read_three(refs).map_err(|e| e as Box<dyn Error>)?;
                 let result = locksmith::merge(&base, &ours, &theirs, None)?;
                 emit_yaml(
                     &result.to_yaml(locksmith::FormatOptions {

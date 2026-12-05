@@ -6,13 +6,13 @@ const INCLUDE_RESOLUTION_SETTINGS: &str = "lockfile.includeResolutionSettings";
 const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 
 mod bootstrap;
-mod compatibility;
 mod hooks;
 mod manifest_extensions;
+mod record_reuse;
 pub use hooks::{pnpmfile_paths, workspace_file_path};
 
 pub(crate) use bootstrap::locked_config_resolution;
-pub(crate) use compatibility::{
+pub(crate) use record_reuse::{
     EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
     extension_fields, matches_patterns, optional_patterns,
 };

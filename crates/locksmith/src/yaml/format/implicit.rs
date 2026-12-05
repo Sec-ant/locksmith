@@ -72,7 +72,7 @@ fn digits_match(bytes: &[u8], predicate: impl Fn(u8) -> bool) -> bool {
 
 /// Port of `type/float.js`'s `YAML_FLOAT_PATTERN` test (with the trailing-`_`
 /// guard).
-pub(super) fn resolves_float(string: &str) -> bool {
+fn resolves_float(string: &str) -> bool {
     if string.ends_with('_') {
         return false;
     }

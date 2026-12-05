@@ -14,7 +14,7 @@ mod args;
 mod commands;
 mod git;
 mod hooks;
-mod lock_inputs;
+mod lockfiles;
 mod policy;
 mod registry;
 mod resolution;

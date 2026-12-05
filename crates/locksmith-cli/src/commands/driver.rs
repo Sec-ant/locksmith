@@ -13,13 +13,11 @@ use locksmith::{Lockfile, MergeContext};
 use crate::{
     args::DriverSetupArgs,
     git,
+    lockfiles::{Sources, write_atomic},
     status::{ExitStatus, Result},
-    ui::{Ui, write_atomic},
-    workspace,
+    ui::Ui,
+    workspace::{self, Members, Project},
 };
-
-use crate::lock_inputs::Sources;
-use workspace::{Members, Project};
 
 fn project_conflicts(
     conflicts: &BTreeSet<Vec<u8>>,
@@ -135,7 +133,7 @@ pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
     } else {
         ""
     };
-    let driver_cmd = format!("{escaped_bin} driver run %O %A %B %P{network}");
+    let driver_cmd = format!("{escaped_bin} driver run{network} -- %O %A %B %P");
     let quoted_pattern = quote_gitattributes_pattern(&args.lockfile);
     let gitattributes_line = format!("{quoted_pattern} merge=locksmith");
     let scope_flag = if args.global { "--global" } else { "--local" };

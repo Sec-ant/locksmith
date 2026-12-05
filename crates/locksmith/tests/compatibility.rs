@@ -93,6 +93,33 @@ fn reads_both_lockfile_documents_with_inline_flow_mappings() {
 }
 
 #[test]
+fn reads_a_root_anchor_or_byte_order_mark_on_the_second_document() {
+    let environment =
+        "lockfileVersion: '9.0'\nimporters: {'.': {packageManagerDependencies: {}}}\n...\n";
+    let project = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
+    for marker in [
+        "--- &project\n",
+        "\u{feff}%YAML 1.2\n---\n",
+        "\u{feff}# project\n%YAML 1.2\n---\n",
+        "\u{feff}# project\r\n%YAML 1.2\r\n---\r\n",
+    ] {
+        let text = format!("{environment}{marker}{project}");
+        let lock = Lockfile::parse(&text).unwrap();
+        assert!(lock.environment().is_some());
+        assert!(lock.project().unwrap()["importers"]["app"].is_object());
+        assert_eq!(lock.to_yaml(Default::default()).unwrap(), text);
+        let changed = format!("{text}extra: true\n");
+        let changed = Lockfile::parse(&changed).unwrap();
+        let merged = merge(&lock, &changed, &lock, None).unwrap();
+        let output = merged.to_yaml(Default::default()).unwrap();
+        assert_eq!(
+            Lockfile::parse(&output).unwrap().project(),
+            changed.project()
+        );
+    }
+}
+
+#[test]
 fn rejects_a_block_mapping_on_the_document_marker_line() {
     assert!(Lockfile::parse("--- lockfileVersion: '9.0'\nimporters: {}\n").is_err());
 }
@@ -123,6 +150,10 @@ fn preserves_version_directives_and_rejects_unsupported_tag_scopes() {
     let reparsed = Lockfile::parse(&rendered).unwrap();
     assert_eq!(reparsed.project(), merged.project());
     assert_eq!(reparsed.project().unwrap()["extra"], "42");
+    let commented_tag = format!(
+        "# directive preamble\n%TAG !typed! tag:yaml.org,2002:\n---\n{project}extra: !typed!str 42\n"
+    );
+    assert!(Lockfile::parse(&commented_tag).is_err());
     let tag = "%TAG !typed! tag:yaml.org,2002:\n---\n";
     assert!(Lockfile::parse(&format!("{tag}{project}extra: !typed!str 42\n")).is_err());
     let leaked = format!("{tag}{environment}...\n---\n{project}extra: !typed!str 42\n");
@@ -130,4 +161,71 @@ fn preserves_version_directives_and_rejects_unsupported_tag_scopes() {
     assert!(Lockfile::parse(&format!("%YAML invalid\n---\n{project}")).is_err());
     let unknown = format!("%YAML 1.2\n---\n{project}extra: !<tag:example.org,2026:rate> 42\n");
     assert!(Lockfile::parse(&unknown).is_err());
+}
+
+#[test]
+fn composing_environment_fields_keeps_the_document_end_outside_reused_blocks() {
+    let source = |members: &str| {
+        format!(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {{configDependencies: {{}}}}\n{members}settings:\n  autoInstallPeers: true\n... # end of environment\n--- &project # keep\nlockfileVersion: '9.0'\nimporters: {{}}\n"
+        )
+    };
+    let [base, ours, theirs] = ["", "  apps/a: {}\n", "  apps/b: {}\n"].map(source);
+    let merged = merge(base.as_str(), ours.as_str(), theirs.as_str(), None).unwrap();
+    let text = merged.to_yaml(Default::default()).unwrap();
+    let lock = Lockfile::parse(&text).unwrap();
+    assert_eq!(lock.environment(), merged.environment());
+    assert_eq!(lock.project(), merged.project());
+    assert!(text.contains("... # end of environment\n--- &project # keep\n"));
+    for member in ["apps/a", "apps/b"] {
+        assert!(lock.environment().unwrap()["importers"][member].is_object());
+    }
+}
+
+#[test]
+fn composing_project_changes_retains_an_unchanged_anchored_environment() {
+    let environment = "--- &bootstrap # keep this comment\nlockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\n";
+    let source = |members: &str| {
+        format!("{environment}---\nlockfileVersion: '9.0'\nimporters:\n  .: {{}}\n{members}")
+    };
+    let [base, ours, theirs] = ["", "  apps/a: {}\n", "  apps/b: {}\n"].map(source);
+    let merged = merge(base.as_str(), ours.as_str(), theirs.as_str(), None).unwrap();
+    let text = merged.to_yaml(Default::default()).unwrap();
+    assert!(text.starts_with(environment), "{text}");
+    let lock = Lockfile::parse(&text).unwrap();
+    assert_eq!(lock.environment(), merged.environment());
+    assert_eq!(lock.project(), merged.project());
+    let canonical = merged
+        .to_yaml(locksmith::FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!canonical.contains("&bootstrap"));
+    let normalized = Lockfile::parse(&canonical).unwrap();
+    assert_eq!(normalized.environment(), lock.environment());
+    assert_eq!(normalized.project(), lock.project());
+}
+
+#[test]
+fn a_bom_separates_environment_comments_from_project_directives() {
+    let env = "lockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\n...\n# environment tail\n";
+    for preamble in ["%YAML 1.2\n", "# project comment\n%YAML 1.2\n"] {
+        let source = |members: &str| {
+            format!(
+                "{env}\u{feff}{preamble}---\nlockfileVersion: '9.0'\nimporters:\n  .: {{}}\n{members}"
+            )
+        };
+        let [base, ours, theirs] = ["", "  apps/a: {}\n", "  apps/b: {}\n"].map(source);
+        let merged = merge(base.as_str(), ours.as_str(), theirs.as_str(), None).unwrap();
+        let output = merged.to_yaml(Default::default()).unwrap();
+        assert!(output.contains("...\n# environment tail\n---\n"));
+        let lock = Lockfile::parse(&output).unwrap();
+        for member in ["apps/a", "apps/b"] {
+            assert!(lock.project().unwrap()["importers"][member].is_object());
+        }
+        assert_eq!(lock.environment(), merged.environment());
+        assert_eq!(lock.project(), merged.project());
+        assert!(Lockfile::parse(&base.replace("...\n", "")).is_err());
+    }
 }

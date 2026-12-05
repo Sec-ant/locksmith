@@ -12,10 +12,14 @@ const BASE: &str = "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\
 const OURS: &str = include_str!("../fixtures/pnpm10/ours.yaml");
 const THEIRS: &str = include_str!("../fixtures/pnpm10/theirs.yaml");
 
-mod configuration;
-mod converge;
-mod merge;
-mod peers;
+mod conflict_installs;
+mod converged_installs;
+mod extension_installs;
+mod override_installs;
+mod peer_alias_installs;
+mod peer_upgrades;
+mod workspace_installs;
+mod workspace_peer_installs;
 
 fn check_frozen(directory: &Path, store: &Path) -> Output {
     Command::new("sh")

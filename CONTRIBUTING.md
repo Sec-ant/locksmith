@@ -49,7 +49,7 @@ just eval-skill
 just eval-skill-view
 ```
 
-The control checks that Promptfoo records an explicit skill read. The 20 routing cases measure precision, recall, and specificity from successful provider responses. The control is excluded from those metrics. A rate with a zero denominator is reported as zero. Check the error count before comparing runs.
+The control checks that Promptfoo records an explicit skill read. The 20 routing cases measure precision, recall, and specificity from successful provider responses. The fixtures have local Git baselines. The pnpm lockfile conflict cases and the corresponding npm lockfile and package.json cases use checkouts with an actual merge or rebase in progress. The explicit control is excluded from those metrics. A rate with a zero denominator is reported as zero. Check the error count before comparing runs.
 
 ## Benchmarks
 

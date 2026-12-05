@@ -18,7 +18,7 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
     let _span = crate::profile::span("verify_yaml");
     serde_saphyr::with_deserializer_from_str_with_options(
         text,
-        crate::yaml::source::options(text.len()),
+        super::document::options(text.len()),
         |de| {
             Expected {
                 value: expected,

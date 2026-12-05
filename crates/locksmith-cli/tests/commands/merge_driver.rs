@@ -10,6 +10,35 @@ fn normal_merge_collects_the_cleanly_merged_manifest() {
 }
 
 #[test]
+fn configured_driver_merges_a_workspace_whose_path_starts_with_a_dash() {
+    let repo = Repo::new();
+    let mirror_workspace = |repo: &Repo| {
+        for file in [
+            "package.json",
+            "pnpm-workspace.yaml",
+            "apps/web/package.json",
+            "pnpm-lock.yaml",
+        ] {
+            let contents = fs::read_to_string(repo.0.path().join(file)).unwrap();
+            repo.write(&format!("-client/{file}"), &contents);
+        }
+    };
+    mirror_workspace(&repo);
+    repo.write(".gitattributes", "pnpm-lock.yaml merge=locksmith\n");
+    repo.commit("add nested workspace");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    let setup = repo.cmd(CLI, &["driver", "setup", "--apply", "--bin", CLI]);
+    assert!(setup.status.success(), "{}", report(&setup));
+    repo.branches(|repo, _| mirror_workspace(repo));
+    let merge = repo.cmd("git", &["merge", "--no-edit", "topic"]);
+    assert!(merge.status.success(), "{}", report(&merge));
+    assert_both(graph(
+        repo.git(&["show", "HEAD:-client/pnpm-lock.yaml"])
+            .as_bytes(),
+    ));
+}
+
+#[test]
 fn git_merge_reads_the_final_workspace_with_the_selected_bootstrap_version() {
     let repo = Repo::new();
     repo.write(
