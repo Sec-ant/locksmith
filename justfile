@@ -92,6 +92,7 @@ test-quality base="origin/main": _committed _check-workspace _test-doc
     #!/bin/sh
     set -eu
     mkdir -p target/test-quality
+    cargo llvm-cov clean --workspace --locked
     cargo llvm-cov --workspace --all-targets --locked --no-report
     cargo llvm-cov report -p es-locksmith -p locksmith-cli --lcov --skip-functions --output-path target/test-quality/coverage.lcov
     patchcov diff --base-ref "$(git merge-base "$1" HEAD)" --report target/test-quality/coverage.lcov --fail-under-patch 100
