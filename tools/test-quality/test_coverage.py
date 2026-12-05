@@ -30,10 +30,12 @@ class ChangedLineCoverage(unittest.TestCase):
             for path in (core, cli):
                 path.parent.mkdir(parents=True)
                 path.write_text("fn original() {}\n")
+            cli.write_text("fn original() {}\nfn unchanged() {}\nfn old_tail() {}\n")
             old_name = core.with_name("previous.rs")
             old_name.write_text("fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n")
             git("init", "-q", "--template=")
             git("config", "core.excludesFile", os.devnull)
+            git("config", "diff.interHunkContext", "5")
             git("add", "crates")
             git("-c", "user.name=Fixture", "-c", "user.email=test@example.com",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull,
@@ -45,12 +47,12 @@ class ChangedLineCoverage(unittest.TestCase):
             new.write_text("fn new() {}\n")
             core.write_text("fn original() {}\nfn edited() {}\n")
             git("add", core)
-            cli.write_text("fn changed() {}\n")
+            cli.write_text("fn changed() {}\nfn unchanged() {}\nfn new_tail() {}\n")
             report = repo / "coverage.lcov"
 
             def run(core_hits, new_hits):
                 report.write_text(f"SF:{core}\nDA:1,5\nDA:2,{core_hits}\nend_of_record\n"
-                                  f"SF:{cli}\nDA:1,1\nend_of_record\n"
+                                  f"SF:{cli}\nDA:1,1\nDA:2,0\nDA:3,1\nend_of_record\n"
                                   f"SF:{moved}\nDA:1,0\nDA:2,1\nDA:3,0\nDA:4,0\nend_of_record\n"
                                   f"SF:{new}\nDA:1,{new_hits}\nend_of_record\n")
                 return subprocess.run([sys.executable, GATE, "HEAD", report], cwd=repo,
@@ -62,7 +64,16 @@ class ChangedLineCoverage(unittest.TestCase):
             self.assertIn("crates/locksmith/src/added.rs:1", failed.stderr)
             passed = run(1, 1)
             self.assertEqual(passed.returncode, 0, passed.stderr)
-            self.assertIn("4/4", passed.stdout)
+            self.assertIn("5/5", passed.stdout)
+
+            # The same edited rename must give the same result before staging.
+            git("reset", "-q", "HEAD", "--", old_name, moved)
+            index = repo / ".git/index"
+            staged = index.read_bytes()
+            unstaged = run(1, 1)
+            self.assertEqual(unstaged.returncode, 0, unstaged.stderr)
+            self.assertEqual(unstaged.stdout, passed.stdout)
+            self.assertEqual(index.read_bytes(), staged)
 
     def test_fixture_preserves_the_callers_checkout_and_index(self):
         with tempfile.TemporaryDirectory() as directory:

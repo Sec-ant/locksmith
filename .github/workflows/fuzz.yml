@@ -28,11 +28,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           just-version: "1.59.0"
       - run: cargo install --locked cargo-fuzz --version '=0.13.1'
+      - run: rustup toolchain install nightly --profile minimal
       - run: just fuzz "$SECONDS_TO_RUN"
         env:
           SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '15' || '300' }}

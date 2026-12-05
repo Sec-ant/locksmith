@@ -67,7 +67,7 @@ evidence in the PR.
 
 Use property tests for rules that apply to many valid input shapes. Commit the minimized example
 or the `properties.regressions` seed produced by proptest. For YAML round trips, install a nightly
-toolchain and `cargo install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
+toolchain and `cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
 CI runs the same target weekly and saves failing inputs. Minimize a failure with
 `cargo +nightly fuzz tmin --features fuzzing yaml_roundtrip <artifact>`, then put the reduced case and its expected
 result in the ordinary Rust tests so every PR checks it.

@@ -117,6 +117,11 @@ fn command(dir: &Path, program: &str) -> Command {
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("NO_PROXY", "127.0.0.1");
+    if program == CLI
+        && let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE")
+    {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     command
 }
 fn write(dir: &Path, name: &str, doc: &Value) {

@@ -21,9 +21,10 @@ MUTATIONS = [
 
 
 def check_test(workspace, target, name, environment, *, mutated):
-    command = ["cargo", "test", "--locked", "-p", "es-locksmith", "--test", target,
+    command = ["cargo", "test", "--locked", "--manifest-path", str(workspace / "Cargo.toml"),
+               "-p", "es-locksmith", "--test", target,
                "--", "--exact", name, "--color", "never"]
-    result = subprocess.run(command, cwd=workspace, env=environment, stdout=subprocess.PIPE,
+    result = subprocess.run(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     expected = "FAILED" if mutated else "ok"
     status = 101 if mutated else 0
