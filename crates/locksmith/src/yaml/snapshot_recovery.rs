@@ -55,6 +55,7 @@ pub(crate) fn parse_with_alternatives(
             }
             Err(error) => return Err(error.into()),
         };
+        verify_importer_keys(part, &parsed.value)?;
         let kind = document_kind(&mut parsed.value, &documents)?;
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
@@ -78,6 +79,33 @@ pub(crate) fn parse_with_alternatives(
         return Err(LockfileError::InvalidDocument("empty lockfile".into()));
     }
     Ok(documents)
+}
+
+// PassThrough forwards integer-equivalent keys such as 0xB and 11 separately.
+// Keep importer paths verbatim and let the YAML parser check the ambiguous spellings.
+fn verify_importer_keys(part: &str, document: &Map<String, Value>) -> Result<(), LockfileError> {
+    let Some(importers) = document.get("importers").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let mut numeric = importers
+        .keys()
+        .filter(|name| name.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')));
+    if numeric.nth(1).is_none() {
+        return Ok(());
+    }
+    #[derive(Deserialize)]
+    struct ImporterKeys {
+        importers: BTreeMap<String, de::IgnoredAny>,
+    }
+    let mut opts = document_options(part)?;
+    opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::FirstWins;
+    let unique: ImporterKeys = serde_saphyr::from_str_with_options(part, opts)?;
+    if unique.importers.len() != importers.len() {
+        return Err(LockfileError::InvalidDocument(
+            "duplicate importer path".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -118,6 +146,8 @@ impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
                         })?;
                         result.alternatives = snapshots.alternatives;
                         Value::Object(snapshots.value)
+                    } else if key == "importers" {
+                        Value::Object(map.next_value::<ImporterEntries>()?.0)
                     } else {
                         map.next_value::<StrictValue>()?.0
                     };
@@ -256,6 +286,33 @@ impl<'de> Deserialize<'de> for StrictValue {
     }
 }
 
+struct ImporterEntries(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for ImporterEntries {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = ImporterEntries;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a mapping of workspace paths to importers")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = Map::new();
+                while let Some(path) = map.next_key::<String>()? {
+                    if entries.contains_key(&path) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate importer path: {path}"
+                        )));
+                    }
+                    entries.insert(path, map.next_value::<StrictValue>()?.0);
+                }
+                Ok(ImporterEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Entries)
+    }
+}
+
 struct TextKey(String);
 impl<'de> Deserialize<'de> for TextKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -275,5 +332,3 @@ impl<'de> Deserialize<'de> for TextKey {
         deserializer.deserialize_any(Key)
     }
 }
-
-// Directives belong to the following document and remain visible to the YAML parser.
