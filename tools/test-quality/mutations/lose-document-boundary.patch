@@ -1,0 +1,15 @@
+--- a/crates/locksmith/src/yaml/document.rs
++++ b/crates/locksmith/src/yaml/document.rs
+@@ -31,12 +31,6 @@
+                 return None;
+             }
+             break;
+-        }
+-        if directive.len() < line.len() {
+-            // The BOM starts this document. Earlier comments belong to the preceding
+-            // document, which still needs an explicit end before the directives.
+-            let previous = text[..offset].lines().rfind(|line| !blank_or_comment(line));
+-            return first.filter(|_| previous.is_none_or(is_document_end));
+         }
+     }
+     first

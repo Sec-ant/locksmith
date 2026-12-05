@@ -1,0 +1,11 @@
+--- a/crates/locksmith/src/resolve/rebuild/requirements.rs
++++ b/crates/locksmith/src/resolve/rebuild/requirements.rs
+@@ -251,7 +251,7 @@
+             .collect();
+         let mut seen = BTreeSet::new();
+         while let Some(key) = pending.pop() {
+-            if required.contains(key) || !seen.insert(key) {
++            if !seen.insert(key) {
+                 continue;
+             }
+             retired.entry(key.into()).or_default().insert(name.clone());

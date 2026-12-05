@@ -64,17 +64,43 @@ check-changesets:
 prepare-release:
     knope prepare-release
 
-# Run the Rust tests and documentation examples.
-test:
-    cargo test --workspace --all-targets --locked
+[private]
+_test-doc:
     cargo test --workspace --exclude locksmith-node --doc --locked
+
+# Run the Rust tests and documentation examples.
+test: _test-doc
+    cargo test --workspace --all-targets --locked
 
 # Check production dependencies and the Rust/Node source contracts.
 check-sources:
     cargo run --locked --quiet -p source-checks
 
-# Run the same changeset and Rust checks as CI.
-check: check-changesets fmt-check check-sources lint doc-check test
+[private]
+_check-workspace: check-changesets fmt-check check-sources lint doc-check
+
+# Run the changeset and Rust checks on the current toolchain.
+check: _check-workspace test
+
+# Exercise public regression controls and require coverage on changed Rust lines.
+[positional-arguments]
+test-quality base="origin/main": _check-workspace _test-doc
+    #!/bin/sh
+    set -eu
+    mkdir -p target/test-quality
+    python3 tools/test-quality/test_coverage.py
+    cargo llvm-cov --workspace --all-targets --locked --lcov --output-path target/test-quality/coverage.lcov
+    python3 tools/test-quality/check_coverage.py "$1" target/test-quality/coverage.lcov
+    python3 tools/test-quality/check_mutations.py
+
+# Exercise canonical YAML with real pnpm seeds and save failing inputs for replay.
+[positional-arguments]
+fuzz seconds="300":
+    #!/bin/sh
+    set -eu
+    cargo metadata --locked --format-version 1 >/dev/null
+    mkdir -p fuzz/corpus/yaml_roundtrip
+    cargo +nightly fuzz run --features fuzzing yaml_roundtrip fuzz/corpus/yaml_roundtrip fuzz/seeds crates/locksmith/tests/fixtures/concurrent-additions -- -max_total_time="$1" -max_len=8192
 
 # Run integration tests with an exact pnpm release, or a supplied PNPM_BIN.
 [positional-arguments]

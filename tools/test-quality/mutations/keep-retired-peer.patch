@@ -1,0 +1,11 @@
+--- a/crates/locksmith/src/resolve/rewrite/declarations.rs
++++ b/crates/locksmith/src/resolve/rewrite/declarations.rs
+@@ -155,7 +155,7 @@
+     if original.get("transitivePeerDependencies").is_none() {
+         return retired;
+     }
+-    for name in changes.changed.iter().chain(&changes.removed) {
++    for name in &changes.removed {
+         let Some((_, previous)) = graph::dependency(original, name) else {
+             continue;
+         };

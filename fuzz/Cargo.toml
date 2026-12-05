@@ -1,0 +1,27 @@
+[package]
+name = "locksmith-fuzz"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+
+[package.metadata]
+cargo-fuzz = true
+
+[lints]
+workspace = true
+
+[features]
+fuzzing = ["dep:libfuzzer-sys", "dep:locksmith"]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
+locksmith = { package = "es-locksmith", path = "../crates/locksmith", optional = true }
+
+[[bin]]
+name = "yaml_roundtrip"
+path = "fuzz_targets/yaml_roundtrip.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false

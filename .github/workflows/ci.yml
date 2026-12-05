@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -34,7 +35,16 @@ jobs:
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           just-version: "1.59.0"
-      - run: just check
+      - if: matrix.rust != 'stable'
+        run: just check
+      - if: matrix.rust == 'stable'
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov --version '=0.9.1'
+      - if: matrix.rust == 'stable'
+        run: just test-quality "$BASE_COMMIT"
+        env:
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
 
   pnpm:
     runs-on: ubuntu-latest

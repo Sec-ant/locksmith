@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "tools/source-checks"]
+members = ["crates/*", "tools/source-checks", "fuzz"]
 resolver = "3"
 
 [workspace.package]
