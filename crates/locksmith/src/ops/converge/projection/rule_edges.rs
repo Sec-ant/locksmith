@@ -205,7 +205,7 @@ impl Projector<'_> {
                 .flatten();
             let fits = |spec: &str, pin: &str, doc: &Value, config| {
                 if spec.starts_with("link:") {
-                    workspace_links::same_link_pin(spec, pin)
+                    same_link_target(spec, pin)
                 } else {
                     catalog::accepts_pin(name, spec, pin, doc, Some(config))
                 }
@@ -222,9 +222,52 @@ impl Projector<'_> {
             };
             let mut check_pin =
                 old_edge.is_none() || coverage == OverrideCoverage::Fixed || published.is_some();
-            // An unchanged pin that already fell outside the previous extension
-            // can witness a shadowing published declaration. A changed pin or a
-            // formerly admitted one needs the actual declaration to explain it.
+            let before = &self.baseline_overrides;
+            let previous_replacements = || before.relevant(name, parent_name, version);
+            let fixed_before = || {
+                if override_coverage(previous_replacements()) == OverrideCoverage::Fixed {
+                    before.apply(&parent, ".", name, "*")
+                } else {
+                    Ok(None)
+                }
+            };
+            let previously_admitted = |old_pin: &str| -> Result<bool, LockfileError> {
+                let admitted = |spec: &str| {
+                    fits(spec, old_pin, base, before.configuration())
+                        || pin::recorded_tag_alias(name, spec, old_pin)
+                };
+                if let Some(spec) = previous_rules[1]
+                    .get(name)
+                    .or_else(|| previous_rules[0].get(name))
+                    .and_then(|value| value.as_str())
+                    && before
+                        .apply(&parent, ".", name, spec)?
+                        .as_deref()
+                        .is_some_and(admitted)
+                {
+                    return Ok(true);
+                }
+                if overridden.contains(name) {
+                    if let Some(spec) = fixed_before()? {
+                        return Ok(admitted(&spec));
+                    }
+                    // A removed override can explain the pin even without an old extension.
+                    // For a qualified selector the original declaration decides whether it applied.
+                    for (_, value) in previous_replacements() {
+                        if let Some(spec) = value.as_str()
+                            && before
+                                .resolve(".", name, spec)?
+                                .as_deref()
+                                .is_some_and(admitted)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            };
+            // An unchanged pin outside the old rules can witness a shadowing
+            // published declaration. Changed or formerly admitted pins need the manifest.
             let needs_publication = match (old_edge, installed_edge, constraint.as_deref()) {
                 (Some((_, old_pin)), Some((_, pin)), Some(spec))
                     if !check_pin
@@ -233,22 +276,7 @@ impl Projector<'_> {
                         && !fits(spec, pin, donor, self.config)
                         && !can_retain(spec) =>
                 {
-                    old_pin != pin
-                        || previous_rules[1]
-                            .get(name)
-                            .or_else(|| previous_rules[0].get(name))
-                            .and_then(|value| value.as_str())
-                            .map(|spec| self.baseline_overrides.apply(&parent, ".", name, spec))
-                            .transpose()?
-                            .flatten()
-                            .is_some_and(|previous| {
-                                fits(
-                                    &previous,
-                                    old_pin,
-                                    base,
-                                    self.baseline_overrides.configuration(),
-                                )
-                            })
+                    old_pin != pin || previously_admitted(old_pin)?
                 }
                 _ => false,
             };
@@ -302,6 +330,9 @@ impl Projector<'_> {
                 }
                 // An unchanged declaration and its locked release witness the old tag selection.
                 // A hook-processed manifest describes only the final configuration.
+                if old_edge == installed_edge && fixed_before()?.as_deref() == Some(spec) {
+                    continue;
+                }
                 if old_edge == installed_edge
                     && has_publication
                     && registry.is_some_and(|r| !r.hook_processed)
@@ -461,6 +492,22 @@ impl Projector<'_> {
     }
 }
 
+// An extension declaration can retain the author's relative path spelling.
+fn same_link_target(spec: &str, pin: &str) -> bool {
+    if workspace_links::same_link_pin(spec, pin) {
+        return true;
+    }
+    let (Some(left), Some(right)) = (spec.strip_prefix("link:"), pin.strip_prefix("link:")) else {
+        return false;
+    };
+    let relative = |path: &str| {
+        !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !path.starts_with('\\')
+    };
+    relative(left)
+        && relative(right)
+        && graph::linked_importer(".", left) == graph::linked_importer(".", right)
+}
+
 #[derive(PartialEq, Eq)]
 enum OverrideCoverage {
     Conditional,
@@ -488,7 +535,14 @@ fn override_coverage(mut relevant: Vec<(&str, &Value)>) -> OverrideCoverage {
     let competing = relevant
         .iter()
         .any(|(s, _)| manifest::override_selector(s).2.is_some())
-        && relevant.windows(2).any(|pair| pair[0].1 != pair[1].1);
+        && relevant.windows(2).any(|pair| {
+            let (left, right) = (pair[0].1, pair[1].1);
+            left != right
+                && !left
+                    .as_str()
+                    .zip(right.as_str())
+                    .is_some_and(|(a, b)| same_link_target(a, b))
+        });
     if competing {
         OverrideCoverage::Competing
     } else {

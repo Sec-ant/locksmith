@@ -455,6 +455,7 @@ fn compatible_overlapping_link_overrides_require_the_declared_target() {
         ("link:local", None, "1.0.0", Some(false)),
         ("link:local", None, "link:wrong", Some(false)),
         ("link:local", None, "link:local", Some(true)),
+        ("link:./local", None, "link:local", Some(true)),
         ("link:wrong", None, "link:local", None),
         ("link:wrong", Some("^2"), "link:wrong", Some(true)),
         ("link:wrong", Some("^2"), "link:local", Some(false)),
@@ -578,6 +579,169 @@ fn an_unchanged_published_alias_tag_retains_its_recorded_release() {
                 result,
                 Err(LockfileError::ResolutionRequired { request: None, .. })
             ));
+        }
+    }
+}
+
+fn converge_edge(
+    (before, base): &(locksmith::WorkspaceConfig, Lockfile),
+    (after, candidate): &(locksmith::WorkspaceConfig, Lockfile),
+    registry: Option<&locksmith::RegistryMetadata>,
+) -> Result<Lockfile, LockfileError> {
+    converge(
+        base,
+        candidate,
+        &[],
+        locksmith::ConvergeOptions {
+            baseline_configuration: Some(before),
+            configuration: Some(after),
+            registry,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn equivalent_workspace_link_spellings_retain_the_same_optional_edge() {
+    let empty = host_declaration(json!({}));
+    for (old, spec, pin, equal) in [
+        ("link:local", "link:./local", "link:local", true),
+        ("link:local", "link:nested/../local", "link:local", true),
+        ("link:", "link:.", "link:", true),
+        ("link:wrong", "link:./local", "link:wrong", false),
+        ("link:/local", "link:./local", "link:/local", false),
+    ] {
+        let before = configured_edge("optionalDependencies", Some(old), pin, None, false);
+        let after = configured_edge("optionalDependencies", Some(spec), pin, None, false);
+        for registry in [None, Some(&empty)] {
+            let result = converge_edge(&before, &after, registry);
+            if equal {
+                assert_eq!(result.unwrap().project(), after.1.project());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LockfileError::ResolutionRequired { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_an_override_needs_evidence_for_its_stale_pin() {
+    use locksmith::RegistryRequest;
+    let host = RegistryRequest::Manifest {
+        name: "host".into(),
+        version: "1.0.0".into(),
+    };
+    for (selector, replacement, old_pin, new_spec, new_pin, publication, published_pin) in [
+        (
+            "host>extra",
+            "link:wrong",
+            "link:wrong",
+            "link:local",
+            "link:local",
+            "^2",
+            "2.0.0",
+        ),
+        (
+            "host>extra@^2",
+            "link:wrong",
+            "link:wrong",
+            "link:local",
+            "link:local",
+            "^2",
+            "2.0.0",
+        ),
+        (
+            "host>extra",
+            "npm:real@latest",
+            "real@3.0.0",
+            "npm:real@^2",
+            "real@2.0.0",
+            "npm:real@^2",
+            "real@2.0.0",
+        ),
+    ] {
+        let before = configured_edge(
+            "dependencies",
+            None,
+            old_pin,
+            Some(json!({selector:replacement})),
+            false,
+        );
+        let valid = extension_edge(new_spec, new_pin, None);
+        assert_eq!(
+            converge_edge(&before, &valid, None).unwrap().project(),
+            valid.1.project()
+        );
+        let stale = extension_edge(new_spec, old_pin, None);
+        let result = converge_edge(&before, &stale, None);
+        assert!(
+            matches!(&result,Err(LockfileError::ResolutionRequired{request:Some(r),..}) if **r == host),
+            "{selector} {replacement}: {result:?}"
+        );
+        let published = host_declaration(json!({"extra":publication}));
+        assert!(matches!(
+            converge_edge(&before, &stale, Some(&published)),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+        let repaired = extension_edge(new_spec, published_pin, None);
+        assert_eq!(
+            converge_edge(&before, &repaired, Some(&published))
+                .unwrap()
+                .project(),
+            repaired.1.project()
+        );
+    }
+}
+
+#[test]
+fn an_unchanged_fixed_alias_override_witnesses_its_locked_tag() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let tag = RegistryRequest::Version {
+        name: "real".into(),
+        selector: "latest".into(),
+    };
+    let mut moved = RegistryMetadata::default();
+    moved
+        .insert(
+            &tag,
+            json!({"name":"real","version":"4.0.0","dist":{
+        "integrity": HOST_INTEGRITY, "tarball":"https://example.org/real.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    for (old, installed, frozen) in [
+        ("npm:real@latest", "real@3.0.0", true),
+        ("npm:real@next", "real@3.0.0", false),
+        ("npm:real@latest", "real@4.0.0", false),
+    ] {
+        let before = extension_edge("^1", "real@3.0.0", Some(("host>extra", old)));
+        let after = extension_edge("^2", installed, Some(("host>extra", "npm:real@latest")));
+        let result = converge_edge(&before, &after, None);
+        if frozen {
+            assert_eq!(result.unwrap().project(), after.1.project());
+            assert_eq!(
+                converge_edge(&before, &after, Some(&moved))
+                    .unwrap()
+                    .project(),
+                after.1.project()
+            );
+        } else {
+            assert!(
+                matches!(result,Err(LockfileError::ResolutionRequired{request:Some(r),..}) if *r==tag)
+            );
+            let selected = converge_edge(&before, &after, Some(&moved));
+            if installed == "real@4.0.0" {
+                assert_eq!(selected.unwrap().project(), after.1.project());
+            } else {
+                assert!(matches!(
+                    selected,
+                    Err(LockfileError::ResolutionRequired { request: None, .. })
+                ));
+            }
         }
     }
 }
