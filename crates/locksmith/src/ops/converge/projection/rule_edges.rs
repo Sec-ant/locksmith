@@ -1,0 +1,351 @@
+//! Apply changed package extensions and overrides to one snapshot's dependency edges.
+use std::collections::BTreeSet;
+
+use super::{
+    Projector, SnapshotEdit,
+    bindings::{Binding, Interface},
+};
+use crate::{
+    LockfileError, Value,
+    model::{
+        catalog, config,
+        error::missing,
+        graph::{self, dependency},
+        manifest, patch, pin,
+    },
+    resolve,
+};
+
+impl Projector<'_> {
+    pub(super) fn apply_rules(
+        &mut self,
+        old: &str,
+        next: &str,
+        edit: &mut SnapshotEdit,
+    ) -> Result<(), LockfileError> {
+        let [base, donor] = self.docs;
+        let pkg = pin::package_key(old);
+        let ext = !self.policy.unchanged(old);
+        let overridden = self.override_edits.get(pkg).cloned().unwrap_or_default();
+        let rules = if ext {
+            self.policy.effective_extensions(old).ok_or_else(|| {
+                missing(&["packageExtensions", pkg], "invalid extension declaration")
+            })?
+        } else {
+            Default::default()
+        };
+        let old_pkg = &base["packages"][pkg];
+        let new_pkg = &donor["packages"][pkg];
+        let mut changed = overridden.clone();
+        for (before, after) in rules[0][..2].iter().zip(&rules[1][..2]) {
+            changed.extend(
+                before
+                    .keys()
+                    .chain(after.keys())
+                    .copied()
+                    .filter(|n| before.get(n) != after.get(n)),
+            );
+        }
+        let mut peer_names =
+            Self::changed_peer_declarations(pkg, [old_pkg, new_pkg], &rules, &overridden)?;
+        // A changed ordinary dependency or override can supply an existing peer
+        // without changing the peer range published in the package record.
+        for &name in &changed {
+            if (old_pkg["peerDependencies"].get(name).is_some()
+                || new_pkg["peerDependencies"].get(name).is_some())
+                && dependency(&base["snapshots"][old], name)
+                    != dependency(&donor["snapshots"][next], name)
+            {
+                peer_names.insert(name);
+            }
+        }
+        if !peer_names.is_empty() {
+            let package = self
+                .packages
+                .entry(pkg.into())
+                .or_insert_with(|| old_pkg.clone());
+            for field in ["peerDependencies", "peerDependenciesMeta"] {
+                if let Some(v) = new_pkg.get(field) {
+                    package[field] = v.clone();
+                } else {
+                    package.as_object_mut().unwrap().remove(field);
+                }
+            }
+            let mut original = self.interface(0, old)?;
+            let mut installed = self.interface(1, next)?;
+            for &name in &peer_names {
+                let before = original.remove(name).unwrap_or_default();
+                let after = installed.remove(name).unwrap_or_default();
+                if before != after {
+                    edit.declared.insert(name.to_owned(), (before, after));
+                }
+            }
+            changed.extend(peer_names.iter().copied());
+        }
+        self.apply_rule_edges(
+            [old, next],
+            &rules[1],
+            &overridden,
+            &peer_names,
+            changed,
+            edit,
+        )
+    }
+
+    fn changed_peer_declarations<'a>(
+        pkg: &str,
+        [old_pkg, new_pkg]: [&'a Value; 2],
+        rules: &[config::ExtensionFields<'_>; 2],
+        overridden: &BTreeSet<&str>,
+    ) -> Result<BTreeSet<&'a str>, LockfileError> {
+        let mut peer_names = BTreeSet::new();
+        for (index, field) in ["peerDependencies", "peerDependenciesMeta"]
+            .into_iter()
+            .enumerate()
+        {
+            let before = &rules[0][index + 2];
+            let after = &rules[1][index + 2];
+            let allowed = |n: &str| before.get(n) != after.get(n) || overridden.contains(n);
+            for n in [old_pkg, new_pkg]
+                .into_iter()
+                .filter_map(|p| graph::section(p, field))
+                .flat_map(|m| m.keys())
+            {
+                if old_pkg[field].get(n) != new_pkg[field].get(n) {
+                    if !allowed(n) {
+                        return Err(missing(
+                            &["packages", pkg, field, n],
+                            "peer declaration changed outside the edited workspace rules",
+                        ));
+                    }
+                    peer_names.insert(n.as_str());
+                }
+            }
+            for (&name, &declaration) in after {
+                if before.get(name) != Some(&declaration)
+                    && old_pkg[field].get(name).is_none()
+                    && !overridden.contains(name)
+                    && new_pkg[field].get(name) != Some(declaration)
+                {
+                    return Err(missing(
+                        &["packages", pkg, field, name],
+                        "installed package is missing the declared peer extension",
+                    ));
+                }
+            }
+        }
+        Ok(peer_names)
+    }
+
+    fn apply_rule_edges(
+        &mut self,
+        [old, next]: [&str; 2],
+        rules: &config::ExtensionFields<'_>,
+        overridden: &BTreeSet<&str>,
+        peer_names: &BTreeSet<&str>,
+        changed: BTreeSet<&str>,
+        edit: &mut SnapshotEdit,
+    ) -> Result<(), LockfileError> {
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let [base, donor] = self.docs;
+        let pkg = pin::package_key(old);
+        let new_pkg = &donor["packages"][pkg];
+        let previous = &base["snapshots"][old];
+        let installed = &donor["snapshots"][next];
+        let (parent_name, version) = pkg
+            .rsplit_once('@')
+            .ok_or_else(|| missing(&["packages", pkg], "expected a package identity"))?;
+        let parent = serde_json::json!({"name":parent_name,"version":version});
+        for name in changed {
+            let declaration = rules[1]
+                .get(name)
+                .or_else(|| rules[0].get(name))
+                .map(|value| {
+                    value.as_str().ok_or_else(|| {
+                        missing(
+                            &["packageExtensions", pkg, name],
+                            "expected a dependency specifier",
+                        )
+                    })
+                })
+                .transpose()?;
+            let old_edge = dependency(previous, name);
+            let installed_edge = dependency(installed, name);
+            let relevant = self.overrides.relevant(name, parent_name, version);
+            let unconditional = overridden.contains(name)
+                && !relevant.is_empty()
+                && relevant
+                    .iter()
+                    .all(|(s, _)| manifest::override_selector(s).2.is_none());
+            let published = if declaration.is_none()
+                && overridden.contains(name)
+                && !unconditional
+                && old_edge != installed_edge
+                && old_edge.is_some()
+                && self.registry.is_some_and(|r| {
+                    !r.unavailable_manifests.contains(pkg)
+                        && (r.hook_processed
+                            || !self.config.resolution.has_pnpmfile()
+                                && base.get("pnpmfileChecksum").is_none())
+                })
+                && patch::hash_in_key(old).is_none()
+            {
+                let group = installed_edge.or(old_edge).unwrap().0;
+                resolve::published::declaration(
+                    self.registry,
+                    self.config,
+                    new_pkg,
+                    pkg,
+                    group,
+                    name,
+                    "original dependency declaration is needed to retain the baseline pin",
+                )?
+            } else {
+                None
+            };
+            let known = declaration
+                .or(published.as_deref())
+                .or(unconditional.then_some("*"));
+            let constraint = known
+                .map(|spec| self.overrides.apply(&parent, ".", name, spec))
+                .transpose()?
+                .flatten();
+            if known.is_some() && constraint.is_none() && installed_edge.is_some() {
+                return Err(missing(
+                    &["snapshots", next, name],
+                    "installed snapshot contains a dependency removed by an override",
+                ));
+            }
+            let mut installed_edge = installed_edge;
+            let recovered;
+            if let Some(spec) = constraint.as_deref() {
+                let required_missing = installed_edge.is_none()
+                    && rules[0].contains_key(name)
+                    && !rules[1].contains_key(name);
+                let wrong_pin = (old_edge.is_none() || unconditional)
+                    && !peer_names.contains(name)
+                    && installed_edge.is_some_and(|(_, pin)| {
+                        (spec.parse::<node_semver::Range>().is_ok() || pin::alias(spec).is_some())
+                            && !catalog::accepts_pin(
+                                name,
+                                spec,
+                                pin,
+                                donor,
+                                Some(self.overrides.configuration()),
+                            )
+                    });
+                if required_missing || wrong_pin {
+                    if old_edge.is_none()
+                        && patch::hash_in_key(old).is_none()
+                        && declaration.is_some_and(|d| d != spec)
+                        && rules[0].contains_key(name)
+                        && !rules[1].contains_key(name)
+                        && new_pkg["peerDependencies"].get(name).is_none()
+                        && let Some(pin) =
+                            self.peers
+                                .exact_override([old, next], self.config, name, spec)
+                        && (!self.config.resolution.has_pnpmfile()
+                            || resolve::published::hook_requires_dependency(
+                                self.registry,
+                                self.config,
+                                &self.overrides,
+                                donor,
+                                pkg,
+                                name,
+                                spec,
+                            )?)
+                    {
+                        recovered = pin;
+                        installed_edge = Some(("dependencies", recovered.as_str()));
+                    } else {
+                        let reason = match installed_edge {
+                            Some((_, pin)) => format!(
+                                "installed pin {pin} does not satisfy the effective workspace rule {spec}"
+                            ),
+                            None => format!(
+                                "installed snapshot is missing the required extension dependency {spec}"
+                            ),
+                        };
+                        return Err(missing(&["snapshots", next, name], reason));
+                    }
+                }
+            }
+            // A range edit permits the original version even if pnpm updated
+            // the same dependency elsewhere. Keep its complete peer instance.
+            let new_edge = match (old_edge, installed_edge, constraint.as_deref()) {
+                (Some((_, old_pin)), Some((group, _)), Some(spec))
+                    if !peer_names.contains(name)
+                        && catalog::accepts_pin(
+                            name,
+                            spec,
+                            old_pin,
+                            base,
+                            Some(self.overrides.configuration()),
+                        ) =>
+                {
+                    Some((group, old_pin))
+                }
+                _ => installed_edge,
+            };
+            if old_edge == new_edge {
+                continue;
+            }
+            self.replace_edge(edit, name, old_edge, new_edge)?;
+        }
+        Ok(())
+    }
+
+    fn replace_edge(
+        &mut self,
+        edit: &mut SnapshotEdit,
+        name: &str,
+        old_edge: Option<(&str, &str)>,
+        new_edge: Option<(&str, &str)>,
+    ) -> Result<(), LockfileError> {
+        let body = &mut edit.body;
+        if let Some((g, _)) = old_edge {
+            let map = body[g].as_object_mut().expect("existing dependency group");
+            map.remove(name);
+            if map.is_empty() {
+                body.as_object_mut().unwrap().remove(g);
+            }
+        }
+        if let Some((g, pin)) = new_edge {
+            body[g][name] = pin.into();
+        }
+        if old_edge.map(|e| e.1) != new_edge.map(|e| e.1) {
+            edit.touched.insert(name.to_owned());
+            let mut interfaces = [Interface::new(), Interface::new()];
+            for (side, edge) in [old_edge, new_edge].into_iter().enumerate() {
+                if let Some((_, pin)) = edge {
+                    let key = graph::snapshot_key(
+                        name,
+                        pin,
+                        graph::section(self.docs[side], "snapshots"),
+                    );
+                    if self.docs[side]["snapshots"].get(&key).is_none() {
+                        return Err(missing(
+                            &["snapshots", &key],
+                            "missing locked extension dependency",
+                        ));
+                    }
+                    interfaces[side] = self.interface(side, &key)?;
+                    if side == 1 {
+                        self.new_children.insert(key);
+                    }
+                }
+            }
+            for n in interfaces[0].keys().chain(interfaces[1].keys()) {
+                edit.peer_change(
+                    name,
+                    n,
+                    interfaces[0].get(n).unwrap_or(&Binding::Absent),
+                    interfaces[1].get(n).unwrap_or(&Binding::Absent),
+                );
+            }
+        }
+        Ok(())
+    }
+}
