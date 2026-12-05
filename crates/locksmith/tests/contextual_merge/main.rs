@@ -1,16 +1,20 @@
 use locksmith::{Lockfile, Value, WorkspaceConfig};
 use serde_json::json;
 
-mod extensions;
+mod acceptance_policy;
+mod aliased_peer_bindings;
+mod extension_rebuilds;
 mod file_alias_evidence;
-mod identity;
+mod instance_reuse;
 mod member_resolution;
+mod opaque_peer_contexts;
+mod override_peer_rebinding;
 mod overrides;
 mod patches;
-mod policy;
-mod providers;
+mod provider_scopes;
+mod provider_selection;
 mod runner_selection;
-mod workspace;
+mod workspace_selection_rules;
 
 fn lock(a: u8, b: u8, cycle: bool) -> Lockfile {
     let suffix = format!("(a@{a}.0.0)(b@{b}.0.0)");

@@ -2,6 +2,7 @@ mod baseline_inputs;
 mod catalog_projection;
 mod configuration_projection;
 mod ordinary_closures;
+mod peer_witnesses;
 mod provider_changes;
 mod retained_pins;
 
