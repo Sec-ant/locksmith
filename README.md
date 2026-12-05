@@ -66,7 +66,7 @@ pnpm exec locksmith driver setup --apply
 
 `driver setup --apply` writes `merge.locksmith.name` and `merge.locksmith.driver` to the repository's local Git config. It uses the project's `./node_modules/.bin/locksmith` when present and otherwise records the bare name `locksmith`. With `--global`, it writes to your user-wide Git config and defaults to the bare name even when the project has a local executable. Git resolves that name through `PATH` when the driver runs. Use `--bin <PATH>` to select the executable in either scope.
 
-Omit `--apply` to preview the Git commands. Use `--allow-network` to enable registry lookups during a merge. For a nested lockfile, `--lockfile <PATTERN>` prints the matching `.gitattributes` entry.
+Omit `--apply` to preview the Git commands. Use `--allow-network` to enable registry lookups during a merge. For a nested lockfile, `--lockfile <PATTERN>` prints the matching `.gitattributes` entry. If its first directory starts with a hyphen, rerun `driver setup --apply` to refresh an existing driver configuration.
 
 Once registered, Git calls Locksmith during merges and rebases whenever `pnpm-lock.yaml` needs a three-way merge. The driver reads the merged workspace declarations, runs any active `pnpmfile` on the merged manifests, and prefers the mainline version when both pins fit equally well. For `pnpmfile` reuse rules and hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
 

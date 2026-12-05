@@ -135,7 +135,7 @@ pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
     } else {
         ""
     };
-    let driver_cmd = format!("{escaped_bin} driver run %O %A %B %P{network}");
+    let driver_cmd = format!("{escaped_bin} driver run{network} -- %O %A %B %P");
     let quoted_pattern = quote_gitattributes_pattern(&args.lockfile);
     let gitattributes_line = format!("{quoted_pattern} merge=locksmith");
     let scope_flag = if args.global { "--global" } else { "--local" };

@@ -267,7 +267,7 @@ snapshots: {}
     assert!(printed.status.success(), "{}", report(&printed));
     let text = String::from_utf8(printed.stdout).unwrap();
     assert!(text.contains("/pnpm-lock.yaml merge=locksmith"), "{text}");
-    assert!(text.contains("driver run %O %A %B %P"), "{text}");
+    assert!(text.contains("driver run -- %O %A %B %P"), "{text}");
 
     let applied = repo.cmd(
         CLI,
@@ -277,7 +277,7 @@ snapshots: {}
     assert_eq!(
         repo.git(&["config", "--local", "merge.locksmith.driver"])
             .trim(),
-        "custom-locksmith driver run %O %A %B %P"
+        "custom-locksmith driver run -- %O %A %B %P"
     );
 
     // completions and man subcommands emit non-empty output.
@@ -329,7 +329,7 @@ fn driver_setup_quotes_paths_patterns_and_resolves_subdirectory_bins() {
     assert_eq!(
         repo.git(&["config", "--local", "merge.locksmith.driver"])
             .trim(),
-        "'/opt/Bob'\\''s Tools/locksmith' driver run %O %A %B %P"
+        "'/opt/Bob'\\''s Tools/locksmith' driver run -- %O %A %B %P"
     );
 
     // Applying stores the properly escaped executable inside merge.locksmith.driver.
@@ -338,7 +338,7 @@ fn driver_setup_quotes_paths_patterns_and_resolves_subdirectory_bins() {
     assert_eq!(
         repo.git(&["config", "--local", "merge.locksmith.driver"])
             .trim(),
-        "'/opt/Bob'\\''s Tools/locksmith' driver run %O %A %B %P"
+        "'/opt/Bob'\\''s Tools/locksmith' driver run -- %O %A %B %P"
     );
 
     // Glob characters without whitespace remain unquoted in .gitattributes.
@@ -393,7 +393,7 @@ fn driver_setup_quotes_paths_patterns_and_resolves_subdirectory_bins() {
     assert!(
         String::from_utf8(sub.stdout)
             .unwrap()
-            .contains("./nested/node_modules/.bin/locksmith driver run %O %A %B %P")
+            .contains("./nested/node_modules/.bin/locksmith driver run -- %O %A %B %P")
     );
 }
 

@@ -35,7 +35,7 @@ impl Repo {
         repo.git(&[
             "config",
             "merge.locksmith.driver",
-            &format!("'{}' driver run %O %A %B %P", CLI.replace('\'', "'\\''")),
+            &format!("'{}' driver run -- %O %A %B %P", CLI.replace('\'', "'\\''")),
         ]);
         repo.write(".gitattributes", "/pnpm-lock.yaml merge=locksmith\n");
         repo.write(
