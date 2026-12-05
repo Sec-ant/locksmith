@@ -167,7 +167,7 @@ fn preserves_version_directives_and_rejects_unsupported_tag_scopes() {
 fn composing_environment_fields_keeps_the_document_end_outside_reused_blocks() {
     let source = |members: &str| {
         format!(
-            "lockfileVersion: '9.0'\nimporters:\n  .: {{configDependencies: {{}}}}\n{members}settings:\n  autoInstallPeers: true\n... # end of environment\n---\nlockfileVersion: '9.0'\nimporters: {{}}\n"
+            "lockfileVersion: '9.0'\nimporters:\n  .: {{configDependencies: {{}}}}\n{members}settings:\n  autoInstallPeers: true\n... # end of environment\n--- &project # keep\nlockfileVersion: '9.0'\nimporters: {{}}\n"
         )
     };
     let [base, ours, theirs] = ["", "  apps/a: {}\n", "  apps/b: {}\n"].map(source);
@@ -176,6 +176,7 @@ fn composing_environment_fields_keeps_the_document_end_outside_reused_blocks() {
     let lock = Lockfile::parse(&text).unwrap();
     assert_eq!(lock.environment(), merged.environment());
     assert_eq!(lock.project(), merged.project());
+    assert!(text.contains("... # end of environment\n--- &project # keep\n"));
     for member in ["apps/a", "apps/b"] {
         assert!(lock.environment().unwrap()["importers"][member].is_object());
     }

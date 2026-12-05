@@ -30,6 +30,7 @@ struct Layout {
     text: Arc<String>,
     range: Range<usize>,
     prefix: Range<usize>,
+    suffix: Range<usize>,
     fields: BTreeMap<String, Range<usize>>,
     entries: BTreeMap<String, Vec<(EntryKey, Range<usize>)>>,
     rewritten_sections: Vec<String>,
@@ -196,6 +197,7 @@ fn layout(text: Arc<String>, range: Range<usize>, parsed: &ParsedMap) -> Layout 
     let mut result = Layout {
         text: Arc::clone(&text),
         prefix: range.start..offsets[parsed.lines[0] - 1],
+        suffix: offsets[offsets.len() - 1]..range.end,
         range: range.clone(),
         ..Layout::default()
     };
@@ -340,13 +342,18 @@ pub(crate) fn render(
 ) {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("render_source_yaml");
-    if kind == DocumentKind::Environment
-        && let Some(layout) = sources.iter().find_map(|source| {
-            (source.documents.get(&kind)?.as_ref() == document)
-                .then(|| source.layouts.get(&kind))
-                .flatten()
-        })
-    {
+    if let Some(layout) = sources.iter().find_map(|source| {
+        let original = source.documents.get(&kind)?;
+        let layout = source.layouts.get(&kind)?;
+        let raw = &layout.text[layout.range.clone()];
+        // Preserve explicit project roots when an independent environment edit
+        // forces composition. Directive documents may need a preceding explicit end.
+        ((kind == DocumentKind::Environment
+            || (raw.starts_with("---") && has_document_prefix(raw)))
+            && original.as_ref() == document
+            && schema::same_override_order(original, document))
+        .then_some(layout)
+    }) {
         let raw = &layout.text[layout.range.clone()];
         if !has_document_prefix(raw) {
             output.push_str("---\n");
@@ -360,7 +367,8 @@ pub(crate) fn render(
     if kind == DocumentKind::Environment || !output.is_empty() {
         output.push_str("---\n");
     }
-    if let Some(layout) = sources.iter().find_map(|source| source.layouts.get(&kind)) {
+    let layout = sources.iter().find_map(|source| source.layouts.get(&kind));
+    if let Some(layout) = layout {
         output.push_str(&layout.text[layout.prefix.clone()]);
     }
     let mut fields: Vec<_> = document
@@ -435,4 +443,10 @@ pub(crate) fn render(
     }
     output.truncate(output.trim_end_matches('\n').len());
     output.push('\n');
+    if let Some(layout) = layout {
+        output.push_str(&layout.text[layout.suffix.clone()]);
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
 }

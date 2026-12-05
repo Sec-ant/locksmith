@@ -13,7 +13,11 @@ fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
     let anchored =
         "--- &project {lockfileVersion: '9.0', extra: '42', importers: {'.': {}}} # retained }\n";
     let terminated = "lockfileVersion: '9.0'\nextra: '42'\nimporters: {'.': {}}\n... # keep end\n";
-    for original in [block, flow, tagged, commented, anchored, terminated] {
+    let multiline =
+        "{lockfileVersion: '9.0', extra: '42', importers: {'.': {}}, note: [\n...\u{a0}\n]}\n";
+    for original in [
+        block, flow, tagged, commented, anchored, terminated, multiline,
+    ] {
         let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
         let repaired = repair(
             original,

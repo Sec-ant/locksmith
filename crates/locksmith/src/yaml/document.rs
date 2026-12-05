@@ -33,9 +33,10 @@ fn directive_preamble(text: &str) -> Option<usize> {
 
 pub(super) fn is_document_end(line: &str) -> bool {
     line.strip_prefix("...").is_some_and(|rest| {
-        let suffix = rest.trim_end();
+        let suffix = rest.trim_end_matches([' ', '\t', '\r', '\n']);
         suffix.is_empty()
-            || (suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#'))
+            || (suffix.starts_with([' ', '\t'])
+                && suffix.trim_start_matches([' ', '\t']).starts_with('#'))
     })
 }
 
