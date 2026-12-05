@@ -72,14 +72,16 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
             ids[..=pos].rotate_right(1);
         }
         for id in ids {
+            let workspace_root = original_roots
+                .get(".")
+                .filter(|_| id != "." && workspace_root_peers);
             if self.policy.optional_peer_scope != crate::OptionalPeerScope::Workspace {
                 self.scope_id += 1;
-                let root = (id != "." && workspace_root_peers).then(|| original_roots["."].clone());
                 self.project = installed_snapshots(
                     original_roots[&id]
                         .iter()
-                        .cloned()
-                        .chain(root.into_iter().flatten()),
+                        .chain(workspace_root.into_iter().flatten())
+                        .cloned(),
                     self.snapshots,
                     self.packages,
                 );
@@ -102,13 +104,7 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
             let mut settled = false;
             for _ in 0..=roots.len() {
                 let mut scope = Scope::new();
-                for importer in [
-                    (id != "." && workspace_root_peers).then_some("."),
-                    Some(id.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                {
+                for importer in workspace_root.map(|_| ".").into_iter().chain([id.as_str()]) {
                     for group in DEPENDENCY_GROUPS {
                         for (name, dep) in graph::section(&importers[importer], group)
                             .into_iter()
