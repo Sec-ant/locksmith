@@ -1,6 +1,9 @@
-use locksmith::{Lockfile, LockfileError};
+use std::collections::BTreeMap;
+
+use locksmith::{Lockfile, LockfileError, RepairContext, WorkspaceConfig, repair};
 use proptest::{
     collection::btree_map, prelude::ProptestConfig, prop_assert, prop_assert_eq, proptest,
+    test_runner::FileFailurePersistence,
 };
 use serde_json::{Value, json};
 
@@ -30,7 +33,7 @@ fn lock(dependencies: &[(u8, u8)]) -> Lockfile {
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 256,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
         ..ProptestConfig::default()
     })]
 
@@ -59,6 +62,51 @@ proptest! {
             let _ = lockfile.validate(locksmith::ValidateOptions::default());
             prop_assert!(lockfile.to_yaml(locksmith::FormatOptions::default()).is_ok());
         }
+    }
+
+    #[test]
+    fn adding_a_workspace_member_preserves_the_remaining_yaml(
+        flow in proptest::bool::ANY,
+        anchored in proptest::bool::ANY,
+        commented in proptest::bool::ANY,
+        two_documents in proptest::bool::ANY,
+        metadata in "[a-z0-9]{1,24}",
+    ) {
+        let environment = if two_documents {
+            "---\nlockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\n...\n"
+        } else {
+            ""
+        };
+        let start = if anchored { "--- &project" } else { "---" };
+        let comment = if commented { " # keep: 雪 }" } else { "" };
+        let prefix = if flow {
+            format!("{environment}{start} {{lockfileVersion: '9.0', extra: '{metadata}', importers: ")
+        } else {
+            format!("{environment}{start}\nlockfileVersion: '9.0'\nextra: '{metadata}'{comment}\nimporters: ")
+        };
+        let suffix = if flow { format!("}}{comment}\n") } else { "\n".into() };
+        let source = format!("{prefix}{{'.': {{}}}}{suffix}");
+        let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
+        let repaired = repair(source.as_str(), &RepairContext {
+            manifests: &manifests,
+            configuration: &WorkspaceConfig::default(),
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        }).unwrap();
+        let output = repaired.to_yaml(Default::default()).unwrap();
+        let reparsed = Lockfile::parse(&output).unwrap();
+        let expected = json!({
+            "lockfileVersion": "9.0", "extra": metadata, "importers": {".": {}, "apps/new": {}}
+        });
+        prop_assert_eq!(reparsed.project(), Some(&expected));
+        let expected_environment = two_documents.then(|| json!({
+            "lockfileVersion": "9.0", "importers": {".": {"configDependencies": {}}}
+        }));
+        prop_assert_eq!(reparsed.environment(), expected_environment.as_ref());
+        prop_assert!(reparsed.validate(Default::default()).is_ok());
+        prop_assert!(output.starts_with(&prefix) && output.ends_with(&suffix), "{}", output);
     }
 
     #[test]

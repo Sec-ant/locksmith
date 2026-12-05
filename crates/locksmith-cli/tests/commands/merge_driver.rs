@@ -237,7 +237,8 @@ fn names_conflicted_configuration_and_preserves_all_lock_stages() {
 #[test]
 fn ordinary_cli_merge_works_outside_git() {
     let temp = tempfile::tempdir().unwrap();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../locksmith/tests/fixtures/pnpm10");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../locksmith/tests/fixtures/concurrent-additions");
     let output = Command::new(CLI)
         .arg("merge")
         .args(["base.yaml", "ours.yaml", "theirs.yaml"].map(|p| fixtures.join(p)))

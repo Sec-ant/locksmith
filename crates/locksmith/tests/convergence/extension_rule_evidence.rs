@@ -1,5 +1,5 @@
 use super::{lock, parse};
-use locksmith::{Lockfile, LockfileError, converge};
+use locksmith::{Lockfile, LockfileError, RegistryMetadata, RegistryRequest, converge};
 use serde_json::json;
 
 #[test]
@@ -107,84 +107,97 @@ fn configured_edge(
     )
 }
 
-#[test]
-fn an_existing_extension_edge_needs_publication_evidence_to_change_outside_its_range() {
-    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest};
-    let (before, base) = extension_edge("^1", "1.0.0", None);
-    let (after, candidate) = extension_edge("^2", "3.0.0", None);
-    let run = |candidate: &Lockfile, registry: Option<&RegistryMetadata>| {
-        converge(
-            &base,
-            candidate,
-            &[],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                registry,
-                ..Default::default()
-            },
-        )
-    };
-    let request = RegistryRequest::Manifest {
+#[derive(Debug)]
+enum EdgeOutcome {
+    Installed,
+    Pin(&'static str),
+    Request(RegistryRequest),
+    Reject,
+}
+
+impl EdgeOutcome {
+    #[track_caller]
+    fn check(self, case: &str, result: Result<Lockfile, LockfileError>, installed: &Lockfile) {
+        match (self, result) {
+            (Self::Installed, Ok(output)) => {
+                assert_eq!(output.project(), installed.project(), "{case}");
+            }
+            (Self::Pin(pin), Ok(output)) => {
+                assert_eq!(
+                    output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
+                    pin,
+                    "{case}"
+                );
+            }
+            (
+                Self::Request(expected),
+                Err(LockfileError::ResolutionRequired {
+                    request: Some(actual),
+                    ..
+                }),
+            ) => {
+                assert_eq!(*actual, expected, "{case}");
+            }
+            (Self::Reject, Err(LockfileError::ResolutionRequired { request: None, .. })) => {}
+            (expected, actual) => panic!("{case}: expected {expected:?}, got {actual:?}"),
+        }
+    }
+}
+
+fn host_manifest() -> RegistryRequest {
+    RegistryRequest::Manifest {
         name: "host".into(),
         version: "1.0.0".into(),
-    };
-    let (_, stale) = extension_edge("^2", "1.0.0", None);
-    for lock in [&candidate, &stale] {
-        assert!(
-            matches!(run(lock, None), Err(LockfileError::ResolutionRequired{request: Some(actual),..}) if *actual == request)
-        );
     }
-    for (dependencies, expected) in [
-        (json!({}), None),
-        (json!({"extra":"^3"}), Some("3.0.0")),
-        (json!({"extra":"*"}), Some("1.0.0")),
-    ] {
-        let mut registry = RegistryMetadata::default();
-        let publication = json!({"name":"host","version":"1.0.0","dependencies":dependencies,
-            "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}});
-        registry
-            .insert(&request, publication, "https://example.org/", false)
-            .unwrap();
-        let out = run(&candidate, Some(&registry));
-        match expected {
-            Some(pin) => assert_eq!(
-                out.unwrap().project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
-                pin
-            ),
-            None => assert!(matches!(
-                out,
-                Err(LockfileError::ResolutionRequired { request: None, .. })
-            )),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Publication {
+    Unknown,
+    OmitsExtra,
+    Declares(&'static str),
+}
+
+impl Publication {
+    fn evidence(self) -> Option<RegistryMetadata> {
+        match self {
+            Self::Unknown => None,
+            Self::OmitsExtra => Some(host_declaration(json!({}))),
+            Self::Declares(spec) => Some(host_declaration(json!({"extra":spec}))),
         }
     }
 }
 
 #[test]
-fn removing_an_override_checks_the_previous_effective_extension_range() {
-    use locksmith::{ConvergeOptions, RegistryRequest};
-    let (before, base) = extension_edge("^1", "3.0.0", Some(("host>extra", "3.0.0")));
-    for installed in ["2.0.0", "3.0.0"] {
-        let (after, candidate) = extension_edge("^2", installed, None);
-        let result = converge(
-            &base,
-            &candidate,
-            &[],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                ..Default::default()
-            },
+fn an_existing_extension_edge_needs_publication_evidence_to_change_outside_its_range() {
+    use EdgeOutcome::{Pin, Reject, Request};
+    use Publication::{Declares, OmitsExtra, Unknown};
+
+    let before = extension_edge("^1", "1.0.0", None);
+    for (installed, publication, expected) in [
+        ("3.0.0", Unknown, Request(host_manifest())),
+        ("1.0.0", Unknown, Request(host_manifest())),
+        ("3.0.0", OmitsExtra, Reject),
+        ("3.0.0", Declares("^3"), Pin("3.0.0")),
+        ("3.0.0", Declares("*"), Pin("1.0.0")),
+    ] {
+        let after = extension_edge("^2", installed, None);
+        let result = converge_edge(&before, &after, publication.evidence().as_ref());
+        expected.check(
+            &format!("installed {installed}, publication {publication:?}"),
+            result,
+            &after.1,
         );
-        if installed == "3.0.0" {
-            assert!(
-                matches!(&result, Err(LockfileError::ResolutionRequired{request: Some(r),..})
-                if **r == RegistryRequest::Manifest { name:"host".into(), version:"1.0.0".into() }),
-                "{result:?}"
-            );
-        } else {
-            assert_eq!(result.unwrap().project(), candidate.project());
-        }
+    }
+}
+
+#[test]
+fn removing_an_override_checks_the_previous_effective_extension_range() {
+    use EdgeOutcome::{Installed, Request};
+    let before = extension_edge("^1", "3.0.0", Some(("host>extra", "3.0.0")));
+    for (pin, expected) in [("2.0.0", Installed), ("3.0.0", Request(host_manifest()))] {
+        let after = extension_edge("^2", pin, None);
+        expected.check(pin, converge_edge(&before, &after, None), &after.1);
     }
 }
 
@@ -211,7 +224,10 @@ fn a_link_override_checks_the_target_of_a_peer_edge() {
         parse(doc)
     };
     let base = make("6.0.0", false);
-    for target in ["link:local", "link:wrong"] {
+    for (target, expected) in [
+        ("link:local", EdgeOutcome::Installed),
+        ("link:wrong", EdgeOutcome::Reject),
+    ] {
         let installed = make(target, true);
         let result = converge(
             &base,
@@ -223,363 +239,209 @@ fn a_link_override_checks_the_target_of_a_peer_edge() {
                 ..Default::default()
             },
         );
-        if target == "link:local" {
-            assert!(result.is_ok(), "{result:?}");
-        } else {
-            assert!(
-                matches!(result, Err(LockfileError::ResolutionRequired { .. })),
-                "{result:?}"
-            );
-        }
+        expected.check(target, result, &installed);
     }
 }
 
 #[test]
 fn a_published_alias_checks_its_target_and_selected_version() {
-    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest};
-    let (before, base) = extension_edge("npm:real@^1", "real@1.0.0", None);
-    let host = RegistryRequest::Manifest {
-        name: "host".into(),
-        version: "1.0.0".into(),
-    };
+    use EdgeOutcome::{Installed, Reject, Request};
+
+    let before = extension_edge("npm:real@^1", "real@1.0.0", None);
     let tag = RegistryRequest::Version {
         name: "real".into(),
         selector: "latest".into(),
     };
-    let dist = json!({"integrity": HOST_INTEGRITY, "tarball": "https://example.org/pkg.tgz"});
-    for (declaration, pin, selected, accepted) in [
-        ("npm:real@latest", "real@3.0.0", None, false),
-        ("npm:real@latest", "real@3.0.0", Some("3.0.0"), true),
-        ("npm:real@latest", "real@3.0.0", Some("4.0.0"), false),
-        ("npm:real@latest", "other@3.0.0", Some("3.0.0"), false),
-        ("npm:real@^3", "real@3.0.0", None, true),
-        ("npm:real@^3", "real@4.0.0", None, false),
+    for (declaration, pin, selected, expected) in [
+        ("npm:real@latest", "real@3.0.0", None, Request(tag.clone())),
+        ("npm:real@latest", "real@3.0.0", Some("3.0.0"), Installed),
+        ("npm:real@latest", "real@3.0.0", Some("4.0.0"), Reject),
+        ("npm:real@latest", "other@3.0.0", Some("3.0.0"), Reject),
+        ("npm:real@^3", "real@3.0.0", None, Installed),
+        ("npm:real@^3", "real@4.0.0", None, Reject),
     ] {
-        let (after, candidate) = extension_edge("npm:real@^2", pin, None);
-        let mut registry = RegistryMetadata::default();
-        let publication = json!({"name":"host", "version":"1.0.0", "dist":dist,
-            "dependencies":{"extra":declaration}});
-        registry
-            .insert(&host, publication, "https://example.org/", false)
-            .unwrap();
+        let after = extension_edge("npm:real@^2", pin, None);
+        let mut registry = host_declaration(json!({"extra":declaration}));
         if let Some(version) = selected {
-            let release = json!({"name":"real","version":version,"dist":dist});
+            let release = json!({"name":"real","version":version,
+                "dist":{"integrity": HOST_INTEGRITY, "tarball": "https://example.org/pkg.tgz"}});
             registry
                 .insert(&tag, release, "https://example.org/", false)
                 .unwrap();
         }
-        let result = converge(
-            &base,
-            &candidate,
-            &[],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                registry: Some(&registry),
-                ..Default::default()
-            },
+        let result = converge_edge(&before, &after, Some(&registry));
+        expected.check(
+            &format!("declaration {declaration}, installed {pin}, tag selection {selected:?}"),
+            result,
+            &after.1,
         );
-        if accepted {
-            assert_eq!(result.unwrap().project(), candidate.project());
-        } else if declaration == "npm:real@latest" && selected.is_none() {
-            assert!(
-                matches!(result, Err(LockfileError::ResolutionRequired { request: Some(r), .. }) if *r == tag)
-            );
-        } else {
-            assert!(matches!(
-                result,
-                Err(LockfileError::ResolutionRequired { request: None, .. })
-            ));
-        }
     }
 }
 
 #[test]
 fn a_published_dependency_can_shadow_an_alias_tag_extension() {
-    use locksmith::{ConvergeOptions, RegistryRequest};
-    let (before, base) = extension_edge("npm:real@^1", "other@3.0.0", None);
-    let request = RegistryRequest::Manifest {
-        name: "host".into(),
-        version: "1.0.0".into(),
-    };
+    use EdgeOutcome::{Pin, Request};
+    let before = extension_edge("npm:real@^1", "other@3.0.0", None);
     let evidence = host_declaration(json!({"extra":"npm:other@^3"}));
-    for installed in ["other@3.1.0", "other@3.0.0"] {
-        let (after, candidate) = extension_edge("npm:real@latest", installed, None);
-        let run = |registry| {
-            converge(
-                &base,
-                &candidate,
-                &[],
-                ConvergeOptions {
-                    baseline_configuration: Some(&before),
-                    configuration: Some(&after),
-                    registry,
-                    ..Default::default()
-                },
-            )
-        };
-        if installed == "other@3.0.0" {
-            assert!(run(None).is_ok());
-        } else {
-            assert!(
-                matches!(run(None), Err(LockfileError::ResolutionRequired {request:Some(r),..}) if *r==request)
-            );
-        }
-        let result = run(Some(&evidence)).unwrap();
-        assert_eq!(
-            result.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
-            "other@3.0.0"
+    for (installed, without_manifest) in [
+        ("other@3.0.0", Pin("other@3.0.0")),
+        ("other@3.1.0", Request(host_manifest())),
+    ] {
+        let after = extension_edge("npm:real@latest", installed, None);
+        without_manifest.check(installed, converge_edge(&before, &after, None), &after.1);
+        Pin("other@3.0.0").check(
+            installed,
+            converge_edge(&before, &after, Some(&evidence)),
+            &after.1,
         );
     }
 }
 
-fn host_declaration(dependencies: serde_json::Value) -> locksmith::RegistryMetadata {
-    let mut evidence = locksmith::RegistryMetadata::default();
+fn host_declaration(dependencies: serde_json::Value) -> RegistryMetadata {
+    host_publication(dependencies, HOST_INTEGRITY)
+}
+
+fn host_publication(dependencies: serde_json::Value, integrity: &str) -> RegistryMetadata {
+    let mut evidence = RegistryMetadata::default();
     let manifest = json!({"name":"host","version":"1.0.0","dependencies":dependencies,
-        "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}});
-    let request = locksmith::RegistryRequest::Manifest {
-        name: "host".into(),
-        version: "1.0.0".into(),
-    };
+        "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}});
     evidence
-        .insert(&request, manifest, "https://example.org/", false)
+        .insert(&host_manifest(), manifest, "https://example.org/", false)
         .unwrap();
     evidence
 }
 
 #[test]
-fn a_link_extension_respects_published_dependencies_and_explicit_overrides() {
-    use locksmith::{ConvergeOptions, RegistryRequest};
-    let manifest = RegistryRequest::Manifest {
-        name: "host".into(),
-        version: "1.0.0".into(),
-    };
-    for (old_pin, installed, explicit, declaration, expected) in [
-        ("3.0.0", "3.0.0", None, None, Some("3.0.0")),
-        (
-            "3.0.0",
-            "3.0.0",
-            None,
-            Some(json!({"extra":"^3"})),
-            Some("3.0.0"),
-        ),
-        (
-            "3.0.0",
-            "3.1.0",
-            None,
-            Some(json!({"extra":"^3"})),
-            Some("3.0.0"),
-        ),
-        ("3.0.0", "3.0.0", None, Some(json!({})), None),
-        ("1.0.0", "1.0.0", None, None, None),
-        (
-            "link:local",
-            "3.0.0",
-            Some(("host>extra", "link:local")),
-            Some(json!({"extra":"^3"})),
-            None,
-        ),
-        ("3.0.0", "3.1.0", None, None, None),
-        (
-            "1.0.0",
-            "link:local",
-            None,
-            Some(json!({})),
-            Some("link:local"),
-        ),
-        ("1.0.0", "link:wrong", None, Some(json!({})), None),
-        (
-            "link:local",
-            "3.0.0",
-            Some(("host>extra@^3", "link:local")),
-            Some(json!({"extra":"^3"})),
-            None,
-        ),
-        (
-            "3.0.0",
-            "3.0.0",
-            Some(("host>extra@^1", "link:local")),
-            Some(json!({"extra":"^3"})),
-            Some("3.0.0"),
-        ),
+fn only_the_locked_release_can_supply_a_shadowing_declaration() {
+    let before = extension_edge("^1", "1.0.0", None);
+    let after = extension_edge("^2", "3.0.0", None);
+    let different_integrity = "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=";
+    for (integrity, expected) in [
+        (HOST_INTEGRITY, EdgeOutcome::Pin("3.0.0")),
+        (different_integrity, EdgeOutcome::Reject),
     ] {
-        let (before, base) = extension_edge("^1", old_pin, explicit);
-        let (after, candidate) = extension_edge("link:local", installed, explicit);
-        let evidence = declaration.map(host_declaration);
-        let result = converge(
-            &base,
-            &candidate,
-            &[],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                registry: evidence.as_ref(),
-                ..Default::default()
-            },
+        let publication = host_publication(json!({"extra":"^3"}), integrity);
+        expected.check(
+            integrity,
+            converge_edge(&before, &after, Some(&publication)),
+            &after.1,
         );
+    }
+}
+
+#[test]
+fn a_link_extension_respects_published_dependencies_and_explicit_overrides() {
+    use EdgeOutcome::{Pin, Reject, Request};
+    use Publication::{Declares, OmitsExtra, Unknown};
+
+    let local = "link:local";
+    let fixed = Some(("host>extra", local));
+    let applies = Some(("host>extra@^3", local));
+    let unrelated = Some(("host>extra@^1", local));
+    let published = Declares("^3");
+    for (old_pin, installed, rule, publication, expected) in [
+        ("3.0.0", "3.0.0", None, Unknown, Pin("3.0.0")),
+        ("1.0.0", "1.0.0", None, Unknown, Request(host_manifest())),
+        ("3.0.0", "3.1.0", None, Unknown, Request(host_manifest())),
+        ("3.0.0", "3.0.0", None, published, Pin("3.0.0")),
+        ("3.0.0", "3.1.0", None, published, Pin("3.0.0")),
+        ("3.0.0", "3.0.0", None, OmitsExtra, Reject),
+        ("1.0.0", local, None, OmitsExtra, Pin(local)),
+        ("1.0.0", "link:wrong", None, OmitsExtra, Reject),
+        (local, "3.0.0", fixed, published, Reject),
+        (local, local, fixed, published, Pin(local)),
+        (local, "3.0.0", applies, published, Reject),
+        (local, local, applies, published, Pin(local)),
+        ("3.0.0", "3.0.0", unrelated, published, Pin("3.0.0")),
+    ] {
+        let before = extension_edge("^1", old_pin, rule);
+        let after = extension_edge(local, installed, rule);
+        let result = converge_edge(&before, &after, publication.evidence().as_ref());
         let case = format!(
-            "baseline {old_pin}, installed {installed}, override {explicit:?}, evidence {evidence:?}"
+            "baseline {old_pin}, installed {installed}, override {rule:?}, publication {publication:?}"
         );
-        if let Some(expected) = expected {
-            assert_eq!(
-                result.unwrap().project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
-                expected,
-                "{case}"
-            );
-        } else if evidence.is_none() {
-            assert!(
-                matches!(result, Err(LockfileError::ResolutionRequired { request: Some(r), .. }) if *r == manifest),
-                "{case}"
-            );
-        } else {
-            assert!(
-                matches!(
-                    result,
-                    Err(LockfileError::ResolutionRequired { request: None, .. })
-                ),
-                "{case}"
-            );
-        }
+        expected.check(&case, result, &after.1);
     }
 }
 
 #[test]
 fn compatible_overlapping_link_overrides_require_the_declared_target() {
-    use locksmith::ConvergeOptions;
-    let (before, base) = configured_edge("dependencies", None, "1.0.0", None, false);
-    let manifest = locksmith::RegistryRequest::Manifest {
-        name: "host".into(),
-        version: "1.0.0".into(),
-    };
-    for (qualified, declaration, pin, expected) in [
-        ("link:local", None, "1.0.0", Some(false)),
-        ("link:local", None, "link:wrong", Some(false)),
-        ("link:local", None, "link:local", Some(true)),
-        ("link:./local", None, "link:local", Some(true)),
-        ("link:wrong", None, "link:local", None),
-        ("link:wrong", Some("^2"), "link:wrong", Some(true)),
-        ("link:wrong", Some("^2"), "link:local", Some(false)),
-        ("link:wrong", Some("^1"), "link:local", Some(true)),
+    use EdgeOutcome::{Installed, Reject, Request};
+    use Publication::{Declares, Unknown};
+
+    let before = configured_edge("dependencies", None, "1.0.0", None, false);
+    let local = "link:local";
+    let wrong = "link:wrong";
+    for (qualified_target, publication, pin, expected) in [
+        (local, Unknown, "1.0.0", Reject),
+        (local, Unknown, wrong, Reject),
+        (local, Unknown, local, Installed),
+        ("link:./local", Unknown, local, Installed),
+        (wrong, Unknown, local, Request(host_manifest())),
+        (wrong, Declares("^2"), wrong, Installed),
+        (wrong, Declares("^2"), local, Reject),
+        (wrong, Declares("^1"), local, Installed),
     ] {
-        let rules =
-            json!({"extra@^3":"link:wrong","host>extra":"link:local","host>extra@^2":qualified});
-        let (after, candidate) =
-            configured_edge("dependencies", Some("^1"), pin, Some(rules), false);
-        let evidence = declaration.map(|s| host_declaration(json!({"extra": s})));
-        let result = converge(
-            &base,
-            &candidate,
-            &[],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                registry: evidence.as_ref(),
-                ..Default::default()
-            },
+        let rules = json!({"extra@^3":wrong,"host>extra":local,"host>extra@^2":qualified_target});
+        let after = configured_edge("dependencies", Some("^1"), pin, Some(rules), false);
+        let result = converge_edge(&before, &after, publication.evidence().as_ref());
+        let case = format!(
+            "qualified override {qualified_target}, publication {publication:?}, installed {pin}"
         );
-        match expected {
-            Some(true) => assert_eq!(result.unwrap().project(), candidate.project()),
-            Some(false) => assert!(
-                matches!(
-                    &result,
-                    Err(LockfileError::ResolutionRequired { request: None, .. })
-                ),
-                "{result:?}"
-            ),
-            None => assert!(
-                matches!(&result,Err(LockfileError::ResolutionRequired{request:Some(r),..}) if **r==manifest),
-                "{result:?}"
-            ),
-        }
+        expected.check(&case, result, &after.1);
     }
 }
 
 #[test]
 fn a_package_extension_validates_the_local_target_of_a_peer_it_supplies() {
-    use locksmith::ConvergeOptions;
-    for peer in [true, false] {
-        let (before, base) = configured_edge(
-            "optionalDependencies",
-            Some("link:local"),
-            "link:local",
-            None,
-            peer,
-        );
-        for (pin, published) in [
-            ("link:wrong", None),
-            ("link:wrong", Some("link:local")),
-            ("link:wrong", Some("link:wrong")),
-            ("link:local", None),
-        ] {
-            let (after, candidate) =
-                configured_edge("dependencies", Some("link:local"), pin, None, peer);
-            let evidence = published.map(|s| host_declaration(json!({"extra":s})));
-            let result = converge(
-                &base,
-                &candidate,
-                &[],
-                ConvergeOptions {
-                    baseline_configuration: Some(&before),
-                    configuration: Some(&after),
-                    registry: evidence.as_ref(),
-                    ..Default::default()
-                },
-            );
-            if peer && pin == "link:wrong" && published != Some(pin) {
-                assert!(
-                    matches!(&result, Err(LockfileError::ResolutionRequired { .. })),
-                    "{result:?}"
-                );
-            } else {
-                let expected = published.unwrap_or("link:local");
-                assert_eq!(
-                    result.unwrap().project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
-                    expected
-                );
-            }
+    use EdgeOutcome::{Pin, Reject, Request};
+    use Publication::{Declares, Unknown};
+
+    let local = "link:local";
+    let wrong = "link:wrong";
+    for (installed, publication, ordinary_edge, peer_edge) in [
+        (wrong, Unknown, Pin(local), Request(host_manifest())),
+        (wrong, Declares(local), Pin(local), Reject),
+        (wrong, Declares(wrong), Pin(wrong), Pin(wrong)),
+        (local, Unknown, Pin(local), Pin(local)),
+    ] {
+        for (peer, expected) in [(false, ordinary_edge), (true, peer_edge)] {
+            let before = configured_edge("optionalDependencies", Some(local), local, None, peer);
+            let after = configured_edge("dependencies", Some(local), installed, None, peer);
+            let result = converge_edge(&before, &after, publication.evidence().as_ref());
+            let case = format!("peer {peer}, installed {installed}, publication {publication:?}");
+            expected.check(&case, result, &after.1);
         }
     }
 }
 
 #[test]
 fn an_unchanged_published_alias_tag_retains_its_recorded_release() {
-    use locksmith::{ConvergeOptions, RegistryRequest};
+    use EdgeOutcome::{Installed, Reject, Request};
+
     let tag = RegistryRequest::Version {
         name: "real".into(),
         selector: "latest".into(),
     };
     let evidence = host_declaration(json!({"extra":"npm:real@latest"}));
-    for (override_before, pin, retained) in [
-        (None, "real@3.0.0", true),
-        (None, "real@3.1.0", false),
-        (Some(("host>extra", "npm:real@^3")), "real@3.0.0", false),
-        (None, "other@3.0.0", false),
+    for (override_before, pin, expected) in [
+        (None, "real@3.0.0", Installed),
+        (None, "real@3.1.0", Request(tag.clone())),
+        (
+            Some(("host>extra", "npm:real@^3")),
+            "real@3.0.0",
+            Request(tag),
+        ),
+        (None, "other@3.0.0", Reject),
     ] {
-        let (before, base) = extension_edge("npm:real@^1", "real@3.0.0", override_before);
-        let (after, candidate) = extension_edge("npm:real@^2", pin, None);
-        let result = converge(
-            &base,
-            &candidate,
-            &[],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                registry: Some(&evidence),
-                ..Default::default()
-            },
+        let before = extension_edge("npm:real@^1", "real@3.0.0", override_before);
+        let after = extension_edge("npm:real@^2", pin, None);
+        let result = converge_edge(&before, &after, Some(&evidence));
+        expected.check(
+            &format!("previous override {override_before:?}, installed {pin}"),
+            result,
+            &after.1,
         );
-        if retained {
-            assert_eq!(result.unwrap().project(), candidate.project());
-        } else if pin.starts_with("real@") {
-            assert!(
-                matches!(result, Err(LockfileError::ResolutionRequired { request:Some(r), .. }) if *r == tag)
-            );
-        } else {
-            assert!(matches!(
-                result,
-                Err(LockfileError::ResolutionRequired { request: None, .. })
-            ));
-        }
     }
 }
 
@@ -698,7 +560,7 @@ fn removing_an_override_needs_evidence_for_its_stale_pin() {
 
 #[test]
 fn an_unchanged_fixed_alias_override_witnesses_its_locked_tag() {
-    use locksmith::{RegistryMetadata, RegistryRequest};
+    use EdgeOutcome::{Installed, Reject, Request};
     let tag = RegistryRequest::Version {
         name: "real".into(),
         selector: "latest".into(),
@@ -713,35 +575,23 @@ fn an_unchanged_fixed_alias_override_witnesses_its_locked_tag() {
             false,
         )
         .unwrap();
-    for (old, installed, frozen) in [
-        ("npm:real@latest", "real@3.0.0", true),
-        ("npm:real@next", "real@3.0.0", false),
-        ("npm:real@latest", "real@4.0.0", false),
+    for (old, installed, without_tag, with_moved_tag) in [
+        ("npm:real@latest", "real@3.0.0", Installed, Installed),
+        ("npm:real@next", "real@3.0.0", Request(tag.clone()), Reject),
+        ("npm:real@latest", "real@4.0.0", Request(tag), Installed),
     ] {
         let before = extension_edge("^1", "real@3.0.0", Some(("host>extra", old)));
         let after = extension_edge("^2", installed, Some(("host>extra", "npm:real@latest")));
-        let result = converge_edge(&before, &after, None);
-        if frozen {
-            assert_eq!(result.unwrap().project(), after.1.project());
-            assert_eq!(
-                converge_edge(&before, &after, Some(&moved))
-                    .unwrap()
-                    .project(),
-                after.1.project()
-            );
-        } else {
-            assert!(
-                matches!(result,Err(LockfileError::ResolutionRequired{request:Some(r),..}) if *r==tag)
-            );
-            let selected = converge_edge(&before, &after, Some(&moved));
-            if installed == "real@4.0.0" {
-                assert_eq!(selected.unwrap().project(), after.1.project());
-            } else {
-                assert!(matches!(
-                    selected,
-                    Err(LockfileError::ResolutionRequired { request: None, .. })
-                ));
-            }
-        }
+        let case = format!("previous override {old}, installed {installed}");
+        without_tag.check(
+            &format!("{case}, no tag selection"),
+            converge_edge(&before, &after, None),
+            &after.1,
+        );
+        with_moved_tag.check(
+            &format!("{case}, tag now selects 4.0.0"),
+            converge_edge(&before, &after, Some(&moved)),
+            &after.1,
+        );
     }
 }
