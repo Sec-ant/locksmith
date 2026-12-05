@@ -13,19 +13,42 @@ fn directive_preamble(text: &str) -> Option<usize> {
     for line in text.split_inclusive('\n').rev() {
         offset -= line.len();
         let directive = line.strip_prefix('\u{feff}').unwrap_or(line);
+        let content_start = offset + line.len() - directive.len();
         if directive.starts_with('%') {
-            first = Some(offset + line.len() - directive.len());
-        } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            first = Some(content_start);
+        } else if directive.trim().is_empty() || directive.trim_start().starts_with('#') {
+            if first.is_some() {
+                first = Some(content_start);
+            }
+        } else {
             // A following directives document needs an explicit end to the preceding document.
-            let suffix = line.strip_prefix("...")?.trim_end();
-            let comment = suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#');
-            if !(suffix.is_empty() || comment) {
+            if !is_document_end(line) {
                 return None;
             }
             break;
         }
     }
     first
+}
+
+pub(super) fn is_document_end(line: &str) -> bool {
+    line.strip_prefix("...").is_some_and(|rest| {
+        let suffix = rest.trim_end();
+        suffix.is_empty()
+            || (suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#'))
+    })
+}
+
+pub(super) fn has_document_prefix(part: &str) -> bool {
+    part.strip_prefix("---")
+        .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        || begins_with_directives(part)
+}
+
+fn begins_with_directives(part: &str) -> bool {
+    part.lines()
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .is_some_and(|line| line.starts_with('%'))
 }
 
 pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
@@ -126,7 +149,7 @@ pub(super) fn options(bytes: usize) -> serde_saphyr::Options {
 pub(super) const FLOW_MAP_OPEN: char = '{';
 
 pub(super) fn document_options(part: &str) -> Result<serde_saphyr::Options, LockfileError> {
-    let directives = part.starts_with('%');
+    let directives = begins_with_directives(part);
     let mut opts = options(part.len());
     // Edited submappings are parsed independently, so tag handles cannot
     // refer to declarations outside the edited range.

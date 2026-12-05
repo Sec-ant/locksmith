@@ -570,9 +570,6 @@ impl Lockfile {
         }
         let mut output = String::new();
         for (&kind, document) in &self.documents {
-            if kind == DocumentKind::Environment || !output.is_empty() {
-                output.push_str("---\n");
-            }
             let start = output.len();
             crate::yaml::source::render(
                 kind,

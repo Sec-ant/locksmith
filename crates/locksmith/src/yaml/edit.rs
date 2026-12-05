@@ -11,7 +11,9 @@ use serde_saphyr::{
     granit_parser::{self, Scanner, StrInput, TokenType},
 };
 
-use super::document::{FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options};
+use super::document::{
+    FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, is_document_end, options,
+};
 use super::format as yaml;
 use super::source::standalone_block;
 use crate::{DocumentKind, LockfileError, Value};
@@ -37,6 +39,14 @@ impl<'de> Deserialize<'de> for Locations {
         }
         deserializer.deserialize_map(Keys)
     }
+}
+
+// Keep the explicit end and trailing comments outside any changed or removed entry.
+fn mapping_end(text: &str) -> usize {
+    text.match_indices("\n...")
+        .map(|(offset, _)| offset + 1)
+        .find(|&offset| text[offset..].lines().next().is_some_and(is_document_end))
+        .unwrap_or(text.len())
 }
 
 fn blocks(text: &str, level: usize) -> Option<Vec<(String, Range<usize>)>> {
@@ -82,6 +92,7 @@ pub(crate) fn strip_duplicates(
     for doc in &documents {
         let start = bom + doc.start;
         let raw = &text[start..bom + doc.end];
+        let raw = &raw[..mapping_end(raw)];
         let Some(fields) = blocks(raw, 0) else {
             continue;
         };
@@ -181,7 +192,7 @@ pub(crate) fn rewrite_project_text(
         )
     })?;
     let start = bom + range.start;
-    let end = bom + range.end;
+    let end = start + mapping_end(&text[start..bom + range.end]);
     let raw = &text[start..end];
     let mut output = String::with_capacity(text.len());
     output.push_str(&text[..start]);
@@ -206,14 +217,10 @@ fn edit_map<'a>(
     let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
         return false;
     };
-    let flow = raw.trim_start().starts_with(FLOW_MAP_OPEN)
-        || (raw.starts_with('%')
-            && serde_saphyr::from_str_with_options::<Spanned<IgnoredAny>>(raw, options(raw.len()))
-                .ok()
-                .and_then(|root| span_range(&root))
-                .and_then(|range| raw.get(range.start..))
-                .is_some_and(|root| root.starts_with(FLOW_MAP_OPEN)));
-    if flow {
+    let first = raw.trim_start();
+    if first.starts_with(FLOW_MAP_OPEN)
+        || (path.is_empty() && first.starts_with(['%', '-', '#', '&', '!']) && has_flow_root(raw))
+    {
         return edit_flow(out, raw, old, new).is_some();
     }
     let Some(entries) = blocks(raw, path.len()) else {
@@ -317,6 +324,25 @@ fn edit_entry<'a>(
     let end = source.trim_end_matches(['\r', '\n']).len();
     write(out, path, name, value, eol);
     out.push_str(&source[end..]);
+}
+
+fn has_flow_root(raw: &str) -> bool {
+    let opts = granit_parser::options! { emit_comments: false };
+    for token in Scanner::with_options(StrInput::new(raw), opts) {
+        match token.map(|token| token.into_parts().1) {
+            Ok(
+                TokenType::StreamStart
+                | TokenType::VersionDirective(..)
+                | TokenType::TagDirective(..)
+                | TokenType::DocumentStart
+                | TokenType::Anchor(_)
+                | TokenType::Tag(..),
+            ) => {}
+            Ok(TokenType::FlowMappingStart) => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 struct FlowEntry {

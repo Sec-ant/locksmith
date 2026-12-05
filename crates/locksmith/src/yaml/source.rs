@@ -1,6 +1,9 @@
 //! Parse ordinary lockfiles and preserve source ranges when rendering edits.
 use super::{
-    document::{FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges},
+    document::{
+        FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges,
+        has_document_prefix, is_document_end,
+    },
     format as yaml,
 };
 
@@ -131,14 +134,18 @@ impl Source {
             let mut parsed: ParsedMap = serde_saphyr::from_str_with_options(part, opts)?;
             let kind = document_kind(&mut parsed.value, &documents)?;
             crate::model::schema::check_document_declarations(kind, &parsed.value)?;
-            // Composed output writes its own markers. Copying a directive or an
-            // explicit marker with node properties would introduce another document.
-            let explicit_marker = part
-                .strip_prefix("---")
-                .is_some_and(|s| s.starts_with([' ', '\t']));
-            if !part.starts_with('%') && !explicit_marker {
-                layouts.insert(kind, layout(Arc::clone(&normalized), range, &parsed));
-            }
+            let explicit = has_document_prefix(part);
+            let layout = if explicit {
+                // The prefix and the mapping are only safe to reuse as a complete document.
+                Layout {
+                    text: Arc::clone(&normalized),
+                    range,
+                    ..Layout::default()
+                }
+            } else {
+                layout(Arc::clone(&normalized), range, &parsed)
+            };
+            layouts.insert(kind, layout);
             documents.insert(kind, Arc::new(Value::Object(parsed.value)));
         }
         if documents.is_empty() {
@@ -164,6 +171,9 @@ fn layout(text: Arc<String>, range: Range<usize>, parsed: &ParsedMap) -> Layout 
     let mut offsets = Vec::new();
     offsets.push(range.start);
     for line in text[range.clone()].split_inclusive('\n') {
+        if is_document_end(line) {
+            break;
+        }
         offsets.push(offsets.last().expect("initial offset exists") + line.len());
     }
     let standalone = |positions: &[usize], indent: usize| {
@@ -337,11 +347,18 @@ pub(crate) fn render(
                 .flatten()
         })
     {
-        output.push_str(&layout.text[layout.range.clone()]);
+        let raw = &layout.text[layout.range.clone()];
+        if !has_document_prefix(raw) {
+            output.push_str("---\n");
+        }
+        output.push_str(raw);
         if !output.ends_with('\n') {
             output.push('\n');
         }
         return;
+    }
+    if kind == DocumentKind::Environment || !output.is_empty() {
+        output.push_str("---\n");
     }
     if let Some(layout) = sources.iter().find_map(|source| source.layouts.get(&kind)) {
         output.push_str(&layout.text[layout.prefix.clone()]);
