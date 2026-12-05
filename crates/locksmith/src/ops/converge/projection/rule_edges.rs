@@ -6,12 +6,12 @@ use super::{
     bindings::{Binding, Interface},
 };
 use crate::{
-    LockfileError, Value,
+    LockfileError, RegistryRequest, Value,
     model::{
         catalog, config,
         error::missing,
         graph::{self, dependency},
-        manifest, patch, pin,
+        manifest, patch, pin, workspace_links,
     },
     resolve,
 };
@@ -209,7 +209,11 @@ impl Projector<'_> {
                 catalog::accepts_pin(name, spec, pin, doc, Some(self.config))
             };
             let is_range = |spec: &str| {
-                spec.parse::<node_semver::Range>().is_ok() || pin::alias(spec).is_some()
+                self.config
+                    .registry_request(name, spec)
+                    .1
+                    .parse::<node_semver::Range>()
+                    .is_ok()
             };
             let mut check_pin = old_edge.is_none() || unconditional;
             // A published declaration takes precedence over a package extension.
@@ -229,7 +233,20 @@ impl Projector<'_> {
                         .get(name)
                         .or_else(|| previous_rules[0].get(name))
                         .and_then(|value| value.as_str())
-                        .is_some_and(|previous| fits(previous, old_pin, base)))
+                        .map(|spec| self.baseline_overrides.apply(&parent, ".", name, spec))
+                        .transpose()?
+                        .flatten()
+                        .is_some_and(|previous| {
+                            previous.starts_with("link:")
+                                && workspace_links::same_link_pin(&previous, old_pin)
+                                || catalog::accepts_pin(
+                                    name,
+                                    &previous,
+                                    old_pin,
+                                    base,
+                                    Some(self.baseline_overrides.configuration()),
+                                )
+                        }))
             {
                 let reason =
                     "package declaration is needed to verify a pin outside the extension range";
@@ -252,6 +269,33 @@ impl Projector<'_> {
                     .flatten();
                 check_pin = true;
             }
+            // Snapshot edges carry the selected version, not the distribution tag.
+            if !peer_names.contains(name)
+                && let (Some(spec), Some((_, installed_pin))) =
+                    (constraint.as_deref(), installed_edge)
+                && let Some((target, selector)) = pin::alias(spec)
+                && pin::is_dist_tag(selector)
+                && !is_range(spec)
+            {
+                if !pin::recorded_tag_alias(name, spec, installed_pin) {
+                    return Err(missing(
+                        &["snapshots", next, name],
+                        format!(
+                            "installed pin {installed_pin} does not identify a release of {target}"
+                        ),
+                    ));
+                }
+                let selected = self
+                    .registry
+                    .and_then(|r| r.selected(target, selector))
+                    .ok_or_else(|| LockfileError::ResolutionRequired {
+                        path: ["snapshots", next, name].map(str::to_owned).into(),
+                        message: format!("registry selection is needed to verify {spec}"),
+                        request: RegistryRequest::version(name, spec).map(Box::new),
+                    })?;
+                constraint = Some(format!("npm:{selected}").into());
+                check_pin = true;
+            }
             if known.is_some() && constraint.is_none() && installed_edge.is_some() {
                 return Err(missing(
                     &["snapshots", next, name],
@@ -264,13 +308,15 @@ impl Projector<'_> {
                 let required_missing = installed_edge.is_none()
                     && rules[0].contains_key(name)
                     && !rules[1].contains_key(name);
-                let wrong_pin = !peer_names.contains(name)
-                    && installed_edge.is_some_and(|(_, pin)| {
-                        if spec.starts_with("link:") {
-                            return !crate::model::workspace_links::same_link_pin(spec, pin);
-                        }
-                        check_pin && is_range(spec) && !fits(spec, pin, donor)
-                    });
+                let wrong_pin = installed_edge.is_some_and(|(_, pin)| {
+                    if spec.starts_with("link:") {
+                        return !workspace_links::same_link_pin(spec, pin);
+                    }
+                    !peer_names.contains(name)
+                        && check_pin
+                        && is_range(spec)
+                        && !fits(spec, pin, donor)
+                });
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
                         && patch::hash_in_key(old).is_none()

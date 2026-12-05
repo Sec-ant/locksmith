@@ -124,8 +124,9 @@ pub(super) fn apply(
     } else {
         BTreeSet::new()
     };
+    let baseline_overrides = manifest::Overrides::new(base, before);
     let overrides = manifest::Overrides::new(donor, after);
-    let override_edits = changed_override_edges(docs, before, &names, &overrides);
+    let override_edits = changed_override_edges(docs, &baseline_overrides, &names, &overrides);
     let policy = config::ResolutionCompatibility::new(before, after, base);
     let affected = if changes_extensions || !override_edits.is_empty() {
         super::affected_by(base, |key| {
@@ -181,6 +182,7 @@ pub(super) fn apply(
             docs: [base, donor],
             policy,
             config: after,
+            baseline_overrides,
             overrides,
             override_edits,
             registry,
@@ -264,14 +266,12 @@ fn override_header(
 
 fn changed_override_edges<'a>(
     docs: [&'a Value; 2],
-    before: &WorkspaceConfig,
+    previous: &manifest::Overrides<'_>,
     names: &BTreeSet<&str>,
     overrides: &manifest::Overrides<'_>,
 ) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
-    let base = docs[0];
     let mut override_edits = BTreeMap::<&str, BTreeSet<&str>>::new();
     if !names.is_empty() {
-        let previous = manifest::Overrides::new(base, before);
         for doc in docs {
             for (key, body) in graph::section(doc, "snapshots").into_iter().flatten() {
                 let pkg = pin::package_key(key);
@@ -326,6 +326,7 @@ struct Projector<'a> {
     docs: [&'a Value; 2],
     policy: config::ResolutionCompatibility<'a>,
     config: &'a WorkspaceConfig,
+    baseline_overrides: manifest::Overrides<'a>,
     overrides: manifest::Overrides<'a>,
     override_edits: BTreeMap<&'a str, BTreeSet<&'a str>>,
     registry: Option<&'a crate::RegistryMetadata>,
