@@ -582,8 +582,13 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
 
 #[test]
 fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
-    let make = |wrapper: u8, package: u8, runtime: u8| {
-        let suffix = if runtime == 1 { "(immer@1.0.0)" } else { "" };
+    let make = |wrapper: u8, package: u8, runtime: u8, sibling: bool| {
+        let runtime_suffix = if runtime == 1 { "(immer@1.0.0)" } else { "" };
+        let suffix = if runtime == 1 || sibling {
+            "(immer@1.0.0)"
+        } else {
+            ""
+        };
         let mut data = json!({
             "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
             "overrides":{"package":format!("{package}.0.0"),"runtime":format!("{runtime}.0.0")},
@@ -595,14 +600,24 @@ fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
             },
             "snapshots":{
                 format!("wrapper@{wrapper}.0.0{suffix}"):{"dependencies":{"package":format!("{package}.0.0{suffix}")}},
-                format!("package@{package}.0.0{suffix}"):{"dependencies":{"runtime":format!("{runtime}.0.0{suffix}")}},
-                format!("runtime@{runtime}.0.0{suffix}"):{}
+                format!("package@{package}.0.0{suffix}"):{"dependencies":{"runtime":format!("{runtime}.0.0{runtime_suffix}")}},
+                format!("runtime@{runtime}.0.0{runtime_suffix}"):{}
             }
         });
         if runtime == 1 {
             data["packages"]["runtime@1.0.0"]["peerDependencies"] = json!({"immer":"*"});
             data["snapshots"]["runtime@1.0.0(immer@1.0.0)"]["dependencies"] =
                 json!({"immer":"1.0.0"});
+        }
+        if sibling {
+            data["packages"]["other@1.0.0"] =
+                json!({"resolution":{"integrity":"sha512-other"},"peerDependencies":{"immer":"*"}});
+            data["snapshots"]["other@1.0.0(immer@1.0.0)"] =
+                json!({"dependencies":{"immer":"1.0.0"}});
+            data["snapshots"][format!("package@{package}.0.0{suffix}")]["dependencies"]["other"] =
+                "1.0.0(immer@1.0.0)".into();
+        }
+        if runtime == 1 || sibling {
             data["packages"]["immer@1.0.0"] = json!({"resolution":{"integrity":"sha512-immer"}});
             data["snapshots"]["immer@1.0.0"] = json!({});
             for key in [
@@ -624,34 +639,42 @@ fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
     let theirs = configuration(1, 2);
     let final_config = configuration(2, 2);
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"wrapper":"2.0.0"}}))]);
-    let result = merge(
-        &make(1, 1, 1),
-        &make(1, 2, 1),
-        &make(2, 1, 2),
-        Some(&MergeContext {
-            target: MergeTarget::Theirs,
-            manifests: &manifests,
-            configurations: [&base, &ours, &theirs],
-            configuration: &final_config,
-            patches: &BTreeMap::new(),
-            registry: None,
-        }),
-    )
-    .unwrap();
-    let data = result.project().unwrap();
-    let wrapper = data["importers"]["."]["dependencies"]["wrapper"]["version"]
-        .as_str()
+    for sibling in [false, true] {
+        let result = merge(
+            &make(1, 1, 1, sibling),
+            &make(1, 2, 1, sibling),
+            &make(2, 1, 2, sibling),
+            Some(&MergeContext {
+                target: MergeTarget::Theirs,
+                manifests: &manifests,
+                configurations: [&base, &ours, &theirs],
+                configuration: &final_config,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        )
         .unwrap();
-    let package = data["snapshots"][format!("wrapper@{wrapper}")]["dependencies"]["package"]
-        .as_str()
-        .unwrap();
-    assert_eq!(package, "2.0.0");
-    assert_eq!(
-        data["snapshots"][format!("package@{package}")]["dependencies"]["runtime"],
-        "2.0.0"
-    );
-    assert!(data["packages"].get("immer@1.0.0").is_none());
-    result
-        .validate(locksmith::ValidateOptions::default())
-        .unwrap();
+        let data = result.project().unwrap();
+        let wrapper = data["importers"]["."]["dependencies"]["wrapper"]["version"]
+            .as_str()
+            .unwrap();
+        let package = data["snapshots"][format!("wrapper@{wrapper}")]["dependencies"]["package"]
+            .as_str()
+            .unwrap();
+        let expected = if sibling {
+            "2.0.0(immer@1.0.0)"
+        } else {
+            "2.0.0"
+        };
+        assert_eq!(wrapper, expected);
+        assert_eq!(package, expected);
+        assert_eq!(
+            data["snapshots"][format!("package@{package}")]["dependencies"]["runtime"],
+            "2.0.0"
+        );
+        assert_eq!(data["packages"].get("immer@1.0.0").is_some(), sibling);
+        result
+            .validate(locksmith::ValidateOptions::default())
+            .unwrap();
+    }
 }

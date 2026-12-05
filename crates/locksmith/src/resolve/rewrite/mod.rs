@@ -56,11 +56,6 @@ pub(super) fn repair_snapshot(
     let Some((parent_name, parent_version)) = pin::package_key(key).rsplit_once('@') else {
         return Ok(unchanged(package));
     };
-    let retired: BTreeSet<_> = changed_peers
-        .iter()
-        .filter(|name| package["peerDependencies"].get(*name).is_none())
-        .cloned()
-        .collect();
     let repair = SnapshotRepair {
         key,
         side,
@@ -108,6 +103,13 @@ pub(super) fn repair_snapshot(
             )?;
         }
     }
+    let retired = declarations::retirement_candidates(
+        &package,
+        &changes,
+        body,
+        &result,
+        sources.inputs[side].document,
+    );
     let changes =
         repair.finish_peer_changes(&result, &mut previous, changes, &extended, retired, peers)?;
     Ok(RepairedSnapshot {

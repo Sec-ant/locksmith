@@ -1,5 +1,5 @@
 //! Reconstruct declarations changed by overrides or package extensions.
-use super::SnapshotProviders;
+use super::{DependencyChanges, SnapshotProviders, peer_names};
 use crate::{
     LockfileError, Value,
     model::{catalog, error::missing, graph, manifest, pin},
@@ -134,6 +134,46 @@ pub(super) fn repair_peer_declarations(
         }
     }
     Ok((result, changed))
+}
+
+/// Identify requirements that lost their original consumer. Rebuilding checks
+/// the final graph for other consumers before removing an inherited binding.
+pub(super) fn retirement_candidates(
+    package: &Value,
+    changes: &DependencyChanges,
+    original: &Value,
+    selected: &Value,
+    source: &Value,
+) -> BTreeSet<String> {
+    let own = &package["peerDependencies"];
+    let mut retired: BTreeSet<_> = changes
+        .changed_peers
+        .iter()
+        .filter(|name| own.get(*name).is_none())
+        .cloned()
+        .collect();
+    if original.get("transitivePeerDependencies").is_none() {
+        return retired;
+    }
+    for name in changes.changed.iter().chain(&changes.removed) {
+        let Some((_, previous)) = graph::dependency(original, name) else {
+            continue;
+        };
+        if own.get(name).is_some()
+            || previous.starts_with("link:")
+            || graph::dependency(selected, name).is_some_and(|(_, pin)| pin == previous)
+        {
+            continue;
+        }
+        let child = graph::snapshot_key(name, previous, graph::section(source, "snapshots"));
+        let inherited = peer_names(source, &child);
+        retired.extend(
+            graph::transitive(original)
+                .filter(|peer| inherited.contains(*peer))
+                .map(str::to_owned),
+        );
+    }
+    retired
 }
 
 pub(super) fn extend_dependencies(
