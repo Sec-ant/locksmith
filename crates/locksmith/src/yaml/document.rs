@@ -1,0 +1,136 @@
+//! Identify pnpm YAML documents and configure their decoding.
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
+
+use serde_json::Map;
+
+use crate::{DocumentKind, LockfileError, Value};
+
+pub(crate) const SECTIONS: [&str; 3] = ["importers", "packages", "snapshots"];
+
+fn directive_preamble(text: &str) -> Option<usize> {
+    let mut offset = text.len();
+    let mut first = None;
+    for line in text.split_inclusive('\n').rev() {
+        offset -= line.len();
+        if line.starts_with('%') {
+            first = Some(offset);
+        } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            // A following directives document needs an explicit end to the preceding document.
+            let suffix = line.strip_prefix("...")?.trim_end();
+            let comment = suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#');
+            if !(suffix.is_empty() || comment) {
+                return None;
+            }
+            break;
+        }
+    }
+    first
+}
+
+pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let markers = text
+        .starts_with("---")
+        .then_some(0)
+        .into_iter()
+        .chain(text.match_indices("\n---").map(|(offset, _)| offset + 1));
+    for offset in markers {
+        let end = text[offset..]
+            .find('\n')
+            .map_or(text.len(), |newline| offset + newline + 1);
+        let suffix = text[offset + 3..end].trim_end_matches(['\r', '\n']);
+        let indicator = suffix.trim_start_matches([' ', '\t']);
+        if (suffix.is_empty() || suffix.starts_with([' ', '\t']))
+            && let Some(directives) = directive_preamble(&text[start..offset])
+        {
+            parts.push(start..start + directives);
+            start += directives;
+            continue;
+        }
+        if indicator.is_empty() || (suffix.starts_with([' ', '\t']) && indicator.starts_with('#')) {
+            parts.push(start..offset);
+            start = end;
+        } else if suffix.starts_with([' ', '\t']) && indicator.starts_with(FLOW_MAP_OPEN) {
+            // A flow mapping can share the marker line. A block mapping must start on a new line.
+            parts.push(start..offset);
+            start = offset + 3 + suffix.len() - indicator.len();
+        }
+    }
+    parts.push(start..text.len());
+    parts.retain(|range| {
+        !text[range.clone()]
+            .lines()
+            .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+    });
+    parts
+}
+
+pub(super) fn document_kind(
+    value: &mut Map<String, Value>,
+    documents: &BTreeMap<DocumentKind, Arc<Value>>,
+) -> Result<DocumentKind, LockfileError> {
+    let version = value
+        .get("lockfileVersion")
+        .ok_or_else(|| LockfileError::InvalidDocument("missing lockfileVersion".into()))?;
+    if version.as_str() != Some("9.0") && version.as_f64() != Some(9.0) {
+        return Err(LockfileError::UnsupportedVersion {
+            version: version.clone(),
+        });
+    }
+    // Numeric 9, numeric 9.0 and quoted '9.0' declare the same schema.
+    // Keep their source spelling in Layout, but compare one semantic value.
+    value.insert("lockfileVersion".into(), Value::String("9.0".into()));
+    let root_importer = value.get("importers").and_then(|v| v.get("."));
+    let environment = root_importer.is_some_and(|root| {
+        root.get("configDependencies").is_some() || root.get("packageManagerDependencies").is_some()
+    });
+    let kind = if environment {
+        DocumentKind::Environment
+    } else {
+        DocumentKind::Project
+    };
+    if documents.contains_key(&kind) {
+        return Err(LockfileError::InvalidDocument(format!(
+            "multiple {kind:?} documents"
+        )));
+    }
+    if kind == DocumentKind::Environment && documents.contains_key(&DocumentKind::Project) {
+        return Err(LockfileError::InvalidDocument(
+            "environment document must precede project document".into(),
+        ));
+    }
+    Ok(kind)
+}
+
+// Large workspaces exceed the default 250k-node budget. Scale raw input budgets
+// with the file while retaining depth and alias-expansion limits.
+pub(super) fn options(bytes: usize) -> serde_saphyr::Options {
+    let mut budget = serde_saphyr::Budget::default();
+    budget.max_nodes = budget.max_nodes.max(bytes);
+    budget.max_events = budget.max_events.max(bytes.saturating_mul(2));
+    budget.max_total_scalar_bytes = budget.max_total_scalar_bytes.max(bytes);
+    serde_saphyr::options! { budget: Some(budget) }
+}
+
+pub(super) const FLOW_MAP_OPEN: char = '{';
+
+pub(super) fn document_options(part: &str) -> Result<serde_saphyr::Options, LockfileError> {
+    let directives = part.starts_with('%');
+    let mut opts = options(part.len());
+    // Edited submappings are parsed independently, so tag handles cannot
+    // refer to declarations outside the edited range.
+    if directives
+        && let Some(directive) = part
+            .lines()
+            .take_while(|line| !line.starts_with("---"))
+            .filter_map(|line| line.strip_prefix('%')?.split_ascii_whitespace().next())
+            .find(|name| *name != "YAML")
+    {
+        return Err(LockfileError::InvalidDocument(format!(
+            "unsupported YAML directive %{directive}"
+        )));
+    }
+    opts.reject_unsupported_tags = directives;
+    Ok(opts)
+}

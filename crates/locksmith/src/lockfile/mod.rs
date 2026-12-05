@@ -441,8 +441,8 @@ impl Lockfile {
                 pnpm_major,
             })?;
             if current != canonical {
-                let current_ranges = crate::yaml::source::document_ranges(&current);
-                let canonical_ranges = crate::yaml::source::document_ranges(&canonical);
+                let current_ranges = crate::yaml::document_ranges(&current);
+                let canonical_ranges = crate::yaml::document_ranges(&canonical);
                 let mut attributed = false;
                 if current_ranges.len() == self.documents.len()
                     && canonical_ranges.len() == self.documents.len()
@@ -551,17 +551,16 @@ impl Lockfile {
                                             document,
                                         )
                                         .is_some();
-                                    crate::yaml::source::SECTIONS
-                                        .into_iter()
-                                        .chain(["catalogs"])
-                                        .all(|section| {
+                                    crate::yaml::SECTIONS.into_iter().chain(["catalogs"]).all(
+                                        |section| {
                                             source.reusable_field(
                                                 *kind,
                                                 section,
                                                 self.preserve_baseline && i == 0,
                                                 keep_importer_order,
                                             )
-                                        })
+                                        },
+                                    )
                                 })
                     })
                 })
@@ -628,8 +627,7 @@ impl Lockfile {
         max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let documents =
-            crate::yaml::source::parse_with_alternatives(text, max_alternatives, alternative)?;
+        let documents = crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
         Ok(Self {
             preserve_baseline: false,
             documents,
@@ -639,7 +637,7 @@ impl Lockfile {
 
     fn first_document_slice(text: &str) -> Option<&str> {
         let text = text.trim_start_matches('\u{feff}');
-        let ranges = crate::yaml::source::document_ranges(text);
+        let ranges = crate::yaml::document_ranges(text);
         ranges.first().map(|range| &text[range.clone()])
     }
 

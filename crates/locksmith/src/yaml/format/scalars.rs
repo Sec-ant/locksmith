@@ -1,4 +1,5 @@
-use super::{format::INDENT, implicit::resolves_implicitly};
+use super::implicit::resolves_implicitly;
+use crate::yaml::INDENT;
 
 /// Scalar styles, mirroring the fork's `STYLE_*` constants. `Folded` never
 /// occurs here because `lineWidth` is `-1`.

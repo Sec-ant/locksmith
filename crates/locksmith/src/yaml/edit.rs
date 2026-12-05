@@ -11,10 +11,9 @@ use serde_saphyr::{
     granit_parser::{self, Scanner, StrInput, TokenType},
 };
 
+use super::document::{FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options};
 use super::format as yaml;
-use super::source::{
-    FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, options, standalone_block,
-};
+use super::source::standalone_block;
 use crate::{DocumentKind, LockfileError, Value};
 
 struct Locations(Vec<Spanned<String>>);

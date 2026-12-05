@@ -1,22 +1,24 @@
-use super::format as yaml;
+//! Parse ordinary lockfiles and preserve source ranges when rendering edits.
+use super::{
+    document::{FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges},
+    format as yaml,
+};
 
 use std::{collections::BTreeMap, fmt, ops::Range, sync::Arc};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    de::{MapAccess, Visitor},
 };
 use serde_json::Map;
 use serde_saphyr::Spanned;
 
 use crate::{DocumentKind, LockfileError, Value, model::schema};
 
-pub(crate) const SECTIONS: [&str; 3] = ["importers", "packages", "snapshots"];
-
 #[derive(Debug)]
 pub(crate) struct Source {
-    pub text: Arc<String>,
-    pub documents: BTreeMap<DocumentKind, Arc<Value>>,
+    pub(crate) text: Arc<String>,
+    pub(crate) documents: BTreeMap<DocumentKind, Arc<Value>>,
     layouts: BTreeMap<DocumentKind, Layout>,
 }
 
@@ -114,7 +116,7 @@ impl<'de> Deserialize<'de> for Entries {
 }
 
 impl Source {
-    pub fn parse(text: String) -> Result<Self, LockfileError> {
+    pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
         let normalized = if text.contains("\r\n") || text.starts_with('\u{feff}') {
             Arc::new(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
@@ -125,31 +127,13 @@ impl Source {
         let mut layouts = BTreeMap::new();
         for range in document_ranges(&normalized) {
             let part = &normalized[range.clone()];
-            // Lockfiles in large workspaces exceed the YAML library's default
-            // 250k nodes. Scale raw-input budgets with the file, while retaining
-            // its depth and alias-expansion limits.
-            let directives = part.starts_with('%');
-            let mut opts = options(part.len());
-            // Edited submappings are parsed independently, so tag handles cannot
-            // refer to declarations outside the edited range.
-            if directives
-                && let Some(directive) = part
-                    .lines()
-                    .take_while(|line| !line.starts_with("---"))
-                    .filter_map(|line| line.strip_prefix('%')?.split_ascii_whitespace().next())
-                    .find(|name| *name != "YAML")
-            {
-                return Err(LockfileError::InvalidDocument(format!(
-                    "unsupported YAML directive %{directive}"
-                )));
-            }
-            opts.reject_unsupported_tags = directives;
+            let opts = document_options(part)?;
             let mut parsed: ParsedMap = serde_saphyr::from_str_with_options(part, opts)?;
             let kind = document_kind(&mut parsed.value, &documents)?;
             crate::model::schema::check_document_declarations(kind, &parsed.value)?;
             // Composed output writes its own document markers. The original
             // directive and marker must stay together when copying a source.
-            if !directives {
+            if !part.starts_with('%') {
                 layouts.insert(kind, layout(Arc::clone(&normalized), range, &parsed));
             }
             documents.insert(kind, Arc::new(Value::Object(parsed.value)));
@@ -164,380 +148,6 @@ impl Source {
         })
     }
 }
-
-pub(crate) fn parse_with_alternatives(
-    text: &str,
-    max_alternatives: usize,
-    mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
-) -> Result<BTreeMap<DocumentKind, Arc<Value>>, LockfileError> {
-    let mut opts = options(text.len());
-    opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
-    opts.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
-    let normalized = if text.contains("\r\n") || text.starts_with('\u{feff}') {
-        std::borrow::Cow::Owned(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
-    let mut documents = BTreeMap::new();
-    for range in document_ranges(&normalized) {
-        let part = &normalized[range];
-        let mut overflow = None;
-        let mut detected_kind = None;
-        let parsed =
-            serde_saphyr::with_deserializer_from_str_with_options(part, opts.clone(), |de| {
-                RecoveredDocumentSeed {
-                    max_alternatives,
-                    overflow: &mut overflow,
-                    detected_kind: &mut detected_kind,
-                }
-                .deserialize(de)
-            });
-        let mut parsed = match parsed {
-            Ok(parsed) => parsed,
-            Err(_) if overflow.is_some() => {
-                let mut path = Vec::with_capacity(3);
-                if let Some(kind) = detected_kind {
-                    path.push(format!("{kind:?}"));
-                }
-                path.push("snapshots".into());
-                path.push(overflow.expect("checked overflow key"));
-                return Err(LockfileError::ResolutionRequired {
-                    request: None,
-                    path,
-                    message: format!(
-                        "duplicate snapshot recovery exceeds its {max_alternatives}-combination work budget"
-                    ),
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let kind = document_kind(&mut parsed.value, &documents)?;
-        crate::model::schema::check_document_declarations(kind, &parsed.value)?;
-        for (key, values) in parsed.alternatives {
-            for value in &values {
-                let mut issues = Vec::new();
-                crate::model::schema::check_snapshot_transitive_peers(
-                    kind,
-                    &key,
-                    value,
-                    &mut issues,
-                );
-                if !issues.is_empty() {
-                    return Err(LockfileError::InvalidGraph(issues));
-                }
-            }
-            alternative(kind, key, values);
-        }
-        documents.insert(kind, Arc::new(Value::Object(parsed.value)));
-    }
-    if documents.is_empty() {
-        return Err(LockfileError::InvalidDocument("empty lockfile".into()));
-    }
-    Ok(documents)
-}
-
-#[derive(Default)]
-struct RecoveredDocument {
-    value: Map<String, Value>,
-    alternatives: BTreeMap<String, Vec<Value>>,
-}
-
-struct RecoveredDocumentSeed<'a> {
-    max_alternatives: usize,
-    overflow: &'a mut Option<String>,
-    detected_kind: &'a mut Option<DocumentKind>,
-}
-
-impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
-    type Value = RecoveredDocument;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct Root<'a> {
-            max_alternatives: usize,
-            overflow: &'a mut Option<String>,
-            detected_kind: &'a mut Option<DocumentKind>,
-        }
-        impl<'de> Visitor<'de> for Root<'_> {
-            type Value = RecoveredDocument;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a lockfile mapping")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut result = RecoveredDocument::default();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    if result.value.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
-                    }
-                    let value = if key == "snapshots" {
-                        let snapshots = map.next_value_seed(SnapshotsSeed {
-                            max_alternatives: self.max_alternatives,
-                            overflow: self.overflow,
-                        })?;
-                        result.alternatives = snapshots.alternatives;
-                        Value::Object(snapshots.value)
-                    } else {
-                        map.next_value::<StrictValue>()?.0
-                    };
-                    if key == "importers" {
-                        let environment = value.get(".").is_some_and(|root| {
-                            root.get("configDependencies").is_some()
-                                || root.get("packageManagerDependencies").is_some()
-                        });
-                        *self.detected_kind = Some(if environment {
-                            DocumentKind::Environment
-                        } else {
-                            DocumentKind::Project
-                        });
-                    }
-                    result.value.insert(key, value);
-                }
-                Ok(result)
-            }
-        }
-        deserializer.deserialize_map(Root {
-            max_alternatives: self.max_alternatives,
-            overflow: self.overflow,
-            detected_kind: self.detected_kind,
-        })
-    }
-}
-
-#[derive(Default)]
-struct Snapshots {
-    value: Map<String, Value>,
-    alternatives: BTreeMap<String, Vec<Value>>,
-}
-
-struct SnapshotsSeed<'a> {
-    max_alternatives: usize,
-    overflow: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for SnapshotsSeed<'_> {
-    type Value = Snapshots;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct Entries<'a> {
-            max_alternatives: usize,
-            overflow: &'a mut Option<String>,
-        }
-        impl<'de> Visitor<'de> for Entries<'_> {
-            type Value = Snapshots;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a snapshot mapping")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut result = Snapshots::default();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    let value = map.next_value::<StrictValue>()?.0;
-                    if let Some(first) = result.value.get(&key) {
-                        if first != &value {
-                            let values = result
-                                .alternatives
-                                .entry(key.clone())
-                                .or_insert_with(|| vec![first.clone()]);
-                            if !values.contains(&value) {
-                                if values.len() >= self.max_alternatives {
-                                    *self.overflow = Some(key);
-                                    return Err(de::Error::custom(
-                                        "duplicate snapshot work budget exceeded",
-                                    ));
-                                }
-                                values.push(value);
-                            }
-                        }
-                    } else {
-                        result.value.insert(key, value);
-                    }
-                }
-                Ok(result)
-            }
-        }
-        deserializer.deserialize_map(Entries {
-            max_alternatives: self.max_alternatives,
-            overflow: self.overflow,
-        })
-    }
-}
-
-struct StrictValue(Value);
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Strict;
-        impl<'de> Visitor<'de> for Strict {
-            type Value = StrictValue;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a value with unique mapping keys")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::Null))
-            }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value)
-                    .map(|value| StrictValue(Value::Number(value)))
-                    .ok_or_else(|| de::Error::custom("non-finite number"))
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
-            }
-            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<StrictValue>()? {
-                    values.push(value.0);
-                }
-                Ok(StrictValue(Value::Array(values)))
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut values = Map::new();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    if values.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
-                    }
-                    values.insert(key, map.next_value::<StrictValue>()?.0);
-                }
-                Ok(StrictValue(Value::Object(values)))
-            }
-        }
-        deserializer.deserialize_any(Strict)
-    }
-}
-
-struct TextKey(String);
-impl<'de> Deserialize<'de> for TextKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Key;
-        impl<'de> Visitor<'de> for Key {
-            type Value = TextKey;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a string mapping key for snapshot recovery")
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(TextKey(value.into()))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(TextKey(value))
-            }
-        }
-        deserializer.deserialize_any(Key)
-    }
-}
-
-// Directives belong to the following document and remain visible to the YAML parser.
-fn directive_preamble(text: &str) -> Option<usize> {
-    let mut offset = text.len();
-    let mut first = None;
-    for line in text.split_inclusive('\n').rev() {
-        offset -= line.len();
-        if line.starts_with('%') {
-            first = Some(offset);
-        } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
-            // A following directives document needs an explicit end to the preceding document.
-            let suffix = line.strip_prefix("...")?.trim_end();
-            let comment = suffix.starts_with([' ', '\t']) && suffix.trim_start().starts_with('#');
-            if !(suffix.is_empty() || comment) {
-                return None;
-            }
-            break;
-        }
-    }
-    first
-}
-
-pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let markers = text
-        .starts_with("---")
-        .then_some(0)
-        .into_iter()
-        .chain(text.match_indices("\n---").map(|(offset, _)| offset + 1));
-    for offset in markers {
-        let end = text[offset..]
-            .find('\n')
-            .map_or(text.len(), |newline| offset + newline + 1);
-        let suffix = text[offset + 3..end].trim_end_matches(['\r', '\n']);
-        let indicator = suffix.trim_start_matches([' ', '\t']);
-        if (suffix.is_empty() || suffix.starts_with([' ', '\t']))
-            && let Some(directives) = directive_preamble(&text[start..offset])
-        {
-            parts.push(start..start + directives);
-            start += directives;
-            continue;
-        }
-        if indicator.is_empty() || (suffix.starts_with([' ', '\t']) && indicator.starts_with('#')) {
-            parts.push(start..offset);
-            start = end;
-        } else if suffix.starts_with([' ', '\t']) && indicator.starts_with(FLOW_MAP_OPEN) {
-            // A flow mapping can share the marker line. A block mapping must start on a new line.
-            parts.push(start..offset);
-            start = offset + 3 + suffix.len() - indicator.len();
-        }
-    }
-    parts.push(start..text.len());
-    parts.retain(|range| {
-        !text[range.clone()]
-            .lines()
-            .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
-    });
-    parts
-}
-
-pub(crate) fn document_kind(
-    value: &mut Map<String, Value>,
-    documents: &BTreeMap<DocumentKind, Arc<Value>>,
-) -> Result<DocumentKind, LockfileError> {
-    let version = value
-        .get("lockfileVersion")
-        .ok_or_else(|| LockfileError::InvalidDocument("missing lockfileVersion".into()))?;
-    if version.as_str() != Some("9.0") && version.as_f64() != Some(9.0) {
-        return Err(LockfileError::UnsupportedVersion {
-            version: version.clone(),
-        });
-    }
-    // Numeric 9, numeric 9.0 and quoted '9.0' declare the same schema.
-    // Keep their source spelling in Layout, but compare one semantic value.
-    value.insert("lockfileVersion".into(), Value::String("9.0".into()));
-    let root_importer = value.get("importers").and_then(|v| v.get("."));
-    let environment = root_importer.is_some_and(|root| {
-        root.get("configDependencies").is_some() || root.get("packageManagerDependencies").is_some()
-    });
-    let kind = if environment {
-        DocumentKind::Environment
-    } else {
-        DocumentKind::Project
-    };
-    if documents.contains_key(&kind) {
-        return Err(LockfileError::InvalidDocument(format!(
-            "multiple {kind:?} documents"
-        )));
-    }
-    if kind == DocumentKind::Environment && documents.contains_key(&DocumentKind::Project) {
-        return Err(LockfileError::InvalidDocument(
-            "environment document must precede project document".into(),
-        ));
-    }
-    Ok(kind)
-}
-
-pub(crate) fn options(bytes: usize) -> serde_saphyr::Options {
-    let mut budget = serde_saphyr::Budget::default();
-    budget.max_nodes = budget.max_nodes.max(bytes);
-    budget.max_events = budget.max_events.max(bytes.saturating_mul(2));
-    budget.max_total_scalar_bytes = budget.max_total_scalar_bytes.max(bytes);
-    serde_saphyr::options! { budget: Some(budget) }
-}
-
-pub(super) const FLOW_MAP_OPEN: char = '{';
 
 pub(super) fn standalone_block(raw: &str, indent: usize) -> bool {
     !raw.is_empty()

@@ -129,6 +129,20 @@ fn recover(text: &str, side: usize, overrides: bool) -> Result<Lockfile, Lockfil
 }
 
 #[test]
+fn contextual_merge_rejects_unsupported_yaml_tags_during_snapshot_recovery() {
+    let entries = "  a@1.0.0: {}\n  b@1.0.0: {}\n";
+    for duplicate in ["", "  a@1.0.0: {}\n"] {
+        let text = format!(
+            "%YAML 1.2\n---\n{}extra: !<tag:example.org,2026:rate> 42\n",
+            source(&format!("{entries}{duplicate}"))
+        );
+        assert!(Lockfile::parse(&text).is_err());
+        let result = recover(&text, 1, false);
+        assert!(matches!(result, Err(LockfileError::Parse(_))), "{result:?}");
+    }
+}
+
+#[test]
 fn valid_yaml_uses_the_same_merge_and_text_preservation_contract() {
     let text = source("  a@1.0.0: {}\n  b@1.0.0: {}\n");
     let lock = Lockfile::parse(&text).unwrap();
