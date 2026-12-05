@@ -117,6 +117,10 @@ fn a_newly_recorded_runner_uses_the_installed_patch_contents() {
         graph(&out.stdout)["patchedDependencies"],
         project["patchedDependencies"]
     );
+    r.write("unused.patch", "modified after installation\n");
+    let stale = r.cmd(CLI, &["converge", "HEAD"]);
+    assert!(!stale.status.success(), "{}", report(&stale));
+    assert!(report(&stale).contains("patch"), "{}", report(&stale));
 }
 
 #[test]

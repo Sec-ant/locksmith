@@ -15,9 +15,14 @@ fn check_contextual_alias_peers(max_suffix: Option<usize>, duplicate_aliases: bo
         lib["peerDependencies"]["is-number"] = json!("*");
     }
     let config = if let Some(limit) = max_suffix {
-        json!({"packages":["app","lib"],"peersSuffixMaxLength":limit})
+        json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"peersSuffixMaxLength":limit})
     } else {
-        json!({"packages":["app","lib"]})
+        json!({"packages":["app","lib"],"dedupeInjectedDeps":false})
+    };
+    let direct_number = if max_suffix.is_some() {
+        "7.0.0"
+    } else {
+        "6.0.0"
     };
     let write = |name: &str, number: &str, buffer: &str| {
         let dir = root.path().join(name);
@@ -26,7 +31,7 @@ fn check_contextual_alias_peers(max_suffix: Option<usize>, duplicate_aliases: bo
         let mut app = json!({"name":"app","private":true,"dependencies":{"lib":"workspace:*","is-odd":format!("npm:is-number@{number}"),"is-buffer":buffer},"dependenciesMeta":{"lib":{"injected":true}}});
         if duplicate_aliases {
             app["dependencies"]["is-number"] = json!(if matches!(name, "ours" | "result") {
-                "7.0.0"
+                direct_number
             } else {
                 "5.0.0"
             });
@@ -109,7 +114,7 @@ fn check_contextual_alias_peers(max_suffix: Option<usize>, duplicate_aliases: bo
         "2.0.5"
     ]);
     if duplicate_aliases {
-        expected.as_array_mut().unwrap().push(json!("7.0.0"));
+        expected.as_array_mut().unwrap().push(json!(direct_number));
     }
     assert_eq!(
         serde_json::from_slice::<Value>(&resolved.stdout).unwrap(),
@@ -118,26 +123,26 @@ fn check_contextual_alias_peers(max_suffix: Option<usize>, duplicate_aliases: bo
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn contextual_merge_installs_competing_alias_peers_from_final_manifest() {
     check_contextual_alias_peers(None, false);
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn contextual_merge_installs_hashed_alias_peers_from_final_manifest() {
     check_contextual_alias_peers(Some(10), false);
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn aliases_of_the_same_peer_install_their_independently_selected_versions() {
     check_contextual_alias_peers(None, true);
     check_contextual_alias_peers(Some(10), true);
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn contextual_peer_prereleases_follow_the_package_manager_policy() {
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;
@@ -155,8 +160,10 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
     fs::create_dir_all(dir.join("lib")).unwrap();
     let app = json!({"name":"app","private":true,"dependencies":{"lib":"workspace:*","react":"19.0.0-rc.1"},"dependenciesMeta":{"lib":{"injected":true}}});
     let lib = json!({"name":"lib","version":"1.0.0","peerDependencies":{"react":"^19"}});
-    let before = json!({"packages":["app","lib"],"strictPeerDependencies":false});
-    let config = json!({"packages":["app","lib"],"strictPeerDependencies":true});
+    let before =
+        json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"strictPeerDependencies":false});
+    let config =
+        json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"strictPeerDependencies":true});
     fs::write(dir.join("package.json"), root_manifest.to_string()).unwrap();
     fs::write(
         dir.join("pnpm-workspace.yaml"),
@@ -202,54 +209,55 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
         "strict-peer-dependencies=true\ndedupe-injected-deps=false\n",
     )
     .unwrap();
+    // A fresh install exercises peer resolution. Reusing a lock can skip
+    // peer checks even when strict mode has changed.
+    let strict_dir = root.path().join("strict");
+    for (id, manifest) in &manifests {
+        let folder = if id == "." {
+            strict_dir.clone()
+        } else {
+            strict_dir.join(id)
+        };
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("package.json"), manifest.to_string()).unwrap();
+    }
+    fs::write(
+        strict_dir.join("pnpm-workspace.yaml"),
+        serde_saphyr::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        strict_dir.join(".npmrc"),
+        "strict-peer-dependencies=true\ndedupe-injected-deps=false\n",
+    )
+    .unwrap();
+    let strict_install = Command::new(env::var_os("PNPM_BIN").unwrap())
+        .current_dir(&strict_dir)
+        .env("CI", "true")
+        .args([
+            "install",
+            "--no-frozen-lockfile",
+            "--ignore-scripts",
+            "--registry=https://registry.npmjs.org",
+            "--config.manage-package-manager-versions=false",
+            "--store-dir",
+        ])
+        .arg(&store)
+        .output()
+        .unwrap();
     if !legacy {
         let output = output.unwrap();
         assert!(!inspect_peers(&output, &PeerRules::default(), None).is_empty());
-        // A fresh install exercises peer resolution. Reusing a lock can skip
-        // peer checks even when strict mode has changed.
-        let strict_dir = root.path().join("strict");
-        for (id, manifest) in &manifests {
-            let folder = if id == "." {
-                strict_dir.clone()
-            } else {
-                strict_dir.join(id)
-            };
-            fs::create_dir_all(&folder).unwrap();
-            fs::write(folder.join("package.json"), manifest.to_string()).unwrap();
-        }
-        fs::write(
-            strict_dir.join("pnpm-workspace.yaml"),
-            serde_saphyr::to_string(&config).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            strict_dir.join(".npmrc"),
-            "strict-peer-dependencies=true\ndedupe-injected-deps=false\n",
-        )
-        .unwrap();
-        let rejected = Command::new(env::var_os("PNPM_BIN").unwrap())
-            .current_dir(&strict_dir)
-            .env("CI", "true")
-            .args([
-                "install",
-                "--no-frozen-lockfile",
-                "--ignore-scripts",
-                "--registry=https://registry.npmjs.org",
-                "--config.manage-package-manager-versions=false",
-                "--store-dir",
-            ])
-            .arg(&store)
-            .output()
-            .unwrap();
-        assert!(!rejected.status.success());
+        assert!(!strict_install.status.success());
         let log = format!(
             "{}\n{}",
-            String::from_utf8_lossy(&rejected.stdout),
-            String::from_utf8_lossy(&rejected.stderr)
+            String::from_utf8_lossy(&strict_install.stdout),
+            String::from_utf8_lossy(&strict_install.stderr)
         );
         assert!(log.contains("ERR_PNPM_PEER_DEP_ISSUES"), "{log}");
         return;
     }
+    super::assert_success(strict_install);
     let output = output.unwrap();
     let rules = PeerRules {
         version_matching: PeerVersionMatching::Pnpm10,

@@ -5,7 +5,7 @@ use std::fs;
 use std::process::Command;
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn newly_required_peers_keep_each_workspace_provider_context() {
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;
@@ -249,19 +249,19 @@ fn check_independent_peer_upgrades(max_suffix: Option<usize>) {
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn independent_peer_upgrades_merge_into_a_new_installed_instance() {
     check_independent_peer_upgrades(None);
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn hashed_peer_upgrades_merge_into_a_new_installed_instance() {
     check_independent_peer_upgrades(Some(10));
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn package_upgrade_and_peer_upgrade_preserve_the_new_release_dependencies() {
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("store");
@@ -303,7 +303,7 @@ fn package_upgrade_and_peer_upgrade_preserve_the_new_release_dependencies() {
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn deduplicated_descendant_peers_keep_the_ancestor_identity() {
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;

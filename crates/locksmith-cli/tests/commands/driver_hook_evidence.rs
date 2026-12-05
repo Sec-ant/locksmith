@@ -4,13 +4,21 @@ use super::*;
 fn final_only_hook_checks_the_merged_lock_without_publication_witnesses() {
     for reject in [false, true] {
         let repo = Repo::new();
-        let hook = if reject {
-            "exports.hooks={afterAllResolved(){throw Error('final policy rejected merge')}}"
+        let outcome = if reject {
+            "throw Error('final policy rejected merge')"
         } else {
-            "exports.hooks={afterAllResolved(lock){return lock}}"
+            "return lock"
         };
-        let digest = sha256_hook(hook);
-        repo.write(".pnpmfile.cjs", hook);
+        let hook = format!(
+            r#"exports.hooks = {{afterAllResolved(lock) {{
+            const web = lock.importers["apps/web"];
+            if (web.dependencies.left !== '2.0.0' || web.devDependencies.right !== '3.0.0')
+                throw Error('expected both branch changes');
+            {outcome}
+        }}}}"#
+        );
+        let digest = sha256_hook(&hook);
+        repo.write(".pnpmfile.cjs", &hook);
         record_hook_checksum(&repo, &digest);
         repo.commit("final lock policy");
         repo.git(&["branch", "-f", "topic", "HEAD"]);

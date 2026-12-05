@@ -5,7 +5,7 @@ use std::process::Command;
 use std::{env, fs};
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn linked_workspace_peers_install_after_a_provider_move() {
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;
@@ -231,7 +231,7 @@ fn newly_introduced_optional_peers_follow_workspace_sharing_settings() {
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN"]
+#[ignore = "requires PNPM_BIN and tar"]
 fn inspection_agrees_with_fresh_strict_installs_of_local_tarballs() {
     use locksmith::{Disposition, inspect};
 
@@ -281,7 +281,7 @@ fn inspection_agrees_with_fresh_strict_installs_of_local_tarballs() {
                     .arg(sandbox.path())
                     .arg("package")
                     .output()
-                    .unwrap(),
+                    .expect("tar is required to create local package archives"),
             );
         }
         fs::write(project.join("package.json"), json!({"private":true,"packageManager":format!("pnpm@{}",pnpm_version()),"dependencies":{"host":"file:host.tgz","plugin":"file:plugin.tgz"}}).to_string()).unwrap();

@@ -90,17 +90,17 @@ fn converging_peer_contexts_prefer_the_existing_instance_and_keep_required_usage
             .validate(locksmith::ValidateOptions::default())
             .unwrap();
         let data = result.project().unwrap();
-        for alias in ["left", "right"] {
-            assert_eq!(
-                data["snapshots"]["wrapper@2.0.0"]["dependencies"]
-                    .get(alias)
-                    .or_else(
-                        || data["snapshots"]["wrapper@2.0.0"]["optionalDependencies"].get(alias)
-                    )
-                    .unwrap(),
-                "lib@2.0.0(a@2.0.0)"
-            );
-        }
+        let (optional, required) = if reversed {
+            ("right", "left")
+        } else {
+            ("left", "right")
+        };
+        let wrapper = &data["snapshots"]["wrapper@2.0.0"];
+        let expected = "lib@2.0.0(a@2.0.0)";
+        assert_eq!(wrapper["dependencies"][required], expected);
+        assert_eq!(wrapper["optionalDependencies"][optional], expected);
+        assert!(wrapper["dependencies"].get(optional).is_none());
+        assert!(wrapper["optionalDependencies"].get(required).is_none());
         let instance = &data["snapshots"]["lib@2.0.0(a@2.0.0)"];
         assert_eq!(instance["dependencies"]["util"], "2.0.0");
         assert_eq!(instance["dependencies"]["runtime"], "2.0.0(a@2.0.0)");

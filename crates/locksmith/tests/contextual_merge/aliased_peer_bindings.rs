@@ -41,6 +41,8 @@ fn aliased_peer_providers_update_both_identity_and_dependency_edge() {
     let reference = doc["importers"]["."]["dependencies"]["lib"]["version"]
         .as_str()
         .unwrap();
+    assert!(reference.contains("(real-a@2.0.0)"), "{reference}");
+    assert!(reference.contains("(b@2.0.0)"), "{reference}");
     assert_eq!(
         doc["snapshots"][format!("lib@{reference}")]["dependencies"]["a"],
         "real-a@2.0.0"

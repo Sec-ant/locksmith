@@ -67,6 +67,10 @@ fn optional_extension_exclusions_match_a_clean_install_in_merge_and_repair() {
     .unwrap();
     for result in [&merged, &repaired] {
         assert_eq!(
+            result.project().unwrap()["importers"],
+            expected["importers"]
+        );
+        assert_eq!(
             result.project().unwrap()["snapshots"],
             expected["snapshots"]
         );
@@ -74,7 +78,7 @@ fn optional_extension_exclusions_match_a_clean_install_in_merge_and_repair() {
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn peer_consumers_keep_provider_extensions_after_configuration_changes() {
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;
@@ -126,6 +130,17 @@ fn peer_consumers_keep_provider_extensions_after_configuration_changes() {
         result.project().unwrap()["importers"]["."]["dependencies"]["react-dom"],
         locks[3].project().unwrap()["importers"]["."]["dependencies"]["react-dom"]
     );
+    let doc = result.project().unwrap();
+    let dom = doc["importers"]["."]["dependencies"]["react-dom"]["version"]
+        .as_str()
+        .unwrap();
+    let react = doc["snapshots"][format!("react-dom@{dom}")]["dependencies"]["react"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        doc["snapshots"][format!("react@{react}")]["dependencies"]["is-number"],
+        "7.0.0"
+    );
     fs::write(
         dir.join("pnpm-lock.yaml"),
         result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
@@ -151,7 +166,7 @@ fn peer_consumers_keep_provider_extensions_after_configuration_changes() {
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn unrelated_package_extensions_preserve_both_branches_changes() {
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;
@@ -426,8 +441,9 @@ fn added_extensions_replace_enclosing_peers_with_local_providers() {
     .unwrap();
     install(&dir, &store, true);
     let parent = fs::canonicalize(dir.join("node_modules/is-number")).unwrap();
+    let dom = fs::canonicalize(parent.parent().unwrap().join("react-dom")).unwrap();
     let provider: Value = serde_json::from_str(
-        &fs::read_to_string(parent.parent().unwrap().join("react/package.json")).unwrap(),
+        &fs::read_to_string(dom.parent().unwrap().join("react/package.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(provider["version"], "18.3.1");
