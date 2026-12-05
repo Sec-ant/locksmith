@@ -167,7 +167,7 @@ When semantic resolution fails, the driver writes Git's text merge of the three 
 
 ### Duplicate snapshots in raw YAML
 
-A text merge can leave the same snapshot key twice. When the input is raw YAML, Locksmith can recover from this without preferring the first or last occurrence. It parses the duplicate values as alternatives, tries each combination, and accepts the result only when every combination produces the same validated graph, including override precedence. The search is capped at 16 combinations. Beyond that, the input produces `ResolutionRequired` instead of unbounded work.
+A text merge can leave the same snapshot key twice. When the input is raw YAML, Locksmith can recover from this without preferring the first or last occurrence. It parses the duplicate values as alternatives, tries each combination, and accepts the result only when every combination produces the same validated graph, including override precedence. The search is capped at 16 combinations. Beyond that, the input produces `ResolutionRequired` instead of unbounded work. Recovery applies the same per-document YAML directives and tag rules as ordinary parsing.
 
 ### Merge context
 
@@ -345,3 +345,5 @@ The design matrix records which design parameters an FR relies on, including pre
 | 7 Host integration | × | × | × | × | × | × | × |
 
 `model/merge_context.rs` holds the inputs shared by resolution and workflows. The lockfile module joins the data model to the YAML codec. Within `ops/merge/`, `workspace_selection.rs` chooses the bootstrap graph and `alternatives.rs` compares interpretations of duplicate snapshots. Rebuilding and selecting records belongs to `resolve/`. The [Rust facade](../crates/locksmith/src/lib.rs) exports these capabilities under the public API names.
+
+The YAML codec shares document boundaries and parser options between ordinary reads and duplicate-snapshot recovery. The graph model keeps per-importer traversal separate from whole-workspace orphan detection. Every importer is already a root for the latter, so local links cannot add another root. Inside the resolution engine, `rebuild/importer_scopes.rs` prepares importer scopes. Convergence applies rule-driven edge changes in `projection/rule_edges.rs`.
