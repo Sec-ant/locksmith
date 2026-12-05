@@ -61,14 +61,19 @@ fn extension_edge(
     pin: &str,
     rule: Option<(&str, &str)>,
 ) -> (locksmith::WorkspaceConfig, Lockfile) {
+    let overrides = rule.map(|(selector, value)| json!({selector:value}));
+    configured_edge("dependencies", Some(range), pin, overrides, false)
+}
+
+fn configured_edge(
+    group: &str,
+    extension: Option<&str>,
+    pin: &str,
+    overrides: Option<serde_json::Value>,
+    peer: bool,
+) -> (locksmith::WorkspaceConfig, Lockfile) {
     use md5::{Digest, Md5};
-    let rules = json!({"host@1":{"dependencies":{"extra":range}}});
-    let mut settings = json!({"packageExtensions":rules});
-    if let Some((selector, value)) = rule {
-        settings["overrides"] = json!({selector:value});
-    }
-    let config = locksmith::WorkspaceConfig::from_pnpm(&settings).unwrap();
-    let mut snapshots = json!({"host@1.0.0":{"dependencies":{"extra":pin}}});
+    let mut snapshots = json!({"host@1.0.0":{group:{"extra":pin}}});
     if !pin.starts_with("link:") {
         let release = if pin.contains('@') {
             pin.to_owned()
@@ -82,12 +87,24 @@ fn extension_edge(
         snapshots,
     );
     let mut doc = graph.project().unwrap().clone();
-    if let Some(overrides) = settings.get("overrides") {
+    let mut settings = json!({});
+    if let Some(spec) = extension {
+        let rules = json!({"host@1": {group:{"extra":spec}}});
+        doc["packageExtensionsChecksum"] = format!("{:x}", Md5::digest(rules.to_string())).into();
+        settings["packageExtensions"] = rules;
+    }
+    if let Some(overrides) = overrides {
         doc["overrides"] = overrides.clone();
+        settings["overrides"] = overrides;
+    }
+    if peer {
+        doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"extra":"*"});
     }
     doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
-    doc["packageExtensionsChecksum"] = format!("{:x}", Md5::digest(rules.to_string())).into();
-    (config, parse(doc))
+    (
+        locksmith::WorkspaceConfig::from_pnpm(&settings).unwrap(),
+        parse(doc),
+    )
 }
 
 #[test]
@@ -422,6 +439,145 @@ fn a_link_extension_respects_published_dependencies_and_explicit_overrides() {
                 ),
                 "{case}"
             );
+        }
+    }
+}
+
+#[test]
+fn compatible_overlapping_link_overrides_require_the_declared_target() {
+    use locksmith::ConvergeOptions;
+    let (before, base) = configured_edge("dependencies", None, "1.0.0", None, false);
+    let manifest = locksmith::RegistryRequest::Manifest {
+        name: "host".into(),
+        version: "1.0.0".into(),
+    };
+    for (qualified, declaration, pin, expected) in [
+        ("link:local", None, "1.0.0", Some(false)),
+        ("link:local", None, "link:wrong", Some(false)),
+        ("link:local", None, "link:local", Some(true)),
+        ("link:wrong", None, "link:local", None),
+        ("link:wrong", Some("^2"), "link:wrong", Some(true)),
+        ("link:wrong", Some("^2"), "link:local", Some(false)),
+        ("link:wrong", Some("^1"), "link:local", Some(true)),
+    ] {
+        let rules =
+            json!({"extra@^3":"link:wrong","host>extra":"link:local","host>extra@^2":qualified});
+        let (after, candidate) =
+            configured_edge("dependencies", Some("^1"), pin, Some(rules), false);
+        let evidence = declaration.map(|s| host_declaration(json!({"extra": s})));
+        let result = converge(
+            &base,
+            &candidate,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                registry: evidence.as_ref(),
+                ..Default::default()
+            },
+        );
+        match expected {
+            Some(true) => assert_eq!(result.unwrap().project(), candidate.project()),
+            Some(false) => assert!(
+                matches!(
+                    &result,
+                    Err(LockfileError::ResolutionRequired { request: None, .. })
+                ),
+                "{result:?}"
+            ),
+            None => assert!(
+                matches!(&result,Err(LockfileError::ResolutionRequired{request:Some(r),..}) if **r==manifest),
+                "{result:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_package_extension_validates_the_local_target_of_a_peer_it_supplies() {
+    use locksmith::ConvergeOptions;
+    for peer in [true, false] {
+        let (before, base) = configured_edge(
+            "optionalDependencies",
+            Some("link:local"),
+            "link:local",
+            None,
+            peer,
+        );
+        for (pin, published) in [
+            ("link:wrong", None),
+            ("link:wrong", Some("link:local")),
+            ("link:wrong", Some("link:wrong")),
+            ("link:local", None),
+        ] {
+            let (after, candidate) =
+                configured_edge("dependencies", Some("link:local"), pin, None, peer);
+            let evidence = published.map(|s| host_declaration(json!({"extra":s})));
+            let result = converge(
+                &base,
+                &candidate,
+                &[],
+                ConvergeOptions {
+                    baseline_configuration: Some(&before),
+                    configuration: Some(&after),
+                    registry: evidence.as_ref(),
+                    ..Default::default()
+                },
+            );
+            if peer && pin == "link:wrong" && published != Some(pin) {
+                assert!(
+                    matches!(&result, Err(LockfileError::ResolutionRequired { .. })),
+                    "{result:?}"
+                );
+            } else {
+                let expected = published.unwrap_or("link:local");
+                assert_eq!(
+                    result.unwrap().project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_published_alias_tag_retains_its_recorded_release() {
+    use locksmith::{ConvergeOptions, RegistryRequest};
+    let tag = RegistryRequest::Version {
+        name: "real".into(),
+        selector: "latest".into(),
+    };
+    let evidence = host_declaration(json!({"extra":"npm:real@latest"}));
+    for (override_before, pin, retained) in [
+        (None, "real@3.0.0", true),
+        (None, "real@3.1.0", false),
+        (Some(("host>extra", "npm:real@^3")), "real@3.0.0", false),
+        (None, "other@3.0.0", false),
+    ] {
+        let (before, base) = extension_edge("npm:real@^1", "real@3.0.0", override_before);
+        let (after, candidate) = extension_edge("npm:real@^2", pin, None);
+        let result = converge(
+            &base,
+            &candidate,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                registry: Some(&evidence),
+                ..Default::default()
+            },
+        );
+        if retained {
+            assert_eq!(result.unwrap().project(), candidate.project());
+        } else if pin.starts_with("real@") {
+            assert!(
+                matches!(result, Err(LockfileError::ResolutionRequired { request:Some(r), .. }) if *r == tag)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(LockfileError::ResolutionRequired { request: None, .. })
+            ));
         }
     }
 }

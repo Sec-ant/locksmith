@@ -174,17 +174,14 @@ impl Projector<'_> {
                 .transpose()?;
             let old_edge = dependency(previous, name);
             let installed_edge = dependency(installed, name);
-            let relevant = self.overrides.relevant(name, parent_name, version);
-            let unconditional = !relevant.is_empty()
-                && relevant
-                    .iter()
-                    .all(|(s, _)| manifest::override_selector(s).2.is_none());
+            let coverage = override_coverage(self.overrides.relevant(name, parent_name, version));
             let published = if declaration.is_none()
-                && overridden.contains(name)
-                && !unconditional
-                && old_edge != installed_edge
+                && coverage != OverrideCoverage::Fixed
                 && old_edge.is_some()
-                && registry.is_some_and(|r| !r.unavailable_manifests.contains(pkg))
+                && (coverage == OverrideCoverage::Competing
+                    || (overridden.contains(name)
+                        && old_edge != installed_edge
+                        && registry.is_some_and(|r| !r.unavailable_manifests.contains(pkg))))
             {
                 let group = installed_edge.or(old_edge).unwrap().0;
                 resolve::published::declaration(
@@ -201,7 +198,7 @@ impl Projector<'_> {
             };
             let known = declaration
                 .or(published.as_deref())
-                .or(unconditional.then_some("*"));
+                .or((coverage == OverrideCoverage::Fixed).then_some("*"));
             let mut constraint = known
                 .map(|spec| self.overrides.apply(&parent, ".", name, spec))
                 .transpose()?
@@ -213,13 +210,18 @@ impl Projector<'_> {
                     catalog::accepts_pin(name, spec, pin, doc, Some(config))
                 }
             };
+            let can_retain = |spec: &str| {
+                !peer_names.contains(name)
+                    && old_edge.is_some_and(|(_, old_pin)| fits(spec, old_pin, base, self.config))
+            };
             let checkable = |spec: &str| {
                 spec.starts_with("link:")
                     || !peer_names.contains(name)
                         && (spec.parse::<node_semver::Range>().is_ok()
                             || pin::alias(spec).is_some())
             };
-            let mut check_pin = old_edge.is_none() || unconditional || published.is_some();
+            let mut check_pin =
+                old_edge.is_none() || coverage == OverrideCoverage::Fixed || published.is_some();
             // An unchanged pin that already fell outside the previous extension
             // can witness a shadowing published declaration. A changed pin or a
             // formerly admitted one needs the actual declaration to explain it.
@@ -229,7 +231,7 @@ impl Projector<'_> {
                         && declaration.is_some()
                         && checkable(spec)
                         && !fits(spec, pin, donor, self.config)
-                        && !fits(spec, old_pin, base, self.config) =>
+                        && !can_retain(spec) =>
                 {
                     old_pin != pin
                         || previous_rules[1]
@@ -252,8 +254,8 @@ impl Projector<'_> {
             };
             let verified;
             if declaration.is_some()
-                && !unconditional
-                && (has_publication || needs_publication)
+                && coverage != OverrideCoverage::Fixed
+                && (has_publication || needs_publication || coverage == OverrideCoverage::Competing)
                 && let Some((group, _)) = installed_edge.or(old_edge)
             {
                 let reason = "package declaration is needed to verify a pin outside the extension constraint";
@@ -269,17 +271,22 @@ impl Projector<'_> {
                     name,
                     reason,
                 )?;
-                constraint = verified
-                    .as_deref()
-                    .map(|spec| self.overrides.apply(&parent, ".", name, spec))
-                    .transpose()?
-                    .flatten();
-                check_pin = true;
+                constraint = if let Some(spec) = verified.as_deref() {
+                    if let Some(replacement) = self.overrides.select(&parent, name, spec)? {
+                        check_pin = true;
+                        self.overrides.resolve(".", name, replacement)?
+                    } else {
+                        check_pin = !can_retain(spec);
+                        Some(spec.into())
+                    }
+                } else {
+                    None
+                };
             }
             // Snapshot edges carry the selected version, not the distribution tag.
             if check_pin
                 && !peer_names.contains(name)
-                && let (Some(spec), Some((_, installed_pin))) =
+                && let (Some(spec), Some((group, installed_pin))) =
                     (constraint.as_deref(), installed_edge)
                 && let Some((target, selector)) = pin::alias(spec)
                 && pin::is_dist_tag(selector)
@@ -292,6 +299,30 @@ impl Projector<'_> {
                             "installed pin {installed_pin} does not identify a release of {target}"
                         ),
                     ));
+                }
+                // An unchanged declaration and its locked release witness the old tag selection.
+                // A hook-processed manifest describes only the final configuration.
+                if old_edge == installed_edge
+                    && has_publication
+                    && registry.is_some_and(|r| !r.hook_processed)
+                {
+                    let previous = resolve::published::declaration(
+                        self.registry,
+                        self.baseline_overrides.configuration(),
+                        &base["packages"][pkg],
+                        pkg,
+                        group,
+                        name,
+                        "original declaration is needed to verify a retained tag",
+                    )?;
+                    let previous = previous
+                        .as_deref()
+                        .map(|s| self.baseline_overrides.apply(&parent, ".", name, s))
+                        .transpose()?
+                        .flatten();
+                    if previous.as_deref() == Some(spec) {
+                        continue;
+                    }
                 }
                 let selected = self
                     .registry
@@ -362,9 +393,7 @@ impl Projector<'_> {
             // A range edit permits the original version even if pnpm updated
             // the same dependency elsewhere. Keep its complete peer instance.
             let new_edge = match (old_edge, installed_edge, constraint.as_deref()) {
-                (Some((_, old_pin)), Some((group, _)), Some(spec))
-                    if !peer_names.contains(name) && fits(spec, old_pin, base, self.config) =>
-                {
+                (Some((_, old_pin)), Some((group, _)), Some(spec)) if can_retain(spec) => {
                     Some((group, old_pin))
                 }
                 _ => installed_edge,
@@ -429,5 +458,40 @@ impl Projector<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum OverrideCoverage {
+    Conditional,
+    Fixed,
+    Competing,
+}
+
+// A matching parent-specific fallback always wins over generic selectors.
+// A ranged rule only makes the result depend on the declaration if it can
+// choose a different replacement.
+fn override_coverage(mut relevant: Vec<(&str, &Value)>) -> OverrideCoverage {
+    let parent_fallback = relevant.iter().any(|(s, _)| {
+        let (parent, _, range) = manifest::override_selector(s);
+        parent.is_some() && range.is_none()
+    });
+    if parent_fallback {
+        relevant.retain(|(s, _)| manifest::override_selector(s).0.is_some());
+    }
+    let has_fallback = relevant
+        .iter()
+        .any(|(s, _)| manifest::override_selector(s).2.is_none());
+    if !has_fallback {
+        return OverrideCoverage::Conditional;
+    }
+    let competing = relevant
+        .iter()
+        .any(|(s, _)| manifest::override_selector(s).2.is_some())
+        && relevant.windows(2).any(|pair| pair[0].1 != pair[1].1);
+    if competing {
+        OverrideCoverage::Competing
+    } else {
+        OverrideCoverage::Fixed
     }
 }
