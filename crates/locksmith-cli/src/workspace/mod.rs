@@ -181,7 +181,7 @@ impl Project {
             }) {
             read("pnpm-lock.yaml", false)?
                 .as_deref()
-                .and_then(locksmith::RepairInput::recorded_pnpm_version)
+                .and_then(|yaml| locksmith::MergeInput::from(yaml).recorded_pnpm_version())
         } else {
             recorded_version
         };

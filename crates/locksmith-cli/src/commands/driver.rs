@@ -13,13 +13,11 @@ use locksmith::{Lockfile, MergeContext};
 use crate::{
     args::DriverSetupArgs,
     git,
+    lockfiles::{Sources, write_atomic},
     status::{ExitStatus, Result},
-    ui::{Ui, write_atomic},
-    workspace,
+    ui::Ui,
+    workspace::{self, Members, Project},
 };
-
-use crate::lock_inputs::Sources;
-use workspace::{Members, Project};
 
 fn project_conflicts(
     conflicts: &BTreeSet<Vec<u8>>,

@@ -137,7 +137,7 @@ pub(super) fn run(
         std::thread::scope(|scope| -> Result<_> {
             let parallel = candidate_text
                 .as_ref()
-                .is_some_and(|text| crate::lock_inputs::parallel_parse(text.len() as u64));
+                .is_some_and(|text| crate::lockfiles::parallel_parse(text.len() as u64));
             let baseline = scope.spawn(move || Lockfile::try_from(baseline_text));
             let manifests =
                 || workspace_manifests(&project, &working, blobs, tree, prefix, max_depth);

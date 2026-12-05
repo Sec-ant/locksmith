@@ -1,5 +1,5 @@
 //! Load an explicit JSON workspace context for a standalone three-way merge.
-use crate::{lock_inputs::Sources, registry::ProjectRc, resolution, status::Result, ui::Ui};
+use crate::{lockfiles::Sources, registry::ProjectRc, resolution, status::Result, ui::Ui};
 use locksmith::{Lockfile, MergeContext, MergeTarget};
 use serde::Deserialize;
 use serde_json::Value;

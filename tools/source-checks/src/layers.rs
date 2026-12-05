@@ -33,7 +33,7 @@ impl Package {
             ],
             Self::Cli => &[
                 &["status"],
-                &["git", "ui", "lock_inputs"],
+                &["git", "ui", "lockfiles"],
                 &["workspace", "args"],
                 &["hooks", "policy"],
                 &["registry"],
