@@ -1,14 +1,10 @@
 ---
 name: locksmith
 description: >-
-  Merges, converges, repairs, validates, and inspects an existing pnpm 9–12 lockfile.
-  Use when resolving pnpm-lock.yaml merge or rebase conflicts, configuring its Git merge driver,
-  reducing unrelated changes after pnpm install, repairing duplicate or missing records,
-  checking a lockfile against its workspace, or tracing peer warnings and duplicate package instances.
-  Read SKILL.md when planning or running these operations to select the required revisions
-  and distinguish offline lockfile checks from workspace checks. Match the lockfile the user
-  wants to work on, including in repositories containing more than one package manager.
-  Use pnpm directly to set up a workspace, migrate from npm, or add a dependency.
+  Use when the requested work targets an existing pnpm-lock.yaml. Read the relevant workflow
+  in SKILL.md before choosing which repository inputs to inspect for a merge, convergence,
+  graph repair or validation, dependency or peer tracing, or Git merge-driver setup.
+  For another lockfile or a package installation, use the corresponding package manager.
 ---
 
 # Locksmith
@@ -69,7 +65,13 @@ locksmith merge "$scratch/base.yaml" "$scratch/ours.yaml" "$scratch/theirs.yaml"
 
 Manual worktree merges require `--context` because only the Git driver derives context from revisions. With three lockfiles alone, run `locksmith merge base.yaml ours.yaml theirs.yaml > "$scratch/candidate.yaml"`; if it reports a conflict, gather the final workspace declarations and retry with `--context`.
 
-If the Git merge driver leaves the lockfile unmerged, read its diagnostic even when the file has no conflict markers. To configure the driver, run `locksmith driver setup` (or `locksmith driver setup --allow-network --apply`), check `git check-attr merge -- "$lock_path"`, and remember that linked worktrees share `git config --local`. See [Git driver setup](https://github.com/Sec-ant/locksmith#configure-the-git-merge-driver).
+If the Git merge driver leaves the lockfile unmerged, read its diagnostic even when the file has no conflict markers.
+
+## Configure the Git merge driver
+
+Preview the attribute rule and Git configuration with `locksmith driver setup`. For a nested lockfile, pass its repository-relative pattern with `--lockfile`. From the repository root, `git check-attr merge -- "$lock_path"` reports the effective rule even when there is no `.gitattributes`.
+
+Add the printed rule to the repository's `.gitattributes`, creating the file if needed and preserving its other rules. Register the driver for the clone with `locksmith driver setup --apply` using the same options as the preview. Linked worktrees share this local Git configuration. Include `--allow-network` when registry lookups are required. Verify the lockfile reports `merge: locksmith`. See [Git driver setup](https://github.com/Sec-ant/locksmith#configure-the-git-merge-driver).
 
 ## Reduce lockfile churn after an install
 
