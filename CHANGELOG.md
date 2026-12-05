@@ -1,3 +1,17 @@
+## 0.5.5 (2026-12-05)
+
+### Fixes
+
+- Reject unsupported tags in YAML documents with a version directive during contextual merge, including when snapshot keys repeat.
+- Verify an out-of-range package-extension pin against the published dependency declaration before using it during convergence. Respect a published range that takes precedence over a link extension. Honor overlapping and removed overrides, and compare relative workspace links by their targets. Check the selected target of a dependency supplied as a peer. Retain a locked release when its published or overridden npm alias tag stays the same, and verify new selections against the registry.
+- Converge local workspace overrides whose linked dependency has no snapshot record, including peer dependencies, and reject a link to the wrong workspace target.
+- Pass Git merge-driver paths as positional arguments so workspaces in directories starting with a hyphen merge correctly.
+- Remove an inherited peer binding when an override replaces its last consumer, while preserving bindings still required by another dependency.
+- Speed up orphan checks on workspaces with many linked projects by visiting each importer once.
+- Repair duplicate snapshots in rootless workspaces with project-scoped peer bindings.
+- Read pnpm environment and project documents separated by a root anchor or a byte order mark before a YAML directive. Preserve comments on unchanged anchored environments during merges, keep document end markers outside reused fields, and repair anchored flow mappings in place.
+- Preserve numeric workspace paths when merging lockfiles with duplicate snapshots and reject repeated importer keys.
+
 ## 0.5.4 (2026-12-04)
 
 ### Fixes
