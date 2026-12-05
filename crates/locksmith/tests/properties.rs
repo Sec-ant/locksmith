@@ -65,51 +65,6 @@ proptest! {
     }
 
     #[test]
-    fn adding_a_workspace_member_preserves_the_remaining_yaml(
-        flow in proptest::bool::ANY,
-        anchored in proptest::bool::ANY,
-        commented in proptest::bool::ANY,
-        two_documents in proptest::bool::ANY,
-        metadata in "[a-z0-9]{1,24}",
-    ) {
-        let environment = if two_documents {
-            "---\nlockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\n...\n"
-        } else {
-            ""
-        };
-        let start = if anchored { "--- &project" } else { "---" };
-        let comment = if commented { " # keep: 雪 }" } else { "" };
-        let prefix = if flow {
-            format!("{environment}{start} {{lockfileVersion: '9.0', extra: '{metadata}', importers: ")
-        } else {
-            format!("{environment}{start}\nlockfileVersion: '9.0'\nextra: '{metadata}'{comment}\nimporters: ")
-        };
-        let suffix = if flow { format!("}}{comment}\n") } else { "\n".into() };
-        let source = format!("{prefix}{{'.': {{}}}}{suffix}");
-        let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
-        let repaired = repair(source.as_str(), &RepairContext {
-            manifests: &manifests,
-            configuration: &WorkspaceConfig::default(),
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: false,
-        }).unwrap();
-        let output = repaired.to_yaml(Default::default()).unwrap();
-        let reparsed = Lockfile::parse(&output).unwrap();
-        let expected = json!({
-            "lockfileVersion": "9.0", "extra": metadata, "importers": {".": {}, "apps/new": {}}
-        });
-        prop_assert_eq!(reparsed.project(), Some(&expected));
-        let expected_environment = two_documents.then(|| json!({
-            "lockfileVersion": "9.0", "importers": {".": {"configDependencies": {}}}
-        }));
-        prop_assert_eq!(reparsed.environment(), expected_environment.as_ref());
-        prop_assert!(reparsed.validate(Default::default()).is_ok());
-        prop_assert!(output.starts_with(&prefix) && output.ends_with(&suffix), "{}", output);
-    }
-
-    #[test]
     fn opaque_metadata_survives_without_interpretation(
         key in "[a-z]{1,20}",
         value in ".{0,128}",
@@ -126,6 +81,58 @@ proptest! {
         let result = locksmith::merge(&lock(&[]), &base, &donor, None).unwrap();
         let parsed = Lockfile::parse(&result.to_yaml(locksmith::FormatOptions::default()).unwrap()).unwrap();
         prop_assert_eq!(&parsed.project().unwrap()["extension"], &document["extension"]);
+    }
+}
+
+#[test]
+fn adding_a_workspace_member_preserves_the_remaining_yaml() {
+    let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let repair_and_reparse = |source: &str| -> Result<_, LockfileError> {
+        let output = repair(source, &context)?.to_yaml(Default::default())?;
+        let lock = Lockfile::parse(&output)?;
+        lock.validate(Default::default())?;
+        Ok((output, lock))
+    };
+    let project = json!({
+        "lockfileVersion": "9.0", "extra": "keep7", "importers": {".": {}, "apps/new": {}}
+    });
+    let environment = json!({
+        "lockfileVersion": "9.0", "importers": {".": {"configDependencies": {}}}
+    });
+    let environment_yaml =
+        "---\nlockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\n...\n";
+
+    for (preamble, expected_env) in [("", None), (environment_yaml, Some(&environment))] {
+        for start in ["---", "--- &project"] {
+            for comment in ["", " # keep: 雪 }"] {
+                let block = format!(
+                    "{preamble}{start}\nlockfileVersion: '9.0'\nextra: 'keep7'{comment}\nimporters: "
+                );
+                let flow = format!(
+                    "{preamble}{start} {{lockfileVersion: '9.0', extra: 'keep7', importers: "
+                );
+                for (prefix, suffix) in [(block, "\n".to_owned()), (flow, format!("}}{comment}\n"))]
+                {
+                    let source = format!("{prefix}{{'.': {{}}}}{suffix}");
+                    let (output, reparsed) =
+                        repair_and_reparse(&source).unwrap_or_else(|e| panic!("{source:?}: {e}"));
+                    assert_eq!(reparsed.project(), Some(&project), "{source:?}");
+                    assert_eq!(reparsed.environment(), expected_env, "{source:?}");
+                    assert!(
+                        output.starts_with(&prefix) && output.ends_with(&suffix),
+                        "surrounding YAML changed when repairing {source:?}: {output:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

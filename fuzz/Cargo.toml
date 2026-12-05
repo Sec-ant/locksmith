@@ -12,11 +12,11 @@ cargo-fuzz = true
 workspace = true
 
 [features]
-fuzzing = ["dep:libfuzzer-sys", "dep:locksmith"]
+fuzzing = ["dep:libfuzzer-sys"]
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
-locksmith = { package = "es-locksmith", path = "../crates/locksmith", optional = true }
+locksmith = { package = "es-locksmith", path = "../crates/locksmith" }
 
 [[bin]]
 name = "yaml_roundtrip"

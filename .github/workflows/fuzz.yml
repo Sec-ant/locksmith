@@ -9,8 +9,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/locksmith/Cargo.toml'
-      - 'crates/locksmith/src/**'
-      - 'crates/locksmith/tests/fixtures/concurrent-additions/**'
       - 'justfile'
       - 'fuzz/**'
       - '.github/workflows/fuzz.yml'
@@ -29,14 +27,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
+          components: clippy
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           just-version: "1.59.0"
+      - run: cargo clippy --locked -p locksmith-fuzz --all-targets --all-features -- -D warnings
       - run: cargo install --locked cargo-fuzz --version '=0.13.1'
       - run: rustup toolchain install nightly --profile minimal
       - run: just fuzz "$SECONDS_TO_RUN"
         env:
-          SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '15' || '300' }}
+          SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '15' || '900' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

@@ -47,30 +47,38 @@ pin, graph edge, exact metadata request, or rejection for each applicable source
 Derive these expectations from the manifest and the published package. CLI tests exercise exit
 status, diagnostics and the resulting files. The installed Node tests exercise the exported API.
 
-Run `just test-quality` on stable before submitting a change. It includes the workspace checks,
-Rust tests and doctests. CI also runs `just check` on the minimum Rust version. Test quality needs Python 3.9+,
-`rustup component add llvm-tools-preview` and `cargo install --locked cargo-llvm-cov --version '=0.9.1'`.
-It compares the working tree to its merge base with `origin/main`. Pass another ref with
-`just test-quality <base>`. CI supplies the PR base or previous main commit. Every changed,
-instrumented line in core and CLI production sources must execute. The LCOV report is written to
-`target/test-quality/coverage.lcov`. The check lists changed files that have no counters on this host. Cover platform-specific behavior
-through its host job. Native pnpm and installed Node consumers run in their own CI jobs.
+Run `just check` while editing. After committing, run `just test-quality` on stable before pushing.
+Install its tools once:
 
-When fixing a regression, demonstrate that the relevant public assertion fails on the old behavior
-and passes on the fix. Include the neighboring case that must keep working. For a recurring fault,
-keep a small buildable mutation in `tools/test-quality/mutations/` and register the exact test in
-`check_mutations.py`. The gate runs each test on the original and on its mutation. A surviving
-mutation, an invalid patch, a build error, or a missing test fails the gate. Update the control when
-the implementation moves. When consolidating tests, retain each distinct public outcome, each
-mutation it detects, and version-specific native runs. Report the changed rule and the red/green
-evidence in the PR.
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov --version '=0.9.1'
+cargo install --locked patchcov --version '=0.4.1'
+```
 
-Use property tests for rules that apply to many valid input shapes. Commit the minimized example
-or the `properties.regressions` seed produced by proptest. For YAML round trips, install a nightly
-toolchain and `cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
-CI runs the same target weekly and saves failing inputs. Minimize a failure with
-`cargo +nightly fuzz tmin --features fuzzing yaml_roundtrip <artifact>`, then put the reduced case and its expected
-result in the ordinary Rust tests so every PR checks it.
+The gate runs the workspace checks, Rust tests and doctests. Every changed, instrumented line in
+the core library and CLI must execute. The report is written to `target/test-quality/coverage.lcov`.
+The comparison uses the merge base of `origin/main` and `HEAD` in a clean checkout. Pass another
+ref with `just test-quality <base>`. CI supplies the PR base or the previous main commit.
+Exercise platform-specific behavior on its host. Native pnpm and installed Node consumers have
+their own CI jobs.
+
+For a regression, run the same public test against the faulty and fixed implementations. Record
+the failing assertion and the passing result in the PR. Include the neighboring case that must
+keep working. To look for weak assertions when core or CLI logic changes, install
+`cargo install --locked cargo-mutants --version '=27.1.0'` and run `just mutants` on the committed
+diff. Inspect surviving mutations against the public contract. When consolidating tests, keep
+each distinct outcome and the native runs that exercise version-specific behavior.
+
+Enumerate small sets of cases, such as the 16 YAML layouts tested by `repair`. Use property tests
+for larger input spaces and commit the minimized example or proptest regression seed. Ordinary
+Rust tests replay the fixed YAML seeds and pnpm fixtures on every PR. The fuzz workflow samples
+new inputs for 15 seconds on changes to its harness, build configuration or dependencies, and for
+15 minutes on weekly and manual runs. To run locally, install nightly and
+`cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
+CI saves failures as artifacts. Minimize an input with
+`cargo +nightly fuzz tmin --features fuzzing yaml_roundtrip <artifact>` and add a regression
+that checks the expected behavior.
 
 ## Test the agent skill locally
 

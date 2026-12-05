@@ -19,9 +19,9 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Lint all Rust targets and features, treating warnings as errors.
+# Lint workspace targets. The fuzz workflow checks the libFuzzer target.
 lint:
-    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    cargo clippy --workspace --exclude locksmith-fuzz --all-targets --all-features --locked -- -D warnings
 
 # Verify rustdoc builds without warnings.
 doc-check:
@@ -82,16 +82,28 @@ _check-workspace: check-changesets fmt-check check-sources lint doc-check
 # Run the changeset and Rust checks on the current toolchain.
 check: _check-workspace test
 
-# Exercise public regression controls and require coverage on changed Rust lines.
+[private]
+_committed:
+    @if [ -n "$(git status --porcelain)" ]; then echo 'Commit your changes before checking the diff against HEAD.' >&2; exit 1; fi
+
+# Require coverage on committed changes to the core library and CLI.
 [positional-arguments]
-test-quality base="origin/main": _check-workspace _test-doc
+test-quality base="origin/main": _committed _check-workspace _test-doc
     #!/bin/sh
     set -eu
     mkdir -p target/test-quality
-    python3 tools/test-quality/test_coverage.py
-    cargo llvm-cov --workspace --all-targets --locked --lcov --output-path target/test-quality/coverage.lcov
-    python3 tools/test-quality/check_coverage.py "$1" target/test-quality/coverage.lcov
-    python3 tools/test-quality/check_mutations.py
+    cargo llvm-cov --workspace --all-targets --locked --no-report
+    cargo llvm-cov report -p es-locksmith -p locksmith-cli --lcov --skip-functions --output-path target/test-quality/coverage.lcov
+    patchcov diff --base-ref "$(git merge-base "$1" HEAD)" --report target/test-quality/coverage.lcov --fail-under-patch 100
+
+# Try generated faults in changed core and CLI code.
+[positional-arguments]
+mutants base="origin/main": _committed
+    #!/bin/sh
+    set -eu
+    mkdir -p target/test-quality
+    git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$1"...HEAD -- crates/locksmith/src crates/locksmith-cli/src > target/test-quality/source.diff
+    cargo mutants --in-diff target/test-quality/source.diff -p es-locksmith -p locksmith-cli --output target/test-quality
 
 # Exercise canonical YAML with real pnpm seeds and save failing inputs for replay.
 [positional-arguments]

@@ -41,6 +41,7 @@ jobs:
         run: |
           rustup component add llvm-tools-preview
           cargo install --locked cargo-llvm-cov --version '=0.9.1'
+          cargo install --locked patchcov --version '=0.4.1'
       - if: matrix.rust == 'stable'
         run: just test-quality "$BASE_COMMIT"
         env:
