@@ -82,14 +82,7 @@ impl Projector<'_> {
             }
             changed.extend(peer_names.iter().copied());
         }
-        self.apply_rule_edges(
-            [old, next],
-            &rules[1],
-            &overridden,
-            &peer_names,
-            changed,
-            edit,
-        )
+        self.apply_rule_edges([old, next], &rules, &overridden, &peer_names, changed, edit)
     }
 
     fn changed_peer_declarations<'a>(
@@ -140,7 +133,7 @@ impl Projector<'_> {
     fn apply_rule_edges(
         &mut self,
         [old, next]: [&str; 2],
-        rules: &config::ExtensionFields<'_>,
+        [previous_rules, rules]: &[config::ExtensionFields<'_>; 2],
         overridden: &BTreeSet<&str>,
         peer_names: &BTreeSet<&str>,
         changed: BTreeSet<&str>,
@@ -208,10 +201,57 @@ impl Projector<'_> {
             let known = declaration
                 .or(published.as_deref())
                 .or(unconditional.then_some("*"));
-            let constraint = known
+            let mut constraint = known
                 .map(|spec| self.overrides.apply(&parent, ".", name, spec))
                 .transpose()?
                 .flatten();
+            let fits = |spec: &str, pin: &str, doc: &Value| {
+                catalog::accepts_pin(name, spec, pin, doc, Some(self.config))
+            };
+            let is_range = |spec: &str| {
+                spec.parse::<node_semver::Range>().is_ok() || pin::alias(spec).is_some()
+            };
+            let mut check_pin = old_edge.is_none() || unconditional;
+            // A published declaration takes precedence over a package extension.
+            // Verify an out-of-range pin when the installed version changed, or
+            // the same version stopped satisfying a formerly admissible range.
+            let verified;
+            if !check_pin
+                && declaration.is_some()
+                && !peer_names.contains(name)
+                && let (Some((_, old_pin)), Some((group, pin)), Some(spec)) =
+                    (old_edge, installed_edge, constraint.as_deref())
+                && is_range(spec)
+                && !fits(spec, pin, donor)
+                && !fits(spec, old_pin, base)
+                && (old_pin != pin
+                    || previous_rules[1]
+                        .get(name)
+                        .or_else(|| previous_rules[0].get(name))
+                        .and_then(|value| value.as_str())
+                        .is_some_and(|previous| fits(previous, old_pin, base)))
+            {
+                let reason =
+                    "package declaration is needed to verify a pin outside the extension range";
+                if patch::hash_in_key(old).is_some() {
+                    return Err(missing(&["snapshots", next, name], reason));
+                }
+                verified = resolve::published::declaration(
+                    self.registry,
+                    self.config,
+                    new_pkg,
+                    pkg,
+                    group,
+                    name,
+                    reason,
+                )?;
+                constraint = verified
+                    .as_deref()
+                    .map(|spec| self.overrides.apply(&parent, ".", name, spec))
+                    .transpose()?
+                    .flatten();
+                check_pin = true;
+            }
             if known.is_some() && constraint.is_none() && installed_edge.is_some() {
                 return Err(missing(
                     &["snapshots", next, name],
@@ -224,17 +264,12 @@ impl Projector<'_> {
                 let required_missing = installed_edge.is_none()
                     && rules[0].contains_key(name)
                     && !rules[1].contains_key(name);
-                let wrong_pin = (old_edge.is_none() || unconditional)
-                    && !peer_names.contains(name)
+                let wrong_pin = !peer_names.contains(name)
                     && installed_edge.is_some_and(|(_, pin)| {
-                        (spec.parse::<node_semver::Range>().is_ok() || pin::alias(spec).is_some())
-                            && !catalog::accepts_pin(
-                                name,
-                                spec,
-                                pin,
-                                donor,
-                                Some(self.overrides.configuration()),
-                            )
+                        if spec.starts_with("link:") {
+                            return !crate::model::workspace_links::same_link_pin(spec, pin);
+                        }
+                        check_pin && is_range(spec) && !fits(spec, pin, donor)
                     });
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
@@ -276,14 +311,7 @@ impl Projector<'_> {
             // the same dependency elsewhere. Keep its complete peer instance.
             let new_edge = match (old_edge, installed_edge, constraint.as_deref()) {
                 (Some((_, old_pin)), Some((group, _)), Some(spec))
-                    if !peer_names.contains(name)
-                        && catalog::accepts_pin(
-                            name,
-                            spec,
-                            old_pin,
-                            base,
-                            Some(self.overrides.configuration()),
-                        ) =>
+                    if !peer_names.contains(name) && fits(spec, old_pin, base) =>
                 {
                     Some((group, old_pin))
                 }
@@ -319,7 +347,9 @@ impl Projector<'_> {
             edit.touched.insert(name.to_owned());
             let mut interfaces = [Interface::new(), Interface::new()];
             for (side, edge) in [old_edge, new_edge].into_iter().enumerate() {
-                if let Some((_, pin)) = edge {
+                if let Some((_, pin)) = edge
+                    && !pin.starts_with("link:")
+                {
                     let key = graph::snapshot_key(
                         name,
                         pin,

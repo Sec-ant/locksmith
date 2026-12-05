@@ -426,3 +426,122 @@ fn a_qualified_override_can_retain_a_baseline_pin_using_the_hook_processed_decla
         "1.1.0"
     );
 }
+
+#[test]
+fn an_override_can_switch_between_a_registry_snapshot_and_a_local_link() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let before = WorkspaceConfig::default();
+    let overrides = json!({"is-odd>is-number":"link:./local"});
+    let after = WorkspaceConfig::from_pnpm(&json!({"overrides":overrides})).unwrap();
+    let importers =
+        json!({".":{"dependencies":{"is-odd":{"specifier":"3.0.1","version":"3.0.1"}}},"local":{}});
+    let base = lock(
+        importers.clone(),
+        json!({
+            "is-odd@3.0.1":{"dependencies":{"is-number":"6.0.0"}}, "is-number@6.0.0":{}
+        }),
+    );
+    let make_link = |path: &str| {
+        let link = lock(
+            importers.clone(),
+            json!({"is-odd@3.0.1":{"dependencies":{"is-number":path}}}),
+        );
+        let mut doc = link.project().unwrap().clone();
+        doc["overrides"] = overrides.clone();
+        parse(doc)
+    };
+    let installed = make_link("link:local");
+    for (base, donor, from, to) in [
+        (&base, &installed, &before, &after),
+        (&installed, &base, &after, &before),
+    ] {
+        let out = converge(
+            base,
+            donor,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(from),
+                configuration: Some(to),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.project(), donor.project());
+    }
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        ..Default::default()
+    };
+    assert!(matches!(
+        converge(&base, &make_link("link:wrong"), &[], options),
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
+}
+
+#[test]
+fn an_existing_extension_edge_needs_publication_evidence_to_change_outside_its_range() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    use md5::{Digest, Md5};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let make = |range: &str, pin: &str| {
+        let rules = json!({"host@1":{"dependencies":{"extra":range}}});
+        let config = WorkspaceConfig::from_pnpm(&json!({"packageExtensions":rules})).unwrap();
+        let graph = lock(
+            json!({".":{"dependencies":{"host":{"specifier":"1","version":"1.0.0"}}}}),
+            json!({"host@1.0.0":{"dependencies":{"extra":pin}},format!("extra@{pin}"): {}}),
+        );
+        let mut doc = graph.project().unwrap().clone();
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = integrity.into();
+        doc["packageExtensionsChecksum"] = format!("{:x}", Md5::digest(rules.to_string())).into();
+        (config, parse(doc))
+    };
+    let (before, base) = make("^1", "1.0.0");
+    let (after, candidate) = make("^2", "3.0.0");
+    let run = |candidate: &Lockfile, registry: Option<&RegistryMetadata>| {
+        converge(
+            &base,
+            candidate,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                registry,
+                ..Default::default()
+            },
+        )
+    };
+    let request = RegistryRequest::Manifest {
+        name: "host".into(),
+        version: "1.0.0".into(),
+    };
+    let (_, stale) = make("^2", "1.0.0");
+    for lock in [&candidate, &stale] {
+        assert!(
+            matches!(run(lock, None), Err(LockfileError::ResolutionRequired{request: Some(actual),..}) if *actual == request)
+        );
+    }
+    for (dependencies, expected) in [
+        (json!({}), None),
+        (json!({"extra":"^3"}), Some("3.0.0")),
+        (json!({"extra":"*"}), Some("1.0.0")),
+    ] {
+        let mut registry = RegistryMetadata::default();
+        let publication = json!({"name":"host","version":"1.0.0","dependencies":dependencies,
+            "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}});
+        registry
+            .insert(&request, publication, "https://example.org/", false)
+            .unwrap();
+        let out = run(&candidate, Some(&registry));
+        match expected {
+            Some(pin) => assert_eq!(
+                out.unwrap().project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
+                pin
+            ),
+            None => assert!(matches!(
+                out,
+                Err(LockfileError::ResolutionRequired { request: None, .. })
+            )),
+        }
+    }
+}
