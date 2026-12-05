@@ -10,28 +10,36 @@ use std::collections::BTreeMap;
 
 #[test]
 fn pnpm_9_to_12_fixtures_are_canonical_and_orphan_free() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for version in ["pnpm9", "pnpm10", "pnpm11", "pnpm12"] {
-        for name in ["base.yaml", "ours.yaml", "theirs.yaml"] {
-            let path = manifest_dir.join("tests/fixtures").join(version).join(name);
-            let text = std::fs::read_to_string(&path).unwrap();
-            let lock = Lockfile::parse(&text).unwrap();
-            lock.validate(ValidateOptions {
-                no_orphans: true,
+    for (name, text) in [
+        (
+            "base",
+            include_str!("../fixtures/concurrent-additions/base.yaml"),
+        ),
+        (
+            "ours",
+            include_str!("../fixtures/concurrent-additions/ours.yaml"),
+        ),
+        (
+            "theirs",
+            include_str!("../fixtures/concurrent-additions/theirs.yaml"),
+        ),
+    ] {
+        let lock = Lockfile::parse(text).unwrap();
+        lock.validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap_or_else(|err| panic!("{name} failed canonical validation: {err}"));
+        assert_eq!(
+            lock.to_yaml(FormatOptions {
                 canonical: true,
                 ..Default::default()
             })
-            .unwrap_or_else(|err| panic!("{version}/{name} failed canonical validation: {err}"));
-            assert_eq!(
-                lock.to_yaml(FormatOptions {
-                    canonical: true,
-                    ..Default::default()
-                })
-                .unwrap(),
-                text,
-                "{version}/{name} canonical rendering mismatch"
-            );
-        }
+            .unwrap(),
+            text,
+            "{name} canonical rendering mismatch"
+        );
     }
 }
 

@@ -9,7 +9,7 @@ use std::process::Command;
 #[ignore = "requires PNPM_BIN and registry access"]
 fn manifest_driven_convergence_installs_and_removes_unrelated_workspace_drift() {
     use locksmith::{ManifestChange, converge};
-    let mut baseline = Lockfile::parse(include_str!("../fixtures/pnpm10/base.yaml"))
+    let mut baseline = Lockfile::parse(include_str!("../fixtures/concurrent-additions/base.yaml"))
         .unwrap()
         .project()
         .unwrap()

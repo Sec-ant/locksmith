@@ -58,6 +58,50 @@ fn help_version_and_usage_errors_work_outside_a_repository() {
 }
 
 #[test]
+fn failed_merge_preserves_the_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock =
+        |value| format!("lockfileVersion: '9.0'\nimporters: {{'.': {{}}}}\nextra: {value}\n");
+    fs::write(dir.path().join("base.yaml"), lock("base")).unwrap();
+    fs::write(dir.path().join("ours.yaml"), lock("ours")).unwrap();
+    let output = dir.path().join("result.yaml");
+    let original = b"previous successful result\r\n";
+    fs::write(&output, original).unwrap();
+
+    for (theirs, expected_status, diagnostic) in [
+        (lock("theirs"), 1, "extra"),
+        ("lockfileVersion: '6.0'\n".into(), 2, "6.0"),
+    ] {
+        fs::write(dir.path().join("theirs.yaml"), theirs).unwrap();
+        let result = Command::new(CLI)
+            .args([
+                "merge",
+                "base.yaml",
+                "ours.yaml",
+                "theirs.yaml",
+                "-o",
+                "result.yaml",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_status),
+            "{}",
+            report(&result)
+        );
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+            "{}",
+            report(&result)
+        );
+        assert_eq!(fs::read(&output).unwrap(), original);
+    }
+}
+
+#[test]
 fn git_driver_accepts_bare_relative_destination_filename() {
     let r = Repo::new();
     r.branches(|_, _| {});

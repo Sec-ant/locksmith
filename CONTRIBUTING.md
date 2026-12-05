@@ -38,6 +38,48 @@ GNU/Linux builds also require cargo-zigbuild, Zig and GNU binutils. The pack ste
 
 Run `just test-pnpm` for the native pnpm integration tests. Pass an exact release, such as `just test-pnpm 9.15.9`, to test another version. Set `PNPM_BIN` to test an existing executable.
 
+## Change a tested behavior
+
+Put a core rule's observable outcomes together in its public integration test. For example, when
+a dependency drops a peer, check the parent's selected snapshot both when the last consumer
+disappears and when a sibling still needs the peer. For release selection, specify the expected
+pin, graph edge, exact metadata request, or rejection for each applicable source of evidence.
+Derive these expectations from the manifest and the published package. CLI tests exercise exit
+status, diagnostics and the resulting files. The installed Node tests exercise the exported API.
+
+Run `just check` while editing. After committing, run `just test-quality` on stable before pushing.
+Install its tools once:
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov --version '=0.9.1'
+cargo install --locked patchcov --version '=0.4.1'
+```
+
+The gate runs the workspace checks, Rust tests and doctests. Every changed, instrumented line in
+the core library and CLI must execute. The report is written to `target/test-quality/coverage.lcov`.
+The comparison uses the merge base of `origin/main` and `HEAD` in a clean checkout. Pass another
+ref with `just test-quality <base>`. CI supplies the PR base or the previous main commit.
+Exercise platform-specific behavior on its host. Native pnpm and installed Node consumers have
+their own CI jobs.
+
+For a regression, run the same public test against the faulty and fixed implementations. Record
+the failing assertion and the passing result in the PR. Include the neighboring case that must
+keep working. To look for weak assertions when core or CLI logic changes, install
+`cargo install --locked cargo-mutants --version '=27.1.0'` and run `just mutants` on the committed
+diff. Inspect surviving mutations against the public contract. When consolidating tests, keep
+each distinct outcome and the native runs that exercise version-specific behavior.
+
+Enumerate small sets of cases, such as the 16 YAML layouts tested by `repair`. Use property tests
+for larger input spaces and commit the minimized example or proptest regression seed. Ordinary
+Rust tests replay the fixed YAML seeds and pnpm fixtures on every PR. The fuzz workflow samples
+new inputs for 15 seconds on changes to its harness, build configuration or dependencies, and for
+15 minutes on weekly and manual runs. To run locally, install nightly and
+`cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
+CI saves failures as artifacts. Minimize an input with
+`cargo +nightly fuzz tmin --features fuzzing yaml_roundtrip <artifact>` and add a regression
+that checks the expected behavior.
+
 ## Test the agent skill locally
 
 Run `just lint-skill` to check the skill with agnix. For a trigger evaluation, use the development Node.js version. The recipes use Corepack and the lockfile in `evals/locksmith-skill/` to install Promptfoo, the Codex SDK, and the matching Codex CLI. If you need to sign in to Codex on this machine, run `just eval-skill-login` once.

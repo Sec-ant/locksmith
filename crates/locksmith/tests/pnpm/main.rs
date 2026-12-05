@@ -9,8 +9,8 @@ use std::{
 };
 
 const BASE: &str = "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .: {}\n";
-const OURS: &str = include_str!("../fixtures/pnpm10/ours.yaml");
-const THEIRS: &str = include_str!("../fixtures/pnpm10/theirs.yaml");
+const OURS: &str = include_str!("../fixtures/concurrent-additions/ours.yaml");
+const THEIRS: &str = include_str!("../fixtures/concurrent-additions/theirs.yaml");
 
 mod conflict_installs;
 mod converged_installs;

@@ -197,12 +197,10 @@ await validate(await converge(lock, selected, [{ importer: '.', before: {}, afte
 const recovered = await repair(yaml, { manifests, configuration: {}, parents: [{ yaml: resolved, configuration: {} }] });
 assert.equal((await dependencyClosure(recovered, '.')).snapshots.includes('widget@1.0.0'), true);
 
-const fixture = process.env.LOCKSMITH_FIXTURES;
-for (const version of ['pnpm9', 'pnpm10', 'pnpm11', 'pnpm12']) {
-  const paths = ['base', 'ours', 'theirs'].map(side => join(fixture, version, side + '.yaml'));
-  const cli = execFileSync(api.getCliPath(), ['merge', ...paths], { encoding: 'utf8' });
-  assert.equal(await merge(...paths.map(path => readFileSync(path, 'utf8'))), cli);
-}
+const fixture = join(process.env.LOCKSMITH_FIXTURES, 'concurrent-additions');
+const paths = ['base', 'ours', 'theirs'].map(side => join(fixture, side + '.yaml'));
+const cliMerge = execFileSync(api.getCliPath(), ['merge', ...paths], { encoding: 'utf8' });
+assert.equal(await merge(...paths.map(path => readFileSync(path, 'utf8'))), cliMerge);
 
 const source = join(process.cwd(), 'example');
 const repo = join(process.cwd(), 'linked worktree');

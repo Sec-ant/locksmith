@@ -580,9 +580,8 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
     }
 }
 
-#[test]
-fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
-    let make = |wrapper: u8, package: u8, runtime: u8, sibling: bool| {
+fn merge_after_runtime_drops_its_peer(sibling: bool) -> Lockfile {
+    let make = |wrapper: u8, package: u8, runtime: u8| {
         let runtime_suffix = if runtime == 1 { "(immer@1.0.0)" } else { "" };
         let suffix = if runtime == 1 || sibling {
             "(immer@1.0.0)"
@@ -639,42 +638,80 @@ fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
     let theirs = configuration(1, 2);
     let final_config = configuration(2, 2);
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"wrapper":"2.0.0"}}))]);
-    for sibling in [false, true] {
-        let result = merge(
-            &make(1, 1, 1, sibling),
-            &make(1, 2, 1, sibling),
-            &make(2, 1, 2, sibling),
-            Some(&MergeContext {
-                target: MergeTarget::Theirs,
-                manifests: &manifests,
-                configurations: [&base, &ours, &theirs],
-                configuration: &final_config,
-                patches: &BTreeMap::new(),
-                registry: None,
-            }),
-        )
+    merge(
+        &make(1, 1, 1),
+        &make(1, 2, 1),
+        &make(2, 1, 2),
+        Some(&MergeContext {
+            target: MergeTarget::Theirs,
+            manifests: &manifests,
+            configurations: [&base, &ours, &theirs],
+            configuration: &final_config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap()
+}
+
+fn assert_upgraded_chain(lock: &Lockfile, expected_parent: &str) {
+    let data = lock.project().unwrap();
+    assert_eq!(
+        data["importers"]["."]["dependencies"]["wrapper"]["version"], expected_parent,
+        "workspace reference to wrapper"
+    );
+    assert_eq!(
+        data["snapshots"][format!("wrapper@{expected_parent}")]["dependencies"]["package"],
+        expected_parent,
+        "wrapper reference to package"
+    );
+    assert_eq!(
+        data["snapshots"][format!("package@{expected_parent}")]["dependencies"]["runtime"],
+        "2.0.0",
+        "the upgraded runtime does not use immer"
+    );
+    lock.validate(locksmith::ValidateOptions::default())
         .unwrap();
-        let data = result.project().unwrap();
-        let wrapper = data["importers"]["."]["dependencies"]["wrapper"]["version"]
-            .as_str()
-            .unwrap();
-        let package = data["snapshots"][format!("wrapper@{wrapper}")]["dependencies"]["package"]
-            .as_str()
-            .unwrap();
-        let expected = if sibling {
-            "2.0.0(immer@1.0.0)"
-        } else {
-            "2.0.0"
-        };
-        assert_eq!(wrapper, expected);
-        assert_eq!(package, expected);
-        assert_eq!(
-            data["snapshots"][format!("package@{package}")]["dependencies"]["runtime"],
-            "2.0.0"
+}
+
+#[test]
+fn ordinary_overrides_remove_obsolete_transitive_provider_requirements() {
+    let lock = merge_after_runtime_drops_its_peer(false);
+    assert_upgraded_chain(&lock, "2.0.0");
+    let graph = lock.project().unwrap();
+    for parent in ["wrapper@2.0.0", "package@2.0.0"] {
+        let inherited = graph["snapshots"][parent]["transitivePeerDependencies"].as_array();
+        assert!(
+            !inherited.is_some_and(|peers| peers.contains(&json!("immer"))),
+            "{parent} no longer has a consumer of immer"
         );
-        assert_eq!(data["packages"].get("immer@1.0.0").is_some(), sibling);
-        result
-            .validate(locksmith::ValidateOptions::default())
-            .unwrap();
     }
+    assert!(graph["packages"].get("immer@1.0.0").is_none());
+    assert!(graph["snapshots"].get("immer@1.0.0").is_none());
+}
+
+#[test]
+fn ordinary_overrides_keep_transitive_providers_used_by_a_sibling() {
+    let lock = merge_after_runtime_drops_its_peer(true);
+    let version = "2.0.0(immer@1.0.0)";
+    assert_upgraded_chain(&lock, version);
+    let graph = lock.project().unwrap();
+    let snapshots = &graph["snapshots"];
+    for parent in ["wrapper", "package"] {
+        assert_eq!(
+            snapshots[format!("{parent}@{version}")]["transitivePeerDependencies"],
+            json!(["immer"]),
+            "{parent} inherits immer from the surviving consumer"
+        );
+    }
+    assert_eq!(
+        snapshots[format!("package@{version}")]["dependencies"]["other"],
+        "1.0.0(immer@1.0.0)"
+    );
+    assert_eq!(
+        snapshots["other@1.0.0(immer@1.0.0)"]["dependencies"]["immer"],
+        "1.0.0"
+    );
+    assert!(graph["packages"].get("immer@1.0.0").is_some());
+    assert!(snapshots.get("immer@1.0.0").is_some());
 }
