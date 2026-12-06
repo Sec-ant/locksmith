@@ -227,6 +227,17 @@ fn write_input(root: &Path, name: &str, contents: impl std::fmt::Display) {
     fs::write(path, contents.to_string()).unwrap();
 }
 
+fn age_file_before_staging(path: &Path) {
+    // Stage an older mtime rather than leaving the file and index with
+    // potentially indistinguishable timestamps on coarse filesystems.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+}
+
 #[track_caller]
 fn check_workspace(root: &Path, expected: i32, case: impl std::fmt::Debug) -> Output {
     let result = Command::new(CLI)

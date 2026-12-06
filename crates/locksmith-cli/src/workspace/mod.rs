@@ -78,10 +78,29 @@ pub(super) fn read_regular_file(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(text))
 }
 
+pub(super) fn read_disk_manifest(path: &Path) -> Result<Option<String>> {
+    match read_regular_file(path) {
+        Ok(Some(text)) => Ok(Some(text)),
+        Ok(None) => Err(format!("{}: expected a regular manifest file", path.display()).into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
+}
+
 pub(super) fn read_named_manifest(
     dir: &str,
-    mut read: impl FnMut(&str) -> Result<Option<String>>,
+    read: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<Option<(&'static str, Value)>> {
+    let Some((name, path, text)) = read_manifest_text(dir, read)? else {
+        return Ok(None);
+    };
+    Ok(Some((name, parse_manifest(&path, &text)?)))
+}
+
+pub(super) fn read_manifest_text(
+    dir: &str,
+    mut read: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<Option<(&'static str, String, String)>> {
     for name in MANIFEST_NAMES {
         let path = if dir == "." {
             name.to_owned()
@@ -89,7 +108,7 @@ pub(super) fn read_named_manifest(
             format!("{dir}/{name}")
         };
         let Some(text) = read(&path)? else { continue };
-        return Ok(Some((name, parse_manifest(&path, &text)?)));
+        return Ok(Some((name, path, text)));
     }
     Ok(None)
 }

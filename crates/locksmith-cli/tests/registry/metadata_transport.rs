@@ -115,8 +115,11 @@ fn registry_prefetch_reports_progress_on_a_terminal() {
         "lock",
         &json!({"lockfileVersion":"9.0", "importers":{".":{}}}),
     );
-    let mut command = Command::new("script");
-    command.current_dir(root).env("TERM", "xterm");
+    let mut command = command(root, "script");
+    command.env("TERM", "xterm");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     #[cfg(target_os = "linux")]
     command.args([
         "-q",

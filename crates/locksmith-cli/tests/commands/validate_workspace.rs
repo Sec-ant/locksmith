@@ -482,9 +482,8 @@ fn parallel_workspace_validation_reports_the_first_error_without_waiting_on_a_fi
 fn packed_workspace_commands_read_manifests_with_checkout_conversion_from_disk() {
     let repo = Repo::new();
     let root = repo.0.path();
-    // The index stat fields describe the UTF-16 worktree file, but its blob
-    // contains valid UTF-8 JSON. An OID match is not a match of checkout bytes.
-    fs::remove_file(root.join(".gitattributes")).unwrap();
+    // The Git blob contains valid UTF-8 JSON while the worktree file is UTF-16.
+    // Matching committed and staged OIDs does not make the disk JSON valid.
     let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
     for index in 0..32 {
         let id = format!("apps/{index:02}");
@@ -495,18 +494,28 @@ fn packed_workspace_commands_read_manifests_with_checkout_conversion_from_disk()
         "apps/00/.gitattributes",
         "package.json working-tree-encoding=UTF-16LE\n",
     );
-    fs::write(root.join("apps/00/package.json"), [b'{', 0, b'}', 0]).unwrap();
+    let path = "apps/00/package.json";
+    fs::write(root.join(path), [b'{', 0, b'}', 0]).unwrap();
+    age_file_before_staging(&root.join(path));
     repo.write("pnpm-lock.yaml", &lock.to_string());
     repo.commit("converted member manifest");
     repo.git(&["gc", "--quiet"]);
+    let oid = repo.git(&["rev-parse", "HEAD:apps/00/package.json"]);
     assert_eq!(repo.git(&["show", "HEAD:apps/00/package.json"]), "{}");
-    repo.git(&["update-index", "--refresh"]);
+    assert_eq!(oid, repo.git(&["rev-parse", ":apps/00/package.json"]));
+    assert_ne!(oid, repo.git(&["hash-object", "--no-filters", path]));
 
-    // Check both the nested on-disk attributes and the index fallback when
-    // the attributes file is missing from the worktree.
-    for remove_attributes in [false, true] {
-        if remove_attributes {
-            fs::remove_file(root.join("apps/00/.gitattributes")).unwrap();
+    // Neither nested checkout attributes, their absence on disk, nor their
+    // staged deletion changes the bytes that workspace commands must parse.
+    for change in ["present", "removed", "staged deletion"] {
+        match change {
+            "removed" => fs::remove_file(root.join("apps/00/.gitattributes")).unwrap(),
+            "staged deletion" => {
+                repo.git(&["rm", "--cached", "apps/00/.gitattributes"]);
+                assert_eq!(oid, repo.git(&["rev-parse", ":apps/00/package.json"]));
+                assert_ne!(oid, repo.git(&["hash-object", "--no-filters", path]));
+            }
+            _ => {}
         }
         for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
             let out = repo.cmd(CLI, &args);
@@ -518,11 +527,73 @@ fn packed_workspace_commands_read_manifests_with_checkout_conversion_from_disk()
             );
         }
     }
-    fs::write(root.join("apps/00/package.json"), "{}").unwrap();
+    fs::write(root.join(path), "{}").unwrap();
     for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
         let out = repo.cmd(CLI, &args);
         assert!(out.status.success(), "{args:?}: {}", report(&out));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_commands_observe_same_size_manifest_changes_after_clean_filter_removal() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        repo.write(&format!("{id}/package.json"), "{}");
+        lock["importers"][id] = json!({});
+    }
+    let file = "apps/web/package.json";
+    let original = fs::read_to_string(root.join(file)).unwrap();
+    let edited = original.replace("\"left\": \"1.0.0\"", "\"left\": \"2.0.0\"");
+    assert_ne!(edited, original);
+    assert_eq!(edited.len(), original.len());
+    repo.write(file, &edited);
+    age_file_before_staging(&root.join(file));
+    repo.git(&[
+        "config",
+        "filter.manifest.clean",
+        "sed 's/2\\.0\\.0/1.0.0/g'",
+    ]);
+    repo.write("apps/web/.gitattributes", "package.json filter=manifest\n");
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("filtered member");
+    repo.git(&["gc", "--quiet"]);
+    assert_eq!(repo.git(&["show", "HEAD:apps/web/package.json"]), original);
+    repo.git(&["rm", "apps/web/.gitattributes"]);
+    repo.git(&["config", "--remove-section", "filter.manifest"]);
+    let oid = repo.git(&["rev-parse", "HEAD:apps/web/package.json"]);
+    assert_eq!(oid, repo.git(&["rev-parse", ":apps/web/package.json"]));
+    assert_ne!(oid, repo.git(&["hash-object", "--no-filters", file]));
+
+    let validated = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert_eq!(validated.status.code(), Some(1), "{}", report(&validated));
+    assert!(report(&validated).contains("apps/web") && report(&validated).contains("left"));
+    let converged = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(!converged.status.success(), "{}", report(&converged));
+    assert!(report(&converged).contains("apps/web") && report(&converged).contains("left"));
+    assert!(converged.stdout.is_empty());
+
+    // Once the installed lock matches the actual workspace declaration,
+    // convergence must adopt the new pin, not the filtered baseline.
+    lock["importers"]["apps/web"]["dependencies"]["left"] =
+        json!({"specifier":"2.0.0","version":"2.0.0"});
+    for section in ["packages", "snapshots"] {
+        let old = lock[section]
+            .as_object_mut()
+            .unwrap()
+            .remove("left@1.0.0")
+            .unwrap();
+        lock[section]["left@2.0.0"] = old;
+    }
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    let validated = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(validated.status.success(), "{}", report(&validated));
+    let converged = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(converged.status.success(), "{}", report(&converged));
+    assert_eq!(graph(&converged.stdout)["importers"], lock["importers"]);
 }
 
 #[test]
@@ -615,108 +686,6 @@ fn packed_nested_workspace_validates_aliases_and_manifest_drift() {
     assert!(report(&out).contains("apps/31/package.json"));
 }
 
-#[test]
-fn workspace_commands_can_read_disk_manifests_when_git_attribute_queries_fail() {
-    let repo = Repo::new();
-    let root = repo.0.path();
-    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
-    for index in 0..32 {
-        let id = format!("apps/{index:02}");
-        repo.write(&format!("{id}/package.json"), "{}");
-        lock["importers"][id] = json!({});
-    }
-    repo.write("pnpm-lock.yaml", &lock.to_string());
-    repo.commit("workspace members");
-    repo.git(&["gc", "--quiet"]);
-    // Git warns about negative patterns in attributes files.
-    repo.write("apps/00/.gitattributes", "!package.json text\n");
-    for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
-        let out = repo.cmd(CLI, &args);
-        assert!(out.status.success(), "{args:?}: {}", report(&out));
-        if args[0] == "converge" {
-            assert_eq!(graph(&out.stdout)["importers"], lock["importers"]);
-        }
-    }
-    // On Git versions supporting it, this invalid attribute source makes
-    // the query itself fail rather than warn. Disk validation still works.
-    let out = Command::new(CLI)
-        .current_dir(root)
-        .args(["validate", "--workspace"])
-        .env("GIT_ATTR_SOURCE", "not-a-revision")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", report(&out));
-}
-
-#[cfg(unix)]
-#[test]
-fn malformed_git_attribute_protocol_never_authorizes_index_manifest_reuse() {
-    use std::os::unix::fs::PermissionsExt;
-    let repo = Repo::new();
-    let root = repo.0.path();
-    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
-    for index in 0..32 {
-        let id = format!("apps/{index:02}");
-        repo.write(&format!("{id}/package.json"), "{}");
-        lock["importers"][id] = json!({});
-    }
-    repo.write(
-        "apps/00/.gitattributes",
-        "package.json working-tree-encoding=UTF-16LE\n",
-    );
-    fs::write(root.join("apps/00/package.json"), [b'{', 0, b'}', 0]).unwrap();
-    repo.write("pnpm-lock.yaml", &lock.to_string());
-    repo.commit("converted manifest");
-    repo.git(&["gc", "--quiet"]);
-    let bin = tempfile::tempdir().unwrap();
-    let git = bin.path().join("git");
-    let original_path = std::env::var_os("PATH").unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&original_path)),
-    )
-    .unwrap();
-    // A Git wrapper that delegates all operations except the external
-    // check-attr protocol lets us exercise malformed responses deterministically.
-    fs::write(
-        &git,
-        r#"#!/bin/sh
-if [ "$1" = check-attr ]; then
-    cat >/dev/null
-    printf '%b' "$ATTRIBUTE_RESPONSE"
-    exit 0
-fi
-PATH="$ORIGINAL_GIT_PATH" exec git "$@"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    for response in [
-        "unterminated attribute response",
-        // A valid unrelated attribute followed by a truncated conversion
-        // attribute must not authorize reading the index blob.
-        "apps/00/package.json\\000merge\\000ours\\000apps/00/package.json\\000working-tree-encoding\\000",
-    ] {
-        for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
-            let out = Command::new(CLI)
-                .current_dir(root)
-                .args(args)
-                .env("PATH", &path)
-                .env("ORIGINAL_GIT_PATH", &original_path)
-                .env("ATTRIBUTE_RESPONSE", response)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap();
-            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", report(&out));
-            assert!(
-                report(&out).contains("apps/00/package.json"),
-                "{}",
-                report(&out)
-            );
-        }
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn workspace_validation_reports_unreadable_members_in_large_workspaces() {
@@ -756,6 +725,55 @@ fn workspace_validation_reports_unreadable_members_in_large_workspaces() {
             "{}",
             report(&out)
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn packed_workspace_commands_reject_unreadable_tracked_manifest_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        repo.write(&format!("{id}/package.json"), "{}");
+        lock["importers"][id] = json!({});
+    }
+    let manifest = "apps/00/package.json";
+    age_file_before_staging(&root.join(manifest));
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("workspace members");
+    repo.git(&["gc", "--quiet"]);
+    let oid = repo.git(&["rev-parse", "HEAD:apps/00/package.json"]);
+    assert_eq!(oid, repo.git(&["rev-parse", ":apps/00/package.json"]));
+    assert_eq!(oid, repo.git(&["hash-object", "--no-filters", manifest]));
+
+    let file = root.join(manifest);
+    let original = fs::metadata(&file).unwrap().permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(fs::metadata(&file).unwrap().is_file());
+    let unreadable = fs::read(&file).is_err();
+    let results = [["validate", "--workspace"], ["converge", "HEAD"]]
+        .map(|args| (args, repo.cmd(CLI, &args)));
+    fs::set_permissions(&file, original).unwrap();
+    for (args, result) in results {
+        if unreadable {
+            assert_eq!(
+                result.status.code(),
+                Some(2),
+                "{args:?}: {}",
+                report(&result)
+            );
+            assert!(
+                report(&result).contains(manifest),
+                "{args:?}: {}",
+                report(&result)
+            );
+        } else {
+            // A privileged process may still be able to open mode-000 files.
+            assert!(result.status.success(), "{args:?}: {}", report(&result));
+        }
     }
 }
 

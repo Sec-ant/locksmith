@@ -457,54 +457,6 @@ fn command_with_input(mut command: Command, input: &[u8]) -> Result<Output> {
     })
 }
 
-/// Identify manifests whose effective Git attributes can change checkout bytes.
-/// Git handles the worktree/index attribute sources, including nested,
-/// system, user and repository attributes.
-pub(crate) fn checkout_conversion_paths(
-    root: &std::path::Path,
-    paths: impl Iterator<Item = String>,
-) -> Result<BTreeSet<String>> {
-    let mut input = Vec::new();
-    for path in paths {
-        input.extend_from_slice(path.as_bytes());
-        input.push(0);
-    }
-    if input.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["check-attr", "-z", "--all", "--stdin"]);
-    let result = command_with_input(command, &input)?;
-    if !result.status.success() {
-        return Err(failure(&result).into());
-    }
-    // Git can report unreadable attributes as a warning and still exit 0.
-    if !result.stderr.is_empty() {
-        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
-    }
-    let mut converted = BTreeSet::new();
-    if let Some(bytes) = result.stdout.strip_suffix(b"\0") {
-        let mut fields = bytes.split(|&b| b == 0);
-        while let Some(path) = fields.next() {
-            let attr = fields.next().ok_or("invalid git check-attr output")?;
-            let _value = fields.next().ok_or("invalid git check-attr output")?;
-            if matches!(
-                attr,
-                b"text" | b"crlf" | b"eol" | b"ident" | b"filter" | b"working-tree-encoding"
-            ) {
-                // Conservatively use disk for any explicit conversion
-                // attribute, including an unset attribute.
-                converted.insert(std::str::from_utf8(path)?.to_owned());
-            }
-        }
-    } else if !result.stdout.is_empty() {
-        return Err("invalid git check-attr output".into());
-    }
-    Ok(converted)
-}
-
 /// Reuse the content stream and start a metadata stream only for size-limited reads.
 pub struct Blobs {
     pub conflicts: BTreeSet<Vec<u8>>,

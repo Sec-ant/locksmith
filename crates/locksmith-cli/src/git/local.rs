@@ -1,13 +1,7 @@
 //! Pure-Rust Git backend powered by `gix` (Gitoxide).
 //! Supports loose objects, mmap packfiles (v1/v2, multi-pack-index, deltas),
 //! SHA-1 & SHA-256, worktrees, packed-refs, reftables, and v2/v3/v4/split index.
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use super::ObjectKind;
 
@@ -16,10 +10,7 @@ pub(crate) struct LocalRepo {
     repo: Arc<gix::ThreadSafeRepository>,
     pub(crate) hash_kind: gix::hash::Kind,
     pub(crate) prefix: String,
-    pub(crate) canonical_workdir: Option<PathBuf>,
-    pub(crate) has_packs: bool,
     pub(crate) has_promisor: bool,
-    pub(crate) has_conversion_config: bool,
 }
 
 pub(crate) struct LocalReader {
@@ -31,53 +22,9 @@ pub(crate) enum LooseObject {
     TooLarge,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct IndexEntry {
-    pub(crate) ctime_sec: u32,
-    pub(crate) ctime_nsec: u32,
-    pub(crate) mtime_sec: u32,
-    pub(crate) mtime_nsec: u32,
-    pub(crate) size: u32,
-    pub(crate) ino: u32,
-    oid_hex: String,
-}
-
-impl IndexEntry {
-    #[cfg(unix)]
-    pub(crate) fn matches_stat(&self, meta: &fs::Metadata, index_mtime: SystemTime) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        meta.is_file()
-            && meta.modified().ok().is_some_and(|m| m < index_mtime)
-            && (meta.ctime() as u32) == self.ctime_sec
-            && (meta.ctime_nsec() as u32) == self.ctime_nsec
-            && (meta.mtime() as u32) == self.mtime_sec
-            && (meta.mtime_nsec() as u32) == self.mtime_nsec
-            && meta.len() == u64::from(self.size)
-            && (meta.ino() as u32) == self.ino
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn matches_stat(&self, _meta: &fs::Metadata, _index_mtime: SystemTime) -> bool {
-        false
-    }
-
-    pub(crate) fn oid_hex(&self) -> String {
-        self.oid_hex.clone()
-    }
-}
-
-pub(crate) struct GitIndex {
-    pub(crate) mtime: SystemTime,
-    pub(crate) entries: HashMap<String, IndexEntry>,
-}
-
 impl LocalRepo {
     pub(crate) fn discover() -> Option<Self> {
-        Self::discover_at(Path::new("."))
-    }
-
-    pub(crate) fn discover_at(path: &Path) -> Option<Self> {
-        let repo = gix::discover_with_environment_overrides(path).ok()?;
+        let repo = gix::discover_with_environment_overrides(Path::new(".")).ok()?;
         let rel = repo.prefix().ok()??;
         let mut parts = Vec::new();
         for comp in rel.components() {
@@ -92,16 +39,7 @@ impl LocalRepo {
     }
 
     pub(super) fn from_repo(repo: gix::Repository, prefix: String) -> Option<Self> {
-        let canonical_workdir = repo.workdir()?.canonicalize().ok();
-        let has_packs = fs::read_dir(repo.common_dir().join("objects/pack"))
-            .ok()
-            .is_some_and(|mut entries| {
-                entries.any(|entry| {
-                    entry
-                        .ok()
-                        .is_some_and(|e| e.path().extension().is_some_and(|ext| ext == "pack"))
-                })
-            });
+        repo.workdir()?;
 
         let cfg = repo.config_snapshot();
         let has_promisor = cfg.boolean("extensions.partialclone").unwrap_or(false)
@@ -112,20 +50,12 @@ impl LocalRepo {
                         .is_some_and(|v| v.as_slice().eq_ignore_ascii_case(b"true"))
                 })
             });
-        // Attributes are checked separately for each manifest. These settings
-        // can affect text conversion even without a path-specific attribute.
-        let has_conversion_config =
-            cfg.string("core.autocrlf").is_some() || cfg.string("core.eol").is_some();
-
         let hash_kind = repo.object_hash();
         Some(Self {
             repo: Arc::new(repo.into_sync()),
             hash_kind,
             prefix,
-            canonical_workdir,
-            has_packs,
             has_promisor,
-            has_conversion_config,
         })
     }
 
@@ -149,21 +79,19 @@ impl LocalRepo {
         )
     }
 
-    pub(crate) fn read_index(&self) -> Option<GitIndex> {
+    pub(crate) fn has_object_replacements(&self) -> bool {
+        let repo = self.repo.to_thread_local();
+        !repo.objects.ignore_replacements
+            && repo.objects.store_ref().replacements().next().is_some()
+    }
+
+    /// Ordinary tracked regular-file paths used to accelerate member discovery.
+    /// Their presence in the index says nothing about the worktree bytes.
+    pub(crate) fn simple_index_paths(&self) -> Option<HashSet<String>> {
         use gix::index::entry::{Flags, Mode};
         let repo = self.repo.to_thread_local();
-        // Replacement refs change the object read for an indexed OID without
-        // changing the corresponding worktree bytes or stat information.
-        if !repo.objects.ignore_replacements
-            && repo.objects.store_ref().replacements().next().is_some()
-        {
-            return None;
-        }
-        // Capture the timestamp first, so a concurrent index replacement
-        // cannot pair stale entries with a newer timestamp.
-        let mtime = fs::metadata(repo.index_path()).ok()?.modified().ok()?;
         let index = repo.open_index().ok()?;
-        let mut entries = HashMap::with_capacity(index.entries().len());
+        let mut paths = HashSet::with_capacity(index.entries().len());
         for entry in index.entries() {
             if entry.stage_raw() != 0
                 || entry
@@ -174,20 +102,9 @@ impl LocalRepo {
                 return None;
             }
             let path = std::str::from_utf8(entry.path(&index)).ok()?.to_owned();
-            entries.insert(
-                path,
-                IndexEntry {
-                    ctime_sec: entry.stat.ctime.secs,
-                    ctime_nsec: entry.stat.ctime.nsecs,
-                    mtime_sec: entry.stat.mtime.secs,
-                    mtime_nsec: entry.stat.mtime.nsecs,
-                    size: entry.stat.size,
-                    ino: entry.stat.ino,
-                    oid_hex: entry.id.to_string(),
-                },
-            );
+            paths.insert(path);
         }
-        Some(GitIndex { mtime, entries })
+        Some(paths)
     }
 }
 

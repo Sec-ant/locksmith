@@ -1,7 +1,29 @@
 use super::*;
 
 #[test]
-fn convergence_observes_staged_manifest_changes_and_deleted_tracked_members() {
+fn convergence_observes_staged_manifest_changes() {
+    let repo = Repo::new();
+    let member = "apps/web/package.json";
+    let original = repo.git(&["rev-parse", &format!("HEAD:{member}")]);
+    repo.side("ours");
+    age_file_before_staging(&repo.0.path().join(member));
+    repo.git(&["add", member]);
+    let staged_oid = repo.git(&["rev-parse", &format!(":{member}")]);
+    assert_ne!(staged_oid, original);
+    assert_eq!(
+        staged_oid,
+        repo.git(&["hash-object", "--no-filters", member])
+    );
+    let staged = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(staged.status.success(), "{}", report(&staged));
+    assert_eq!(
+        graph(&staged.stdout)["importers"]["apps/web"]["dependencies"]["left"]["version"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn convergence_observes_deleted_tracked_members() {
     let repo = Repo::new();
     repo.write("apps/extra/package.json", "{}");
     let path = repo.0.path().join("pnpm-lock.yaml");
@@ -10,27 +32,19 @@ fn convergence_observes_staged_manifest_changes_and_deleted_tracked_members() {
     repo.write("pnpm-lock.yaml", &lock.to_string());
     repo.commit("baseline with two members");
 
-    // A clean index entry may identify a different blob than the baseline.
-    repo.side("ours");
-    repo.git(&["add", "apps/web/package.json"]);
-    let staged = repo.cmd(CLI, &["converge", "HEAD"]);
-    assert!(staged.status.success(), "{}", report(&staged));
-    assert_eq!(
-        graph(&staged.stdout)["importers"]["apps/web"]["dependencies"]["left"]["version"],
-        "2.0.0"
-    );
-
     // Git still lists the deleted tracked manifest although it no longer
     // defines a workspace importer in the installed candidate.
     fs::remove_file(repo.0.path().join("apps/extra/package.json")).unwrap();
+    lock["importers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("apps/extra");
+    repo.write("pnpm-lock.yaml", &lock.to_string());
     let removed = repo.cmd(CLI, &["converge", "HEAD"]);
     assert!(removed.status.success(), "{}", report(&removed));
     let importers = graph(&removed.stdout)["importers"].clone();
     assert!(importers.get("apps/extra").is_none());
-    assert_eq!(
-        importers["apps/web"]["dependencies"]["left"]["version"],
-        "2.0.0"
-    );
+    assert_eq!(importers, lock["importers"]);
 }
 
 #[test]

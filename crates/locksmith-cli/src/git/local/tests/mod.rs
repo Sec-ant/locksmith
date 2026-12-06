@@ -1,5 +1,5 @@
 use super::*;
-use std::process::Command;
+use std::{fs, process::Command};
 
 #[test]
 fn raw_git_object_decoders_reject_incomplete_objects() {
@@ -68,8 +68,8 @@ fn gix_backend_reads_loose_and_packed_commits_trees_blobs_and_index() {
             reader.read_object(blob_oid, 4),
             Some(LooseObject::TooLarge)
         ));
-        let index = local.read_index().expect("read index");
-        assert!(index.entries.contains_key("package.json"));
+        let paths = local.simple_index_paths().expect("read index");
+        assert!(paths.contains("package.json"));
     };
 
     check_repo(dir.path());

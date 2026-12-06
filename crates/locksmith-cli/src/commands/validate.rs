@@ -97,15 +97,7 @@ fn check(
             Err(e) => Err(format!("{}: {e}", path.display()).into()),
         }
     };
-    let read_manifest = |relative: &str| {
-        let path = root.join(relative);
-        match workspace::read_regular_file(&path) {
-            Ok(Some(text)) => Ok(Some(text)),
-            Ok(None) => Err(format!("{}: expected a regular manifest file", path.display()).into()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display()).into()),
-        }
-    };
+    let read_manifest = |relative: &str| workspace::read_disk_manifest(&root.join(relative));
     let canonical_root = root.canonicalize()?;
     let max_depth = workspace::parent_depth(&canonical_root, workspace_root)?;
     let manifest = workspace::read_manifest(".", read_manifest)?;
@@ -157,79 +149,14 @@ fn check(
     #[cfg(feature = "bench-profile")]
     let manifests_span = locksmith::profile::span("validate_manifest_reads");
     let boundary = workspace_root.unwrap_or(&canonical_root);
-    // For packed Git worktrees without text filters, verify unmodified regular
-    // `package.json` files via `.git/index` stat checks and read their blobs
-    // from mmap'd packfiles instead of opening thousands of worktree files.
-    let git_fast = (directories.len() >= 32)
-        .then(|| crate::git::local::LocalRepo::discover_at(&canonical_root))
-        .flatten()
-        .filter(|repo| {
-            repo.has_packs
-                && !repo.has_conversion_config
-                && !repo.has_promisor
-                && repo.canonical_workdir.as_deref().is_some_and(|wd| {
-                    let expected = if repo.prefix.is_empty() {
-                        wd.to_path_buf()
-                    } else {
-                        wd.join(repo.prefix.trim_end_matches('/'))
-                    };
-                    expected == canonical_root
-                })
-        })
-        .and_then(|repo| {
-            let index = repo.read_index()?;
-            let converted = crate::git::checkout_conversion_paths(
-                &canonical_root,
-                directories.iter().filter_map(|(id, dir)| {
-                    if dir.strip_prefix(&canonical_root).ok()?.to_str()? == id.as_str() {
-                        Some(format!("{id}/package.json"))
-                    } else {
-                        None
-                    }
-                }),
-            )
-            .ok()?;
-            Some((repo, index, converted))
-        });
     let mut manifests = BTreeMap::new();
     let mut external_members = BTreeSet::new();
     for part in crate::status::parallel_chunks(&directories, 32, 16, 16, |slice| {
         let mut local_manifests = BTreeMap::new();
         let mut local_external = BTreeSet::new();
-        let reader = git_fast.as_ref().map(|(repo, _, _)| repo.reader());
         for (id, directory) in slice {
-            let fast_manifest = git_fast.as_ref().and_then(|(repo, index, converted)| {
-                if directory.strip_prefix(&canonical_root).ok()?.to_str()? != id.as_str() {
-                    return None;
-                }
-                let path = format!("{id}/package.json");
-                if converted.contains(&path) {
-                    return None;
-                }
-                let index_key = if repo.prefix.is_empty() {
-                    path.clone()
-                } else {
-                    format!("{}{path}", repo.prefix)
-                };
-                let entry = index.entries.get(&index_key)?;
-                let meta = fs::symlink_metadata(directory.join("package.json")).ok()?;
-                if !entry.matches_stat(&meta, index.mtime) {
-                    return None;
-                }
-                let crate::git::local::LooseObject::Found(crate::git::ObjectKind::Blob, bytes) =
-                    reader.as_ref()?.read_object(&entry.oid_hex(), usize::MAX)?
-                else {
-                    // patchcov: coverage ignore reason="A valid regular-file Git index entry names a blob, active replacement refs are excluded and this read has no size limit; this guards against index corruption"
-                    return None;
-                    // patchcov: coverage end
-                };
-                let text = String::from_utf8(bytes).ok()?;
-                workspace::parse_manifest(&format!("{id}/package.json"), &text).ok()
-            });
-            let manifest = match fast_manifest {
-                Some(manifest) => Some(manifest),
-                None => workspace::read_manifest(id, read_manifest).map_err(|e| e.to_string())?,
-            };
+            let manifest =
+                workspace::read_manifest(id, read_manifest).map_err(|e| e.to_string())?;
             if let Some(manifest) = manifest {
                 // A parent glob can discover ordinary members through a linked ancestor.
                 // pnpm treats a directory link at the member itself as an external project.
