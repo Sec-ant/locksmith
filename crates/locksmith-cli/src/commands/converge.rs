@@ -270,6 +270,50 @@ fn try_fast_worktree_directories(
     Some(candidates.into_keys().collect())
 }
 
+fn read_worktree_manifests(
+    dirs: &[String],
+    committed: Option<(
+        gix::hash::Kind,
+        &BTreeMap<String, Value>,
+        &workspace::ManifestHashes,
+    )>,
+    after: &mut BTreeMap<String, Value>,
+) -> Result<()> {
+    #[cfg(feature = "bench-profile")]
+    let _span = locksmith::profile::span("worktree_manifests");
+    for part in crate::status::parallel_chunks(dirs, 32, 16, 16, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        for id in slice {
+            let Some((name, path, text)) = workspace::read_manifest_text(id, working_manifest_file)
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            // Reuse a parse only when both sides selected the same manifest
+            // format and the actual bytes read on each side have the same hash.
+            let reused = committed.and_then(|(kind, before, hashes)| {
+                let (committed_name, expected) = hashes.get(id)?;
+                (committed_name == name
+                    && gix::objs::compute_hash(kind, gix::objs::Kind::Blob, text.as_bytes())
+                        .is_ok_and(|actual| actual == *expected))
+                .then(|| &before[id])
+            });
+            let manifest = if let Some(manifest) = reused {
+                manifest.clone()
+            } else {
+                workspace::parse_manifest(&path, &text).map_err(|error| error.to_string())?
+            };
+            out.push((id.clone(), manifest));
+        }
+        Ok::<_, String>(out)
+    }) {
+        for (id, manifest) in part? {
+            after.insert(id, manifest);
+        }
+    }
+    Ok(())
+}
+
 fn workspace_manifests(
     project: &Project,
     working: &Project,
@@ -292,68 +336,43 @@ fn workspace_manifests(
         ]);
     }
     let local_repo = blobs.local_repo().cloned();
-    let hash_kind = local_repo
-        .as_ref()
-        .filter(|repo| !repo.has_object_replacements())
-        .map(|repo| repo.hash_kind);
+    let hash_kind = local_repo.as_ref().map(|repo| repo.hash_kind);
     let (before_res, dirs_res) = std::thread::scope(|scope| {
         let before = scope.spawn(move || {
-            workspace::manifests_with_depth_and_oids(project, &mut blobs, tree, prefix, max_depth)
-                .map_err(|error| error.to_string())
+            workspace::manifests_with_depth_and_hashes(
+                project, &mut blobs, tree, prefix, max_depth, hash_kind,
+            )
+            .map_err(|error| error.to_string())
         });
-        let directories = (|| -> Result<Vec<String>> {
-            if let Some(repo) = local_repo.as_ref()
+        let directories = (|| -> Result<Option<Vec<String>>> {
+            let dirs = if let Some(repo) = local_repo.as_ref()
                 && let Some(dirs) = try_fast_worktree_directories(working, repo, prefix, max_depth)
             {
-                return Ok(dirs);
-            }
-            Ok(
+                dirs
+            } else {
                 Members::new_with_depth(working, max_depth, Path::new(prefix))?
                     .working_directories(prefix)?
                     .into_iter()
-                    .collect(),
-            )
+                    .collect()
+            };
+            if hash_kind.is_none() {
+                // No reusable committed hashes: keep reading and parsing
+                // the worktree concurrently with the committed manifests.
+                read_worktree_manifests(&dirs, None, &mut after)?;
+                Ok(None)
+            } else {
+                Ok(Some(dirs))
+            }
         })();
         (
             before.join().expect("committed manifest reader panicked"),
             directories,
         )
     });
-    let (before, committed_oids) = before_res?;
-    #[cfg(feature = "bench-profile")]
-    let _span = locksmith::profile::span("worktree_manifests");
-    for part in crate::status::parallel_chunks(&dirs_res?, 32, 16, 16, |slice| {
-        let mut out = Vec::with_capacity(slice.len());
-        for id in slice {
-            let Some((name, path, text)) = workspace::read_manifest_text(id, working_manifest_file)
-                .map_err(|error| error.to_string())?
-            else {
-                continue;
-            };
-            // Only the bytes actually read from the worktree can attest to
-            // its object identity. Index stat fields and current Git
-            // attributes cannot prove equivalence to the committed blob.
-            let same = hash_kind.zip(committed_oids.get(id)).is_some_and(
-                |(kind, (committed_name, oid))| {
-                    committed_name == name
-                        && gix::ObjectId::from_hex(oid.as_bytes()).is_ok_and(|expected| {
-                            gix::objs::compute_hash(kind, gix::objs::Kind::Blob, text.as_bytes())
-                                .is_ok_and(|actual| actual == expected)
-                        })
-                },
-            );
-            let manifest = if same {
-                before[id].clone()
-            } else {
-                workspace::parse_manifest(&path, &text).map_err(|error| error.to_string())?
-            };
-            out.push((id.clone(), manifest));
-        }
-        Ok::<_, String>(out)
-    }) {
-        for (id, manifest) in part? {
-            after.insert(id, manifest);
-        }
+    let (before, committed_hashes) = before_res?;
+    if let Some(dirs) = dirs_res? {
+        let reuse = hash_kind.map(|kind| (kind, &before, &committed_hashes));
+        read_worktree_manifests(&dirs, reuse, &mut after)?;
     }
     Ok([before, after])
 }

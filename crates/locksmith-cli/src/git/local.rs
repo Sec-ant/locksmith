@@ -79,12 +79,6 @@ impl LocalRepo {
         )
     }
 
-    pub(crate) fn has_object_replacements(&self) -> bool {
-        let repo = self.repo.to_thread_local();
-        !repo.objects.ignore_replacements
-            && repo.objects.store_ref().replacements().next().is_some()
-    }
-
     /// Ordinary tracked regular-file paths used to accelerate member discovery.
     /// Their presence in the index says nothing about the worktree bytes.
     pub(crate) fn simple_index_paths(&self) -> Option<HashSet<String>> {

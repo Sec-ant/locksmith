@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{git::Blobs, status::Result};
 
 pub(crate) use discovery::{
-    Members, manifests, manifests_with_depth, manifests_with_depth_and_oids,
+    ManifestHashes, Members, manifests, manifests_with_depth, manifests_with_depth_and_hashes,
 };
 
 pub const MANIFEST_NAMES: [&str; 3] = ["package.json", "package.json5", "package.yaml"];

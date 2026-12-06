@@ -32,17 +32,19 @@ pub fn manifests_with_depth(
     prefix: &str,
     max_parent_depth: usize,
 ) -> Result<BTreeMap<String, Value>> {
-    Ok(manifests_with_depth_and_oids(project, blobs, tree, prefix, max_parent_depth)?.0)
+    Ok(manifests_with_depth_and_hashes(project, blobs, tree, prefix, max_parent_depth, None)?.0)
 }
 
-#[allow(clippy::type_complexity)]
-pub fn manifests_with_depth_and_oids(
+pub(crate) type ManifestHashes = BTreeMap<String, (String, gix::ObjectId)>;
+
+pub fn manifests_with_depth_and_hashes(
     project: &Project,
     blobs: &mut Blobs,
     tree: &str,
     prefix: &str,
     max_parent_depth: usize,
-) -> Result<(BTreeMap<String, Value>, BTreeMap<String, (String, String)>)> {
+    hash_kind: Option<gix::hash::Kind>,
+) -> Result<(BTreeMap<String, Value>, ManifestHashes)> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("committed_manifests");
     let mut manifests = if project.has_root_manifest {
@@ -50,11 +52,11 @@ pub fn manifests_with_depth_and_oids(
     } else {
         BTreeMap::new()
     };
-    let mut manifest_oids = BTreeMap::new();
+    let mut manifest_hashes = BTreeMap::new();
     if project.workspace {
         let members = Members::new_with_depth(project, max_parent_depth, Path::new(prefix))?;
         if members.include.is_empty() {
-            return Ok((manifests, manifest_oids));
+            return Ok((manifests, manifest_hashes));
         }
         let mut paths = BTreeMap::new();
         for (parent_prefix, descend) in &members.descend {
@@ -112,24 +114,39 @@ pub fn manifests_with_depth_and_oids(
             for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
                 slice
                     .iter()
-                    .map(|((id, blob_path, name, oid), text)| {
+                    .map(|((id, blob_path, name, _), text)| {
                         let text = text
                             .as_deref()
                             .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
                         let manifest =
                             parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
-                        Ok::<_, String>((id.clone(), name.clone(), oid.clone(), manifest))
+                        // The object database's requested OID may differ from
+                        // the identity of the bytes actually returned (e.g.
+                        // replacement refs). Hash the source we parsed instead.
+                        let identity = hash_kind
+                            .and_then(|kind| {
+                                gix::objs::compute_hash(
+                                    kind,
+                                    gix::objs::Kind::Blob,
+                                    text.as_bytes(),
+                                )
+                                .ok()
+                            })
+                            .map(|hash| (name.clone(), hash));
+                        Ok::<_, String>((id.clone(), identity, manifest))
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()
             }) {
-                for (id, name, oid, manifest) in part? {
-                    manifest_oids.insert(id.clone(), (name, oid));
+                for (id, identity, manifest) in part? {
+                    if let Some(identity) = identity {
+                        manifest_hashes.insert(id.clone(), identity);
+                    }
                     manifests.insert(id, manifest);
                 }
             }
         }
     }
-    Ok((manifests, manifest_oids))
+    Ok((manifests, manifest_hashes))
 }
 
 const GLOB_OPTIONS: MatchOptions = MatchOptions {
