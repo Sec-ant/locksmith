@@ -87,27 +87,23 @@ impl Batch {
             .next()
             .filter(|id| oid(id))
             .ok_or_else(|| format!("expected a Git object at {object}"))?;
-        let kind = fields.next().ok_or("missing git object type")?;
+        let blob = fields.next().ok_or("missing git object type")? == "blob";
         let length = fields
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or("missing git object length")?;
         self.poisoned = false;
-        let (id_len, blob) = (id.len(), kind == "blob");
+        let id_len = id.len();
         header.truncate(id_len);
         Ok(Some((header, blob, length)))
     }
 }
+
 impl Drop for Batch {
     fn drop(&mut self) {
         drop(self.input.take());
         drop(self.output.take());
-        if self.poisoned {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            return;
-        }
-        if self.child.wait().is_err() {
+        if self.poisoned || self.child.wait().is_err() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

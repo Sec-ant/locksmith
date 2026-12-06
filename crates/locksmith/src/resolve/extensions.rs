@@ -216,7 +216,7 @@ pub(crate) fn plan(
     }
     if !needed.is_empty() {
         let donor = installed.expect("missing targets came from the installed lock");
-        let closure = graph::closure_from_edges(donor, &serde_json::json!({}), &needed)?;
+        let closure = graph::closure_from_edges(donor, &serde_json::json!({}), None, &needed)?;
         for (section, keys) in [
             ("packages", closure.packages),
             ("snapshots", closure.snapshots),

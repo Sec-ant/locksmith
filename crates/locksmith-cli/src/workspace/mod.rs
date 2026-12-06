@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use crate::{git::Blobs, status::Result};
 
-pub(crate) use discovery::{Members, manifests, manifests_with_depth};
+pub(crate) use discovery::{
+    Members, manifests, manifests_with_depth, manifests_with_depth_and_oids,
+};
 
 pub const MANIFEST_NAMES: [&str; 3] = ["package.json", "package.json5", "package.yaml"];
 
@@ -67,10 +69,11 @@ pub(super) fn read_regular_file(path: &Path) -> io::Result<Option<String>> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Ok(None);
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity(meta.len().min(1024 * 1024) as usize);
     file.read_to_string(&mut text)?;
     Ok(Some(text))
 }

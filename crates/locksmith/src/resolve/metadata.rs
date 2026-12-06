@@ -361,18 +361,8 @@ pub(super) fn retain_used_catalogs(output: &mut Value) {
     for (_, importer) in graph::section(output, "importers").into_iter().flatten() {
         for group in schema::DEPENDENCY_GROUPS {
             for (name, dep) in graph::section(importer, group).into_iter().flatten() {
-                if let Some(catalog) = dep["specifier"]
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("catalog:"))
-                {
-                    used.insert((
-                        if catalog.is_empty() {
-                            "default"
-                        } else {
-                            catalog
-                        },
-                        name.as_str(),
-                    ));
+                if let Some(catalog) = dep["specifier"].as_str().and_then(schema::catalog_name) {
+                    used.insert((catalog, name.as_str()));
                 }
             }
         }

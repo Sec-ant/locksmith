@@ -169,7 +169,12 @@ pub fn resolve(
                             client.prefetch(std::iter::once(request.name()).chain(remaining), ui);
                             prefetched = true;
                         }
-                        ui.progress(format!("Fetching registry metadata: {}...", request.name()));
+                        if !client.packages.contains_key(request.name()) {
+                            ui.progress(format!(
+                                "Fetching registry metadata: {}...",
+                                request.name()
+                            ));
+                        }
                         client.satisfy(request, &mut data, direct, ui, hooks, &mut effective)
                     })();
                     if let Err(reason) = fetched {
@@ -431,7 +436,7 @@ impl Registry {
         let client = &*self;
         let next = AtomicUsize::new(0);
         let fetched = thread::scope(|scope| {
-            let workers: Vec<_> = (0..requests.len().min(4))
+            let workers: Vec<_> = (0..requests.len().min(8))
                 .map(|_| {
                     scope.spawn(|| {
                         let mut fetched = Vec::new();
@@ -444,9 +449,11 @@ impl Registry {
                                         agent = Agent::new_with_config(config.clone());
                                     }
                                     route.clone_from(&base);
-                                    ui.verbose(format!(
-                                        "fetching registry metadata for {name} from {base}"
-                                    ));
+                                    if ui.verbose && !ui.quiet {
+                                        ui.verbose(format!(
+                                            "fetching registry metadata for {name} from {base}"
+                                        ));
+                                    }
                                     client
                                         .fetch_package_once(&agent, name, &base)
                                         .map(|packument| (base, packument))
@@ -454,9 +461,11 @@ impl Registry {
                                 Err(err) => Err(FetchError::Permanent(err.to_string())),
                             };
                             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                            ui.progress(format!(
-                                "Fetching registry metadata ({finished}/{total}): {name}"
-                            ));
+                            if ui.stderr_supports_progress && !ui.quiet {
+                                ui.progress(format!(
+                                    "Fetching registry metadata ({finished}/{total}): {name}"
+                                ));
+                            }
                             // Never poison the cache on transient 429/5xx/timeout errors;
                             // let the serial path retry with backoff.
                             match outcome {

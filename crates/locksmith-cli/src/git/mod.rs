@@ -10,6 +10,7 @@ use std::{
 use crate::status::Result;
 
 mod cat_file;
+pub(crate) mod local;
 mod tree;
 use cat_file::Batch;
 use tree::TreeEntry;
@@ -19,33 +20,36 @@ pub fn output(args: &[&str]) -> Result<String> {
     checked(Command::new("git").args(args))
 }
 
+fn optional_output(args: &[&str]) -> Result<Option<Vec<u8>>> {
+    let output = Command::new("git").args(args).output()?;
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
+        Some(1) => Ok(None),
+        _ => Err(failure(&output).into()),
+    }
+}
+
 /// Repository hooks may read any tracked file. Compare their inputs from the
 /// repository root even when the lockfile belongs to a nested workspace.
 pub fn same_non_lock_files(left: &str, right: &str, lock_path: &str) -> Result<bool> {
     let exclude = format!(":(top,exclude,literal){lock_path}");
-    let diff = Command::new("git")
-        .args([
-            "diff-tree",
-            "-r",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-renames",
-            "--ignore-submodules=none",
-            left,
-            right,
-            "--",
-            ":(top)",
-            &exclude,
-        ])
-        .output()?;
-    match diff.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(failure(&diff).into()),
-    }
+    Ok(optional_output(&[
+        "diff-tree",
+        "-r",
+        "--quiet",
+        "--no-ext-diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        left,
+        right,
+        "--",
+        ":(top)",
+        &exclude,
+    ])?
+    .is_some())
 }
 
-pub fn revision_and_prefix(reference: &str) -> Result<(String, String)> {
+fn revision_and_prefix_git(reference: &str) -> Result<(String, String)> {
     let resolved = output(&[
         "rev-parse",
         "--show-prefix",
@@ -172,40 +176,27 @@ pub fn revisions(files: [&OsString; 3], path: &str) -> Result<DriverInputs> {
 }
 
 fn mainline_tips() -> Result<Vec<String>> {
-    let configured = Command::new("git")
-        .args(["config", "--null", "--get", "locksmith.mainline"])
-        .output()?;
-    match configured.status.code() {
-        Some(0) => {
-            let value = String::from_utf8(configured.stdout)?;
-            let reference = value.trim_end_matches('\0');
-            let tip = output(&[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ])
-            .map_err(|err| format!("invalid locksmith.mainline {reference:?}: {err}"))?;
-            return Ok(vec![tip.trim_end().to_owned()]);
-        }
-        Some(1) => (),
-        _ => return Err(failure(&configured).into()),
+    if let Some(stdout) = optional_output(&["config", "--null", "--get", "locksmith.mainline"])? {
+        let value = String::from_utf8(stdout)?;
+        let reference = value.trim_end_matches('\0');
+        let tip = output(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ])
+        .map_err(|err| format!("invalid locksmith.mainline {reference:?}: {err}"))?;
+        return Ok(vec![tip.trim_end().to_owned()]);
     }
-
-    let remote = Command::new("git")
-        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
-        .output()?;
-    let refs = match remote.status.code() {
-        Some(0) => {
-            let remote = String::from_utf8(remote.stdout)?.trim().to_owned();
-            let name = remote
-                .strip_prefix("refs/remotes/origin/")
-                .ok_or("invalid origin/HEAD")?;
-            vec![format!("refs/heads/{name}"), remote]
-        }
-        Some(1) => return Ok(Vec::new()),
-        _ => return Err(failure(&remote).into()),
+    let Some(stdout) = optional_output(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])?
+    else {
+        return Ok(Vec::new());
     };
+    let remote = String::from_utf8(stdout)?.trim().to_owned();
+    let name = remote
+        .strip_prefix("refs/remotes/origin/")
+        .ok_or("invalid origin/HEAD")?;
+    let refs = [format!("refs/heads/{name}"), remote];
     let tips = checked(
         Command::new("git")
             .args(["for-each-ref", "--format=%(refname) %(objectname)"])
@@ -225,16 +216,10 @@ pub fn preferred_target(inputs: &DriverInputs) -> Result<locksmith::MergeTarget>
     let [_, ours, theirs] = &inputs.revisions;
     let on_main = |commit: &str| -> Result<bool> {
         for tip in &tips {
-            if commit == tip.as_str() {
+            if commit == tip.as_str()
+                || optional_output(&["merge-base", "--is-ancestor", commit, tip])?.is_some()
+            {
                 return Ok(true);
-            }
-            let result = Command::new("git")
-                .args(["merge-base", "--is-ancestor", commit, tip])
-                .output()?;
-            match result.status.code() {
-                Some(0) => return Ok(true),
-                Some(1) => (),
-                _ => return Err(failure(&result).into()),
             }
         }
         Ok(false)
@@ -272,20 +257,16 @@ pub fn merged_tree(inputs: &DriverInputs) -> Result<(String, BTreeSet<Vec<u8>>)>
     let mut command = Command::new("git");
     // The preview must neither call us recursively nor execute other external
     // drivers twice. Their overlapping inputs remain conflicts in the preview.
-    let drivers = Command::new("git")
-        .args([
-            "config",
-            "-z",
-            "--name-only",
-            "--get-regexp",
-            r"^merge\..*\.driver$",
-        ])
-        .output()?;
-    if !matches!(drivers.status.code(), Some(0 | 1)) {
-        return Err(failure(&drivers).into());
-    }
-    for key in std::str::from_utf8(&drivers.stdout)?.split_terminator('\0') {
-        command.arg("-c").arg(format!("{key}=false"));
+    if let Some(drivers) = optional_output(&[
+        "config",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        r"^merge\..*\.driver$",
+    ])? {
+        for key in std::str::from_utf8(&drivers)?.split_terminator('\0') {
+            command.arg("-c").arg(format!("{key}=false"));
+        }
     }
     let output = command
         .args([
@@ -371,26 +352,30 @@ fn lazy_fetch_disabled() -> Result<bool> {
 }
 
 /// Fetch missing selected blobs together on a blobless clone, including link targets.
-pub fn prefetch_manifests<'a>(objects: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
+pub(crate) fn prefetch_manifests<'a>(
+    objects: impl ExactSizeIterator<Item = &'a str>,
+    local: Option<&local::LocalRepo>,
+) -> Result<()> {
     if objects.len() == 0 || lazy_fetch_disabled()? {
         return Ok(());
     }
-    let remotes = Command::new("git")
-        .args([
-            "config",
-            "--null",
-            "--type=bool",
-            "--get-regexp",
-            r"^remote\..*\.promisor$",
-        ])
-        .output()?;
-    if remotes.status.code() == Some(1) {
+    if env::var_os("GIT_CONFIG_GLOBAL").is_none_or(|v| v == "/dev/null")
+        && env::var_os("GIT_CONFIG_SYSTEM").is_none()
+        && local.is_some_and(|repo| !repo.has_promisor)
+    {
         return Ok(());
     }
-    if !remotes.status.success() {
-        return Err(failure(&remotes).into());
-    }
-    let mut names = std::str::from_utf8(&remotes.stdout)?
+    let Some(remotes) = optional_output(&[
+        "config",
+        "--null",
+        "--type=bool",
+        "--get-regexp",
+        r"^remote\..*\.promisor$",
+    ])?
+    else {
+        return Ok(());
+    };
+    let mut names = std::str::from_utf8(&remotes)?
         .split_terminator('\0')
         .filter_map(|record| {
             record
@@ -479,7 +464,11 @@ pub struct Blobs {
     hook_files: &'static [&'static str],
     directories: BTreeMap<String, BTreeMap<Vec<u8>, TreeEntry>>,
     config_entries: BTreeMap<String, BTreeMap<Vec<u8>, TreeEntry>>,
-    contents: Batch,
+    commit_trees: BTreeMap<String, String>,
+    commit_parents: BTreeMap<String, Vec<String>>,
+    local: Option<local::LocalRepo>,
+    contents_command: Command,
+    contents: Option<Batch>,
     check_command: Command,
     check: Option<Batch>,
 }
@@ -489,7 +478,27 @@ impl Blobs {
         config_files: &'static [&'static str],
         hook_files: &'static [&'static str],
     ) -> Result<Self> {
-        Self::spawn(|| Command::new("git"), config_files, hook_files)
+        let mut this = Self::spawn(|| Command::new("git"), config_files, hook_files)?;
+        this.local = local::LocalRepo::discover();
+        Ok(this)
+    }
+
+    pub fn open_revision(
+        reference: &str,
+        config_files: &'static [&'static str],
+        hook_files: &'static [&'static str],
+    ) -> Result<(String, String, Self)> {
+        let local = local::LocalRepo::discover();
+        let (commit, prefix) = if let Some(repo) = &local
+            && let Some(commit) = repo.resolve_commit(reference)
+        {
+            (commit, repo.prefix.clone())
+        } else {
+            revision_and_prefix_git(reference)?
+        };
+        let mut this = Self::spawn(|| Command::new("git"), config_files, hook_files)?;
+        this.local = local;
+        Ok((commit, prefix, this))
     }
 
     fn spawn(
@@ -503,7 +512,15 @@ impl Blobs {
             hook_files,
             directories: BTreeMap::new(),
             config_entries: BTreeMap::new(),
-            contents: Batch::open(command().args(["cat-file", "--batch"]))?,
+            commit_trees: BTreeMap::new(),
+            commit_parents: BTreeMap::new(),
+            local: None,
+            contents_command: {
+                let mut cmd = command();
+                cmd.args(["cat-file", "--batch"]);
+                cmd
+            },
+            contents: None,
             check_command: {
                 let mut check = command();
                 check.args(["cat-file", "--batch-check"]);
@@ -513,6 +530,50 @@ impl Blobs {
         })
     }
 
+    pub(crate) fn local_repo(&self) -> Option<&local::LocalRepo> {
+        self.local.as_ref()
+    }
+
+    fn contents_batch(&mut self) -> Result<&mut Batch> {
+        if self.contents.is_none() {
+            self.contents = Some(Batch::open(&mut self.contents_command)?);
+        }
+        Ok(self.contents.as_mut().expect("initialized batch"))
+    }
+
+    pub(crate) fn parents(&mut self, commit: &str) -> Result<Vec<String>> {
+        if let Some(parents) = self.commit_parents.get(commit) {
+            return Ok(parents.clone());
+        }
+        if let Some((ObjectKind::Commit, bytes)) = self.read_raw_object(commit)?
+            && let Some((tree, parents)) = local::parse_commit(&bytes)
+        {
+            self.commit_trees.insert(commit.to_owned(), tree);
+            self.commit_parents
+                .insert(commit.to_owned(), parents.clone());
+            return Ok(parents);
+        }
+        Ok(output(&["rev-list", "--parents", "-1", commit])?
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) fn read_raw_object(
+        &mut self,
+        object: &str,
+    ) -> Result<Option<(ObjectKind, Vec<u8>)>> {
+        if let Some(repo) = &self.local
+            && let Some(local::LooseObject::Found(kind, bytes)) =
+                repo.reader().read_object(object, usize::MAX)
+        {
+            return Ok(Some((kind, bytes)));
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
     pub fn read_object(&mut self, object: &str) -> Result<Option<String>> {
         self.read_object_limit(object, usize::MAX)
     }
@@ -523,7 +584,63 @@ impl Blobs {
             .transpose()
     }
 
+    /// Read many blob objects efficiently, decompressing loose objects in parallel
+    /// and pipelining any packed misses over `cat-file --batch`.
+    pub fn read_objects_batch(&mut self, oids: &[String]) -> Result<Vec<Option<String>>> {
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; oids.len()];
+        let mut misses: Vec<usize> = Vec::new();
+        if let Some(repo) = &self.local {
+            let parts = crate::status::parallel_chunks(oids, 32, 16, 16, |slice| {
+                let reader = repo.reader();
+                slice
+                    .iter()
+                    .map(|id| match reader.read_object(id, usize::MAX) {
+                        Some(local::LooseObject::Found(ObjectKind::Blob, bytes)) => Some(bytes),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let mut idx = 0;
+            for part in parts {
+                for val in part {
+                    if let Some(bytes) = val {
+                        results[idx] = Some(bytes);
+                    } else {
+                        misses.push(idx);
+                    }
+                    idx += 1;
+                }
+            }
+        } else {
+            misses.extend(0..oids.len());
+        }
+        for idx in misses {
+            results[idx] = self.contents_batch()?.read_blob(&oids[idx], usize::MAX)?;
+        }
+        results
+            .into_iter()
+            .zip(oids)
+            .map(|(opt, id)| {
+                opt.map(|bytes| String::from_utf8(bytes).map_err(|e| format!("{id}: {e}").into()))
+                    .transpose()
+            })
+            .collect()
+    }
+
     fn bytes(&mut self, object: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        if let Some(repo) = &self.local
+            && let Some(loose) = repo.reader().read_object(object, limit)
+        {
+            return match loose {
+                local::LooseObject::Found(ObjectKind::Blob, bytes) => Ok(Some(bytes)),
+                local::LooseObject::Found(_, _) => {
+                    Err(format!("expected a Git blob at {object}").into())
+                }
+                local::LooseObject::TooLarge => {
+                    Err(format!("Git blob {object} exceeds {limit} bytes").into())
+                }
+            };
+        }
         let checked;
         let object = if limit == usize::MAX {
             object
@@ -544,7 +661,7 @@ impl Blobs {
             checked = id;
             checked.as_str()
         };
-        self.contents.read_blob(object, limit)
+        self.contents_batch()?.read_blob(object, limit)
     }
 }
 

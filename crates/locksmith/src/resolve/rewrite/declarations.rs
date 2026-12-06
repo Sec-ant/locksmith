@@ -54,12 +54,7 @@ pub(super) fn repair_peer_declarations(
                     .all(|(rule, _)| manifest::override_selector(rule).2.is_none()))
         {
             for field in ["peerDependencies", "peerDependenciesMeta"] {
-                if let Some(entries) = result.get_mut(field).and_then(Value::as_object_mut) {
-                    entries.remove(name);
-                    if entries.is_empty() {
-                        result.as_object_mut().unwrap().remove(field);
-                    }
-                }
+                graph::remove_from_section(&mut result, field, name);
             }
             changed.insert(name.clone());
             continue;
@@ -281,18 +276,8 @@ pub(super) fn extend_dependencies(
                 format!("no locked resolution satisfies extension {desired}"),
             )
         })?;
-        if group == "optionalDependencies"
-            && let Some(dependencies) = result
-                .get_mut("dependencies")
-                .and_then(Value::as_object_mut)
-        {
-            dependencies.remove(name);
-            if dependencies.is_empty() {
-                result
-                    .as_object_mut()
-                    .expect("snapshot")
-                    .remove("dependencies");
-            }
+        if group == "optionalDependencies" {
+            graph::remove_from_section(result, "dependencies", name);
         }
         if result.get(group).is_none() {
             result[group] = json!({});

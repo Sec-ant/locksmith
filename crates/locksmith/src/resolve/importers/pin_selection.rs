@@ -391,14 +391,10 @@ impl PinSelector<'_, '_> {
             name, specifier, ..
         } = dependency;
         let configuration = self.context.configuration;
-        let catalog_specifier = specifier.strip_prefix("catalog:").and_then(|catalog| {
+        let catalog_specifier = schema::catalog_name(specifier).and_then(|catalog| {
             self.output
                 .get("catalogs")?
-                .get(if catalog.is_empty() {
-                    "default"
-                } else {
-                    catalog
-                })?
+                .get(catalog)?
                 .get(name)?
                 .get("specifier")?
                 .as_str()

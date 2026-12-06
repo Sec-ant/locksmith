@@ -415,23 +415,8 @@ pub(super) fn analyze_bindings<'a>(
         (Some(style), hash.to_owned())
     };
     let snapshot = doc.get("snapshots")?.get(key)?;
-    let mut names: BTreeSet<&str> = doc
-        .get("packages")?
-        .get(pin::package_key(key))?
-        .get("peerDependencies")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    names.extend(
-        snapshot
-            .get("transitivePeerDependencies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str),
-    );
+    let package = doc.get("packages")?.get(pin::package_key(key))?;
+    let names = super::peer_names(package, snapshot);
     let binding = |record: &Value, name: &str| {
         record
             .get("dependencies")

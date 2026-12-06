@@ -34,12 +34,15 @@ pub(super) fn run(
 ) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
-    let (tree, prefix) = git::revision_and_prefix(reference)?;
+    let (tree, prefix, mut blobs) = Blobs::open_revision(
+        reference,
+        workspace::CONFIG_FILES,
+        &workspace::DEFAULT_HOOK_FILES,
+    )?;
     let (tree, prefix) = (tree.as_str(), prefix.as_str());
     #[cfg(feature = "bench-profile")]
     drop(revision_span);
     let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
-    let mut blobs = Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
     let mut project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
     let mut working = Project::from_files_with_depth(None, max_depth, |p, hook| {
         if hook {
@@ -221,6 +224,76 @@ pub(super) fn run(
     ))
 }
 
+enum WorktreeManifest {
+    Clean(String),
+    Loaded(Option<Value>),
+}
+
+fn try_fast_worktree_manifests(
+    working: &Project,
+    repo: &git::local::LocalRepo,
+    prefix: &str,
+    max_depth: usize,
+) -> Option<Result<Vec<(String, WorktreeManifest)>>> {
+    if !prefix.is_empty() || max_depth != 0 || repo.has_text_filters {
+        return None;
+    }
+    let members = Members::new_with_depth(working, max_depth, Path::new(prefix)).ok()?;
+    if !members.is_simple_workspace() {
+        return None;
+    }
+    let index = repo.read_index()?;
+    let canonical_root = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let (candidates, has_symlinks) = members
+        .candidate_directories_on_disk_info(&canonical_root)
+        .ok()?;
+    if has_symlinks {
+        return None;
+    }
+    // Require every candidate on disk to have a tracked package.json and every
+    // tracked member manifest in the index to be present in candidates.
+    let mut work = Vec::with_capacity(candidates.len());
+    for id in candidates.keys() {
+        let manifest_path = format!("{id}/package.json");
+        let entry = index.entries.get(&manifest_path)?;
+        work.push((id.clone(), entry.clone()));
+    }
+    for path in index.entries.keys() {
+        if let Some((dir, name)) = path.rsplit_once('/')
+            && workspace::MANIFEST_NAMES.contains(&name)
+            && members.contains(dir)
+            && !candidates.contains_key(dir)
+        {
+            return None;
+        }
+    }
+    let index_mtime = index.mtime;
+    let parts = crate::status::parallel_chunks(&work, 32, 16, 16, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        for (id, entry) in slice {
+            let path = format!("{id}/package.json");
+            let item = match fs::symlink_metadata(&path) {
+                Ok(meta) if entry.matches_stat(&meta, index_mtime) => {
+                    WorktreeManifest::Clean(entry.oid_hex())
+                }
+                _ => WorktreeManifest::Loaded(
+                    workspace::read_manifest(id, working_file).map_err(|e| e.to_string())?,
+                ),
+            };
+            out.push((id.clone(), item));
+        }
+        Ok::<_, String>(out)
+    });
+    let mut combined = Vec::with_capacity(work.len());
+    for part in parts {
+        match part {
+            Ok(items) => combined.extend(items),
+            Err(e) => return Some(Err(e.into())),
+        }
+    }
+    Some(Ok(combined))
+}
+
 fn workspace_manifests(
     project: &Project,
     working: &Project,
@@ -242,29 +315,68 @@ fn workspace_manifests(
             after,
         ]);
     }
-    let (before, after) = std::thread::scope(|scope| {
+    let local_repo = blobs.local_repo().cloned();
+    let (before_res, after_res) = std::thread::scope(|scope| {
         let before = scope.spawn(move || {
-            workspace::manifests_with_depth(project, &mut blobs, tree, prefix, max_depth)
+            workspace::manifests_with_depth_and_oids(project, &mut blobs, tree, prefix, max_depth)
                 .map_err(|error| error.to_string())
         });
-        let after = (|| -> Result<_> {
+        let fast = (|| -> Result<Option<Vec<(String, WorktreeManifest)>>> {
             #[cfg(feature = "bench-profile")]
             let _span = locksmith::profile::span("worktree_manifests");
-            for id in Members::new_with_depth(working, max_depth, Path::new(prefix))?
-                .working_directories(prefix)?
+            if let Some(repo) = local_repo.as_ref()
+                && let Some(items) = try_fast_worktree_manifests(working, repo, prefix, max_depth)
             {
-                if let Some(manifest) = workspace::read_manifest(&id, working_file)? {
+                return Ok(Some(items?));
+            }
+            let dirs: Vec<_> = Members::new_with_depth(working, max_depth, Path::new(prefix))?
+                .working_directories(prefix)?
+                .into_iter()
+                .collect();
+            for part in crate::status::parallel_chunks(&dirs, 32, 16, 16, |slice| {
+                let mut out = Vec::with_capacity(slice.len());
+                for id in slice {
+                    if let Some(manifest) =
+                        workspace::read_manifest(id, working_file).map_err(|e| e.to_string())?
+                    {
+                        out.push((id.clone(), manifest));
+                    }
+                }
+                Ok::<_, String>(out)
+            }) {
+                for (id, manifest) in part? {
                     after.insert(id, manifest);
                 }
             }
-            Ok(after)
+            Ok(None)
         })();
         (
             before.join().expect("committed manifest reader panicked"),
-            after,
+            fast,
         )
     });
-    Ok([before?, after?])
+    let (before, committed_oids) = before_res?;
+    if let Some(items) = after_res? {
+        for (id, item) in items {
+            match item {
+                WorktreeManifest::Loaded(Some(manifest)) => {
+                    after.insert(id, manifest);
+                }
+                WorktreeManifest::Loaded(None) => {}
+                WorktreeManifest::Clean(index_oid) => {
+                    if committed_oids
+                        .get(&id)
+                        .is_some_and(|(name, oid)| name == "package.json" && oid == &index_oid)
+                    {
+                        after.insert(id.clone(), before[&id].clone());
+                    } else if let Some(manifest) = workspace::read_manifest(&id, working_file)? {
+                        after.insert(id, manifest);
+                    }
+                }
+            }
+        }
+    }
+    Ok([before, after])
 }
 
 /// Installed importers can name generated projects whose manifests Git ignores.

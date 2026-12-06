@@ -151,7 +151,15 @@ pub(super) fn options(bytes: usize) -> serde_saphyr::Options {
     budget.max_nodes = budget.max_nodes.max(bytes);
     budget.max_events = budget.max_events.max(bytes.saturating_mul(2));
     budget.max_total_scalar_bytes = budget.max_total_scalar_bytes.max(bytes);
-    serde_saphyr::options! { budget: Some(budget) }
+    serde_saphyr::options! { budget: Some(budget), strict_booleans: true }
+}
+
+pub(super) fn normalize_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") || text.starts_with('\u{feff}') {
+        std::borrow::Cow::Owned(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 pub(super) const FLOW_MAP_OPEN: char = '{';

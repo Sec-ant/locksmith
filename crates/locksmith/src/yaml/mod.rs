@@ -2,6 +2,7 @@
 
 mod document;
 pub(crate) mod edit;
+mod fast;
 pub(crate) mod format;
 mod snapshot_recovery;
 pub(crate) mod source;

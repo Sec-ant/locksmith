@@ -44,3 +44,37 @@ pub(super) fn error_status(error: &(dyn Error + 'static), validating: bool) -> u
         _ => 2,
     }
 }
+
+/// Process `items` in ordered chunks across scoped worker threads when large enough.
+pub(crate) fn parallel_chunks<T: Sync, R: Send>(
+    items: &[T],
+    min_len: usize,
+    max_workers: usize,
+    min_per_worker: usize,
+    f: impl Fn(&[T]) -> R + Sync,
+) -> Vec<R> {
+    if items.len() < min_len {
+        return vec![f(items)];
+    }
+    let cpus = std::thread::available_parallelism().map_or(2, |c| c.get());
+    let workers = cpus
+        .min(max_workers)
+        .min(items.len().div_ceil(min_per_worker))
+        .max(1);
+    if workers <= 1 {
+        return vec![f(items)];
+    }
+    let chunk = items.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let mut chunks = items.chunks(chunk);
+        let first = chunks.next().unwrap_or(&[]);
+        let handles: Vec<_> = chunks.map(|slice| scope.spawn(move || f(slice))).collect();
+        let mut results = Vec::with_capacity(handles.len() + 1);
+        results.push(f(first));
+        for handle in handles {
+            results.push(handle.join().expect("parallel worker panicked"));
+        }
+        results
+    })
+}

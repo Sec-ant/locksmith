@@ -7,8 +7,8 @@ use crate::{
     Lockfile, LockfileError, Value,
     model::{catalog, graph, manifest, pin, schema},
 };
-use serde_json::{Map, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use serde_json::Map;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 const METADATA: [&str; 15] = [
     "peerDependencies",
@@ -31,12 +31,24 @@ const METADATA: [&str; 15] = [
 struct LocalGraph<'a> {
     document: &'a Value,
     projects: graph::LinkedProjects<'a>,
+    local_packages: HashMap<&'a str, String>,
 }
 impl<'a> LocalGraph<'a> {
     fn new(document: &'a Value) -> Self {
+        let mut local_packages = HashMap::new();
+        for (key, pkg) in graph::section(document, "packages").into_iter().flatten() {
+            if let Some(directory) = pkg
+                .get("resolution")
+                .and_then(|r| r.get("directory"))
+                .and_then(Value::as_str)
+            {
+                local_packages.insert(key.as_str(), graph::linked_importer(".", directory));
+            }
+        }
         Self {
             document,
             projects: graph::LinkedProjects::new(document.get("importers")),
+            local_packages,
         }
     }
     fn target(&self, importer: &str, name: &str, dep: &Value) -> Option<String> {
@@ -44,8 +56,11 @@ impl<'a> LocalGraph<'a> {
         if let Some(path) = reference.strip_prefix("link:") {
             return Some(self.projects.resolve(importer, path));
         }
+        if self.local_packages.is_empty() {
+            return None;
+        }
         let key = graph::snapshot_key(name, reference, graph::section(self.document, "snapshots"));
-        local_package(self.document, &key)
+        self.local_packages.get(pin::package_key(&key)).cloned()
     }
 }
 
@@ -236,7 +251,59 @@ fn manifest_edits<'a>(
 
 struct LocalChanges {
     affected: BTreeSet<String>,
-    consumers: BTreeMap<String, BTreeSet<String>>,
+    forward: HashMap<String, Vec<String>>,
+    consumers: HashMap<String, Vec<String>>,
+}
+
+/// Overlay of modified/added/removed importers on top of borrowed `base["importers"]`,
+/// avoiding a deep clone of all unchanged importers before final assembly.
+pub(super) struct ImporterOverlay<'a> {
+    base: Option<&'a Map<String, Value>>,
+    edits: Map<String, Value>,
+    removed: HashSet<String>,
+}
+
+impl<'a> ImporterOverlay<'a> {
+    fn new(base: &'a Value) -> Self {
+        Self {
+            base: base.get("importers").and_then(Value::as_object),
+            edits: Map::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&Value> {
+        if self.removed.contains(id) {
+            return None;
+        }
+        self.edits
+            .get(id)
+            .or_else(|| self.base.and_then(|map| map.get(id)))
+    }
+
+    pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut Value> {
+        if self.removed.contains(id) {
+            return None;
+        }
+        if !self.edits.contains_key(id) {
+            let value = self.base.and_then(|map| map.get(id))?.clone();
+            self.edits.insert(id.to_owned(), value);
+        }
+        self.edits.get_mut(id)
+    }
+
+    pub(super) fn keys(&self) -> BTreeSet<String> {
+        let mut keys: BTreeSet<String> = self
+            .base
+            .into_iter()
+            .flatten()
+            .map(|(k, _)| k)
+            .filter(|k| !self.removed.contains(k.as_str()))
+            .cloned()
+            .collect();
+        keys.extend(self.edits.keys().cloned());
+        keys
+    }
 }
 
 fn local_changes(
@@ -247,11 +314,20 @@ fn local_changes(
     let [base, donor] = graphs.map(|g| g.document);
     // Propagate local package changes through workspace consumers, including
     // injected/file packages. This changes edge provenance, not entire importers.
-    let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for graph in graphs {
+    let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
+    let mut forward: HashMap<String, Vec<String>> = HashMap::new();
+    let base_importers = graph::section(base, "importers");
+    let no_local_packages =
+        graphs[0].local_packages.is_empty() && graphs[1].local_packages.is_empty();
+    for (idx, graph) in graphs.into_iter().enumerate() {
         let document = graph.document;
         for (id, record) in graph::section(document, "importers").into_iter().flatten() {
+            if idx == 1
+                && no_local_packages
+                && base_importers.and_then(|m| m.get(id)) == Some(record)
+            {
+                continue;
+            }
             for group in schema::DEPENDENCY_GROUPS {
                 for (name, dep) in record
                     .get(group)
@@ -260,11 +336,14 @@ fn local_changes(
                     .flatten()
                 {
                     if let Some(target) = graph.target(id, name, dep) {
-                        reverse
-                            .entry(target.clone())
-                            .or_default()
-                            .insert(id.clone());
-                        forward.entry(id.clone()).or_default().insert(target);
+                        let rev = reverse.entry(target.clone()).or_default();
+                        if !rev.iter().any(|entry| entry == id) {
+                            rev.push(id.clone());
+                        }
+                        let fwd = forward.entry(id.clone()).or_default();
+                        if !fwd.iter().any(|entry| entry == &target) {
+                            fwd.push(target);
+                        }
                     }
                 }
             }
@@ -304,54 +383,98 @@ fn local_changes(
     }
     Ok(LocalChanges {
         affected,
+        forward,
         consumers: reverse,
     })
 }
 
-struct SelectedEdges {
-    output: Value,
+struct SelectedEdges<'a> {
+    output: ImporterOverlay<'a>,
     retained: Map<String, Value>,
     adopted: Map<String, Value>,
+    unchanged: HashSet<String>,
     local_base: BTreeSet<String>,
     local_donor: BTreeSet<String>,
 }
 
-fn select_edges(
-    graphs: [&LocalGraph; 2],
+fn select_edges<'a>(
+    graphs: [&LocalGraph<'a>; 2],
     edits: &ManifestEdits,
     locals: LocalChanges,
     configured: Option<&projection::Projection>,
     configuration: Option<&crate::WorkspaceConfig>,
-) -> Result<SelectedEdges, LockfileError> {
+) -> Result<SelectedEdges<'a>, LockfileError> {
     let [base, donor] = graphs.map(|g| g.document);
     let LocalChanges {
         affected,
+        forward,
         consumers: reverse,
     } = locals;
-    let local_base = affected_snapshots(base, &affected);
-    let local_donor = affected_snapshots(donor, &affected);
-    let mut output = base.get("importers").cloned().unwrap_or_else(|| json!({}));
+    let local_base = affected_snapshots(graphs[0], &affected);
+    let local_donor = affected_snapshots(graphs[1], &affected);
+    let mut output = ImporterOverlay::new(base);
+    let mut added_ids: Vec<&str> = Vec::new();
     for (id, change) in &edits.changed {
         if change.after.is_none() {
-            output.as_object_mut().unwrap().remove(*id);
+            output.removed.insert((*id).to_owned());
         } else if change.before.is_none() {
-            output[*id] = donor["importers"][*id].clone();
+            output
+                .edits
+                .insert((*id).to_owned(), donor["importers"][*id].clone());
+            if !output.base.is_some_and(|m| m.contains_key(*id)) {
+                added_ids.push(*id);
+            }
         }
     }
+    let specifier_importers: HashSet<&str> =
+        edits.specifiers.keys().map(|(id, _, _)| *id).collect();
+    let forced_importers: HashSet<&str> = edits.forced.iter().map(|(id, _)| *id).collect();
     let mut retained = Map::new();
     let mut adopted = Map::new();
-    for (id, record) in output.as_object_mut().expect("importer map") {
+    let mut unchanged = HashSet::new();
+    let all_ids: Vec<String> = output
+        .base
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+        .filter(|id| !output.removed.contains(*id))
+        .chain(added_ids)
+        .map(str::to_owned)
+        .collect();
+    for id in all_ids {
         let workspace_root = configured
             .map(|p| &p.roots)
-            .is_some_and(|roots| roots.contains_key(id));
-        let old = base.get("importers").and_then(|v| v.get(id));
-        let new = donor.get("importers").and_then(|v| v.get(id));
+            .is_some_and(|roots| roots.contains_key(&id));
+        let old = base.get("importers").and_then(|v| v.get(&id));
+        let new = donor.get("importers").and_then(|v| v.get(&id));
+        let fast_retain = !edits.changed.contains_key(id.as_str())
+            && !workspace_root
+            && !affected.contains(&id)
+            && !edits.metadata_importers.contains(id.as_str())
+            && !specifier_importers.contains(id.as_str())
+            && !forced_importers.contains(id.as_str())
+            && (edits.providers.is_empty()
+                || !edits
+                    .manifests
+                    .get(id.as_str())
+                    .and_then(|c| get(c.after, "peerDependencies"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|peers| peers.keys().any(|k| edits.providers.contains_key(k))));
+        if fast_retain
+            && old.is_some_and(Value::is_object)
+            && forward
+                .get(&id)
+                .is_none_or(|targets| targets.iter().all(|t| !affected.contains(t)))
+        {
+            unchanged.insert(id);
+            continue;
+        }
         let mut old_edges = Map::new();
         let mut new_edges = Map::new();
         let mut merged = if edits.metadata_importers.contains(id.as_str()) {
             new.expect("manifest-checked candidate").clone()
         } else {
-            record.clone()
+            output.get(&id).expect("existing importer").clone()
         };
         for group in schema::DEPENDENCY_GROUPS {
             let old_deps = old.and_then(|v| v.get(group)).and_then(Value::as_object);
@@ -381,9 +504,9 @@ fn select_edges(
                 ]
                 .into_iter()
                 .flatten()
-                .filter_map(|(doc, dep)| doc.target(id, name, dep))
+                .filter_map(|(doc, dep)| doc.target(&id, name, dep))
                 .any(|target| affected.contains(&target));
-                let local_snapshot = affected.contains(id)
+                let local_snapshot = affected.contains(&id)
                     && [(base, previous, &local_base), (donor, next, &local_donor)]
                         .into_iter()
                         .any(|(doc, dep, keys)| {
@@ -418,7 +541,7 @@ fn select_edges(
                         let inherit =
                             configuration.is_none_or(|c| c.resolution.workspace_root_peers);
                         (inherit && sources.contains("."))
-                            || supplied_by_consumer(id, name, sources, &reverse, donor)
+                            || supplied_by_consumer(&id, name, sources, &reverse, donor)
                     });
                 let workspace_choice = edits.forced.contains(&(id.as_str(), name.as_str()));
                 let use_candidate = workspace_choice
@@ -434,7 +557,7 @@ fn select_edges(
                         != next.and_then(|v| v.get("specifier"))
                 {
                     return Err(manifest::mismatch(
-                        id,
+                        &id,
                         "candidate",
                         format!("affected dependency {name} changed without a manifest change"),
                     ));
@@ -464,14 +587,19 @@ fn select_edges(
                 new_edges.insert(group.into(), Value::Object(take));
             }
         }
-        *record = merged;
-        retained.insert(id.clone(), Value::Object(old_edges));
-        adopted.insert(id.clone(), Value::Object(new_edges));
+        output.edits.insert(id.clone(), merged);
+        if !old_edges.is_empty() {
+            retained.insert(id.clone(), Value::Object(old_edges));
+        }
+        if !new_edges.is_empty() {
+            adopted.insert(id, Value::Object(new_edges));
+        }
     }
     Ok(SelectedEdges {
         output,
         retained,
         adopted,
+        unchanged,
         local_base,
         local_donor,
     })
@@ -498,76 +626,90 @@ pub(super) fn converge_manifests(
         options.baseline_configuration.unwrap_or(config),
     );
     let candidate_rules = manifest::Overrides::new(donor, config);
-    let base_graph = LocalGraph::new(base);
-    let donor_graph = LocalGraph::new(donor);
-    let graphs = [&base_graph, &donor_graph];
-    let edits = manifest_edits(
-        graphs,
-        [&baseline_rules, &candidate_rules],
-        inputs,
-        configured,
-        options.baseline_configuration,
-    )?;
-    if configured.is_none() {
-        baseline.validate_with_config(options.configuration)?;
-        if edits.changed.is_empty() {
-            return Ok(baseline);
+    let (output, retained, adopted, unchanged, local_base, local_donor, generated) = {
+        let base_graph = LocalGraph::new(base);
+        let donor_graph = LocalGraph::new(donor);
+        let graphs = [&base_graph, &donor_graph];
+        let edits = manifest_edits(
+            graphs,
+            [&baseline_rules, &candidate_rules],
+            inputs,
+            configured,
+            options.baseline_configuration,
+        )?;
+        if configured.is_none() {
+            baseline.validate_with_config(options.configuration)?;
+            if edits.changed.is_empty() {
+                return Ok(baseline);
+            }
         }
-    }
-    if edits.only_specifiers {
-        let edits: Vec<_> = edits
-            .specifiers
-            .into_iter()
-            .filter(|(_, (old, spec))| old["specifier"].as_str() != Some(spec))
-            .map(|((id, group, name), (_, spec))| {
-                ((id.to_owned(), group, name.to_owned()), Value::from(spec))
-            })
-            .collect();
-        if edits.is_empty() && configured.is_none() {
-            return Ok(baseline);
+        if edits.only_specifiers {
+            let edits: Vec<_> = edits
+                .specifiers
+                .into_iter()
+                .filter(|(_, (old, spec))| old["specifier"].as_str() != Some(spec))
+                .map(|((id, group, name), (_, spec))| {
+                    ((id.to_owned(), group, name.to_owned()), Value::from(spec))
+                })
+                .collect();
+            if edits.is_empty() && configured.is_none() {
+                return Ok(baseline);
+            }
+            let mut result = baseline;
+            let project = result
+                .document_mut(crate::DocumentKind::Project)
+                .expect("project checked");
+            for ((id, group, name), specifier) in edits {
+                project["importers"][id][group][name]["specifier"] = specifier;
+            }
+            if configured.is_some() {
+                graph::prune_scoped(
+                    project,
+                    crate::DocumentKind::Project,
+                    original.project().unwrap(),
+                    options.configuration,
+                )?;
+            }
+            return Ok(result);
         }
-        let mut result = baseline;
-        let project = result
-            .document_mut(crate::DocumentKind::Project)
-            .expect("project checked");
-        for ((id, group, name), specifier) in edits {
-            project["importers"][id][group][name]["specifier"] = specifier;
-        }
-        if configured.is_some() {
-            graph::prune_scoped(
-                project,
-                crate::DocumentKind::Project,
-                original.project().unwrap(),
-                options.configuration,
-            )?;
-        }
-        return Ok(result);
-    }
 
-    let locals = local_changes(graphs, &edits, &candidate_rules)?;
-    let SelectedEdges {
-        mut output,
-        mut retained,
-        mut adopted,
-        mut local_base,
-        mut local_donor,
-    } = select_edges(graphs, &edits, locals, configured, options.configuration)?;
-    let generated = root_providers::bind(
-        [base, donor],
-        &mut output,
-        &mut retained,
-        &mut adopted,
-        options.configuration,
-    )?;
-    if let Some(p) = configured {
-        local_base.extend(p.unprojected.iter().cloned());
-        local_donor.extend(p.unprojected.iter().cloned());
-    }
+        let locals = local_changes(graphs, &edits, &candidate_rules)?;
+        let SelectedEdges {
+            mut output,
+            mut retained,
+            mut adopted,
+            mut unchanged,
+            mut local_base,
+            mut local_donor,
+        } = select_edges(graphs, &edits, locals, configured, options.configuration)?;
+        let generated = root_providers::bind(
+            [base, donor],
+            &mut output,
+            &mut retained,
+            &mut adopted,
+            &mut unchanged,
+            options.configuration,
+        )?;
+        if let Some(p) = configured {
+            local_base.extend(p.unprojected.iter().cloned());
+            local_donor.extend(p.unprojected.iter().cloned());
+        }
+        (
+            (output.edits, output.removed),
+            retained,
+            adopted,
+            unchanged,
+            local_base,
+            local_donor,
+            generated,
+        )
+    };
     let result = retained_graph::from_edges(
         (baseline, candidate),
         original.project().unwrap(),
         output,
         [&Value::Object(retained), &Value::Object(adopted)],
+        &unchanged,
         options,
         [&local_base, &local_donor],
         generated,
@@ -581,7 +723,7 @@ fn supplied_by_consumer<'a>(
     id: &'a str,
     name: &str,
     sources: &BTreeSet<&str>,
-    consumers: &'a BTreeMap<String, BTreeSet<String>>,
+    consumers: &'a HashMap<String, Vec<String>>,
     candidate: &Value,
 ) -> bool {
     let mut pending = vec![id];
@@ -604,19 +746,15 @@ fn supplied_by_consumer<'a>(
     false
 }
 
-fn local_package(document: &Value, key: &str) -> Option<String> {
-    document
-        .get("packages")?
-        .get(pin::package_key(key))?
-        .get("resolution")?
-        .get("directory")?
-        .as_str()
-        .map(|path| graph::linked_importer(".", path))
-}
-
 /// A directory package can change its dependencies without changing its locator.
-fn affected_snapshots(document: &Value, locals: &BTreeSet<String>) -> BTreeSet<String> {
-    affected_by(document, |key| {
-        local_package(document, key).is_some_and(|id| locals.contains(&id))
+fn affected_snapshots(graph: &LocalGraph<'_>, locals: &BTreeSet<String>) -> BTreeSet<String> {
+    if graph.local_packages.is_empty() || locals.is_empty() {
+        return BTreeSet::new();
+    }
+    affected_by(graph.document, |key| {
+        graph
+            .local_packages
+            .get(pin::package_key(key))
+            .is_some_and(|id| locals.contains(id))
     })
 }

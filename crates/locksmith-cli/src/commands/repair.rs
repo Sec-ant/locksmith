@@ -362,12 +362,15 @@ impl GitSource {
     fn open(reference: &str, workspace_root: Option<&Path>) -> Result<(String, Self)> {
         #[cfg(feature = "bench-profile")]
         let revision_span = locksmith::profile::span("git_revision");
-        let (commit, prefix) = git::revision_and_prefix(reference)?;
+        let (commit, prefix, mut blobs) = git::Blobs::open_revision(
+            reference,
+            workspace::CONFIG_FILES,
+            &workspace::DEFAULT_HOOK_FILES,
+        )?;
         #[cfg(feature = "bench-profile")]
         drop(revision_span);
         let depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
         let file = format!("{prefix}pnpm-lock.yaml");
-        let mut blobs = git::Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
         let text = blobs
             .read(&commit, &file)?
             .ok_or_else(|| format!("missing {reference}:{file}"))?;
@@ -536,14 +539,6 @@ struct RecoveredMerge {
     parents: [Option<ParentEvidence>; 2],
 }
 
-fn parent_revisions(commit: &str) -> Result<Vec<String>> {
-    Ok(git::output(&["rev-list", "--parents", "-1", commit])?
-        .split_whitespace()
-        .skip(1)
-        .map(str::to_owned)
-        .collect())
-}
-
 fn hook_is_independent(target: &WorkspaceConfig, lock: &Lockfile) -> bool {
     !target.resolution.has_pnpmfile()
         || target.has_identity_pnpmfile(lock.project().and_then(|p| p.get("pnpmfileChecksum")))
@@ -558,7 +553,7 @@ fn git_parent_evidence(
     let mut evidence = Vec::new();
     let inputs = crate::hooks::ParentInputs::new(target);
     let file = format!("{}pnpm-lock.yaml", git.prefix);
-    for parent in parent_revisions(&git.commit)? {
+    for parent in git.blobs.parents(&git.commit)? {
         let bytes = git.blobs.read_bytes(&parent, &file, usize::MAX)?;
         let source = (|| -> Result<Option<ParentEvidence>> {
             let Some(bytes) = bytes.filter(|b| b != text.as_bytes()) else {
@@ -625,7 +620,7 @@ fn recover_merge_snapshots(
     context: &RepairContext<'_>,
     ui: &Ui,
 ) -> Result<Option<RecoveredMerge>> {
-    let parents = parent_revisions(&git.commit)?;
+    let parents = git.blobs.parents(&git.commit)?;
     let [ours, theirs] = parents.as_slice() else {
         return Ok(None);
     };

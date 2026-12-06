@@ -525,7 +525,8 @@ impl Lockfile {
                 .pnpm_major
                 .or_else(|| self.recorded_pnpm_version().map(|v| v.major()))
                 == Some(9);
-            let mut output = String::new();
+            let mut output =
+                String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
             for (&kind, document) in &self.documents {
                 if kind == DocumentKind::Environment || !output.is_empty() {
                     output.push_str("---\n");
@@ -568,7 +569,7 @@ impl Lockfile {
                 return Ok(source.text.to_string());
             }
         }
-        let mut output = String::new();
+        let mut output = String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
         for (&kind, document) in &self.documents {
             let start = output.len();
             crate::yaml::source::render(

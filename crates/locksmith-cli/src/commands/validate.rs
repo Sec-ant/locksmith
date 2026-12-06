@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use locksmith::{Lockfile, LockfileError};
@@ -150,69 +150,91 @@ fn check(
         || read(".npmrc"),
     )?;
     let patches = workspace::patches_with_depth(&config, max_depth, read)?;
-    let mut directories = Members::directories_on_disk(&project, &canonical_root, max_depth)?;
+    let directories: Vec<_> =
+        Members::candidate_directories_on_disk(&project, &canonical_root, max_depth)?
+            .into_iter()
+            .collect();
     #[cfg(feature = "bench-profile")]
     let manifests_span = locksmith::profile::span("validate_manifest_reads");
     let boundary = workspace_root.unwrap_or(&canonical_root);
-    let collect = |directories: BTreeMap<String, PathBuf>| -> Result<_> {
-        let mut manifests = BTreeMap::new();
-        let mut external_members = BTreeSet::new();
-        for (id, directory) in directories {
-            if let Some(manifest) = workspace::read_manifest(&id, read_manifest)? {
+    // For packed Git worktrees without text filters, verify unmodified regular
+    // `package.json` files via `.git/index` stat checks and read their blobs
+    // from mmap'd packfiles instead of opening thousands of worktree files.
+    let git_fast = (directories.len() >= 32)
+        .then(|| crate::git::local::LocalRepo::discover_at(&canonical_root))
+        .flatten()
+        .filter(|repo| {
+            repo.has_packs
+                && !repo.has_text_filters
+                && !repo.has_promisor
+                && repo.canonical_workdir.as_deref().is_some_and(|wd| {
+                    let expected = if repo.prefix.is_empty() {
+                        wd.to_path_buf()
+                    } else {
+                        wd.join(repo.prefix.trim_end_matches('/'))
+                    };
+                    expected == canonical_root
+                })
+        })
+        .and_then(|repo| {
+            let index = repo.read_index()?;
+            Some((repo, index))
+        });
+    let mut manifests = BTreeMap::new();
+    let mut external_members = BTreeSet::new();
+    for part in crate::status::parallel_chunks(&directories, 32, 16, 16, |slice| {
+        let mut local_manifests = BTreeMap::new();
+        let mut local_external = BTreeSet::new();
+        let reader = git_fast.as_ref().map(|(repo, _)| repo.reader());
+        for (id, directory) in slice {
+            let fast_manifest = git_fast.as_ref().and_then(|(repo, index)| {
+                if directory.strip_prefix(&canonical_root).ok()?.to_str()? != id.as_str() {
+                    return None;
+                }
+                let index_key = if repo.prefix.is_empty() {
+                    format!("{id}/package.json")
+                } else {
+                    format!("{}{id}/package.json", repo.prefix)
+                };
+                let entry = index.entries.get(&index_key)?;
+                let meta = fs::symlink_metadata(directory.join("package.json")).ok()?;
+                if !entry.matches_stat(&meta, index.mtime) {
+                    return None;
+                }
+                let crate::git::local::LooseObject::Found(crate::git::ObjectKind::Blob, bytes) =
+                    reader.as_ref()?.read_object(&entry.oid_hex(), usize::MAX)?
+                else {
+                    return None;
+                };
+                let text = String::from_utf8(bytes).ok()?;
+                workspace::parse_manifest(&format!("{id}/package.json"), &text).ok()
+            });
+            let manifest = match fast_manifest {
+                Some(manifest) => Some(manifest),
+                None => workspace::read_manifest(id, read_manifest).map_err(|e| e.to_string())?,
+            };
+            if let Some(manifest) = manifest {
                 // A parent glob can discover ordinary members through a linked ancestor.
                 // pnpm treats a directory link at the member itself as an external project.
                 let external = if id == ".." || id.starts_with("../") {
-                    fs::symlink_metadata(canonical_root.join(&id))?.is_symlink()
+                    fs::symlink_metadata(canonical_root.join(id))
+                        .map_err(|e| e.to_string())?
+                        .is_symlink()
                 } else {
                     !directory.starts_with(boundary)
                 };
                 if external {
-                    external_members.insert(id.clone());
+                    local_external.insert(id.clone());
                 }
-                manifests.insert(id, manifest);
+                local_manifests.insert(id.clone(), manifest);
             }
         }
-        Ok((manifests, external_members))
-    };
-    let (mut manifests, external_members) = if directories.len() >= 32 {
-        let cpus = std::thread::available_parallelism().map_or(2, |cpus| cpus.get());
-        let readers = [8, 4]
-            .into_iter()
-            .find(|&readers| readers <= cpus && readers * 32 <= directories.len())
-            .unwrap_or(2);
-        let range_size = directories.len().div_ceil(readers);
-        // Join adjacent ranges in order so the first manifest error is stable.
-        std::thread::scope(|scope| -> Result<_> {
-            let mut workers = Vec::with_capacity(readers - 1);
-            while directories.len() > range_size {
-                let boundary = directories.keys().nth(range_size).unwrap().clone();
-                let later = directories.split_off(&boundary);
-                let range = std::mem::replace(&mut directories, later);
-                workers
-                    .push(scope.spawn(move || collect(range).map_err(|error| error.to_string())));
-            }
-            let last = collect(directories);
-            let results = workers
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .expect("manifest reader panicked")
-                        .map_err(Into::into)
-                })
-                .chain([last]);
-            let mut manifests = BTreeMap::new();
-            let mut external = BTreeSet::new();
-            for result in results {
-                let (mut more, mut links) = result?;
-                manifests.append(&mut more);
-                external.append(&mut links);
-            }
-            Ok((manifests, external))
-        })?
-    } else {
-        collect(directories)?
-    };
+        Ok::<_, String>((local_manifests, local_external))
+    }) {
+        let (mut more, mut links) = part?;
+        manifests.append(&mut more);
+        external_members.append(&mut links);
+    }
     if has_root_manifest {
         manifests.insert(".".into(), project.root);
     }

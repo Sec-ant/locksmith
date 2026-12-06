@@ -16,6 +16,9 @@ use crate::{LockfileError, Value};
 pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("verify_yaml");
+    if let Some(result) = super::fast::verify(text, expected) {
+        return result;
+    }
     serde_saphyr::with_deserializer_from_str_with_options(
         text,
         super::document::options(text.len()),
@@ -34,11 +37,53 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
 struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExpectedKind {
+pub(super) enum ExpectedKind {
     Root,
     LockfileVersion,
     Overrides,
     Value,
+}
+
+impl ExpectedKind {
+    #[inline]
+    pub(super) fn child(self, key: &str) -> Self {
+        if self == Self::Root {
+            match key {
+                "lockfileVersion" => Self::LockfileVersion,
+                "overrides" => Self::Overrides,
+                _ => Self::Value,
+            }
+        } else {
+            Self::Value
+        }
+    }
+}
+
+pub(super) struct OverrideOrder<'a>(BTreeMap<&'a str, BTreeMap<&'a str, VecDeque<&'a str>>>);
+
+impl<'a> OverrideOrder<'a> {
+    pub(super) fn build(expected: &'a serde_json::Map<String, Value>) -> Self {
+        let mut order: BTreeMap<&'a str, BTreeMap<&'a str, VecDeque<&'a str>>> = BTreeMap::new();
+        for key in expected.keys() {
+            let (name, parent) = crate::model::schema::override_scope(key);
+            order
+                .entry(name)
+                .or_default()
+                .entry(parent.unwrap_or(""))
+                .or_default()
+                .push_back(key.as_str());
+        }
+        Self(order)
+    }
+
+    pub(super) fn accept(&mut self, key: &str) -> bool {
+        let (name, parent) = crate::model::schema::override_scope(key);
+        self.0
+            .get_mut(name)
+            .and_then(|parents| parents.get_mut(parent.unwrap_or("")))
+            .and_then(VecDeque::pop_front)
+            == Some(key)
+    }
 }
 
 struct Expected<'a> {
@@ -114,46 +159,19 @@ impl<'de> Visitor<'de> for Expected<'_> {
             .as_object()
             .ok_or_else(|| de::Error::custom("expected a different value"))?;
         let mut count = 0;
-        let ordered = self.kind == ExpectedKind::Overrides;
-        let mut override_order: BTreeMap<_, BTreeMap<_, VecDeque<_>>> = BTreeMap::new();
-        if ordered {
-            for key in expected.keys() {
-                let (name, parent) = crate::model::schema::override_scope(key);
-                override_order
-                    .entry(name)
-                    .or_default()
-                    .entry(parent.unwrap_or(""))
-                    .or_default()
-                    .push_back(key.as_str());
-            }
-        }
+        let mut override_order =
+            (self.kind == ExpectedKind::Overrides).then(|| OverrideOrder::build(expected));
         while let Some(Key(key)) = map.next_key()? {
             let key = key.as_ref();
-            if ordered {
-                let (name, parent) = crate::model::schema::override_scope(key);
-                self.check(
-                    override_order
-                        .get_mut(name)
-                        .and_then(|parents| parents.get_mut(parent.unwrap_or("")))
-                        .and_then(VecDeque::pop_front)
-                        == Some(key),
-                )?;
+            if let Some(order) = &mut override_order {
+                self.check(order.accept(key))?;
             }
             let value = expected
                 .get(key)
                 .ok_or_else(|| de::Error::custom("unexpected mapping key"))?;
-            let child_kind = if self.kind == ExpectedKind::Root {
-                match key {
-                    "lockfileVersion" => ExpectedKind::LockfileVersion,
-                    "overrides" => ExpectedKind::Overrides,
-                    _ => ExpectedKind::Value,
-                }
-            } else {
-                ExpectedKind::Value
-            };
             map.next_value_seed(Expected {
                 value,
-                kind: child_kind,
+                kind: self.kind.child(key),
             })?;
             count += 1;
         }

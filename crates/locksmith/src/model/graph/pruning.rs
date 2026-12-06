@@ -1,11 +1,11 @@
 //! Retain reachable records and update optional flags after graph changes.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::{
-    DEPENDENCIES, DependencyClosure, LinkedProjects, Traversal, check_catalogs, check_overrides,
-    check_package_record, closure, closure_with_snapshots, keys, section,
+    DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
+    closure_with_snapshots, section,
 };
-use crate::{DocumentKind, LockfileError, Value, model::error::issue, model::schema};
+use crate::{DocumentKind, LockfileError, Value, model::error::issue};
 
 /// Shared completion policy for convergence and merges.
 /// Only reachable graph conflicts survive pruning; other conflicts remain atomic.
@@ -39,8 +39,10 @@ pub(crate) fn prune(
     kind: DocumentKind,
     config: Option<&crate::WorkspaceConfig>,
 ) -> Result<(), LockfileError> {
-    let reached = closure(document, kind, &keys(document, "importers"))?;
-    retain(document, kind, reached, config)
+    let (snaps, pkgs, _) = closure_all_refs(document, kind)?;
+    let drop_snaps = collect_unreached(document, "snapshots", &snaps);
+    let drop_pkgs = collect_unreached(document, "packages", &pkgs);
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
 }
 
 /// Prune all unreachable `snapshots` and `packages` from `importers`, refreshing
@@ -50,15 +52,21 @@ pub(crate) fn prune_orphans(
     kind: DocumentKind,
     config: Option<&crate::WorkspaceConfig>,
 ) -> Result<bool, LockfileError> {
-    let reached = closure(document, kind, &keys(document, "importers"))?;
-    let has_orphans = section(document, "snapshots")
-        .is_some_and(|map| map.keys().any(|k| !reached.snapshots.contains(k)))
-        || section(document, "packages")
-            .is_some_and(|map| map.keys().any(|k| !reached.packages.contains(k)));
+    let (snaps, pkgs, saw_optional) = closure_all_refs(document, kind)?;
+    let drop_snaps = collect_unreached(document, "snapshots", &snaps);
+    let drop_pkgs = collect_unreached(document, "packages", &pkgs);
+    let has_orphans = !drop_snaps.is_empty() || !drop_pkgs.is_empty();
+    let live_snaps: Option<HashSet<String>> = (kind == DocumentKind::Project
+        && !drop_snaps.is_empty())
+    .then(|| snaps.into_iter().map(str::to_owned).collect());
     if kind == DocumentKind::Project {
-        refresh_optional_in(document, Some(&reached.snapshots))?;
+        if saw_optional {
+            refresh_optional_in(document, live_snaps.as_ref())?;
+        } else {
+            clear_optional_flags(document, live_snaps.as_ref());
+        }
     }
-    retain(document, kind, reached, config)?;
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)?;
     Ok(has_orphans)
 }
 
@@ -84,7 +92,7 @@ pub(crate) fn refresh_optional(document: &mut Value) -> Result<(), LockfileError
 
 fn refresh_optional_in(
     document: &mut Value,
-    live: Option<&BTreeSet<String>>,
+    live: Option<&HashSet<String>>,
 ) -> Result<(), LockfileError> {
     let Some(snapshots) = section(document, "snapshots") else {
         return Ok(());
@@ -134,26 +142,61 @@ fn refresh_optional_in(
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));
     }
-    let required: Vec<_> = snapshots
-        .keys()
-        .map(|key| traversal.visited.contains(key.as_str()))
-        .collect();
-    for ((key, record), required) in document["snapshots"]
-        .as_object_mut()
-        .expect("snapshots")
-        .iter_mut()
-        .zip(required)
-    {
+    // Collect only keys whose `optional` flag actually needs to change.
+    let mut updates: Vec<(String, bool)> = Vec::new();
+    for (key, record) in snapshots {
         if live.is_some_and(|keys| !keys.contains(key)) {
             continue;
         }
-        if required {
-            record.as_object_mut().expect("snapshot").remove("optional");
-        } else {
-            record["optional"] = Value::Bool(true);
+        let required = traversal.visited.contains(key.as_str());
+        let has_optional = record.get("optional").is_some();
+        if required && has_optional {
+            updates.push((key.clone(), true));
+        } else if !required && record.get("optional") != Some(&Value::Bool(true)) {
+            updates.push((key.clone(), false));
+        }
+    }
+    if !updates.is_empty() {
+        let map = document["snapshots"].as_object_mut().expect("snapshots");
+        for (key, required) in updates {
+            let record = map
+                .get_mut(&key)
+                .expect("snapshot")
+                .as_object_mut()
+                .expect("snapshot");
+            if required {
+                record.remove("optional");
+            } else {
+                record.insert("optional".into(), Value::Bool(true));
+            }
         }
     }
     Ok(())
+}
+
+/// When no optional dependency edge exists in the reachable graph, every live
+/// snapshot is required and must not carry an `optional` flag.
+fn clear_optional_flags(document: &mut Value, live: Option<&HashSet<String>>) {
+    let Some(snapshots) = section(document, "snapshots") else {
+        return;
+    };
+    let updates: Vec<String> = snapshots
+        .iter()
+        .filter(|(key, record)| {
+            live.is_none_or(|keys| keys.contains(*key)) && record.get("optional").is_some()
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !updates.is_empty() {
+        let map = document["snapshots"].as_object_mut().expect("snapshots");
+        for key in updates {
+            map.get_mut(&key)
+                .expect("snapshot")
+                .as_object_mut()
+                .expect("snapshot")
+                .remove("optional");
+        }
+    }
 }
 
 /// Retaining old orphans also retains the records they reference. This avoids
@@ -164,72 +207,111 @@ pub(crate) fn prune_scoped(
     baseline: &Value,
     config: Option<&crate::WorkspaceConfig>,
 ) -> Result<(), LockfileError> {
-    let before = closure(baseline, kind, &keys(baseline, "importers"))?;
-    let orphans = |field, reached: &BTreeSet<String>| -> BTreeSet<String> {
-        section(baseline, field)
+    let (reached_snaps, reached_pkgs, saw_optional) = closure_all_refs(document, kind)?;
+    let mut drop_snaps = collect_unreached(document, "snapshots", &reached_snaps);
+    let mut drop_pkgs = collect_unreached(document, "packages", &reached_pkgs);
+    // If nothing in `document` is unreachable and every baseline snapshot/package is
+    // already reachable (hence present and validated) in `document`, no baseline
+    // orphan can affect pruning or validation.
+    let skip_baseline = drop_snaps.is_empty()
+        && drop_pkgs.is_empty()
+        && section(baseline, "snapshots")
             .into_iter()
-            .flat_map(|m| m.keys())
-            .filter(|key| !reached.contains(*key))
-            .cloned()
-            .collect()
+            .flatten()
+            .all(|(k, _)| reached_snaps.contains(k.as_str()))
+        && section(baseline, "packages")
+            .into_iter()
+            .flatten()
+            .all(|(k, _)| reached_pkgs.contains(k.as_str()));
+    let live_snaps: Option<HashSet<String>> =
+        (!drop_snaps.is_empty()).then(|| reached_snaps.iter().map(|s| (*s).to_owned()).collect());
+    let (old_snapshots, old_packages) = if skip_baseline {
+        drop((reached_snaps, reached_pkgs));
+        (BTreeSet::new(), BTreeSet::new())
+    } else {
+        let (before_snaps, before_pkgs, _) = closure_all_refs(baseline, kind)?;
+        let mut old_snaps = collect_unreached_set(baseline, "snapshots", &before_snaps);
+        let old_pkgs = collect_unreached_set(baseline, "packages", &before_pkgs);
+        old_snaps.retain(|key| !reached_snaps.contains(key.as_str()));
+        drop((reached_snaps, reached_pkgs));
+        (old_snaps, old_pkgs)
     };
-    let mut old_snapshots = orphans("snapshots", &before.snapshots);
-    let old_packages = orphans("packages", &before.packages);
-    drop(before);
-    let mut reached = closure(document, kind, &keys(document, "importers"))?;
-    refresh_optional_in(document, Some(&reached.snapshots))?;
-    old_snapshots.retain(|key| !reached.snapshots.contains(key));
+
+    if saw_optional {
+        refresh_optional_in(document, live_snaps.as_ref())?;
+    } else {
+        clear_optional_flags(document, live_snaps.as_ref());
+    }
     if !old_snapshots.is_empty() {
         let retained =
             closure_with_snapshots(document, None, kind, &BTreeSet::new(), &old_snapshots)?;
-        reached.snapshots.extend(retained.snapshots);
-        reached.packages.extend(retained.packages);
+        drop_snaps.retain(|k| !retained.snapshots.contains(k));
+        drop_pkgs.retain(|k| !retained.packages.contains(k));
     }
-    let mut issues = Vec::new();
-    for key in &old_packages {
-        match document["packages"].get(key) {
-            Some(package) => check_package_record(package, kind, key, &mut issues),
-            None => issues.push(issue(
-                kind,
-                &["packages", key],
-                format!("missing package {key}"),
-            )),
+    if !old_packages.is_empty() {
+        let mut issues = Vec::new();
+        for key in &old_packages {
+            match document["packages"].get(key) {
+                Some(package) => check_package_record(package, kind, key, &mut issues),
+                None => issues.push(issue(
+                    kind,
+                    &["packages", key],
+                    format!("missing package {key}"),
+                )),
+            }
         }
+        if !issues.is_empty() {
+            return Err(LockfileError::InvalidGraph(issues));
+        }
+        drop_pkgs.retain(|k| !old_packages.contains(k));
     }
-    if !issues.is_empty() {
-        return Err(LockfileError::InvalidGraph(issues));
-    }
-    reached.packages.extend(old_packages);
-    retain(document, kind, reached, config)
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
 }
 
-fn retain(
+fn collect_unreached(document: &Value, field: &str, keep: &HashSet<&str>) -> Vec<String> {
+    let Some(map) = section(document, field) else {
+        return Vec::new();
+    };
+    if map.len() == keep.len() && map.keys().all(|k| keep.contains(k.as_str())) {
+        return Vec::new();
+    }
+    map.keys()
+        .filter(|k| !keep.contains(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn collect_unreached_set(document: &Value, field: &str, keep: &HashSet<&str>) -> BTreeSet<String> {
+    let Some(map) = section(document, field) else {
+        return BTreeSet::new();
+    };
+    if map.len() == keep.len() && map.keys().all(|k| keep.contains(k.as_str())) {
+        return BTreeSet::new();
+    }
+    map.keys()
+        .filter(|k| !keep.contains(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn drop_and_check(
     document: &mut Value,
     kind: DocumentKind,
-    reached: DependencyClosure,
+    drop_snaps: Vec<String>,
+    drop_pkgs: Vec<String>,
     config: Option<&crate::WorkspaceConfig>,
 ) -> Result<(), LockfileError> {
-    for (name, keep) in [
-        ("snapshots", reached.snapshots),
-        ("packages", reached.packages),
-    ] {
-        if let Some(map) = document.get_mut(name).and_then(Value::as_object_mut) {
-            map.retain(|key, _| keep.contains(key));
+    for (name, dropped) in [("snapshots", drop_snaps), ("packages", drop_pkgs)] {
+        if !dropped.is_empty()
+            && let Some(map) = document.get_mut(name).and_then(Value::as_object_mut)
+        {
+            for key in dropped {
+                map.remove(&key);
+            }
         }
     }
     let mut issues = Vec::new();
-    if let Err(error) = crate::LockSettings::from_document(
-        document,
-        config.and_then(|cfg| cfg.pnpm_version.as_ref()),
-    ) {
-        issues.push(issue(kind, &["settings"], error.to_string()));
-    }
-    let overrides = schema::unconditional_overrides(document);
-    let links = LinkedProjects::new(document.get("importers"));
-    for (key, importer) in section(document, "importers").into_iter().flatten() {
-        check_catalogs(document, &links, importer, kind, key, config, &mut issues);
-        check_overrides(&overrides, importer, kind, key, &mut issues);
-    }
+    check_importer_rules(document, kind, config, &mut issues);
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));
     }

@@ -50,6 +50,9 @@ fn mapping_end(text: &str) -> usize {
 }
 
 fn blocks(text: &str, level: usize) -> Option<Vec<(String, Range<usize>)>> {
+    if let Some(ranges) = super::fast::block_ranges(text, level) {
+        return Some(ranges);
+    }
     let mut opts = options(text.len());
     opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
     let Locations(keys) = serde_saphyr::from_str_with_options(text, opts).ok()?;

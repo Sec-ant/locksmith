@@ -1,8 +1,8 @@
+use std::fmt::Write as _;
+
 use super::implicit::resolves_implicitly;
 use crate::yaml::INDENT;
 
-/// Scalar styles, mirroring the fork's `STYLE_*` constants. `Folded` never
-/// occurs here because `lineWidth` is `-1`.
 enum ScalarStyle {
     Plain,
     Single,
@@ -10,9 +10,8 @@ enum ScalarStyle {
     Literal,
 }
 
-/// Render a string scalar. Mirrors the fork's `writeScalar` under the lockfile
-/// options (`quotingType` single, `noCompatMode`, `lineWidth: -1`,
-/// `forceQuotes` off).
+/// Render a string scalar under pnpm's lockfile options (`quotingType: '\''`,
+/// `noCompatMode`, `lineWidth: -1`, `forceQuotes: false`).
 pub(super) fn write_scalar(string: &str, level: usize, single_line: bool, inblock: bool) -> String {
     let mut out = String::new();
     write_scalar_into(&mut out, string, level, single_line, inblock);
@@ -49,290 +48,160 @@ pub(super) fn write_scalar_into(
         }
         ScalarStyle::Double => {
             out.push('"');
-            out.push_str(&escape_string(string));
+            for ch in string.chars() {
+                if let Some(seq) = escape_sequence(ch) {
+                    out.push_str(seq);
+                } else if is_printable(ch) {
+                    out.push(ch);
+                } else {
+                    let code = ch as u32;
+                    let (handle, width) = if code <= 0xFF {
+                        ('x', 2)
+                    } else if code <= 0xFFFF {
+                        ('u', 4)
+                    } else {
+                        ('U', 8)
+                    };
+                    let _ = write!(out, r"\{handle}{code:0width$X}");
+                }
+            }
             out.push('"');
         }
         ScalarStyle::Literal => {
             let indent = INDENT * level.max(1);
             out.push('|');
-            out.push_str(&block_header(string));
-            out.push_str(&drop_ending_newline(&indent_string(string, indent)));
-        }
-    }
-}
-
-/// Mirrors the fork's `chooseScalarStyle` under lockfile options.
-fn choose_scalar_style(string: &str, single_line_only: bool, inblock: bool) -> ScalarStyle {
-    let Some(scan) = scan_scalar(string, single_line_only, inblock) else {
-        return ScalarStyle::Double;
-    };
-    if scan.has_line_break {
-        return ScalarStyle::Literal;
-    }
-    if scan.plain && !resolves_implicitly(string) {
-        return ScalarStyle::Plain;
-    }
-    ScalarStyle::Single
-}
-
-/// What the scan of a scalar's characters found, or `None` when one of them
-/// is unprintable and the scalar has to be double-quoted.
-struct ScalarScan {
-    plain: bool,
-    has_line_break: bool,
-}
-
-/// A `single_line_only` scalar has nowhere to put a line break, so a line
-/// feed counts as unprintable rather than selecting the literal style.
-fn scan_scalar(string: &str, single_line_only: bool, inblock: bool) -> Option<ScalarScan> {
-    if string.is_ascii() {
-        let bytes = string.as_bytes();
-        let first = u32::from(*bytes.first()?);
-        let last = u32::from(*bytes.last()?);
-        let mut scan = ScalarScan {
-            plain: is_plain_safe_first(first) && is_plain_safe_last(last),
-            has_line_break: false,
-        };
-        let mut prev: Option<u32> = None;
-        for &byte in bytes {
-            let code = u32::from(byte);
-            if code == CHAR_LINE_FEED && !single_line_only {
-                scan.has_line_break = true;
-            } else if !is_printable(code) {
-                return None;
+            if string.trim_start_matches('\n').starts_with(' ') {
+                let _ = write!(out, "{INDENT}");
             }
-            scan.plain = scan.plain && is_plain_safe(code, prev, inblock);
-            prev = Some(code);
+            out.push_str(if string.ends_with("\n\n") || string == "\n" {
+                "+"
+            } else if string.ends_with('\n') {
+                ""
+            } else {
+                "-"
+            });
+            out.push('\n');
+            let body_start = out.len();
+            for line in string.split_inclusive('\n') {
+                if line != "\n" {
+                    out.extend(std::iter::repeat_n(' ', indent));
+                }
+                out.push_str(line);
+            }
+            if out.len() > body_start && out.ends_with('\n') {
+                out.pop();
+            }
         }
-        return Some(scan);
     }
-    let mut chars = string.chars();
-    let first = u32::from(chars.next()?);
-    let last = chars.next_back().map_or(first, u32::from);
-    let mut scan = ScalarScan {
-        plain: is_plain_safe_first(first) && is_plain_safe_last(last),
-        has_line_break: false,
+}
+
+fn choose_scalar_style(string: &str, single_line_only: bool, inblock: bool) -> ScalarStyle {
+    let scan = if string.is_ascii() {
+        let bytes = string.as_bytes();
+        scan_chars(
+            bytes.iter().map(|&b| b as char),
+            bytes[0] as char,
+            *bytes.last().unwrap() as char,
+            single_line_only,
+            inblock,
+        )
+    } else {
+        let mut chars = string.chars();
+        let first = chars.next().unwrap();
+        let last = chars.next_back().unwrap_or(first);
+        scan_chars(string.chars(), first, last, single_line_only, inblock)
     };
-    let mut prev: Option<u32> = None;
-    for ch in string.chars() {
-        let code = u32::from(ch);
-        if code == CHAR_LINE_FEED && !single_line_only {
-            scan.has_line_break = true;
-        } else if !is_printable(code) {
+    match scan {
+        None => ScalarStyle::Double,
+        Some((_, true)) => ScalarStyle::Literal,
+        Some((true, false)) if !resolves_implicitly(string) => ScalarStyle::Plain,
+        Some(_) => ScalarStyle::Single,
+    }
+}
+
+fn scan_chars(
+    chars: impl Iterator<Item = char>,
+    first: char,
+    last: char,
+    single_line_only: bool,
+    inblock: bool,
+) -> Option<(bool, bool)> {
+    let mut plain = is_plain_safe_first(first) && !matches!(last, ' ' | '\t' | ':');
+    let mut has_line_break = false;
+    let mut prev: Option<char> = None;
+    for ch in chars {
+        if ch == '\n' && !single_line_only {
+            has_line_break = true;
+        } else if !is_printable(ch) {
             return None;
         }
-        scan.plain = scan.plain && is_plain_safe(code, prev, inblock);
-        prev = Some(code);
+        plain = plain && is_plain_safe(ch, prev, inblock);
+        prev = Some(ch);
     }
-    Some(scan)
+    Some((plain, has_line_break))
 }
 
-const CHAR_TAB: u32 = 0x09;
-
-const CHAR_LINE_FEED: u32 = 0x0A;
-
-const CHAR_CARRIAGE_RETURN: u32 = 0x0D;
-
-const CHAR_SPACE: u32 = 0x20;
-
-const CHAR_SHARP: u32 = 0x23;
-
-const CHAR_COLON: u32 = 0x3A;
-
-const CHAR_COMMA: u32 = 0x2C;
-
-const CHAR_LEFT_SQUARE_BRACKET: u32 = 0x5B;
-
-const CHAR_RIGHT_SQUARE_BRACKET: u32 = 0x5D;
-
-const CHAR_LEFT_CURLY_BRACKET: u32 = 0x7B;
-
-const CHAR_RIGHT_CURLY_BRACKET: u32 = 0x7D;
-
-const CHAR_BOM: u32 = 0xFEFF;
-
-fn is_whitespace(code: u32) -> bool {
-    code == CHAR_SPACE || code == CHAR_TAB
-}
-
-fn is_printable(code: u32) -> bool {
-    (0x00020..=0x00007E).contains(&code)
-        || ((0x000A1..=0x00D7FF).contains(&code) && code != 0x2028 && code != 0x2029)
-        || ((0x0E000..=0x00FFFD).contains(&code) && code != CHAR_BOM)
+fn is_printable(ch: char) -> bool {
+    let code = ch as u32;
+    (0x00020..=0x0007E).contains(&code)
+        || ((0x000A1..=0x0D7FF).contains(&code) && code != 0x2028 && code != 0x2029)
+        || ((0x0E000..=0x0FFFD).contains(&code) && code != 0xFEFF)
         || (0x10000..=0x10FFFF).contains(&code)
 }
 
-fn is_ns_char_or_whitespace(code: u32) -> bool {
-    is_printable(code) && code != CHAR_BOM && code != CHAR_CARRIAGE_RETURN && code != CHAR_LINE_FEED
-}
-
-fn is_plain_safe_first(code: u32) -> bool {
-    is_printable(code)
-        && code != CHAR_BOM
-        && !is_whitespace(code)
+fn is_plain_safe_first(ch: char) -> bool {
+    is_printable(ch)
         && !matches!(
-            code,
-            0x2D | // -
-            0x3F | // ?
-            CHAR_COLON
-                | CHAR_COMMA
-                | CHAR_LEFT_SQUARE_BRACKET
-                | CHAR_RIGHT_SQUARE_BRACKET
-                | CHAR_LEFT_CURLY_BRACKET
-                | CHAR_RIGHT_CURLY_BRACKET
-                | CHAR_SHARP
-                | 0x26 | // &
-            0x2A | // *
-            0x21 | // !
-            0x7C | // |
-            0x3D | // =
-            0x3E | // >
-            0x27 | // '
-            0x22 | // "
-            0x25 | // %
-            0x40 | // @
-            0x60, // `
+            ch,
+            ' ' | '\t'
+                | '-'
+                | '?'
+                | ':'
+                | ','
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '='
+                | '>'
+                | '\''
+                | '"'
+                | '%'
+                | '@'
+                | '`'
         )
 }
 
-fn is_plain_safe_last(code: u32) -> bool {
-    !is_whitespace(code) && code != CHAR_COLON
+fn is_plain_safe(ch: char, prev: Option<char>, inblock: bool) -> bool {
+    let printable = is_printable(ch);
+    let non_space = printable && !matches!(ch, ' ' | '\t');
+    let base = printable && (inblock || !matches!(ch, ',' | '[' | ']' | '{' | '}'));
+    let prev_ns = prev.is_some_and(|p| is_printable(p) && !matches!(p, ' ' | '\t'));
+    (prev_ns && ch == '#') || (base && ch != '#' && (prev != Some(':') || non_space))
 }
 
-fn is_plain_safe(code: u32, prev: Option<u32>, inblock: bool) -> bool {
-    let code_is_ns_or_ws = is_ns_char_or_whitespace(code);
-    let code_is_ns = code_is_ns_or_ws && !is_whitespace(code);
-    let base = code_is_ns_or_ws && (inblock || !is_flow_indicator(code));
-    let prev_is_colon = prev == Some(CHAR_COLON);
-    let prev_is_ns =
-        prev.is_some_and(|prev| is_ns_char_or_whitespace(prev) && !is_whitespace(prev));
-    // change to true on '[^ ]#'
-    if prev_is_ns && code == CHAR_SHARP {
-        return true;
-    }
-    // change to true on ':[^ ]'
-    if prev_is_colon && code_is_ns {
-        return base;
-    }
-    // ns-plain-char: a non-`#` base character that isn't the `: ` sequence.
-    base && code != CHAR_SHARP && (!prev_is_colon || code_is_ns)
-}
-
-/// The characters that end a plain scalar inside a flow collection.
-fn is_flow_indicator(code: u32) -> bool {
-    matches!(
-        code,
-        CHAR_COMMA
-            | CHAR_LEFT_SQUARE_BRACKET
-            | CHAR_RIGHT_SQUARE_BRACKET
-            | CHAR_LEFT_CURLY_BRACKET
-            | CHAR_RIGHT_CURLY_BRACKET,
-    )
-}
-
-/// Mirrors the fork's `escapeString` (with `escapeSeq` table and hex fallback).
-fn escape_string(string: &str) -> String {
-    let mut result = String::new();
-    for ch in string.chars() {
-        let code = u32::from(ch);
-        if let Some(seq) = escape_sequence(code) {
-            result.push_str(seq);
-        } else if is_printable(code) {
-            result.push(ch);
-        } else {
-            result.push_str(&encode_hex(code));
-        }
-    }
-    result
-}
-
-fn escape_sequence(code: u32) -> Option<&'static str> {
-    Some(match code {
-        0x00 => r"\0",
-        0x07 => r"\a",
-        0x08 => r"\b",
-        0x09 => r"\t",
-        0x0A => r"\n",
-        0x0B => r"\v",
-        0x0C => r"\f",
-        0x0D => r"\r",
-        0x1B => r"\e",
-        0x22 => r#"\""#,
-        0x5C => r"\\",
-        0x85 => r"\N",
-        0xA0 => r"\_",
-        0x2028 => r"\L",
-        0x2029 => r"\P",
+fn escape_sequence(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '\x00' => r"\0",
+        '\x07' => r"\a",
+        '\x08' => r"\b",
+        '\t' => r"\t",
+        '\n' => r"\n",
+        '\x0B' => r"\v",
+        '\x0C' => r"\f",
+        '\r' => r"\r",
+        '\x1B' => r"\e",
+        '"' => r#"\""#,
+        '\\' => r"\\",
+        '\u{85}' => r"\N",
+        '\u{A0}' => r"\_",
+        '\u{2028}' => r"\L",
+        '\u{2029}' => r"\P",
         _ => return None,
     })
-}
-
-fn encode_hex(code: u32) -> String {
-    let hex = format!("{code:X}");
-    let (handle, width) = if code <= 0xFF {
-        ('x', 2)
-    } else if code <= 0xFFFF {
-        ('u', 4)
-    } else {
-        ('U', 8)
-    };
-    format!(r"\{handle}{hex:0>width$}")
-}
-
-fn block_header(string: &str) -> String {
-    let indicator = if needs_indent_indicator(string) {
-        INDENT.to_string()
-    } else {
-        String::new()
-    };
-    let bytes = string.as_bytes();
-    let clip = bytes.last() == Some(&b'\n');
-    let keep = clip && (bytes.get(bytes.len().wrapping_sub(2)) == Some(&b'\n') || string == "\n");
-    let chomp = if keep {
-        "+"
-    } else if clip {
-        ""
-    } else {
-        "-"
-    };
-    format!("{indicator}{chomp}\n")
-}
-
-fn needs_indent_indicator(string: &str) -> bool {
-    let trimmed = string.trim_start_matches('\n');
-    trimmed.starts_with(' ')
-}
-
-fn drop_ending_newline(string: &str) -> String {
-    string.strip_suffix('\n').unwrap_or(string).to_string()
-}
-
-fn indent_string(string: &str, spaces: usize) -> String {
-    let indent: String = std::iter::repeat_n(' ', spaces).collect();
-    let mut result = String::new();
-    for line in split_keep_newlines(string) {
-        if !line.is_empty() && line != "\n" {
-            result.push_str(&indent);
-        }
-        result.push_str(line);
-    }
-    result
-}
-
-/// Split into lines that keep their trailing `\n`, mirroring the manual scan in
-/// the fork's `indentString`.
-fn split_keep_newlines(string: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let bytes = string.as_bytes();
-    while start < bytes.len() {
-        if let Some(offset) = string[start..].find('\n') {
-            lines.push(&string[start..=(start + offset)]);
-            start += offset + 1;
-        } else {
-            lines.push(&string[start..]);
-            start = bytes.len();
-        }
-    }
-    lines
 }

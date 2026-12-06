@@ -208,14 +208,7 @@ impl<'a> Merger<'a> {
                             .map(|(name, _)| name),
                     );
                 }
-                names.extend(
-                    snapshot
-                        .get("transitivePeerDependencies")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str),
-                );
+                names.extend(graph::transitive(snapshot));
                 let own = doc
                     .get("packages")
                     .and_then(|packages| packages.get(pin::package_key(key)))
@@ -365,21 +358,7 @@ fn contextual_bindings(
 ) -> Option<Bindings> {
     let snapshot = doc.get("snapshots")?.get(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let mut names: BTreeSet<&str> = package
-        .get("peerDependencies")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    names.extend(
-        snapshot
-            .get("transitivePeerDependencies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str),
-    );
+    let names = super::peer_names(package, snapshot);
     let mut peers = BTreeMap::new();
     for name in names {
         let value = ["dependencies", "optionalDependencies"]
