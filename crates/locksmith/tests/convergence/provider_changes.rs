@@ -461,6 +461,124 @@ fn a_new_publish_directory_connects_an_unchanged_consumer_to_its_peer_provider()
 }
 
 #[test]
+fn unrelated_peer_consumer_and_linked_members_keep_their_pins() {
+    let make = |updated: bool| {
+        let version = if updated { "2.0.0" } else { "1.0.0" };
+        lock(
+            json!({
+                "app":{"dependencies":{"foo":{"specifier":version,"version":version}}},
+                "other":{"dependencies":{"foo":{"specifier":"*","version":version}}},
+                "linked":{"dependencies":{"static":{"specifier":"workspace:*","version":"link:../static"}}},
+                "static":{}
+            }),
+            json!({format!("foo@{version}"): {}}),
+        )
+    };
+    let base = make(false);
+    let installed = make(true);
+    let before = json!({"dependencies":{"foo":"1.0.0"}});
+    let after = json!({"dependencies":{"foo":"2.0.0"}});
+    let other = json!({"peerDependencies":{"foo":"*"}});
+    let result = converge(
+        &base,
+        &installed,
+        &[
+            change("app", &before, &after),
+            change("other", &other, &other),
+        ],
+        Default::default(),
+    )
+    .unwrap();
+    let output = result.project().unwrap();
+    for id in ["other", "linked", "static"] {
+        assert_eq!(
+            output["importers"][id],
+            base.project().unwrap()["importers"][id]
+        );
+    }
+    assert_eq!(
+        output["importers"]["app"],
+        installed.project().unwrap()["importers"]["app"]
+    );
+}
+
+#[test]
+fn an_affected_consumer_cannot_adopt_an_unchanged_manifest_specifier_drift() {
+    let make = |specifier: &str| {
+        lock(
+            json!({
+                "app":{"dependencies":{"lib":{"specifier":specifier,"version":"link:../lib"}}},
+                "lib":{}
+            }),
+            json!({}),
+        )
+    };
+    let before = json!({"version":"1.0.0"});
+    let after = json!({"version":"2.0.0"});
+    let error = converge(
+        &make("workspace:*"),
+        &make("workspace:^"),
+        &[change("lib", &before, &after)],
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, LockfileError::ManifestMismatch{importer,message,..}
+        if importer=="app" && message.contains("affected dependency lib changed without a manifest change"))
+    );
+}
+
+#[test]
+fn an_adopted_dependency_uses_the_retained_root_peer_scope() {
+    // The selected edit replaces a package alias with its canonical name.
+    // The unrelated root install introduced an optional peer; keep the
+    // baseline root and the witness for the package without that peer.
+    let make = |installed: bool| {
+        let mut importers = json!({".":{},"app":{}});
+        let mut snapshots = json!({});
+        if installed {
+            importers["."]["dependencies"] =
+                json!({"host":{"specifier":"2.0.0","version":"2.0.0"}});
+            importers["app"]["dependencies"] =
+                json!({"widget":{"specifier":"1.0.0","version":"1.0.0(host@2.0.0)"}});
+            snapshots["widget@1.0.0(host@2.0.0)"] =
+                json!({"optionalDependencies":{"host":"2.0.0"}});
+            snapshots["host@2.0.0"] = json!({});
+        } else {
+            importers["app"]["dependencies"] =
+                json!({"legacy":{"specifier":"npm:widget@1.0.0","version":"widget@1.0.0"}});
+            snapshots["widget@1.0.0"] = json!({});
+        }
+        let mut doc = lock(importers, snapshots).project().unwrap().clone();
+        doc["packages"]["widget@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+        doc["packages"]["widget@1.0.0"]["peerDependenciesMeta"] = json!({"host":{"optional":true}});
+        parse(doc)
+    };
+    let before = json!({"dependencies":{"legacy":"npm:widget@1.0.0"}});
+    let after = json!({"dependencies":{"widget":"1.0.0"}});
+    let result = converge(
+        &make(false),
+        &make(true),
+        &[change("app", &before, &after)],
+        Default::default(),
+    )
+    .unwrap();
+    let output = result.project().unwrap();
+    assert_eq!(output["importers"]["."], json!({}));
+    assert_eq!(
+        output["importers"]["app"]["dependencies"],
+        json!({"widget":{"specifier":"1.0.0","version":"1.0.0"}})
+    );
+    assert_eq!(output["snapshots"], json!({"widget@1.0.0":{}}));
+    result
+        .validate(locksmith::ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_changed_local_provider_rebinds_its_sibling_and_keeps_the_siblings_other_dependencies() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
     use md5::{Digest, Md5};

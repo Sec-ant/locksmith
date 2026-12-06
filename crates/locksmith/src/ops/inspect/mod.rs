@@ -239,7 +239,7 @@ pub fn inspect(
             }
         })
         .collect();
-    let impact = impact::Impact::build(doc)?;
+    let impact = impact::Impact::build(doc);
     let reachable_snapshots = impact.attribute(&mut peers);
     peers.sort_by(|a, b| {
         a.requirement

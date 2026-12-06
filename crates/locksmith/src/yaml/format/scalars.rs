@@ -57,10 +57,9 @@ pub(super) fn write_scalar_into(
                     let code = ch as u32;
                     let (handle, width) = if code <= 0xFF {
                         ('x', 2)
-                    } else if code <= 0xFFFF {
-                        ('u', 4)
                     } else {
-                        ('U', 8)
+                        // All supplementary-plane scalar values are printable.
+                        ('u', 4)
                     };
                     let _ = write!(out, r"\{handle}{code:0width$X}");
                 }

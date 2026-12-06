@@ -365,22 +365,20 @@ fn workspace_manifests(
     let (before, committed_oids) = before_res?;
     if let Some(items) = after_res? {
         for (id, item) in items {
-            match item {
-                WorktreeManifest::Loaded(Some(manifest)) => {
-                    after.insert(id, manifest);
-                }
-                WorktreeManifest::Loaded(None) => {}
+            let manifest = match item {
+                WorktreeManifest::Loaded(manifest) => manifest,
                 WorktreeManifest::Clean(index_oid) => {
                     if committed_oids
                         .get(&id)
                         .is_some_and(|(name, oid)| name == "package.json" && oid == &index_oid)
                     {
-                        after.insert(id.clone(), before[&id].clone());
-                    } else if let Some(manifest) = workspace::read_manifest(&id, working_file)? {
-                        after.insert(id, manifest);
+                        Some(before[&id].clone())
+                    } else {
+                        workspace::read_manifest(&id, working_file)?
                     }
                 }
-            }
+            };
+            after.extend(manifest.map(|manifest| (id, manifest)));
         }
     }
     Ok([before, after])

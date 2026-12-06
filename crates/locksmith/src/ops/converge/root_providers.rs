@@ -82,20 +82,32 @@ pub(super) fn bind(
     // Resolve the root first so workspace members inherit its final providers.
     let mut root_unchanged = docs
         .map(|doc| !inherit || doc.get("importers").and_then(|m| m.get(".")) == importers.get("."));
-    let mut ids: BTreeSet<String> = if root_unchanged[0] {
-        // When root is unchanged, unchanged importers can never need rebinding.
-        retained.keys().chain(adopted.keys()).cloned().collect()
-    } else {
-        importers.keys()
-    };
-    if importers.get(".").is_some() && !unchanged.contains(".") {
-        ids.insert(".".into());
-    }
-    let mut order: Vec<String> = ids.take(".").into_iter().chain(ids).collect();
+    let root_was_unchanged = root_unchanged[0];
+    let mut order = vec![String::from(".")];
     let mut idx = 0usize;
-    let mut expanded_unchanged = !root_unchanged[0];
-    while idx < order.len() {
-        let id = order[idx].clone();
+    loop {
+        if idx == 1 {
+            // The root bindings are final now; only members affected by their
+            // own edits or by a root change can need rebinding.
+            root_unchanged = docs.map(|doc| {
+                !inherit || doc.get("importers").and_then(|m| m.get(".")) == importers.get(".")
+            });
+            let mut ids: BTreeSet<String> = if root_unchanged[0] {
+                retained.keys().chain(adopted.keys()).cloned().collect()
+            } else {
+                importers.keys()
+            };
+            ids.remove(".");
+            order.extend(ids);
+            if root_was_unchanged {
+                // Preserve the selection order: edited members first, then
+                // those whose inherited scope changed while binding the root.
+                order[1..].sort_by_key(|id| unchanged.contains(id));
+            }
+        }
+        let Some(id) = order.get(idx).cloned() else {
+            break;
+        };
         idx += 1;
         let is_unchanged = unchanged.contains(&id);
         let retained_edges = if is_unchanged {
@@ -200,13 +212,14 @@ pub(super) fn bind(
                         if pin.side == 0 {
                             if unchanged.remove(&id) {
                                 let mut old_edges = Map::new();
-                                if let Some(old_obj) = docs[0]["importers"][&id].as_object() {
-                                    for group in schema::DEPENDENCY_GROUPS {
-                                        if let Some(deps) = old_obj.get(group)
-                                            && deps.as_object().is_some_and(|m| !m.is_empty())
-                                        {
-                                            old_edges.insert(group.into(), deps.clone());
-                                        }
+                                let old_obj = docs[0]["importers"][&id]
+                                    .as_object()
+                                    .expect("unchanged importer exists");
+                                for group in schema::DEPENDENCY_GROUPS {
+                                    if let Some(deps) = old_obj.get(group)
+                                        && deps.as_object().is_some_and(|m| !m.is_empty())
+                                    {
+                                        old_edges.insert(group.into(), deps.clone());
                                     }
                                 }
                                 retained.insert(id.clone(), Value::Object(old_edges));
@@ -236,17 +249,6 @@ pub(super) fn bind(
                     &["importers", &id],
                     "peer bindings do not reach a stable context",
                 ));
-            }
-        }
-        if id == "." {
-            root_unchanged = docs.map(|doc| {
-                !inherit || doc.get("importers").and_then(|m| m.get(".")) == importers.get(".")
-            });
-            if !root_unchanged[0] && !expanded_unchanged {
-                expanded_unchanged = true;
-                let mut rest: BTreeSet<String> = unchanged.iter().cloned().collect();
-                rest.remove(".");
-                order.extend(rest);
             }
         }
     }

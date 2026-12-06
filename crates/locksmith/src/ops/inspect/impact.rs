@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use super::{ExternalLink, LinkSource, PeerGroup};
 use crate::{
-    DocumentKind, LockfileError, Value,
+    DocumentKind, Value,
     model::{graph, schema},
 };
 use indexmap::IndexMap;
@@ -22,7 +22,8 @@ pub(super) struct Impact<'a> {
 }
 
 impl<'a> Impact<'a> {
-    pub(super) fn build(doc: &'a Value) -> Result<Self, LockfileError> {
+    /// Construct the impact index from the graph already validated by inspect.
+    pub(super) fn build(doc: &'a Value) -> Self {
         #[cfg(feature = "bench-profile")]
         let _span = crate::profile::span("inspect_graph");
         let snapshot_map = graph::section(doc, "snapshots");
@@ -40,30 +41,29 @@ impl<'a> Impact<'a> {
                     true,
                     &mut issues,
                     |_, name, pin, _| {
-                        if let Some(relative) = pin.strip_prefix("link:") {
-                            let id = links.resolve(key, relative);
-                            if !importers.is_some_and(|m| m.contains_key(&id)) {
-                                external_links.insert(ExternalLink {
-                                    source_kind: LinkSource::Importer,
-                                    from: key.clone(),
-                                    dependency: name.to_string(),
-                                    target: id,
-                                });
-                            }
+                        let relative = pin
+                            .strip_prefix("link:")
+                            .expect("a validated snapshot-free graph contains only links");
+                        let id = links.resolve(key, relative);
+                        if !importers.is_some_and(|m| m.contains_key(&id)) {
+                            external_links.insert(ExternalLink {
+                                source_kind: LinkSource::Importer,
+                                from: key.clone(),
+                                dependency: name.to_string(),
+                                target: id,
+                            });
                         }
                     },
                 );
             }
-            if !issues.is_empty() {
-                return Err(LockfileError::InvalidGraph(issues));
-            }
-            return Ok(Self {
+            assert!(issues.is_empty(), "inspection graph was validated");
+            return Self {
                 graph: DiGraph::new(),
                 roots: Vec::new(),
                 direct: Vec::new(),
                 snapshots: IndexMap::new(),
                 external_links,
-            });
+            };
         }
         let mut graph = DiGraph::new();
         let mut nodes = |section| -> IndexMap<&'a str, NodeIndex> {
@@ -143,16 +143,14 @@ impl<'a> Impact<'a> {
             edges.sort_unstable();
             edges.dedup();
         }
-        if !issues.is_empty() {
-            return Err(LockfileError::InvalidGraph(issues));
-        }
-        Ok(Self {
+        assert!(issues.is_empty(), "inspection graph was validated");
+        Self {
             graph,
             roots,
             direct,
             snapshots,
             external_links,
-        })
+        }
     }
 
     pub(super) fn attribute(&self, groups: &mut [PeerGroup]) -> usize {

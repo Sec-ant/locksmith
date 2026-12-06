@@ -53,14 +53,14 @@ pub(crate) fn parallel_chunks<T: Sync, R: Send>(
     min_per_worker: usize,
     f: impl Fn(&[T]) -> R + Sync,
 ) -> Vec<R> {
-    if items.len() < min_len {
-        return vec![f(items)];
-    }
-    let cpus = std::thread::available_parallelism().map_or(2, |c| c.get());
-    let workers = cpus
-        .min(max_workers)
-        .min(items.len().div_ceil(min_per_worker))
-        .max(1);
+    let workers = if items.len() < min_len {
+        1
+    } else {
+        let cpus = std::thread::available_parallelism().map_or(2, |c| c.get());
+        cpus.min(max_workers)
+            .min(items.len().div_ceil(min_per_worker))
+            .max(1)
+    };
     if workers <= 1 {
         return vec![f(items)];
     }

@@ -31,7 +31,7 @@ pub(super) fn from_edges(
     let (protected_snapshots, protected_packages) = graph::closure_refs_from_edges(
         baseline,
         retained,
-        baseline.get("importers").map(|m| (m, unchanged)),
+        graph::section(baseline, "importers").map(|m| (m, unchanged)),
         &baseline_peers,
     )?;
     let snapshots = [baseline, current].map(|doc| graph::section(doc, "snapshots"));

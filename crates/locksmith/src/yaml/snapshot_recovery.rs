@@ -126,9 +126,11 @@ impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
 
 impl<'de> Visitor<'de> for RecoveredDocumentSeed<'_> {
     type Value = RecoveredMap;
+    // patchcov: coverage ignore reason="serde-saphyr deserialize_map rejects non-maps directly without calling Visitor::expecting"
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a lockfile mapping")
     }
+    // patchcov: coverage end
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut result = RecoveredMap::default();
         while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
@@ -179,9 +181,11 @@ impl<'de> DeserializeSeed<'de> for SnapshotsSeed<'_> {
 
 impl<'de> Visitor<'de> for SnapshotsSeed<'_> {
     type Value = RecoveredMap;
+    // patchcov: coverage ignore reason="serde-saphyr deserialize_map rejects non-maps directly without calling Visitor::expecting"
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a snapshot mapping")
     }
+    // patchcov: coverage end
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut result = RecoveredMap::default();
         while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
@@ -216,9 +220,11 @@ impl<'de> Deserialize<'de> for StrictValue {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = StrictValue;
+            // patchcov: coverage ignore reason="the visitor implements every node type emitted by serde-saphyr deserialize_any"
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a strict value")
             }
+            // patchcov: coverage end
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(StrictValue(Value::Null))
             }
@@ -270,9 +276,11 @@ impl<'de> Deserialize<'de> for ImporterEntries {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = ImporterEntries;
+            // patchcov: coverage ignore reason="serde-saphyr deserialize_map rejects non-maps directly without calling Visitor::expecting"
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("importers")
             }
+            // patchcov: coverage end
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut entries = Map::new();
                 while let Some(path) = map.next_key::<String>()? {

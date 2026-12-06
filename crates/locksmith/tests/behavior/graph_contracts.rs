@@ -42,6 +42,66 @@ fn workspace_validation_checks_pnpmfile_checksum_with_effective_manifests() {
 }
 
 #[test]
+fn workspace_validation_checks_every_range_in_a_large_manifest() {
+    let mut doc = graph(json!({".": {}}), json!({}));
+    let mut manifest = json!({});
+    for i in 1..=256 {
+        let name = format!("dep-{i:03}");
+        let specifier = format!("^{i}.0");
+        let version = format!("{i}.1.0");
+        doc["importers"]["."]["dependencies"][&name] =
+            json!({"specifier":specifier,"version":version});
+        manifest["dependencies"][&name] = json!(specifier);
+        let key = format!("{name}@{version}");
+        doc["packages"][&key] = json!({"resolution": {}});
+        doc["snapshots"][&key] = json!({});
+    }
+    // An injected workspace can record a directory resolution rather than a semver pin.
+    doc["importers"]["."]["dependencies"]["local"] =
+        json!({"specifier":"^1.0","version":"file:packages/local"});
+    doc["packages"]["local@file:packages/local"] =
+        json!({"resolution":{"type":"directory","directory":"packages/local"}});
+    doc["snapshots"]["local@file:packages/local"] = json!({});
+    manifest["dependencies"]["local"] = json!("^1.0");
+    let validate = |doc| {
+        lock(doc).validate_workspace(
+            &BTreeMap::from([(".".into(), manifest.clone())]),
+            &BTreeSet::new(),
+            &locksmith::WorkspaceConfig::default(),
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+    };
+    validate(doc.clone()).unwrap();
+    // A late invalid pin still has its own range checked.
+    doc["importers"]["."]["dependencies"]["dep-256"]["version"] = json!("257.0.0");
+    doc["packages"]["dep-256@257.0.0"] = json!({"resolution": {}});
+    doc["snapshots"]["dep-256@257.0.0"] = json!({});
+    assert!(
+        matches!(validate(doc), Err(LockfileError::ManifestMismatch {message,..}) if message.contains("resolution of dep-256 does not satisfy"))
+    );
+}
+
+#[test]
+fn workspace_validation_reports_a_missing_catalog_for_an_override() {
+    let error = lock(graph(json!({".":{}}), json!({})))
+        .validate_workspace(
+            &BTreeMap::from([(".".into(), json!({}))]),
+            &BTreeSet::new(),
+            &locksmith::WorkspaceConfig::from_pnpm(&json!({"overrides":{"foo":"catalog:missing"}}))
+                .unwrap(),
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, LockfileError::ResolutionRequired {path, ..} if path == ["overrides","foo"])
+    );
+}
+
+#[test]
 fn patch_hashes_must_be_declared() {
     let mut donor = graph(
         json!({"app":{"dependencies":{"pkg":dep("1.0.0(patch_hash=abc)")}}}),

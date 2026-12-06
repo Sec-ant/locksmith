@@ -582,3 +582,45 @@ fn failing_all_bootstraps_returns_target_branch_error() {
         );
     }
 }
+
+#[test]
+fn many_unresolved_bootstrap_snapshots_do_not_hide_an_independent_invalid_reference() {
+    use locksmith::MergeInput;
+    let good = "lockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm: {specifier: 12.21.0, version: 12.21.0}\npackages:\n  pnpm@12.21.0: {resolution: {}}\nsnapshots:\n  pnpm@12.21.0: {}\n";
+    let mut bad = good.replace(
+        "  pnpm@12.21.0: {}\n",
+        "  pnpm@12.21.0: {dependencies: {broken: 1.0.0}}\n",
+    );
+    let mut packages = String::new();
+    let mut snapshots = String::new();
+    for i in 0..10 {
+        packages.push_str(&format!("  spare-{i}@1.0.0: {{resolution: {{}}}}\n"));
+        snapshots.push_str(&format!(
+            "  spare-{i}@1.0.0: {{}}\n  spare-{i}@1.0.0: {{optional: true}}\n"
+        ));
+    }
+    bad = bad.replace("snapshots:\n", &format!("{packages}snapshots:\n"));
+    bad.push_str(&snapshots);
+    let project = "---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\n";
+    let good = format!("{good}{project}");
+    let bad = format!("{bad}{project}");
+    let root = json!({"packageManager":"pnpm@12.21.0"});
+    let (selected, _, _) = MergeTarget::Ours
+        .workspace_for_candidate(
+            Some(&root),
+            [good.as_str(), bad.as_str(), good.as_str()].map(MergeInput::from),
+            |lock| -> Result<_, LockfileError> {
+                let lock = lock.unwrap();
+                let configuration = WorkspaceConfig::from_pnpm_version(
+                    &json!({}),
+                    &lock.recorded_pnpm_version().unwrap(),
+                )?;
+                Ok((
+                    lock.environment().unwrap()["snapshots"].clone(),
+                    configuration,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(selected, json!({"pnpm@12.21.0":{}}));
+}

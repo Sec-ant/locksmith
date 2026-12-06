@@ -394,7 +394,8 @@ impl Writer<'_> {
                     self.for_entries(map, |w, k, v| {
                         if !compact || !first {
                             w.next_line(level, double_line);
-                        } else if space {
+                        } else {
+                            // Compact block nodes always start after a sequence or key indicator.
                             w.out.push(' ');
                         }
                         first = false;
@@ -408,7 +409,7 @@ impl Writer<'_> {
                     for (i, v) in seq.iter().enumerate() {
                         if !compact || i > 0 {
                             self.next_line(level, false);
-                        } else if space {
+                        } else {
                             self.out.push(' ');
                         }
                         self.out.push('-');

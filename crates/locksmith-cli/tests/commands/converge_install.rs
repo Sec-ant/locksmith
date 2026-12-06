@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn convergence_observes_staged_manifest_changes_and_deleted_tracked_members() {
+    let repo = Repo::new();
+    repo.write("apps/extra/package.json", "{}");
+    let path = repo.0.path().join("pnpm-lock.yaml");
+    let mut lock = graph(&fs::read(&path).unwrap());
+    lock["importers"]["apps/extra"] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("baseline with two members");
+
+    // A clean index entry may identify a different blob than the baseline.
+    repo.side("ours");
+    repo.git(&["add", "apps/web/package.json"]);
+    let staged = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(staged.status.success(), "{}", report(&staged));
+    assert_eq!(
+        graph(&staged.stdout)["importers"]["apps/web"]["dependencies"]["left"]["version"],
+        "2.0.0"
+    );
+
+    // Git still lists the deleted tracked manifest although it no longer
+    // defines a workspace importer in the installed candidate.
+    fs::remove_file(repo.0.path().join("apps/extra/package.json")).unwrap();
+    let removed = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(removed.status.success(), "{}", report(&removed));
+    let importers = graph(&removed.stdout)["importers"].clone();
+    assert!(importers.get("apps/extra").is_none());
+    assert_eq!(
+        importers["apps/web"]["dependencies"]["left"]["version"],
+        "2.0.0"
+    );
+}
+
+#[test]
 fn converge_reads_ref_and_worktree_and_outputs_only_required_changes() {
     let r = Repo::new();
     let path = r.0.path().join("pnpm-lock.yaml");

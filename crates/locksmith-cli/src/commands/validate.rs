@@ -219,7 +219,9 @@ fn check(
                 let crate::git::local::LooseObject::Found(crate::git::ObjectKind::Blob, bytes) =
                     reader.as_ref()?.read_object(&entry.oid_hex(), usize::MAX)?
                 else {
+                    // patchcov: coverage ignore reason="A valid regular-file Git index entry names a blob, active replacement refs are excluded and this read has no size limit; this guards against index corruption"
                     return None;
+                    // patchcov: coverage end
                 };
                 let text = String::from_utf8(bytes).ok()?;
                 workspace::parse_manifest(&format!("{id}/package.json"), &text).ok()
@@ -232,9 +234,7 @@ fn check(
                 // A parent glob can discover ordinary members through a linked ancestor.
                 // pnpm treats a directory link at the member itself as an external project.
                 let external = if id == ".." || id.starts_with("../") {
-                    fs::symlink_metadata(canonical_root.join(id))
-                        .map_err(|e| e.to_string())?
-                        .is_symlink()
+                    fs::symlink_metadata(canonical_root.join(id))?.is_symlink()
                 } else {
                     !directory.starts_with(boundary)
                 };
@@ -244,9 +244,10 @@ fn check(
                 local_manifests.insert(id.clone(), manifest);
             }
         }
-        Ok::<_, String>((local_manifests, local_external))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((local_manifests, local_external))
     }) {
-        let (mut more, mut links) = part?;
+        let (mut more, mut links) =
+            part.map_err(|error| -> Box<dyn std::error::Error> { error })?;
         manifests.append(&mut more);
         external_members.append(&mut links);
     }

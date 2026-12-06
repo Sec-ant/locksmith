@@ -593,7 +593,7 @@ impl Members {
     #[allow(clippy::too_many_arguments)]
     fn try_committed_paths_local(
         &self,
-        object: &str,
+        tree: &str,
         alias: &str,
         prefix: &str,
         descend: &[Pattern],
@@ -606,11 +606,7 @@ impl Members {
         let Some(repo) = blobs.local_repo().cloned() else {
             return Ok(false);
         };
-        let start_oid = match object.split_once(':') {
-            Some((base, sub)) => blobs.tree_subdir_oid(base, sub)?,
-            None => blobs.resolve_tree_oid(object)?,
-        };
-        let Some(start_oid) = start_oid else {
+        let Some(start_oid) = blobs.tree_subdir_oid(tree, prefix.trim_end_matches('/'))? else {
             return Ok(false);
         };
         let Some(root_entries) = blobs.tree_entries_list(&start_oid)? else {
@@ -715,13 +711,11 @@ impl Members {
                 let Some((name, oid)) = best else {
                     return Some(None);
                 };
+                // A leaf was selected by may_visit and does not match any
+                // descend pattern, so it is already a workspace member.
                 let normalized = importer_id(&self.root, child_rel);
-                if self.matches_normalized(child_rel, &normalized) {
-                    let blob_path = format!("{prefix}{child_rel}/{name}");
-                    Some(Some((normalized, blob_path, name.to_owned(), oid)))
-                } else {
-                    Some(None)
-                }
+                let blob_path = format!("{prefix}{child_rel}/{name}");
+                Some(Some((normalized, blob_path, name.to_owned(), oid)))
             };
             for part in crate::status::parallel_chunks(&leaf_trees, 16, 16, 16, |slice| {
                 let reader = repo.reader();
@@ -771,7 +765,7 @@ impl Members {
         found: &mut BTreeMap<String, (String, String, String)>,
         blobs: &mut Blobs,
     ) -> Result<()> {
-        if self.try_committed_paths_local(object, alias, prefix, descend, found, blobs)? {
+        if self.try_committed_paths_local(tree, alias, prefix, descend, found, blobs)? {
             return Ok(());
         }
         let listing = git::output_bytes(&["ls-tree", "-rz", "--full-tree", object])?;

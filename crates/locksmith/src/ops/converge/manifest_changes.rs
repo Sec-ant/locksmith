@@ -282,9 +282,7 @@ impl<'a> ImporterOverlay<'a> {
     }
 
     pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut Value> {
-        if self.removed.contains(id) {
-            return None;
-        }
+        assert!(!self.removed.contains(id), "cannot edit a removed importer");
         if !self.edits.contains_key(id) {
             let value = self.base.and_then(|map| map.get(id))?.clone();
             self.edits.insert(id.to_owned(), value);
@@ -431,9 +429,11 @@ fn select_edges<'a>(
             output
                 .edits
                 .insert((*id).to_owned(), donor["importers"][*id].clone());
-            if !output.base.is_some_and(|m| m.contains_key(*id)) {
-                added_ids.push(*id);
-            }
+            assert!(
+                !output.base.is_some_and(|m| m.contains_key(*id)),
+                "new importer was absent from the verified baseline"
+            );
+            added_ids.push(*id);
         }
     }
     let specifier_importers: HashSet<&str> =

@@ -307,11 +307,43 @@ fn duplicate_recovery_reports_work_budget_exhaustion_instead_of_sampling() {
             );
         }
     }
+
+    // Too many distinct candidates for a single snapshot must also fail during decoding.
+    let mut entries = String::from("  b@1.0.0: {}\n");
+    for marker in 0..17 {
+        entries.push_str(&format!("  a@1.0.0: {{marker: {marker}}}\n"));
+    }
+    let result = recover(&source(&entries), 1, false);
+    assert!(
+        matches!(&result, Err(LockfileError::ResolutionRequired { path, message, .. })
+            if path == &["ours", "Project", "snapshots", "a@1.0.0"] && message.contains("work budget")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn duplicate_snapshot_recovery_preserves_scalar_types_and_escaped_text() {
+    let text = format!(
+        "{}extra: {{negative: -42, large: 18446744073709551615, fractional: 1.25, \"line\\nbreak\": [\"a\\tb\", null, true]}}\n",
+        source("  a@1.0.0: {}\n  a@1.0.0: {}\n  b@1.0.0: {}\n")
+    );
+    let lock = recover(&text, 1, false).unwrap();
+    let expected = json!({
+        "negative": -42,
+        "large": u64::MAX,
+        "fractional": 1.25,
+        "line\nbreak": ["a\tb", null, true]
+    });
+    assert_eq!(lock.project().unwrap()["extra"], expected);
 }
 
 #[test]
 fn recovery_rejects_duplicates_outside_snapshot_entries_and_merge_keys() {
     for text in [
+        source("  a@1.0.0: {}\n  a@1.0.0: {}\n  b@1.0.0: {}\n")
+            .replace("packages:", "custom: first\ncustom: second\npackages:"),
+        source("  a@1.0.0: {}\n  a@1.0.0: {}\n  b@1.0.0: {}\n")
+            .replace("packages:", "custom: .inf\npackages:"),
         source("  a@1.0.0: {}\n  a@1.0.0: {}\n  b@1.0.0: {}\n")
             .replace("packages:", "custom: {0xB: first, 11: second}\npackages:"),
         source("  a@1.0.0: {dependencies: {child: 1.0.0, child: 2.0.0}}\n  b@1.0.0: {}\n"),

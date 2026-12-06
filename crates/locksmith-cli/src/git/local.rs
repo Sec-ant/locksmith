@@ -22,16 +22,6 @@ pub(crate) struct LocalRepo {
     pub(crate) has_conversion_config: bool,
 }
 
-impl std::fmt::Debug for LocalRepo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalRepo")
-            .field("prefix", &self.prefix)
-            .field("has_promisor", &self.has_promisor)
-            .field("has_conversion_config", &self.has_conversion_config)
-            .finish()
-    }
-}
-
 pub(crate) struct LocalReader {
     repo: gix::Repository,
 }
@@ -162,6 +152,13 @@ impl LocalRepo {
     pub(crate) fn read_index(&self) -> Option<GitIndex> {
         use gix::index::entry::{Flags, Mode};
         let repo = self.repo.to_thread_local();
+        // Replacement refs change the object read for an indexed OID without
+        // changing the corresponding worktree bytes or stat information.
+        if !repo.objects.ignore_replacements
+            && repo.objects.store_ref().replacements().next().is_some()
+        {
+            return None;
+        }
         // Capture the timestamp first, so a concurrent index replacement
         // cannot pair stale entries with a newer timestamp.
         let mtime = fs::metadata(repo.index_path()).ok()?.modified().ok()?;
@@ -211,7 +208,9 @@ impl LocalReader {
         }
         let obj = self.repo.find_object(oid).ok()?;
         if obj.data.len() > limit {
+            // patchcov: coverage ignore reason="An immutable valid Git object reports its exact body size in its header; this protects against inconsistent object storage"
             return Some(LooseObject::TooLarge);
+            // patchcov: coverage end
         }
         let kind = match obj.kind {
             gix::objs::Kind::Blob => ObjectKind::Blob,
@@ -228,12 +227,8 @@ pub(crate) fn parse_commit(bytes: &[u8]) -> Option<(String, Vec<String>)> {
     let commit = gix::objs::CommitRef::from_bytes(bytes, gix::hash::Kind::Sha1)
         .or_else(|_| gix::objs::CommitRef::from_bytes(bytes, gix::hash::Kind::Sha256))
         .ok()?;
-    let tree = std::str::from_utf8(commit.tree).ok()?.to_owned();
-    let parents = commit
-        .parents
-        .iter()
-        .map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()?;
+    let tree = commit.tree().to_string();
+    let parents = commit.parents().map(|id| id.to_string()).collect();
     Some((tree, parents))
 }
 
@@ -259,78 +254,4 @@ pub(crate) fn parse_tree(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-
-    #[test]
-    fn gix_backend_reads_loose_and_packed_commits_trees_blobs_and_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .current_dir(dir.path())
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("HOME", dir.path())
-                .env("XDG_CONFIG_HOME", dir.path())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_ATTR_NOSYSTEM", "1")
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.name", "Test"]);
-        git(&["config", "user.email", "test@example.org"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        fs::write(dir.path().join("package.json"), r#"{"name":"root"}"#).unwrap();
-        git(&["add", "package.json"]);
-        git(&["commit", "-qm", "init"]);
-
-        let check_repo = |path: &std::path::Path| {
-            let local = LocalRepo::from_repo(
-                gix::open_opts(path, gix::open::Options::isolated()).unwrap(),
-                String::new(),
-            )
-            .unwrap();
-            let hash_kind = local.hash_kind;
-            let head = local.resolve_commit("HEAD").expect("resolve HEAD");
-            let reader = local.reader();
-            let Some(LooseObject::Found(ObjectKind::Commit, commit_bytes)) =
-                reader.read_object(&head, usize::MAX)
-            else {
-                panic!("expected commit object");
-            };
-            let (tree_oid, parents) = parse_commit(&commit_bytes).expect("parse commit");
-            assert!(parents.is_empty());
-            let Some(LooseObject::Found(ObjectKind::Tree, tree_bytes)) =
-                reader.read_object(&tree_oid, usize::MAX)
-            else {
-                panic!("expected tree object");
-            };
-            let entries = parse_tree(&tree_bytes, hash_kind).expect("parse tree");
-            let (_, blob_oid, _) = entries
-                .iter()
-                .find(|(_, _, name)| name == b"package.json")
-                .expect("package.json in tree");
-            let Some(LooseObject::Found(ObjectKind::Blob, blob_bytes)) =
-                reader.read_object(blob_oid, usize::MAX)
-            else {
-                panic!("expected blob object");
-            };
-            assert_eq!(blob_bytes, br#"{"name":"root"}"#);
-            assert!(matches!(
-                reader.read_object(blob_oid, 4),
-                Some(LooseObject::TooLarge)
-            ));
-            let index = local.read_index().expect("read index");
-            assert!(index.entries.contains_key("package.json"));
-        };
-
-        check_repo(dir.path());
-        // Repack into .pack/.idx and verify identical results.
-        git(&["gc", "--quiet"]);
-        check_repo(dir.path());
-    }
-}
+mod tests;

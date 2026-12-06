@@ -316,3 +316,6 @@ fn drop_and_check(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

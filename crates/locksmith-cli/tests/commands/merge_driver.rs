@@ -553,6 +553,25 @@ fn driver_prefers_ours_without_a_mainline() {
 }
 
 #[test]
+fn driver_prefers_mainline_ancestor_pins_when_neither_side_is_the_tip() {
+    let repo = Repo::new();
+    pin_right(&repo, "1.1.0");
+    repo.commit("mainline pin");
+    repo.git(&["branch", "mainline-ancestor"]);
+    repo.git(&["commit", "--allow-empty", "-m", "advance mainline"]);
+    repo.git(&["config", "locksmith.mainline", "refs/heads/main"]);
+    repo.git(&["switch", "topic"]);
+    pin_right(&repo, "1.2.0");
+    repo.commit("topic pin");
+    repo.git(&["merge", "--no-commit", "mainline-ancestor"]);
+    let lock = graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes());
+    assert_eq!(
+        lock["importers"]["apps/web"]["devDependencies"]["right"]["version"],
+        "1.1.0"
+    );
+}
+
+#[test]
 fn rebase_replays_each_commit_against_its_own_parent() {
     let r = Repo::new();
     r.side("ours");

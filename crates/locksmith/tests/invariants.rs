@@ -361,8 +361,16 @@ fn override_selector_handles_multi_level_and_spaced_combinators() {
 
 #[test]
 fn whitespace_separates_semver_comparators_after_a_parent_selector() {
-    for separator in ["\t", "\n", "\u{00a0}", "\u{feff}"] {
-        let overrides = json!({format!("app>foo@>=1.0.0{separator}>1.1.0"): "1.5.0"});
+    for range in [
+        ">=1.0.0\t>1.1.0",
+        ">=1.0.0\n>1.1.0",
+        ">=1.0.0\u{00a0}>1.1.0",
+        ">=1.0.0\u{feff}>1.1.0",
+        ">1.1.0",
+        " >1.1.0",
+        "<1.0.0 || >1.1.0",
+    ] {
+        let overrides = json!({format!("app>foo@{range}"): "1.5.0"});
         let lock = Lockfile::parse(&json!({
             "lockfileVersion": "9.0",
             "overrides": overrides,
@@ -382,7 +390,7 @@ fn whitespace_separates_semver_comparators_after_a_parent_selector() {
             Default::default(),
             |_| Ok(None),
         )
-        .unwrap_or_else(|e| panic!("separator {separator:?}: {e}"));
+        .unwrap_or_else(|e| panic!("range {range:?}: {e}"));
     }
 }
 

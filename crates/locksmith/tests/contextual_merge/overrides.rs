@@ -29,6 +29,33 @@ fn catalog_overrides_are_written_as_effective_specifiers() {
 }
 
 #[test]
+fn missing_catalog_declarations_do_not_resolve_an_unrelated_dependency() {
+    let source = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n").unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"foo":"catalog:missing"}}),
+    )]);
+    let configuration = cfg(&json!({}));
+    let error = merge(
+        &source,
+        &source,
+        &source,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&configuration; 3],
+            configuration: &configuration,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, LockfileError::ResolutionRequired {path,..} if path==["catalogs","missing","foo"])
+    );
+}
+
+#[test]
 fn changed_qualified_transitive_overrides_require_the_original_declaration() {
     let mut value = lock(1, 1, false).project().unwrap().clone();
     value["packages"]["parent@1.0.0"] = json!({"resolution":{"integrity":"sha512-parent"}});

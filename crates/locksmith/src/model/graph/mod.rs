@@ -334,7 +334,7 @@ pub(crate) fn closure(
 pub(crate) fn closure_refs_from_edges<'a>(
     document: &'a Value,
     importers: &Value,
-    inherited: Option<(&'a Value, &HashSet<String>)>,
+    inherited: Option<(&'a Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
 ) -> Result<(HashSet<&'a str>, HashSet<&'a str>), LockfileError> {
     let mut issues = Vec::new();
@@ -379,13 +379,10 @@ pub(crate) fn closure_refs_from_edges<'a>(
     for (id, record) in map {
         visit_importer(id, record);
     }
-    if let Some((base_importers, keep)) = inherited
-        && let Some(base_map) = base_importers.as_object()
-    {
+    if let Some((base_importers, keep)) = inherited {
         for id in keep {
-            if let Some(record) = base_map.get(id) {
-                visit_importer(id, record);
-            }
+            let record = base_importers.get(id).expect("retained importer exists");
+            visit_importer(id, record);
         }
     }
     let mut packages = HashSet::with_capacity(traversal.visited.len());
@@ -408,7 +405,7 @@ pub(crate) fn closure_refs_from_edges<'a>(
 pub(crate) fn closure_from_edges(
     document: &Value,
     importers: &Value,
-    inherited: Option<(&Value, &HashSet<String>)>,
+    inherited: Option<(&Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
 ) -> Result<DependencyClosure, LockfileError> {
     let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots)?;

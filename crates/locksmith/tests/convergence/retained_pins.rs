@@ -363,3 +363,65 @@ fn moving_a_compatible_dependency_keeps_the_pin_and_updates_optionality() {
         assert_eq!(doc["snapshots"]["orphan@1.0.0"], json!({}));
     }
 }
+#[test]
+fn adding_a_project_to_a_lock_without_an_importer_section_keeps_snapshot_links() {
+    let donor = lock(
+        json!({"app":{"dependencies":{"pkg":{"specifier":"1.0.0","version":"1.0.0"}}}}),
+        json!({"pkg@1.0.0":{"dependencies":{"external":"link:../external"}}}),
+    );
+    let manifest = json!({"dependencies":{"pkg":"1.0.0"}});
+    for orphan in [false, true] {
+        let mut base = json!({"lockfileVersion":"9.0"});
+        if orphan {
+            base["packages"]["retained@1.0.0"] = json!({"resolution":{}});
+        }
+        let base = parse(base);
+        let result = converge(
+            &base,
+            &donor,
+            &[ManifestChange {
+                importer: "app",
+                before: None,
+                after: Some(&manifest),
+            }],
+            Default::default(),
+        )
+        .unwrap();
+        let mut expected = donor.project().unwrap().clone();
+        if orphan {
+            // Scoped convergence retains package records that were already orphaned.
+            expected["packages"]["retained@1.0.0"] = json!({"resolution":{}});
+        }
+        assert_eq!(result.project(), Some(&expected));
+    }
+}
+
+#[test]
+fn deleting_the_root_removes_its_dependencies_and_keeps_remaining_members() {
+    let base = lock(
+        json!({
+            ".":{"dependencies":{"root-pkg":{"specifier":"1.0.0","version":"1.0.0"}}},
+            "app":{"dependencies":{"member-pkg":{"specifier":"1.0.0","version":"1.0.0"}}}
+        }),
+        json!({"member-pkg@1.0.0":{},"root-pkg@1.0.0":{}}),
+    );
+    let donor = lock(
+        json!({
+            "app":{"dependencies":{"member-pkg":{"specifier":"1.0.0","version":"1.0.0"}}}
+        }),
+        json!({"member-pkg@1.0.0":{}}),
+    );
+    let manifest = json!({"dependencies":{"root-pkg":"1.0.0"}});
+    let result = converge(
+        &base,
+        &donor,
+        &[ManifestChange {
+            importer: ".",
+            before: Some(&manifest),
+            after: None,
+        }],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.project(), donor.project());
+}

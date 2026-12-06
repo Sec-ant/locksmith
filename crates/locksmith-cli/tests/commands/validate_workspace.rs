@@ -526,6 +526,240 @@ fn packed_workspace_commands_read_manifests_with_checkout_conversion_from_disk()
 }
 
 #[test]
+fn workspace_commands_read_disk_manifests_instead_of_replaced_index_objects() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        // Distinct blobs let the replacement affect only one member.
+        repo.write(
+            &format!("{id}/package.json"),
+            &json!({"name":format!("member{index}")}).to_string(),
+        );
+        lock["importers"][id] = json!({});
+    }
+    repo.write("apps/target/package.json", "{}");
+    lock["importers"]["apps/target"] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("workspace members");
+    repo.git(&["gc", "--quiet"]);
+    let original = repo.git(&["rev-parse", "HEAD:apps/00/package.json"]);
+    repo.write(
+        "replacement.json",
+        r#"{"name":"member0","dependencies":{"target":"link:../target"}}"#,
+    );
+    let replacement = repo.git(&["hash-object", "-w", "replacement.json"]);
+    repo.git(&["replace", original.trim(), replacement.trim()]);
+
+    // The replacement alters committed evidence. Make the baseline lock
+    // consistent with that evidence, while preserving the actual worktree.
+    let original_lock = repo.git(&["rev-parse", "HEAD:pnpm-lock.yaml"]);
+    let mut baseline_lock = lock.clone();
+    baseline_lock["importers"]["apps/00"]["dependencies"] =
+        json!({"target":{"specifier":"link:../target","version":"link:../target"}});
+    repo.write("replacement-lock.yaml", &baseline_lock.to_string());
+    let replacement_lock = repo.git(&["hash-object", "-w", "replacement-lock.yaml"]);
+    repo.git(&["replace", original_lock.trim(), replacement_lock.trim()]);
+
+    let committed = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(committed.status.success(), "{}", report(&committed));
+    assert_eq!(
+        graph(&committed.stdout)["importers"],
+        baseline_lock["importers"]
+    );
+    let validated = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(validated.status.success(), "{}", report(&validated));
+    let converged = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(converged.status.success(), "{}", report(&converged));
+    assert_eq!(graph(&converged.stdout)["importers"], lock["importers"]);
+    for operation in ["repair", "converge"] {
+        let out = Command::new(CLI)
+            .current_dir(root)
+            .args([operation, "HEAD"])
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{operation}: {}", report(&out));
+        assert_eq!(graph(&out.stdout)["importers"], lock["importers"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn packed_nested_workspace_validates_aliases_and_manifest_drift() {
+    let repo = Repo::new();
+    let nested = repo.0.path().join("nested");
+    write_input(&nested, "package.json", "{}");
+    write_input(&nested, "pnpm-workspace.yaml", "packages: ['apps/*']");
+    let mut lock = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        write_input(&nested, &format!("{id}/package.json"), "{}");
+        lock["importers"][id] = json!({});
+    }
+    write_input(&nested, "pnpm-lock.yaml", lock.to_string());
+    repo.commit("nested workspace");
+    repo.git(&["gc", "--quiet"]);
+    check_workspace(&nested, 0, "clean nested workspace");
+
+    std::os::unix::fs::symlink("00", nested.join("apps/alias")).unwrap();
+    lock["importers"]["apps/alias"] = json!({});
+    write_input(&nested, "pnpm-lock.yaml", lock.to_string());
+    check_workspace(&nested, 0, "untracked directory alias");
+
+    write_input(&nested, "apps/31/package.json", "{invalid");
+    let out = check_workspace(&nested, 2, "modified tracked manifest");
+    assert!(report(&out).contains("apps/31/package.json"));
+}
+
+#[test]
+fn workspace_commands_can_read_disk_manifests_when_git_attribute_queries_fail() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        repo.write(&format!("{id}/package.json"), "{}");
+        lock["importers"][id] = json!({});
+    }
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("workspace members");
+    repo.git(&["gc", "--quiet"]);
+    // Git warns about negative patterns in attributes files.
+    repo.write("apps/00/.gitattributes", "!package.json text\n");
+    for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{args:?}: {}", report(&out));
+        if args[0] == "converge" {
+            assert_eq!(graph(&out.stdout)["importers"], lock["importers"]);
+        }
+    }
+    // On Git versions supporting it, this invalid attribute source makes
+    // the query itself fail rather than warn. Disk validation still works.
+    let out = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate", "--workspace"])
+        .env("GIT_ATTR_SOURCE", "not-a-revision")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_git_attribute_protocol_never_authorizes_index_manifest_reuse() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        repo.write(&format!("{id}/package.json"), "{}");
+        lock["importers"][id] = json!({});
+    }
+    repo.write(
+        "apps/00/.gitattributes",
+        "package.json working-tree-encoding=UTF-16LE\n",
+    );
+    fs::write(root.join("apps/00/package.json"), [b'{', 0, b'}', 0]).unwrap();
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("converted manifest");
+    repo.git(&["gc", "--quiet"]);
+    let bin = tempfile::tempdir().unwrap();
+    let git = bin.path().join("git");
+    let original_path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
+    // A Git wrapper that delegates all operations except the external
+    // check-attr protocol lets us exercise malformed responses deterministically.
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+if [ "$1" = check-attr ]; then
+    cat >/dev/null
+    printf '%b' "$ATTRIBUTE_RESPONSE"
+    exit 0
+fi
+PATH="$ORIGINAL_GIT_PATH" exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    for response in [
+        "unterminated attribute response",
+        // A valid unrelated attribute followed by a truncated conversion
+        // attribute must not authorize reading the index blob.
+        "apps/00/package.json\\000merge\\000ours\\000apps/00/package.json\\000working-tree-encoding\\000",
+    ] {
+        for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
+            let out = Command::new(CLI)
+                .current_dir(root)
+                .args(args)
+                .env("PATH", &path)
+                .env("ORIGINAL_GIT_PATH", &original_path)
+                .env("ATTRIBUTE_RESPONSE", response)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", report(&out));
+            assert!(
+                report(&out).contains("apps/00/package.json"),
+                "{}",
+                report(&out)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_validation_reports_unreadable_members_in_large_workspaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    write_input(root, "pnpm-workspace.yaml", "packages: ['apps/*']");
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters: {.: {}}\n",
+    );
+    for i in 0..32 {
+        write_input(root, &format!("apps/{i:02}/package.json"), "{}");
+    }
+    let member = root.join("apps/00");
+    let original = fs::metadata(&member).unwrap().permissions();
+    fs::set_permissions(&member, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged processes can read mode-000 directories.
+    let denied = fs::read_dir(&member).is_err();
+    let out = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate", "--workspace"])
+        .output();
+    fs::set_permissions(&member, original).unwrap();
+    let out = out.unwrap();
+    if denied {
+        assert_eq!(out.status.code(), Some(2), "{}", report(&out));
+        assert!(report(&out).contains("apps/00"), "{}", report(&out));
+    } else {
+        // A privileged process reads all the manifests and detects the
+        // missing importers in the fixture lockfile instead.
+        assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+        assert!(
+            report(&out).contains("missing importer"),
+            "{}",
+            report(&out)
+        );
+    }
+}
+
+#[test]
 fn validate_checks_recorded_range_links_for_the_releases_that_verify_them() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
