@@ -48,55 +48,71 @@ fn convergence_observes_deleted_tracked_members() {
 }
 
 #[test]
-fn convergence_uses_the_actual_committed_manifest_bytes_returned_by_git_fallback() {
-    let repo = Repo::new();
-    let root = repo.0.path();
-    let member = "apps/web/package.json";
-    let working_manifest = fs::read_to_string(root.join(member)).unwrap();
-    let working_lock = fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+fn workspace_commands_respect_native_git_replacement_namespaces() {
+    for (gix_namespace, git_namespace) in [
+        ("refs/other/", None),
+        ("/invalid", None),
+        ("refs/other/", Some("refs/custom-replacements/")),
+    ] {
+        let repo = Repo::new();
+        let root = repo.0.path();
+        let member = "apps/web/package.json";
+        let working_manifest = fs::read_to_string(root.join(member)).unwrap();
+        let working_lock = fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
 
-    // The committed lock describes the replacement manifest. The nominal
-    // member blob and the worktree retain the original manifest.
-    repo.side("ours");
-    let replaced_manifest = fs::read_to_string(root.join(member)).unwrap();
-    repo.write(member, &working_manifest);
-    repo.commit("lock consistent with replacement manifest");
-    repo.write("pnpm-lock.yaml", &working_lock);
-    let original = repo.git(&["rev-parse", "HEAD:apps/web/package.json"]);
-    repo.write("replacement.json", &replaced_manifest);
-    let replacement = repo.git(&["hash-object", "-w", "replacement.json"]);
-    assert_ne!(original, replacement);
-    repo.git(&["replace", original.trim(), replacement.trim()]);
+        // The committed lock describes the replacement manifest. The nominal
+        // member blob and the worktree retain the original manifest.
+        repo.side("ours");
+        let replaced_manifest = fs::read_to_string(root.join(member)).unwrap();
+        let baseline_lock = fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+        repo.write(member, &working_manifest);
+        repo.commit("lock consistent with replacement manifest");
+        repo.write("pnpm-lock.yaml", &working_lock);
+        let original = repo.git(&["rev-parse", "HEAD:apps/web/package.json"]);
+        repo.write("replacement.json", &replaced_manifest);
+        let replacement = repo.git(&["hash-object", "-w", "replacement.json"]);
+        assert_ne!(original, replacement);
+        let replace_ref = format!(
+            "{}{}",
+            git_namespace.unwrap_or("refs/replace/"),
+            original.trim()
+        );
+        repo.git(&["update-ref", &replace_ref, replacement.trim()]);
+        repo.git(&["config", "gitoxide.objects.replaceRefBase", gix_namespace]);
+        let run = |exe: &str, args: &[&str]| {
+            let mut cmd = Command::new(exe);
+            cmd.current_dir(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_REPLACE_REF_BASE");
+            if let Some(namespace) = git_namespace {
+                cmd.env("GIT_REPLACE_REF_BASE", namespace);
+            }
+            cmd.output().unwrap()
+        };
 
-    // Gitoxide has its own replacement namespace setting. Native Git still
-    // reads refs/replace/*, including when the nominal blob is unavailable.
-    repo.git(&["config", "gitoxide.objects.replaceRefBase", "refs/other/"]);
-    let (prefix, rest) = original.trim().split_at(2);
-    fs::remove_file(root.join(".git/objects").join(prefix).join(rest)).unwrap();
-    assert_eq!(
-        repo.git(&["cat-file", "blob", original.trim()]),
-        replaced_manifest
-    );
-    assert_eq!(repo.git(&["hash-object", "--no-filters", member]), original);
+        // Prove backend-independent semantics through the actual CLI:
+        // Git's committed object differs from the disk manifest even when
+        // the original object is still readable in the local object store.
+        let (prefix, rest) = original.trim().split_at(2);
+        for original_present in [true, false] {
+            if !original_present {
+                fs::remove_file(root.join(".git/objects").join(prefix).join(rest)).unwrap();
+            }
+            let blob = run("git", &["cat-file", "blob", original.trim()]);
+            assert!(blob.status.success(), "{}", report(&blob));
+            assert_eq!(blob.stdout, replaced_manifest.as_bytes());
+            assert_eq!(repo.git(&["hash-object", "--no-filters", member]), original);
 
-    let out = repo.cmd(CLI, &["converge", "HEAD"]);
-    assert!(out.status.success(), "{}", report(&out));
-    assert_eq!(graph(&out.stdout), graph(working_lock.as_bytes()));
-}
-
-#[test]
-fn convergence_reads_the_worktree_when_native_git_is_the_only_available_backend() {
-    let repo = Repo::new();
-    // Gitoxide requires a relative replacement namespace, unlike native Git,
-    // which ignores this backend-specific key altogether.
-    repo.git(&["config", "gitoxide.objects.replaceRefBase", "/invalid"]);
-    assert!(gix::discover(repo.0.path()).is_err());
-    assert!(!repo.git(&["rev-parse", "HEAD"]).is_empty());
-    repo.side("ours");
-    let installed = fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap();
-    let out = repo.cmd(CLI, &["converge", "HEAD"]);
-    assert!(out.status.success(), "{}", report(&out));
-    assert_eq!(graph(&out.stdout), graph(&installed));
+            let repaired = run(CLI, &["repair", "HEAD"]);
+            assert!(repaired.status.success(), "{}", report(&repaired));
+            assert_eq!(graph(&repaired.stdout), graph(baseline_lock.as_bytes()));
+            let converged = run(CLI, &["converge", "HEAD"]);
+            assert!(converged.status.success(), "{}", report(&converged));
+            assert_eq!(graph(&converged.stdout), graph(working_lock.as_bytes()));
+        }
+    }
 }
 
 #[test]

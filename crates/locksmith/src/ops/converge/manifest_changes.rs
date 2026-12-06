@@ -33,15 +33,28 @@ struct LocalGraph<'a> {
     projects: graph::LinkedProjects<'a>,
     local_packages: HashMap<&'a str, String>,
 }
+
+fn package_directory(package: &Value) -> Option<&str> {
+    package.get("resolution")?.get("directory")?.as_str()
+}
+
+/// Classify a changed pin without indexing unrelated packages.
+fn is_local_reference(document: &Value, name: &str, reference: &str) -> bool {
+    reference.starts_with("link:")
+        || graph::section(document, "packages").is_some_and(|packages| {
+            let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
+            packages
+                .get(pin::package_key(&key))
+                .and_then(package_directory)
+                .is_some()
+        })
+}
+
 impl<'a> LocalGraph<'a> {
     fn new(document: &'a Value) -> Self {
         let mut local_packages = HashMap::new();
         for (key, pkg) in graph::section(document, "packages").into_iter().flatten() {
-            if let Some(directory) = pkg
-                .get("resolution")
-                .and_then(|r| r.get("directory"))
-                .and_then(Value::as_str)
-            {
+            if let Some(directory) = package_directory(pkg) {
                 local_packages.insert(key.as_str(), graph::linked_importer(".", directory));
             }
         }
@@ -76,13 +89,12 @@ struct ManifestEdits<'a> {
 }
 
 fn manifest_edits<'a>(
-    graphs: [&LocalGraph<'a>; 2],
+    [base, donor]: [&'a Value; 2],
     rules: [&manifest::Overrides<'_>; 2],
     inputs: ChangeSet<'a>,
     configured: Option<&'a projection::Projection>,
     baseline_configuration: Option<&crate::WorkspaceConfig>,
 ) -> Result<ManifestEdits<'a>, LockfileError> {
-    let [base, donor] = graphs.map(|g| g.document);
     let [baseline_rules, candidate_rules] = rules;
     let root_choices = configured.map(|p| &p.roots);
     let mut changed = BTreeMap::new();
@@ -168,8 +180,14 @@ fn manifest_edits<'a>(
                     base,
                     Some(candidate_rules.configuration()),
                 )
-                && graphs[0].target(change.importer, name, previous).is_none()
-                && graphs[1].target(change.importer, name, next).is_none()
+                && !is_local_reference(base, name, pin)
+                && !is_local_reference(
+                    donor,
+                    name,
+                    next["version"]
+                        .as_str()
+                        .expect("manifest-checked candidate pin"),
+                )
             {
                 only_specifiers &= old_group == new_group;
                 specifiers.insert(
@@ -637,11 +655,8 @@ pub(super) fn converge_manifests(
     );
     let candidate_rules = manifest::Overrides::new(donor, config);
     let (output, retained, adopted, unchanged, local_base, local_donor, generated) = {
-        let base_graph = LocalGraph::new(base);
-        let donor_graph = LocalGraph::new(donor);
-        let graphs = [&base_graph, &donor_graph];
         let edits = manifest_edits(
-            graphs,
+            [base, donor],
             [&baseline_rules, &candidate_rules],
             inputs,
             configured,
@@ -683,6 +698,9 @@ pub(super) fn converge_manifests(
             return Ok(result);
         }
 
+        let base_graph = LocalGraph::new(base);
+        let donor_graph = LocalGraph::new(donor);
+        let graphs = [&base_graph, &donor_graph];
         let locals = local_changes(graphs, &edits, &candidate_rules)?;
         let SelectedEdges {
             mut output,

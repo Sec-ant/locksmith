@@ -88,6 +88,68 @@ fn fast_path_defers_raw_nonprintable_characters() {
 }
 
 #[test]
+fn fast_parser_defers_interior_bom_and_terminal_plain_colons() {
+    for (suffix, extra) in [
+        ("\u{feff}extra: value\n", json!({"\u{feff}extra": "value"})),
+        ("extra: value:\n", json!({"extra": "value:"})),
+        ("extra:\n  - value:\n", json!({"extra": ["value:"]})),
+    ] {
+        let yaml = format!("lockfileVersion: '9.0'\n{suffix}");
+        let mut expected = extra;
+        expected["lockfileVersion"] = json!("9.0");
+        let text = Arc::new(yaml.clone());
+        assert!(parse_document(&text, 0..text.len()).is_none());
+        assert!(verify(&yaml, &expected).is_none());
+        // A terminal colon in a sequence can denote a mapping; it must not be
+        // silently treated as part of a string.
+        assert!(super::super::verify::verify(&yaml, &expected).is_err());
+    }
+    for (yaml, expected) in [
+        ("extra: value:part\n", json!({"extra": "value:part"})),
+        ("extra: 'value:'\n", json!({"extra": "value:"})),
+    ] {
+        let text = Arc::new(yaml.to_owned());
+        let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+        assert_eq!(Value::Object(fast), expected);
+        assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+    }
+}
+
+#[test]
+fn verifier_uses_the_explicit_yaml_boolean_schema() {
+    let expected = json!({"extra": true});
+    let yaml = "%YAML 1.1\n---\nextra: on\n";
+    assert!(verify(yaml, &expected).is_none());
+    assert!(super::super::verify::verify(yaml, &expected).is_ok());
+    let expected = json!({"extra": "on"});
+    for yaml in ["extra: on\n", "%YAML 1.2\n---\nextra: on\n"] {
+        assert!(super::super::verify::verify(yaml, &expected).is_ok());
+    }
+    let invalid = "%TAG !custom! tag:example.org,2026:\n---\nextra: on\n";
+    assert!(matches!(
+        super::super::verify::verify(invalid, &expected),
+        Err(LockfileError::OutputMismatch)
+    ));
+}
+
+#[test]
+fn signed_nan_is_not_a_plain_string() {
+    for scalar in ["+.nan", "-.nan", "+.NaN", "-.NaN", "+.NAN", "-.NAN"] {
+        let yaml = format!("extra: {scalar}\n");
+        let expected = json!({"extra": scalar});
+        let text = Arc::new(yaml.clone());
+        assert!(parse_document(&text, 0..text.len()).is_none());
+        assert!(verify(&yaml, &expected).is_none());
+        assert!(super::super::verify::verify(&yaml, &expected).is_err());
+        let quoted = format!("extra: '{scalar}'\n");
+        let text = Arc::new(quoted.clone());
+        let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+        assert_eq!(Value::Object(fast), expected);
+        assert!(matches!(verify(&quoted, &expected), Some(Ok(()))));
+    }
+}
+
+#[test]
 fn fast_verifier_distinguishes_root_keys_from_sequences() {
     let yaml = "-custom: true\n";
     let expected = json!({"-custom": true});
@@ -233,36 +295,49 @@ fn long_unicode_keys_and_deep_nesting_use_general_yaml_parser() {
         assert!(super::super::verify::verify(&yaml, &slow).is_ok());
     }
 
-    let mut block = String::new();
-    let depth = 40;
-    let mut value = json!("leaf");
-    for i in 0..depth {
-        block.push_str(&format!("{}key:\n", " ".repeat(i * 2)));
-        value = json!({"key": value});
-    }
-    block.push_str(&format!("{}leaf\n", " ".repeat(depth * 2)));
-    let flow = format!(
-        "extra: {}leaf{}\n",
-        "{key: ".repeat(depth),
-        "}".repeat(depth)
-    );
-    let indented_flow = format!(
-        "extra:\n  {}leaf{}\n",
-        "{key: ".repeat(depth),
-        "}".repeat(depth)
-    );
-    for (yaml, expected) in [
-        (block, value.clone()),
-        (flow, json!({"extra": value})),
-        (indented_flow, json!({"extra": value})),
-    ] {
-        let slow: Value =
-            serde_saphyr::from_str_with_options(&yaml, super::super::document::options(yaml.len()))
-                .unwrap();
-        assert_eq!(slow, expected);
-        let text = Arc::new(yaml.clone());
-        assert!(parse_document(&text, 0..text.len()).is_none());
-        assert!(super::super::verify::verify(&yaml, &expected).is_ok());
+    for depth in [2, 40] {
+        let mut block = String::new();
+        let mut value = json!("leaf");
+        for i in 0..depth {
+            block.push_str(&format!(
+                "{}key:{}\n",
+                " ".repeat(i * 2),
+                if i + 1 == depth { " leaf" } else { "" }
+            ));
+            value = json!({"key": value});
+        }
+        let flow = format!(
+            "extra: {}leaf{}\n",
+            "{key: ".repeat(depth),
+            "}".repeat(depth)
+        );
+        let indented_flow = format!(
+            "extra:\n  {}leaf{}\n",
+            "{key: ".repeat(depth),
+            "}".repeat(depth)
+        );
+        for (yaml, expected) in [
+            (block, value.clone()),
+            (flow, json!({"extra": value})),
+            (indented_flow, json!({"extra": value})),
+        ] {
+            let slow: Value = serde_saphyr::from_str_with_options(
+                &yaml,
+                super::super::document::options(yaml.len()),
+            )
+            .unwrap();
+            assert_eq!(slow, expected);
+            let text = Arc::new(yaml.clone());
+            let fast = parse_document(&text, 0..text.len());
+            if depth == 2 {
+                assert_eq!(Value::Object(fast.unwrap().0), expected);
+                assert!(matches!(verify(&yaml, &expected), Some(Ok(()))));
+            } else {
+                assert!(fast.is_none());
+                assert!(verify(&yaml, &expected).is_none());
+            }
+            assert!(super::super::verify::verify(&yaml, &expected).is_ok());
+        }
     }
 }
 

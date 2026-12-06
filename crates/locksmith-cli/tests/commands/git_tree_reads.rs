@@ -108,17 +108,7 @@ fn repair_reports_replacing_a_workspace_tree_with_a_non_tree_object() {
 fn repair_reports_invalid_promisor_configuration() {
     let repo = Repo::new();
     repo.git(&["config", "remote.origin.promisor", "not-a-boolean"]);
-    // A custom user configuration may contain additional promisor remotes.
-    // The Git fallback query should preserve its failure diagnostic.
-    let config = repo.0.path().join("global-gitconfig");
-    fs::write(&config, "").unwrap();
-    let out = Command::new(CLI)
-        .current_dir(repo.0.path())
-        .env("GIT_CONFIG_GLOBAL", &config)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["repair", "HEAD"])
-        .output()
-        .unwrap();
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
     assert!(!out.status.success(), "{}", report(&out));
     assert!(
         report(&out).contains("not-a-boolean") && report(&out).contains("promisor"),
@@ -320,40 +310,63 @@ fn a_blobless_clone_fetches_missing_workspace_manifests_together() {
     manifests("2.0.0");
     source.commit("change all workspace manifests");
     source.git(&["config", "uploadpack.allowFilter", "true"]);
-    let clone = Repo(tempfile::tempdir().unwrap());
-    source.git(&[
-        "clone",
-        "--no-local",
-        "--filter=blob:none",
-        source.0.path().to_str().unwrap(),
-        clone.0.path().to_str().unwrap(),
-    ]);
-    let trace = clone.0.path().join("trace.jsonl");
-    let result = Command::new(CLI)
-        .current_dir(clone.0.path())
-        .env("GIT_TRACE2_EVENT", &trace)
-        .env("GIT_NO_LAZY_FETCH", "0")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["repair", baseline.trim()])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{}", report(&result));
-    assert!(
-        graph(&result.stdout)["importers"]
-            .get("apps/pkg11")
-            .is_some()
-    );
-    let events = fs::read_to_string(trace).unwrap();
-    let sessions = events
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|e| e["event"] == "cmd_name" && e["name"] == "upload-pack")
-        .count();
-    assert_eq!(
-        sessions, 1,
-        "server sessions needed to retrieve twelve manifests"
-    );
+    for promisor in ["true", "yes", "implicit", "legacy", "repeated"] {
+        let clone = Repo(tempfile::tempdir().unwrap());
+        source.git(&[
+            "clone",
+            "--no-local",
+            "--filter=blob:none",
+            source.0.path().to_str().unwrap(),
+            clone.0.path().to_str().unwrap(),
+        ]);
+        match promisor {
+            "implicit" => {
+                clone.git(&["config", "--unset", "remote.origin.promisor"]);
+                use std::io::Write;
+                let mut config = fs::OpenOptions::new()
+                    .append(true)
+                    .open(clone.0.path().join(".git/config"))
+                    .unwrap();
+                writeln!(config, "[remote \"origin\"]\n\tpromisor").unwrap();
+            }
+            "legacy" => {
+                clone.git(&["config", "--unset", "remote.origin.promisor"]);
+                clone.git(&["config", "extensions.partialclone", "origin"]);
+            }
+            "repeated" => {
+                clone.git(&["config", "--add", "remote.origin.promisor", "false"]);
+            }
+            value => {
+                clone.git(&["config", "remote.origin.promisor", value]);
+            }
+        }
+        let trace = clone.0.path().join("trace.jsonl");
+        let result = Command::new(CLI)
+            .current_dir(clone.0.path())
+            .env("GIT_TRACE2_EVENT", &trace)
+            .env("GIT_NO_LAZY_FETCH", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["repair", baseline.trim()])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", report(&result));
+        assert!(
+            graph(&result.stdout)["importers"]
+                .get("apps/pkg11")
+                .is_some()
+        );
+        let events = fs::read_to_string(trace).unwrap();
+        let sessions = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|e| e["event"] == "cmd_name" && e["name"] == "upload-pack")
+            .count();
+        assert_eq!(
+            sessions, 1,
+            "server sessions needed to retrieve twelve manifests with {promisor} config"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -165,20 +165,34 @@ pub(super) fn normalize_text(text: &str) -> std::borrow::Cow<'_, str> {
 pub(super) const FLOW_MAP_OPEN: char = '{';
 
 pub(super) fn document_options(part: &str) -> Result<serde_saphyr::Options, LockfileError> {
-    let directives = begins_with_directives(part);
     let mut opts = options(part.len());
+    let part = part.trim_start_matches('\u{feff}');
+    let directives = begins_with_directives(part);
     // Edited submappings are parsed independently, so tag handles cannot
     // refer to declarations outside the edited range.
-    if directives
-        && let Some(directive) = part
+    if directives {
+        for (name, version) in part
             .lines()
             .take_while(|line| !line.starts_with("---"))
-            .filter_map(|line| line.strip_prefix('%')?.split_ascii_whitespace().next())
-            .find(|name| *name != "YAML")
-    {
-        return Err(LockfileError::InvalidDocument(format!(
-            "unsupported YAML directive %{directive}"
-        )));
+            .filter_map(|line| {
+                let mut words = line.strip_prefix('%')?.split_ascii_whitespace();
+                Some((words.next()?, words.next()))
+            })
+        {
+            if name != "YAML" {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "unsupported YAML directive %{name}"
+                )));
+            }
+            if version
+                .and_then(|version| version.split_once('.'))
+                .is_some_and(|(major, minor)| {
+                    major.parse::<u32>() == Ok(1) && minor.parse::<u32>() == Ok(1)
+                })
+            {
+                opts.strict_booleans = false;
+            }
+        }
     }
     opts.reject_unsupported_tags = directives;
     Ok(opts)

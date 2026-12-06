@@ -238,6 +238,24 @@ fn identical_snapshot_duplicates_are_removed_without_weakening_strict_parse() {
 }
 
 #[test]
+fn recovery_compares_duplicates_using_the_declared_boolean_schema() {
+    let body = source("  a@1.0.0: {marker: on}\n  a@1.0.0: {marker: true}\n  b@1.0.0: {}\n");
+    assert!(matches!(
+        RepairInput::parse(&body),
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
+    for prefix in ["%YAML 1.1\n---\n", "\u{feff}# preamble\n%YAML 1.1\n---\n"] {
+        let text = format!("{prefix}{body}");
+        RepairInput::parse(&text).unwrap();
+        let merged = recover(&text, 1, false).unwrap();
+        assert_eq!(
+            merged.project().unwrap()["snapshots"]["a@1.0.0"]["marker"],
+            true
+        );
+    }
+}
+
+#[test]
 fn independent_duplicate_snapshots_converge_under_final_overrides() {
     let text = source(
         "  a@1.0.0: {dependencies: {child: 1.0.0}}\n  a@1.0.0: {dependencies: {child: 2.0.0}}\n  b@1.0.0: {dependencies: {child: 2.0.0}}\n  b@1.0.0: {dependencies: {child: 1.0.0}}\n",

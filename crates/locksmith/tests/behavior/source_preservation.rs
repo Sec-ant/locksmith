@@ -47,9 +47,10 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
 fn source_rendering_preserves_unusual_unchanged_values() {
     let source = "lockfileVersion: '9.0'\nmarker:\n  hello\nextra: ['name': value]\nos:\n- linux # supported platform\n- 'win#32'\n- darwin  \nimporters:\n  app: {}\n";
     let base = Lockfile::parse(source).unwrap();
+    let current = Lockfile::parse(&source.replace("marker:", "current: true\nmarker:")).unwrap();
     let donor =
         Lockfile::parse(&source.replace("app: {}", "app:\n    publishDirectory: dist")).unwrap();
-    let result = merge(&base, &base, &donor, None).unwrap();
+    let result = merge(&base, &current, &donor, None).unwrap();
     let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
     assert!(output.contains("marker:\n  hello\n"));
     assert!(output.contains("extra: ['name': value]\n"));
@@ -59,6 +60,7 @@ fn source_rendering_preserves_unusual_unchanged_values() {
     assert_eq!(project["marker"], "hello");
     assert_eq!(project["extra"], json!([{"name": "value"}]));
     assert_eq!(project["os"], json!(["linux", "win#32", "darwin"]));
+    assert_eq!(project["current"], true);
     assert_eq!(project["importers"]["app"]["publishDirectory"], "dist");
 }
 

@@ -605,7 +605,7 @@ impl<'a> Parser<'a> {
             if self.peek().is_some_and(|n| n.indent > indent) || self.failed {
                 return Err(Stop::Bail);
             }
-            let val = parse_inline(child, item, true, depth + 1)?;
+            let val = parse_inline(child, item, depth + 1)?;
             S::push_item(&mut state, val);
         }
         S::finish_seq(state)
@@ -636,12 +636,7 @@ impl<'a> Parser<'a> {
                     if self.peek().is_some_and(|m| m.indent > parent_indent) || self.failed {
                         return Err(Stop::Bail);
                     }
-                    parse_inline(
-                        sink,
-                        strip_comment(n.rest).ok_or(Stop::Bail)?,
-                        false,
-                        depth + 1,
-                    )
+                    parse_inline(sink, strip_comment(n.rest).ok_or(Stop::Bail)?, depth + 1)
                 }
                 Some(n) if n.indent > parent_indent => {
                     if split_block_key(n.rest).is_none() {
@@ -658,7 +653,7 @@ impl<'a> Parser<'a> {
         if self.peek().is_some_and(|n| n.indent > parent_indent) || self.failed {
             return Err(Stop::Bail);
         }
-        parse_inline(sink, trimmed, false, depth)
+        parse_inline(sink, trimmed, depth)
     }
 }
 
@@ -669,7 +664,8 @@ impl<'a> Parser<'a> {
 fn is_printable_line(line: &str) -> bool {
     line.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
         || line.chars().all(|c| {
-            matches!(c, '\t' | ' '..='~' | '\u{85}' | '\u{a0}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+            c != '\u{feff}'
+                && matches!(c, '\t' | ' '..='~' | '\u{85}' | '\u{a0}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
         })
 }
 
@@ -832,7 +828,7 @@ fn parse_quoted(input: &str) -> Option<(Cow<'_, str>, &str)> {
     }
 }
 
-fn classify_plain(s: &str, in_seq: bool) -> Option<Scalar<'_>> {
+fn classify_plain(s: &str) -> Option<Scalar<'_>> {
     let bytes = s.as_bytes();
     let first = bytes[0];
     if is_reserved_start(first)
@@ -843,10 +839,7 @@ fn classify_plain(s: &str, in_seq: bool) -> Option<Scalar<'_>> {
         return None;
     }
     for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\t'
-            || (b == b':' && bytes.get(i + 1) == Some(&b' '))
-            || (in_seq && b == b':' && i + 1 == bytes.len())
-        {
+        if b == b'\t' || (b == b':' && bytes.get(i + 1).is_none_or(|&next| next == b' ')) {
             return None;
         }
     }
@@ -885,12 +878,7 @@ fn classify_plain(s: &str, in_seq: bool) -> Option<Scalar<'_>> {
     }
 }
 
-fn parse_inline<S: Sink>(
-    sink: S,
-    trimmed: &str,
-    in_seq: bool,
-    depth: usize,
-) -> Result<S::Out, Stop> {
+fn parse_inline<S: Sink>(sink: S, trimmed: &str, depth: usize) -> Result<S::Out, Stop> {
     match *trimmed.as_bytes().first().ok_or(Stop::Bail)? {
         b'{' | b'[' => {
             let mut cursor = Flow::new(trimmed);
@@ -910,7 +898,7 @@ fn parse_inline<S: Sink>(
             }
             sink.scalar(Scalar::Str(s))
         }
-        _ => sink.scalar(classify_plain(trimmed, in_seq).ok_or(Stop::Bail)?),
+        _ => sink.scalar(classify_plain(trimmed).ok_or(Stop::Bail)?),
     }
 }
 
@@ -1005,9 +993,7 @@ impl<'a> Flow<'a> {
             self.pos += 1;
         }
         let raw = self.src[start..self.pos].trim_end_matches(' ');
-        (!raw.is_empty())
-            .then(|| classify_plain(raw, false))
-            .flatten()
+        (!raw.is_empty()).then(|| classify_plain(raw)).flatten()
     }
 
     fn delim(&mut self, close: u8) -> Result<bool, Stop> {

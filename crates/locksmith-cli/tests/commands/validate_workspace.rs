@@ -644,17 +644,21 @@ fn workspace_commands_read_disk_manifests_instead_of_replaced_index_objects() {
     let converged = repo.cmd(CLI, &["converge", "HEAD"]);
     assert!(converged.status.success(), "{}", report(&converged));
     assert_eq!(graph(&converged.stdout)["importers"], lock["importers"]);
-    for operation in ["repair", "converge"] {
-        let out = Command::new(CLI)
-            .current_dir(root)
-            .args([operation, "HEAD"])
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{operation}: {}", report(&out));
-        assert_eq!(graph(&out.stdout)["importers"], lock["importers"]);
+    // Native Git treats even an empty or false-looking value as disabling
+    // replacement refs.
+    for no_replace in ["1", "0", ""] {
+        for operation in ["repair", "converge"] {
+            let out = Command::new(CLI)
+                .current_dir(root)
+                .args([operation, "HEAD"])
+                .env("GIT_NO_REPLACE_OBJECTS", no_replace)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{operation}: {}", report(&out));
+            assert_eq!(graph(&out.stdout)["importers"], lock["importers"]);
+        }
     }
 }
 

@@ -169,6 +169,7 @@ pub struct Members {
     exclude: Vec<Pattern>,
     descend: BTreeMap<String, Vec<Pattern>>,
     excluded_trees: Vec<Pattern>,
+    hidden_descend: Vec<Pattern>,
     component_patterns: BTreeMap<String, Pattern>,
     has_globstar: bool,
 }
@@ -190,6 +191,7 @@ impl Members {
             root: root.to_owned(),
             descend: BTreeMap::new(),
             excluded_trees: Vec::new(),
+            hidden_descend: Vec::new(),
             component_patterns: BTreeMap::new(),
             has_globstar: false,
         };
@@ -232,23 +234,28 @@ impl Members {
                     let compiled = Pattern::new(&format!("{joined}/package.json"))?;
                     if !excluded {
                         let parents = parts.iter().take_while(|&&p| p == "..").count();
+                        // A wildcard may match zero characters before a literal
+                        // leading dot. Record the prefixes that can reach such
+                        // members despite a recursive subtree exclusion.
+                        let hidden = parts.iter().rposition(|p| {
+                            *p != ".." && p.trim_start_matches('*').starts_with('.')
+                        });
                         this.include.push(compiled);
                         let descend = this.descend.entry(parts[..parents].join("/")).or_default();
                         for (index, part) in parts.iter().enumerate().skip(parents) {
                             if index + 1 < parts.len() || *part == "**" {
-                                descend.push(Pattern::new(&parts[..=index].join("/"))?);
+                                let prefix = Pattern::new(&parts[..=index].join("/"))?;
+                                if hidden.is_some_and(|hidden| index < hidden) {
+                                    this.hidden_descend.push(prefix.clone());
+                                }
+                                descend.push(prefix);
                             }
                         }
                     } else {
-                        this.exclude.push(compiled);
-                        if let Some(prefix) = parts.strip_suffix(&["**"]) {
-                            let tree = if prefix.is_empty() {
-                                "**".to_owned()
-                            } else {
-                                prefix.join("/")
-                            };
-                            this.excluded_trees.push(Pattern::new(&tree)?);
+                        if parts.last() == Some(&"**") {
+                            this.excluded_trees.push(compiled.clone());
                         }
+                        this.exclude.push(compiled);
                     }
                 }
             }
@@ -886,20 +893,31 @@ impl Members {
         if excluded_directory(path) {
             return false;
         }
-        // Parent-relative paths may re-enter the workspace. Prune a subtree only
-        // in the same coordinate system that the runner uses for exclusions.
-        let normalized;
-        let exclude_path = if self.walker != Walker::FastGlob && path.starts_with("../") {
-            normalized = importer_id(&self.root, path);
-            normalized.as_str()
-        } else {
-            path
-        };
-        !self
-            .excluded_trees
-            .iter()
-            .any(|p| p.matches_with(exclude_path, GLOB_OPTIONS))
-            && (descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path))
+        if !self.excluded_trees.is_empty() {
+            // Match the full exclusion, including its globstar, in the same
+            // coordinates as the member check. Keep traversing prefixes that
+            // can reach an explicitly included hidden descendant.
+            let normalized;
+            let exclude_path = if self.walker != Walker::FastGlob && path.starts_with("../") {
+                normalized = importer_id(&self.root, path);
+                normalized.as_str()
+            } else {
+                path
+            };
+            let manifest = format!("{exclude_path}/package.json");
+            if self
+                .excluded_trees
+                .iter()
+                .any(|p| p.matches_with(&manifest, GLOB_OPTIONS))
+                && !self
+                    .hidden_descend
+                    .iter()
+                    .any(|p| p.matches_with(path, GLOB_OPTIONS))
+            {
+                return false;
+            }
+        }
+        descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path)
     }
 
     pub fn contains(&self, dir: &str) -> bool {

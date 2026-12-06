@@ -12,7 +12,8 @@ use serde_saphyr::{
 };
 
 use super::document::{
-    FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, is_document_end, options,
+    FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges, is_document_end,
+    options,
 };
 use super::format as yaml;
 use super::source::standalone_block;
@@ -99,14 +100,24 @@ pub(crate) fn strip_duplicates(
         let Some(fields) = blocks(raw, 0) else {
             continue;
         };
+        let mut opts = document_options(raw)?;
+        let strict_booleans = opts.strict_booleans;
         let kind = reference.and_then(|_| {
-            let mut opts = options(raw.len());
             opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
             let mut value = serde_saphyr::from_str_with_options::<Value>(raw, opts).ok()?;
             document_kind(value.as_object_mut()?, &BTreeMap::new()).ok()
         });
+        let reference = reference.filter(|_| kind == Some(DocumentKind::Project));
         for (section, field) in fields {
-            duplicate_entries(raw, &section, field, start, kind, reference, &mut removals)?;
+            duplicate_entries(
+                raw,
+                &section,
+                field,
+                start,
+                strict_booleans,
+                reference,
+                &mut removals,
+            )?;
         }
     }
     if removals.is_empty() {
@@ -128,7 +139,7 @@ fn duplicate_entries(
     section: &str,
     field: Range<usize>,
     document_start: usize,
-    kind: Option<DocumentKind>,
+    strict_booleans: bool,
     reference: Option<&Value>,
     removals: &mut Vec<Range<usize>>,
 ) -> Result<(), LockfileError> {
@@ -143,8 +154,7 @@ fn duplicate_entries(
     let Some(mut entries) = blocks(body, 1) else {
         return Ok(());
     };
-    let reference =
-        reference.filter(|_| section == "snapshots" && kind == Some(DocumentKind::Project));
+    let reference = reference.filter(|_| section == "snapshots");
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
     for copies in entries
         .chunk_by(|(a, _), (b, _)| a == b)
@@ -155,7 +165,9 @@ fn duplicate_entries(
             .iter()
             .map(|(_, range)| {
                 let raw = &body[range.clone()];
-                serde_saphyr::from_str_with_options::<Value>(raw, options(raw.len()))
+                let mut opts = options(raw.len());
+                opts.strict_booleans = strict_booleans;
+                serde_saphyr::from_str_with_options::<Value>(raw, opts)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let keep = if values[1..].iter().all(|value| value == &values[0]) {

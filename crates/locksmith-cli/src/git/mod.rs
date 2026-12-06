@@ -361,33 +361,40 @@ pub(crate) fn prefetch_manifests<'a>(
     }
     if env::var_os("GIT_CONFIG_GLOBAL").is_none_or(|v| v == "/dev/null")
         && env::var_os("GIT_CONFIG_SYSTEM").is_none()
-        && local.is_some_and(|repo| !repo.has_promisor)
+        && local.is_some_and(|repo| !repo.has_promisor_config)
     {
         return Ok(());
     }
-    let Some(remotes) = optional_output(&[
+    let remotes = optional_output(&[
         "config",
         "--null",
         "--type=bool",
         "--get-regexp",
         r"^remote\..*\.promisor$",
-    ])?
-    else {
-        return Ok(());
-    };
-    let mut names = std::str::from_utf8(&remotes)?
-        .split_terminator('\0')
-        .filter_map(|record| {
-            record
-                .strip_suffix(".promisor\ntrue")?
-                .strip_prefix("remote.")
-        });
-    let Some(remote) = names.next() else {
-        return Ok(());
-    };
-    if names.next().is_some() {
+    ])?;
+    let mut names = BTreeSet::new();
+    if let Some(remotes) = remotes.as_deref() {
+        names.extend(
+            std::str::from_utf8(remotes)?
+                .split_terminator('\0')
+                .filter_map(|record| {
+                    record
+                        .strip_suffix(".promisor\ntrue")?
+                        .strip_prefix("remote.")
+                }),
+        );
+    }
+    // Older partial clones identify their promisor remote with the repository
+    // extension rather than remote.<name>.promisor.
+    let extension = optional_output(&["config", "--null", "--get", "extensions.partialclone"])?;
+    if let Some(extension) = extension.as_deref() {
+        let name = std::str::from_utf8(extension)?.trim_end_matches('\0');
+        names.insert(name);
+    }
+    if names.len() != 1 {
         return Ok(());
     }
+    let remote = names.into_iter().next().expect("one promisor remote");
 
     let mut missing: BTreeSet<_> = objects.collect();
     let query = missing.iter().copied().collect::<Vec<_>>().join("\n");

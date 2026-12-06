@@ -1,7 +1,7 @@
 //! Pure-Rust Git backend powered by `gix` (Gitoxide).
 //! Supports loose objects, mmap packfiles (v1/v2, multi-pack-index, deltas),
 //! SHA-1 & SHA-256, worktrees, packed-refs, reftables, and v2/v3/v4/split index.
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, env, fs, io::ErrorKind, path::Path, sync::Arc};
 
 use super::ObjectKind;
 
@@ -10,7 +10,7 @@ pub(crate) struct LocalRepo {
     repo: Arc<gix::ThreadSafeRepository>,
     pub(crate) hash_kind: gix::hash::Kind,
     pub(crate) prefix: String,
-    pub(crate) has_promisor: bool,
+    pub(crate) has_promisor_config: bool,
 }
 
 pub(crate) struct LocalReader {
@@ -24,6 +24,15 @@ pub(crate) enum LooseObject {
 
 impl LocalRepo {
     pub(crate) fn discover() -> Option<Self> {
+        // Gitoxide also understands its own replaceRefBase config key, and
+        // alternate namespaces may have different native ref semantics.
+        // Native Git also disables replacements on the mere presence of
+        // GIT_NO_REPLACE_OBJECTS, not its value as a boolean.
+        if env::var_os("GIT_REPLACE_REF_BASE").is_some_and(|base| base != "refs/replace/")
+            || env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
+        {
+            return None;
+        }
         let repo = gix::discover_with_environment_overrides(Path::new(".")).ok()?;
         let rel = repo.prefix().ok()??;
         let mut parts = Vec::new();
@@ -42,20 +51,26 @@ impl LocalRepo {
         repo.workdir()?;
 
         let cfg = repo.config_snapshot();
-        let has_promisor = cfg.boolean("extensions.partialclone").unwrap_or(false)
+        if cfg
+            .plumbing()
+            .strings("gitoxide.objects.replaceRefBase")
+            .is_some_and(|bases| bases.iter().any(|base| base.as_slice() != b"refs/replace/"))
+        {
+            return None;
+        }
+        // This is only a shortcut for repositories without promisor
+        // configuration. Let Git parse configured boolean values, including
+        // implicit and repeated declarations, and legacy remote names.
+        let has_promisor_config = cfg.string("extensions.partialclone").is_some()
             || cfg.sections_by_name("remote").is_some_and(|mut sections| {
-                sections.any(|s| {
-                    s.body()
-                        .value("promisor")
-                        .is_some_and(|v| v.as_slice().eq_ignore_ascii_case(b"true"))
-                })
+                sections.any(|s| s.body().contains_value_name("promisor"))
             });
         let hash_kind = repo.object_hash();
         Some(Self {
             repo: Arc::new(repo.into_sync()),
             hash_kind,
             prefix,
-            has_promisor,
+            has_promisor_config,
         })
     }
 
@@ -66,12 +81,23 @@ impl LocalRepo {
     }
 
     pub(crate) fn resolve_commit(&self, reference: &str) -> Option<String> {
-        self.reader().resolve_commit(reference)
+        let repo = self.repo.to_thread_local();
+        // Parent selectors are interpreted by native Git in repositories
+        // where the raw commit headers do not describe visible ancestry.
+        if has_grafts(&repo) || repo.shallow_commits().ok()?.is_some() {
+            return None;
+        }
+        let id = repo.rev_parse_single(reference).ok()?;
+        let commit = id.object().ok()?.peel_to_commit().ok()?;
+        Some(commit.id.to_string())
     }
 
     pub(super) fn is_shallow_boundary(&self, commit: &str) -> Option<bool> {
         let id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
         let repo = self.repo.to_thread_local();
+        if has_grafts(&repo) {
+            return None;
+        }
         Some(
             repo.shallow_commits()
                 .ok()?
@@ -102,13 +128,15 @@ impl LocalRepo {
     }
 }
 
-impl LocalReader {
-    pub(crate) fn resolve_commit(&self, reference: &str) -> Option<String> {
-        let id = self.repo.rev_parse_single(reference).ok()?;
-        let commit = id.object().ok()?.peel_to_commit().ok()?;
-        Some(commit.id.to_string())
-    }
+fn has_grafts(repo: &gix::Repository) -> bool {
+    env::var_os("GIT_GRAFT_FILE").is_some()
+        || match fs::metadata(repo.common_dir().join("info/grafts")) {
+            Ok(_) => true,
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        }
+}
 
+impl LocalReader {
     pub(crate) fn read_object(&self, hash: &str, limit: usize) -> Option<LooseObject> {
         let oid = gix::ObjectId::from_hex(hash.as_bytes()).ok()?;
         if limit < usize::MAX {

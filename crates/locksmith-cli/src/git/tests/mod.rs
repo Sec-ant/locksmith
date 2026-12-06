@@ -14,6 +14,60 @@ fn fixture_git(path: &std::path::Path) -> Command {
 }
 
 #[test]
+fn revision_open_disables_the_local_backend_for_incompatible_namespaces() {
+    const CHILD: &str = "LOCKSMITH_TEST_REPLACEMENT_NAMESPACE";
+    // Run the actual cwd-based discovery path without mutating the working
+    // directory or environment of the other tests.
+    if let Ok(namespace) = env::var(CHILD) {
+        if namespace == "refs/other/" {
+            assert!(gix::discover_with_environment_overrides(".").is_ok());
+        }
+        let (commit, prefix, blobs) = Blobs::open_revision("HEAD", &[], &[]).unwrap();
+        assert_eq!(commit, output(&["rev-parse", "HEAD"]).unwrap().trim());
+        assert!(prefix.is_empty());
+        assert!(blobs.local_repo().is_none());
+        println!("verified native backend");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let git = || fixture_git(dir.path());
+    checked(git().args(["init", "-q"])).unwrap();
+    checked(git().args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "fixture",
+    ]))
+    .unwrap();
+    for namespace in ["refs/other/", "/invalid"] {
+        checked(git().args(["config", "gitoxide.objects.replaceRefBase", namespace])).unwrap();
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(CHILD, namespace)
+            .args([
+                "--exact",
+                "git::tests::revision_open_disables_the_local_backend_for_incompatible_namespaces",
+                "--nocapture",
+            ]);
+        if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", profile);
+        }
+        let result = checked(&mut child).unwrap();
+        assert!(result.contains("verified native backend"), "{result}");
+    }
+}
+
+#[test]
 fn blobs_stays_synchronized_after_non_blob_object() {
     let dir = tempfile::tempdir().unwrap();
     let git = || fixture_git(dir.path());

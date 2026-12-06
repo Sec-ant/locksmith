@@ -57,7 +57,10 @@ fn resolves_float(string: &str) -> bool {
         return false;
     }
     let unsigned = string.strip_prefix(['-', '+']).unwrap_or(string);
-    if matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(string, ".nan" | ".NaN" | ".NAN") {
+    if matches!(
+        unsigned,
+        ".inf" | ".Inf" | ".INF" | ".nan" | ".NaN" | ".NAN"
+    ) {
         return true;
     }
     let rest = if let Some(after_dot) = unsigned.strip_prefix('.') {

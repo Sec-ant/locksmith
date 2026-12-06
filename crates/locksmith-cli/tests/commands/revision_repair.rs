@@ -1,6 +1,89 @@
 use super::*;
 
 #[test]
+fn a_shallow_revision_rejects_parent_selectors_even_if_parent_objects_are_present() {
+    let repo = Repo::new();
+    let parent = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--allow-empty", "-m", "shallow tip"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    repo.write(".git/shallow", &head);
+    // The object is available but hidden from ancestry traversal by Git.
+    repo.git(&["cat-file", "-e", parent.trim()]);
+    let native = repo.cmd("git", &["rev-parse", "--verify", "HEAD^^{commit}"]);
+    assert!(!native.status.success(), "{}", report(&native));
+
+    let ok = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(ok.status.success(), "{}", report(&ok));
+    let hidden = repo.cmd(CLI, &["repair", "HEAD^"]);
+    assert!(
+        !hidden.status.success() && hidden.stdout.is_empty(),
+        "{}",
+        report(&hidden)
+    );
+    assert!(
+        report(&hidden).contains("git exited"),
+        "{}",
+        report(&hidden)
+    );
+}
+
+#[test]
+fn repair_uses_grafted_parents_instead_of_raw_commit_headers() {
+    for alternate_file in [false, true] {
+        let repo = Repo::new();
+        let root = repo.0.path();
+        let parent = repo.git(&["rev-parse", "HEAD"]);
+        let healthy = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+        repo.write("pnpm-lock.yaml", "unusable raw parent");
+        repo.commit("raw parent");
+        let raw_parent = repo.git(&["rev-parse", "HEAD"]);
+        let mut damaged = graph(healthy.as_bytes());
+        damaged["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove("left@1.0.0")
+            .unwrap();
+        repo.write("pnpm-lock.yaml", &damaged.to_string());
+        repo.commit("tip requiring parent evidence");
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        let grafts = if alternate_file {
+            root.join("custom-grafts")
+        } else {
+            root.join(".git/info/grafts")
+        };
+        fs::write(&grafts, format!("{} {}\n", tip.trim(), parent.trim())).unwrap();
+        let run = |exe: &str, args: &[&str]| {
+            let mut cmd = Command::new(exe);
+            cmd.current_dir(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_GRAFT_FILE");
+            if alternate_file {
+                cmd.env("GIT_GRAFT_FILE", &grafts);
+            }
+            cmd.output().unwrap()
+        };
+        let native = run("git", &["rev-list", "--parents", "-1", "HEAD"]);
+        assert!(native.status.success(), "{}", report(&native));
+        assert_eq!(
+            String::from_utf8_lossy(&native.stdout).trim(),
+            format!("{} {}", tip.trim(), parent.trim())
+        );
+        // A parent selector must also follow the graft rather than the raw
+        // parent, even before the raw parent becomes unavailable.
+        let selected = run(CLI, &["repair", "HEAD^"]);
+        assert!(selected.status.success(), "{}", report(&selected));
+        assert_eq!(graph(&selected.stdout), graph(healthy.as_bytes()));
+        let (prefix, rest) = raw_parent.trim().split_at(2);
+        fs::remove_file(root.join(".git/objects").join(prefix).join(rest)).unwrap();
+        let repaired = run(CLI, &["repair", "HEAD"]);
+        assert!(repaired.status.success(), "{}", report(&repaired));
+        assert_eq!(graph(&repaired.stdout), graph(healthy.as_bytes()));
+    }
+}
+
+#[test]
 fn repair_skips_undecodable_parent_locks_but_requires_readable_git_objects() {
     let repo = Repo::new();
     let file = "pnpm-lock.yaml";

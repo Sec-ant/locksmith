@@ -256,6 +256,43 @@ fn file_workspace_consumers_use_the_new_local_package_snapshot() {
 }
 
 #[test]
+fn a_range_edit_adopts_a_compatible_local_workspace_package_instead_of_the_registry_pin() {
+    let base = lock(
+        json!({"app":{"dependencies":{"lib":{"specifier":"1.0.0","version":"1.0.0"}}},"lib":{}}),
+        json!({"lib@1.0.0":{}}),
+    );
+    let before = json!({"dependencies":{"lib":"1.0.0"}});
+    let after = json!({"dependencies":{"lib":"^1"}});
+    for reference in ["link:../lib", "file:lib", "lib@file:lib"] {
+        let mut data = json!({"lockfileVersion":"9.0","importers":{
+            "app":{"dependencies":{"lib":{"specifier":"^1","version":reference}}},"lib":{}
+        }});
+        if !reference.starts_with("link:") {
+            data["packages"] = json!({"lib@file:lib":{"resolution":{"type":"directory","directory":"lib"},"version":"1.2.0"}});
+            data["snapshots"] = json!({"lib@file:lib":{}});
+        }
+        let candidate = parse(data);
+        let result = converge(
+            &base,
+            &candidate,
+            &[change("app", &before, &after)],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["importers"],
+            candidate.project().unwrap()["importers"]
+        );
+        result
+            .validate(locksmith::ValidateOptions {
+                no_orphans: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn optional_and_production_precedence_and_group_moves_match_pnpm() {
     let before = json!({"devDependencies":{"foo":"1.0.0"}});
     let after = json!({"devDependencies":{"foo":"1.0.0"},"dependencies":{"foo":"2.0.0"},"optionalDependencies":{"foo":"3.0.0"}});

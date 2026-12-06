@@ -19,17 +19,15 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
     if let Some(result) = super::fast::verify(text, expected) {
         return result;
     }
-    serde_saphyr::with_deserializer_from_str_with_options(
-        text,
-        super::document::options(text.len()),
-        |de| {
-            Expected {
-                value: expected,
-                kind: ExpectedKind::Root,
-            }
-            .deserialize(de)
-        },
-    )
+    let opts =
+        super::document::document_options(text).map_err(|_| LockfileError::OutputMismatch)?;
+    serde_saphyr::with_deserializer_from_str_with_options(text, opts, |de| {
+        Expected {
+            value: expected,
+            kind: ExpectedKind::Root,
+        }
+        .deserialize(de)
+    })
     .map_err(|_| LockfileError::OutputMismatch)
 }
 

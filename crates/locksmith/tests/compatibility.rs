@@ -153,6 +153,73 @@ fn preserves_version_directives_and_rejects_unsupported_tag_scopes() {
 }
 
 #[test]
+fn explicit_yaml_11_uses_legacy_booleans_without_changing_other_documents() {
+    let body = "lockfileVersion: '9.0'\nsettings: {autoInstallPeers: on}\nimporters: {'.': {}}\nextra: on\nquoted: 'on'\n";
+    for prefix in [
+        "%YAML 1.1\n---\n",
+        "%YAML 01.01\n---\n",
+        "\u{feff}# preamble\n%YAML 1.1 # explicit version\n---\n",
+    ] {
+        let text = format!("{prefix}{body}");
+        let lock = Lockfile::parse(&text).unwrap();
+        let project = lock.project().unwrap();
+        assert_eq!(project["settings"]["autoInstallPeers"], true);
+        assert_eq!(project["extra"], true);
+        assert_eq!(project["quoted"], "on");
+        lock.validate(Default::default()).unwrap();
+        assert_eq!(lock.to_yaml(Default::default()).unwrap(), text);
+        let canonical = lock
+            .to_yaml(locksmith::FormatOptions {
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            Lockfile::parse(&canonical).unwrap().project(),
+            Some(project)
+        );
+    }
+    for prefix in ["", "%YAML 1.2\n---\n", "%YAML 01.02\n---\n"] {
+        let lock = Lockfile::parse(&format!("{prefix}{body}")).unwrap();
+        assert_eq!(lock.project().unwrap()["extra"], "on");
+        assert_eq!(
+            lock.project().unwrap()["settings"]["autoInstallPeers"],
+            "on"
+        );
+    }
+
+    // A composed output retains the original directive for the unchanged
+    // environment document, while the following project uses pnpm's 1.2 schema.
+    let environment = "%YAML 1.1\n---\nlockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\nextra: on\n...\n";
+    let source = |members: &str| {
+        format!(
+            "{environment}---\nlockfileVersion: '9.0'\nextra: on\nimporters:\n  .: {{}}\n{members}"
+        )
+    };
+    let [base, ours, theirs] = ["", "  apps/a: {}\n", "  apps/b: {}\n"].map(source);
+    let merged = merge(base.as_str(), ours.as_str(), theirs.as_str(), None).unwrap();
+    let output = merged.to_yaml(Default::default()).unwrap();
+    assert!(output.starts_with(environment), "{output}");
+    let reparsed = Lockfile::parse(&output).unwrap();
+    assert_eq!(reparsed.environment().unwrap()["extra"], true);
+    assert_eq!(reparsed.project().unwrap()["extra"], "on");
+    assert_eq!(reparsed.project(), merged.project());
+    assert_eq!(reparsed.environment(), merged.environment());
+}
+
+#[test]
+fn invalid_plain_colons_and_interior_bom_are_not_lockfile_fields() {
+    for body in ["extra: value:\n", "\u{feff}extra: value\n"] {
+        assert!(Lockfile::parse(&format!("lockfileVersion: '9.0'\n{body}")).is_err());
+    }
+    let parsed =
+        Lockfile::parse("\u{feff}lockfileVersion: '9.0'\nextra: 'value:'\nother: value:part\n")
+            .unwrap();
+    assert_eq!(parsed.project().unwrap()["extra"], "value:");
+    assert_eq!(parsed.project().unwrap()["other"], "value:part");
+}
+
+#[test]
 fn composing_environment_fields_keeps_the_document_end_outside_reused_blocks() {
     let source = |members: &str| {
         format!(
