@@ -31,7 +31,11 @@ pub(super) fn parse_document(
     }
     let mut parser = Parser::new(part, false);
     let first = parser.peek()?;
-    if first.indent != 0 || first.rest.starts_with(['{', '[', '-']) || parser.failed {
+    if first.indent != 0
+        || first.rest.starts_with(['{', '['])
+        || is_block_sequence_item(first.rest)
+        || parser.failed
+    {
         return None;
     }
     let base = range.start;
@@ -200,7 +204,7 @@ pub(super) fn verify(text: &str, expected: &Value) -> Option<Result<(), Lockfile
                 Err(Stop::Bail)
             }
         })
-    } else if first.rest.starts_with(['[', '-']) {
+    } else if first.rest.starts_with('[') || is_block_sequence_item(first.rest) {
         Err(Stop::Mismatch)
     } else {
         parser.block_map(sink, 0, 0, None).and_then(|()| {
@@ -517,21 +521,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let raw = &self.src[start..end];
-            if raw.as_bytes().contains(&b'\r') {
-                self.failed = true;
-                return None;
-            }
-            if is_document_end(raw) {
-                self.doc_end = start;
-                self.saw_doc_end = true;
-                return None;
-            }
-            if raw.starts_with("---")
-                && raw
-                    .as_bytes()
-                    .get(3)
-                    .is_none_or(|b| matches!(b, b' ' | b'\t'))
-            {
+            if !is_printable_line(raw) {
                 self.failed = true;
                 return None;
             }
@@ -547,6 +537,25 @@ impl<'a> Parser<'a> {
                     cur = next;
                     continue;
                 }
+                self.failed = true;
+                return None;
+            }
+            if self.saw_doc_end {
+                self.failed = true;
+                return None;
+            }
+            if is_document_end(raw) {
+                self.doc_end = start;
+                self.saw_doc_end = true;
+                cur = next;
+                continue;
+            }
+            if raw.starts_with("---")
+                && raw
+                    .as_bytes()
+                    .get(3)
+                    .is_none_or(|b| matches!(b, b' ' | b'\t'))
+            {
                 self.failed = true;
                 return None;
             }
@@ -605,12 +614,9 @@ impl<'a> Parser<'a> {
             if line.indent > indent {
                 return Err(Stop::Bail);
             }
-            let item = line
-                .rest
-                .strip_prefix("- ")
-                .ok_or(Stop::Bail)?
-                .trim_start_matches(' ');
-            if item.is_empty() || item.starts_with('#') {
+            let item =
+                strip_comment(line.rest.strip_prefix("- ").ok_or(Stop::Bail)?).ok_or(Stop::Bail)?;
+            if item.is_empty() {
                 return Err(Stop::Bail);
             }
             let child = S::seq_item(&mut state)?;
@@ -644,9 +650,7 @@ impl<'a> Parser<'a> {
                 return Err(Stop::Bail);
             }
             return match next {
-                Some(n)
-                    if n.indent > parent_indent && (n.rest == "-" || n.rest.starts_with("- ")) =>
-                {
+                Some(n) if n.indent > parent_indent && is_block_sequence_item(n.rest) => {
                     self.block_seq(sink, n.indent, depth + 1)
                 }
                 Some(n) if n.indent > parent_indent && n.rest.starts_with(['{', '[']) => {
@@ -662,11 +666,12 @@ impl<'a> Parser<'a> {
                     )
                 }
                 Some(n) if n.indent > parent_indent => {
+                    if split_block_key(n.rest).is_none() {
+                        return Err(Stop::Bail);
+                    }
                     self.block_map(sink, n.indent, depth + 1, None)
                 }
-                Some(n)
-                    if n.indent == parent_indent && (n.rest == "-" || n.rest.starts_with("- ")) =>
-                {
+                Some(n) if n.indent == parent_indent && is_block_sequence_item(n.rest) => {
                     self.block_seq(sink, n.indent, depth + 1)
                 }
                 _ => sink.scalar(Scalar::Null),
@@ -682,6 +687,18 @@ impl<'a> Parser<'a> {
 // ---------------------------------------------------------------------------
 // Scalar, key & single-line flow scanning primitives
 // ---------------------------------------------------------------------------
+
+fn is_printable_line(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
+        || line.chars().all(|c| {
+            matches!(c, '\t' | ' '..='~' | '\u{85}' | '\u{a0}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+        })
+}
+
+fn is_block_sequence_item(line: &str) -> bool {
+    line.strip_prefix('-')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
 
 #[inline]
 const fn is_reserved_start(b: u8) -> bool {
@@ -821,7 +838,7 @@ fn parse_quoted(input: &str) -> Option<(Cow<'_, str>, &str)> {
                             b't' => '\t',
                             _ => return None,
                         };
-                        let s = owned.get_or_insert_with(|| String::with_capacity(input.len()));
+                        let s = owned.get_or_insert_with(|| String::with_capacity(i));
                         s.push_str(&input[seg..i]);
                         s.push(ch);
                         i += 2;
@@ -1054,6 +1071,10 @@ impl<'a> Flow<'a> {
             b'\'' | b'"' => {
                 let (s, rest) = parse_quoted(self.rest()).ok_or(Stop::Bail)?;
                 self.pos = self.src.len() - rest.len();
+                self.skip_spaces()?;
+                if self.peek() == Some(b':') {
+                    return Err(Stop::Bail);
+                }
                 sink.scalar(Scalar::Str(s))
             }
             b',' | b'}' | b']' if allow_empty => sink.scalar(Scalar::Null),
@@ -1115,6 +1136,7 @@ impl<'a> Flow<'a> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use serde_json::json;
 
     #[test]
     fn fast_path_handles_standard_pnpm_lockfiles() {
@@ -1127,13 +1149,100 @@ mod tests {
         assert!(verify(sample, &Value::Object(fast_map)).unwrap().is_ok());
     }
 
+    #[test]
+    fn fast_path_normalizes_block_sequence_items() {
+        let yaml = "os:\n  - linux # supported platform\n  - darwin   \n  - 'win#32' # comment\n  - \"a # b\"  \n  - foo#bar\n";
+        let expected = json!({"os": ["linux", "darwin", "win#32", "a # b", "foo#bar"]});
+        let text = Arc::new(yaml.to_owned());
+        let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+        let slow: Value =
+            serde_saphyr::from_str_with_options(yaml, super::super::document::options(yaml.len()))
+                .unwrap();
+        assert_eq!(Value::Object(fast), expected);
+        assert_eq!(slow, expected);
+        assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+    }
+
+    #[test]
+    fn fast_path_checks_content_after_document_end() {
+        let expected = json!({"lockfileVersion": "9.0"});
+        let yaml = "lockfileVersion: '9.0'\n...\n\n # trailing comment\n\t# another\n";
+        let text = Arc::new(yaml.to_owned());
+        let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+        assert_eq!(Value::Object(fast), expected);
+        assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+        let yaml = "lockfileVersion: '9.0'\n...\n# comment\nlockfileVersion: '9.0'\n";
+        let text = Arc::new(yaml.to_owned());
+        assert!(parse_document(&text, 0..text.len()).is_none());
+        assert!(verify(yaml, &expected).is_none());
+        assert!(super::super::verify::verify(yaml, &expected).is_err());
+    }
+
+    #[test]
+    fn fast_verifier_defers_unsupported_value_syntax() {
+        for (yaml, expected) in [
+            ("marker:\n  hello\n", json!({"marker": "hello"})),
+            (
+                "extra: ['name': value]\n",
+                json!({"extra": [{"name": "value"}]}),
+            ),
+            (
+                "extra: [\"name\" : value]\n",
+                json!({"extra": [{"name": "value"}]}),
+            ),
+        ] {
+            assert!(verify(yaml, &expected).is_none());
+            assert!(super::super::verify::verify(yaml, &expected).is_ok());
+        }
+        assert!(matches!(
+            verify("extra: ['name']\n", &json!({"extra": ["name"]})),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            verify(
+                "marker:\n  key: value\n",
+                &json!({"marker": {"key": "value"}})
+            ),
+            Some(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn fast_path_defers_raw_nonprintable_characters() {
+        for ch in ['\u{1}', '\u{7f}', '\u{9f}', '\u{fffe}', '\u{ffff}'] {
+            let yaml = format!("extra: a{ch}b\n");
+            let text = Arc::new(yaml.clone());
+            assert!(parse_document(&text, 0..text.len()).is_none());
+            assert!(verify(&yaml, &json!({"extra": format!("a{ch}b")})).is_none());
+        }
+        let yaml = "extra: \"a\\bb\"\n";
+        let expected = json!({"extra": "a\u{8}b"});
+        let text = Arc::new(yaml.to_owned());
+        let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+        assert_eq!(Value::Object(fast), expected);
+        assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+    }
+
+    #[test]
+    fn fast_verifier_distinguishes_root_keys_from_sequences() {
+        let yaml = "-custom: true\n";
+        let expected = json!({"-custom": true});
+        let text = Arc::new(yaml.to_owned());
+        let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+        assert_eq!(Value::Object(fast), expected);
+        assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+        assert!(matches!(
+            verify("- custom\n", &expected),
+            Some(Err(LockfileError::OutputMismatch))
+        ));
+    }
+
     fn pnpm_key() -> impl Strategy<Value = String> {
         prop_oneof![
             "[a-z][a-z0-9_.-]{0,10}",
-            "@[a-z]{1,6}/[a-z]{1,6}@[0-9]\\.[0-9]\\.[0-9]".prop_map(|s| format!("'{s}'")),
-            "[a-z]{1,6}@[0-9]\\.[0-9]\\.[0-9]\\([a-z]{1,5}@[0-9]\\.[0-9]\\.[0-9]\\)"
-                .prop_map(|s| format!("'{s}'")),
-            "\"[a-zA-Z0-9_@./-]{1,12}\"",
+            "@[a-z]{1,6}/[a-z]{1,6}@[0-9]\\.[0-9]\\.[0-9]",
+            "[a-z]{1,6}@[0-9]\\.[0-9]\\.[0-9]\\([a-z]{1,5}@[0-9]\\.[0-9]\\.[0-9]\\)",
+            "[a-zA-Z0-9_@./-]{1,12}",
         ]
     }
 
@@ -1158,7 +1267,10 @@ mod tests {
             prop::collection::btree_map("[a-z]{1,6}", pnpm_scalar(), 0..4),
             prop::collection::btree_map(
                 pnpm_key(),
-                prop::collection::btree_map("[a-z]{1,5}", pnpm_scalar(), 0..3),
+                (
+                    0..3,
+                    prop::collection::btree_map("[a-z]{1,5}", pnpm_scalar(), 0..3),
+                ),
                 0..4,
             ),
             prop::collection::vec("[a-z]{1,6}", 1..4),
@@ -1171,6 +1283,7 @@ mod tests {
                 if !overrides.is_empty() {
                     out.push_str("overrides:\n");
                     for (k, v) in &overrides {
+                        let k = super::super::format::scalar(k);
                         out.push_str(&format!("  {k}: {v}\n"));
                     }
                     out.push('\n');
@@ -1181,17 +1294,23 @@ mod tests {
                 if pkgs.is_empty() {
                     out.push_str("  a@1.0.0:\n    resolution: {integrity: sha512-abc}\n");
                 } else {
-                    for (k, deps) in &pkgs {
+                    for (k, (style, deps)) in &pkgs {
+                        let k = match style {
+                            0 => super::super::format::scalar(k),
+                            1 => format!("'{k}'"),
+                            _ => format!("\"{k}\""),
+                        };
                         out.push_str(&format!("  {k}:\n"));
                         let res: Vec<_> = flow_res
                             .iter()
-                            .map(|(rk, rv)| format!("{rk}: {rv}"))
+                            .map(|(rk, rv)| format!("{}: {rv}", super::super::format::scalar(rk)))
                             .collect();
                         out.push_str(&format!("    resolution: {{{}}}\n", res.join(", ")));
                         out.push_str(&format!("    os: [{}]\n", os_list.join(", ")));
                         if !deps.is_empty() {
                             out.push_str("    dependencies:\n");
                             for (dk, dv) in deps {
+                                let dk = super::super::format::scalar(dk);
                                 out.push_str(&format!("      {dk}: {dv}\n"));
                             }
                         }

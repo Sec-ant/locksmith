@@ -105,24 +105,27 @@ pub fn manifests_with_depth_and_oids(
             .into_iter()
             .map(|(id, (blob_path, name, oid))| (id, blob_path, name, oid))
             .collect();
-        let oids: Vec<String> = entries.iter().map(|(_, _, _, oid)| oid.clone()).collect();
-        let texts = blobs.read_objects_batch(&oids)?;
-        let combined: Vec<_> = entries.into_iter().zip(texts).collect();
-        for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
-            slice
-                .iter()
-                .map(|((id, blob_path, name, oid), text)| {
-                    let text = text
-                        .as_deref()
-                        .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
-                    let manifest = parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((id.clone(), name.clone(), oid.clone(), manifest))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()
-        }) {
-            for (id, name, oid, manifest) in part? {
-                manifest_oids.insert(id.clone(), (name, oid));
-                manifests.insert(id, manifest);
+        for entries in entries.chunks(512) {
+            let oids: Vec<String> = entries.iter().map(|(_, _, _, oid)| oid.clone()).collect();
+            let texts = blobs.read_objects_batch(&oids)?;
+            let combined: Vec<_> = entries.iter().zip(texts).collect();
+            for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
+                slice
+                    .iter()
+                    .map(|((id, blob_path, name, oid), text)| {
+                        let text = text
+                            .as_deref()
+                            .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
+                        let manifest =
+                            parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
+                        Ok::<_, String>((id.clone(), name.clone(), oid.clone(), manifest))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            }) {
+                for (id, name, oid, manifest) in part? {
+                    manifest_oids.insert(id.clone(), (name, oid));
+                    manifests.insert(id, manifest);
+                }
             }
         }
     }
@@ -384,8 +387,7 @@ impl Members {
         Ok(members.walk_disk(root, false)?.0)
     }
 
-    /// Discover candidate member directories on disk without reading leaf member directories.
-    /// Callers must check for manifest files inside each returned directory.
+    /// Discover candidate member directories on disk without visiting leaf children.
     pub fn candidate_directories_on_disk(
         project: &Project,
         root: &Path,
@@ -552,7 +554,21 @@ impl Members {
                 && !descend.iter().any(|p| p.matches_with(&child, GLOB_OPTIONS))
             {
                 if !ancestors.contains(&path) {
-                    found(&child, &path);
+                    // Opening a lower-case filename is not an exact-name test
+                    // on a case-insensitive filesystem. Check directory entries
+                    // but stop as soon as a supported manifest name is found.
+                    let entries =
+                        fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    for entry in entries {
+                        if entry?
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| MANIFEST_NAMES.contains(&name))
+                        {
+                            found(&child, &path);
+                            break;
+                        }
+                    }
                 }
                 continue;
             }

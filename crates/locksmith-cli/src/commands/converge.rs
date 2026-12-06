@@ -235,7 +235,7 @@ fn try_fast_worktree_manifests(
     prefix: &str,
     max_depth: usize,
 ) -> Option<Result<Vec<(String, WorktreeManifest)>>> {
-    if !prefix.is_empty() || max_depth != 0 || repo.has_text_filters {
+    if !prefix.is_empty() || max_depth != 0 || repo.has_conversion_config {
         return None;
     }
     let members = Members::new_with_depth(working, max_depth, Path::new(prefix)).ok()?;
@@ -267,13 +267,20 @@ fn try_fast_worktree_manifests(
             return None;
         }
     }
+    let converted = git::checkout_conversion_paths(
+        &canonical_root,
+        work.iter().map(|(id, _)| format!("{id}/package.json")),
+    )
+    .ok()?;
     let index_mtime = index.mtime;
     let parts = crate::status::parallel_chunks(&work, 32, 16, 16, |slice| {
         let mut out = Vec::with_capacity(slice.len());
         for (id, entry) in slice {
             let path = format!("{id}/package.json");
             let item = match fs::symlink_metadata(&path) {
-                Ok(meta) if entry.matches_stat(&meta, index_mtime) => {
+                Ok(meta)
+                    if !converted.contains(&path) && entry.matches_stat(&meta, index_mtime) =>
+                {
                     WorktreeManifest::Clean(entry.oid_hex())
                 }
                 _ => WorktreeManifest::Loaded(

@@ -317,14 +317,26 @@ fn local_changes(
     let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
     let mut forward: HashMap<String, Vec<String>> = HashMap::new();
     let base_importers = graph::section(base, "importers");
-    let no_local_packages =
-        graphs[0].local_packages.is_empty() && graphs[1].local_packages.is_empty();
+    // Unchanged dependency records can resolve differently when a project ID
+    // or publish directory changes, even without injected/file packages.
+    let skip_unchanged = graphs[0].local_packages.is_empty()
+        && graphs[1].local_packages.is_empty()
+        && base_importers
+            .zip(graph::section(donor, "importers"))
+            .is_some_and(|(before, after)| {
+                before.len() == after.len()
+                    && before.iter().all(|(id, record)| {
+                        after.get(id).is_some_and(|next| {
+                            ["publishDirectory", "linkDirectory"]
+                                .iter()
+                                .all(|field| record.get(field) == next.get(field))
+                        })
+                    })
+            });
     for (idx, graph) in graphs.into_iter().enumerate() {
         let document = graph.document;
         for (id, record) in graph::section(document, "importers").into_iter().flatten() {
-            if idx == 1
-                && no_local_packages
-                && base_importers.and_then(|m| m.get(id)) == Some(record)
+            if idx == 1 && skip_unchanged && base_importers.and_then(|m| m.get(id)) == Some(record)
             {
                 continue;
             }
@@ -336,18 +348,16 @@ fn local_changes(
                     .flatten()
                 {
                     if let Some(target) = graph.target(id, name, dep) {
-                        let rev = reverse.entry(target.clone()).or_default();
-                        if !rev.iter().any(|entry| entry == id) {
-                            rev.push(id.clone());
-                        }
-                        let fwd = forward.entry(id.clone()).or_default();
-                        if !fwd.iter().any(|entry| entry == &target) {
-                            fwd.push(target);
-                        }
+                        reverse.entry(target.clone()).or_default().push(id.clone());
+                        forward.entry(id.clone()).or_default().push(target);
                     }
                 }
             }
         }
+    }
+    for edges in reverse.values_mut().chain(forward.values_mut()) {
+        edges.sort_unstable();
+        edges.dedup();
     }
     let mut affected: BTreeSet<String> = edits.changed.keys().map(|s| (*s).into()).collect();
     let mut queue: VecDeque<_> = affected.iter().cloned().collect();

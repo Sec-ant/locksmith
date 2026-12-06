@@ -414,6 +414,53 @@ fn unchanged_local_manifest_provides_auto_peer_context() {
 }
 
 #[test]
+fn a_new_publish_directory_connects_an_unchanged_consumer_to_its_peer_provider() {
+    let make = |version: &str, published: bool| {
+        let mut importers = json!({
+            "apps/app":{"dependencies":{
+                "bridge":{"specifier":"workspace:*","version":"link:../bridge"},
+                "foo":{"specifier":version,"version":version}
+            }},
+            "apps/bridge":{"dependencies":{
+                "lib":{"specifier":"workspace:*","version":"link:../../packages/lib/dist"}
+            }},
+            "packages/lib":{"dependencies":{"foo":{"specifier":"*","version":version}}}
+        });
+        if published {
+            importers["packages/lib"]["publishDirectory"] = json!("dist");
+        }
+        lock(importers, json!({format!("foo@{version}"): {}}))
+    };
+    let before = json!({"dependencies":{"bridge":"workspace:*","foo":"1.0.0"}});
+    let after = json!({"dependencies":{"bridge":"workspace:*","foo":"2.0.0"}});
+    let bridge = json!({"dependencies":{"lib":"workspace:*"}});
+    let library_before = json!({"peerDependencies":{"foo":"*"}});
+    let library_after =
+        json!({"peerDependencies":{"foo":"*"},"publishConfig":{"directory":"dist"}});
+    let base = make("1.0.0", false);
+    let candidate = make("2.0.0", true);
+    let result = converge(
+        &base,
+        &candidate,
+        &[
+            change("apps/app", &before, &after),
+            change("apps/bridge", &bridge, &bridge),
+            change("packages/lib", &library_before, &library_after),
+        ],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.project().unwrap()["importers"]["packages/lib"]["dependencies"]["foo"]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        result.project().unwrap()["importers"]["apps/bridge"],
+        base.project().unwrap()["importers"]["apps/bridge"]
+    );
+}
+
+#[test]
 fn a_changed_local_provider_rebinds_its_sibling_and_keeps_the_siblings_other_dependencies() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
     use md5::{Digest, Md5};

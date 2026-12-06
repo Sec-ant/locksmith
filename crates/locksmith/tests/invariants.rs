@@ -243,26 +243,32 @@ fn yaml_long_keys_flow_edits_and_numbers_preserve_invariants() {
         assert_eq!(Lockfile::parse(&out).unwrap().project(), repaired.project());
     }
 
-    for num_yaml in [
-        "lockfileVersion: '9.0'\nextra: -0.0\nimporters:\n  .: {}\n",
-        "lockfileVersion: '9.0'\nextra: 0.0\nimporters:\n  .: {}\n",
-        "lockfileVersion: '9.0'\nextra: 1e20\nimporters:\n  .: {}\n",
-        "lockfileVersion: '9.0'\nextra: 1e-20\nimporters:\n  .: {}\n",
-        "lockfileVersion: '9.0'\nextra: 9223372036854775807\nimporters:\n  .: {}\n",
-        "lockfileVersion: '9.0'\nextra: -9223372036854775808\nimporters:\n  .: {}\n",
-        "lockfileVersion: '9.0'\nextra: 18446744073709551615\nimporters:\n  .: {}\n",
-        "lockfileVersion: 9\nimporters:\n  .: {}\n",
-        "lockfileVersion: 9.0\nimporters:\n  .: {}\n",
+    for (version, scalar, expected) in [
+        ("'9.0'", "-0.0", json!(-0.0)),
+        ("'9.0'", "0.0", json!(0.0)),
+        ("'9.0'", "1e20", json!(1e20)),
+        ("'9.0'", "1e-20", json!(1e-20)),
+        ("'9.0'", "9223372036854775807", json!(i64::MAX)),
+        ("'9.0'", "-9223372036854775808", json!(i64::MIN)),
+        ("'9.0'", "18446744073709551615", json!(u64::MAX)),
+        ("9", "0", json!(0)),
+        ("9.0", "0", json!(0)),
     ] {
-        let lock = Lockfile::parse(num_yaml).unwrap();
+        let num_yaml =
+            format!("lockfileVersion: {version}\nextra: {scalar}\nimporters:\n  .: {{}}\n");
+        let lock = Lockfile::parse(&num_yaml).unwrap();
+        let project = lock.project().unwrap();
+        assert_eq!(project["extra"], expected, "{scalar}");
+        assert_eq!(project["lockfileVersion"], "9.0");
         let yaml = lock
             .to_yaml(FormatOptions {
                 canonical: true,
                 ..Default::default()
             })
             .unwrap();
-        Lockfile::parse(&yaml)
-            .unwrap()
+        let reparsed = Lockfile::parse(&yaml).unwrap();
+        assert_eq!(reparsed.project(), lock.project(), "{scalar}");
+        reparsed
             .validate(ValidateOptions {
                 canonical: true,
                 ..Default::default()
@@ -332,14 +338,52 @@ fn override_selector_handles_multi_level_and_spaced_combinators() {
     let semver_gt = json!({
         "lockfileVersion": "9.0",
         "overrides": { "foo@<2.0.0 >1.0.0": "1.5.0" },
-        "importers": { ".": { "dependencies": { "foo": { "specifier": "^1.0.0", "version": "1.5.0" } } } },
+        "importers": { ".": { "dependencies": { "foo": { "specifier": "1.5.0", "version": "1.5.0" } } } },
         "packages": { "foo@1.5.0": { "resolution": { "integrity": "sha512-foo" } } },
         "snapshots": { "foo@1.5.0": {} }
     });
+    let config = WorkspaceConfig::from_pnpm(&json!({
+        "overrides": { "foo@<2.0.0 >1.0.0": "1.5.0" }
+    }))
+    .unwrap();
     Lockfile::parse(&semver_gt.to_string())
         .unwrap()
-        .validate(Default::default())
+        .validate_workspace(
+            &BTreeMap::from([(".".into(), json!({"dependencies":{"foo":"1.2.0"}}))]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
         .unwrap();
+}
+
+#[test]
+fn whitespace_separates_semver_comparators_after_a_parent_selector() {
+    for separator in ["\t", "\n", "\u{00a0}", "\u{feff}"] {
+        let overrides = json!({format!("app>foo@>=1.0.0{separator}>1.1.0"): "1.5.0"});
+        let lock = Lockfile::parse(&json!({
+            "lockfileVersion": "9.0",
+            "overrides": overrides,
+            "importers": {".": {"dependencies": {"foo": {"specifier": "1.5.0", "version": "1.5.0"}}}},
+            "packages": {"foo@1.5.0": {"resolution": {"integrity": "sha512-foo"}}},
+            "snapshots": {"foo@1.5.0": {}}
+        }).to_string()).unwrap();
+        let config = WorkspaceConfig::from_pnpm(&json!({"overrides": overrides})).unwrap();
+        lock.validate_workspace(
+            &BTreeMap::from([(
+                ".".into(),
+                json!({"name":"app","dependencies":{"foo":"1.2.0"}}),
+            )]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap_or_else(|e| panic!("separator {separator:?}: {e}"));
+    }
 }
 
 #[test]

@@ -479,6 +479,53 @@ fn parallel_workspace_validation_reports_the_first_error_without_waiting_on_a_fi
 }
 
 #[test]
+fn packed_workspace_commands_read_manifests_with_checkout_conversion_from_disk() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    // The index stat fields describe the UTF-16 worktree file, but its blob
+    // contains valid UTF-8 JSON. An OID match is not a match of checkout bytes.
+    fs::remove_file(root.join(".gitattributes")).unwrap();
+    let mut lock = graph(&fs::read(root.join("pnpm-lock.yaml")).unwrap());
+    for index in 0..32 {
+        let id = format!("apps/{index:02}");
+        repo.write(&format!("{id}/package.json"), "{}");
+        lock["importers"][id] = json!({});
+    }
+    repo.write(
+        "apps/00/.gitattributes",
+        "package.json working-tree-encoding=UTF-16LE\n",
+    );
+    fs::write(root.join("apps/00/package.json"), [b'{', 0, b'}', 0]).unwrap();
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("converted member manifest");
+    repo.git(&["gc", "--quiet"]);
+    assert_eq!(repo.git(&["show", "HEAD:apps/00/package.json"]), "{}");
+    repo.git(&["update-index", "--refresh"]);
+
+    // Check both the nested on-disk attributes and the index fallback when
+    // the attributes file is missing from the worktree.
+    for remove_attributes in [false, true] {
+        if remove_attributes {
+            fs::remove_file(root.join("apps/00/.gitattributes")).unwrap();
+        }
+        for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
+            let out = repo.cmd(CLI, &args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", report(&out));
+            assert!(
+                report(&out).contains("apps/00/package.json"),
+                "{args:?}: {}",
+                report(&out)
+            );
+        }
+    }
+    fs::write(root.join("apps/00/package.json"), "{}").unwrap();
+    for args in [["validate", "--workspace"], ["converge", "HEAD"]] {
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{args:?}: {}", report(&out));
+    }
+}
+
+#[test]
 fn validate_checks_recorded_range_links_for_the_releases_that_verify_them() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

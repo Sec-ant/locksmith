@@ -457,6 +457,54 @@ fn command_with_input(mut command: Command, input: &[u8]) -> Result<Output> {
     })
 }
 
+/// Identify manifests whose effective Git attributes can change checkout bytes.
+/// Git handles the worktree/index attribute sources, including nested,
+/// system, user and repository attributes.
+pub(crate) fn checkout_conversion_paths(
+    root: &std::path::Path,
+    paths: impl Iterator<Item = String>,
+) -> Result<BTreeSet<String>> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    if input.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .args(["check-attr", "-z", "--all", "--stdin"]);
+    let result = command_with_input(command, &input)?;
+    if !result.status.success() {
+        return Err(failure(&result).into());
+    }
+    // Git can report unreadable attributes as a warning and still exit 0.
+    if !result.stderr.is_empty() {
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
+    }
+    let mut converted = BTreeSet::new();
+    if let Some(bytes) = result.stdout.strip_suffix(b"\0") {
+        let mut fields = bytes.split(|&b| b == 0);
+        while let Some(path) = fields.next() {
+            let attr = fields.next().ok_or("invalid git check-attr output")?;
+            let _value = fields.next().ok_or("invalid git check-attr output")?;
+            if matches!(
+                attr,
+                b"text" | b"crlf" | b"eol" | b"ident" | b"filter" | b"working-tree-encoding"
+            ) {
+                // Conservatively use disk for any explicit conversion
+                // attribute, including an unset attribute.
+                converted.insert(std::str::from_utf8(path)?.to_owned());
+            }
+        }
+    } else if !result.stdout.is_empty() {
+        return Err("invalid git check-attr output".into());
+    }
+    Ok(converted)
+}
+
 /// Reuse the content stream and start a metadata stream only for size-limited reads.
 pub struct Blobs {
     pub conflicts: BTreeSet<Vec<u8>>,
@@ -542,16 +590,26 @@ impl Blobs {
     }
 
     pub(crate) fn parents(&mut self, commit: &str) -> Result<Vec<String>> {
-        if let Some(parents) = self.commit_parents.get(commit) {
-            return Ok(parents.clone());
-        }
-        if let Some((ObjectKind::Commit, bytes)) = self.read_raw_object(commit)?
-            && let Some((tree, parents)) = local::parse_commit(&bytes)
+        match self
+            .local
+            .as_ref()
+            .and_then(|repo| repo.is_shallow_boundary(commit))
         {
-            self.commit_trees.insert(commit.to_owned(), tree);
-            self.commit_parents
-                .insert(commit.to_owned(), parents.clone());
-            return Ok(parents);
+            Some(true) => return Ok(Vec::new()),
+            Some(false) => {
+                if let Some(parents) = self.commit_parents.get(commit) {
+                    return Ok(parents.clone());
+                }
+                if let Some((ObjectKind::Commit, bytes)) = self.read_raw_object(commit)?
+                    && let Some((tree, parents)) = local::parse_commit(&bytes)
+                {
+                    self.commit_trees.insert(commit.to_owned(), tree);
+                    self.commit_parents
+                        .insert(commit.to_owned(), parents.clone());
+                    return Ok(parents);
+                }
+            }
+            None => {}
         }
         Ok(output(&["rev-list", "--parents", "-1", commit])?
             .split_whitespace()
@@ -669,21 +727,23 @@ impl Blobs {
 mod tests {
     use super::*;
 
+    fn fixture_git(path: &std::path::Path) -> Command {
+        let mut command = Command::new("git");
+        command
+            .current_dir(path)
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("HOME", path)
+            .env("XDG_CONFIG_HOME", path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1");
+        command
+    }
+
     #[test]
     fn blobs_stays_synchronized_after_non_blob_object() {
         let dir = tempfile::tempdir().unwrap();
-        let git = || {
-            let mut command = Command::new("git");
-            command
-                .current_dir(dir.path())
-                .env_clear()
-                .env("PATH", env::var_os("PATH").unwrap())
-                .env("HOME", dir.path())
-                .env("XDG_CONFIG_HOME", dir.path())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_ATTR_NOSYSTEM", "1");
-            command
-        };
+        let git = || fixture_git(dir.path());
         checked(git().args(["init", "-q"])).unwrap();
         let contents = "known blob contents\n";
         std::fs::write(dir.path().join("fixture.txt"), contents).unwrap();
@@ -720,5 +780,85 @@ mod tests {
                 .as_deref(),
             Some(contents)
         );
+    }
+
+    #[test]
+    fn shallow_boundary_hides_raw_parents_even_when_objects_are_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let git = || fixture_git(&source);
+        checked(git().args(["init", "-q"])).unwrap();
+        checked(git().args(["config", "user.name", "Test"])).unwrap();
+        checked(git().args(["config", "user.email", "test@example.org"])).unwrap();
+        checked(git().args(["commit", "--allow-empty", "-qm", "base"])).unwrap();
+        let base = checked(git().args(["rev-parse", "HEAD"])).unwrap();
+        checked(git().args(["commit", "--allow-empty", "-qm", "parent"])).unwrap();
+        let parent = checked(git().args(["rev-parse", "HEAD"])).unwrap();
+        let tree = checked(git().args(["rev-parse", "HEAD^{tree}"])).unwrap();
+        let merge = checked(git().args([
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            parent.trim(),
+            "-p",
+            base.trim(),
+            "-m",
+            "merge",
+        ]))
+        .unwrap();
+        let merge = merge.trim();
+        checked(git().args(["update-ref", "HEAD", merge])).unwrap();
+        let check_parents = |path: &std::path::Path| {
+            let git = || fixture_git(path);
+            let mut blobs = Blobs::spawn(git, &[], &[]).unwrap();
+            blobs.local = local::LocalRepo::from_repo(
+                gix::open_opts(path, gix::open::Options::isolated()).unwrap(),
+                String::new(),
+            );
+            assert!(blobs.local.is_some());
+            let expected: Vec<_> = checked(git().args(["rev-list", "--parents", "-1", merge]))
+                .unwrap()
+                .split_whitespace()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(blobs.parents(merge).unwrap(), expected);
+            // Loading the tree can also populate the raw parent cache.
+            blobs.commit_parents.clear();
+            blobs.commit_trees.clear();
+            assert!(blobs.resolve_tree_oid(merge).unwrap().is_some());
+            assert_eq!(blobs.parents(merge).unwrap(), expected);
+        };
+        check_parents(&source);
+        let shallow = dir.path().join("shallow");
+        checked(
+            fixture_git(dir.path())
+                .args(["clone", "-q", "--no-local", "--depth", "1"])
+                .arg(&source)
+                .arg(&shallow),
+        )
+        .unwrap();
+        assert!(
+            !fixture_git(&shallow)
+                .args(["cat-file", "-e", parent.trim()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        check_parents(&shallow);
+        // Also test an explicitly shallow commit whose parent objects exist
+        // locally: Git still treats it as a root.
+        std::fs::write(source.join(".git/shallow"), format!("{merge}\n")).unwrap();
+        assert!(
+            git()
+                .args(["cat-file", "-e", parent.trim()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        check_parents(&source);
     }
 }

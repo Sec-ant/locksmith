@@ -305,9 +305,8 @@ fn drop_and_check(
         if !dropped.is_empty()
             && let Some(map) = document.get_mut(name).and_then(Value::as_object_mut)
         {
-            for key in dropped {
-                map.remove(&key);
-            }
+            let dropped: HashSet<_> = dropped.into_iter().collect();
+            map.retain(|key, _| !dropped.contains(key));
         }
     }
     let mut issues = Vec::new();

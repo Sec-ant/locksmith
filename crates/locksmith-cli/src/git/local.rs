@@ -19,7 +19,7 @@ pub(crate) struct LocalRepo {
     pub(crate) canonical_workdir: Option<PathBuf>,
     pub(crate) has_packs: bool,
     pub(crate) has_promisor: bool,
-    pub(crate) has_text_filters: bool,
+    pub(crate) has_conversion_config: bool,
 }
 
 impl std::fmt::Debug for LocalRepo {
@@ -27,7 +27,7 @@ impl std::fmt::Debug for LocalRepo {
         f.debug_struct("LocalRepo")
             .field("prefix", &self.prefix)
             .field("has_promisor", &self.has_promisor)
-            .field("has_text_filters", &self.has_text_filters)
+            .field("has_conversion_config", &self.has_conversion_config)
             .finish()
     }
 }
@@ -88,8 +88,6 @@ impl LocalRepo {
 
     pub(crate) fn discover_at(path: &Path) -> Option<Self> {
         let repo = gix::discover_with_environment_overrides(path).ok()?;
-        let workdir = repo.workdir()?;
-        let canonical_workdir = workdir.canonicalize().ok();
         let rel = repo.prefix().ok()??;
         let mut parts = Vec::new();
         for comp in rel.components() {
@@ -100,7 +98,11 @@ impl LocalRepo {
         } else {
             format!("{}/", parts.join("/"))
         };
+        Self::from_repo(repo, prefix)
+    }
 
+    pub(super) fn from_repo(repo: gix::Repository, prefix: String) -> Option<Self> {
+        let canonical_workdir = repo.workdir()?.canonicalize().ok();
         let has_packs = fs::read_dir(repo.common_dir().join("objects/pack"))
             .ok()
             .is_some_and(|mut entries| {
@@ -120,17 +122,10 @@ impl LocalRepo {
                         .is_some_and(|v| v.as_slice().eq_ignore_ascii_case(b"true"))
                 })
             });
-        let has_text_filters = workdir.join(".gitattributes").exists()
-            || fs::read_to_string(repo.common_dir().join("info/attributes"))
-                .ok()
-                .is_some_and(|s| {
-                    s.lines()
-                        .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-                })
-            || cfg.string("core.autocrlf").is_some()
-            || cfg.string("core.eol").is_some()
-            || cfg.string("core.attributesfile").is_some()
-            || cfg.sections_by_name("filter").is_some();
+        // Attributes are checked separately for each manifest. These settings
+        // can affect text conversion even without a path-specific attribute.
+        let has_conversion_config =
+            cfg.string("core.autocrlf").is_some() || cfg.string("core.eol").is_some();
 
         let hash_kind = repo.object_hash();
         Some(Self {
@@ -140,7 +135,7 @@ impl LocalRepo {
             canonical_workdir,
             has_packs,
             has_promisor,
-            has_text_filters,
+            has_conversion_config,
         })
     }
 
@@ -154,11 +149,23 @@ impl LocalRepo {
         self.reader().resolve_commit(reference)
     }
 
+    pub(super) fn is_shallow_boundary(&self, commit: &str) -> Option<bool> {
+        let id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+        let repo = self.repo.to_thread_local();
+        Some(
+            repo.shallow_commits()
+                .ok()?
+                .is_some_and(|commits| commits.binary_search(&id).is_ok()),
+        )
+    }
+
     pub(crate) fn read_index(&self) -> Option<GitIndex> {
         use gix::index::entry::{Flags, Mode};
         let repo = self.repo.to_thread_local();
+        // Capture the timestamp first, so a concurrent index replacement
+        // cannot pair stale entries with a newer timestamp.
+        let mtime = fs::metadata(repo.index_path()).ok()?.modified().ok()?;
         let index = repo.open_index().ok()?;
-        let mtime = fs::metadata(index.path()).ok()?.modified().ok()?;
         let mut entries = HashMap::with_capacity(index.entries().len());
         for entry in index.entries() {
             if entry.stage_raw() != 0
@@ -262,6 +269,12 @@ mod tests {
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .current_dir(dir.path())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1")
                 .args(args)
                 .status()
                 .unwrap();
@@ -276,17 +289,12 @@ mod tests {
         git(&["commit", "-qm", "init"]);
 
         let check_repo = |path: &std::path::Path| {
-            let repo = gix::discover_with_environment_overrides(path).unwrap();
-            let hash_kind = repo.object_hash();
-            let local = LocalRepo {
-                repo: Arc::new(repo.into_sync()),
-                hash_kind,
-                prefix: String::new(),
-                canonical_workdir: None,
-                has_packs: false,
-                has_promisor: false,
-                has_text_filters: false,
-            };
+            let local = LocalRepo::from_repo(
+                gix::open_opts(path, gix::open::Options::isolated()).unwrap(),
+                String::new(),
+            )
+            .unwrap();
+            let hash_kind = local.hash_kind;
             let head = local.resolve_commit("HEAD").expect("resolve HEAD");
             let reader = local.reader();
             let Some(LooseObject::Found(ObjectKind::Commit, commit_bytes)) =

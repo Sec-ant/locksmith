@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn workspace_leaf_discovery_requires_exact_manifest_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    write_input(root, "pnpm-workspace.yaml", "packages: ['apps/*']");
+    write_input(root, "apps/upper/PACKAGE.JSON", "{}");
+    write_input(root, "apps/lower/package.json", "{}");
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters: {.: {}, apps/lower: {}}\n",
+    );
+    check_workspace(root, 0, "manifest discovery uses exact names");
+}
+
+#[test]
 fn workspace_globs_can_contain_a_slash_in_a_character_class() {
     let repo = Repo::new();
     repo.write("pnpm-workspace.yaml", "packages: ['apps/[v/w]eb']\n");

@@ -311,21 +311,22 @@ fn legacy_pnpm(manifest: &Value) -> Option<(&str, node_semver::Version)> {
 
 pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>) {
     let bytes = rule.as_bytes();
+    // nodejs-semver uses JavaScript's whitespace definition.
+    let whitespace = |c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}';
     let mut delimiter = None;
     for (i, c) in rule.char_indices() {
         if c != '>' || i == 0 || bytes.get(i + 1) == Some(&b'=') {
             continue;
         }
-        let prev = bytes[i - 1];
-        if !b" |@,".contains(&prev) {
-            delimiter = Some(i);
+        let prev = rule[..i].chars().next_back().expect("nonempty prefix");
+        if !whitespace(prev) {
+            if !matches!(prev, '|' | '@' | ',') {
+                delimiter = Some(i);
+            }
             continue;
         }
-        if prev != b' ' {
-            continue;
-        }
-        let before = rule[..i].trim_end();
-        let after = rule[i + 1..].trim_start();
+        let before = rule[..i].trim_end_matches(whitespace);
+        let after = rule[i + 1..].trim_start_matches(whitespace);
         if before.is_empty()
             || after.is_empty()
             || before.ends_with(['|', '@', ','])
@@ -336,7 +337,7 @@ pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>
         // Only treat `> <after>` as a semver comparator when the active package
         // segment since the previous parent delimiter has an `@<range>` and
         // `><after>` parses as a semver range.
-        let segment = rule[delimiter.map_or(0, |d| d + 1)..i].trim();
+        let segment = rule[delimiter.map_or(0, |d| d + 1)..i].trim_matches(whitespace);
         if pin::selector(segment).1.is_some() {
             let mut probe = String::with_capacity(after.len() + 1);
             probe.push('>');
@@ -348,7 +349,10 @@ pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>
         delimiter = Some(i);
     }
     let (parent, target) = delimiter.map_or((None, rule), |i| {
-        (Some(rule[..i].trim_end()), rule[i + 1..].trim_start())
+        (
+            Some(rule[..i].trim_end_matches(whitespace)),
+            rule[i + 1..].trim_start_matches(whitespace),
+        )
     });
     let (name, range) = pin::selector(target);
     (parent, name, range)

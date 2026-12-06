@@ -165,7 +165,7 @@ fn check(
         .flatten()
         .filter(|repo| {
             repo.has_packs
-                && !repo.has_text_filters
+                && !repo.has_conversion_config
                 && !repo.has_promisor
                 && repo.canonical_workdir.as_deref().is_some_and(|wd| {
                     let expected = if repo.prefix.is_empty() {
@@ -178,23 +178,38 @@ fn check(
         })
         .and_then(|repo| {
             let index = repo.read_index()?;
-            Some((repo, index))
+            let converted = crate::git::checkout_conversion_paths(
+                &canonical_root,
+                directories.iter().filter_map(|(id, dir)| {
+                    if dir.strip_prefix(&canonical_root).ok()?.to_str()? == id.as_str() {
+                        Some(format!("{id}/package.json"))
+                    } else {
+                        None
+                    }
+                }),
+            )
+            .ok()?;
+            Some((repo, index, converted))
         });
     let mut manifests = BTreeMap::new();
     let mut external_members = BTreeSet::new();
     for part in crate::status::parallel_chunks(&directories, 32, 16, 16, |slice| {
         let mut local_manifests = BTreeMap::new();
         let mut local_external = BTreeSet::new();
-        let reader = git_fast.as_ref().map(|(repo, _)| repo.reader());
+        let reader = git_fast.as_ref().map(|(repo, _, _)| repo.reader());
         for (id, directory) in slice {
-            let fast_manifest = git_fast.as_ref().and_then(|(repo, index)| {
+            let fast_manifest = git_fast.as_ref().and_then(|(repo, index, converted)| {
                 if directory.strip_prefix(&canonical_root).ok()?.to_str()? != id.as_str() {
                     return None;
                 }
+                let path = format!("{id}/package.json");
+                if converted.contains(&path) {
+                    return None;
+                }
                 let index_key = if repo.prefix.is_empty() {
-                    format!("{id}/package.json")
+                    path.clone()
                 } else {
-                    format!("{}{id}/package.json", repo.prefix)
+                    format!("{}{path}", repo.prefix)
                 };
                 let entry = index.entries.get(&index_key)?;
                 let meta = fs::symlink_metadata(directory.join("package.json")).ok()?;

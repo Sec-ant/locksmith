@@ -233,7 +233,7 @@ function verifyThreeWayMerge() {
 (assert (and (>= b 0) (>= o 0) (>= t 0)))
 `;
   proveUnsat(
-    "3a: Three-way scalar & unordered-map merge satisfies identity, idempotence, commutativity, conflict-symmetry",
+    "3a: Three-way scalar merge satisfies identity, idempotence, commutativity, conflict-symmetry",
     `${decls}
 (assert (not (and
   (ok3 b b t) (= (val3 b b t) t)
@@ -327,13 +327,24 @@ function verifyRefreshOptional() {
     graphDecls(monoExtra.join("\n")),
   );
 
-  // 4c: Optional-only cycle stays optional=true
+  // 4c: Optional-only cycle gets optional=true regardless of the input flags.
+  // 0 = absent, 1 = false, 2 = true. Model refresh_optional_in's updates
+  // on live snapshots, including insertion of a previously absent flag.
   proveUnsat(
-    "4c: Required-edge cycle reachable only via optional root stays optional=true",
+    "4c: Required-edge cycle reachable only via optional root ends with optional=true",
     graphDecls(`
+(define-fun refresh_flag ((live Bool) (required Bool) (input Int)) Int
+  (ite live
+    (ite required 0 (ite (= input 2) input 2))
+    input))
+(declare-const input_0 Int)
+(declare-const input_1 Int)
+(assert (and (<= 0 input_0) (<= input_0 2) (<= 0 input_1) (<= input_1 2)))
 (assert (and (not rreq_0) (not rreq_1) (not rreq_2) (not rreq_3) (not rreq_4)))
 (assert (and ropt_0 re_0_1 re_1_0))
-(assert (not (and rch_${N}_0 (not req_${N}_0) rch_${N}_1 (not req_${N}_1))))`),
+(assert (not (and rch_${N}_0 rch_${N}_1
+  (= (refresh_flag rch_${N}_0 req_${N}_0 input_0) 2)
+  (= (refresh_flag rch_${N}_1 req_${N}_1 input_1) 2))))`),
   );
 }
 
@@ -341,7 +352,8 @@ function verifyRefreshOptional() {
 // Proof 5: model/schema.rs::override_selector Disambiguation & Bug Proofs
 // ---------------------------------------------------------------------------
 function verifyOverrideSelector() {
-  const [A, D1, AT, GT, EQ, SP, BAR, COMMA, LT, V] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const [A, D1, AT, GT, EQ, SP, BAR, COMMA, LT, V, TAB] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const whitespace = (c) => `(or (= ${c} ${SP}) (= ${c} ${TAB}))`;
 
   function emitSplit(chars, fixed, pfx) {
     const length = chars.length;
@@ -352,11 +364,12 @@ function verifyOverrideSelector() {
       const ci = chars[i];
       const prev = chars[i - 1];
       const nextEq = i + 1 < length ? `(= ${chars[i + 1]} ${EQ})` : "false";
-      const prevInSet = `(or (= ${prev} ${SP}) (= ${prev} ${BAR}) (= ${prev} ${AT}) (= ${prev} ${COMMA}))`;
+      const prevWhitespace = fixed ? whitespace(prev) : `(= ${prev} ${SP})`;
+      const prevInSet = `(or ${prevWhitespace} (= ${prev} ${BAR}) (= ${prev} ${AT}) (= ${prev} ${COMMA}))`;
       let hasBefore = "false";
       let lastBefore = "-1";
       for (let j = 0; j < i; j++) {
-        const ns = `(not (= ${chars[j]} ${SP}))`;
+        const ns = `(not ${whitespace(chars[j])})`;
         hasBefore = `(or ${hasBefore} ${ns})`;
         lastBefore = `(ite ${ns} ${chars[j]} ${lastBefore})`;
       }
@@ -364,7 +377,7 @@ function verifyOverrideSelector() {
       let firstAfter = "-1";
       let firstAfterIdx = String(length);
       for (let j = length - 1; j > i; j--) {
-        const ns = `(not (= ${chars[j]} ${SP}))`;
+        const ns = `(not ${whitespace(chars[j])})`;
         hasAfter = `(or ${hasAfter} ${ns})`;
         firstAfter = `(ite ${ns} ${chars[j]} ${firstAfter})`;
         firstAfterIdx = `(ite ${ns} ${j} ${firstAfterIdx})`;
@@ -378,7 +391,7 @@ function verifyOverrideSelector() {
         const sf = `${pfx}_sf_${i}`;
         let segFirst = String(i);
         for (let j = i - 1; j >= 0; j--) {
-          segFirst = `(ite (and (> ${j} ${prevSp}) (not (= ${chars[j]} ${SP}))) ${j} ${segFirst})`;
+          segFirst = `(ite (and (> ${j} ${prevSp}) (not ${whitespace(chars[j])})) ${j} ${segFirst})`;
         }
         decls.push(`(declare-const ${sf} Int) (assert (= ${sf} ${segFirst}))`);
         const segAtTerms = Array.from(
@@ -398,7 +411,7 @@ function verifyOverrideSelector() {
         }
         const afterIsSemver = `(and ${hasAfter} (not (or ${pkgTerms}))
           (or (= ${firstAfter} ${D1}) (and (= ${firstAfter} ${V}) (= ${secondAfter} ${D1}))))`;
-        spOk = `(and (= ${prev} ${SP}) ${hasBefore} ${hasAfter}
+        spOk = `(and ${prevWhitespace} ${hasBefore} ${hasAfter}
           (not (or (= ${lastBefore} ${BAR}) (= ${lastBefore} ${AT}) (= ${lastBefore} ${COMMA})))
           (not (= ${firstAfter} ${EQ}))
           (not (and ${segHasRange} ${afterIsSemver})))`;
@@ -416,19 +429,19 @@ function verifyOverrideSelector() {
     const lines = ["(set-logic QF_LIA)"];
     for (let i = 2; i < L; i++) {
       lines.push(`(declare-const c${i} Int)`);
-      lines.push(`(assert (or ${[D1, GT, EQ, SP, BAR, COMMA, LT].map((t) => `(= c${i} ${t})`).join(" ")}))`);
+      lines.push(`(assert (or ${[D1, GT, EQ, SP, TAB, BAR, COMMA, LT].map((t) => `(= c${i} ${t})`).join(" ")}))`);
     }
     for (let i = 2; i < L; i++) {
       const prev = chars[i - 1];
       let hasAfter = "false";
       let firstAfter = "-1";
       for (let j = L - 1; j > i; j--) {
-        const ns = `(not (= ${chars[j]} ${SP}))`;
+        const ns = `(not ${whitespace(chars[j])})`;
         hasAfter = `(or ${hasAfter} ${ns})`;
         firstAfter = `(ite ${ns} ${chars[j]} ${firstAfter})`;
       }
       lines.push(
-        `(assert (=> (= ${chars[i]} ${GT}) (and (or (= ${prev} ${AT}) (= ${prev} ${SP}) (= ${prev} ${BAR}) (= ${prev} ${COMMA})) ${hasAfter} (or (= ${firstAfter} ${EQ}) (= ${firstAfter} ${D1})))))`,
+        `(assert (=> (= ${chars[i]} ${GT}) (and (or (= ${prev} ${AT}) ${whitespace(prev)} (= ${prev} ${BAR}) (= ${prev} ${COMMA})) ${hasAfter} (or (= ${firstAfter} ${EQ}) (= ${firstAfter} ${D1})))))`,
       );
     }
     const { decls, result } = emitSplit(chars, true, "p5a");
@@ -450,7 +463,7 @@ function verifyOverrideSelector() {
     );
   }
 
-  // 5b-post: Post-fix handles all five tricky patterns (incl. Z3-discovered compound >= + >!)
+  // 5b-post: Post-fix handles tricky patterns, including tab-separated comparators.
   {
     const cases = [
       [[A, AT, LT, D1, SP, GT, V, D1], -1, "c1"],
@@ -458,6 +471,7 @@ function verifyOverrideSelector() {
       [[A, AT, D1, SP, GT, SP, D1, A, AT, D1], 4, "c3"],
       [[A, AT, D1, SP, GT, SP, A, AT, LT, D1, SP, GT, V, D1], 4, "c4"],
       [[A, AT, GT, EQ, D1, SP, GT, D1], -1, "c5"],
+      [[A, GT, A, AT, GT, EQ, D1, TAB, GT, D1], 1, "c6"],
     ];
     const lines = ["(set-logic QF_LIA)"];
     const conds = [];
@@ -468,7 +482,7 @@ function verifyOverrideSelector() {
     }
     lines.push(`(assert (not (and ${conds.join(" ")})))`);
     proveUnsat(
-      "5b-post: Post-fix override_selector resolves >v1, digit-prefixed packages, and compound >= + > ranges",
+      "5b-post: Post-fix override_selector resolves >v1, digit-prefixed packages, and compound ranges with spaces or tabs",
       lines.join("\n"),
     );
   }
@@ -670,9 +684,24 @@ function verifyOverrideKeysOrder() {
     "8a: override_keys surviving-anchor selection is commutative & rejects divergent reorders (all 3!^3 cases)",
     smt,
   );
-  expectSat(
-    "8b: override_keys concurrent independent insertions break ties in parent (ours-first) order (non-commutative)",
-    "(set-logic QF_LIA)\n(declare-const k0 Int) (declare-const k1 Int)\n(assert (and (>= k0 0) (>= k1 0) (not (= k0 k1))))",
+  // Both parents retain anchor a and insert a different key after it.
+  // After emitting a, x and y are both ready. Their indices are assigned
+  // in parent encounter order, and the ready set emits the lowest index.
+  proveUnsat(
+    "8b: override_keys concurrent insertions after one anchor follow ours-first order and swap with parent order",
+    `
+(set-logic QF_LIA)
+(declare-const a Int) (declare-const x Int) (declare-const y Int)
+(assert (distinct a x y))
+(define-fun parent_index ((k Int) (left Int)) Int
+  (ite (= k a) 0 (ite (= k left) 1 2)))
+(define-fun first_ready ((left Int)) Int
+  (ite (< (parent_index x left) (parent_index y left)) x y))
+(define-fun last_ready ((left Int)) Int
+  (ite (= (first_ready left) x) y x))
+(assert (not (and
+  (= (first_ready x) x) (= (last_ready x) y)
+  (= (first_ready y) y) (= (last_ready y) x))))`,
   );
 }
 
