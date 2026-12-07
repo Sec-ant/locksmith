@@ -250,9 +250,14 @@ function verifyThreeWayMerge() {
   (=> (ok_g b o t) (= (val_g b o t) (val_g b t o)))
   (=> (and (ok_g b o t) (or (not (= o 0)) (not (= t 0)))) (not (= (val_g b o t) 0))))))`,
   );
+  const deletedOnOneSide = "(> b 0) (= o 0) (= t b)";
+  proveUnsat(
+    "3c: Graph-record merge retains b before pruning when b>0, o=None, t=b",
+    `${decls}\n(assert (and ${deletedOnOneSide} (not (and (ok_g b o t) (= (val_g b o t) b)))))`,
+  );
   expectSat(
-    "3c: Graph-record intentionally retains deleted entry until reachability pruning (b>0, o=None, t=b -> b)",
-    `${decls}\n(assert (and (> b 0) (= o 0) (= t b) (ok_g b o t) (not (= (val_g b o t) o))))`,
+    "3c-witness: Graph-record merge intentionally differs from deletion",
+    `${decls}\n(assert (and ${deletedOnOneSide} (ok_g b o t) (not (= (val_g b o t) o))))`,
   );
 }
 
@@ -330,13 +335,15 @@ function verifyRefreshOptional() {
   // 4c: Optional-only cycle gets optional=true regardless of the input flags.
   // 0 = absent, 1 = false, 2 = true. Model refresh_optional_in's updates
   // on live snapshots, including insertion of a previously absent flag.
-  proveUnsat(
-    "4c: Required-edge cycle reachable only via optional root ends with optional=true",
-    graphDecls(`
+  const refreshFlag = `
 (define-fun refresh_flag ((live Bool) (required Bool) (input Int)) Int
   (ite live
     (ite required 0 (ite (= input 2) input 2))
     input))
+`;
+  proveUnsat(
+    "4c: Required-edge cycle reachable only via optional root ends with optional=true",
+    graphDecls(`${refreshFlag}
 (declare-const input_0 Int)
 (declare-const input_1 Int)
 (assert (and (<= 0 input_0) (<= input_0 2) (<= 0 input_1) (<= input_1 2)))
@@ -346,16 +353,44 @@ function verifyRefreshOptional() {
   (= (refresh_flag rch_${N}_0 req_${N}_0 input_0) 2)
   (= (refresh_flag rch_${N}_1 req_${N}_1 input_1) 2))))`),
   );
+  proveUnsat(
+    "4d: Required root reaches a snapshot via required edge and removes its flag despite the optional path",
+    graphDecls(`${refreshFlag}
+(declare-const input_1 Int)
+(assert (and (<= 0 input_1) (<= input_1 2)))
+(assert (and ropt_0 oe_0_1 rreq_2 re_2_1))
+(assert (not (and rch_${N}_1
+  (= (refresh_flag rch_${N}_1 req_${N}_1 input_1) 0))))`),
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Proof 5: model/schema.rs::override_selector Disambiguation & Bug Proofs
 // ---------------------------------------------------------------------------
 function verifyOverrideSelector() {
-  const [A, D1, AT, GT, EQ, SP, BAR, COMMA, LT, V, TAB, TILDE] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  const [A, D1, AT, GT, EQ, SP, BAR, COMMA, LT, V, TAB, TILDE, X] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
   const whitespace = (c) => `(or (= ${c} ${SP}) (= ${c} ${TAB}))`;
 
-  function emitSplit(chars, fixed, pfx) {
+  // Exact delimiter scan of PR base 0337e123 for this ASCII token alphabet:
+  // the first '>' preceded by any byte other than space, '|' or '@'.
+  function emitBaseSplit(chars, pfx) {
+    const length = chars.length;
+    const decls = [`(declare-const ${pfx}_sp_0 Int) (assert (= ${pfx}_sp_0 -1))`];
+    for (let i = 1; i < length; i++) {
+      const prevSp = `${pfx}_sp_${i - 1}`;
+      const curSp = `${pfx}_sp_${i}`;
+      const prev = chars[i - 1];
+      const cond = `(and (= ${prevSp} -1) (= ${chars[i]} ${GT})
+        (not (or (= ${prev} ${SP}) (= ${prev} ${BAR}) (= ${prev} ${AT}))))`;
+      decls.push(`(declare-const ${curSp} Int) (assert (= ${curSp} (ite ${cond} ${i} ${prevSp})))`);
+    }
+    return { decls: decls.join("\n"), result: `${pfx}_sp_${length - 1}` };
+  }
+
+  // Bounded abstraction of today's delimiter scan. Range parsing is modeled
+  // lexically on the finite alphabet (numeric, v-prefixed and wildcard starts;
+  // A and AT denote package-letter/selector tokens), not the full semver grammar.
+  function emitSplit(chars, pfx) {
     const length = chars.length;
     const decls = [`(declare-const ${pfx}_sp_0 Int) (assert (= ${pfx}_sp_0 -1))`];
     for (let i = 1; i < length; i++) {
@@ -364,7 +399,7 @@ function verifyOverrideSelector() {
       const ci = chars[i];
       const prev = chars[i - 1];
       const nextEq = i + 1 < length ? `(= ${chars[i + 1]} ${EQ})` : "false";
-      const prevWhitespace = fixed ? whitespace(prev) : `(= ${prev} ${SP})`;
+      const prevWhitespace = whitespace(prev);
       let prevInSet = `(or ${prevWhitespace} (= ${prev} ${BAR}) (= ${prev} ${AT}) (= ${prev} ${COMMA}))`;
       let hasBefore = "false";
       let lastBefore = "-1";
@@ -382,48 +417,41 @@ function verifyOverrideSelector() {
         firstAfter = `(ite ${ns} ${chars[j]} ${firstAfter})`;
         firstAfterIdx = `(ite ${ns} ${j} ${firstAfterIdx})`;
       }
-      let spOk;
-      if (!fixed) {
-        spOk = `(and (= ${prev} ${SP}) ${hasBefore} ${hasAfter}
-          (not (or (= ${lastBefore} ${BAR}) (= ${lastBefore} ${AT}) (= ${lastBefore} ${COMMA})))
-          (not (= ${firstAfter} ${D1})) (not (= ${firstAfter} ${EQ})))`;
-      } else {
-        const sf = `${pfx}_sf_${i}`;
-        let segFirst = String(i);
-        for (let j = i - 1; j >= 0; j--) {
-          segFirst = `(ite (and (> ${j} ${prevSp}) (not ${whitespace(chars[j])})) ${j} ${segFirst})`;
-        }
-        decls.push(`(declare-const ${sf} Int) (assert (= ${sf} ${segFirst}))`);
-        const segAtTerms = Array.from(
-          { length: i },
-          (_, j) => `(and (> ${j} ${sf}) (= ${chars[j]} ${AT}))`,
-        );
-        const segHasRange = segAtTerms.length ? `(or ${segAtTerms.join(" ")})` : "false";
-        prevInSet = `(or ${prevInSet} (and (= ${prev} ${TILDE}) ${segHasRange}))`;
-        const fa = `${pfx}_fa_${i}`;
-        decls.push(`(declare-const ${fa} Int) (assert (= ${fa} ${firstAfterIdx}))`);
-        const pkgTerms = Array.from(
-          { length },
-          (_, j) => `(and (>= ${j} ${fa}) (or (= ${chars[j]} ${A}) (= ${chars[j]} ${AT})))`,
-        ).join(" ");
-        let secondAfter = "-1";
-        for (let j = 0; j < length; j++) {
-          secondAfter = `(ite (= (+ ${fa} 1) ${j}) ${chars[j]} ${secondAfter})`;
-        }
-        const afterIsSemver = `(and ${hasAfter} (not (or ${pkgTerms}))
-          (or (= ${firstAfter} ${D1}) (and (= ${firstAfter} ${V}) (= ${secondAfter} ${D1}))))`;
-        spOk = `(and ${prevWhitespace} ${hasBefore} ${hasAfter}
-          (not (or (= ${lastBefore} ${BAR}) (= ${lastBefore} ${AT}) (= ${lastBefore} ${COMMA})))
-          (not (= ${firstAfter} ${EQ}))
-          (not (and ${segHasRange} ${afterIsSemver})))`;
+      const sf = `${pfx}_sf_${i}`;
+      let segFirst = String(i);
+      for (let j = i - 1; j >= 0; j--) {
+        segFirst = `(ite (and (> ${j} ${prevSp}) (not ${whitespace(chars[j])})) ${j} ${segFirst})`;
       }
+      decls.push(`(declare-const ${sf} Int) (assert (= ${sf} ${segFirst}))`);
+      const segAtTerms = Array.from(
+        { length: i },
+        (_, j) => `(and (> ${j} ${sf}) (= ${chars[j]} ${AT}))`,
+      );
+      const segHasRange = segAtTerms.length ? `(or ${segAtTerms.join(" ")})` : "false";
+      prevInSet = `(or ${prevInSet} (and (= ${prev} ${TILDE}) ${segHasRange}))`;
+      const fa = `${pfx}_fa_${i}`;
+      decls.push(`(declare-const ${fa} Int) (assert (= ${fa} ${firstAfterIdx}))`);
+      const pkgTerms = Array.from(
+        { length },
+        (_, j) => `(and (>= ${j} ${fa}) (or (= ${chars[j]} ${A}) (= ${chars[j]} ${AT})))`,
+      ).join(" ");
+      let secondAfter = "-1";
+      for (let j = 0; j < length; j++) {
+        secondAfter = `(ite (= (+ ${fa} 1) ${j}) ${chars[j]} ${secondAfter})`;
+      }
+      const afterIsSemver = `(and ${hasAfter} (not (or ${pkgTerms}))
+        (or (= ${firstAfter} ${D1}) (= ${firstAfter} ${X}) (and (= ${firstAfter} ${V}) (= ${secondAfter} ${D1}))))`;
+      const spOk = `(and ${prevWhitespace} ${hasBefore} ${hasAfter}
+        (not (or (= ${lastBefore} ${BAR}) (= ${lastBefore} ${AT}) (= ${lastBefore} ${COMMA})))
+        (not (= ${firstAfter} ${EQ}))
+        (not (and ${segHasRange} ${afterIsSemver})))`;
       const cond = `(and (= ${ci} ${GT}) (not ${nextEq}) (or (not ${prevInSet}) ${spOk}))`;
       decls.push(`(declare-const ${curSp} Int) (assert (= ${curSp} (ite ${cond} ${i} ${prevSp})))`);
     }
     return { decls: decls.join("\n"), result: `${pfx}_sp_${length - 1}` };
   }
 
-  // 5a: Never splits inside numeric semver comparator ranges (len<=7)
+  // 5a: Preserves constrained numeric comparator sequences (len<=7)
   {
     const L = 7;
     const chars = [String(A), String(AT), "c2", "c3", "c4", "c5", "c6"];
@@ -445,22 +473,27 @@ function verifyOverrideSelector() {
         `(assert (=> (= ${chars[i]} ${GT}) (and (or (= ${prev} ${AT}) ${whitespace(prev)} (= ${prev} ${BAR}) (= ${prev} ${COMMA}) (= ${prev} ${TILDE})) ${hasAfter} (or (= ${firstAfter} ${EQ}) (= ${firstAfter} ${D1})))))`,
       );
     }
-    const { decls, result } = emitSplit(chars, true, "p5a");
+    const { decls, result } = emitSplit(chars, "p5a");
     lines.push(decls, `(assert (not (= ${result} -1)))`);
-    proveUnsat("5a: Post-fix override_selector never splits inside numeric semver comparator ranges (len<=7)", lines.join("\n"));
+    proveUnsat("5a: Bounded override delimiter model preserves constrained numeric comparator tokens (len<=7)", lines.join("\n"));
   }
 
-  // 5b: Pre-fix counterexamples #6 & #7
+  // 5b: Counterexamples in the actual PR base delimiter scan.
   {
-    const a = emitSplit([A, AT, LT, D1, SP, GT, V, D1].map(String), false, "p5b1");
+    const a = emitBaseSplit([A, AT, LT, D1, TAB, GT, V, D1].map(String), "p5b1");
     expectSat(
-      "5b: Pre-fix override_selector splits 'a@<1 >v1' at comparator '>' (Counterexample #6)",
-      `(set-logic QF_LIA)\n${a.decls}\n(assert (not (= ${a.result} -1)))`,
+      "5b: PR-base override_selector splits 'a@<1\\t>v1' at the comparator",
+      `(set-logic QF_LIA)\n${a.decls}\n(assert (= ${a.result} 5))`,
     );
-    const b = emitSplit([A, SP, GT, SP, D1, A].map(String), false, "p5b2");
+    const b = emitBaseSplit([A, SP, GT, SP, D1, A].map(String), "p5b2");
     expectSat(
-      "5b-2: Pre-fix override_selector fails to split 'a > 1a' (Counterexample #7: digit-prefixed package)",
+      "5b-2: PR-base override_selector fails to split 'a > 1a' because the delimiter follows a space",
       `(set-logic QF_LIA)\n${b.decls}\n(assert (= ${b.result} -1))`,
+    );
+    const c = emitBaseSplit([A, GT, A, GT, A].map(String), "p5b3");
+    expectSat(
+      "5b-3: PR-base override_selector splits 'a>b>c' at the first delimiter, not the rightmost",
+      `(set-logic QF_LIA)\n${c.decls}\n(assert (= ${c.result} 1))`,
     );
   }
 
@@ -476,17 +509,21 @@ function verifyOverrideSelector() {
       [[A, GT, A, AT, TILDE, GT, D1], 1, "c7"],
       [[A, AT, TILDE, GT, D1], -1, "c8"],
       [[A, TILDE, GT, A], 2, "c9"],
+      [[A, AT, LT, D1, TAB, GT, V, D1], -1, "c10"],
+      [[A, AT, D1, SP, GT, X], -1, "c11"],
+      [[A, AT, D1, SP, GT, A], 4, "c12"],
+      [[A, GT, A, GT, A], 3, "c13"],
     ];
     const lines = ["(set-logic QF_LIA)"];
     const conds = [];
     for (const [seq, exp, pfx] of cases) {
-      const { decls, result } = emitSplit(seq.map(String), true, pfx);
+      const { decls, result } = emitSplit(seq.map(String), pfx);
       lines.push(decls);
       conds.push(`(= ${result} ${exp})`);
     }
     lines.push(`(assert (not (and ${conds.join(" ")})))`);
     proveUnsat(
-      "5b-post: Post-fix override_selector resolves >v1, digit-prefixed packages, ~>, and compound ranges with spaces or tabs",
+      "5b-post: Override delimiter model classifies representative >v1, >x, >a, digit packages, ~>, and chained selectors",
       lines.join("\n"),
     );
   }
@@ -508,13 +545,13 @@ function verifyOverrideSelector() {
       seq.push(A, AT, GT);
       if (mask & 16) seq.push(EQ, D1);
       else seq.push(D1);
-      const { decls, result } = emitSplit(seq.map(String), true, `m${mask}`);
+      const { decls, result } = emitSplit(seq.map(String), `m${mask}`);
       lines.push(decls);
       conds.push(`(= ${result} ${expected})`);
     }
     lines.push(`(assert (not (and ${conds.join(" ")})))`);
     proveUnsat(
-      "5c: Post-fix override_selector splits 3-level parent chains at exact rightmost '>' across all 32 variants",
+      "5c: Override delimiter model splits 3-level chains at the rightmost '>' across 32 spacing/range variants",
       lines.join("\n"),
     );
   }

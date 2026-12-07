@@ -299,10 +299,14 @@ fn valid_yaml_outside_fast_subset_uses_the_same_values() {
 
 #[test]
 fn malformed_yaml_never_produces_a_verified_document() {
+    let yaml = "extra: [one,, two]\n";
+    let text = Arc::new(yaml.to_owned());
+    assert!(parse_document(&text, 0..text.len()).is_none());
+    assert!(super::super::verify::verify(yaml, &json!({"extra": ["one", "two"]})).is_err());
+
     for yaml in [
         "extra: 'unterminated\n",
         "extra: \"unterminated\n",
-        "extra: [one,, two]\n",
         "extra: ['one' unexpected]\n",
         "{extra: 'value'} unexpected\n",
         "extra: {'key' unexpected}\n",

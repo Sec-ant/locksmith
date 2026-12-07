@@ -20,7 +20,7 @@ fn unavailable_workers_process_each_chunk_once_in_result_order() {
                         "thread unavailable",
                     ))
                 } else {
-                    thread::Builder::new().spawn_scoped(scope, || process(slice))
+                    thread::Builder::new().spawn_scoped(scope, move || process(slice))
                 }
             })
         });
@@ -41,7 +41,7 @@ fn panicking_chunk_is_not_retried_as_a_spawn_failure() {
     let result = std::panic::catch_unwind(|| {
         thread::scope(|scope| {
             collect_chunks(&[0, 1], 1, &process, |slice| {
-                thread::Builder::new().spawn_scoped(scope, || process(slice))
+                thread::Builder::new().spawn_scoped(scope, move || process(slice))
             })
         })
     });
