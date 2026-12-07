@@ -7,7 +7,7 @@ use serde::{
 };
 use serde_json::Map;
 
-use super::document::{document_kind, document_options, document_ranges};
+use super::document::{document_kind, document_options, document_ranges, normalize_text};
 use crate::{DocumentKind, LockfileError, Value};
 
 pub(crate) fn parse_with_alternatives(
@@ -15,11 +15,7 @@ pub(crate) fn parse_with_alternatives(
     max_alternatives: usize,
     mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
 ) -> Result<BTreeMap<DocumentKind, Arc<Value>>, LockfileError> {
-    let normalized = if text.contains("\r\n") || text.starts_with('\u{feff}') {
-        std::borrow::Cow::Owned(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
+    let normalized = normalize_text(text);
     let mut documents = BTreeMap::new();
     for range in document_ranges(&normalized) {
         let part = &normalized[range];
@@ -82,15 +78,16 @@ pub(crate) fn parse_with_alternatives(
 }
 
 // PassThrough forwards integer-equivalent keys such as 0xB and 11 separately.
-// Keep importer paths verbatim and let the YAML parser check the ambiguous spellings.
 fn verify_importer_keys(part: &str, document: &Map<String, Value>) -> Result<(), LockfileError> {
     let Some(importers) = document.get("importers").and_then(Value::as_object) else {
         return Ok(());
     };
-    let mut numeric = importers
+    if importers
         .keys()
-        .filter(|name| name.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')));
-    if numeric.nth(1).is_none() {
+        .filter(|name| name.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')))
+        .nth(1)
+        .is_none()
+    {
         return Ok(());
     }
     #[derive(Deserialize)]
@@ -109,7 +106,7 @@ fn verify_importer_keys(part: &str, document: &Map<String, Value>) -> Result<(),
 }
 
 #[derive(Default)]
-struct RecoveredDocument {
+struct RecoveredMap {
     value: Map<String, Value>,
     alternatives: BTreeMap<String, Vec<Value>>,
 }
@@ -121,64 +118,53 @@ struct RecoveredDocumentSeed<'a> {
 }
 
 impl<'de> DeserializeSeed<'de> for RecoveredDocumentSeed<'_> {
-    type Value = RecoveredDocument;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct Root<'a> {
-            max_alternatives: usize,
-            overflow: &'a mut Option<String>,
-            detected_kind: &'a mut Option<DocumentKind>,
-        }
-        impl<'de> Visitor<'de> for Root<'_> {
-            type Value = RecoveredDocument;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a lockfile mapping")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut result = RecoveredDocument::default();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    if result.value.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
-                    }
-                    let value = if key == "snapshots" {
-                        let snapshots = map.next_value_seed(SnapshotsSeed {
-                            max_alternatives: self.max_alternatives,
-                            overflow: self.overflow,
-                        })?;
-                        result.alternatives = snapshots.alternatives;
-                        Value::Object(snapshots.value)
-                    } else if key == "importers" {
-                        Value::Object(map.next_value::<ImporterEntries>()?.0)
-                    } else {
-                        map.next_value::<StrictValue>()?.0
-                    };
-                    if key == "importers" {
-                        let environment = value.get(".").is_some_and(|root| {
-                            root.get("configDependencies").is_some()
-                                || root.get("packageManagerDependencies").is_some()
-                        });
-                        *self.detected_kind = Some(if environment {
-                            DocumentKind::Environment
-                        } else {
-                            DocumentKind::Project
-                        });
-                    }
-                    result.value.insert(key, value);
-                }
-                Ok(result)
-            }
-        }
-        deserializer.deserialize_map(Root {
-            max_alternatives: self.max_alternatives,
-            overflow: self.overflow,
-            detected_kind: self.detected_kind,
-        })
+    type Value = RecoveredMap;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
     }
 }
 
-#[derive(Default)]
-struct Snapshots {
-    value: Map<String, Value>,
-    alternatives: BTreeMap<String, Vec<Value>>,
+impl<'de> Visitor<'de> for RecoveredDocumentSeed<'_> {
+    type Value = RecoveredMap;
+    // patchcov: coverage ignore reason="serde-saphyr deserialize_map rejects non-maps directly without calling Visitor::expecting"
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a lockfile mapping")
+    }
+    // patchcov: coverage end
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut result = RecoveredMap::default();
+        while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
+            if result.value.contains_key(&key) {
+                return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
+            }
+            let value = match key.as_str() {
+                "snapshots" => {
+                    let s = map.next_value_seed(SnapshotsSeed {
+                        max_alternatives: self.max_alternatives,
+                        overflow: self.overflow,
+                    })?;
+                    result.alternatives = s.alternatives;
+                    Value::Object(s.value)
+                }
+                "importers" => {
+                    let v = Value::Object(map.next_value::<ImporterEntries>()?.0);
+                    let env = v.get(".").is_some_and(|r| {
+                        r.get("configDependencies").is_some()
+                            || r.get("packageManagerDependencies").is_some()
+                    });
+                    *self.detected_kind = Some(if env {
+                        DocumentKind::Environment
+                    } else {
+                        DocumentKind::Project
+                    });
+                    v
+                }
+                _ => map.next_value::<StrictValue>()?.0,
+            };
+            result.value.insert(key, value);
+        }
+        Ok(result)
+    }
 }
 
 struct SnapshotsSeed<'a> {
@@ -187,115 +173,114 @@ struct SnapshotsSeed<'a> {
 }
 
 impl<'de> DeserializeSeed<'de> for SnapshotsSeed<'_> {
-    type Value = Snapshots;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct Entries<'a> {
-            max_alternatives: usize,
-            overflow: &'a mut Option<String>,
-        }
-        impl<'de> Visitor<'de> for Entries<'_> {
-            type Value = Snapshots;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a snapshot mapping")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut result = Snapshots::default();
-                while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    let value = map.next_value::<StrictValue>()?.0;
-                    if let Some(first) = result.value.get(&key) {
-                        if first != &value {
-                            let values = result
-                                .alternatives
-                                .entry(key.clone())
-                                .or_insert_with(|| vec![first.clone()]);
-                            if !values.contains(&value) {
-                                if values.len() >= self.max_alternatives {
-                                    *self.overflow = Some(key);
-                                    return Err(de::Error::custom(
-                                        "duplicate snapshot work budget exceeded",
-                                    ));
-                                }
-                                values.push(value);
-                            }
+    type Value = RecoveredMap;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SnapshotsSeed<'_> {
+    type Value = RecoveredMap;
+    // patchcov: coverage ignore reason="serde-saphyr deserialize_map rejects non-maps directly without calling Visitor::expecting"
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a snapshot mapping")
+    }
+    // patchcov: coverage end
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut result = RecoveredMap::default();
+        while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
+            let value = map.next_value::<StrictValue>()?.0;
+            if let Some(first) = result.value.get(&key) {
+                if first != &value {
+                    let values = result
+                        .alternatives
+                        .entry(key.clone())
+                        .or_insert_with(|| vec![first.clone()]);
+                    if !values.contains(&value) {
+                        if values.len() >= self.max_alternatives {
+                            *self.overflow = Some(key);
+                            return Err(de::Error::custom(
+                                "duplicate snapshot work budget exceeded",
+                            ));
                         }
-                    } else {
-                        result.value.insert(key, value);
+                        values.push(value);
                     }
                 }
-                Ok(result)
+            } else {
+                result.value.insert(key, value);
             }
         }
-        deserializer.deserialize_map(Entries {
-            max_alternatives: self.max_alternatives,
-            overflow: self.overflow,
-        })
+        Ok(result)
     }
 }
 
 struct StrictValue(Value);
 impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Strict;
-        impl<'de> Visitor<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = StrictValue;
+            // patchcov: coverage ignore reason="the visitor implements every node type emitted by serde-saphyr deserialize_any"
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a value with unique mapping keys")
+                f.write_str("a strict value")
             }
+            // patchcov: coverage end
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(StrictValue(Value::Null))
             }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictValue(v.into()))
             }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictValue(v.into()))
             }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictValue(v.into()))
             }
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value)
-                    .map(|value| StrictValue(Value::Number(value)))
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(Value::Number(n)))
                     .ok_or_else(|| de::Error::custom("non-finite number"))
             }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictValue(v.into()))
             }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(StrictValue(value.into()))
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictValue(v.into()))
             }
             fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<StrictValue>()? {
-                    values.push(value.0);
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<StrictValue>()? {
+                    out.push(v.0);
                 }
-                Ok(StrictValue(Value::Array(values)))
+                Ok(StrictValue(Value::Array(out)))
             }
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut values = Map::new();
+                let mut out = Map::new();
                 while let Some(TextKey(key)) = map.next_key::<TextKey>()? {
-                    if values.contains_key(&key) {
+                    if out.contains_key(&key) {
                         return Err(de::Error::custom(format!("duplicate mapping key: {key}")));
                     }
-                    values.insert(key, map.next_value::<StrictValue>()?.0);
+                    out.insert(key, map.next_value::<StrictValue>()?.0);
                 }
-                Ok(StrictValue(Value::Object(values)))
+                Ok(StrictValue(Value::Object(out)))
             }
         }
-        deserializer.deserialize_any(Strict)
+        d.deserialize_any(V)
     }
 }
 
 struct ImporterEntries(Map<String, Value>);
-
 impl<'de> Deserialize<'de> for ImporterEntries {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Entries;
-        impl<'de> Visitor<'de> for Entries {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = ImporterEntries;
+            // patchcov: coverage ignore reason="serde-saphyr deserialize_map rejects non-maps directly without calling Visitor::expecting"
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a mapping of workspace paths to importers")
+                f.write_str("importers")
             }
+            // patchcov: coverage end
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut entries = Map::new();
                 while let Some(path) = map.next_key::<String>()? {
@@ -309,26 +294,26 @@ impl<'de> Deserialize<'de> for ImporterEntries {
                 Ok(ImporterEntries(entries))
             }
         }
-        deserializer.deserialize_map(Entries)
+        d.deserialize_map(V)
     }
 }
 
 struct TextKey(String);
 impl<'de> Deserialize<'de> for TextKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Key;
-        impl<'de> Visitor<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = TextKey;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a string mapping key for snapshot recovery")
+                f.write_str("a string key")
             }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(TextKey(value.into()))
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TextKey(v.into()))
             }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(TextKey(value))
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TextKey(v))
             }
         }
-        deserializer.deserialize_any(Key)
+        d.deserialize_any(V)
     }
 }

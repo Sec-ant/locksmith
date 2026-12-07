@@ -216,22 +216,15 @@ impl<'a> WorkspaceLinks<'a> {
         name: &str,
         specifier: &'s str,
     ) -> Result<&'s str, LockfileError> {
-        let Some(catalog) = specifier.strip_prefix("catalog:") else {
-            return Ok(specifier);
-        };
-        let catalog = if catalog.is_empty() {
-            "default"
-        } else {
-            catalog
-        };
         self.config
-            .catalogs
-            .get(catalog)
-            .and_then(|entries| entries.get(name))
-            .map(String::as_str)
+            .catalog_specifier(name, specifier)
             .ok_or_else(|| {
                 missing(
-                    &["catalogs", catalog, name],
+                    &[
+                        "catalogs",
+                        super::schema::catalog_name(specifier).unwrap_or("default"),
+                        name,
+                    ],
                     "final workspace has no declaration",
                 )
             })
@@ -327,20 +320,12 @@ impl<'a> WorkspaceLinks<'a> {
             }
             link_directory(&target, package)
         };
-        let from: Vec<_> = importer
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        let to: Vec<_> = target
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-        let relative = std::iter::repeat_n("..", from.len() - common)
-            .chain(to[common..].iter().copied())
-            .collect::<Vec<_>>()
-            .join("/");
-        let path = if relative.is_empty() { "." } else { &relative };
+        let path = super::schema::relative_path(importer, &target).ok_or_else(|| {
+            missing(
+                &["importers", importer, name],
+                "cannot compute a workspace-relative link from an external importer without the root directory name",
+            )
+        })?;
         Ok(Some((format!("link:{path}"), package)))
     }
 }

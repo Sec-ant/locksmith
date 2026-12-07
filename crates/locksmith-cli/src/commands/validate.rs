@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use locksmith::{Lockfile, LockfileError};
@@ -97,15 +97,7 @@ fn check(
             Err(e) => Err(format!("{}: {e}", path.display()).into()),
         }
     };
-    let read_manifest = |relative: &str| {
-        let path = root.join(relative);
-        match workspace::read_regular_file(&path) {
-            Ok(Some(text)) => Ok(Some(text)),
-            Ok(None) => Err(format!("{}: expected a regular manifest file", path.display()).into()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display()).into()),
-        }
-    };
+    let read_manifest = |relative: &str| workspace::read_disk_manifest(&root.join(relative));
     let canonical_root = root.canonicalize()?;
     let max_depth = workspace::parent_depth(&canonical_root, workspace_root)?;
     let manifest = workspace::read_manifest(".", read_manifest)?;
@@ -150,69 +142,42 @@ fn check(
         || read(".npmrc"),
     )?;
     let patches = workspace::patches_with_depth(&config, max_depth, read)?;
-    let mut directories = Members::directories_on_disk(&project, &canonical_root, max_depth)?;
+    let directories: Vec<_> =
+        Members::candidate_directories_on_disk(&project, &canonical_root, max_depth)?
+            .into_iter()
+            .collect();
     #[cfg(feature = "bench-profile")]
     let manifests_span = locksmith::profile::span("validate_manifest_reads");
     let boundary = workspace_root.unwrap_or(&canonical_root);
-    let collect = |directories: BTreeMap<String, PathBuf>| -> Result<_> {
-        let mut manifests = BTreeMap::new();
-        let mut external_members = BTreeSet::new();
-        for (id, directory) in directories {
-            if let Some(manifest) = workspace::read_manifest(&id, read_manifest)? {
+    let mut manifests = BTreeMap::new();
+    let mut external_members = BTreeSet::new();
+    for part in crate::status::parallel_chunks(&directories, 32, 16, 16, |slice| {
+        let mut local_manifests = BTreeMap::new();
+        let mut local_external = BTreeSet::new();
+        for (id, directory) in slice {
+            let manifest =
+                workspace::read_manifest(id, read_manifest).map_err(|e| e.to_string())?;
+            if let Some(manifest) = manifest {
                 // A parent glob can discover ordinary members through a linked ancestor.
                 // pnpm treats a directory link at the member itself as an external project.
                 let external = if id == ".." || id.starts_with("../") {
-                    fs::symlink_metadata(canonical_root.join(&id))?.is_symlink()
+                    fs::symlink_metadata(canonical_root.join(id))?.is_symlink()
                 } else {
                     !directory.starts_with(boundary)
                 };
                 if external {
-                    external_members.insert(id.clone());
+                    local_external.insert(id.clone());
                 }
-                manifests.insert(id, manifest);
+                local_manifests.insert(id.clone(), manifest);
             }
         }
-        Ok((manifests, external_members))
-    };
-    let (mut manifests, external_members) = if directories.len() >= 32 {
-        let cpus = std::thread::available_parallelism().map_or(2, |cpus| cpus.get());
-        let readers = [8, 4]
-            .into_iter()
-            .find(|&readers| readers <= cpus && readers * 32 <= directories.len())
-            .unwrap_or(2);
-        let range_size = directories.len().div_ceil(readers);
-        // Join adjacent ranges in order so the first manifest error is stable.
-        std::thread::scope(|scope| -> Result<_> {
-            let mut workers = Vec::with_capacity(readers - 1);
-            while directories.len() > range_size {
-                let boundary = directories.keys().nth(range_size).unwrap().clone();
-                let later = directories.split_off(&boundary);
-                let range = std::mem::replace(&mut directories, later);
-                workers
-                    .push(scope.spawn(move || collect(range).map_err(|error| error.to_string())));
-            }
-            let last = collect(directories);
-            let results = workers
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .expect("manifest reader panicked")
-                        .map_err(Into::into)
-                })
-                .chain([last]);
-            let mut manifests = BTreeMap::new();
-            let mut external = BTreeSet::new();
-            for result in results {
-                let (mut more, mut links) = result?;
-                manifests.append(&mut more);
-                external.append(&mut links);
-            }
-            Ok((manifests, external))
-        })?
-    } else {
-        collect(directories)?
-    };
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((local_manifests, local_external))
+    }) {
+        let (mut more, mut links) =
+            part.map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        manifests.append(&mut more);
+        external_members.append(&mut links);
+    }
     if has_root_manifest {
         manifests.insert(".".into(), project.root);
     }

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use super::{ExternalLink, LinkSource, PeerGroup};
 use crate::{
-    DocumentKind, LockfileError, Value,
+    DocumentKind, Value,
     model::{graph, schema},
 };
 use indexmap::IndexMap;
@@ -22,9 +22,49 @@ pub(super) struct Impact<'a> {
 }
 
 impl<'a> Impact<'a> {
-    pub(super) fn build(doc: &'a Value) -> Result<Self, LockfileError> {
+    /// Construct the impact index from the graph already validated by inspect.
+    pub(super) fn build(doc: &'a Value) -> Self {
         #[cfg(feature = "bench-profile")]
         let _span = crate::profile::span("inspect_graph");
+        let snapshot_map = graph::section(doc, "snapshots");
+        if snapshot_map.is_none_or(serde_json::Map::is_empty) {
+            let importers = graph::section(doc, "importers");
+            let links = graph::LinkedProjects::new(doc.get("importers"));
+            let mut external_links = BTreeSet::new();
+            let mut issues = Vec::new();
+            for (key, record) in importers.into_iter().flatten() {
+                graph::for_each_reference(
+                    record,
+                    DocumentKind::Project,
+                    "importers",
+                    key,
+                    true,
+                    &mut issues,
+                    |_, name, pin, _| {
+                        let relative = pin
+                            .strip_prefix("link:")
+                            .expect("a validated snapshot-free graph contains only links");
+                        let id = links.resolve(key, relative);
+                        if !importers.is_some_and(|m| m.contains_key(&id)) {
+                            external_links.insert(ExternalLink {
+                                source_kind: LinkSource::Importer,
+                                from: key.clone(),
+                                dependency: name.to_string(),
+                                target: id,
+                            });
+                        }
+                    },
+                );
+            }
+            assert!(issues.is_empty(), "inspection graph was validated");
+            return Self {
+                graph: DiGraph::new(),
+                roots: Vec::new(),
+                direct: Vec::new(),
+                snapshots: IndexMap::new(),
+                external_links,
+            };
+        }
         let mut graph = DiGraph::new();
         let mut nodes = |section| -> IndexMap<&'a str, NodeIndex> {
             let mut keys: Vec<_> = graph::section(doc, section)
@@ -53,44 +93,45 @@ impl<'a> Impact<'a> {
             for (&key, &from) in nodes {
                 let record = &doc[section][key];
                 let is_workspace = kind == LinkSource::Importer;
-                for (group, name, pin) in graph::references(
+                graph::for_each_reference(
                     record,
                     DocumentKind::Project,
                     section,
                     key,
                     true,
                     &mut issues,
-                ) {
-                    let target = if let Some(relative) = pin.strip_prefix("link:") {
-                        let base = if is_workspace { key } else { "." };
-                        let id = links.resolve(base, relative);
-                        let Some(target) = workspaces.get(id.as_str()) else {
-                            external_links.insert(ExternalLink {
-                                source_kind: kind,
-                                from: key.to_string(),
-                                dependency: name.to_string(),
-                                target: id,
-                            });
-                            continue;
+                    |group, name, pin, _| {
+                        let target = if let Some(relative) = pin.strip_prefix("link:") {
+                            let base = if is_workspace { key } else { "." };
+                            let id = links.resolve(base, relative);
+                            let Some(target) = workspaces.get(id.as_str()) else {
+                                external_links.insert(ExternalLink {
+                                    source_kind: kind,
+                                    from: key.to_string(),
+                                    dependency: name.to_string(),
+                                    target: id,
+                                });
+                                return;
+                            };
+                            *target
+                        } else {
+                            schema::write_snapshot_key(&mut named, name, pin);
+                            *snapshots
+                                .get(named.as_str())
+                                .or_else(|| snapshots.get(pin))
+                                .expect("inspect validated each snapshot reference")
                         };
-                        *target
-                    } else {
-                        schema::write_snapshot_key(&mut named, name, pin);
-                        *snapshots
-                            .get(named.as_str())
-                            .or_else(|| snapshots.get(pin))
-                            .expect("inspect validated each snapshot reference")
-                    };
-                    if is_workspace {
-                        direct[from.index()].push(target);
-                        // A workspace's devDependencies are entry points only
-                        // when that workspace itself is the root of the walk.
-                        if group == "devDependencies" {
-                            continue;
+                        if is_workspace {
+                            direct[from.index()].push(target);
+                            // A workspace's devDependencies are entry points only
+                            // when that workspace itself is the root of the walk.
+                            if group == "devDependencies" {
+                                return;
+                            }
                         }
-                    }
-                    edges.push(target);
-                }
+                        edges.push(target);
+                    },
+                );
                 edges.sort_unstable();
                 edges.dedup();
                 for to in edges.drain(..).rev() {
@@ -102,19 +143,20 @@ impl<'a> Impact<'a> {
             edges.sort_unstable();
             edges.dedup();
         }
-        if !issues.is_empty() {
-            return Err(LockfileError::InvalidGraph(issues));
-        }
-        Ok(Self {
+        assert!(issues.is_empty(), "inspection graph was validated");
+        Self {
             graph,
             roots,
             direct,
             snapshots,
             external_links,
-        })
+        }
     }
 
     pub(super) fn attribute(&self, groups: &mut [PeerGroup]) -> usize {
+        if self.snapshots.is_empty() {
+            return 0;
+        }
         // One multi-source BFS supplies a shortest witness for every reachable
         // snapshot. Stable node and edge order also breaks equal-length ties.
         let mut previous = vec![None; self.graph.node_count()];

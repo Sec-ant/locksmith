@@ -94,6 +94,68 @@ fn merge_retries_a_throttled_prefetch_after_the_batch() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn registry_prefetch_reports_progress_on_a_terminal() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        ("one", json!({"name":"one", "versions":{"1.0.0":{}}})),
+        ("two", json!({"name":"two", "versions":{"1.0.0":{}}})),
+    ]));
+    let config = json!({"registry": registry.base});
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours", "manifests":{".":{"dependencies":{"one":"1.0.0","two":"1.0.0"}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+    );
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0", "importers":{".":{}}}),
+    );
+    let mut command = command(root, "script");
+    command.env("TERM", "xterm");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    #[cfg(target_os = "linux")]
+    command.args([
+        "-q",
+        "-e",
+        "-c",
+        &format!(
+            "'{}' merge lock lock lock --context ctx --allow-network",
+            CLI.replace('\'', "'\\''")
+        ),
+        "/dev/null",
+    ]);
+    #[cfg(target_os = "macos")]
+    command.args([
+        "-q",
+        "/dev/null",
+        CLI,
+        "merge",
+        "lock",
+        "lock",
+        "lock",
+        "--context",
+        "ctx",
+        "--allow-network",
+    ]);
+    let result = command.stdin(std::process::Stdio::null()).output().unwrap();
+    let terminal = String::from_utf8_lossy(&result.stdout);
+    let paths: std::collections::BTreeSet<_> =
+        registry.finish().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/one".to_owned(), "/two".to_owned()].into());
+    assert!(result.status.success(), "{terminal}");
+    assert!(
+        terminal.contains("Fetching registry metadata (2/2)"),
+        "{terminal}"
+    );
+}
+
 #[test]
 fn git_driver_resolves_a_missing_release_and_keeps_git_stages_on_registry_failure() {
     let registry = Registry::serve(BTreeMap::from([(

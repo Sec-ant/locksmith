@@ -1,5 +1,5 @@
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     Conflict, ConflictKind, DocumentKind, Lockfile, LockfileError, Value, model::catalog,
@@ -8,11 +8,13 @@ use crate::{
 
 /// Assemble a graph from independently selected importer edges. The large
 /// input graphs stay borrowed until their selected records are copied once.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn from_edges(
     (base, donor): (Lockfile, &Lockfile),
     original: &Value,
-    importers: Value,
+    (importer_edits, removed_importers): (serde_json::Map<String, Value>, HashSet<String>),
     [retained, adopted]: [&Value; 2],
+    unchanged: &HashSet<String>,
     options: crate::ConvergeOptions<'_>,
     affected: [&BTreeSet<String>; 2],
     rebound: super::root_providers::ReboundGraph,
@@ -21,16 +23,24 @@ pub(super) fn from_edges(
     let current = donor.project().expect("converge checked project document");
     let [mut baseline_peers, candidate_peers] = rebound.peer_roots;
     let [retained_packages, adopted_packages] = rebound.packages;
-    let mut selected = graph::closure_from_edges(current, adopted, &candidate_peers)?;
+    let mut selected = graph::closure_from_edges(current, adopted, None, &candidate_peers)?;
     selected.packages.extend(adopted_packages);
     let (mut edits, restored) =
         retain_children(baseline, current, &selected.snapshots, options, affected)?;
     baseline_peers.extend(restored);
-    let mut protected = graph::closure_from_edges(baseline, retained, &baseline_peers)?;
-    protected.packages.extend(retained_packages);
+    let (protected_snapshots, protected_packages) = graph::closure_refs_from_edges(
+        baseline,
+        retained,
+        graph::section(baseline, "importers").map(|m| (m, unchanged)),
+        &baseline_peers,
+    )?;
     let snapshots = [baseline, current].map(|doc| graph::section(doc, "snapshots"));
     let mut conflicts = Vec::new();
-    for key in selected.snapshots.intersection(&protected.snapshots) {
+    for key in selected
+        .snapshots
+        .iter()
+        .filter(|key| protected_snapshots.contains(key.as_str()))
+    {
         let previous = &baseline["snapshots"][key];
         // Optionality describes the paths to this instance. Compare the
         // dependency records first and derive the flag from the final graph.
@@ -60,7 +70,9 @@ pub(super) fn from_edges(
         }
         conflicts.push(shared_conflict("snapshots", key, previous, chosen));
     }
-    for key in selected.packages.intersection(&protected.packages) {
+    for key in selected.packages.iter().filter(|key| {
+        protected_packages.contains(key.as_str()) || retained_packages.contains(key.as_str())
+    }) {
         if graph::same_package(&baseline["packages"][key], &current["packages"][key]) {
             continue;
         }
@@ -76,7 +88,7 @@ pub(super) fn from_edges(
     let mut generated = BTreeMap::new();
     for (key, records) in rebound.snapshots {
         for (source, body) in records {
-            let (chosen, side) = if protected.snapshots.contains(&key) {
+            let (chosen, side) = if protected_snapshots.contains(key.as_str()) {
                 (&baseline["snapshots"][&key], 0)
             } else if selected.snapshots.contains(&key) {
                 (edits.get(&key).unwrap_or(&current["snapshots"][&key]), 1)
@@ -97,7 +109,19 @@ pub(super) fn from_edges(
     let output = result
         .document_mut(DocumentKind::Project)
         .expect("project checked");
-    output["importers"] = importers;
+    let importers = output
+        .as_object_mut()
+        .expect("project document is a mapping")
+        .entry("importers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("importers is a mapping");
+    for id in removed_importers {
+        importers.remove(&id);
+    }
+    for (id, value) in importer_edits {
+        importers.insert(id, value);
+    }
     for key in &selected.snapshots {
         replace_entry(output, current, "snapshots", key);
     }

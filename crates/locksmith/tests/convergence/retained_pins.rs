@@ -256,6 +256,43 @@ fn file_workspace_consumers_use_the_new_local_package_snapshot() {
 }
 
 #[test]
+fn a_range_edit_adopts_a_compatible_local_workspace_package_instead_of_the_registry_pin() {
+    let base = lock(
+        json!({"app":{"dependencies":{"lib":{"specifier":"1.0.0","version":"1.0.0"}}},"lib":{}}),
+        json!({"lib@1.0.0":{}}),
+    );
+    let before = json!({"dependencies":{"lib":"1.0.0"}});
+    let after = json!({"dependencies":{"lib":"^1"}});
+    for reference in ["link:../lib", "file:lib", "lib@file:lib"] {
+        let mut data = json!({"lockfileVersion":"9.0","importers":{
+            "app":{"dependencies":{"lib":{"specifier":"^1","version":reference}}},"lib":{}
+        }});
+        if !reference.starts_with("link:") {
+            data["packages"] = json!({"lib@file:lib":{"resolution":{"type":"directory","directory":"lib"},"version":"1.2.0"}});
+            data["snapshots"] = json!({"lib@file:lib":{}});
+        }
+        let candidate = parse(data);
+        let result = converge(
+            &base,
+            &candidate,
+            &[change("app", &before, &after)],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["importers"],
+            candidate.project().unwrap()["importers"]
+        );
+        result
+            .validate(locksmith::ValidateOptions {
+                no_orphans: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn optional_and_production_precedence_and_group_moves_match_pnpm() {
     let before = json!({"devDependencies":{"foo":"1.0.0"}});
     let after = json!({"devDependencies":{"foo":"1.0.0"},"dependencies":{"foo":"2.0.0"},"optionalDependencies":{"foo":"3.0.0"}});
@@ -362,4 +399,66 @@ fn moving_a_compatible_dependency_keeps_the_pin_and_updates_optionality() {
         );
         assert_eq!(doc["snapshots"]["orphan@1.0.0"], json!({}));
     }
+}
+#[test]
+fn adding_a_project_to_a_lock_without_an_importer_section_keeps_snapshot_links() {
+    let donor = lock(
+        json!({"app":{"dependencies":{"pkg":{"specifier":"1.0.0","version":"1.0.0"}}}}),
+        json!({"pkg@1.0.0":{"dependencies":{"external":"link:../external"}}}),
+    );
+    let manifest = json!({"dependencies":{"pkg":"1.0.0"}});
+    for orphan in [false, true] {
+        let mut base = json!({"lockfileVersion":"9.0"});
+        if orphan {
+            base["packages"]["retained@1.0.0"] = json!({"resolution":{}});
+        }
+        let base = parse(base);
+        let result = converge(
+            &base,
+            &donor,
+            &[ManifestChange {
+                importer: "app",
+                before: None,
+                after: Some(&manifest),
+            }],
+            Default::default(),
+        )
+        .unwrap();
+        let mut expected = donor.project().unwrap().clone();
+        if orphan {
+            // Scoped convergence retains package records that were already orphaned.
+            expected["packages"]["retained@1.0.0"] = json!({"resolution":{}});
+        }
+        assert_eq!(result.project(), Some(&expected));
+    }
+}
+
+#[test]
+fn deleting_the_root_removes_its_dependencies_and_keeps_remaining_members() {
+    let base = lock(
+        json!({
+            ".":{"dependencies":{"root-pkg":{"specifier":"1.0.0","version":"1.0.0"}}},
+            "app":{"dependencies":{"member-pkg":{"specifier":"1.0.0","version":"1.0.0"}}}
+        }),
+        json!({"member-pkg@1.0.0":{},"root-pkg@1.0.0":{}}),
+    );
+    let donor = lock(
+        json!({
+            "app":{"dependencies":{"member-pkg":{"specifier":"1.0.0","version":"1.0.0"}}}
+        }),
+        json!({"member-pkg@1.0.0":{}}),
+    );
+    let manifest = json!({"dependencies":{"root-pkg":"1.0.0"}});
+    let result = converge(
+        &base,
+        &donor,
+        &[ManifestChange {
+            importer: ".",
+            before: Some(&manifest),
+            after: None,
+        }],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.project(), donor.project());
 }

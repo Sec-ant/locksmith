@@ -310,11 +310,55 @@ fn legacy_pnpm(manifest: &Value) -> Option<(&str, node_semver::Version)> {
 }
 
 pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>) {
-    let delimiter = rule
-        .char_indices()
-        .find(|(i, c)| *c == '>' && *i > 0 && !b" |@".contains(&rule.as_bytes()[i - 1]))
-        .map(|(i, _)| i);
-    let (parent, target) = delimiter.map_or((None, rule), |i| (Some(&rule[..i]), &rule[i + 1..]));
+    let bytes = rule.as_bytes();
+    // nodejs-semver uses JavaScript's whitespace definition.
+    let whitespace = |c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}';
+    let mut delimiter = None;
+    for (i, c) in rule.char_indices() {
+        if c != '>' || i == 0 || bytes.get(i + 1) == Some(&b'=') {
+            continue;
+        }
+        let prev = rule[..i].chars().next_back().expect("nonempty prefix");
+        let segment_start = delimiter.map_or(0, |d| d + 1);
+        if !whitespace(prev) {
+            let tilde_range = prev == '~'
+                && pin::selector(rule[segment_start..i].trim_matches(whitespace))
+                    .1
+                    .is_some();
+            if !matches!(prev, '|' | '@' | ',') && !tilde_range {
+                delimiter = Some(i);
+            }
+            continue;
+        }
+        let before = rule[..i].trim_end_matches(whitespace);
+        let after = rule[i + 1..].trim_start_matches(whitespace);
+        if before.is_empty()
+            || after.is_empty()
+            || before.ends_with(['|', '@', ','])
+            || after.starts_with('=')
+        {
+            continue;
+        }
+        // Only treat `> <after>` as a semver comparator when the active package
+        // segment since the previous parent delimiter has an `@<range>` and
+        // `><after>` parses as a semver range.
+        let segment = rule[segment_start..i].trim_matches(whitespace);
+        if pin::selector(segment).1.is_some() {
+            let mut probe = String::with_capacity(after.len() + 1);
+            probe.push('>');
+            probe.push_str(after);
+            if probe.parse::<node_semver::Range>().is_ok() {
+                continue;
+            }
+        }
+        delimiter = Some(i);
+    }
+    let (parent, target) = delimiter.map_or((None, rule), |i| {
+        (
+            Some(rule[..i].trim_end_matches(whitespace)),
+            rule[i + 1..].trim_start_matches(whitespace),
+        )
+    });
     let (name, range) = pin::selector(target);
     (parent, name, range)
 }
@@ -360,4 +404,38 @@ pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<&str, &str> 
         }
     }
     candidates
+}
+
+/// Extract the catalog name from a `catalog:` specifier (`"default"` for `"catalog:"`).
+pub(crate) fn catalog_name(specifier: &str) -> Option<&str> {
+    specifier
+        .strip_prefix("catalog:")
+        .map(|name| if name.is_empty() { "default" } else { name })
+}
+
+/// Relative POSIX path from workspace importer `from` to `to` (`.` when equal).
+/// Returns `None` if stepping out of `from` would have to descend back through
+/// an unnamed ancestor above `.` (i.e., `from` has more leading `..` than `to`).
+pub(crate) fn relative_path(from: &str, to: &str) -> Option<String> {
+    let from: Vec<_> = from
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let to: Vec<_> = to
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    if from[common..].contains(&"..") {
+        return None;
+    }
+    let relative = std::iter::repeat_n("..", from.len() - common)
+        .chain(to[common..].iter().copied())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(if relative.is_empty() {
+        ".".into()
+    } else {
+        relative
+    })
 }

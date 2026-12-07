@@ -29,6 +29,8 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
         "lockfileVersion: [",
         "importers: {}",
         "lockfileVersion: '9.0'\nimporters: null",
+        "lockfileVersion: '9.0'\n...\nlockfileVersion: '9.0'\n",
+        "lockfileVersion: '9.0'\nextra: a\u{1}b\n",
     ] {
         assert!(Lockfile::parse(text).is_err(), "accepted {text:?}");
     }
@@ -39,6 +41,74 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
         ));
     }
     Lockfile::parse("lockfileVersion: 9.0\nimporters: {}").unwrap();
+}
+
+#[test]
+fn source_rendering_preserves_unusual_unchanged_values() {
+    let source = "lockfileVersion: '9.0'\nmarker:\n  hello\nextra: ['name': value]\nos:\n- linux # supported platform\n- 'win#32'\n- darwin  \nimporters:\n  app: {}\n";
+    let base = Lockfile::parse(source).unwrap();
+    let current = Lockfile::parse(&source.replace("marker:", "current: true\nmarker:")).unwrap();
+    let donor =
+        Lockfile::parse(&source.replace("app: {}", "app:\n    publishDirectory: dist")).unwrap();
+    let result = merge(&base, &current, &donor, None).unwrap();
+    let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
+    assert!(output.contains("marker:\n  hello\n"));
+    assert!(output.contains("extra: ['name': value]\n"));
+    assert!(output.contains("os:\n- linux # supported platform\n- 'win#32'\n- darwin  \n"));
+    let parsed = Lockfile::parse(&output).unwrap();
+    let project = parsed.project().unwrap();
+    assert_eq!(project["marker"], "hello");
+    assert_eq!(project["extra"], json!([{"name": "value"}]));
+    assert_eq!(project["os"], json!(["linux", "win#32", "darwin"]));
+    assert_eq!(project["current"], true);
+    assert_eq!(project["importers"]["app"]["publishDirectory"], "dist");
+}
+
+#[test]
+fn source_rendering_reuses_fallback_entries_and_multiline_flow_values() {
+    let common = "lockfileVersion: '9.0'\nextra: [hello\nworld]\nimporters:\n  app: {} # plain\n  'quoted-app': {} # quoted\n  \"escaped\\u002dapp\": {} # escaped\n";
+    let base = Lockfile::parse(common).unwrap();
+    let current = Lockfile::parse(&format!("{common}  current: {{}} # current\n")).unwrap();
+    let donor = Lockfile::parse(&format!("{common}  donor: {{}} # donor\n")).unwrap();
+    let result = merge(&base, &current, &donor, None).unwrap();
+    let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
+    for block in [
+        "extra: [hello\nworld]",
+        "  app: {} # plain",
+        "  'quoted-app': {} # quoted",
+        "  \"escaped\\u002dapp\": {} # escaped",
+        "  current: {} # current",
+        "  donor: {} # donor",
+    ] {
+        assert!(output.contains(block), "missing {block:?} in {output:?}");
+    }
+    let parsed = Lockfile::parse(&output).unwrap();
+    assert_eq!(parsed.project(), result.project());
+    let project = parsed.project().unwrap();
+    assert_eq!(project["extra"], json!(["hello world"]));
+    assert_eq!(
+        project["importers"],
+        json!({"app": {}, "quoted-app": {}, "escaped-app": {}, "current": {}, "donor": {}})
+    );
+}
+
+#[test]
+fn source_rendering_reuses_an_unindented_multiline_flow_value() {
+    let source = "lockfileVersion: '9.0'\nimporters:\n  app: {}\nextra: [hello\nworld]\n";
+    let base = Lockfile::parse(source).unwrap();
+    let current =
+        Lockfile::parse(&source.replace("  app: {}\n", "  app: {}\n  current: {}\n")).unwrap();
+    let donor =
+        Lockfile::parse(&source.replace("  app: {}\n", "  app: {}\n  donor: {}\n")).unwrap();
+    let merged = merge(&base, &current, &donor, None).unwrap();
+    let output = merged.to_yaml(locksmith::FormatOptions::default()).unwrap();
+    assert!(output.contains("extra: [hello\nworld]"));
+    let parsed = Lockfile::parse(&output).unwrap();
+    assert_eq!(parsed.project().unwrap()["extra"], json!(["hello world"]));
+    assert_eq!(
+        parsed.project().unwrap()["importers"],
+        json!({"app": {}, "current": {}, "donor": {}})
+    );
 }
 
 #[test]

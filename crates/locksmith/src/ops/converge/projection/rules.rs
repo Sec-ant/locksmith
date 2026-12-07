@@ -17,11 +17,7 @@ pub(in crate::ops::converge) enum RootChoice {
     CatalogPin(Value),
 }
 pub(in crate::ops::converge) type RootChoices = BTreeMap<String, BTreeMap<String, RootChoice>>;
-
-fn catalog_name(spec: &str) -> Option<&str> {
-    spec.strip_prefix("catalog:")
-        .map(|s| if s.is_empty() { "default" } else { s })
-}
+use schema::catalog_name;
 
 fn catalog_pin_fits(
     (document, links): (&Value, &graph::LinkedProjects<'_>),
@@ -103,7 +99,7 @@ pub(super) fn catalogs(
     for (id, root) in graph::section(docs[1], "importers").into_iter().flatten() {
         for group in schema::DEPENDENCY_GROUPS {
             for (name, dep) in graph::section(root, group).into_iter().flatten() {
-                if let Some(catalog) = dep["specifier"].as_str().and_then(catalog_name) {
+                if let Some(catalog) = dep["specifier"].as_str().and_then(schema::catalog_name) {
                     consumers
                         .entry((catalog, name.as_str()))
                         .or_default()
@@ -229,15 +225,8 @@ pub(super) fn catalogs(
                     }
                 }
                 output["catalogs"][catalog][name] = entry;
-            } else if let Some(m) = output
-                .get_mut("catalogs")
-                .and_then(|v| v.get_mut(catalog))
-                .and_then(Value::as_object_mut)
-            {
-                m.remove(name);
-                if m.is_empty() {
-                    output["catalogs"].as_object_mut().unwrap().remove(catalog);
-                }
+            } else if let Some(catalogs) = output.get_mut("catalogs") {
+                graph::remove_from_section(catalogs, catalog, name);
             }
         }
     }

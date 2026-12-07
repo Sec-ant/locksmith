@@ -12,7 +12,8 @@ use serde_saphyr::{
 };
 
 use super::document::{
-    FLOW_MAP_OPEN, SECTIONS, document_kind, document_ranges, is_document_end, options,
+    FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges, is_document_end,
+    normalize_lone_cr, options,
 };
 use super::format as yaml;
 use super::source::standalone_block;
@@ -43,6 +44,7 @@ impl<'de> Deserialize<'de> for Locations {
 
 // Keep the explicit end and trailing comments outside any changed or removed entry.
 fn mapping_end(text: &str) -> usize {
+    let text = normalize_lone_cr(text);
     text.match_indices("\n...")
         .map(|(offset, _)| offset + 1)
         .find(|&offset| text[offset..].lines().next().is_some_and(is_document_end))
@@ -50,11 +52,15 @@ fn mapping_end(text: &str) -> usize {
 }
 
 fn blocks(text: &str, level: usize) -> Option<Vec<(String, Range<usize>)>> {
+    if let Some(ranges) = super::fast::block_ranges(text, level) {
+        return Some(ranges);
+    }
     let mut opts = options(text.len());
     opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
     let Locations(keys) = serde_saphyr::from_str_with_options(text, opts).ok()?;
+    let normalized = normalize_lone_cr(text);
     let offsets: Vec<_> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(offset, _)| offset + 1))
+        .chain(normalized.match_indices('\n').map(|(offset, _)| offset + 1))
         .collect();
     let mut result = Vec::with_capacity(keys.len());
     let mut end = text.len();
@@ -73,7 +79,13 @@ fn blocks(text: &str, level: usize) -> Option<Vec<(String, Range<usize>)>> {
 }
 
 fn header_end(text: &str) -> Option<usize> {
-    let end = text.find('\n')? + 1;
+    let line_break = text.find(['\r', '\n'])?;
+    let end = line_break
+        + if text[line_break..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
     let header = text[..end]
         .split_once(" #")
         .map_or(&text[..end], |(key, _)| key);
@@ -96,14 +108,24 @@ pub(crate) fn strip_duplicates(
         let Some(fields) = blocks(raw, 0) else {
             continue;
         };
+        let mut opts = document_options(raw)?;
+        let strict_booleans = opts.strict_booleans;
         let kind = reference.and_then(|_| {
-            let mut opts = options(raw.len());
             opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
             let mut value = serde_saphyr::from_str_with_options::<Value>(raw, opts).ok()?;
             document_kind(value.as_object_mut()?, &BTreeMap::new()).ok()
         });
+        let reference = reference.filter(|_| kind == Some(DocumentKind::Project));
         for (section, field) in fields {
-            duplicate_entries(raw, &section, field, start, kind, reference, &mut removals)?;
+            duplicate_entries(
+                raw,
+                &section,
+                field,
+                start,
+                strict_booleans,
+                reference,
+                &mut removals,
+            )?;
         }
     }
     if removals.is_empty() {
@@ -125,7 +147,7 @@ fn duplicate_entries(
     section: &str,
     field: Range<usize>,
     document_start: usize,
-    kind: Option<DocumentKind>,
+    strict_booleans: bool,
     reference: Option<&Value>,
     removals: &mut Vec<Range<usize>>,
 ) -> Result<(), LockfileError> {
@@ -140,8 +162,7 @@ fn duplicate_entries(
     let Some(mut entries) = blocks(body, 1) else {
         return Ok(());
     };
-    let reference =
-        reference.filter(|_| section == "snapshots" && kind == Some(DocumentKind::Project));
+    let reference = reference.filter(|_| section == "snapshots");
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
     for copies in entries
         .chunk_by(|(a, _), (b, _)| a == b)
@@ -152,7 +173,9 @@ fn duplicate_entries(
             .iter()
             .map(|(_, range)| {
                 let raw = &body[range.clone()];
-                serde_saphyr::from_str_with_options::<Value>(raw, options(raw.len()))
+                let mut opts = options(raw.len());
+                opts.strict_booleans = strict_booleans;
+                serde_saphyr::from_str_with_options::<Value>(raw, opts)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let keep = if values[1..].iter().all(|value| value == &values[0]) {
@@ -196,7 +219,13 @@ pub(crate) fn rewrite_project_text(
     let raw = &text[start..end];
     let mut output = String::with_capacity(text.len());
     output.push_str(&text[..start]);
-    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if raw.contains("\r\n") {
+        "\r\n"
+    } else if raw.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    };
     if !edit_map(&mut output, raw, before, after, &mut Vec::new(), eol) {
         return Err(LockfileError::InvalidDocument(
             "cannot isolate the changed project mapping in the original YAML".into(),

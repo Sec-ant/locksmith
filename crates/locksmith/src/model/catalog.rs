@@ -72,12 +72,7 @@ pub(crate) fn accepts_pin_from(
     source: &Value,
     configuration: Option<&WorkspaceConfig>,
 ) -> bool {
-    if let Some(catalog) = specifier.strip_prefix("catalog:") {
-        let catalog = if catalog.is_empty() {
-            "default"
-        } else {
-            catalog
-        };
+    if let Some(catalog) = super::schema::catalog_name(specifier) {
         let Some(entry) = metadata
             .get("catalogs")
             .and_then(|v| v.get(catalog))
@@ -148,19 +143,10 @@ pub(crate) fn tarball_references(
             {
                 if let Some(catalog) = edge["specifier"]
                     .as_str()
-                    .and_then(|s| s.strip_prefix("catalog:"))
+                    .and_then(super::schema::catalog_name)
                     && let Some(pin) = edge["version"].as_str().filter(|s| s.contains("://"))
                 {
-                    refs.entry((
-                        if catalog.is_empty() {
-                            "default"
-                        } else {
-                            catalog
-                        },
-                        name.as_str(),
-                    ))
-                    .or_default()
-                    .push(pin);
+                    refs.entry((catalog, name.as_str())).or_default().push(pin);
                 }
             }
         }

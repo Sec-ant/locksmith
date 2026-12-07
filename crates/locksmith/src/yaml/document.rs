@@ -64,6 +64,8 @@ fn begins_with_directives(part: &str) -> bool {
 }
 
 pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
+    let normalized = normalize_lone_cr(text);
+    let text = normalized.as_ref();
     let mut parts = Vec::new();
     let mut start = 0;
     let markers = text
@@ -151,26 +153,77 @@ pub(super) fn options(bytes: usize) -> serde_saphyr::Options {
     budget.max_nodes = budget.max_nodes.max(bytes);
     budget.max_events = budget.max_events.max(bytes.saturating_mul(2));
     budget.max_total_scalar_bytes = budget.max_total_scalar_bytes.max(bytes);
-    serde_saphyr::options! { budget: Some(budget) }
+    serde_saphyr::options! { budget: Some(budget), strict_booleans: true }
+}
+
+pub(super) fn normalize_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') || text.starts_with('\u{feff}') {
+        let mut rest = text.trim_start_matches('\u{feff}');
+        let mut normalized = String::with_capacity(rest.len());
+        while let Some((line, after)) = rest.split_once('\r') {
+            normalized.push_str(line);
+            normalized.push('\n');
+            rest = after.strip_prefix('\n').unwrap_or(after);
+        }
+        normalized.push_str(rest);
+        std::borrow::Cow::Owned(normalized)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+// Range scanners operate on the original bytes. Keep CRLF unchanged and
+// substitute a one-byte LF for each lone CR so their offsets stay valid.
+pub(super) fn normalize_lone_cr(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut lone = text
+        .match_indices('\r')
+        .map(|(offset, _)| offset)
+        .filter(|&offset| text.as_bytes().get(offset + 1) != Some(&b'\n'));
+    let Some(first) = lone.next() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let mut normalized = String::with_capacity(text.len());
+    let mut start = 0;
+    for offset in std::iter::once(first).chain(lone) {
+        normalized.push_str(&text[start..offset]);
+        normalized.push('\n');
+        start = offset + 1;
+    }
+    normalized.push_str(&text[start..]);
+    std::borrow::Cow::Owned(normalized)
 }
 
 pub(super) const FLOW_MAP_OPEN: char = '{';
 
 pub(super) fn document_options(part: &str) -> Result<serde_saphyr::Options, LockfileError> {
-    let directives = begins_with_directives(part);
     let mut opts = options(part.len());
+    let part = normalize_lone_cr(part.trim_start_matches('\u{feff}'));
+    let directives = begins_with_directives(&part);
     // Edited submappings are parsed independently, so tag handles cannot
     // refer to declarations outside the edited range.
-    if directives
-        && let Some(directive) = part
+    if directives {
+        for (name, version) in part
             .lines()
             .take_while(|line| !line.starts_with("---"))
-            .filter_map(|line| line.strip_prefix('%')?.split_ascii_whitespace().next())
-            .find(|name| *name != "YAML")
-    {
-        return Err(LockfileError::InvalidDocument(format!(
-            "unsupported YAML directive %{directive}"
-        )));
+            .filter_map(|line| {
+                let mut words = line.strip_prefix('%')?.split_ascii_whitespace();
+                Some((words.next()?, words.next()))
+            })
+        {
+            if name != "YAML" {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "unsupported YAML directive %{name}"
+                )));
+            }
+            if version
+                .and_then(|version| version.split_once('.'))
+                .is_some_and(|(major, minor)| {
+                    major.parse::<u32>() == Ok(1) && minor.parse::<u32>() == Ok(1)
+                })
+            {
+                opts.strict_booleans = false;
+            }
+        }
     }
     opts.reject_unsupported_tags = directives;
     Ok(opts)

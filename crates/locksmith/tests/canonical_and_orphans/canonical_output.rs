@@ -6,6 +6,55 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn canonical_roundtrips_ambiguous_strings_controls_and_composite_values() {
+    let strings = [
+        "0_1",
+        "2001-12-14 21:59:43.123",
+        "2001-12-14T21:59:43",
+        "2001-12-14 21:59:43 -5:30",
+        "2001-12-14T21:59:43+5",
+        "2001-12-14x21:59:43",
+        "2001-12-14T21:59:43foo",
+        "2001-12-14T21:59",
+        "\u{1}\u{7}\u{8}\u{b}\u{c}\u{1b}\"\\",
+    ];
+    let long_key = "extension-".repeat(115);
+    let expected = json!({
+        "lockfileVersion": "9.0",
+        "time": {"a@1.0.0": "2025-01-01T00:00:00Z"},
+        "importers": {".": {}},
+        "extra": {
+            "strings": strings,
+            "os": [true, 1, null, ["one", "two"], {"name": "value"}],
+            "nested": [[1, 2], [{"key": "value"}, {}]],
+            long_key.clone(): ["one", "two"]
+        }
+    });
+    let yaml = format!(
+        "lockfileVersion: '9.0'\ntime: {}\nimporters: {{'.': {{}}}}\nextra:\n  strings: {}\n  os: {}\n  nested: {}\n  ? {long_key}\n  : [one, two]\n",
+        expected["time"],
+        expected["extra"]["strings"],
+        expected["extra"]["os"],
+        expected["extra"]["nested"]
+    );
+    let canonical = Lockfile::parse(&yaml)
+        .unwrap()
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let reparsed = Lockfile::parse(&canonical).unwrap();
+    assert_eq!(reparsed.project(), Some(&expected));
+    reparsed
+        .validate(ValidateOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
 fn canonical_validates_key_order_formatting_and_preserves_overrides_order() {
     // Valid canonical lockfile with deliberately non-alphabetical overrides.
     let valid = "\
@@ -482,6 +531,7 @@ lockfileVersion: '9.0'
 
 settings:
   excludeLinksFromLockfile: false
+  extension: preserved
   autoInstallPeers: true
 
 importers:
@@ -507,10 +557,9 @@ importers:
             ..Default::default()
         })
         .unwrap();
-    assert!(
-        canonical.find("autoInstallPeers:").unwrap()
-            < canonical.find("excludeLinksFromLockfile:").unwrap()
-    );
+    assert!(canonical.contains(
+        "  autoInstallPeers: true\n  extension: preserved\n  excludeLinksFromLockfile: false\n"
+    ));
     Lockfile::parse(&canonical)
         .unwrap()
         .validate(ValidateOptions {

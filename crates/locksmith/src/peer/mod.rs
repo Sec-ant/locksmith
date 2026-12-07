@@ -24,7 +24,7 @@ pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
     bound_reference, canonical_binding, canonical_providers, file_alias_needs_witness,
-    importer_providers,
+    importer_providers, importer_providers_from,
 };
 pub(crate) use rebind::same_releases;
 
@@ -117,4 +117,16 @@ impl<'a> Merger<'a> {
     pub(crate) fn origin_key<'k>(&'k self, key: &'k str) -> &'k str {
         self.origins.get(key).map_or(key, |origin| &origin.original)
     }
+}
+
+pub(super) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSet<&'a str> {
+    let mut names: BTreeSet<&'a str> = package
+        .get("peerDependencies")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    names.extend(crate::model::graph::transitive(snapshot));
+    names
 }

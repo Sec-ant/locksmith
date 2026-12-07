@@ -131,17 +131,10 @@ impl WorkspaceConfig {
         name: &str,
         specifier: &'a str,
     ) -> Option<&'a str> {
-        let Some(catalog) = specifier.strip_prefix("catalog:") else {
+        let Some(catalog) = super::schema::catalog_name(specifier) else {
             return Some(specifier);
         };
-        self.catalogs
-            .get(if catalog.is_empty() {
-                "default"
-            } else {
-                catalog
-            })?
-            .get(name)
-            .map(String::as_str)
+        self.catalogs.get(catalog)?.get(name).map(String::as_str)
     }
 
     pub(crate) fn registry_request<'a>(

@@ -16,6 +16,47 @@ use crate::{
 
 use super::{MANIFEST_NAMES, Project, parse_manifest, patterns};
 
+const MANIFEST_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bound raw manifest text retained while parsing a batch. Unknown-size and
+/// oversized objects get their own batch rather than being dropped or rejected.
+fn manifest_batches(sizes: &[Option<usize>]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let mut bytes = sizes.get(end)?.unwrap_or(usize::MAX);
+        let start = end;
+        end += 1;
+        while let Some(Some(next)) = sizes.get(end)
+            && bytes.saturating_add(*next) < MANIFEST_BATCH_BYTES
+        {
+            bytes += next;
+            end += 1;
+        }
+        Some(start..end)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_batches_bound_retained_raw_bytes() {
+    let budget = MANIFEST_BATCH_BYTES;
+    let sizes = [
+        Some(budget / 2),
+        Some(budget / 2 - 1),
+        Some(1),
+        Some(budget),
+        Some(budget + 1),
+        None,
+        Some(0),
+        Some(2),
+    ];
+    assert_eq!(
+        manifest_batches(&sizes).collect::<Vec<_>>(),
+        [0..2, 2..3, 3..4, 4..5, 5..6, 6..8]
+    );
+    assert_eq!(manifest_batches(&[]).count(), 0);
+}
+
 pub fn manifests(
     project: &Project,
     blobs: &mut Blobs,
@@ -86,12 +127,34 @@ pub fn manifests_with_depth(
                 paths.values().map(|(blob_path, _, _)| blob_path.clone()),
             )?;
         }
-        for (id, (blob_path, _, oid)) in paths {
-            let text = blobs
-                .read_object(&oid)?
-                .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
-            let manifest = parse_manifest(&blob_path, &text)?;
-            manifests.insert(id, manifest);
+        let entries: Vec<(String, String, String, String)> = paths
+            .into_iter()
+            .map(|(id, (blob_path, name, oid))| (id, blob_path, name, oid))
+            .collect();
+        for entries in entries.chunks(512) {
+            let oids: Vec<String> = entries.iter().map(|(_, _, _, oid)| oid.clone()).collect();
+            let sizes = blobs.blob_sizes_batch(&oids)?;
+            for range in manifest_batches(&sizes) {
+                let texts = blobs.read_objects_batch(&oids[range.clone()])?;
+                let combined: Vec<_> = entries[range].iter().zip(texts).collect();
+                for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
+                    slice
+                        .iter()
+                        .map(|((id, blob_path, _, _), text)| {
+                            let text = text
+                                .as_deref()
+                                .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
+                            let manifest =
+                                parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
+                            Ok::<_, String>((id.clone(), manifest))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                }) {
+                    for (id, manifest) in part? {
+                        manifests.insert(id, manifest);
+                    }
+                }
+            }
         }
     }
     Ok(manifests)
@@ -117,7 +180,9 @@ pub struct Members {
     exclude: Vec<Pattern>,
     descend: BTreeMap<String, Vec<Pattern>>,
     excluded_trees: Vec<Pattern>,
+    hidden_descend: Vec<Pattern>,
     component_patterns: BTreeMap<String, Pattern>,
+    has_globstar: bool,
 }
 impl Members {
     pub fn new(project: &Project) -> Result<Self> {
@@ -137,7 +202,9 @@ impl Members {
             root: root.to_owned(),
             descend: BTreeMap::new(),
             excluded_trees: Vec::new(),
+            hidden_descend: Vec::new(),
             component_patterns: BTreeMap::new(),
+            has_globstar: false,
         };
         if !project.workspace {
             return Ok(this);
@@ -178,27 +245,33 @@ impl Members {
                     let compiled = Pattern::new(&format!("{joined}/package.json"))?;
                     if !excluded {
                         let parents = parts.iter().take_while(|&&p| p == "..").count();
+                        // A wildcard may match zero characters before a literal
+                        // leading dot. Record the prefixes that can reach such
+                        // members despite a recursive subtree exclusion.
+                        let hidden = parts.iter().rposition(|p| {
+                            *p != ".." && p.trim_start_matches('*').starts_with('.')
+                        });
                         this.include.push(compiled);
                         let descend = this.descend.entry(parts[..parents].join("/")).or_default();
                         for (index, part) in parts.iter().enumerate().skip(parents) {
                             if index + 1 < parts.len() || *part == "**" {
-                                descend.push(Pattern::new(&parts[..=index].join("/"))?);
+                                let prefix = Pattern::new(&parts[..=index].join("/"))?;
+                                if hidden.is_some_and(|hidden| index < hidden) {
+                                    this.hidden_descend.push(prefix.clone());
+                                }
+                                descend.push(prefix);
                             }
                         }
                     } else {
-                        this.exclude.push(compiled);
-                        if let Some(prefix) = parts.strip_suffix(&["**"]) {
-                            let tree = if prefix.is_empty() {
-                                "**".to_owned()
-                            } else {
-                                prefix.join("/")
-                            };
-                            this.excluded_trees.push(Pattern::new(&tree)?);
+                        if parts.last() == Some(&"**") {
+                            this.excluded_trees.push(compiled.clone());
                         }
+                        this.exclude.push(compiled);
                     }
                 }
             }
         }
+        this.has_globstar = this.include.iter().any(|p| p.as_str().contains("**"));
         Ok(this)
     }
 
@@ -211,8 +284,8 @@ impl Members {
         }
         let args = [
             "ls-files",
-            "-zcv",
-            "--stage",
+            "-z",
+            "--cached",
             "--others",
             "--exclude-standard",
         ];
@@ -240,19 +313,6 @@ impl Members {
             command.extend(args);
             command.extend(exclude.as_deref());
             git::stream_paths(&command, |paths| {
-                // An indexed regular file may have become a directory symlink in the worktree.
-                let changed = git::output_bytes(&[
-                    "-C",
-                    from,
-                    "diff-files",
-                    "--relative",
-                    "--name-only",
-                    "-z",
-                    "--diff-filter=T",
-                    "--",
-                    ".",
-                ])?;
-                let changed: BTreeSet<_> = changed.split(|&b| b == 0).collect();
                 let mut record = Vec::new();
                 loop {
                     record.clear();
@@ -263,23 +323,7 @@ impl Members {
                     if record.is_empty() {
                         continue;
                     }
-                    let (path, possible_link) = if let Some(path) = record.strip_prefix(b"? ") {
-                        (path, true)
-                    } else {
-                        let tab = record
-                            .iter()
-                            .position(|&b| b == b'\t')
-                            .ok_or("invalid git ls-files entry")?;
-                        let path = &record[tab + 1..];
-                        (
-                            path,
-                            record.get(2..8) == Some(b"120000")
-                                || changed.contains(path)
-                                || record[0].is_ascii_lowercase()
-                                || record[0] == b'S',
-                        )
-                    };
-                    let Ok(git_path) = std::str::from_utf8(path) else {
+                    let Ok(git_path) = std::str::from_utf8(record) else {
                         continue;
                     };
                     let logical;
@@ -296,14 +340,15 @@ impl Members {
                         directories.insert(importer_id(&root, id));
                     }
                     // Git lists a directory symlink itself, never its member manifests.
-                    if !possible_link || !self.may_visit(path, descend) {
+                    // Inspect the worktree type, since the index may still describe a file.
+                    if !self.may_visit(path, descend) {
                         continue;
                     }
                     let link = base.join(git_path);
                     match fs::symlink_metadata(&link) {
                         Ok(meta) if meta.file_type().is_symlink() => {}
                         Ok(_) => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) if unresolvable_directory(&e) => continue,
                         Err(e) => return Err(e.into()),
                     }
                     let Some(target) = linked_directory(&link)? else {
@@ -317,6 +362,7 @@ impl Members {
                             path,
                             descend,
                             &mut ancestors,
+                            false,
                             false,
                             &mut |id, _| {
                                 directories.insert(importer_id(&root, id));
@@ -339,16 +385,37 @@ impl Members {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("disk_member_discovery");
         let members = Self::new_with_depth(project, max_parent_depth, root)?;
+        members.walk_disk(root, false)
+    }
+
+    /// Discover candidate member directories on disk without visiting leaf children.
+    pub fn candidate_directories_on_disk(
+        project: &Project,
+        root: &Path,
+        max_parent_depth: usize,
+    ) -> Result<BTreeMap<String, PathBuf>> {
+        #[cfg(feature = "bench-profile")]
+        let _span = locksmith::profile::span("disk_member_discovery");
+        let members = Self::new_with_depth(project, max_parent_depth, root)?;
+        members.walk_disk(root, true)
+    }
+
+    fn walk_disk(
+        &self,
+        root: &Path,
+        skip_leaf_read_dir: bool,
+    ) -> Result<BTreeMap<String, PathBuf>> {
         let mut found = BTreeMap::new();
-        for (id, descend) in &members.descend {
+        for (id, descend) in &self.descend {
             let path = root.join(id).canonicalize()?;
             let mut ancestors = BTreeSet::from([path.clone()]);
-            members.visit(
+            self.visit(
                 &path,
                 id,
                 descend,
                 &mut ancestors,
                 true,
+                skip_leaf_read_dir,
                 &mut |raw_id, directory| {
                     found.insert(importer_id(root, raw_id), directory.to_owned());
                 },
@@ -357,6 +424,7 @@ impl Members {
         Ok(found)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         &self,
         directory: &Path,
@@ -364,80 +432,71 @@ impl Members {
         descend: &[Pattern],
         ancestors: &mut BTreeSet<PathBuf>,
         split: bool,
+        skip_leaf_read_dir: bool,
         found: &mut dyn FnMut(&str, &Path),
     ) -> Result<()> {
         let entries =
             fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         if !split {
-            return self.visit_entries(entries, id, descend, ancestors, split, found);
-        }
-        let mut entries: Vec<_> = entries.collect();
-        if entries.len() < 32 {
-            return self.visit_entries(entries, id, descend, ancestors, split, found);
-        }
-        let readers = if entries.len() >= 128
-            && std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() >= 4)
-        {
-            4
-        } else {
-            2
-        };
-        let range_size = entries.len().div_ceil(readers);
-        let collect = |entries, ancestors: &mut BTreeSet<PathBuf>| -> Result<_> {
-            let mut discovered = Vec::new();
-            self.visit_entries(
+            return self.visit_entries(
                 entries,
                 id,
                 descend,
                 ancestors,
+                split,
+                skip_leaf_read_dir,
+                found,
+            );
+        }
+        let entries: Vec<_> = entries.collect::<std::io::Result<Vec<_>>>()?;
+        if entries.len() < 32 {
+            return self.visit_entries(
+                entries.into_iter().map(Ok),
+                id,
+                descend,
+                ancestors,
+                split,
+                skip_leaf_read_dir,
+                found,
+            );
+        }
+        let max_workers = if entries.len() >= 128 { 4 } else { 2 };
+        for result in crate::status::parallel_chunks(&entries, 32, max_workers, 16, |slice| {
+            let mut path = ancestors.clone();
+            let mut discovered = Vec::new();
+            self.visit_entries(
+                slice.iter().map(Ok),
+                id,
+                descend,
+                &mut path,
                 false,
-                &mut |id, directory| discovered.push((id.to_owned(), directory.to_owned())),
-            )?;
-            Ok(discovered)
-        };
-        std::thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::with_capacity(readers - 1);
-            while entries.len() > range_size {
-                let later = entries.split_off(range_size);
-                let range = std::mem::replace(&mut entries, later);
-                let mut path = ancestors.clone();
-                workers.push(
-                    scope.spawn(move || {
-                        collect(range, &mut path).map_err(|error| error.to_string())
-                    }),
-                );
+                skip_leaf_read_dir,
+                &mut |id, dir| discovered.push((id.to_owned(), dir.to_owned())),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok::<_, String>(discovered)
+        }) {
+            for (id, path) in result? {
+                found(&id, &path);
             }
-            let last = collect(entries, ancestors);
-            let results = workers
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .expect("workspace directory reader panicked")
-                        .map_err(Into::into)
-                })
-                .chain([last]);
-            // Apply discoveries in directory iteration order.
-            for result in results {
-                for (id, path) in result? {
-                    found(&id, &path);
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
-    fn visit_entries(
+    #[allow(clippy::too_many_arguments)]
+    fn visit_entries<E: std::borrow::Borrow<fs::DirEntry>>(
         &self,
-        entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+        entries: impl IntoIterator<Item = std::io::Result<E>>,
         id: &str,
         descend: &[Pattern],
         ancestors: &mut BTreeSet<PathBuf>,
         split: bool,
+        skip_leaf_read_dir: bool,
         found: &mut dyn FnMut(&str, &Path),
     ) -> Result<()> {
         for entry in entries {
             let entry = entry?;
+            let entry = entry.borrow();
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if MANIFEST_NAMES.contains(&name) && !id.is_empty() && self.contains(id) {
@@ -471,9 +530,40 @@ impl Members {
             } else {
                 continue;
             };
+            if skip_leaf_read_dir
+                && !self.has_globstar
+                && !descend.iter().any(|p| p.matches_with(&child, GLOB_OPTIONS))
+            {
+                if !ancestors.contains(&path) {
+                    // Opening a lower-case filename is not an exact-name test
+                    // on a case-insensitive filesystem. Check directory entries
+                    // but stop as soon as a supported manifest name is found.
+                    let entries =
+                        fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    for entry in entries {
+                        if entry?
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| MANIFEST_NAMES.contains(&name))
+                        {
+                            found(&child, &path);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             // Detect cycles on this branch; two aliases may both be genuine importer IDs.
             if ancestors.insert(path.clone()) {
-                self.visit(&path, &child, descend, ancestors, split, found)?;
+                self.visit(
+                    &path,
+                    &child,
+                    descend,
+                    ancestors,
+                    split,
+                    skip_leaf_read_dir,
+                    found,
+                )?;
                 ancestors.remove(&path);
             }
         }
@@ -592,20 +682,31 @@ impl Members {
         if excluded_directory(path) {
             return false;
         }
-        // Parent-relative paths may re-enter the workspace. Prune a subtree only
-        // in the same coordinate system that the runner uses for exclusions.
-        let normalized;
-        let exclude_path = if self.walker != Walker::FastGlob && path.starts_with("../") {
-            normalized = importer_id(&self.root, path);
-            normalized.as_str()
-        } else {
-            path
-        };
-        !self
-            .excluded_trees
-            .iter()
-            .any(|p| p.matches_with(exclude_path, GLOB_OPTIONS))
-            && (descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path))
+        if !self.excluded_trees.is_empty() {
+            // Match the full exclusion, including its globstar, in the same
+            // coordinates as the member check. Keep traversing prefixes that
+            // can reach an explicitly included hidden descendant.
+            let normalized;
+            let exclude_path = if self.walker != Walker::FastGlob && path.starts_with("../") {
+                normalized = importer_id(&self.root, path);
+                normalized.as_str()
+            } else {
+                path
+            };
+            let manifest = format!("{exclude_path}/package.json");
+            if self
+                .excluded_trees
+                .iter()
+                .any(|p| p.matches_with(&manifest, GLOB_OPTIONS))
+                && !self
+                    .hidden_descend
+                    .iter()
+                    .any(|p| p.matches_with(path, GLOB_OPTIONS))
+            {
+                return false;
+            }
+        }
+        descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path)
     }
 
     pub fn contains(&self, dir: &str) -> bool {
@@ -654,20 +755,21 @@ fn excluded_directory(path: &str) -> bool {
 fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
     match path.canonicalize() {
         Ok(target) => Ok(fs::metadata(&target)?.is_dir().then_some(target)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
-        #[cfg(windows)]
-        Err(e) if e.raw_os_error() == Some(1921) => Ok(None), // ERROR_CANT_RESOLVE_FILENAME
+        Err(e) if unresolvable_directory(&e) => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
+}
+
+fn unresolvable_directory(error: &std::io::Error) -> bool {
+    let absent = matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    );
+    #[cfg(unix)]
+    let absent = absent || error.raw_os_error() == Some(libc::ELOOP);
+    #[cfg(windows)]
+    let absent = absent || error.raw_os_error() == Some(1921); // ERROR_CANT_RESOLVE_FILENAME
+    absent
 }
 
 /// Normalize a parent-relative glob match without resolving symlinks in its importer ID.

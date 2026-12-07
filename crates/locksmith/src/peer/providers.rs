@@ -10,16 +10,22 @@ pub(crate) fn importer_providers(
     id: &str,
     inherit_root: bool,
 ) -> BTreeMap<String, String> {
+    importer_providers_from(|path| importers.get(path), id, inherit_root)
+}
+
+pub(crate) fn importer_providers_from<'a>(
+    mut get: impl FnMut(&str) -> Option<&'a Value>,
+    id: &str,
+    inherit_root: bool,
+) -> BTreeMap<String, String> {
     let mut scope = BTreeMap::new();
     for path in [(inherit_root && id != ".").then_some("."), Some(id)]
         .into_iter()
         .flatten()
     {
+        let Some(record) = get(path) else { continue };
         for group in schema::DEPENDENCY_GROUPS {
-            for (name, dep) in graph::section(&importers[path], group)
-                .into_iter()
-                .flatten()
-            {
+            for (name, dep) in graph::section(record, group).into_iter().flatten() {
                 if let Some(pin) = dep["version"].as_str() {
                     scope.insert(name.clone(), root_provider(path, pin));
                 }

@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 
 use serde_json::Map;
@@ -63,9 +63,10 @@ struct Bound {
 /// source of each root supplies its ordinary dependencies and untouched peers.
 pub(super) fn bind(
     docs: [&Value; 2],
-    importers: &mut Value,
+    importers: &mut super::manifest_changes::ImporterOverlay<'_>,
     retained: &mut Map<String, Value>,
     adopted: &mut Map<String, Value>,
+    unchanged: &mut HashSet<String>,
     config: Option<&WorkspaceConfig>,
 ) -> Result<ReboundGraph, LockfileError> {
     let inherit = config.is_none_or(|c| c.resolution.workspace_root_peers);
@@ -79,29 +80,62 @@ pub(super) fn bind(
         );
     }
     // Resolve the root first so workspace members inherit its final providers.
-    let mut ids: BTreeSet<_> = importers
-        .as_object()
-        .expect("importer map")
-        .keys()
-        .cloned()
-        .collect();
-    for id in ids.take(".").into_iter().chain(ids) {
-        if docs
-            .iter()
-            .zip([&*retained, &*adopted])
-            .all(|(doc, edges)| {
-                edges[&id].as_object().expect("selected edges").is_empty()
-                    || (doc["importers"][&id] == importers[&id]
-                        && (!inherit || doc["importers"]["."] == importers["."]))
-            })
-        {
+    let mut root_unchanged = docs
+        .map(|doc| !inherit || doc.get("importers").and_then(|m| m.get(".")) == importers.get("."));
+    let root_was_unchanged = root_unchanged[0];
+    let mut order = vec![String::from(".")];
+    let mut idx = 0usize;
+    loop {
+        if idx == 1 {
+            // The root bindings are final now; only members affected by their
+            // own edits or by a root change can need rebinding.
+            root_unchanged = docs.map(|doc| {
+                !inherit || doc.get("importers").and_then(|m| m.get(".")) == importers.get(".")
+            });
+            let mut ids: BTreeSet<String> = if root_unchanged[0] {
+                retained.keys().chain(adopted.keys()).cloned().collect()
+            } else {
+                importers.keys()
+            };
+            ids.remove(".");
+            order.extend(ids);
+            if root_was_unchanged {
+                // Preserve the selection order: edited members first, then
+                // those whose inherited scope changed while binding the root.
+                order[1..].sort_by_key(|id| unchanged.contains(id));
+            }
+        }
+        let Some(id) = order.get(idx).cloned() else {
+            break;
+        };
+        idx += 1;
+        let is_unchanged = unchanged.contains(&id);
+        let retained_edges = if is_unchanged {
+            docs[0]["importers"].get(&id)
+        } else {
+            retained.get(&id)
+        };
+        let adopted_edges = adopted.get(&id);
+        let skip = [retained_edges, adopted_edges]
+            .into_iter()
+            .enumerate()
+            .all(|(i, edges)| {
+                let empty = edges.and_then(Value::as_object).is_none_or(Map::is_empty);
+                empty
+                    || (root_unchanged[i]
+                        && ((i == 0 && is_unchanged)
+                            || docs[i].get("importers").and_then(|m| m.get(&id))
+                                == importers.get(&id)))
+            });
+        if skip {
             continue;
         }
         let previous = docs.map(|d| providers(&d["importers"], &id, inherit));
         let mut roots = Vec::new();
-        for (side, source) in [&*retained, &*adopted].into_iter().enumerate() {
+        for (side, source) in [retained_edges, adopted_edges].into_iter().enumerate() {
+            let Some(source) = source else { continue };
             for group in schema::DEPENDENCY_GROUPS {
-                for (name, dep) in graph::section(&source[&id], group).into_iter().flatten() {
+                for (name, dep) in graph::section(source, group).into_iter().flatten() {
                     if let Some(reference) =
                         dep["version"].as_str().filter(|r| !r.starts_with("link:"))
                     {
@@ -116,7 +150,7 @@ pub(super) fn bind(
             }
         }
         for pass in 0..=roots.len() {
-            let declared = peer::importer_providers(importers, &id, inherit);
+            let declared = peer::importer_providers_from(|p| importers.get(p), &id, inherit);
             let scope = FinalScope {
                 config,
                 bindings: peer::canonical_providers(&declared),
@@ -151,9 +185,15 @@ pub(super) fn bind(
                     }
                 };
                 let reference = bound.as_ref().map_or(&pin.reference, |b| &b.reference);
-                let entry = &mut importers[&id][pin.group][&pin.name]["version"];
-                if entry.as_str() != Some(reference) {
-                    *entry = Value::from(reference.clone());
+                let current_version = importers
+                    .get(&id)
+                    .and_then(|rec| rec.get(pin.group))
+                    .and_then(|g| g.get(&pin.name))
+                    .and_then(|d| d.get("version"))
+                    .and_then(Value::as_str);
+                if current_version != Some(reference.as_str()) {
+                    let record = importers.get_mut(&id).expect("existing importer");
+                    record[pin.group][&pin.name]["version"] = Value::from(reference.clone());
                     settled = false;
                 }
                 if let Some(bound) = bound {
@@ -169,16 +209,33 @@ pub(super) fn bind(
                     rebound.peer_roots[1 - pin.side].extend(bound.peer_roots);
                     if let Some(records) = bound.witness {
                         // This root no longer takes a whole closure from either input.
-                        let source = if pin.side == 0 {
-                            &mut *retained
+                        if pin.side == 0 {
+                            if unchanged.remove(&id) {
+                                let mut old_edges = Map::new();
+                                let old_obj = docs[0]["importers"][&id]
+                                    .as_object()
+                                    .expect("unchanged importer exists");
+                                for group in schema::DEPENDENCY_GROUPS {
+                                    if let Some(deps) = old_obj.get(group)
+                                        && deps.as_object().is_some_and(|m| !m.is_empty())
+                                    {
+                                        old_edges.insert(group.into(), deps.clone());
+                                    }
+                                }
+                                retained.insert(id.clone(), Value::Object(old_edges));
+                            }
+                            retained[&id][pin.group]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove(&pin.name)
+                                .unwrap();
                         } else {
-                            &mut *adopted
-                        };
-                        source[&id][pin.group]
-                            .as_object_mut()
-                            .unwrap()
-                            .remove(&pin.name)
-                            .unwrap();
+                            adopted[&id][pin.group]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove(&pin.name)
+                                .unwrap();
+                        }
                         for (key, record) in records {
                             rebound.packages[pin.side].insert(pin::package_key(&key).to_owned());
                             rebound.record(key, pin.side, record);

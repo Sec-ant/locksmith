@@ -1,64 +1,46 @@
 /// Whether a plain scalar would be reinterpreted as a non-string type and so
-/// must be quoted. Mirrors `testImplicitResolving` over the default schema's
-/// implicit types: null, bool, int, float, timestamp, merge.
-pub(super) fn resolves_implicitly(string: &str) -> bool {
-    resolves_null(string)
-        || resolves_bool(string)
-        || resolves_int(string)
-        || resolves_float(string)
-        || resolves_timestamp(string)
-        || string == "<<"
-}
-
-fn resolves_null(string: &str) -> bool {
-    matches!(string, "~" | "null" | "Null" | "NULL")
-}
-
-fn resolves_bool(string: &str) -> bool {
+/// must be quoted (YAML default schema: null, bool, int, float, timestamp, merge).
+pub(in crate::yaml) fn resolves_implicitly(string: &str) -> bool {
     matches!(
         string,
-        "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
-    )
+        "~" | "null"
+            | "Null"
+            | "NULL"
+            | "true"
+            | "True"
+            | "TRUE"
+            | "false"
+            | "False"
+            | "FALSE"
+            | "<<"
+    ) || resolves_int(string)
+        || resolves_float(string)
+        || resolves_timestamp(string)
 }
 
-/// Port of `type/int.js`'s `resolveYamlInteger`.
 fn resolves_int(string: &str) -> bool {
-    let bytes = string.as_bytes();
-    if bytes.is_empty() {
+    let bytes = string.strip_prefix(['-', '+']).unwrap_or(string).as_bytes();
+    let Some(&first) = bytes.first() else {
         return false;
-    }
-    let mut index = 0;
-    if matches!(bytes[index], b'-' | b'+') {
-        index += 1;
-    }
-    if index >= bytes.len() {
-        return false;
-    }
-    if bytes[index] == b'0' {
-        if index + 1 == bytes.len() {
+    };
+    if first == b'0' {
+        if bytes.len() == 1 {
             return true;
         }
-        index += 1;
-        match bytes[index] {
-            b'b' => return digits_match(&bytes[index + 1..], |byte| matches!(byte, b'0' | b'1')),
-            b'x' => return digits_match(&bytes[index + 1..], |byte| byte.is_ascii_hexdigit()),
-            b'o' => return digits_match(&bytes[index + 1..], |byte| matches!(byte, b'0'..=b'7')),
-            _ => {}
-        }
+        return match bytes[1] {
+            b'b' | b'B' => digits_match(&bytes[2..], |b| matches!(b, b'0' | b'1')),
+            b'x' | b'X' => digits_match(&bytes[2..], |b| b.is_ascii_hexdigit()),
+            b'o' | b'O' => digits_match(&bytes[2..], |b| matches!(b, b'0'..=b'7')),
+            b'_' => false,
+            _ => digits_match(&bytes[1..], |b| b.is_ascii_digit()),
+        };
     }
-    if bytes[index] == b'_' {
-        return false;
-    }
-    digits_match(&bytes[index..], |byte| byte.is_ascii_digit())
+    first != b'_' && digits_match(bytes, |b| b.is_ascii_digit())
 }
 
-/// A run of `_`-separated digits accepted by `predicate`, with at least one
-/// digit and no trailing `_`. Mirrors the per-base loops in `resolveYamlInteger`.
 fn digits_match(bytes: &[u8], predicate: impl Fn(u8) -> bool) -> bool {
     let mut has_digits = false;
-    let mut last = 0u8;
     for &byte in bytes {
-        last = byte;
         if byte == b'_' {
             continue;
         }
@@ -67,204 +49,124 @@ fn digits_match(bytes: &[u8], predicate: impl Fn(u8) -> bool) -> bool {
         }
         has_digits = true;
     }
-    has_digits && last != b'_'
+    has_digits && bytes.last() != Some(&b'_')
 }
 
-/// Port of `type/float.js`'s `YAML_FLOAT_PATTERN` test (with the trailing-`_`
-/// guard).
 fn resolves_float(string: &str) -> bool {
     if string.ends_with('_') {
         return false;
     }
-    float_matches(string)
-}
-
-fn float_matches(string: &str) -> bool {
-    // [-+]?.inf and .nan special forms.
     let unsigned = string.strip_prefix(['-', '+']).unwrap_or(string);
-    if matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(string, ".nan" | ".NaN" | ".NAN") {
+    if matches!(
+        unsigned,
+        ".inf" | ".Inf" | ".INF" | ".nan" | ".NaN" | ".NAN"
+    ) {
         return true;
     }
-
-    // Form A: [0-9][0-9_]* (\.[0-9_]*)? ([eE][-+]?[0-9]+)?
-    // Form B: \.[0-9_]+ ([eE][-+]?[0-9]+)?
-    match unsigned.strip_prefix('.') {
-        Some(after_dot) => fraction_matches(after_dot),
-        None => integer_form_matches(unsigned),
-    }
-}
-
-/// Form B's body: a digit run with an optional exponent, no integer part.
-fn fraction_matches(after_dot: &str) -> bool {
-    let (mantissa, exponent) = split_exponent(after_dot);
-    !mantissa.is_empty()
-        && mantissa
+    let rest = if let Some(after_dot) = unsigned.strip_prefix('.') {
+        let len = after_dot
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'_')
-        && exponent_ok(exponent)
-}
-
-/// Form A's body: `[0-9][0-9_]* (\.[0-9_]*)? ([eE][-+]?[0-9]+)?`.
-fn integer_form_matches(body: &str) -> bool {
-    if !body.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        return false;
-    }
-    let int_len = body
-        .bytes()
-        .take_while(|byte| byte.is_ascii_digit() || *byte == b'_')
-        .count();
-    let mut cursor = &body[int_len..];
-    if let Some(rest) = cursor.strip_prefix('.') {
-        let frac_len = rest
-            .bytes()
-            .take_while(|byte| byte.is_ascii_digit() || *byte == b'_')
+            .take_while(|b| b.is_ascii_digit() || *b == b'_')
             .count();
-        cursor = &rest[frac_len..];
-    }
-    // ([eE][-+]?[0-9]+)? — and nothing left over.
-    exponent_consumes_all(cursor)
-}
-
-/// Split a float mantissa from its optional `[eE]...` exponent.
-fn split_exponent(string: &str) -> (&str, Option<&str>) {
-    match string.find(['e', 'E']) {
-        Some(index) => (&string[..index], Some(&string[index..])),
-        None => (string, None),
-    }
-}
-
-/// Whether an optional exponent tail (`""` or `[eE][-+]?[0-9]+`) is valid.
-fn exponent_ok(exponent: Option<&str>) -> bool {
-    match exponent {
-        None | Some("") => true,
-        Some(tail) => exponent_consumes_all(tail),
-    }
-}
-
-fn exponent_consumes_all(tail: &str) -> bool {
-    if tail.is_empty() {
-        return true;
-    }
-    let Some(rest) = tail.strip_prefix(['e', 'E']) else {
+        if len == 0 {
+            return false;
+        }
+        &after_dot[len..]
+    } else if unsigned.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let int_len = unsigned
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'_')
+            .count();
+        let after_int = &unsigned[int_len..];
+        if let Some(after_dot) = after_int.strip_prefix('.') {
+            let frac_len = after_dot
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'_')
+                .count();
+            &after_dot[frac_len..]
+        } else {
+            after_int
+        }
+    } else {
         return false;
     };
-    let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
-    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// Port of `type/timestamp.js`'s `resolveYamlTimestamp` (date and full forms).
-fn resolves_timestamp(string: &str) -> bool {
-    matches_date(string) || matches_timestamp(string)
-}
-
-fn matches_date(string: &str) -> bool {
-    let bytes = string.as_bytes();
-    bytes.len() == 10
-        && bytes[..4].iter().all(u8::is_ascii_digit)
-        && bytes[4] == b'-'
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[7] == b'-'
-        && bytes[8..10].iter().all(u8::is_ascii_digit)
-}
-
-fn matches_timestamp(string: &str) -> bool {
-    let mut scan = TimestampScan {
-        bytes: string.as_bytes(),
-        index: 0,
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(exp) = rest.strip_prefix(['e', 'E']) else {
+        return false;
     };
-    scan.date() && scan.time_separator() && scan.time() && scan.timezone()
+    let exp = exp.strip_prefix(['-', '+']).unwrap_or(exp);
+    !exp.is_empty() && exp.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A cursor over a candidate timestamp, matching js-yaml's timestamp regexp
-/// one field at a time.
-struct TimestampScan<'a> {
-    bytes: &'a [u8],
-    index: usize,
-}
-
-impl TimestampScan<'_> {
-    fn date(&mut self) -> bool {
-        self.digits(4, 4)
-            && self.byte(b'-')
-            && self.digits(1, 2)
-            && self.byte(b'-')
-            && self.digits(1, 2)
+fn resolves_timestamp(string: &str) -> bool {
+    let b = string.as_bytes();
+    if b.len() == 10
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return true;
     }
-
-    fn byte(&mut self, expected: u8) -> bool {
-        if self.bytes.get(self.index) != Some(&expected) {
-            return false;
+    let mut cur = b;
+    let eat = |s: &mut &[u8], expected: u8| -> bool {
+        if s.first() == Some(&expected) {
+            *s = &s[1..];
+            true
+        } else {
+            false
         }
-        self.index += 1;
-        true
+    };
+    let digits = |s: &mut &[u8], min: usize, max: usize| -> bool {
+        let n = s
+            .iter()
+            .take(max)
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        *s = &s[n..];
+        n >= min
+    };
+    let skip_ws = |s: &mut &[u8]| {
+        let n = s.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+        *s = &s[n..];
+    };
+    if !(digits(&mut cur, 4, 4)
+        && eat(&mut cur, b'-')
+        && digits(&mut cur, 1, 2)
+        && eat(&mut cur, b'-')
+        && digits(&mut cur, 1, 2))
+    {
+        return false;
     }
-
-    /// Consume between `min` and `max` digits, reporting whether at least
-    /// `min` were there.
-    fn digits(&mut self, min: usize, max: usize) -> bool {
-        let start = self.index;
-        while self.index < self.bytes.len()
-            && self.index - start < max
-            && self.bytes[self.index].is_ascii_digit()
-        {
-            self.index += 1;
-        }
-        self.index - start >= min
+    match cur.first() {
+        Some(b'T' | b't') => cur = &cur[1..],
+        Some(b' ' | b'\t') => skip_ws(&mut cur),
+        _ => return false,
     }
-
-    fn time_separator(&mut self) -> bool {
-        match self.bytes.get(self.index) {
-            Some(b'T' | b't') => {
-                self.index += 1;
-                true
-            }
-            Some(b' ' | b'\t') => {
-                self.skip_spaces();
-                true
-            }
-            _ => false,
-        }
+    if !(digits(&mut cur, 1, 2)
+        && eat(&mut cur, b':')
+        && digits(&mut cur, 2, 2)
+        && eat(&mut cur, b':')
+        && digits(&mut cur, 2, 2))
+    {
+        return false;
     }
-
-    fn skip_spaces(&mut self) {
-        while matches!(self.bytes.get(self.index), Some(b' ' | b'\t')) {
-            self.index += 1;
-        }
+    if eat(&mut cur, b'.') {
+        digits(&mut cur, 0, usize::MAX);
     }
-
-    fn time(&mut self) -> bool {
-        if !(self.digits(1, 2)
-            && self.byte(b':')
-            && self.digits(2, 2)
-            && self.byte(b':')
-            && self.digits(2, 2))
-        {
-            return false;
+    skip_ws(&mut cur);
+    match cur.first() {
+        None => true,
+        Some(b'Z') => cur.len() == 1,
+        Some(b'-' | b'+') => {
+            cur = &cur[1..];
+            digits(&mut cur, 1, 2)
+                && (!eat(&mut cur, b':') || digits(&mut cur, 2, 2))
+                && cur.is_empty()
         }
-        if self.byte(b'.') {
-            self.digits(0, usize::MAX);
-        }
-        true
-    }
-
-    fn timezone(&mut self) -> bool {
-        self.skip_spaces();
-        if self.index == self.bytes.len() {
-            return true;
-        }
-        match self.bytes.get(self.index) {
-            Some(b'Z') => self.index += 1,
-            Some(b'-' | b'+') => {
-                self.index += 1;
-                if !self.digits(1, 2) {
-                    return false;
-                }
-                if self.byte(b':') && !self.digits(2, 2) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        self.index == self.bytes.len()
+        _ => false,
     }
 }

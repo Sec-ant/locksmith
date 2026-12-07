@@ -19,33 +19,36 @@ pub fn output(args: &[&str]) -> Result<String> {
     checked(Command::new("git").args(args))
 }
 
+fn optional_output(args: &[&str]) -> Result<Option<Vec<u8>>> {
+    let output = Command::new("git").args(args).output()?;
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
+        Some(1) => Ok(None),
+        _ => Err(failure(&output).into()),
+    }
+}
+
 /// Repository hooks may read any tracked file. Compare their inputs from the
 /// repository root even when the lockfile belongs to a nested workspace.
 pub fn same_non_lock_files(left: &str, right: &str, lock_path: &str) -> Result<bool> {
     let exclude = format!(":(top,exclude,literal){lock_path}");
-    let diff = Command::new("git")
-        .args([
-            "diff-tree",
-            "-r",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-renames",
-            "--ignore-submodules=none",
-            left,
-            right,
-            "--",
-            ":(top)",
-            &exclude,
-        ])
-        .output()?;
-    match diff.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(failure(&diff).into()),
-    }
+    Ok(optional_output(&[
+        "diff-tree",
+        "-r",
+        "--quiet",
+        "--no-ext-diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        left,
+        right,
+        "--",
+        ":(top)",
+        &exclude,
+    ])?
+    .is_some())
 }
 
-pub fn revision_and_prefix(reference: &str) -> Result<(String, String)> {
+fn revision_and_prefix(reference: &str) -> Result<(String, String)> {
     let resolved = output(&[
         "rev-parse",
         "--show-prefix",
@@ -172,40 +175,27 @@ pub fn revisions(files: [&OsString; 3], path: &str) -> Result<DriverInputs> {
 }
 
 fn mainline_tips() -> Result<Vec<String>> {
-    let configured = Command::new("git")
-        .args(["config", "--null", "--get", "locksmith.mainline"])
-        .output()?;
-    match configured.status.code() {
-        Some(0) => {
-            let value = String::from_utf8(configured.stdout)?;
-            let reference = value.trim_end_matches('\0');
-            let tip = output(&[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ])
-            .map_err(|err| format!("invalid locksmith.mainline {reference:?}: {err}"))?;
-            return Ok(vec![tip.trim_end().to_owned()]);
-        }
-        Some(1) => (),
-        _ => return Err(failure(&configured).into()),
+    if let Some(stdout) = optional_output(&["config", "--null", "--get", "locksmith.mainline"])? {
+        let value = String::from_utf8(stdout)?;
+        let reference = value.trim_end_matches('\0');
+        let tip = output(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ])
+        .map_err(|err| format!("invalid locksmith.mainline {reference:?}: {err}"))?;
+        return Ok(vec![tip.trim_end().to_owned()]);
     }
-
-    let remote = Command::new("git")
-        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
-        .output()?;
-    let refs = match remote.status.code() {
-        Some(0) => {
-            let remote = String::from_utf8(remote.stdout)?.trim().to_owned();
-            let name = remote
-                .strip_prefix("refs/remotes/origin/")
-                .ok_or("invalid origin/HEAD")?;
-            vec![format!("refs/heads/{name}"), remote]
-        }
-        Some(1) => return Ok(Vec::new()),
-        _ => return Err(failure(&remote).into()),
+    let Some(stdout) = optional_output(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])?
+    else {
+        return Ok(Vec::new());
     };
+    let remote = String::from_utf8(stdout)?.trim().to_owned();
+    let name = remote
+        .strip_prefix("refs/remotes/origin/")
+        .ok_or("invalid origin/HEAD")?;
+    let refs = [format!("refs/heads/{name}"), remote];
     let tips = checked(
         Command::new("git")
             .args(["for-each-ref", "--format=%(refname) %(objectname)"])
@@ -225,16 +215,10 @@ pub fn preferred_target(inputs: &DriverInputs) -> Result<locksmith::MergeTarget>
     let [_, ours, theirs] = &inputs.revisions;
     let on_main = |commit: &str| -> Result<bool> {
         for tip in &tips {
-            if commit == tip.as_str() {
+            if commit == tip.as_str()
+                || optional_output(&["merge-base", "--is-ancestor", commit, tip])?.is_some()
+            {
                 return Ok(true);
-            }
-            let result = Command::new("git")
-                .args(["merge-base", "--is-ancestor", commit, tip])
-                .output()?;
-            match result.status.code() {
-                Some(0) => return Ok(true),
-                Some(1) => (),
-                _ => return Err(failure(&result).into()),
             }
         }
         Ok(false)
@@ -272,20 +256,16 @@ pub fn merged_tree(inputs: &DriverInputs) -> Result<(String, BTreeSet<Vec<u8>>)>
     let mut command = Command::new("git");
     // The preview must neither call us recursively nor execute other external
     // drivers twice. Their overlapping inputs remain conflicts in the preview.
-    let drivers = Command::new("git")
-        .args([
-            "config",
-            "-z",
-            "--name-only",
-            "--get-regexp",
-            r"^merge\..*\.driver$",
-        ])
-        .output()?;
-    if !matches!(drivers.status.code(), Some(0 | 1)) {
-        return Err(failure(&drivers).into());
-    }
-    for key in std::str::from_utf8(&drivers.stdout)?.split_terminator('\0') {
-        command.arg("-c").arg(format!("{key}=false"));
+    if let Some(drivers) = optional_output(&[
+        "config",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        r"^merge\..*\.driver$",
+    ])? {
+        for key in std::str::from_utf8(&drivers)?.split_terminator('\0') {
+            command.arg("-c").arg(format!("{key}=false"));
+        }
     }
     let output = command
         .args([
@@ -371,38 +351,62 @@ fn lazy_fetch_disabled() -> Result<bool> {
 }
 
 /// Fetch missing selected blobs together on a blobless clone, including link targets.
-pub fn prefetch_manifests<'a>(objects: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
+pub(crate) fn prefetch_manifests<'a>(
+    objects: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<()> {
     if objects.len() == 0 || lazy_fetch_disabled()? {
         return Ok(());
     }
-    let remotes = Command::new("git")
-        .args([
+    let Some(config) = optional_output(&[
+        "config",
+        "--null",
+        "--get-regexp",
+        r"^(remote\..*\.promisor|extensions\.partialclone)$",
+    ])?
+    else {
+        return Ok(());
+    };
+    let config = std::str::from_utf8(&config)?;
+    let mut names = BTreeSet::new();
+    // Delegate boolean parsing (including implicit values) to Git.
+    let remotes = if config
+        .split_terminator('\0')
+        .any(|record| record.starts_with("remote."))
+    {
+        optional_output(&[
             "config",
             "--null",
             "--type=bool",
             "--get-regexp",
             r"^remote\..*\.promisor$",
-        ])
-        .output()?;
-    if remotes.status.code() == Some(1) {
-        return Ok(());
-    }
-    if !remotes.status.success() {
-        return Err(failure(&remotes).into());
-    }
-    let mut names = std::str::from_utf8(&remotes.stdout)?
-        .split_terminator('\0')
-        .filter_map(|record| {
-            record
-                .strip_suffix(".promisor\ntrue")?
-                .strip_prefix("remote.")
-        });
-    let Some(remote) = names.next() else {
-        return Ok(());
+        ])?
+    } else {
+        None
     };
-    if names.next().is_some() {
+    if let Some(remotes) = remotes.as_deref() {
+        names.extend(
+            std::str::from_utf8(remotes)?
+                .split_terminator('\0')
+                .filter_map(|record| {
+                    record
+                        .strip_suffix(".promisor\ntrue")?
+                        .strip_prefix("remote.")
+                }),
+        );
+    }
+    // Older partial clones identify their promisor remote with the repository
+    // extension rather than remote.<name>.promisor.
+    if let Some(name) = config
+        .split_terminator('\0')
+        .filter_map(|record| record.strip_prefix("extensions.partialclone\n"))
+        .next_back()
+    {
+        names.insert(name);
+    }
+    if names.len() != 1 {
         return Ok(());
     }
+    let remote = names.into_iter().next().expect("one promisor remote");
 
     let mut missing: BTreeSet<_> = objects.collect();
     let query = missing.iter().copied().collect::<Vec<_>>().join("\n");
@@ -472,16 +476,15 @@ fn command_with_input(mut command: Command, input: &[u8]) -> Result<Output> {
     })
 }
 
-/// Reuse the content stream and start a metadata stream only for size-limited reads.
+/// Reuse a buffered cat-file stream for both blob metadata and contents.
 pub struct Blobs {
     pub conflicts: BTreeSet<Vec<u8>>,
     config_files: &'static [&'static str],
     hook_files: &'static [&'static str],
     directories: BTreeMap<String, BTreeMap<Vec<u8>, TreeEntry>>,
     config_entries: BTreeMap<String, BTreeMap<Vec<u8>, TreeEntry>>,
-    contents: Batch,
-    check_command: Command,
-    check: Option<Batch>,
+    batch_command: Command,
+    batch: Option<Batch>,
 }
 
 impl Blobs {
@@ -492,27 +495,49 @@ impl Blobs {
         Self::spawn(|| Command::new("git"), config_files, hook_files)
     }
 
+    pub fn open_revision(
+        reference: &str,
+        config_files: &'static [&'static str],
+        hook_files: &'static [&'static str],
+    ) -> Result<(String, String, Self)> {
+        let (commit, prefix) = revision_and_prefix(reference)?;
+        Ok((commit, prefix, Self::open(config_files, hook_files)?))
+    }
+
     fn spawn(
         command: impl Fn() -> Command,
         config_files: &'static [&'static str],
         hook_files: &'static [&'static str],
     ) -> Result<Self> {
+        let mut batch_command = command();
+        batch_command.args(["cat-file", "--batch-command", "--buffer"]);
         Ok(Self {
             conflicts: BTreeSet::new(),
             config_files,
             hook_files,
             directories: BTreeMap::new(),
             config_entries: BTreeMap::new(),
-            contents: Batch::open(command().args(["cat-file", "--batch"]))?,
-            check_command: {
-                let mut check = command();
-                check.args(["cat-file", "--batch-check"]);
-                check
-            },
-            check: None,
+            batch_command,
+            batch: None,
         })
     }
 
+    fn batch(&mut self) -> Result<&mut Batch> {
+        if self.batch.is_none() {
+            self.batch = Some(Batch::open(&mut self.batch_command)?);
+        }
+        Ok(self.batch.as_mut().expect("initialized batch"))
+    }
+
+    pub(crate) fn parents(&mut self, commit: &str) -> Result<Vec<String>> {
+        Ok(output(&["rev-list", "--parents", "-1", commit])?
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect())
+    }
+
+    #[cfg(test)]
     pub fn read_object(&mut self, object: &str) -> Result<Option<String>> {
         self.read_object_limit(object, usize::MAX)
     }
@@ -523,16 +548,39 @@ impl Blobs {
             .transpose()
     }
 
+    /// Uncompressed sizes of the actual blobs, including replacement objects.
+    pub(crate) fn blob_sizes_batch(&mut self, oids: &[String]) -> Result<Vec<Option<usize>>> {
+        self.batch()?
+            .headers(oids)?
+            .into_iter()
+            .zip(oids)
+            .map(|(header, id)| match header {
+                Some((_, true, length)) => Ok(Some(length)),
+                Some((_, false, _)) => Err(format!("expected a Git blob at {id}").into()),
+                None => Ok(None),
+            })
+            .collect()
+    }
+
+    /// Buffer many content requests to avoid a pipe round trip for every blob.
+    pub fn read_objects_batch(&mut self, oids: &[String]) -> Result<Vec<Option<String>>> {
+        self.batch()?
+            .read_blobs(oids, usize::MAX)?
+            .into_iter()
+            .zip(oids)
+            .map(|(opt, id)| {
+                opt.map(|bytes| String::from_utf8(bytes).map_err(|e| format!("{id}: {e}").into()))
+                    .transpose()
+            })
+            .collect()
+    }
+
     fn bytes(&mut self, object: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let checked;
         let object = if limit == usize::MAX {
             object
         } else {
-            let check = match &mut self.check {
-                Some(check) => check,
-                None => self.check.insert(Batch::open(&mut self.check_command)?),
-            };
-            let Some((id, blob, length)) = check.header(object)? else {
+            let Some((id, blob, length)) = self.batch()?.header(object)? else {
                 return Ok(None);
             };
             if !blob {
@@ -544,64 +592,9 @@ impl Blobs {
             checked = id;
             checked.as_str()
         };
-        self.contents.read_blob(object, limit)
+        self.batch()?.read_blob(object, limit)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blobs_stays_synchronized_after_non_blob_object() {
-        let dir = tempfile::tempdir().unwrap();
-        let git = || {
-            let mut command = Command::new("git");
-            command
-                .current_dir(dir.path())
-                .env_clear()
-                .env("PATH", env::var_os("PATH").unwrap())
-                .env("HOME", dir.path())
-                .env("XDG_CONFIG_HOME", dir.path())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_ATTR_NOSYSTEM", "1");
-            command
-        };
-        checked(git().args(["init", "-q"])).unwrap();
-        let contents = "known blob contents\n";
-        std::fs::write(dir.path().join("fixture.txt"), contents).unwrap();
-        checked(git().args(["add", "fixture.txt"])).unwrap();
-        checked(git().args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "-qm",
-            "fixture",
-        ]))
-        .unwrap();
-
-        let head = checked(git().args(["rev-parse", "HEAD"])).unwrap();
-        let tree = checked(git().args(["rev-parse", "HEAD^{tree}"])).unwrap();
-        let mut blobs = Blobs::spawn(git, &[], &[]).unwrap();
-        assert!(
-            blobs
-                .read_object_limit(&format!("{}:fixture.txt", head.trim()), contents.len() - 1)
-                .unwrap_err()
-                .to_string()
-                .contains("exceeds")
-        );
-        for object in [head.trim(), tree.trim()] {
-            let error = blobs.read_object(object).unwrap_err().to_string();
-            assert!(error.contains("expected a Git blob"));
-        }
-        assert_eq!(
-            blobs
-                .read_object(&format!("{}:fixture.txt", head.trim()))
-                .unwrap()
-                .as_deref(),
-            Some(contents)
-        );
-    }
-}
+mod tests;

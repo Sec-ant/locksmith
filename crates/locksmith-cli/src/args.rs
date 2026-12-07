@@ -288,6 +288,29 @@ pub struct RepairArgs {
 }
 
 #[derive(Args, Clone, Debug)]
+pub struct ReportFormatArgs {
+    /// Output format (default: text)
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORMAT",
+        conflicts_with = "json",
+        help_heading = "Output options"
+    )]
+    pub format: Option<ReportFormat>,
+
+    /// Shorthand for --format json
+    #[arg(long, conflicts_with = "format", help_heading = "Output options")]
+    pub json: bool,
+}
+
+impl ReportFormatArgs {
+    pub fn is_json(&self) -> bool {
+        self.json || self.format == Some(ReportFormat::Json)
+    }
+}
+
+#[derive(Args, Clone, Debug)]
 pub struct ValidateArgs {
     /// Lockfile to validate
     #[arg(value_name = "FILE", default_value = "pnpm-lock.yaml")]
@@ -309,24 +332,13 @@ pub struct ValidateArgs {
     #[arg(long, value_name = "VERSION")]
     pub pnpm_version: Option<node_semver::Version>,
 
-    /// Output format (default: text)
-    #[arg(
-        long,
-        value_enum,
-        value_name = "FORMAT",
-        conflicts_with = "json",
-        help_heading = "Output options"
-    )]
-    pub format: Option<ReportFormat>,
-
-    /// Shorthand for --format json
-    #[arg(long, conflicts_with = "format", help_heading = "Output options")]
-    pub json: bool,
+    #[command(flatten)]
+    pub output: ReportFormatArgs,
 }
 
 impl ValidateArgs {
     pub fn is_json(&self) -> bool {
-        self.json || self.format == Some(ReportFormat::Json)
+        self.output.is_json()
     }
 }
 
@@ -340,24 +352,13 @@ pub struct InspectArgs {
     #[arg(long, value_name = "VERSION")]
     pub pnpm_version: Option<node_semver::Version>,
 
-    /// Output format (default: text)
-    #[arg(
-        long,
-        value_enum,
-        value_name = "FORMAT",
-        conflicts_with = "json",
-        help_heading = "Output options"
-    )]
-    pub format: Option<ReportFormat>,
-
-    /// Shorthand for --format json
-    #[arg(long, conflicts_with = "format", help_heading = "Output options")]
-    pub json: bool,
+    #[command(flatten)]
+    pub output: ReportFormatArgs,
 }
 
 impl InspectArgs {
     pub fn is_json(&self) -> bool {
-        self.json || self.format == Some(ReportFormat::Json)
+        self.output.is_json()
     }
 }
 

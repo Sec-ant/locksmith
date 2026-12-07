@@ -1,6 +1,172 @@
 use super::*;
 
 #[test]
+fn workspace_leaf_discovery_requires_exact_manifest_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", "{}");
+    write_input(root, "pnpm-workspace.yaml", "packages: ['apps/*']");
+    write_input(root, "apps/upper/PACKAGE.JSON", "{}");
+    write_input(root, "apps/lower/package.json", "{}");
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters: {.: {}, apps/lower: {}}\n",
+    );
+    check_workspace(root, 0, "manifest discovery uses exact names");
+}
+
+#[test]
+fn convergence_ignores_obsolete_nonmanifest_paths_under_replaced_directories() {
+    let repo = Repo::new();
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/**']\npmOnFail: ignore\n",
+    );
+    repo.write("apps/nonmember/notes.txt", "not a workspace member");
+    repo.commit("track an unrelated file under a recursive glob");
+    let path = repo.0.path().join("apps/nonmember");
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, "now an ordinary file").unwrap();
+    assert!(
+        repo.git(&["ls-files", "--cached", "--", "apps/nonmember"])
+            .lines()
+            .any(|p| p == "apps/nonmember/notes.txt")
+    );
+    let expected = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    let check = || {
+        let out = repo.cmd(CLI, &["converge", "HEAD"]);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(graph(&out.stdout), expected);
+    };
+    check();
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("nonmember", &path).unwrap();
+        check();
+    }
+}
+
+#[test]
+fn committed_manifests_larger_than_a_batch_budget_are_still_parsed() {
+    let repo = Repo::new();
+    let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    for (index, mib) in [9, 9, 17].into_iter().enumerate() {
+        let importer = format!("apps/large-{index}");
+        let mut manifest = format!(r#"{{"name":"large-{index}"}}"#);
+        manifest.extend(std::iter::repeat_n(' ', mib * 1024 * 1024));
+        repo.write(&format!("{importer}/package.json"), &manifest);
+        lock["importers"][importer] = json!({});
+    }
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("large manifests");
+    repo.git(&["gc", "--quiet"]);
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout), lock);
+}
+
+#[test]
+fn committed_workspace_rejects_a_manifest_replaced_by_a_non_blob() {
+    let repo = Repo::new();
+    let blob = repo.git(&["rev-parse", "HEAD:apps/web/package.json"]);
+    let tree = repo.git(&["rev-parse", "HEAD:apps/web"]);
+    repo.git(&["replace", "-f", blob.trim(), tree.trim()]);
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty(),
+        "{}",
+        report(&out)
+    );
+    assert!(
+        report(&out).contains("expected a Git blob"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
+fn workspace_subtree_exclusions_preserve_explicit_hidden_members() {
+    let repo = Repo::new();
+    // pnpm 10.34.9 includes the literal hidden directory even though the
+    // recursive exclusion matches the other descendants.
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/**', 'apps/ignored/.hidden', '!apps/ignored/**']\npmOnFail: ignore\n",
+    );
+    repo.write("apps/ignored/visible/package.json", "not a manifest");
+    repo.write("apps/ignored/.hidden/package.json", r#"{"name":"hidden"}"#);
+    let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    lock["importers"]["apps/ignored/.hidden"] = json!({});
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("explicit hidden member");
+
+    for args in [
+        ["validate", "--workspace"],
+        ["repair", "HEAD"],
+        ["converge", "HEAD"],
+    ] {
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{args:?}: {}", report(&out));
+        if args[0] != "validate" {
+            assert_eq!(graph(&out.stdout)["importers"], lock["importers"]);
+        }
+    }
+}
+
+#[test]
+fn convergence_reports_untracked_hidden_manifests_inside_excluded_subtrees() {
+    let repo = Repo::new();
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/**', 'apps/ignored/.hidden', '!apps/ignored/**']\npmOnFail: ignore\n",
+    );
+    repo.commit("workspace with recursive exclusion");
+    repo.write("apps/ignored/.hidden/package.json", "not a manifest");
+
+    let out = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(!out.status.success(), "{}", report(&out));
+    assert!(
+        report(&out).contains("apps/ignored/.hidden/package.json"),
+        "{}",
+        report(&out)
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_subtree_exclusions_do_not_open_unrelated_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "package.json", r#"{"packageManager":"pnpm@10.34.9"}"#);
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: ['apps/**', 'apps/ignored/.hidden', '!apps/ignored/**']",
+    );
+    write_input(root, "apps/ignored/.hidden/package.json", "{}");
+    write_input(root, "apps/ignored/visible/package.json", "excluded");
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters: {.: {}, apps/ignored/.hidden: {}}\n",
+    );
+    let excluded = root.join("apps/ignored/visible");
+    let original = fs::metadata(&excluded).unwrap().permissions();
+    fs::set_permissions(&excluded, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = Command::new(CLI)
+        .current_dir(root)
+        .args(["validate", "--workspace"])
+        .output();
+    fs::set_permissions(&excluded, original).unwrap();
+    let out = result.unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+}
+
+#[test]
 fn workspace_globs_can_contain_a_slash_in_a_character_class() {
     let repo = Repo::new();
     repo.write("pnpm-workspace.yaml", "packages: ['apps/[v/w]eb']\n");
@@ -265,6 +431,12 @@ fn validate_discovers_only_the_members_selected_by_the_pnpm_version_and_globs() 
         ("10.4.1", "{}", vec!["internal"], 0),
         ("10.4.1", "linkWorkspacePackages: true", vec![], 2),
         ("10.5.0", "{}", vec![], 0),
+        (
+            "10.34.9",
+            "packages: ['internal', '../shared/**', '!../shared/**']",
+            vec!["internal"],
+            0,
+        ),
         ("12.18.0", "linkWorkspacePackages: true", vec![], 0),
         ("12.18.0", "packages: ['**']", vec!["internal"], 0),
         ("12.18.0", "packages: ['../shared']", vec!["../shared"], 0),

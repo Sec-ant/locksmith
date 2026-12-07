@@ -2,7 +2,7 @@
 use super::{
     document::{
         FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges,
-        has_document_prefix, is_document_end,
+        has_document_prefix, is_document_end, normalize_text,
     },
     format as yaml,
 };
@@ -26,25 +26,67 @@ pub(crate) struct Source {
 }
 
 #[derive(Debug, Default)]
-struct Layout {
-    text: Arc<String>,
-    range: Range<usize>,
-    prefix: Range<usize>,
-    suffix: Range<usize>,
-    fields: BTreeMap<String, Range<usize>>,
-    entries: BTreeMap<String, Vec<(EntryKey, Range<usize>)>>,
-    rewritten_sections: Vec<String>,
-    original_spelling: BTreeMap<String, BTreeMap<String, Range<usize>>>,
+pub(super) struct Layout {
+    pub(super) text: Arc<String>,
+    pub(super) range: Range<usize>,
+    pub(super) prefix: Range<usize>,
+    pub(super) suffix: Range<usize>,
+    pub(super) fields: BTreeMap<String, Range<usize>>,
+    pub(super) entries: BTreeMap<String, Vec<(EntryKey, Range<usize>)>>,
+    pub(super) rewritten_sections: Vec<String>,
+    pub(super) original_spelling: BTreeMap<String, BTreeMap<String, Range<usize>>>,
+}
+
+impl Layout {
+    pub(super) fn push_section_entries<'a>(
+        &mut self,
+        section: String,
+        items: impl Iterator<Item = (&'a str, Range<usize>, Range<usize>)>,
+    ) {
+        let (minimum, maximum) = items.size_hint();
+        let mut blocks = Vec::with_capacity(maximum.unwrap_or(minimum));
+        let mut rewritten = false;
+        let check_spelling = matches!(section.as_str(), "packages" | "snapshots");
+        let is_packages = section == "packages";
+        for (entry, block, header) in items {
+            // Other YAML writers can expand pnpm's inline resolution or use
+            // double quotes for scoped package IDs. Re-render these records
+            // when composing a lock so a subsequent pnpm write is stable.
+            if check_spelling {
+                let raw = &self.text[block.clone()];
+                if raw.starts_with("  \"@")
+                    || raw.contains("\n      \"@")
+                    || (is_packages && raw.contains("\n    resolution:\n      integrity:"))
+                {
+                    self.original_spelling
+                        .entry(section.clone())
+                        .or_default()
+                        .insert(entry.to_owned(), block);
+                    rewritten = true;
+                    continue;
+                }
+            }
+            let name = EntryKey::from_source(entry, &self.text, header);
+            blocks.push((name, block));
+        }
+        if !blocks.iter().map(|(k, _)| k.text(&self.text)).is_sorted() {
+            blocks.sort_unstable_by(|a, b| a.0.text(&self.text).cmp(b.0.text(&self.text)));
+        }
+        if rewritten {
+            self.rewritten_sections.push(section.clone());
+        }
+        self.entries.insert(section, blocks);
+    }
 }
 
 #[derive(Debug)]
-enum EntryKey {
+pub(super) enum EntryKey {
     Source(Range<usize>),
     Decoded(Box<str>),
 }
 
 impl EntryKey {
-    fn from_source(key: &str, text: &str, header: Range<usize>) -> Self {
+    pub(super) fn from_source(key: &str, text: &str, header: Range<usize>) -> Self {
         let spelling = &text[header.clone()];
         for quote in ["", "'", "\""] {
             if spelling
@@ -59,7 +101,7 @@ impl EntryKey {
         }
         Self::Decoded(key.into())
     }
-    fn text<'a>(&'a self, source: &'a str) -> &'a str {
+    pub(super) fn text<'a>(&'a self, source: &'a str) -> &'a str {
         match self {
             Self::Source(range) => &source[range.clone()],
             Self::Decoded(key) => key,
@@ -122,32 +164,38 @@ impl<'de> Deserialize<'de> for Entries {
 impl Source {
     pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
-        let normalized = if text.contains("\r\n") || text.starts_with('\u{feff}') {
-            Arc::new(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
-        } else {
-            Arc::clone(&text)
+        let normalized = match normalize_text(&text) {
+            std::borrow::Cow::Borrowed(_) => Arc::clone(&text),
+            std::borrow::Cow::Owned(s) => Arc::new(s),
         };
         let mut documents = BTreeMap::new();
         let mut layouts = BTreeMap::new();
         for range in document_ranges(&normalized) {
-            let part = &normalized[range.clone()];
-            let opts = document_options(part)?;
-            let mut parsed: ParsedMap = serde_saphyr::from_str_with_options(part, opts)?;
-            let kind = document_kind(&mut parsed.value, &documents)?;
-            crate::model::schema::check_document_declarations(kind, &parsed.value)?;
-            let explicit = has_document_prefix(part);
-            let layout = if explicit {
-                // The prefix and the mapping are only safe to reuse as a complete document.
-                Layout {
-                    text: Arc::clone(&normalized),
-                    range,
-                    ..Layout::default()
-                }
+            let (mut value, layout) = if let Some((value, layout)) =
+                super::fast::parse_document(&normalized, range.clone())
+            {
+                (value, layout)
             } else {
-                layout(Arc::clone(&normalized), range, &parsed)
+                let part = &normalized[range.clone()];
+                let opts = document_options(part)?;
+                let parsed: ParsedMap = serde_saphyr::from_str_with_options(part, opts)?;
+                let explicit = has_document_prefix(part);
+                let layout = if explicit {
+                    // The prefix and the mapping are only safe to reuse as a complete document.
+                    Layout {
+                        text: Arc::clone(&normalized),
+                        range,
+                        ..Layout::default()
+                    }
+                } else {
+                    layout(Arc::clone(&normalized), range, &parsed)
+                };
+                (parsed.value, layout)
             };
+            let kind = document_kind(&mut value, &documents)?;
+            crate::model::schema::check_document_declarations(kind, &value)?;
             layouts.insert(kind, layout);
-            documents.insert(kind, Arc::new(Value::Object(parsed.value)));
+            documents.insert(kind, Arc::new(Value::Object(value)));
         }
         if documents.is_empty() {
             return Err(LockfileError::InvalidDocument("empty lockfile".into()));
@@ -212,43 +260,21 @@ fn layout(text: Arc<String>, range: Range<usize>, parsed: &ParsedMap) -> Layout 
         if let Some(entries) = parsed.sections.get(key)
             && standalone(entries, 2)
         {
-            let mut blocks = Vec::with_capacity(entries.len());
             let keys = parsed.value[key]
                 .as_object()
                 .expect("parsed section")
                 .keys();
-            for (index, (entry, &line)) in keys.zip(entries).enumerate() {
-                let end = entries.get(index + 1).map_or(end, |next| next - 1);
-                if line > *start {
-                    let block = offsets[line - 1]..offsets[end];
-                    // Other YAML writers can expand pnpm's inline resolution or use
-                    // double quotes for scoped package IDs. Re-render these records
-                    // when composing a lock so a subsequent pnpm write is stable.
-                    let raw = &text[block.clone()];
-                    if matches!(key.as_str(), "packages" | "snapshots")
-                        && (raw.starts_with("  \"@")
-                            || raw.contains("\n      \"@")
-                            || (key == "packages"
-                                && raw.contains("\n    resolution:\n      integrity:")))
-                    {
-                        result
-                            .original_spelling
-                            .entry(key.clone())
-                            .or_default()
-                            .insert(entry.clone(), block);
-                        continue;
-                    }
-                    let name = EntryKey::from_source(entry, &text, block.start + 2..offsets[line]);
-                    blocks.push((name, block));
-                }
-            }
-            if !blocks.iter().map(|(key, _)| key.text(&text)).is_sorted() {
-                blocks.sort_unstable_by(|a, b| a.0.text(&text).cmp(b.0.text(&text)));
-            }
-            if blocks.len() < entries.len() {
-                result.rewritten_sections.push(key.clone());
-            }
-            result.entries.insert(key.clone(), blocks);
+            let items = keys
+                .zip(entries)
+                .enumerate()
+                .filter(|&(_, (_, &line))| line > *start)
+                .map(|(index, (entry, &line))| {
+                    let entry_end = entries.get(index + 1).map_or(end, |next| next - 1);
+                    let block = offsets[line - 1]..offsets[entry_end];
+                    let header = block.start + 2..offsets[line];
+                    (entry.as_str(), block, header)
+                });
+            result.push_section_entries(key.clone(), items);
         }
     }
     result

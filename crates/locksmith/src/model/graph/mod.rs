@@ -94,7 +94,10 @@ pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
 
 /// Compare snapshot records, ignoring optionality derived from the paths that reach them.
 pub fn same_snapshot(a: &Value, b: &Value) -> bool {
-    a == b || differs_only_in(a, b, "optional")
+    a == b
+        || (a.get("optional").is_none_or(Value::is_boolean)
+            && b.get("optional").is_none_or(Value::is_boolean)
+            && differs_only_in(a, b, "optional"))
 }
 
 fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
@@ -105,10 +108,35 @@ fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
         })
 }
 
+pub(crate) const SNAPSHOT_GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
+
 pub(crate) fn dependency<'a>(body: &'a Value, name: &str) -> Option<(&'static str, &'a str)> {
-    ["dependencies", "optionalDependencies"]
+    SNAPSHOT_GROUPS
         .into_iter()
         .find_map(|group| Some((group, body[group].get(name)?.as_str()?)))
+}
+
+pub(crate) fn dep_edges(body: &Value) -> impl Iterator<Item = (&'static str, &String, &Value)> {
+    SNAPSHOT_GROUPS.into_iter().flat_map(move |group| {
+        section(body, group)
+            .into_iter()
+            .flatten()
+            .map(move |(name, value)| (group, name, value))
+    })
+}
+
+/// Remove `key` from `record[section]`, removing `section` itself if it becomes empty.
+pub(crate) fn remove_from_section(record: &mut Value, section: &str, key: &str) -> bool {
+    let Some(map) = record.get_mut(section).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let removed = map.remove(key).is_some();
+    if map.is_empty()
+        && let Some(obj) = record.as_object_mut()
+    {
+        obj.remove(section);
+    }
+    removed
 }
 
 pub(crate) fn transitive(body: &Value) -> impl Iterator<Item = &str> {
@@ -127,26 +155,33 @@ pub(crate) fn keys(document: &Value, key: &str) -> BTreeSet<String> {
         .collect()
 }
 
-pub(crate) fn references<'a>(
+pub(crate) fn for_each_reference<'a>(
     value: &'a Value,
     kind: DocumentKind,
     section: &str,
     key: &str,
     include_dev: bool,
     issues: &mut Vec<ValidationIssue>,
-) -> Vec<(&'static str, &'a str, &'a str)> {
-    let mut result = Vec::new();
+    mut visit: impl FnMut(&'static str, &'a str, &'a str, &mut Vec<ValidationIssue>),
+) {
     if !value.is_object() {
         issues.push(issue(kind, &[section, key], "expected a mapping"));
-        return result;
+        return;
     }
-    for group in DEPENDENCIES {
-        if (!include_dev && group == "devDependencies")
-            || (section == "snapshots"
-                && !["dependencies", "optionalDependencies"].contains(&group))
-        {
-            continue;
-        }
+    let groups: &[&'static str] = if section == "snapshots" {
+        &["dependencies", "optionalDependencies"]
+    } else if include_dev {
+        &DEPENDENCIES
+    } else {
+        &[
+            "dependencies",
+            "optionalDependencies",
+            "configDependencies",
+            "packageManagerDependencies",
+        ]
+    };
+    let is_importer = section == "importers";
+    for &group in groups {
         let Some(dependencies) = value.get(group) else {
             continue;
         };
@@ -159,7 +194,7 @@ pub(crate) fn references<'a>(
             continue;
         };
         for (name, dependency) in dependencies {
-            let reference = if section == "importers" {
+            let reference = if is_importer {
                 if dependency
                     .get("specifier")
                     .and_then(Value::as_str)
@@ -177,7 +212,7 @@ pub(crate) fn references<'a>(
             };
             match reference {
                 Some(reference) if !reference.is_empty() => {
-                    result.push((group, name.as_str(), reference))
+                    visit(group, name.as_str(), reference, issues)
                 }
                 _ => issues.push(issue(
                     kind,
@@ -187,6 +222,26 @@ pub(crate) fn references<'a>(
             }
         }
     }
+}
+
+pub(crate) fn references<'a>(
+    value: &'a Value,
+    kind: DocumentKind,
+    section: &str,
+    key: &str,
+    include_dev: bool,
+    issues: &mut Vec<ValidationIssue>,
+) -> Vec<(&'static str, &'a str, &'a str)> {
+    let mut result = Vec::new();
+    for_each_reference(
+        value,
+        kind,
+        section,
+        key,
+        include_dev,
+        issues,
+        |group, name, reference, _| result.push((group, name, reference)),
+    );
     result
 }
 
@@ -223,6 +278,21 @@ impl<'a> LinkedProjects<'a> {
                 .filter(|_| record["linkDirectory"] != false)
                 .map(|directory| linked_importer(id, directory))
         };
+        let owners = self.owners.get_or_init(|| {
+            let mut owners = std::collections::HashMap::new();
+            for (id, record) in importers {
+                if let Some(directory) = publish_directory(id, record) {
+                    owners
+                        .entry(directory)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some(id.as_str()));
+                }
+            }
+            owners
+        });
+        if owners.is_empty() {
+            return target;
+        }
         // An enclosing project owns its publish directory even when another
         // project publishes to the same path from elsewhere.
         let mut ancestor = target.as_str();
@@ -237,18 +307,6 @@ impl<'a> LinkedProjects<'a> {
                 return ancestor.to_owned();
             }
         }
-        let owners = self.owners.get_or_init(|| {
-            let mut owners = std::collections::HashMap::new();
-            for (id, record) in importers {
-                if let Some(directory) = publish_directory(id, record) {
-                    owners
-                        .entry(directory)
-                        .and_modify(|owner| *owner = None)
-                        .or_insert(Some(id.as_str()));
-                }
-            }
-            owners
-        });
         owners
             .get(&target)
             .copied()
@@ -271,26 +329,150 @@ pub(crate) fn closure(
     )
 }
 
+/// Zero-allocation traversal from caller-selected importer edges, returning
+/// borrowed `(snapshots, packages)` keys from `document`.
+pub(crate) fn closure_refs_from_edges<'a>(
+    document: &'a Value,
+    importers: &Value,
+    inherited: Option<(&'a Map<String, Value>, &HashSet<String>)>,
+    snapshots: &BTreeSet<String>,
+) -> Result<(HashSet<&'a str>, HashSet<&'a str>), LockfileError> {
+    let mut issues = Vec::new();
+    let patches = patch::index(document);
+    let mut traversal = Traversal {
+        snapshots: section(document, "snapshots"),
+        ..Traversal::default()
+    };
+    for key in snapshots {
+        traversal.push(
+            "",
+            key,
+            DocumentKind::Project,
+            "snapshots",
+            key,
+            &mut issues,
+        );
+    }
+    let map = importers.as_object().expect("importer mapping");
+    let mut visit_importer = |id: &str, record: &Value| {
+        for_each_reference(
+            record,
+            DocumentKind::Project,
+            "importers",
+            id,
+            true,
+            &mut issues,
+            |_, name, reference, issues| {
+                if !reference.starts_with("link:") {
+                    traversal.push(
+                        name,
+                        reference,
+                        DocumentKind::Project,
+                        "importers",
+                        id,
+                        issues,
+                    );
+                }
+            },
+        );
+    };
+    for (id, record) in map {
+        visit_importer(id, record);
+    }
+    if let Some((base_importers, keep)) = inherited {
+        for id in keep {
+            let record = base_importers.get(id).expect("retained importer exists");
+            visit_importer(id, record);
+        }
+    }
+    let mut packages = HashSet::with_capacity(traversal.visited.len());
+    traversal.drain_snapshots(
+        document,
+        DocumentKind::Project,
+        &patches,
+        &mut packages,
+        &mut issues,
+    );
+    if issues.is_empty() {
+        Ok((traversal.visited, packages))
+    } else {
+        Err(LockfileError::InvalidGraph(issues))
+    }
+}
+
 /// Traverse references from a caller-selected set of importer edges while
 /// borrowing the package graph. Used to combine baseline and candidate edges.
 pub(crate) fn closure_from_edges(
     document: &Value,
     importers: &Value,
+    inherited: Option<(&Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
 ) -> Result<DependencyClosure, LockfileError> {
-    let roots = importers
-        .as_object()
-        .expect("importer mapping")
-        .keys()
-        .cloned()
-        .collect();
-    closure_with_snapshots(
-        document,
-        Some(importers),
-        DocumentKind::Project,
-        &roots,
-        snapshots,
-    )
+    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots)?;
+    Ok(DependencyClosure {
+        importers: BTreeSet::new(),
+        snapshots: snaps.into_iter().map(str::to_owned).collect(),
+        packages: pkgs.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// Zero-allocation reachability over all importers in `document`, returning
+/// borrowed `(reachable_snapshots, reachable_packages, saw_optional_edge)`.
+pub(super) fn closure_all_refs(
+    document: &Value,
+    kind: DocumentKind,
+) -> Result<(HashSet<&str>, HashSet<&str>, bool), LockfileError> {
+    let mut issues = Vec::new();
+    let patches = patch::index(document);
+    let mut traversal = Traversal {
+        snapshots: section(document, "snapshots"),
+        ..Traversal::default()
+    };
+    let mut saw_optional = false;
+    for (id, record) in section(document, "importers").into_iter().flatten() {
+        for_each_reference(
+            record,
+            kind,
+            "importers",
+            id,
+            true,
+            &mut issues,
+            |group, name, reference, issues| {
+                if group == "optionalDependencies" {
+                    saw_optional = true;
+                }
+                if !reference.starts_with("link:") {
+                    traversal.push(name, reference, kind, "importers", id, issues);
+                }
+            },
+        );
+    }
+    let mut packages = HashSet::with_capacity(traversal.visited.len());
+    while let Some((key, snapshot)) = traversal.pending.pop() {
+        packages.insert(pin::package_key(key));
+        check_snapshot(document, kind, key, &patches, &mut issues);
+        for_each_reference(
+            snapshot,
+            kind,
+            "snapshots",
+            key,
+            false,
+            &mut issues,
+            |group, name, reference, issues| {
+                if group == "optionalDependencies" {
+                    saw_optional = true;
+                }
+                if !reference.starts_with("link:") {
+                    traversal.push(name, reference, kind, "snapshots", key, issues);
+                }
+            },
+        );
+    }
+    if issues.is_empty() {
+        Ok((traversal.visited, packages, saw_optional))
+    } else {
+        Err(LockfileError::InvalidGraph(issues))
+    }
 }
 
 fn closure_with_snapshots(
@@ -335,19 +517,26 @@ fn closure_with_snapshots(
         } else {
             break;
         };
-        for (_, name, reference) in references(record, kind, source, key, include_dev, &mut issues)
-        {
-            if let Some(target) = reference.strip_prefix("link:") {
-                let target = links.resolve(link_base, target);
-                if importer_records.and_then(|map| map.get(&target)).is_some()
-                    && queued_importers.insert(target.clone())
-                {
-                    importers.push_back(target);
+        for_each_reference(
+            record,
+            kind,
+            source,
+            key,
+            include_dev,
+            &mut issues,
+            |_, name, reference, issues| {
+                if let Some(target) = reference.strip_prefix("link:") {
+                    let target = links.resolve(link_base, target);
+                    if importer_records.and_then(|map| map.get(&target)).is_some()
+                        && queued_importers.insert(target.clone())
+                    {
+                        importers.push_back(target);
+                    }
+                } else {
+                    traversal.push(name, reference, kind, source, key, issues);
                 }
-            } else {
-                traversal.push(name, reference, kind, source, key, &mut issues);
-            }
-        }
+            },
+        );
     }
     reached.snapshots = traversal.visited.into_iter().map(str::to_owned).collect();
     if issues.is_empty() {
@@ -366,7 +555,34 @@ struct Traversal<'a> {
     named: String,
 }
 
-impl Traversal<'_> {
+impl<'a> Traversal<'a> {
+    fn drain_snapshots(
+        &mut self,
+        document: &'a Value,
+        kind: DocumentKind,
+        patches: &patch::PatchIndex<'_>,
+        packages: &mut HashSet<&'a str>,
+        issues: &mut Vec<ValidationIssue>,
+    ) {
+        while let Some((key, snapshot)) = self.pending.pop() {
+            packages.insert(pin::package_key(key));
+            check_snapshot(document, kind, key, patches, issues);
+            for_each_reference(
+                snapshot,
+                kind,
+                "snapshots",
+                key,
+                false,
+                issues,
+                |_, name, reference, issues| {
+                    if !reference.starts_with("link:") {
+                        self.push(name, reference, kind, "snapshots", key, issues);
+                    }
+                },
+            );
+        }
+    }
+
     fn push(
         &mut self,
         name: &str,
@@ -521,6 +737,9 @@ fn check_overrides(
     key: &str,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    if overrides.is_empty() {
+        return;
+    }
     for group in schema::DEPENDENCY_GROUPS {
         for (name, dependency) in section(importer, group).into_iter().flatten() {
             if let Some(expected) = overrides.get(name.as_str())
@@ -533,6 +752,26 @@ fn check_overrides(
                 ));
             }
         }
+    }
+}
+
+pub(super) fn check_importer_rules(
+    document: &Value,
+    kind: DocumentKind,
+    config: Option<&crate::WorkspaceConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Err(error) = crate::LockSettings::from_document(
+        document,
+        config.and_then(|cfg| cfg.pnpm_version.as_ref()),
+    ) {
+        issues.push(issue(kind, &["settings"], error.to_string()));
+    }
+    let overrides = schema::unconditional_overrides(document);
+    let links = LinkedProjects::new(document.get("importers"));
+    for (key, importer) in section(document, "importers").into_iter().flatten() {
+        check_catalogs(document, &links, importer, kind, key, config, issues);
+        check_overrides(&overrides, importer, kind, key, issues);
     }
 }
 
@@ -552,25 +791,22 @@ pub(crate) fn validate_with_unresolved_snapshots(
 ) -> Vec<ValidationIssue> {
     let patches = patch::index(document);
     let mut issues = Vec::new();
-    if let Err(error) = crate::LockSettings::from_document(
-        document,
-        config.and_then(|cfg| cfg.pnpm_version.as_ref()),
-    ) {
-        issues.push(issue(kind, &["settings"], error.to_string()));
-    }
-    let overrides = schema::unconditional_overrides(document);
-    let links = LinkedProjects::new(document.get("importers"));
+    let unresolved_set: Option<HashSet<&str>> =
+        (unresolved.len() > 8).then(|| unresolved.iter().map(String::as_str).collect());
+    check_importer_rules(document, kind, config, &mut issues);
     for (key, importer) in section(document, "importers").into_iter().flatten() {
         check_references(document, importer, kind, "importers", key, &mut issues);
-        check_catalogs(document, &links, importer, kind, key, config, &mut issues);
-        check_overrides(&overrides, importer, kind, key, &mut issues);
     }
     // Validation scans all edges once, including unreachable records. It does
     // not need a reachability walk or a per-edge diagnostic allocation on success.
     for (key, snapshot) in section(document, "snapshots").into_iter().flatten() {
         check_snapshot(document, kind, key, &patches, &mut issues);
         schema::check_snapshot_transitive_peers(kind, key, snapshot, &mut issues);
-        if !unresolved.contains(key) {
+        let skip = match &unresolved_set {
+            Some(set) => set.contains(key.as_str()),
+            None => unresolved.contains(key),
+        };
+        if !skip {
             check_references(document, snapshot, kind, "snapshots", key, &mut issues);
         }
     }
@@ -598,75 +834,96 @@ fn check_references(
 ) {
     let snapshots = section(document, "snapshots");
     let mut named = String::new();
-    for (_, name, reference) in references(record, kind, source, key, true, issues) {
-        if reference.starts_with("link:") {
-            continue;
-        }
-        schema::write_snapshot_key(&mut named, name, reference);
-        if !snapshots.is_some_and(|map| map.contains_key(&named) || map.contains_key(reference)) {
-            issues.push(issue(
-                kind,
-                &[source, key, name],
-                format!("missing snapshot {named}"),
-            ));
-        }
-    }
+    for_each_reference(
+        record,
+        kind,
+        source,
+        key,
+        true,
+        issues,
+        |_, name, reference, issues| {
+            if reference.starts_with("link:") {
+                return;
+            }
+            schema::write_snapshot_key(&mut named, name, reference);
+            if !snapshots.is_some_and(|map| map.contains_key(&named) || map.contains_key(reference))
+            {
+                issues.push(issue(
+                    kind,
+                    &[source, key, name],
+                    format!("missing snapshot {named}"),
+                ));
+            }
+        },
+    );
 }
 
-/// Non-failing reachability walk from all `importers` keys for orphan checks.
-pub(crate) fn reachable(document: &Value) -> DependencyClosure {
-    let mut reached = DependencyClosure::default();
-    let mut importers = section(document, "importers").into_iter().flatten();
+/// Zero-allocation non-failing reachability from all `importers` keys.
+fn reachable_refs(document: &Value) -> (HashSet<&str>, HashSet<&str>) {
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
     };
-    let mut ignored_issues = Vec::new();
-    loop {
-        let (source, key, record) = if let Some((key, importer)) = importers.next() {
-            reached.importers.insert(key.clone());
-            ("importers", key.as_str(), importer)
-        } else if let Some((key, snapshot)) = traversal.pending.pop() {
-            reached.packages.insert(pin::package_key(key).to_owned());
-            ("snapshots", key, snapshot)
-        } else {
-            break;
-        };
-        for (_, name, reference) in references(
-            record,
+    let mut ignored = Vec::new();
+    for (key, importer) in section(document, "importers").into_iter().flatten() {
+        for_each_reference(
+            importer,
             DocumentKind::Project,
-            source,
+            "importers",
             key,
             true,
-            &mut ignored_issues,
-        ) {
-            // All importers are roots here. Following a local link cannot add a project.
-            if !reference.starts_with("link:") {
-                traversal.follow(name, reference);
-            }
-        }
+            &mut ignored,
+            |_, name, reference, _| {
+                if !reference.starts_with("link:") {
+                    traversal.follow(name, reference);
+                }
+            },
+        );
     }
-    reached.snapshots = traversal.visited.into_iter().map(str::to_owned).collect();
-    reached
+    let mut packages = HashSet::with_capacity(traversal.visited.len());
+    while let Some((key, snapshot)) = traversal.pending.pop() {
+        packages.insert(pin::package_key(key));
+        for_each_reference(
+            snapshot,
+            DocumentKind::Project,
+            "snapshots",
+            key,
+            false,
+            &mut ignored,
+            |_, name, reference, _| {
+                if !reference.starts_with("link:") {
+                    traversal.follow(name, reference);
+                }
+            },
+        );
+    }
+    (traversal.visited, packages)
+}
+
+/// Non-failing reachability walk from all `importers` keys for orphan checks.
+pub(crate) fn reachable(document: &Value) -> DependencyClosure {
+    let (snapshots, packages) = reachable_refs(document);
+    DependencyClosure {
+        importers: keys(document, "importers"),
+        snapshots: snapshots.into_iter().map(str::to_owned).collect(),
+        packages: packages.into_iter().map(str::to_owned).collect(),
+    }
 }
 
 pub(crate) fn orphan_issues(document: &Value, kind: DocumentKind) -> Vec<ValidationIssue> {
-    let reached = reachable(document);
+    let (snapshots, packages) = reachable_refs(document);
     let mut issues = Vec::new();
-    for key in section(document, "snapshots")
-        .into_iter()
-        .flat_map(|m| m.keys())
-    {
-        if !reached.snapshots.contains(key) {
-            issues.push(issue(kind, &["snapshots", key], "unreachable snapshot"));
-        }
-    }
-    for key in section(document, "packages")
-        .into_iter()
-        .flat_map(|m| m.keys())
-    {
-        if !reached.packages.contains(key) {
-            issues.push(issue(kind, &["packages", key], "unreachable package"));
+    for (section_name, keep, message) in [
+        ("snapshots", &snapshots, "unreachable snapshot"),
+        ("packages", &packages, "unreachable package"),
+    ] {
+        for key in section(document, section_name)
+            .into_iter()
+            .flat_map(|m| m.keys())
+        {
+            if !keep.contains(key.as_str()) {
+                issues.push(issue(kind, &[section_name, key], message));
+            }
         }
     }
     issues

@@ -67,12 +67,22 @@ pub(super) fn read_regular_file(path: &Path) -> io::Result<Option<String>> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Ok(None);
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity(meta.len().min(1024 * 1024) as usize);
     file.read_to_string(&mut text)?;
     Ok(Some(text))
+}
+
+pub(super) fn read_disk_manifest(path: &Path) -> Result<Option<String>> {
+    match read_regular_file(path) {
+        Ok(Some(text)) => Ok(Some(text)),
+        Ok(None) => Err(format!("{}: expected a regular manifest file", path.display()).into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
 }
 
 pub(super) fn read_named_manifest(

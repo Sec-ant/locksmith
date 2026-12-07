@@ -426,3 +426,156 @@ fn a_qualified_override_can_retain_a_baseline_pin_using_the_hook_processed_decla
         "1.1.0"
     );
 }
+#[test]
+fn a_relative_link_override_cannot_reach_the_workspace_from_an_external_project() {
+    let mut data = lock(json!({"../external":{}}), json!({}))
+        .project()
+        .unwrap()
+        .clone();
+    data["overrides"] = json!({"foo":"link:internal"});
+    let baseline = parse(data.clone());
+    data["importers"]["../external"]["dependencies"] =
+        json!({"foo":{"specifier":"link:internal","version":"link:internal"}});
+    let donor = parse(data);
+    let result = converge(
+        &baseline,
+        &donor,
+        &[change(
+            "../external",
+            &json!({}),
+            &json!({"dependencies":{"foo":"^1.0"}}),
+        )],
+        Default::default(),
+    );
+    assert!(
+        matches!(result, Err(LockfileError::ResolutionRequired{path,..}) if path==["importers","../external","foo"])
+    );
+}
+
+#[test]
+fn a_recorded_catalog_override_can_supply_the_manifest_specifier() {
+    let mut source = lock(json!({"app":{}}), json!({}))
+        .project()
+        .unwrap()
+        .clone();
+    source["overrides"] = json!({"foo":"catalog:"});
+    source["catalogs"] = json!({"default":{"foo":{"specifier":"2.0.0","version":"2.0.0"}}});
+    let baseline = parse(source.clone());
+    source["importers"]["app"]["dependencies"] =
+        json!({"foo":{"specifier":"2.0.0","version":"2.0.0"}});
+    source["packages"]["foo@2.0.0"] = json!({"resolution":{}});
+    source["snapshots"]["foo@2.0.0"] = json!({});
+    let candidate = parse(source);
+    let result = converge(
+        &baseline,
+        &candidate,
+        &[change(
+            "app",
+            &json!({}),
+            &json!({"dependencies":{"foo":"^1"}}),
+        )],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.project(), candidate.project());
+}
+
+#[test]
+fn changing_an_unrelated_override_keeps_a_range_compatible_baseline_pin() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let base = lock(
+        json!({"app":{"dependencies":{"foo":{"specifier":"^1","version":"1.1.0"}}}}),
+        json!({"foo@1.1.0":{}}),
+    );
+    let mut installed = lock(
+        json!({"app":{"dependencies":{"foo":{"specifier":"^1.1","version":"1.2.0"}}}}),
+        json!({"foo@1.2.0":{}}),
+    )
+    .project()
+    .unwrap()
+    .clone();
+    installed["overrides"] = json!({"unused":"2.0.0"});
+    let candidate = parse(installed);
+    let before = WorkspaceConfig::default();
+    let after = WorkspaceConfig::from_pnpm(&json!({"overrides":{"unused":"2.0.0"}})).unwrap();
+    let result = converge(
+        &base,
+        &candidate,
+        &[change(
+            "app",
+            &json!({"dependencies":{"foo":"^1"}}),
+            &json!({"dependencies":{"foo":"^1.1"}}),
+        )],
+        ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let output = result.project().unwrap();
+    assert_eq!(
+        output["importers"]["app"]["dependencies"]["foo"],
+        json!({"specifier":"^1.1","version":"1.1.0"})
+    );
+    assert_eq!(output["overrides"], json!({"unused":"2.0.0"}));
+    assert_eq!(output["snapshots"], base.project().unwrap()["snapshots"]);
+}
+
+#[test]
+fn an_authored_range_change_shadowed_by_an_override_keeps_the_lock_unchanged() {
+    let baseline = Lockfile::parse(
+        "lockfileVersion: '9.0'\noverrides: {foo: 1.5.0}\nimporters:\n  .:\n    dependencies:\n      foo: {specifier: 1.5.0, version: 1.5.0}\npackages:\n  foo@1.5.0: {resolution: {}}\nsnapshots:\n  foo@1.5.0: {}\n",
+    ).unwrap();
+    let result = converge(
+        &baseline,
+        &baseline,
+        &[change(
+            ".",
+            &json!({"dependencies":{"foo":"^1"}}),
+            &json!({"dependencies":{"foo":"^2"}}),
+        )],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.to_yaml(Default::default()).unwrap(),
+        baseline.to_yaml(Default::default()).unwrap()
+    );
+}
+
+#[test]
+fn a_projected_extension_must_have_a_valid_package_record_even_with_independent_edits() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    use md5::{Digest, Md5};
+    let extension = json!({"host@1":{"dependencies":{"child":"1.0.0"}}});
+    let base = lock(
+        json!({"app":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}}),
+        json!({"host@1.0.0":{}}),
+    );
+    let mut installed=lock(json!({"app":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"added":{"specifier":"1.0.0","version":"1.0.0"}}}}),
+      json!({"host@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{},"added@1.0.0":{}})).project().unwrap().clone();
+    installed["packageExtensionsChecksum"] =
+        json!(format!("{:x}", Md5::digest(extension.to_string())));
+    installed["packages"]["child@1.0.0"] = json!({});
+    let before = WorkspaceConfig::default();
+    let after = WorkspaceConfig::from_pnpm(&json!({"packageExtensions":extension})).unwrap();
+    let result = converge(
+        &base,
+        &parse(installed),
+        &[change(
+            "app",
+            &json!({"dependencies":{"host":"1.0.0"}}),
+            &json!({"dependencies":{"host":"1.0.0","added":"1.0.0"}}),
+        )],
+        ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(&result,Err(LockfileError::InvalidGraph(issues)) if issues.iter().any(|issue| issue.path == ["packages","child@1.0.0","resolution"])),
+        "{result:?}"
+    );
+}

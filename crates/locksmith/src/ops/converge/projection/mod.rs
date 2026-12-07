@@ -7,9 +7,8 @@ use crate::{
     Lockfile, LockfileError, Value, WorkspaceConfig, model::catalog, model::config, model::graph,
     model::manifest, model::patch, model::pin, model::schema, peer,
 };
-use graph::{dependency, transitive};
+use graph::{SNAPSHOT_GROUPS as EDGES, dep_edges as edges, dependency, transitive};
 
-const EDGES: [&str; 2] = ["dependencies", "optionalDependencies"];
 mod bindings;
 mod rule_edges;
 mod rules;
@@ -40,15 +39,6 @@ use bindings::{Binding, Contributions, Edits};
 struct Instance {
     key: String,
     peers: Edits,
-}
-
-pub(super) fn edges(body: &Value) -> impl Iterator<Item = (&'static str, &String, &Value)> {
-    EDGES.into_iter().flat_map(|g| {
-        graph::section(body, g)
-            .into_iter()
-            .flatten()
-            .map(move |(n, v)| (g, n, v))
-    })
 }
 
 pub(super) fn checked_checksum(doc: &Value, cfg: &WorkspaceConfig) -> Result<(), LockfileError> {

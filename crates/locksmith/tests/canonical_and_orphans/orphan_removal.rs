@@ -270,6 +270,126 @@ snapshots:
 }
 
 #[test]
+fn pruning_an_early_orphan_preserves_canonical_record_order() {
+    let baseline = Lockfile::parse(
+        "\
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      b:
+        specifier: 1.0.0
+        version: 1.0.0
+      c:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+
+  b@1.0.0:
+    resolution: {integrity: sha512-b}
+
+  c@1.0.0:
+    resolution: {integrity: sha512-c}
+
+snapshots:
+
+  a@1.0.0: {}
+
+  b@1.0.0: {}
+
+  c@1.0.0: {}
+",
+    )
+    .unwrap();
+    baseline
+        .validate(ValidateOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let result = converge(
+        &baseline,
+        &baseline,
+        &[],
+        ConvergeOptions {
+            no_orphans: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for section in ["packages", "snapshots"] {
+        let keys = result.project().unwrap()[section]
+            .as_object()
+            .unwrap()
+            .keys();
+        assert!(keys.map(String::as_str).eq(["b@1.0.0", "c@1.0.0"]));
+    }
+    result
+        .validate(ValidateOptions {
+            no_orphans: true,
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn pruning_orphans_refreshes_required_and_optional_cycle_flags() {
+    for optional_root in [false, true] {
+        let mut doc = json!({
+            "lockfileVersion": "9.0",
+            "importers": {".": {}},
+            "packages": {
+                "a@1.0.0": {"resolution": {}},
+                "b@1.0.0": {"resolution": {}},
+                "orphan@1.0.0": {"resolution": {}}
+            },
+            "snapshots": {
+                "a@1.0.0": {"dependencies": {"b":"1.0.0"}, "optional": true},
+                "b@1.0.0": {"dependencies": {"a":"1.0.0"}},
+                "orphan@1.0.0": {}
+            }
+        });
+        let group = if optional_root {
+            "optionalDependencies"
+        } else {
+            "dependencies"
+        };
+        doc["importers"]["."][group] = json!({"a":{"specifier":"1.0.0","version":"1.0.0"}});
+        let baseline = Lockfile::parse(&doc.to_string()).unwrap();
+        let output = converge(
+            &baseline,
+            &baseline,
+            &[],
+            ConvergeOptions {
+                no_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let project = output.project().unwrap();
+        for key in ["a@1.0.0", "b@1.0.0"] {
+            assert_eq!(
+                project["snapshots"][key].get("optional"),
+                optional_root.then_some(&json!(true))
+            );
+        }
+        output
+            .validate(ValidateOptions {
+                no_orphans: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn converge_migration_no_orphans_prunes_environment_orphans() {
     let make = |pnpm_version: &str, with_orphan: bool| {
         let mut env = json!({

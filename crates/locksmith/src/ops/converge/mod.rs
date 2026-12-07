@@ -385,6 +385,7 @@ fn select(
         }
         result => result?,
     };
+    let had_projection = configured.is_some();
     if let Some(projection) = configured {
         projection.bind_roots(
             &mut result,
@@ -394,11 +395,30 @@ fn select(
         )?;
     }
     let default_config = crate::WorkspaceConfig::default();
-    let overrides = manifest::Overrides::new(
-        result.project().unwrap(),
-        options.configuration.unwrap_or(&default_config),
-    );
+    let final_config = options.configuration.unwrap_or(&default_config);
+    let output_project = result.project().unwrap();
+    let base_project = baseline.project();
+    let same_rules = !had_projection
+        && options
+            .baseline_configuration
+            .is_none_or(|b| b == final_config)
+        && base_project.is_some_and(|b| {
+            b.get("overrides") == output_project.get("overrides")
+                && schema::same_override_order(b, output_project)
+                && b.get("settings") == output_project.get("settings")
+        });
+    let overrides = manifest::Overrides::new(output_project, final_config);
     for change in inputs.manifests {
+        if same_rules
+            && !inputs.recorded.contains(change.importer)
+            && change.before == change.after
+            && base_project.and_then(|b| b.get("importers")?.get(change.importer))
+                == output_project
+                    .get("importers")
+                    .and_then(|m| m.get(change.importer))
+        {
+            continue;
+        }
         manifest::check(&overrides, change.importer, change.after, "output")?;
     }
     Ok(result)
@@ -506,20 +526,11 @@ fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String
     let mut reverse = vec![Vec::new(); records.len()];
     let mut scratch = String::new();
     for (id, (_, record)) in records.iter().enumerate() {
-        for group in ["dependencies", "optionalDependencies"] {
-            for (name, reference) in record
-                .get(group)
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(reference) = reference.as_str() {
-                    schema::write_snapshot_key(&mut scratch, name, reference);
-                    if let Some(target) =
-                        index.get(scratch.as_str()).or_else(|| index.get(reference))
-                    {
-                        reverse[*target].push(id);
-                    }
+        for (_, name, reference) in graph::dep_edges(record) {
+            if let Some(reference) = reference.as_str() {
+                schema::write_snapshot_key(&mut scratch, name, reference);
+                if let Some(target) = index.get(scratch.as_str()).or_else(|| index.get(reference)) {
+                    reverse[*target].push(id);
                 }
             }
         }

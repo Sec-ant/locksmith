@@ -446,11 +446,7 @@ impl Projector<'_> {
     ) -> Result<(), LockfileError> {
         let body = &mut edit.body;
         if let Some((g, _)) = old_edge {
-            let map = body[g].as_object_mut().expect("existing dependency group");
-            map.remove(name);
-            if map.is_empty() {
-                body.as_object_mut().unwrap().remove(g);
-            }
+            graph::remove_from_section(body, g, name);
         }
         if let Some((g, pin)) = new_edge {
             body[g][name] = pin.into();

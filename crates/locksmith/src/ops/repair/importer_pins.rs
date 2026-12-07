@@ -67,13 +67,7 @@ pub(super) fn repair<'a>(
                 .flat_map(|m| m.keys())
             {
                 if desired.get(key.as_str()).is_none_or(|(g, _)| *g != group) {
-                    let map = next.to_mut()[group]
-                        .as_object_mut()
-                        .expect("dependency group");
-                    map.remove(key);
-                    if map.is_empty() {
-                        next.to_mut().as_object_mut().unwrap().remove(group);
-                    }
+                    graph::remove_from_section(next.to_mut(), group, key);
                 }
             }
             if old.get(group).is_some_and(|g| !g.is_object()) {
@@ -84,9 +78,7 @@ pub(super) fn repair<'a>(
             }
         }
         for (name, (group, spec)) in desired {
-            let catalog = spec
-                .strip_prefix("catalog:")
-                .map(|c| if c.is_empty() { "default" } else { c });
+            let catalog = schema::catalog_name(&spec);
             let range = match catalog {
                 Some(catalog) => context
                     .configuration
@@ -378,16 +370,12 @@ fn prune_catalogs(
                                     .any(|m| m["name"].as_str() == Some(target)))
                     })
             {
-                let catalogs = result.to_mut()["catalogs"]
-                    .as_object_mut()
-                    .expect("catalogs");
-                let group = catalogs[catalog].as_object_mut().expect("catalog group");
-                group.remove(name);
-                if group.is_empty() {
-                    catalogs.remove(catalog);
-                }
-                if catalogs.is_empty() {
-                    result.to_mut().as_object_mut().unwrap().remove("catalogs");
+                let doc = result.to_mut();
+                if let Some(catalogs) = doc.get_mut("catalogs") {
+                    graph::remove_from_section(catalogs, catalog, name);
+                    if catalogs.as_object().is_some_and(Map::is_empty) {
+                        doc.as_object_mut().unwrap().remove("catalogs");
+                    }
                 }
             }
         }

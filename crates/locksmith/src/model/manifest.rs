@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 pub(crate) use crate::model::error::mismatch;
 use crate::{
@@ -56,10 +60,7 @@ pub(crate) fn declarations<'a>(
         .as_ref()
         .is_some_and(|v| v.major() >= 12);
     let mut result = BTreeMap::new();
-    let settings = crate::LockSettings::from_document(
-        overrides.document,
-        overrides.configuration().pnpm_version.as_ref(),
-    )?;
+    let settings = overrides.lock_settings()?;
     for (field, group) in [
         ("devDependencies", "devDependencies"),
         ("dependencies", "dependencies"),
@@ -310,9 +311,8 @@ pub(crate) fn check_manifest(
                 };
                 // pnpm accepts the registry's latest tag for *, including prereleases.
                 if range != "*"
-                    && let Ok(range) = range.parse::<node_semver::Range>()
-                    && let Ok(version) = version.parse::<node_semver::Version>()
-                    && !version.satisfies(&range)
+                    && range != version
+                    && !overrides.version_satisfies_range(range, version)
                 {
                     return Err(mismatch(
                         importer,
@@ -414,7 +414,11 @@ enum OptionalRules {
 pub(crate) struct Overrides<'a> {
     document: &'a Value,
     by_name: BTreeMap<&'a str, Vec<OverrideRule<'a>>>,
-    ignored_optional: std::cell::OnceCell<Vec<String>>,
+    ignored_optional: OnceCell<Vec<String>>,
+    lock_settings: OnceCell<crate::LockSettings>,
+    range_cache: RefCell<HashMap<String, Option<node_semver::Range>>>,
+    version_cache: RefCell<HashMap<String, Option<node_semver::Version>>>,
+    verified_pairs: RefCell<HashSet<(String, String)>>,
     optional_rules: OptionalRules,
     config: &'a WorkspaceConfig,
 }
@@ -422,6 +426,59 @@ pub(crate) struct Overrides<'a> {
 impl<'a> Overrides<'a> {
     pub(crate) fn configuration(&self) -> &WorkspaceConfig {
         self.config
+    }
+
+    pub(crate) fn lock_settings(&self) -> Result<&crate::LockSettings, LockfileError> {
+        if let Some(settings) = self.lock_settings.get() {
+            return Ok(settings);
+        }
+        let settings =
+            crate::LockSettings::from_document(self.document, self.config.pnpm_version.as_ref())?;
+        let _ = self.lock_settings.set(settings);
+        Ok(self.lock_settings.get().expect("initialized lock settings"))
+    }
+
+    fn version_satisfies_range(&self, range: &str, version: &str) -> bool {
+        {
+            let pairs = self.verified_pairs.borrow();
+            if pairs.iter().any(|(r, v)| r == range && v == version) {
+                return true;
+            }
+        }
+        let parsed_range = {
+            let mut ranges = self.range_cache.borrow_mut();
+            if let Some(cached) = ranges.get(range) {
+                cached.clone()
+            } else {
+                let parsed = range.parse::<node_semver::Range>().ok();
+                ranges.insert(range.to_owned(), parsed.clone());
+                parsed
+            }
+        };
+        let Some(parsed_range) = parsed_range else {
+            return true;
+        };
+        let parsed_version = {
+            let mut versions = self.version_cache.borrow_mut();
+            if let Some(cached) = versions.get(version) {
+                cached.clone()
+            } else {
+                let parsed = version.parse::<node_semver::Version>().ok();
+                versions.insert(version.to_owned(), parsed.clone());
+                parsed
+            }
+        };
+        let Some(parsed_version) = parsed_version else {
+            return true;
+        };
+        let ok = parsed_version.satisfies(&parsed_range);
+        if ok {
+            let mut pairs = self.verified_pairs.borrow_mut();
+            if pairs.len() < 128 {
+                pairs.insert((range.to_owned(), version.to_owned()));
+            }
+        }
+        ok
     }
 
     pub(crate) fn optional_exclusion(&self) -> Result<impl Fn(&str) -> bool + '_, LockfileError> {
@@ -498,7 +555,11 @@ impl<'a> Overrides<'a> {
         Self {
             document,
             by_name,
-            ignored_optional: Default::default(),
+            ignored_optional: OnceCell::new(),
+            lock_settings: OnceCell::new(),
+            range_cache: RefCell::new(HashMap::new()),
+            version_cache: RefCell::new(HashMap::new()),
+            verified_pairs: RefCell::new(HashSet::new()),
             // pnpm's native resolver began applying optional exclusions to fresh
             // importer and package manifests in 12.4.1. Earlier 12.x frozen
             // checks already used the configured patterns.
@@ -564,9 +625,8 @@ impl<'a> Overrides<'a> {
             return Ok(None);
         };
         let specifier = if self.config.matches_catalog_ranges() {
-            specifier
-                .strip_prefix("catalog:")
-                .and_then(|catalog| self.catalog_specifier(catalog, name))
+            self.config
+                .catalog_specifier(name, specifier)
                 .unwrap_or(specifier)
         } else {
             specifier
@@ -613,19 +673,6 @@ impl<'a> Overrides<'a> {
         Ok(qualified.or(generic).map(|(_, value)| value))
     }
 
-    fn catalog_specifier(&self, catalog: &str, name: &str) -> Option<&'a str> {
-        let catalog = if catalog.is_empty() {
-            "default"
-        } else {
-            catalog
-        };
-        self.config
-            .catalogs
-            .get(catalog)?
-            .get(name)
-            .map(String::as_str)
-    }
-
     pub(crate) fn resolve(
         &self,
         importer: &str,
@@ -635,17 +682,11 @@ impl<'a> Overrides<'a> {
         if value == "-" {
             return Ok(None);
         }
-        if let Some(catalog) = value.strip_prefix("catalog:") {
+        if let Some(catalog) = schema::catalog_name(value) {
             value = self
-                .catalog_specifier(catalog, name)
-                .or_else(|| {
-                    let catalog = if catalog.is_empty() {
-                        "default"
-                    } else {
-                        catalog
-                    };
-                    self.document["catalogs"][catalog][name]["specifier"].as_str()
-                })
+                .config
+                .catalog_specifier(name, value)
+                .or_else(|| self.document["catalogs"][catalog][name]["specifier"].as_str())
                 .ok_or_else(|| {
                     LockfileError::InvalidDocument(format!(
                         "override for {name} references a missing catalog entry"
@@ -658,23 +699,13 @@ impl<'a> Overrides<'a> {
                 && path.as_bytes().get(1) != Some(&b':')
             {
                 let path = schema::linked_importer(".", path);
-                let from: Vec<_> = importer
-                    .split('/')
-                    .filter(|s| !s.is_empty() && *s != ".")
-                    .collect();
-                let to: Vec<_> = path
-                    .split('/')
-                    .filter(|s| !s.is_empty() && *s != ".")
-                    .collect();
-                let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-                let relative = std::iter::repeat_n("..", from.len() - common)
-                    .chain(to[common..].iter().copied())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                return Ok(Some(Cow::Owned(format!(
-                    "{protocol}{}",
-                    if relative.is_empty() { "." } else { &relative }
-                ))));
+                let relative = schema::relative_path(importer, &path).ok_or_else(|| {
+                    missing(
+                        &["importers", importer, name],
+                        "cannot compute a workspace-relative link from an external importer without the root directory name",
+                    )
+                })?;
+                return Ok(Some(Cow::Owned(format!("{protocol}{relative}"))));
             }
         }
         Ok(Some(Cow::Borrowed(value)))
@@ -718,22 +749,14 @@ pub(crate) fn effective_overrides(
         if let Some(name) = value.strip_prefix('$') {
             value = root_override(root, selector, name)?;
         }
-        if let Some(catalog) = value.strip_prefix("catalog:") {
+        if schema::catalog_name(value).is_some() {
             let (_, name, _) = override_selector(selector);
-            value = config
-                .catalogs
-                .get(if catalog.is_empty() {
-                    "default"
-                } else {
-                    catalog
-                })
-                .and_then(|c| c.get(name))
-                .ok_or_else(|| {
-                    missing(
-                        &["overrides", selector],
-                        "missing referenced catalog declaration",
-                    )
-                })?;
+            value = config.catalog_specifier(name, value).ok_or_else(|| {
+                missing(
+                    &["overrides", selector],
+                    "missing referenced catalog declaration",
+                )
+            })?;
         }
         rules.insert(selector.clone(), Value::from(value));
     }

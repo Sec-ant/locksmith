@@ -1,4 +1,4 @@
-//! Keep a single Git cat-file process synchronized across object requests.
+//! Keep a buffered Git cat-file process synchronized across object requests.
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -6,6 +6,17 @@ use std::{
 
 use super::oid;
 use crate::status::Result;
+
+/// Bound the number of outstanding commands even for non-workspace callers.
+const MAX_COMMANDS: usize = 512;
+
+type Header = (String, bool, usize);
+
+enum BlobResponse {
+    Missing,
+    Blob(Vec<u8>),
+    Other,
+}
 
 pub(super) struct Batch {
     child: Child,
@@ -34,80 +45,150 @@ impl Batch {
     }
 
     pub(super) fn read_blob(&mut self, object: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-        let Some((_, blob, length)) = self.header(object)? else {
-            return Ok(None);
-        };
-        self.poisoned = true;
-        if length > limit {
-            return Err(format!("Git blob {object} exceeds {limit} bytes").into());
-        }
-        let output = self.output.as_mut().expect("cat-file stdout open");
-        let bytes = if blob {
-            let mut bytes = vec![0; length];
-            output.read_exact(&mut bytes)?;
-            bytes
-        } else {
-            io::copy(&mut output.take(length as u64), &mut io::sink())?;
-            Vec::new()
-        };
-        let mut delimiter = [0];
-        output.read_exact(&mut delimiter)?;
-        if delimiter[0] != b'\n' {
-            return Err("invalid git cat-file response".into());
-        }
-        self.poisoned = false;
-        if !blob {
-            return Err(format!("expected a Git blob at {object}").into());
-        }
-        Ok(Some(bytes))
+        Ok(self
+            .read_blobs(&[object], limit)?
+            .pop()
+            .expect("one response"))
     }
 
-    pub(super) fn header(&mut self, object: &str) -> Result<Option<(String, bool, usize)>> {
+    pub(super) fn header(&mut self, object: &str) -> Result<Option<Header>> {
+        Ok(self.headers(&[object])?.pop().expect("one response"))
+    }
+
+    pub(super) fn headers<S: AsRef<str>>(&mut self, objects: &[S]) -> Result<Vec<Option<Header>>> {
+        self.exchange("info", objects, parse_header)
+    }
+
+    pub(super) fn read_blobs<S: AsRef<str>>(
+        &mut self,
+        objects: &[S],
+        limit: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let responses = self.exchange("contents", objects, |output, object| {
+            read_blob_response(output, object, limit)
+        })?;
+        // Non-blob replies have already been fully drained, along with the
+        // other replies in the transaction, so semantic errors can be
+        // reported without desynchronizing the reusable stream.
+        objects
+            .iter()
+            .zip(responses)
+            .map(|(object, response)| match response {
+                BlobResponse::Missing => Ok(None),
+                BlobResponse::Blob(bytes) => Ok(Some(bytes)),
+                BlobResponse::Other => {
+                    Err(format!("expected a Git blob at {}", object.as_ref()).into())
+                }
+            })
+            .collect()
+    }
+
+    fn exchange<S: AsRef<str>, R>(
+        &mut self,
+        command: &str,
+        objects: &[S],
+        mut read: impl FnMut(&mut BufReader<ChildStdout>, &str) -> Result<R>,
+    ) -> Result<Vec<R>> {
         if self.poisoned {
             return Err("git cat-file stream is no longer synchronized".into());
         }
-        if object.contains(['\n', '\r']) {
-            return Err(format!("invalid git object name: {object:?}").into());
-        }
-        self.poisoned = true;
-        let input = self.input.as_mut().expect("cat-file stdin open");
-        writeln!(input, "{object}")?;
-        input.flush()?;
-        let mut header = String::new();
-        self.output
-            .as_mut()
-            .expect("cat-file stdout open")
-            .read_line(&mut header)?;
-        if header.trim_end().strip_suffix(" missing") == Some(object) {
+        let mut responses = Vec::with_capacity(objects.len());
+        for chunk in objects.chunks(MAX_COMMANDS) {
+            let mut request = Vec::new();
+            for object in chunk {
+                let object = object.as_ref();
+                if object.contains(['\n', '\r', '\0']) {
+                    return Err(format!("invalid git object name: {object:?}").into());
+                }
+                writeln!(request, "{command} {object}")?;
+            }
+            request.extend_from_slice(b"flush\n");
+            // With --batch-command --buffer Git queues commands until flush:
+            // it reads the whole bounded request before writing any reply.
+            // Drain every response before issuing the next request, so neither
+            // pipe can block waiting for the other.
+            self.poisoned = true;
+            let input = self.input.as_mut().expect("cat-file stdin open");
+            input.write_all(&request)?;
+            input.flush()?;
+            let output = self.output.as_mut().expect("cat-file stdout open");
+            for object in chunk {
+                responses.push(read(output, object.as_ref())?);
+            }
             self.poisoned = false;
-            return Ok(None);
         }
-        let mut fields = header.split_whitespace();
-        let id = fields
-            .next()
-            .filter(|id| oid(id))
-            .ok_or_else(|| format!("expected a Git object at {object}"))?;
-        let kind = fields.next().ok_or("missing git object type")?;
-        let length = fields
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or("missing git object length")?;
-        self.poisoned = false;
-        let (id_len, blob) = (id.len(), kind == "blob");
-        header.truncate(id_len);
-        Ok(Some((header, blob, length)))
+        Ok(responses)
     }
 }
+
+fn parse_header(output: &mut BufReader<ChildStdout>, object: &str) -> Result<Option<Header>> {
+    let mut header = String::new();
+    output.read_line(&mut header)?;
+    let line = header
+        .strip_suffix('\n')
+        .ok_or_else(|| format!("expected a Git object at {object}"))?;
+    if line.strip_suffix(" missing") == Some(object) {
+        return Ok(None);
+    }
+    let mut fields = line.split_whitespace();
+    let id = fields
+        .next()
+        .filter(|id| oid(id))
+        .ok_or_else(|| format!("expected a Git object at {object}"))?;
+    let blob = match fields.next() {
+        Some("blob") => true,
+        Some("commit" | "tree" | "tag") => false,
+        _ => return Err("invalid git object type".into()),
+    };
+    let length = fields
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("missing git object length")?;
+    if fields.next().is_some() {
+        return Err("invalid git cat-file response".into());
+    }
+    Ok(Some((id.to_owned(), blob, length)))
+}
+
+fn read_blob_response(
+    output: &mut BufReader<ChildStdout>,
+    object: &str,
+    limit: usize,
+) -> Result<BlobResponse> {
+    let Some((_, blob, length)) = parse_header(output, object)? else {
+        return Ok(BlobResponse::Missing);
+    };
+    if length > limit {
+        // Do not allocate or drain an unexpectedly oversized object. The
+        // exchange is poisoned until Drop closes and terminates the child.
+        return Err(format!("Git blob {object} exceeds {limit} bytes").into());
+    }
+    let response = if blob {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length)?;
+        bytes.resize(length, 0);
+        output.read_exact(&mut bytes)?;
+        BlobResponse::Blob(bytes)
+    } else {
+        let discarded = io::copy(&mut output.take(length as u64), &mut io::sink())?;
+        if discarded != length as u64 {
+            return Err("truncated git cat-file response".into());
+        }
+        BlobResponse::Other
+    };
+    let mut delimiter = [0];
+    output.read_exact(&mut delimiter)?;
+    if delimiter[0] != b'\n' {
+        return Err("invalid git cat-file response".into());
+    }
+    Ok(response)
+}
+
 impl Drop for Batch {
     fn drop(&mut self) {
         drop(self.input.take());
         drop(self.output.take());
-        if self.poisoned {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            return;
-        }
-        if self.child.wait().is_err() {
+        if self.poisoned || self.child.wait().is_err() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -117,6 +198,38 @@ impl Drop for Batch {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_incomplete_or_malformed_batch_responses() {
+        let id = "0000000000000000000000000000000000000000";
+        // An external Git process may fail mid-response; an invalid frame must
+        // never be accepted or allow a subsequent read on the poisoned stream.
+        for (response, limit) in [
+            (format!("{id} blob 1"), usize::MAX),
+            (format!("{id} unknown 1\nx\n"), usize::MAX),
+            (format!("{id} blob NaN\nx\n"), usize::MAX),
+            (format!("{id} blob 1 unexpected\nx\n"), usize::MAX),
+            (format!("{id} blob 2\nx"), usize::MAX),
+            (format!("{id} commit 2\nx"), usize::MAX),
+            (format!("{id} blob 1\nx!"), usize::MAX),
+            (format!("{id} blob 2\nxx\n"), 1),
+        ] {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "read -r request; read -r flush; printf '%s' \"$1\"",
+                "batch-fixture",
+                &response,
+            ]);
+            let mut batch = Batch::open(&mut command).unwrap();
+            assert!(batch.read_blob("HEAD", limit).is_err(), "{response:?}");
+            let error = batch.read_blob("HEAD", usize::MAX).unwrap_err().to_string();
+            assert!(
+                error.contains("no longer synchronized"),
+                "{response:?}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn closes_stdout_when_a_response_header_is_invalid() {

@@ -205,7 +205,7 @@ impl Restorations<'_> {
                 continue;
             }
             let record = &base["snapshots"][&key];
-            for (_, name, pin) in super::projection::edges(record) {
+            for (_, name, pin) in graph::dep_edges(record) {
                 let target = graph::snapshot_key(
                     name,
                     pin.as_str().expect("validated edge"),
@@ -337,7 +337,7 @@ fn incompatible_subgraphs(
                 .get(release)
                 .is_some_and(|p| !graph::same_package(p, package))
             || donor["snapshots"].get(key).is_some_and(|s| s != body)
-            || super::projection::edges(body).any(|(_, name, p)| {
+            || graph::dep_edges(body).any(|(_, name, p)| {
                 changed.contains(name.as_str())
                     || p.as_str().is_some_and(|p| p.starts_with("link:"))
             })

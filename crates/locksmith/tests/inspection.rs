@@ -39,6 +39,24 @@ fn external_links_respect_exact_members_ancestors_and_unique_publish_directories
         .collect();
     assert_eq!(outside, ["out/two", "out/unused"]);
 }
+
+#[test]
+fn inspection_attributes_a_full_aliased_snapshot_reference_to_its_workspace() {
+    let lock = lock(&json!({
+        "lockfileVersion": "9.0",
+        "importers":{"app":{"dependencies":{"alias":{"specifier":"npm:widget@1","version":"widget@1.0.0"}}}},
+        "packages":{"widget@1.0.0":{"resolution":{},"peerDependencies":{"peer":"^1"}}},
+        "snapshots":{"widget@1.0.0":{}}
+    }));
+    let report = inspect(&lock, &PeerRules::default(), None).unwrap();
+    assert_eq!(report.summary.reachable_snapshots, 1);
+    assert_eq!(report.peers[0].requirement.status, PeerStatus::Missing);
+    assert_eq!(report.peers[0].direct_workspaces, ["app"]);
+    assert_eq!(
+        report.peers[0].example_path.as_ref().unwrap(),
+        &["app", "widget@1.0.0"]
+    );
+}
 fn binding(wanted: &str, pin: &str, package: Value) -> Value {
     let snapshot = format!("plugin@1.0.0(host@{pin})");
     json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":snapshot.strip_prefix("plugin@").unwrap()}}}},

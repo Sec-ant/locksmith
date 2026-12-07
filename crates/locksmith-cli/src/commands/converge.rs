@@ -10,7 +10,7 @@ use locksmith::{Lockfile, ManifestChange};
 use serde_json::Value;
 
 use crate::{
-    git::{self, Blobs},
+    git::Blobs,
     policy::Policy,
     status::Result,
     ui::Ui,
@@ -25,6 +25,10 @@ fn working_file(path: &str) -> Result<Option<String>> {
     }
 }
 
+fn working_manifest_file(path: &str) -> Result<Option<String>> {
+    workspace::read_disk_manifest(Path::new(path))
+}
+
 pub(super) fn run(
     reference: &str,
     allow_network: bool,
@@ -34,12 +38,15 @@ pub(super) fn run(
 ) -> Result<(String, Lockfile, Option<u64>)> {
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
-    let (tree, prefix) = git::revision_and_prefix(reference)?;
+    let (tree, prefix, mut blobs) = Blobs::open_revision(
+        reference,
+        workspace::CONFIG_FILES,
+        &workspace::DEFAULT_HOOK_FILES,
+    )?;
     let (tree, prefix) = (tree.as_str(), prefix.as_str());
     #[cfg(feature = "bench-profile")]
     drop(revision_span);
     let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
-    let mut blobs = Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
     let mut project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
     let mut working = Project::from_files_with_depth(None, max_depth, |p, hook| {
         if hook {
@@ -221,6 +228,28 @@ pub(super) fn run(
     ))
 }
 
+fn read_worktree_manifests(dirs: &[String], after: &mut BTreeMap<String, Value>) -> Result<()> {
+    #[cfg(feature = "bench-profile")]
+    let _span = locksmith::profile::span("worktree_manifests");
+    for part in crate::status::parallel_chunks(dirs, 32, 16, 16, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        for id in slice {
+            let Some(manifest) = workspace::read_manifest(id, working_manifest_file)
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            out.push((id.clone(), manifest));
+        }
+        Ok::<_, String>(out)
+    }) {
+        for (id, manifest) in part? {
+            after.insert(id, manifest);
+        }
+    }
+    Ok(())
+}
+
 fn workspace_manifests(
     project: &Project,
     working: &Project,
@@ -242,29 +271,26 @@ fn workspace_manifests(
             after,
         ]);
     }
-    let (before, after) = std::thread::scope(|scope| {
+    let (before, worktree_result) = std::thread::scope(|scope| {
         let before = scope.spawn(move || {
             workspace::manifests_with_depth(project, &mut blobs, tree, prefix, max_depth)
                 .map_err(|error| error.to_string())
         });
-        let after = (|| -> Result<_> {
-            #[cfg(feature = "bench-profile")]
-            let _span = locksmith::profile::span("worktree_manifests");
-            for id in Members::new_with_depth(working, max_depth, Path::new(prefix))?
+        let worktree_result = (|| -> Result<()> {
+            let dirs: Vec<_> = Members::new_with_depth(working, max_depth, Path::new(prefix))?
                 .working_directories(prefix)?
-            {
-                if let Some(manifest) = workspace::read_manifest(&id, working_file)? {
-                    after.insert(id, manifest);
-                }
-            }
-            Ok(after)
+                .into_iter()
+                .collect();
+            read_worktree_manifests(&dirs, &mut after)
         })();
         (
             before.join().expect("committed manifest reader panicked"),
-            after,
+            worktree_result,
         )
     });
-    Ok([before?, after?])
+    let before = before?;
+    worktree_result?;
+    Ok([before, after])
 }
 
 /// Installed importers can name generated projects whose manifests Git ignores.
@@ -309,7 +335,7 @@ fn include_generated_members(
         }
         if !after.contains_key(id)
             && directories.contains_key(id)
-            && let Some(manifest) = workspace::read_manifest(id, working_file)?
+            && let Some(manifest) = workspace::read_manifest(id, working_manifest_file)?
         {
             after.insert(id.clone(), manifest);
         }
