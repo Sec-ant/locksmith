@@ -1,3 +1,16 @@
+## 0.5.6 (2026-12-07)
+
+### Fixes
+
+- Speed up convergence on large workspaces by limiting dependency and peer updates to affected projects. Preserve unrelated pins, adopt compatible local workspace packages for range edits, and reconnect consumers when a provider's publish directory changes. Handle adding or removing the root importer.
+- Speed up dependency graph traversal and orphan pruning while preserving canonical package order and required and optional reachability. Reject non-boolean optional metadata when comparing snapshots.
+- Attribute aliased snapshot references to the correct workspaces during inspection and report unrelated invalid references during contextual merge even when duplicate snapshot recovery is needed.
+- Speed up lockfile parsing, verification, and YAML rendering while preserving unchanged source spelling and multiline values. Preserve scalar types in ordinary lockfiles, explicit YAML 1.1 documents, canonical output, and duplicate snapshot recovery, including documents with carriage-return line endings.
+- Handle spaced and chained override selectors without splitting semantic version comparators. Accept recorded catalog overrides that supply the manifest specifier and reject workspace-relative link targets that cannot be represented.
+- Fetch registry metadata with up to eight concurrent workers and avoid redundant progress messages for packages already fetched.
+- Discover explicitly included hidden workspace members beneath recursive exclusions, handle directory symlinks that replace tracked files, and reject non-regular manifests during convergence.
+- Speed up workspace validation, convergence, and revision repair by avoiding unnecessary directory traversal, reading and parsing manifests in parallel, and batching committed manifest reads through Git with bounded memory use. Git-backed commands now require Git 2.38 or later, matching the existing merge-driver requirement.
+
 ## 0.5.5 (2026-12-05)
 
 ### Fixes
