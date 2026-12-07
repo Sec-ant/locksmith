@@ -14,9 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{git::Blobs, status::Result};
 
-pub(crate) use discovery::{
-    ManifestHashes, Members, manifests, manifests_with_depth, manifests_with_depth_and_hashes,
-};
+pub(crate) use discovery::{Members, manifests, manifests_with_depth};
 
 pub const MANIFEST_NAMES: [&str; 3] = ["package.json", "package.json5", "package.yaml"];
 
@@ -89,18 +87,8 @@ pub(super) fn read_disk_manifest(path: &Path) -> Result<Option<String>> {
 
 pub(super) fn read_named_manifest(
     dir: &str,
-    read: impl FnMut(&str) -> Result<Option<String>>,
-) -> Result<Option<(&'static str, Value)>> {
-    let Some((name, path, text)) = read_manifest_text(dir, read)? else {
-        return Ok(None);
-    };
-    Ok(Some((name, parse_manifest(&path, &text)?)))
-}
-
-pub(super) fn read_manifest_text(
-    dir: &str,
     mut read: impl FnMut(&str) -> Result<Option<String>>,
-) -> Result<Option<(&'static str, String, String)>> {
+) -> Result<Option<(&'static str, Value)>> {
     for name in MANIFEST_NAMES {
         let path = if dir == "." {
             name.to_owned()
@@ -108,7 +96,7 @@ pub(super) fn read_manifest_text(
             format!("{dir}/{name}")
         };
         let Some(text) = read(&path)? else { continue };
-        return Ok(Some((name, path, text)));
+        return Ok(Some((name, parse_manifest(&path, &text)?)));
     }
     Ok(None)
 }

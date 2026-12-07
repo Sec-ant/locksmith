@@ -139,8 +139,8 @@ fn commands_follow_native_git_chained_manifest_replacements_and_depth_limit() {
     assert!(converged.status.success(), "{}", report(&converged));
     assert_eq!(graph(&converged.stdout), graph(working_lock.as_bytes()));
 
-    // Extend the chain beyond Git's depth limit. No local lookup may return
-    // an intermediate object after native Git has refused the chain.
+    // Extend the chain beyond Git's depth limit. Repair must not return an
+    // intermediate object after Git has refused the chain.
     let mut tail = final_id;
     for index in 0..4 {
         let next = object(&json!({"name":format!("replacement{index}")}).to_string());
@@ -252,44 +252,36 @@ fn repair_honors_replacement_tree_ref_names_supported_by_native_git() {
 
 #[test]
 fn repair_uses_native_revision_resolution_with_reference_namespaces() {
-    for namespace_in_env in [false, true] {
-        let repo = Repo::new();
-        let root = repo.0.path();
-        let native = repo.git(&["rev-parse", "HEAD"]);
-        let lock = fs::read(root.join("pnpm-lock.yaml")).unwrap();
-        repo.side("ours");
-        repo.commit("namespaced branch tip");
-        let namespaced = repo.git(&["rev-parse", "HEAD"]);
-        assert_ne!(native, namespaced);
-        repo.git(&[
-            "update-ref",
-            "refs/namespaces/foo/refs/heads/main",
-            namespaced.trim(),
-        ]);
-        repo.git(&["update-ref", "refs/heads/main", native.trim()]);
-        if !namespace_in_env {
-            repo.git(&["config", "gitoxide.core.refsNamespace", "foo"]);
-        }
-        let run = |exe: &str, args: &[&str]| {
-            let mut command = Command::new(exe);
-            command
-                .current_dir(root)
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env_remove("GIT_NAMESPACE");
-            if namespace_in_env {
-                command.env("GIT_NAMESPACE", "foo");
-            }
-            command.output().unwrap()
-        };
-        let selected = run("git", &["rev-parse", "--verify", "main^{commit}"]);
-        assert!(selected.status.success(), "{}", report(&selected));
-        assert_eq!(String::from_utf8_lossy(&selected.stdout), native);
-        let repaired = run(CLI, &["repair", "main"]);
-        assert!(repaired.status.success(), "{}", report(&repaired));
-        assert_eq!(graph(&repaired.stdout), graph(&lock));
-    }
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let native = repo.git(&["rev-parse", "HEAD"]);
+    let lock = fs::read(root.join("pnpm-lock.yaml")).unwrap();
+    repo.side("ours");
+    repo.commit("namespaced branch tip");
+    let namespaced = repo.git(&["rev-parse", "HEAD"]);
+    assert_ne!(native, namespaced);
+    repo.git(&[
+        "update-ref",
+        "refs/namespaces/foo/refs/heads/main",
+        namespaced.trim(),
+    ]);
+    repo.git(&["update-ref", "refs/heads/main", native.trim()]);
+    let run = |exe: &str, args: &[&str]| {
+        Command::new(exe)
+            .current_dir(root)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NAMESPACE", "foo")
+            .output()
+            .unwrap()
+    };
+    let selected = run("git", &["rev-parse", "--verify", "main^{commit}"]);
+    assert!(selected.status.success(), "{}", report(&selected));
+    assert_eq!(String::from_utf8_lossy(&selected.stdout), native);
+    let repaired = run(CLI, &["repair", "main"]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(graph(&repaired.stdout), graph(&lock));
 }
 
 #[test]
@@ -427,7 +419,7 @@ fn committed_workspace_discovers_a_member_with_its_own_nested_members() {
 }
 
 #[test]
-fn repair_reads_git_recognized_commits_and_trees_when_local_decoding_is_stricter() {
+fn repair_reads_legacy_commits_and_trees_recognized_by_git() {
     let repo = Repo::new();
     let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
     let expected = graph(original.as_bytes());

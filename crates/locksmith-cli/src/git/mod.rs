@@ -10,7 +10,6 @@ use std::{
 use crate::status::Result;
 
 mod cat_file;
-pub(crate) mod local;
 mod tree;
 use cat_file::Batch;
 use tree::TreeEntry;
@@ -49,7 +48,7 @@ pub fn same_non_lock_files(left: &str, right: &str, lock_path: &str) -> Result<b
     .is_some())
 }
 
-fn revision_and_prefix_git(reference: &str) -> Result<(String, String)> {
+fn revision_and_prefix(reference: &str) -> Result<(String, String)> {
     let resolved = output(&[
         "rev-parse",
         "--show-prefix",
@@ -354,25 +353,36 @@ fn lazy_fetch_disabled() -> Result<bool> {
 /// Fetch missing selected blobs together on a blobless clone, including link targets.
 pub(crate) fn prefetch_manifests<'a>(
     objects: impl ExactSizeIterator<Item = &'a str>,
-    local: Option<&local::LocalRepo>,
 ) -> Result<()> {
     if objects.len() == 0 || lazy_fetch_disabled()? {
         return Ok(());
     }
-    if env::var_os("GIT_CONFIG_GLOBAL").is_none_or(|v| v == "/dev/null")
-        && env::var_os("GIT_CONFIG_SYSTEM").is_none()
-        && local.is_some_and(|repo| !repo.has_promisor_config)
-    {
-        return Ok(());
-    }
-    let remotes = optional_output(&[
+    let Some(config) = optional_output(&[
         "config",
         "--null",
-        "--type=bool",
         "--get-regexp",
-        r"^remote\..*\.promisor$",
-    ])?;
+        r"^(remote\..*\.promisor|extensions\.partialclone)$",
+    ])?
+    else {
+        return Ok(());
+    };
+    let config = std::str::from_utf8(&config)?;
     let mut names = BTreeSet::new();
+    // Delegate boolean parsing (including implicit values) to Git.
+    let remotes = if config
+        .split_terminator('\0')
+        .any(|record| record.starts_with("remote."))
+    {
+        optional_output(&[
+            "config",
+            "--null",
+            "--type=bool",
+            "--get-regexp",
+            r"^remote\..*\.promisor$",
+        ])?
+    } else {
+        None
+    };
     if let Some(remotes) = remotes.as_deref() {
         names.extend(
             std::str::from_utf8(remotes)?
@@ -386,9 +396,11 @@ pub(crate) fn prefetch_manifests<'a>(
     }
     // Older partial clones identify their promisor remote with the repository
     // extension rather than remote.<name>.promisor.
-    let extension = optional_output(&["config", "--null", "--get", "extensions.partialclone"])?;
-    if let Some(extension) = extension.as_deref() {
-        let name = std::str::from_utf8(extension)?.trim_end_matches('\0');
+    if let Some(name) = config
+        .split_terminator('\0')
+        .filter_map(|record| record.strip_prefix("extensions.partialclone\n"))
+        .next_back()
+    {
         names.insert(name);
     }
     if names.len() != 1 {
@@ -464,20 +476,15 @@ fn command_with_input(mut command: Command, input: &[u8]) -> Result<Output> {
     })
 }
 
-/// Reuse the content stream and start a metadata stream only for size-limited reads.
+/// Reuse a buffered cat-file stream for both blob metadata and contents.
 pub struct Blobs {
     pub conflicts: BTreeSet<Vec<u8>>,
     config_files: &'static [&'static str],
     hook_files: &'static [&'static str],
     directories: BTreeMap<String, BTreeMap<Vec<u8>, TreeEntry>>,
     config_entries: BTreeMap<String, BTreeMap<Vec<u8>, TreeEntry>>,
-    commit_trees: BTreeMap<String, String>,
-    commit_parents: BTreeMap<String, Vec<String>>,
-    local: Option<local::LocalRepo>,
-    contents_command: Command,
-    contents: Option<Batch>,
-    check_command: Command,
-    check: Option<Batch>,
+    batch_command: Command,
+    batch: Option<Batch>,
 }
 
 impl Blobs {
@@ -485,9 +492,7 @@ impl Blobs {
         config_files: &'static [&'static str],
         hook_files: &'static [&'static str],
     ) -> Result<Self> {
-        let mut this = Self::spawn(|| Command::new("git"), config_files, hook_files)?;
-        this.local = local::LocalRepo::discover();
-        Ok(this)
+        Self::spawn(|| Command::new("git"), config_files, hook_files)
     }
 
     pub fn open_revision(
@@ -495,17 +500,8 @@ impl Blobs {
         config_files: &'static [&'static str],
         hook_files: &'static [&'static str],
     ) -> Result<(String, String, Self)> {
-        let local = local::LocalRepo::discover();
-        let (commit, prefix) = if let Some(repo) = &local
-            && let Some(commit) = repo.resolve_commit(reference)
-        {
-            (commit, repo.prefix.clone())
-        } else {
-            revision_and_prefix_git(reference)?
-        };
-        let mut this = Self::spawn(|| Command::new("git"), config_files, hook_files)?;
-        this.local = local;
-        Ok((commit, prefix, this))
+        let (commit, prefix) = revision_and_prefix(reference)?;
+        Ok((commit, prefix, Self::open(config_files, hook_files)?))
     }
 
     fn spawn(
@@ -513,88 +509,32 @@ impl Blobs {
         config_files: &'static [&'static str],
         hook_files: &'static [&'static str],
     ) -> Result<Self> {
+        let mut batch_command = command();
+        batch_command.args(["cat-file", "--batch-command", "--buffer"]);
         Ok(Self {
             conflicts: BTreeSet::new(),
             config_files,
             hook_files,
             directories: BTreeMap::new(),
             config_entries: BTreeMap::new(),
-            commit_trees: BTreeMap::new(),
-            commit_parents: BTreeMap::new(),
-            local: None,
-            contents_command: {
-                let mut cmd = command();
-                cmd.args(["cat-file", "--batch"]);
-                cmd
-            },
-            contents: None,
-            check_command: {
-                let mut check = command();
-                check.args(["cat-file", "--batch-check"]);
-                check
-            },
-            check: None,
+            batch_command,
+            batch: None,
         })
     }
 
-    pub(crate) fn local_repo(&self) -> Option<&local::LocalRepo> {
-        self.local.as_ref()
-    }
-
-    fn contents_batch(&mut self) -> Result<&mut Batch> {
-        if self.contents.is_none() {
-            self.contents = Some(Batch::open(&mut self.contents_command)?);
+    fn batch(&mut self) -> Result<&mut Batch> {
+        if self.batch.is_none() {
+            self.batch = Some(Batch::open(&mut self.batch_command)?);
         }
-        Ok(self.contents.as_mut().expect("initialized batch"))
-    }
-
-    fn check_batch(&mut self) -> Result<&mut Batch> {
-        if self.check.is_none() {
-            self.check = Some(Batch::open(&mut self.check_command)?);
-        }
-        Ok(self.check.as_mut().expect("initialized batch"))
+        Ok(self.batch.as_mut().expect("initialized batch"))
     }
 
     pub(crate) fn parents(&mut self, commit: &str) -> Result<Vec<String>> {
-        match self
-            .local
-            .as_ref()
-            .and_then(|repo| repo.is_shallow_boundary(commit))
-        {
-            Some(true) => return Ok(Vec::new()),
-            Some(false) => {
-                if let Some(parents) = self.commit_parents.get(commit) {
-                    return Ok(parents.clone());
-                }
-                if let Some((ObjectKind::Commit, bytes)) = self.read_raw_object(commit)?
-                    && let Some((tree, parents)) = local::parse_commit(&bytes)
-                {
-                    self.commit_trees.insert(commit.to_owned(), tree);
-                    self.commit_parents
-                        .insert(commit.to_owned(), parents.clone());
-                    return Ok(parents);
-                }
-            }
-            None => {}
-        }
         Ok(output(&["rev-list", "--parents", "-1", commit])?
             .split_whitespace()
             .skip(1)
             .map(str::to_owned)
             .collect())
-    }
-
-    pub(crate) fn read_raw_object(
-        &mut self,
-        object: &str,
-    ) -> Result<Option<(ObjectKind, Vec<u8>)>> {
-        if let Some(repo) = &self.local
-            && let Some(local::LooseObject::Found(kind, bytes)) =
-                repo.reader().read_object(object, usize::MAX)
-        {
-            return Ok(Some((kind, bytes)));
-        }
-        Ok(None)
     }
 
     #[cfg(test)]
@@ -610,71 +550,22 @@ impl Blobs {
 
     /// Uncompressed sizes of the actual blobs, including replacement objects.
     pub(crate) fn blob_sizes_batch(&mut self, oids: &[String]) -> Result<Vec<Option<usize>>> {
-        let mut sizes: Vec<_> = if let Some(repo) = &self.local {
-            crate::status::parallel_chunks(oids, 32, 16, 16, |slice| {
-                let reader = repo.reader();
-                slice
-                    .iter()
-                    .map(|id| reader.blob_size(id))
-                    .collect::<Vec<_>>()
-            })
+        self.batch()?
+            .headers(oids)?
             .into_iter()
-            .flatten()
+            .zip(oids)
+            .map(|(header, id)| match header {
+                Some((_, true, length)) => Ok(Some(length)),
+                Some((_, false, _)) => Err(format!("expected a Git blob at {id}").into()),
+                None => Ok(None),
+            })
             .collect()
-        } else {
-            vec![None; oids.len()]
-        };
-        for (id, size) in oids.iter().zip(&mut sizes) {
-            if size.is_none()
-                && let Some((_, blob, length)) = self.check_batch()?.header(id)?
-            {
-                if !blob {
-                    return Err(format!("expected a Git blob at {id}").into());
-                }
-                *size = Some(length);
-            }
-        }
-        Ok(sizes)
     }
 
-    /// Read many blob objects efficiently, decompressing loose objects in parallel
-    /// and pipelining any packed misses over `cat-file --batch`.
+    /// Buffer many content requests to avoid a pipe round trip for every blob.
     pub fn read_objects_batch(&mut self, oids: &[String]) -> Result<Vec<Option<String>>> {
-        let mut results: Vec<Option<Vec<u8>>> = vec![None; oids.len()];
-        let mut misses: Vec<usize> = Vec::new();
-        if let Some(repo) = &self.local {
-            let parts = crate::status::parallel_chunks(oids, 32, 16, 16, |slice| {
-                let reader = repo.reader();
-                slice
-                    .iter()
-                    .map(|id| match reader.read_object(id, usize::MAX) {
-                        // Packed delta decoding may leave a large scratch
-                        // capacity on a small result. Retain only the blob.
-                        Some(local::LooseObject::Found(ObjectKind::Blob, bytes)) => {
-                            Some(bytes.into_boxed_slice().into_vec())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let mut idx = 0;
-            for part in parts {
-                for val in part {
-                    if let Some(bytes) = val {
-                        results[idx] = Some(bytes);
-                    } else {
-                        misses.push(idx);
-                    }
-                    idx += 1;
-                }
-            }
-        } else {
-            misses.extend(0..oids.len());
-        }
-        for idx in misses {
-            results[idx] = self.contents_batch()?.read_blob(&oids[idx], usize::MAX)?;
-        }
-        results
+        self.batch()?
+            .read_blobs(oids, usize::MAX)?
             .into_iter()
             .zip(oids)
             .map(|(opt, id)| {
@@ -685,24 +576,11 @@ impl Blobs {
     }
 
     fn bytes(&mut self, object: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-        if let Some(repo) = &self.local
-            && let Some(loose) = repo.reader().read_object(object, limit)
-        {
-            return match loose {
-                local::LooseObject::Found(ObjectKind::Blob, bytes) => Ok(Some(bytes)),
-                local::LooseObject::Found(_, _) => {
-                    Err(format!("expected a Git blob at {object}").into())
-                }
-                local::LooseObject::TooLarge => {
-                    Err(format!("Git blob {object} exceeds {limit} bytes").into())
-                }
-            };
-        }
         let checked;
         let object = if limit == usize::MAX {
             object
         } else {
-            let Some((id, blob, length)) = self.check_batch()?.header(object)? else {
+            let Some((id, blob, length)) = self.batch()?.header(object)? else {
                 return Ok(None);
             };
             if !blob {
@@ -714,7 +592,7 @@ impl Blobs {
             checked = id;
             checked.as_str()
         };
-        self.contents_batch()?.read_blob(object, limit)
+        self.batch()?.read_blob(object, limit)
     }
 }
 

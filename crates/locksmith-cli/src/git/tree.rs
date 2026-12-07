@@ -2,7 +2,7 @@
 //! need to be UTF-8; symlink targets and merge-tree conflict paths are raw bytes.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Blobs, local, output_bytes};
+use super::{Blobs, output_bytes};
 use crate::status::Result;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,112 +50,9 @@ pub(super) struct TreeEntry {
     id: String,
 }
 
-pub(crate) type RawTreeEntry = (ObjectKind, String, Vec<u8>);
-
 impl Blobs {
-    fn cache_parsed_tree(&mut self, tree_oid: &str, bytes: &[u8]) -> bool {
-        let hash_kind = if tree_oid.len() == 64 {
-            gix::hash::Kind::Sha256
-        } else {
-            gix::hash::Kind::Sha1
-        };
-        let Some(parsed) = local::parse_tree(bytes, hash_kind) else {
-            return false;
-        };
-        let directory = parsed
-            .into_iter()
-            .map(|(kind, id, name)| (name, TreeEntry { kind, id }))
-            .collect();
-        self.directories.insert(tree_oid.to_owned(), directory);
-        true
-    }
-
-    pub(crate) fn resolve_tree_oid(&mut self, tree_or_commit: &str) -> Result<Option<String>> {
-        if let Some(tree) = self.commit_trees.get(tree_or_commit) {
-            return Ok(Some(tree.clone()));
-        }
-        if !super::oid(tree_or_commit) {
-            return Ok(None);
-        }
-        match self.read_raw_object(tree_or_commit)? {
-            Some((ObjectKind::Tree, bytes)) => {
-                self.cache_parsed_tree(tree_or_commit, &bytes);
-                Ok(Some(tree_or_commit.to_owned()))
-            }
-            Some((ObjectKind::Commit, bytes)) => {
-                let Some((tree, parents)) = local::parse_commit(&bytes) else {
-                    return Ok(None);
-                };
-                self.commit_trees
-                    .insert(tree_or_commit.to_owned(), tree.clone());
-                self.commit_parents
-                    .insert(tree_or_commit.to_owned(), parents);
-                Ok(Some(tree))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn tree_directory(
-        &mut self,
-        tree_or_commit: &str,
-    ) -> Result<Option<&BTreeMap<Vec<u8>, TreeEntry>>> {
-        let key = if self.directories.contains_key(tree_or_commit) {
-            tree_or_commit.to_owned()
-        } else if let Some(tree_oid) = self.resolve_tree_oid(tree_or_commit)? {
-            if !self.directories.contains_key(&tree_oid) {
-                let Some((ObjectKind::Tree, bytes)) = self.read_raw_object(&tree_oid)? else {
-                    return Ok(None);
-                };
-                if !self.cache_parsed_tree(&tree_oid, &bytes) {
-                    return Ok(None);
-                }
-            }
-            tree_oid
-        } else {
-            return Ok(None);
-        };
-        Ok(self.directories.get(&key))
-    }
-
-    pub(crate) fn tree_entries_list(
-        &mut self,
-        tree_or_commit: &str,
-    ) -> Result<Option<Vec<RawTreeEntry>>> {
-        Ok(self.tree_directory(tree_or_commit)?.map(|dir| {
-            dir.iter()
-                .map(|(name, e)| (e.kind, e.id.clone(), name.clone()))
-                .collect()
-        }))
-    }
-
-    pub(crate) fn tree_subdir_oid(
-        &mut self,
-        tree_or_commit: &str,
-        subpath: &str,
-    ) -> Result<Option<String>> {
-        let Some(mut cur) = self.resolve_tree_oid(tree_or_commit)? else {
-            return Ok(None);
-        };
-        for part in subpath.split('/').filter(|p| !p.is_empty()) {
-            let next = self
-                .tree_directory(&cur)?
-                .and_then(|dir| dir.get(part.as_bytes()))
-                .filter(|e| e.kind == ObjectKind::Tree)
-                .map(|e| e.id.clone());
-            let Some(next) = next else {
-                return Ok(None);
-            };
-            cur = next;
-        }
-        Ok(Some(cur))
-    }
-
     fn entry(&mut self, tree: &str, name: &[u8]) -> Result<Option<TreeEntry>> {
         if let Some(directory) = self.directories.get(tree) {
-            return Ok(directory.get(name).cloned());
-        }
-        if let Some(directory) = self.tree_directory(tree)? {
             return Ok(directory.get(name).cloned());
         }
         let config_names = || {

@@ -198,5 +198,5 @@ Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API do
 - Locksmith never installs packages. Run `pnpm install` for that.
 - The library performs no I/O. The CLI reads project files, Git, and the registry.
 - Registry access is opt-in with `--allow-network`.
-- The Git driver requires Git 2.38 or later.
+- Git-backed commands (`converge`, revision-based `repair`, and the Git driver) require Git 2.38 or later.
 - Writing commands finish assembling and checking their result before writing YAML. Use `validate` to check every record in a lockfile, including records outside repair scope.

@@ -10,7 +10,7 @@ use locksmith::{Lockfile, ManifestChange};
 use serde_json::Value;
 
 use crate::{
-    git::{self, Blobs},
+    git::Blobs,
     policy::Policy,
     status::Result,
     ui::Ui,
@@ -228,80 +228,16 @@ pub(super) fn run(
     ))
 }
 
-fn try_fast_worktree_directories(
-    working: &Project,
-    repo: &git::local::LocalRepo,
-    prefix: &str,
-    max_depth: usize,
-) -> Option<Vec<String>> {
-    // The resolved Git revision may come from the subprocess fallback.
-    // Require Gitoxide's own worktree prefix to identify the root as well.
-    if !prefix.is_empty() || !repo.prefix.is_empty() || max_depth != 0 {
-        return None;
-    }
-    let members = Members::new_with_depth(working, max_depth, Path::new(prefix)).ok()?;
-    if !members.is_simple_workspace() {
-        return None;
-    }
-    let paths = repo.simple_index_paths()?;
-    let canonical_root = std::env::current_dir().ok()?.canonicalize().ok()?;
-    let (candidates, has_symlinks) = members
-        .candidate_directories_on_disk_info(&canonical_root)
-        .ok()?;
-    if has_symlinks {
-        return None;
-    }
-    // Require every candidate on disk to have a tracked package.json and every
-    // tracked member manifest in the index to be present in candidates.
-    for id in candidates.keys() {
-        if !paths.contains(&format!("{id}/package.json")) {
-            return None;
-        }
-    }
-    for path in &paths {
-        if let Some((dir, name)) = path.rsplit_once('/')
-            && workspace::MANIFEST_NAMES.contains(&name)
-            && members.contains(dir)
-            && !candidates.contains_key(dir)
-        {
-            return None;
-        }
-    }
-    Some(candidates.into_keys().collect())
-}
-
-fn read_worktree_manifests(
-    dirs: &[String],
-    committed: Option<(
-        gix::hash::Kind,
-        &BTreeMap<String, Value>,
-        &workspace::ManifestHashes,
-    )>,
-    after: &mut BTreeMap<String, Value>,
-) -> Result<()> {
+fn read_worktree_manifests(dirs: &[String], after: &mut BTreeMap<String, Value>) -> Result<()> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("worktree_manifests");
     for part in crate::status::parallel_chunks(dirs, 32, 16, 16, |slice| {
         let mut out = Vec::with_capacity(slice.len());
         for id in slice {
-            let Some((name, path, text)) = workspace::read_manifest_text(id, working_manifest_file)
+            let Some(manifest) = workspace::read_manifest(id, working_manifest_file)
                 .map_err(|error| error.to_string())?
             else {
                 continue;
-            };
-            // Reuse a parse only when both sides selected the same manifest
-            // format and the actual bytes read on each side have the same hash.
-            let reused = committed.and_then(|(kind, before, hashes)| {
-                let (committed_name, expected) = hashes.get(id)?;
-                (committed_name == name
-                    && gix::objs::compute_hash(kind, gix::objs::Kind::Blob, text.as_bytes())
-                        .is_ok_and(|actual| actual == *expected))
-                .then(|| &before[id])
-            });
-            let manifest = if let Some(manifest) = reused {
-                manifest.clone()
-            } else {
-                workspace::parse_manifest(&path, &text).map_err(|error| error.to_string())?
             };
             out.push((id.clone(), manifest));
         }
@@ -335,45 +271,25 @@ fn workspace_manifests(
             after,
         ]);
     }
-    let local_repo = blobs.local_repo().cloned();
-    let hash_kind = local_repo.as_ref().map(|repo| repo.hash_kind);
-    let (before_res, dirs_res) = std::thread::scope(|scope| {
+    let (before, worktree_result) = std::thread::scope(|scope| {
         let before = scope.spawn(move || {
-            workspace::manifests_with_depth_and_hashes(
-                project, &mut blobs, tree, prefix, max_depth, hash_kind,
-            )
-            .map_err(|error| error.to_string())
+            workspace::manifests_with_depth(project, &mut blobs, tree, prefix, max_depth)
+                .map_err(|error| error.to_string())
         });
-        let directories = (|| -> Result<Option<Vec<String>>> {
-            let dirs = if let Some(repo) = local_repo.as_ref()
-                && let Some(dirs) = try_fast_worktree_directories(working, repo, prefix, max_depth)
-            {
-                dirs
-            } else {
-                Members::new_with_depth(working, max_depth, Path::new(prefix))?
-                    .working_directories(prefix)?
-                    .into_iter()
-                    .collect()
-            };
-            if hash_kind.is_none() {
-                // No reusable committed hashes: keep reading and parsing
-                // the worktree concurrently with the committed manifests.
-                read_worktree_manifests(&dirs, None, &mut after)?;
-                Ok(None)
-            } else {
-                Ok(Some(dirs))
-            }
+        let worktree_result = (|| -> Result<()> {
+            let dirs: Vec<_> = Members::new_with_depth(working, max_depth, Path::new(prefix))?
+                .working_directories(prefix)?
+                .into_iter()
+                .collect();
+            read_worktree_manifests(&dirs, &mut after)
         })();
         (
             before.join().expect("committed manifest reader panicked"),
-            directories,
+            worktree_result,
         )
     });
-    let (before, committed_hashes) = before_res?;
-    if let Some(dirs) = dirs_res? {
-        let reuse = hash_kind.map(|kind| (kind, &before, &committed_hashes));
-        read_worktree_manifests(&dirs, reuse, &mut after)?;
-    }
+    let before = before?;
+    worktree_result?;
     Ok([before, after])
 }
 

@@ -73,19 +73,6 @@ pub fn manifests_with_depth(
     prefix: &str,
     max_parent_depth: usize,
 ) -> Result<BTreeMap<String, Value>> {
-    Ok(manifests_with_depth_and_hashes(project, blobs, tree, prefix, max_parent_depth, None)?.0)
-}
-
-pub(crate) type ManifestHashes = BTreeMap<String, (String, gix::ObjectId)>;
-
-pub fn manifests_with_depth_and_hashes(
-    project: &Project,
-    blobs: &mut Blobs,
-    tree: &str,
-    prefix: &str,
-    max_parent_depth: usize,
-    hash_kind: Option<gix::hash::Kind>,
-) -> Result<(BTreeMap<String, Value>, ManifestHashes)> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("committed_manifests");
     let mut manifests = if project.has_root_manifest {
@@ -93,11 +80,10 @@ pub fn manifests_with_depth_and_hashes(
     } else {
         BTreeMap::new()
     };
-    let mut manifest_hashes = BTreeMap::new();
     if project.workspace {
         let members = Members::new_with_depth(project, max_parent_depth, Path::new(prefix))?;
         if members.include.is_empty() {
-            return Ok((manifests, manifest_hashes));
+            return Ok(manifests);
         }
         let mut paths = BTreeMap::new();
         for (parent_prefix, descend) in &members.descend {
@@ -134,10 +120,7 @@ pub fn manifests_with_depth_and_hashes(
                 blobs,
             )?;
         }
-        git::prefetch_manifests(
-            paths.values().map(|(_, _, id)| id.as_str()),
-            blobs.local_repo(),
-        )?;
+        git::prefetch_manifests(paths.values().map(|(_, _, id)| id.as_str()))?;
         if !blobs.conflicts.is_empty() {
             blobs.check_linked_conflicts(
                 tree,
@@ -157,40 +140,24 @@ pub fn manifests_with_depth_and_hashes(
                 for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
                     slice
                         .iter()
-                        .map(|((id, blob_path, name, _), text)| {
+                        .map(|((id, blob_path, _, _), text)| {
                             let text = text
                                 .as_deref()
                                 .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
                             let manifest =
                                 parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
-                            // The object database's requested OID may differ from
-                            // the identity of the bytes actually returned (e.g.
-                            // replacement refs). Hash the source we parsed instead.
-                            let identity = hash_kind
-                                .and_then(|kind| {
-                                    gix::objs::compute_hash(
-                                        kind,
-                                        gix::objs::Kind::Blob,
-                                        text.as_bytes(),
-                                    )
-                                    .ok()
-                                })
-                                .map(|hash| (name.clone(), hash));
-                            Ok::<_, String>((id.clone(), identity, manifest))
+                            Ok::<_, String>((id.clone(), manifest))
                         })
                         .collect::<std::result::Result<Vec<_>, _>>()
                 }) {
-                    for (id, identity, manifest) in part? {
-                        if let Some(identity) = identity {
-                            manifest_hashes.insert(id.clone(), identity);
-                        }
+                    for (id, manifest) in part? {
                         manifests.insert(id, manifest);
                     }
                 }
             }
         }
     }
-    Ok((manifests, manifest_hashes))
+    Ok(manifests)
 }
 
 const GLOB_OPTIONS: MatchOptions = MatchOptions {
@@ -308,10 +275,6 @@ impl Members {
         Ok(this)
     }
 
-    pub(crate) fn is_simple_workspace(&self) -> bool {
-        !self.include.is_empty() && self.descend.len() == 1 && self.descend.contains_key("")
-    }
-
     pub fn working_directories(&self, prefix: &str) -> Result<BTreeSet<String>> {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("worktree_member_discovery");
@@ -321,8 +284,8 @@ impl Members {
         }
         let args = [
             "ls-files",
-            "-zcv",
-            "--stage",
+            "-z",
+            "--cached",
             "--others",
             "--exclude-standard",
         ];
@@ -350,19 +313,6 @@ impl Members {
             command.extend(args);
             command.extend(exclude.as_deref());
             git::stream_paths(&command, |paths| {
-                // An indexed regular file may have become a directory symlink in the worktree.
-                let changed = git::output_bytes(&[
-                    "-C",
-                    from,
-                    "diff-files",
-                    "--relative",
-                    "--name-only",
-                    "-z",
-                    "--diff-filter=T",
-                    "--",
-                    ".",
-                ])?;
-                let changed: BTreeSet<_> = changed.split(|&b| b == 0).collect();
                 let mut record = Vec::new();
                 loop {
                     record.clear();
@@ -373,23 +323,7 @@ impl Members {
                     if record.is_empty() {
                         continue;
                     }
-                    let (path, possible_link) = if let Some(path) = record.strip_prefix(b"? ") {
-                        (path, true)
-                    } else {
-                        let tab = record
-                            .iter()
-                            .position(|&b| b == b'\t')
-                            .ok_or("invalid git ls-files entry")?;
-                        let path = &record[tab + 1..];
-                        (
-                            path,
-                            record.get(2..8) == Some(b"120000")
-                                || changed.contains(path)
-                                || record[0].is_ascii_lowercase()
-                                || record[0] == b'S',
-                        )
-                    };
-                    let Ok(git_path) = std::str::from_utf8(path) else {
+                    let Ok(git_path) = std::str::from_utf8(record) else {
                         continue;
                     };
                     let logical;
@@ -406,14 +340,15 @@ impl Members {
                         directories.insert(importer_id(&root, id));
                     }
                     // Git lists a directory symlink itself, never its member manifests.
-                    if !possible_link || !self.may_visit(path, descend) {
+                    // Inspect the worktree type, since the index may still describe a file.
+                    if !self.may_visit(path, descend) {
                         continue;
                     }
                     let link = base.join(git_path);
                     match fs::symlink_metadata(&link) {
                         Ok(meta) if meta.file_type().is_symlink() => {}
                         Ok(_) => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) if unresolvable_directory(&e) => continue,
                         Err(e) => return Err(e.into()),
                     }
                     let Some(target) = linked_directory(&link)? else {
@@ -422,7 +357,6 @@ impl Members {
                     let mut ancestors: BTreeSet<_> =
                         link.ancestors().skip(1).map(Path::to_owned).collect();
                     if ancestors.insert(target.clone()) {
-                        let mut has_symlinks = false;
                         self.visit(
                             &target,
                             path,
@@ -430,7 +364,6 @@ impl Members {
                             &mut ancestors,
                             false,
                             false,
-                            &mut has_symlinks,
                             &mut |id, _| {
                                 directories.insert(importer_id(&root, id));
                             },
@@ -452,7 +385,7 @@ impl Members {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("disk_member_discovery");
         let members = Self::new_with_depth(project, max_parent_depth, root)?;
-        Ok(members.walk_disk(root, false)?.0)
+        members.walk_disk(root, false)
     }
 
     /// Discover candidate member directories on disk without visiting leaf children.
@@ -464,25 +397,15 @@ impl Members {
         #[cfg(feature = "bench-profile")]
         let _span = locksmith::profile::span("disk_member_discovery");
         let members = Self::new_with_depth(project, max_parent_depth, root)?;
-        Ok(members.walk_disk(root, true)?.0)
-    }
-
-    pub(crate) fn candidate_directories_on_disk_info(
-        &self,
-        root: &Path,
-    ) -> Result<(BTreeMap<String, PathBuf>, bool)> {
-        #[cfg(feature = "bench-profile")]
-        let _span = locksmith::profile::span("disk_member_discovery");
-        self.walk_disk(root, true)
+        members.walk_disk(root, true)
     }
 
     fn walk_disk(
         &self,
         root: &Path,
         skip_leaf_read_dir: bool,
-    ) -> Result<(BTreeMap<String, PathBuf>, bool)> {
+    ) -> Result<BTreeMap<String, PathBuf>> {
         let mut found = BTreeMap::new();
-        let mut has_symlinks = false;
         for (id, descend) in &self.descend {
             let path = root.join(id).canonicalize()?;
             let mut ancestors = BTreeSet::from([path.clone()]);
@@ -493,13 +416,12 @@ impl Members {
                 &mut ancestors,
                 true,
                 skip_leaf_read_dir,
-                &mut has_symlinks,
                 &mut |raw_id, directory| {
                     found.insert(importer_id(root, raw_id), directory.to_owned());
                 },
             )?;
         }
-        Ok((found, has_symlinks))
+        Ok(found)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -511,7 +433,6 @@ impl Members {
         ancestors: &mut BTreeSet<PathBuf>,
         split: bool,
         skip_leaf_read_dir: bool,
-        has_symlinks: &mut bool,
         found: &mut dyn FnMut(&str, &Path),
     ) -> Result<()> {
         let entries =
@@ -524,7 +445,6 @@ impl Members {
                 ancestors,
                 split,
                 skip_leaf_read_dir,
-                has_symlinks,
                 found,
             );
         }
@@ -537,7 +457,6 @@ impl Members {
                 ancestors,
                 split,
                 skip_leaf_read_dir,
-                has_symlinks,
                 found,
             );
         }
@@ -545,7 +464,6 @@ impl Members {
         for result in crate::status::parallel_chunks(&entries, 32, max_workers, 16, |slice| {
             let mut path = ancestors.clone();
             let mut discovered = Vec::new();
-            let mut local_symlinks = false;
             self.visit_entries(
                 slice.iter().map(Ok),
                 id,
@@ -553,15 +471,12 @@ impl Members {
                 &mut path,
                 false,
                 skip_leaf_read_dir,
-                &mut local_symlinks,
                 &mut |id, dir| discovered.push((id.to_owned(), dir.to_owned())),
             )
             .map_err(|error| error.to_string())?;
-            Ok::<_, String>((discovered, local_symlinks))
+            Ok::<_, String>(discovered)
         }) {
-            let (items, local_symlinks) = result?;
-            *has_symlinks |= local_symlinks;
-            for (id, path) in items {
+            for (id, path) in result? {
                 found(&id, &path);
             }
         }
@@ -577,7 +492,6 @@ impl Members {
         ancestors: &mut BTreeSet<PathBuf>,
         split: bool,
         skip_leaf_read_dir: bool,
-        has_symlinks: &mut bool,
         found: &mut dyn FnMut(&str, &Path),
     ) -> Result<()> {
         for entry in entries {
@@ -607,7 +521,6 @@ impl Members {
                 continue;
             }
             let path = if kind.is_symlink() {
-                *has_symlinks = true;
                 let Some(target) = linked_directory(&entry.path())? else {
                     continue;
                 };
@@ -649,177 +562,12 @@ impl Members {
                     ancestors,
                     split,
                     skip_leaf_read_dir,
-                    has_symlinks,
                     found,
                 )?;
                 ancestors.remove(&path);
             }
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_committed_paths_local(
-        &self,
-        tree: &str,
-        alias: &str,
-        prefix: &str,
-        descend: &[Pattern],
-        found: &mut BTreeMap<String, (String, String, String)>,
-        blobs: &mut Blobs,
-    ) -> Result<bool> {
-        if !alias.is_empty() {
-            return Ok(false);
-        }
-        let Some(repo) = blobs.local_repo().cloned() else {
-            return Ok(false);
-        };
-        let Some(start_oid) = blobs.tree_subdir_oid(tree, prefix.trim_end_matches('/'))? else {
-            return Ok(false);
-        };
-        let Some(root_entries) = blobs.tree_entries_list(&start_oid)? else {
-            return Ok(false);
-        };
-        let mut local_found = BTreeMap::new();
-        if !self.walk_local_tree(&repo, root_entries, "", prefix, descend, &mut local_found) {
-            return Ok(false);
-        }
-        for (id, (blob_path, name, oid)) in local_found {
-            Self::record_manifest(found, &id, &blob_path, &name, &oid);
-        }
-        Ok(true)
-    }
-
-    fn walk_local_tree(
-        &self,
-        repo: &git::local::LocalRepo,
-        entries: Vec<(git::ObjectKind, String, Vec<u8>)>,
-        rel_dir: &str,
-        prefix: &str,
-        descend: &[Pattern],
-        found: &mut BTreeMap<String, (String, String, String)>,
-    ) -> bool {
-        let mut leaf_trees: Vec<(String, String)> = Vec::new();
-        let mut recurse_trees: Vec<(String, String)> = Vec::new();
-        for (kind, oid, raw_name) in entries {
-            let Ok(name) = std::str::from_utf8(&raw_name) else {
-                continue;
-            };
-            let rel_path = if rel_dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{rel_dir}/{name}")
-            };
-            match kind {
-                git::ObjectKind::Blob => {
-                    if !rel_dir.is_empty() && MANIFEST_NAMES.contains(&name) {
-                        let normalized = importer_id(&self.root, rel_dir);
-                        if self.matches_normalized(rel_dir, &normalized) {
-                            let blob_path = format!("{prefix}{rel_path}");
-                            Self::record_manifest(found, &normalized, &blob_path, name, &oid);
-                        }
-                    }
-                }
-                git::ObjectKind::Symlink => {
-                    if self.may_visit(&rel_path, descend)
-                        || (!rel_dir.is_empty() && MANIFEST_NAMES.contains(&name))
-                    {
-                        return false;
-                    }
-                }
-                git::ObjectKind::Tree => {
-                    if !self.may_visit(&rel_path, descend) {
-                        continue;
-                    }
-                    if !self.has_globstar
-                        && !descend
-                            .iter()
-                            .any(|p| p.matches_with(&rel_path, GLOB_OPTIONS))
-                    {
-                        leaf_trees.push((rel_path, oid));
-                    } else {
-                        recurse_trees.push((rel_path, oid));
-                    }
-                }
-                git::ObjectKind::Commit => {}
-            }
-        }
-        if !leaf_trees.is_empty() {
-            let scan_leaf = |reader: &git::local::LocalReader,
-                             (child_rel, child_oid): &(String, String)|
-             -> Option<Option<(String, String, String, String)>> {
-                let git::local::LooseObject::Found(git::ObjectKind::Tree, bytes) =
-                    reader.read_object(child_oid, usize::MAX)?
-                else {
-                    return None;
-                };
-                let parsed = git::local::parse_tree(&bytes, repo.hash_kind)?;
-                let mut best: Option<(&str, String)> = None;
-                for (kind, oid, raw_name) in parsed {
-                    let Ok(name) = std::str::from_utf8(&raw_name) else {
-                        continue;
-                    };
-                    if !MANIFEST_NAMES.contains(&name) {
-                        continue;
-                    }
-                    if kind == git::ObjectKind::Symlink {
-                        return None;
-                    }
-                    if kind == git::ObjectKind::Blob {
-                        let canonical_name = MANIFEST_NAMES
-                            .iter()
-                            .copied()
-                            .find(|&n| n == name)
-                            .expect("manifest name");
-                        if best.as_ref().is_none_or(|(prev, _)| canonical_name < *prev) {
-                            best = Some((canonical_name, oid));
-                        }
-                    }
-                }
-                let Some((name, oid)) = best else {
-                    return Some(None);
-                };
-                // A leaf was selected by may_visit and does not match any
-                // descend pattern, so it is already a workspace member.
-                let normalized = importer_id(&self.root, child_rel);
-                let blob_path = format!("{prefix}{child_rel}/{name}");
-                Some(Some((normalized, blob_path, name.to_owned(), oid)))
-            };
-            for part in crate::status::parallel_chunks(&leaf_trees, 16, 16, 16, |slice| {
-                let reader = repo.reader();
-                let mut out = Vec::with_capacity(slice.len());
-                for item in slice {
-                    if let Some(found_item) = scan_leaf(&reader, item)? {
-                        out.push(found_item);
-                    }
-                }
-                Some(out)
-            }) {
-                let Some(items) = part else {
-                    return false;
-                };
-                for (id, blob_path, name, oid) in items {
-                    Self::record_manifest(found, &id, &blob_path, &name, &oid);
-                }
-            }
-        }
-        let reader = (!recurse_trees.is_empty()).then(|| repo.reader());
-        for (child_rel, child_oid) in recurse_trees {
-            let Some(git::local::LooseObject::Found(git::ObjectKind::Tree, bytes)) = reader
-                .as_ref()
-                .expect("reader")
-                .read_object(&child_oid, usize::MAX)
-            else {
-                return false;
-            };
-            let Some(parsed) = git::local::parse_tree(&bytes, repo.hash_kind) else {
-                return false;
-            };
-            if !self.walk_local_tree(repo, parsed, &child_rel, prefix, descend, found) {
-                return false;
-            }
-        }
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -833,9 +581,6 @@ impl Members {
         found: &mut BTreeMap<String, (String, String, String)>,
         blobs: &mut Blobs,
     ) -> Result<()> {
-        if self.try_committed_paths_local(tree, alias, prefix, descend, found, blobs)? {
-            return Ok(());
-        }
         let listing = git::output_bytes(&["ls-tree", "-rz", "--full-tree", object])?;
         let mut empty_links = BTreeSet::new();
         for entry in git::entries(&listing) {
@@ -1010,20 +755,21 @@ fn excluded_directory(path: &str) -> bool {
 fn linked_directory(path: &Path) -> Result<Option<PathBuf>> {
     match path.canonicalize() {
         Ok(target) => Ok(fs::metadata(&target)?.is_dir().then_some(target)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
-        #[cfg(windows)]
-        Err(e) if e.raw_os_error() == Some(1921) => Ok(None), // ERROR_CANT_RESOLVE_FILENAME
+        Err(e) if unresolvable_directory(&e) => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
+}
+
+fn unresolvable_directory(error: &std::io::Error) -> bool {
+    let absent = matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    );
+    #[cfg(unix)]
+    let absent = absent || error.raw_os_error() == Some(libc::ELOOP);
+    #[cfg(windows)]
+    let absent = absent || error.raw_os_error() == Some(1921); // ERROR_CANT_RESOLVE_FILENAME
+    absent
 }
 
 /// Normalize a parent-relative glob match without resolving symlinks in its importer ID.

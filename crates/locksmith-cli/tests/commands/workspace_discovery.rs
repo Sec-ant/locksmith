@@ -17,6 +17,38 @@ fn workspace_leaf_discovery_requires_exact_manifest_names() {
 }
 
 #[test]
+fn convergence_ignores_obsolete_nonmanifest_paths_under_replaced_directories() {
+    let repo = Repo::new();
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/**']\npmOnFail: ignore\n",
+    );
+    repo.write("apps/nonmember/notes.txt", "not a workspace member");
+    repo.commit("track an unrelated file under a recursive glob");
+    let path = repo.0.path().join("apps/nonmember");
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, "now an ordinary file").unwrap();
+    assert!(
+        repo.git(&["ls-files", "--cached", "--", "apps/nonmember"])
+            .lines()
+            .any(|p| p == "apps/nonmember/notes.txt")
+    );
+    let expected = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    let check = || {
+        let out = repo.cmd(CLI, &["converge", "HEAD"]);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(graph(&out.stdout), expected);
+    };
+    check();
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("nonmember", &path).unwrap();
+        check();
+    }
+}
+
+#[test]
 fn committed_manifests_larger_than_a_batch_budget_are_still_parsed() {
     let repo = Repo::new();
     let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
@@ -30,20 +62,9 @@ fn committed_manifests_larger_than_a_batch_budget_are_still_parsed() {
     repo.write("pnpm-lock.yaml", &lock.to_string());
     repo.commit("large manifests");
     repo.git(&["gc", "--quiet"]);
-    // Exercise both local object header reads and Git's batch-check fallback.
-    let local = repo.cmd(CLI, &["repair", "HEAD"]);
-    let native = Command::new(CLI)
-        .current_dir(repo.0.path())
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["repair", "HEAD"])
-        .output()
-        .unwrap();
-    for out in [local, native] {
-        assert!(out.status.success(), "{}", report(&out));
-        assert_eq!(graph(&out.stdout), lock);
-    }
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(graph(&out.stdout), lock);
 }
 
 #[test]

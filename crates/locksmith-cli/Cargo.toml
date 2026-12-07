@@ -46,7 +46,6 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 base64.workspace = true
 cap-std = "3"
 cap-fs-ext = "3"
-gix = { version = "0.90", default-features = false, features = ["revision", "index", "sha1", "sha256", "pack-cache-lru-static", "parallel"] }
 sugar_path = "3.0.0"
 
 [target.'cfg(unix)'.dependencies]

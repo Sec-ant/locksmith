@@ -60,11 +60,7 @@ fn convergence_observes_deleted_tracked_members() {
 
 #[test]
 fn workspace_commands_respect_native_git_replacement_namespaces() {
-    for (gix_namespace, git_namespace) in [
-        ("refs/other/", None),
-        ("/invalid", None),
-        ("refs/other/", Some("refs/custom-replacements/")),
-    ] {
+    for git_namespace in [None, Some("refs/custom-replacements/")] {
         let repo = Repo::new();
         let root = repo.0.path();
         let member = "apps/web/package.json";
@@ -89,7 +85,6 @@ fn workspace_commands_respect_native_git_replacement_namespaces() {
             original.trim()
         );
         repo.git(&["update-ref", &replace_ref, replacement.trim()]);
-        repo.git(&["config", "gitoxide.objects.replaceRefBase", gix_namespace]);
         let run = |exe: &str, args: &[&str]| {
             let mut cmd = Command::new(exe);
             cmd.current_dir(root)
@@ -103,9 +98,8 @@ fn workspace_commands_respect_native_git_replacement_namespaces() {
             cmd.output().unwrap()
         };
 
-        // Prove backend-independent semantics through the actual CLI:
-        // Git's committed object differs from the disk manifest even when
-        // the original object is still readable in the local object store.
+        // Git's committed object differs from the disk manifest regardless
+        // of whether the original object still exists in the object store.
         let (prefix, rest) = original.trim().split_at(2);
         for original_present in [true, false] {
             if !original_present {
