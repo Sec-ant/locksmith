@@ -548,6 +548,13 @@ impl Blobs {
         Ok(self.contents.as_mut().expect("initialized batch"))
     }
 
+    fn check_batch(&mut self) -> Result<&mut Batch> {
+        if self.check.is_none() {
+            self.check = Some(Batch::open(&mut self.check_command)?);
+        }
+        Ok(self.check.as_mut().expect("initialized batch"))
+    }
+
     pub(crate) fn parents(&mut self, commit: &str) -> Result<Vec<String>> {
         match self
             .local
@@ -601,6 +608,35 @@ impl Blobs {
             .transpose()
     }
 
+    /// Uncompressed sizes of the actual blobs, including replacement objects.
+    pub(crate) fn blob_sizes_batch(&mut self, oids: &[String]) -> Result<Vec<Option<usize>>> {
+        let mut sizes: Vec<_> = if let Some(repo) = &self.local {
+            crate::status::parallel_chunks(oids, 32, 16, 16, |slice| {
+                let reader = repo.reader();
+                slice
+                    .iter()
+                    .map(|id| reader.blob_size(id))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            vec![None; oids.len()]
+        };
+        for (id, size) in oids.iter().zip(&mut sizes) {
+            if size.is_none()
+                && let Some((_, blob, length)) = self.check_batch()?.header(id)?
+            {
+                if !blob {
+                    return Err(format!("expected a Git blob at {id}").into());
+                }
+                *size = Some(length);
+            }
+        }
+        Ok(sizes)
+    }
+
     /// Read many blob objects efficiently, decompressing loose objects in parallel
     /// and pipelining any packed misses over `cat-file --batch`.
     pub fn read_objects_batch(&mut self, oids: &[String]) -> Result<Vec<Option<String>>> {
@@ -612,7 +648,11 @@ impl Blobs {
                 slice
                     .iter()
                     .map(|id| match reader.read_object(id, usize::MAX) {
-                        Some(local::LooseObject::Found(ObjectKind::Blob, bytes)) => Some(bytes),
+                        // Packed delta decoding may leave a large scratch
+                        // capacity on a small result. Retain only the blob.
+                        Some(local::LooseObject::Found(ObjectKind::Blob, bytes)) => {
+                            Some(bytes.into_boxed_slice().into_vec())
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -662,11 +702,7 @@ impl Blobs {
         let object = if limit == usize::MAX {
             object
         } else {
-            let check = match &mut self.check {
-                Some(check) => check,
-                None => self.check.insert(Batch::open(&mut self.check_command)?),
-            };
-            let Some((id, blob, length)) = check.header(object)? else {
+            let Some((id, blob, length)) = self.check_batch()?.header(object)? else {
                 return Ok(None);
             };
             if !blob {

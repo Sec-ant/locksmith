@@ -587,40 +587,53 @@ fn failing_all_bootstraps_returns_target_branch_error() {
 fn many_unresolved_bootstrap_snapshots_do_not_hide_an_independent_invalid_reference() {
     use locksmith::MergeInput;
     let good = "lockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm: {specifier: 12.21.0, version: 12.21.0}\npackages:\n  pnpm@12.21.0: {resolution: {}}\nsnapshots:\n  pnpm@12.21.0: {}\n";
-    let mut bad = good.replace(
-        "  pnpm@12.21.0: {}\n",
-        "  pnpm@12.21.0: {dependencies: {broken: 1.0.0}}\n",
-    );
     let mut packages = String::new();
     let mut snapshots = String::new();
+    let mut preferred_snapshots = json!({"pnpm@12.21.0":{}});
     for i in 0..10 {
         packages.push_str(&format!("  spare-{i}@1.0.0: {{resolution: {{}}}}\n"));
         snapshots.push_str(&format!(
             "  spare-{i}@1.0.0: {{}}\n  spare-{i}@1.0.0: {{optional: true}}\n"
         ));
+        preferred_snapshots[format!("spare-{i}@1.0.0")] = json!({});
     }
-    bad = bad.replace("snapshots:\n", &format!("{packages}snapshots:\n"));
-    bad.push_str(&snapshots);
+    let mut preferred = good.replace("snapshots:\n", &format!("{packages}snapshots:\n"));
+    preferred.push_str(&snapshots);
     let project = "---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\n";
     let good = format!("{good}{project}");
-    let bad = format!("{bad}{project}");
     let root = json!({"packageManager":"pnpm@12.21.0"});
-    let (selected, _, _) = MergeTarget::Ours
-        .workspace_for_candidate(
-            Some(&root),
-            [good.as_str(), bad.as_str(), good.as_str()].map(MergeInput::from),
-            |lock| -> Result<_, LockfileError> {
-                let lock = lock.unwrap();
-                let configuration = WorkspaceConfig::from_pnpm_version(
-                    &json!({}),
-                    &lock.recorded_pnpm_version().unwrap(),
-                )?;
-                Ok((
-                    lock.environment().unwrap()["snapshots"].clone(),
-                    configuration,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(selected, json!({"pnpm@12.21.0":{}}));
+    for broken in [false, true] {
+        let preferred = if broken {
+            preferred.replace(
+                "  pnpm@12.21.0: {}\n",
+                "  pnpm@12.21.0: {dependencies: {broken: 1.0.0}}\n",
+            )
+        } else {
+            preferred.clone()
+        };
+        let input = format!("{preferred}{project}");
+        let (selected, _, _) = MergeTarget::Ours
+            .workspace_for_candidate(
+                Some(&root),
+                [good.as_str(), input.as_str(), good.as_str()].map(MergeInput::from),
+                |lock| -> Result<_, LockfileError> {
+                    let lock = lock.unwrap();
+                    let configuration = WorkspaceConfig::from_pnpm_version(
+                        &json!({}),
+                        &lock.recorded_pnpm_version().unwrap(),
+                    )?;
+                    Ok((
+                        lock.environment().unwrap()["snapshots"].clone(),
+                        configuration,
+                    ))
+                },
+            )
+            .unwrap();
+        let expected = if broken {
+            json!({"pnpm@12.21.0":{}})
+        } else {
+            preferred_snapshots.clone()
+        };
+        assert_eq!(selected, expected, "broken = {broken}");
+    }
 }

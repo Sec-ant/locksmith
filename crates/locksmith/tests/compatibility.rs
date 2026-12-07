@@ -159,6 +159,7 @@ fn explicit_yaml_11_uses_legacy_booleans_without_changing_other_documents() {
         "%YAML 1.1\n---\n",
         "%YAML 01.01\n---\n",
         "\u{feff}# preamble\n%YAML 1.1 # explicit version\n---\n",
+        "# header\r%YAML 1.1\n---\n",
     ] {
         let text = format!("{prefix}{body}");
         let lock = Lockfile::parse(&text).unwrap();
@@ -208,8 +209,29 @@ fn explicit_yaml_11_uses_legacy_booleans_without_changing_other_documents() {
 }
 
 #[test]
-fn invalid_plain_colons_and_interior_bom_are_not_lockfile_fields() {
-    for body in ["extra: value:\n", "\u{feff}extra: value\n"] {
+fn lone_cr_document_boundaries_keep_per_document_schema_and_original_bytes() {
+    let environment = "# header\r%YAML 1.1\r---\rlockfileVersion: '9.0'\rimporters: {'.': {packageManagerDependencies: {pnpm: {specifier: 12.21.0, version: 12.21.0}}}}\rextra: on\r...\r";
+    let project = "---\r\nlockfileVersion: '9.0'\rimporters: {'.': {}}\rextra: on\r";
+    let original = format!("{environment}{project}");
+    let lock = Lockfile::parse(&original).unwrap();
+    assert_eq!(lock.environment().unwrap()["extra"], true);
+    assert_eq!(lock.project().unwrap()["extra"], "on");
+    assert_eq!(
+        locksmith::RepairInput::recorded_pnpm_version(&original)
+            .unwrap()
+            .to_string(),
+        "12.21.0"
+    );
+    assert_eq!(lock.to_yaml(Default::default()).unwrap(), original);
+}
+
+#[test]
+fn invalid_plain_indicators_and_interior_bom_are_not_lockfile_fields() {
+    for body in [
+        "extra: value:\n",
+        "\u{feff}extra: value\n",
+        "extra: { - foo: bar }\n",
+    ] {
         assert!(Lockfile::parse(&format!("lockfileVersion: '9.0'\n{body}")).is_err());
     }
     let parsed =

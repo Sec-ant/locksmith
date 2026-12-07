@@ -30,6 +30,9 @@ impl LocalRepo {
         // GIT_NO_REPLACE_OBJECTS, not its value as a boolean.
         if env::var_os("GIT_REPLACE_REF_BASE").is_some_and(|base| base != "refs/replace/")
             || env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
+            // Gitoxide resolves relative shallow overrides from the common
+            // Git directory, while Git resolves them from the process cwd.
+            || env::var_os("GIT_SHALLOW_FILE").is_some_and(|path| Path::new(&path).is_relative())
         {
             return None;
         }
@@ -55,6 +58,18 @@ impl LocalRepo {
             .plumbing()
             .strings("gitoxide.objects.replaceRefBase")
             .is_some_and(|bases| bases.iter().any(|base| base.as_slice() != b"refs/replace/"))
+        {
+            return None;
+        }
+        // Git follows replacement chains (including its depth limit), whereas
+        // Gitoxide's object store applies only one substitution per lookup.
+        // Decline the backend as a whole so revision and tree resolution,
+        // metadata and blob reads all follow native Git's interpretation.
+        let store = repo.objects.store_ref();
+        let sources: HashSet<_> = store.replacements().map(|(source, _)| source).collect();
+        if store
+            .replacements()
+            .any(|(_, target)| sources.contains(&target))
         {
             return None;
         }
@@ -137,6 +152,15 @@ fn has_grafts(repo: &gix::Repository) -> bool {
 }
 
 impl LocalReader {
+    pub(crate) fn blob_size(&self, hash: &str) -> Option<usize> {
+        let oid = gix::ObjectId::from_hex(hash.as_bytes()).ok()?;
+        let header = self.repo.find_header(oid).ok()?;
+        if header.kind() != gix::objs::Kind::Blob {
+            return None;
+        }
+        usize::try_from(header.size()).ok()
+    }
+
     pub(crate) fn read_object(&self, hash: &str, limit: usize) -> Option<LooseObject> {
         let oid = gix::ObjectId::from_hex(hash.as_bytes()).ok()?;
         if limit < usize::MAX {

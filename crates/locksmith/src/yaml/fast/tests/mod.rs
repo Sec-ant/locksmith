@@ -116,6 +116,41 @@ fn fast_parser_defers_interior_bom_and_terminal_plain_colons() {
 }
 
 #[test]
+fn flow_keys_do_not_treat_block_sequence_indicators_as_plain_text() {
+    let yaml = "lockfileVersion: '9.0'\nextra: { - foo: bar }\n";
+    let expected = json!({"lockfileVersion": "9.0", "extra": {"- foo": "bar"}});
+    let text = Arc::new(yaml.to_owned());
+    assert!(parse_document(&text, 0..text.len()).is_none());
+    assert!(verify(yaml, &expected).is_none());
+    assert!(super::super::verify::verify(yaml, &expected).is_err());
+
+    let yaml = "lockfileVersion: '9.0'\nextra: { -foo: bar, '- foo': quoted }\n";
+    let expected = json!({"lockfileVersion": "9.0", "extra": {"-foo": "bar", "- foo": "quoted"}});
+    let text = Arc::new(yaml.to_owned());
+    let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+    let slow: Value =
+        serde_saphyr::from_str_with_options(yaml, super::super::document::options(yaml.len()))
+            .unwrap();
+    assert_eq!(Value::Object(fast), expected);
+    assert_eq!(slow, expected);
+    assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+}
+
+#[test]
+fn verifier_folds_multiline_root_flow_scalars_via_the_general_parser() {
+    let expected = json!({"extra": "hello world"});
+    let yaml = "{extra: hello\n  world}\n";
+    assert!(verify(yaml, &expected).is_none());
+    assert!(super::super::verify::verify(yaml, &expected).is_ok());
+    let single_line = "{extra: hello world}\n# trailing comment\n";
+    assert!(matches!(verify(single_line, &expected), Some(Ok(()))));
+    assert!(matches!(
+        verify(single_line, &json!({"extra": "different"})),
+        Some(Err(LockfileError::OutputMismatch))
+    ));
+}
+
+#[test]
 fn verifier_uses_the_explicit_yaml_boolean_schema() {
     let expected = json!({"extra": true});
     let yaml = "%YAML 1.1\n---\nextra: on\n";

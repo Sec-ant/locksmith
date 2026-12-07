@@ -319,8 +319,13 @@ pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>
             continue;
         }
         let prev = rule[..i].chars().next_back().expect("nonempty prefix");
+        let segment_start = delimiter.map_or(0, |d| d + 1);
         if !whitespace(prev) {
-            if !matches!(prev, '|' | '@' | ',') {
+            let tilde_range = prev == '~'
+                && pin::selector(rule[segment_start..i].trim_matches(whitespace))
+                    .1
+                    .is_some();
+            if !matches!(prev, '|' | '@' | ',') && !tilde_range {
                 delimiter = Some(i);
             }
             continue;
@@ -337,7 +342,7 @@ pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>
         // Only treat `> <after>` as a semver comparator when the active package
         // segment since the previous parent delimiter has an `@<range>` and
         // `><after>` parses as a semver range.
-        let segment = rule[delimiter.map_or(0, |d| d + 1)..i].trim_matches(whitespace);
+        let segment = rule[segment_start..i].trim_matches(whitespace);
         if pin::selector(segment).1.is_some() {
             let mut probe = String::with_capacity(after.len() + 1);
             probe.push('>');

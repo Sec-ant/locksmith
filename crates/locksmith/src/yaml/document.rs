@@ -64,6 +64,8 @@ fn begins_with_directives(part: &str) -> bool {
 }
 
 pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
+    let normalized = normalize_lone_cr(text);
+    let text = normalized.as_ref();
     let mut parts = Vec::new();
     let mut start = 0;
     let markers = text
@@ -155,19 +157,48 @@ pub(super) fn options(bytes: usize) -> serde_saphyr::Options {
 }
 
 pub(super) fn normalize_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("\r\n") || text.starts_with('\u{feff}') {
-        std::borrow::Cow::Owned(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+    if text.contains('\r') || text.starts_with('\u{feff}') {
+        let mut rest = text.trim_start_matches('\u{feff}');
+        let mut normalized = String::with_capacity(rest.len());
+        while let Some((line, after)) = rest.split_once('\r') {
+            normalized.push_str(line);
+            normalized.push('\n');
+            rest = after.strip_prefix('\n').unwrap_or(after);
+        }
+        normalized.push_str(rest);
+        std::borrow::Cow::Owned(normalized)
     } else {
         std::borrow::Cow::Borrowed(text)
     }
+}
+
+// Range scanners operate on the original bytes. Keep CRLF unchanged and
+// substitute a one-byte LF for each lone CR so their offsets stay valid.
+pub(super) fn normalize_lone_cr(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut lone = text
+        .match_indices('\r')
+        .map(|(offset, _)| offset)
+        .filter(|&offset| text.as_bytes().get(offset + 1) != Some(&b'\n'));
+    let Some(first) = lone.next() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let mut normalized = String::with_capacity(text.len());
+    let mut start = 0;
+    for offset in std::iter::once(first).chain(lone) {
+        normalized.push_str(&text[start..offset]);
+        normalized.push('\n');
+        start = offset + 1;
+    }
+    normalized.push_str(&text[start..]);
+    std::borrow::Cow::Owned(normalized)
 }
 
 pub(super) const FLOW_MAP_OPEN: char = '{';
 
 pub(super) fn document_options(part: &str) -> Result<serde_saphyr::Options, LockfileError> {
     let mut opts = options(part.len());
-    let part = part.trim_start_matches('\u{feff}');
-    let directives = begins_with_directives(part);
+    let part = normalize_lone_cr(part.trim_start_matches('\u{feff}'));
+    let directives = begins_with_directives(&part);
     // Edited submappings are parsed independently, so tag handles cannot
     // refer to declarations outside the edited range.
     if directives {

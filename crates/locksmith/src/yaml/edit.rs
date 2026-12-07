@@ -13,7 +13,7 @@ use serde_saphyr::{
 
 use super::document::{
     FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges, is_document_end,
-    options,
+    normalize_lone_cr, options,
 };
 use super::format as yaml;
 use super::source::standalone_block;
@@ -44,6 +44,7 @@ impl<'de> Deserialize<'de> for Locations {
 
 // Keep the explicit end and trailing comments outside any changed or removed entry.
 fn mapping_end(text: &str) -> usize {
+    let text = normalize_lone_cr(text);
     text.match_indices("\n...")
         .map(|(offset, _)| offset + 1)
         .find(|&offset| text[offset..].lines().next().is_some_and(is_document_end))
@@ -57,8 +58,9 @@ fn blocks(text: &str, level: usize) -> Option<Vec<(String, Range<usize>)>> {
     let mut opts = options(text.len());
     opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
     let Locations(keys) = serde_saphyr::from_str_with_options(text, opts).ok()?;
+    let normalized = normalize_lone_cr(text);
     let offsets: Vec<_> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(offset, _)| offset + 1))
+        .chain(normalized.match_indices('\n').map(|(offset, _)| offset + 1))
         .collect();
     let mut result = Vec::with_capacity(keys.len());
     let mut end = text.len();
@@ -77,7 +79,13 @@ fn blocks(text: &str, level: usize) -> Option<Vec<(String, Range<usize>)>> {
 }
 
 fn header_end(text: &str) -> Option<usize> {
-    let end = text.find('\n')? + 1;
+    let line_break = text.find(['\r', '\n'])?;
+    let end = line_break
+        + if text[line_break..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
     let header = text[..end]
         .split_once(" #")
         .map_or(&text[..end], |(key, _)| key);
@@ -211,7 +219,13 @@ pub(crate) fn rewrite_project_text(
     let raw = &text[start..end];
     let mut output = String::with_capacity(text.len());
     output.push_str(&text[..start]);
-    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if raw.contains("\r\n") {
+        "\r\n"
+    } else if raw.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    };
     if !edit_map(&mut output, raw, before, after, &mut Vec::new(), eol) {
         return Err(LockfileError::InvalidDocument(
             "cannot isolate the changed project mapping in the original YAML".into(),

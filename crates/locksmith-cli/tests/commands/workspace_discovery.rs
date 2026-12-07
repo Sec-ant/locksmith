@@ -17,6 +17,55 @@ fn workspace_leaf_discovery_requires_exact_manifest_names() {
 }
 
 #[test]
+fn committed_manifests_larger_than_a_batch_budget_are_still_parsed() {
+    let repo = Repo::new();
+    let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    for (index, mib) in [9, 9, 17].into_iter().enumerate() {
+        let importer = format!("apps/large-{index}");
+        let mut manifest = format!(r#"{{"name":"large-{index}"}}"#);
+        manifest.extend(std::iter::repeat_n(' ', mib * 1024 * 1024));
+        repo.write(&format!("{importer}/package.json"), &manifest);
+        lock["importers"][importer] = json!({});
+    }
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    repo.commit("large manifests");
+    repo.git(&["gc", "--quiet"]);
+    // Exercise both local object header reads and Git's batch-check fallback.
+    let local = repo.cmd(CLI, &["repair", "HEAD"]);
+    let native = Command::new(CLI)
+        .current_dir(repo.0.path())
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["repair", "HEAD"])
+        .output()
+        .unwrap();
+    for out in [local, native] {
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(graph(&out.stdout), lock);
+    }
+}
+
+#[test]
+fn committed_workspace_rejects_a_manifest_replaced_by_a_non_blob() {
+    let repo = Repo::new();
+    let blob = repo.git(&["rev-parse", "HEAD:apps/web/package.json"]);
+    let tree = repo.git(&["rev-parse", "HEAD:apps/web"]);
+    repo.git(&["replace", "-f", blob.trim(), tree.trim()]);
+    let out = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !out.status.success() && out.stdout.is_empty(),
+        "{}",
+        report(&out)
+    );
+    assert!(
+        report(&out).contains("expected a Git blob"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
 fn workspace_subtree_exclusions_preserve_explicit_hidden_members() {
     let repo = Repo::new();
     // pnpm 10.34.9 includes the literal hidden directory even though the

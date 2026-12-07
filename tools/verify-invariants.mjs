@@ -352,7 +352,7 @@ function verifyRefreshOptional() {
 // Proof 5: model/schema.rs::override_selector Disambiguation & Bug Proofs
 // ---------------------------------------------------------------------------
 function verifyOverrideSelector() {
-  const [A, D1, AT, GT, EQ, SP, BAR, COMMA, LT, V, TAB] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const [A, D1, AT, GT, EQ, SP, BAR, COMMA, LT, V, TAB, TILDE] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
   const whitespace = (c) => `(or (= ${c} ${SP}) (= ${c} ${TAB}))`;
 
   function emitSplit(chars, fixed, pfx) {
@@ -365,7 +365,7 @@ function verifyOverrideSelector() {
       const prev = chars[i - 1];
       const nextEq = i + 1 < length ? `(= ${chars[i + 1]} ${EQ})` : "false";
       const prevWhitespace = fixed ? whitespace(prev) : `(= ${prev} ${SP})`;
-      const prevInSet = `(or ${prevWhitespace} (= ${prev} ${BAR}) (= ${prev} ${AT}) (= ${prev} ${COMMA}))`;
+      let prevInSet = `(or ${prevWhitespace} (= ${prev} ${BAR}) (= ${prev} ${AT}) (= ${prev} ${COMMA}))`;
       let hasBefore = "false";
       let lastBefore = "-1";
       for (let j = 0; j < i; j++) {
@@ -399,6 +399,7 @@ function verifyOverrideSelector() {
           (_, j) => `(and (> ${j} ${sf}) (= ${chars[j]} ${AT}))`,
         );
         const segHasRange = segAtTerms.length ? `(or ${segAtTerms.join(" ")})` : "false";
+        prevInSet = `(or ${prevInSet} (and (= ${prev} ${TILDE}) ${segHasRange}))`;
         const fa = `${pfx}_fa_${i}`;
         decls.push(`(declare-const ${fa} Int) (assert (= ${fa} ${firstAfterIdx}))`);
         const pkgTerms = Array.from(
@@ -429,7 +430,7 @@ function verifyOverrideSelector() {
     const lines = ["(set-logic QF_LIA)"];
     for (let i = 2; i < L; i++) {
       lines.push(`(declare-const c${i} Int)`);
-      lines.push(`(assert (or ${[D1, GT, EQ, SP, TAB, BAR, COMMA, LT].map((t) => `(= c${i} ${t})`).join(" ")}))`);
+      lines.push(`(assert (or ${[D1, GT, EQ, SP, TAB, BAR, COMMA, LT, TILDE].map((t) => `(= c${i} ${t})`).join(" ")}))`);
     }
     for (let i = 2; i < L; i++) {
       const prev = chars[i - 1];
@@ -441,7 +442,7 @@ function verifyOverrideSelector() {
         firstAfter = `(ite ${ns} ${chars[j]} ${firstAfter})`;
       }
       lines.push(
-        `(assert (=> (= ${chars[i]} ${GT}) (and (or (= ${prev} ${AT}) ${whitespace(prev)} (= ${prev} ${BAR}) (= ${prev} ${COMMA})) ${hasAfter} (or (= ${firstAfter} ${EQ}) (= ${firstAfter} ${D1})))))`,
+        `(assert (=> (= ${chars[i]} ${GT}) (and (or (= ${prev} ${AT}) ${whitespace(prev)} (= ${prev} ${BAR}) (= ${prev} ${COMMA}) (= ${prev} ${TILDE})) ${hasAfter} (or (= ${firstAfter} ${EQ}) (= ${firstAfter} ${D1})))))`,
       );
     }
     const { decls, result } = emitSplit(chars, true, "p5a");
@@ -472,6 +473,9 @@ function verifyOverrideSelector() {
       [[A, AT, D1, SP, GT, SP, A, AT, LT, D1, SP, GT, V, D1], 4, "c4"],
       [[A, AT, GT, EQ, D1, SP, GT, D1], -1, "c5"],
       [[A, GT, A, AT, GT, EQ, D1, TAB, GT, D1], 1, "c6"],
+      [[A, GT, A, AT, TILDE, GT, D1], 1, "c7"],
+      [[A, AT, TILDE, GT, D1], -1, "c8"],
+      [[A, TILDE, GT, A], 2, "c9"],
     ];
     const lines = ["(set-logic QF_LIA)"];
     const conds = [];
@@ -482,7 +486,7 @@ function verifyOverrideSelector() {
     }
     lines.push(`(assert (not (and ${conds.join(" ")})))`);
     proveUnsat(
-      "5b-post: Post-fix override_selector resolves >v1, digit-prefixed packages, and compound ranges with spaces or tabs",
+      "5b-post: Post-fix override_selector resolves >v1, digit-prefixed packages, ~>, and compound ranges with spaces or tabs",
       lines.join("\n"),
     );
   }

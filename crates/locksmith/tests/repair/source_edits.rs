@@ -44,15 +44,45 @@ fn repairs_directive_documents_in_place_with_block_and_flow_roots() {
 
 #[test]
 fn changes_one_stale_catalog_pin_and_preserves_all_other_bytes() {
-    let source = LOCK
-        .replace("^1.0.0", "1.0.0")
-        .replace("stable@2.0.2: {}", "\"stable@2.0.2\": {}  # unrelated")
-        .replace('\n', "\r\n");
-    let source = source.replace("        version: 1.0.1", "        version: 1.0.1  # pin");
-    let expected = source.replace("        version: 1.0.1", "        version: 1.0.0");
-    let output = run(&source, "1.0.0", None).unwrap();
-    assert_eq!(output, expected);
-    assert_eq!(run(&output, "1.0.0", None).unwrap(), output);
+    for eol in ["\r\n", "\r"] {
+        let source = LOCK
+            .replace("^1.0.0", "1.0.0")
+            .replace("stable@2.0.2: {}", "\"stable@2.0.2\": {}  # unrelated")
+            .replace('\n', eol);
+        let source = source.replace("        version: 1.0.1", "        version: 1.0.1  # pin");
+        let expected = source.replace("        version: 1.0.1", "        version: 1.0.0");
+        let output = run(&source, "1.0.0", None).unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(run(&output, "1.0.0", None).unwrap(), output);
+    }
+}
+
+#[test]
+fn inserts_a_member_into_lone_cr_document_without_changing_its_line_endings() {
+    let source = "# header\r%YAML 1.1\r---\rlockfileVersion: '9.0'\rextra: on\rimporters:\r  .: {}\r... # keep end\r# trailing\r";
+    let manifests = BTreeMap::from([(".".into(), json!({})), ("apps/new".into(), json!({}))]);
+    let repaired = repair(
+        source,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &WorkspaceConfig::default(),
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap()
+    .to_yaml(Default::default())
+    .unwrap();
+    assert_eq!(
+        repaired,
+        source.replace("  .: {}\r", "  .: {}\r\r  apps/new: {}\r")
+    );
+    assert_eq!(
+        Lockfile::parse(&repaired).unwrap().project().unwrap()["extra"],
+        true
+    );
 }
 
 #[test]

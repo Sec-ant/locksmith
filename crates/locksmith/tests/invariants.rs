@@ -149,6 +149,15 @@ fn yaml_canonical_roundtrip_and_idempotence_for_adversarial_scalars() {
                 ..Default::default()
             })
             .unwrap_or_else(|e| panic!("canonical render {s:?}: {e}"));
+        // The downstream decoder is independent of the writer / fast reader's
+        // scalar classifier. Use the same strict boolean schema for this
+        // small, unversioned fixture.
+        let decoded: serde_json::Value = serde_saphyr::from_str_with_options(
+            &yaml,
+            serde_saphyr::options! { strict_booleans: true },
+        )
+        .unwrap_or_else(|e| panic!("decode canonical {s:?}: {e}\nyaml={yaml:?}"));
+        assert_eq!(decoded, doc, "independent roundtrip {s:?}");
         let reparsed = Lockfile::parse(&yaml)
             .unwrap_or_else(|e| panic!("reparse canonical {s:?}: {e}\nyaml={yaml:?}"));
         assert_eq!(reparsed.project(), lock.project(), "roundtrip {s:?}");
@@ -366,7 +375,7 @@ fn override_selector_handles_multi_level_and_spaced_combinators() {
 }
 
 #[test]
-fn whitespace_separates_semver_comparators_after_a_parent_selector() {
+fn semver_comparators_after_a_parent_selector_remain_part_of_the_range() {
     for range in [
         ">=1.0.0\t>1.1.0",
         ">=1.0.0\n>1.1.0",
@@ -375,6 +384,9 @@ fn whitespace_separates_semver_comparators_after_a_parent_selector() {
         ">1.1.0",
         " >1.1.0",
         "<1.0.0 || >1.1.0",
+        "~>1",
+        "~> 1",
+        "~ >1",
     ] {
         let overrides = json!({format!("app>foo@{range}"): "1.5.0"});
         let lock = Lockfile::parse(&json!({

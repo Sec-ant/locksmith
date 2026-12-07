@@ -16,6 +16,47 @@ use crate::{
 
 use super::{MANIFEST_NAMES, Project, parse_manifest, patterns};
 
+const MANIFEST_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bound raw manifest text retained while parsing a batch. Unknown-size and
+/// oversized objects get their own batch rather than being dropped or rejected.
+fn manifest_batches(sizes: &[Option<usize>]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let mut bytes = sizes.get(end)?.unwrap_or(usize::MAX);
+        let start = end;
+        end += 1;
+        while let Some(Some(next)) = sizes.get(end)
+            && bytes.saturating_add(*next) < MANIFEST_BATCH_BYTES
+        {
+            bytes += next;
+            end += 1;
+        }
+        Some(start..end)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_batches_bound_retained_raw_bytes() {
+    let budget = MANIFEST_BATCH_BYTES;
+    let sizes = [
+        Some(budget / 2),
+        Some(budget / 2 - 1),
+        Some(1),
+        Some(budget),
+        Some(budget + 1),
+        None,
+        Some(0),
+        Some(2),
+    ];
+    assert_eq!(
+        manifest_batches(&sizes).collect::<Vec<_>>(),
+        [0..2, 2..3, 3..4, 4..5, 5..6, 6..8]
+    );
+    assert_eq!(manifest_batches(&[]).count(), 0);
+}
+
 pub fn manifests(
     project: &Project,
     blobs: &mut Blobs,
@@ -109,39 +150,42 @@ pub fn manifests_with_depth_and_hashes(
             .collect();
         for entries in entries.chunks(512) {
             let oids: Vec<String> = entries.iter().map(|(_, _, _, oid)| oid.clone()).collect();
-            let texts = blobs.read_objects_batch(&oids)?;
-            let combined: Vec<_> = entries.iter().zip(texts).collect();
-            for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
-                slice
-                    .iter()
-                    .map(|((id, blob_path, name, _), text)| {
-                        let text = text
-                            .as_deref()
-                            .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
-                        let manifest =
-                            parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
-                        // The object database's requested OID may differ from
-                        // the identity of the bytes actually returned (e.g.
-                        // replacement refs). Hash the source we parsed instead.
-                        let identity = hash_kind
-                            .and_then(|kind| {
-                                gix::objs::compute_hash(
-                                    kind,
-                                    gix::objs::Kind::Blob,
-                                    text.as_bytes(),
-                                )
-                                .ok()
-                            })
-                            .map(|hash| (name.clone(), hash));
-                        Ok::<_, String>((id.clone(), identity, manifest))
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            }) {
-                for (id, identity, manifest) in part? {
-                    if let Some(identity) = identity {
-                        manifest_hashes.insert(id.clone(), identity);
+            let sizes = blobs.blob_sizes_batch(&oids)?;
+            for range in manifest_batches(&sizes) {
+                let texts = blobs.read_objects_batch(&oids[range.clone()])?;
+                let combined: Vec<_> = entries[range].iter().zip(texts).collect();
+                for part in crate::status::parallel_chunks(&combined, 64, 8, 32, |slice| {
+                    slice
+                        .iter()
+                        .map(|((id, blob_path, name, _), text)| {
+                            let text = text
+                                .as_deref()
+                                .ok_or_else(|| format!("missing manifest at {tree}:{blob_path}"))?;
+                            let manifest =
+                                parse_manifest(blob_path, text).map_err(|e| e.to_string())?;
+                            // The object database's requested OID may differ from
+                            // the identity of the bytes actually returned (e.g.
+                            // replacement refs). Hash the source we parsed instead.
+                            let identity = hash_kind
+                                .and_then(|kind| {
+                                    gix::objs::compute_hash(
+                                        kind,
+                                        gix::objs::Kind::Blob,
+                                        text.as_bytes(),
+                                    )
+                                    .ok()
+                                })
+                                .map(|hash| (name.clone(), hash));
+                            Ok::<_, String>((id.clone(), identity, manifest))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                }) {
+                    for (id, identity, manifest) in part? {
+                        if let Some(identity) = identity {
+                            manifest_hashes.insert(id.clone(), identity);
+                        }
+                        manifests.insert(id, manifest);
                     }
-                    manifests.insert(id, manifest);
                 }
             }
         }

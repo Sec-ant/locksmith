@@ -246,12 +246,14 @@ fn recovery_compares_duplicates_using_the_declared_boolean_schema() {
     ));
     for prefix in ["%YAML 1.1\n---\n", "\u{feff}# preamble\n%YAML 1.1\n---\n"] {
         let text = format!("{prefix}{body}");
-        RepairInput::parse(&text).unwrap();
-        let merged = recover(&text, 1, false).unwrap();
-        assert_eq!(
-            merged.project().unwrap()["snapshots"]["a@1.0.0"]["marker"],
-            true
-        );
+        for text in [text.replace('\n', "\r"), text] {
+            RepairInput::parse(&text).unwrap();
+            let merged = recover(&text, 1, false).unwrap();
+            assert_eq!(
+                merged.project().unwrap()["snapshots"]["a@1.0.0"]["marker"],
+                true
+            );
+        }
     }
 }
 

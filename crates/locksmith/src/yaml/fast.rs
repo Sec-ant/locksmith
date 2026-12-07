@@ -29,7 +29,7 @@ pub(super) fn parse_document(
     if part.is_empty() || has_document_prefix(part) {
         return None;
     }
-    let mut parser = Parser::new(part, false);
+    let mut parser = Parser::new(part);
     let first = parser.peek()?;
     if first.indent != 0
         || first.rest.starts_with(['{', '['])
@@ -113,7 +113,7 @@ pub(super) fn block_ranges(text: &str, level: usize) -> Option<Vec<(String, Rang
         return None;
     }
     let indent = level * 2;
-    let mut parser = Parser::new(text, true);
+    let mut parser = Parser::new(text);
     let mut starts = Vec::new();
     while let Some(line) = parser.peek() {
         if line.indent != indent
@@ -181,7 +181,7 @@ pub(super) fn verify(text: &str, expected: &Value) -> Option<Result<(), Lockfile
     {
         return None;
     }
-    let mut parser = Parser::new(text, false);
+    let mut parser = Parser::new(text);
     let first = parser.peek()?;
     if first.indent != 0 || parser.failed {
         return None;
@@ -191,15 +191,15 @@ pub(super) fn verify(text: &str, expected: &Value) -> Option<Result<(), Lockfile
         kind: ExpectedKind::Root,
     };
     let result = if first.rest.starts_with('{') {
+        parser.advance(first.next);
+        if parser.peek().is_some() || parser.failed {
+            return None;
+        }
         let mut cursor = Flow::new(first.rest);
         cursor.map(sink, 0).and_then(|()| {
-            parser.advance(first.next);
-            if rest_is_blank_or_comment(cursor.rest()) && parser.peek().is_none() && !parser.failed
-            {
-                Ok(())
-            } else {
-                Err(Stop::Bail)
-            }
+            rest_is_blank_or_comment(cursor.rest())
+                .then_some(())
+                .ok_or(Stop::Bail)
         })
     } else if first.rest.starts_with('[') || is_block_sequence_item(first.rest) {
         Err(Stop::Mismatch)
@@ -460,12 +460,11 @@ struct Parser<'a> {
     doc_end: usize,
     saw_doc_end: bool,
     failed: bool,
-    allow_crlf: bool,
     peeked: Option<Option<Line<'a>>>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, allow_crlf: bool) -> Self {
+    fn new(src: &'a str) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
@@ -473,7 +472,6 @@ impl<'a> Parser<'a> {
             doc_end: src.len(),
             saw_doc_end: false,
             failed: false,
-            allow_crlf,
             peeked: None,
         }
     }
@@ -504,12 +502,9 @@ impl<'a> Parser<'a> {
                 None => (len, len),
             };
             if end > start && self.bytes[end - 1] == b'\r' {
-                if self.allow_crlf {
-                    end -= 1;
-                } else {
-                    self.failed = true;
-                    return None;
-                }
+                // The document parser receives normalized text; only the
+                // block-range scanner needs to preserve raw CRLF offsets.
+                end -= 1;
             }
             let raw = &self.src[start..end];
             if !is_printable_line(raw) {
@@ -948,7 +943,7 @@ impl<'a> Flow<'a> {
                 s
             });
         }
-        if is_reserved_start(first) {
+        if is_reserved_start(first) || is_block_sequence_item(self.rest()) {
             return None;
         }
         while let Some(b) = self.peek() {

@@ -105,6 +105,135 @@ fn repair_reports_replacing_a_workspace_tree_with_a_non_tree_object() {
 }
 
 #[test]
+fn commands_follow_native_git_chained_manifest_replacements_and_depth_limit() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let member = "apps/web/package.json";
+    let original_manifest = fs::read_to_string(root.join(member)).unwrap();
+    let working_lock = fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+    repo.side("ours");
+    let first_replacement = fs::read_to_string(root.join(member)).unwrap();
+    repo.side("theirs");
+    let final_replacement = fs::read_to_string(root.join(member)).unwrap();
+    let committed_lock = fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+    repo.write(member, &original_manifest);
+    repo.commit("lock described by the final replacement");
+    repo.write("pnpm-lock.yaml", &working_lock);
+    let original = repo.git(&["rev-parse", "HEAD:apps/web/package.json"]);
+    let object = |text: &str| {
+        repo.write("replacement.json", text);
+        repo.git(&["hash-object", "-w", "replacement.json"])
+    };
+    let first = object(&first_replacement);
+    let final_id = object(&final_replacement);
+    repo.git(&["replace", original.trim(), first.trim()]);
+    repo.git(&["replace", first.trim(), final_id.trim()]);
+    assert_eq!(
+        repo.git(&["cat-file", "blob", original.trim()]),
+        final_replacement
+    );
+    let repaired = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(graph(&repaired.stdout), graph(committed_lock.as_bytes()));
+    let converged = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(converged.status.success(), "{}", report(&converged));
+    assert_eq!(graph(&converged.stdout), graph(working_lock.as_bytes()));
+
+    // Extend the chain beyond Git's depth limit. No local lookup may return
+    // an intermediate object after native Git has refused the chain.
+    let mut tail = final_id;
+    for index in 0..4 {
+        let next = object(&json!({"name":format!("replacement{index}")}).to_string());
+        repo.git(&[
+            "update-ref",
+            &format!("refs/replace/{}", tail.trim()),
+            next.trim(),
+        ]);
+        tail = next;
+    }
+    let native = repo.cmd("git", &["cat-file", "blob", original.trim()]);
+    assert!(!native.status.success(), "{}", report(&native));
+    let repaired = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(
+        !repaired.status.success() && repaired.stdout.is_empty(),
+        "{}",
+        report(&repaired)
+    );
+}
+
+#[test]
+fn repair_walks_the_final_replacement_tree_in_a_chain() {
+    let repo = Repo::new();
+    let baseline = repo.git(&["rev-parse", "HEAD"]);
+    let original = repo.git(&["rev-parse", "HEAD:apps"]);
+    let mut lock = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    repo.write("apps/second/package.json", "{}");
+    repo.commit("first replacement tree");
+    let first = repo.git(&["rev-parse", "HEAD:apps"]);
+    repo.write("apps/final/package.json", "{}");
+    repo.commit("final replacement tree");
+    let final_tree = repo.git(&["rev-parse", "HEAD:apps"]);
+    repo.git(&["replace", original.trim(), first.trim()]);
+    repo.git(&["replace", first.trim(), final_tree.trim()]);
+    let native = repo.git(&["ls-tree", "-r", &format!("{}:apps", baseline.trim())]);
+    assert!(native.contains("final/package.json"), "{native}");
+    lock["importers"]["apps/second"] = json!({});
+    lock["importers"]["apps/final"] = json!({});
+    let repaired = repo.cmd(CLI, &["repair", baseline.trim()]);
+    assert!(repaired.status.success(), "{}", report(&repaired));
+    assert_eq!(graph(&repaired.stdout)["importers"], lock["importers"]);
+}
+
+#[test]
+fn repair_respects_relative_and_absolute_shallow_file_paths() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let healthy = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let parent = repo.git(&["rev-parse", "HEAD"]);
+    let mut damaged = graph(healthy.as_bytes());
+    damaged["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("left@1.0.0")
+        .unwrap();
+    repo.write("pnpm-lock.yaml", &damaged.to_string());
+    repo.commit("tip requiring parent evidence");
+    let tip = repo.git(&["rev-parse", "HEAD"]);
+    repo.write("boundary", &tip);
+    // The file comes from the command's cwd, not .git, and the parent
+    // object is actually available for ordinary nonshallow repair.
+    repo.git(&["cat-file", "-e", parent.trim()]);
+    let normal = repo.cmd(CLI, &["repair", "HEAD"]);
+    assert!(normal.status.success(), "{}", report(&normal));
+    assert_eq!(graph(&normal.stdout), graph(healthy.as_bytes()));
+    for boundary in [std::path::PathBuf::from("boundary"), root.join("boundary")] {
+        let run = |exe: &str, args: &[&str]| {
+            Command::new(exe)
+                .current_dir(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_SHALLOW_FILE", &boundary)
+                .output()
+                .unwrap()
+        };
+        let native = run("git", &["rev-list", "--parents", "-1", "HEAD"]);
+        assert!(native.status.success(), "{}", report(&native));
+        assert_eq!(String::from_utf8_lossy(&native.stdout), tip);
+        let native = run("git", &["rev-parse", "--verify", "HEAD^^{commit}"]);
+        assert!(!native.status.success(), "{}", report(&native));
+        for revision in ["HEAD^", "HEAD"] {
+            let repaired = run(CLI, &["repair", revision]);
+            assert!(
+                !repaired.status.success() && repaired.stdout.is_empty(),
+                "{boundary:?}: {revision}: {}",
+                report(&repaired)
+            );
+        }
+    }
+}
+
+#[test]
 fn repair_reports_invalid_promisor_configuration() {
     let repo = Repo::new();
     repo.git(&["config", "remote.origin.promisor", "not-a-boolean"]);
@@ -351,10 +480,19 @@ fn a_blobless_clone_fetches_missing_workspace_manifests_together() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{}", report(&result));
-        assert!(
-            graph(&result.stdout)["importers"]
-                .get("apps/pkg11")
-                .is_some()
+        let lock = graph(&result.stdout);
+        let importers = lock["importers"].as_object().unwrap();
+        let expected: std::collections::BTreeSet<_> = [".".to_owned(), "apps/web".to_owned()]
+            .into_iter()
+            .chain((0..12).map(|i| format!("apps/pkg{i}")))
+            .collect();
+        assert_eq!(
+            importers
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected,
+            "complete workspace membership with {promisor} config"
         );
         let events = fs::read_to_string(trace).unwrap();
         let sessions = events

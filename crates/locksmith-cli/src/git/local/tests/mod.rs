@@ -64,6 +64,12 @@ fn gix_backend_reads_loose_and_packed_commits_trees_blobs_and_index() {
             panic!("expected blob object");
         };
         assert_eq!(blob_bytes, br#"{"name":"root"}"#);
+        assert_eq!(
+            reader.blob_size(blob_oid),
+            Some(br#"{"name":"root"}"#.len())
+        );
+        assert_eq!(reader.blob_size(&tree_oid), None);
+        assert_eq!(reader.blob_size(&head), None);
         assert!(matches!(
             reader.read_object(blob_oid, 4),
             Some(LooseObject::TooLarge)
