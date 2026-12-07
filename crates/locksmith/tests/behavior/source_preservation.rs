@@ -65,6 +65,53 @@ fn source_rendering_preserves_unusual_unchanged_values() {
 }
 
 #[test]
+fn source_rendering_reuses_fallback_entries_and_multiline_flow_values() {
+    let common = "lockfileVersion: '9.0'\nextra: [hello\nworld]\nimporters:\n  app: {} # plain\n  'quoted-app': {} # quoted\n  \"escaped\\u002dapp\": {} # escaped\n";
+    let base = Lockfile::parse(common).unwrap();
+    let current = Lockfile::parse(&format!("{common}  current: {{}} # current\n")).unwrap();
+    let donor = Lockfile::parse(&format!("{common}  donor: {{}} # donor\n")).unwrap();
+    let result = merge(&base, &current, &donor, None).unwrap();
+    let output = result.to_yaml(locksmith::FormatOptions::default()).unwrap();
+    for block in [
+        "extra: [hello\nworld]",
+        "  app: {} # plain",
+        "  'quoted-app': {} # quoted",
+        "  \"escaped\\u002dapp\": {} # escaped",
+        "  current: {} # current",
+        "  donor: {} # donor",
+    ] {
+        assert!(output.contains(block), "missing {block:?} in {output:?}");
+    }
+    let parsed = Lockfile::parse(&output).unwrap();
+    assert_eq!(parsed.project(), result.project());
+    let project = parsed.project().unwrap();
+    assert_eq!(project["extra"], json!(["hello world"]));
+    assert_eq!(
+        project["importers"],
+        json!({"app": {}, "quoted-app": {}, "escaped-app": {}, "current": {}, "donor": {}})
+    );
+}
+
+#[test]
+fn source_rendering_reuses_an_unindented_multiline_flow_value() {
+    let source = "lockfileVersion: '9.0'\nimporters:\n  app: {}\nextra: [hello\nworld]\n";
+    let base = Lockfile::parse(source).unwrap();
+    let current =
+        Lockfile::parse(&source.replace("  app: {}\n", "  app: {}\n  current: {}\n")).unwrap();
+    let donor =
+        Lockfile::parse(&source.replace("  app: {}\n", "  app: {}\n  donor: {}\n")).unwrap();
+    let merged = merge(&base, &current, &donor, None).unwrap();
+    let output = merged.to_yaml(locksmith::FormatOptions::default()).unwrap();
+    assert!(output.contains("extra: [hello\nworld]"));
+    let parsed = Lockfile::parse(&output).unwrap();
+    assert_eq!(parsed.project().unwrap()["extra"], json!(["hello world"]));
+    assert_eq!(
+        parsed.project().unwrap()["importers"],
+        json!({"app": {}, "current": {}, "donor": {}})
+    );
+}
+
+#[test]
 fn unchanged_bytes_include_comments_bom_and_crlf() {
     let text = "\u{feff}# generated\r\nlockfileVersion: '9.0'\r\n\r\nimporters:\r\n  .: {}\r\n";
     let parsed = Lockfile::parse(text).unwrap();

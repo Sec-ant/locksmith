@@ -185,6 +185,114 @@ fn repair_walks_the_final_replacement_tree_in_a_chain() {
 }
 
 #[test]
+fn repair_honors_replacement_tree_ref_names_supported_by_native_git() {
+    for form in ["canonical", "nested", "symbolic"] {
+        let repo = Repo::new();
+        let baseline = repo.git(&["rev-parse", "HEAD"]);
+        let original = repo.git(&["rev-parse", "HEAD:apps"]);
+        let mut expected = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+        repo.write("apps/replaced/package.json", "{}");
+        repo.commit("replacement workspace tree");
+        let replacement = repo.git(&["rev-parse", "HEAD:apps"]);
+        match form {
+            "canonical" => {
+                repo.git(&["replace", original.trim(), replacement.trim()]);
+                repo.git(&["pack-refs", "--all"]);
+            }
+            "nested" => {
+                repo.git(&[
+                    "update-ref",
+                    &format!("refs/replace/nested/{}", original.trim()),
+                    replacement.trim(),
+                ]);
+                repo.git(&["pack-refs", "--all"]);
+            }
+            "symbolic" => {
+                repo.git(&["update-ref", "refs/tags/workspace-tree", replacement.trim()]);
+                repo.git(&[
+                    "symbolic-ref",
+                    &format!("refs/replace/{}", original.trim()),
+                    "refs/tags/workspace-tree",
+                ]);
+            }
+            _ => unreachable!(),
+        }
+        let native = repo.git(&["ls-tree", "-r", &format!("{}:apps", baseline.trim())]);
+        assert!(native.contains("replaced/package.json"), "{form}: {native}");
+        expected["importers"]["apps/replaced"] = json!({});
+        let repaired = repo.cmd(CLI, &["repair", baseline.trim()]);
+        assert!(repaired.status.success(), "{form}: {}", report(&repaired));
+        assert_eq!(
+            graph(&repaired.stdout)["importers"],
+            expected["importers"],
+            "{form}"
+        );
+
+        // Disabling replacements restores the nominal tree, independently
+        // of how any replacement refs happen to be named.
+        repo.git(&["config", "core.useReplaceRefs", "false"]);
+        let native = repo.git(&["ls-tree", "-r", &format!("{}:apps", baseline.trim())]);
+        assert!(
+            !native.contains("replaced/package.json"),
+            "{form}: {native}"
+        );
+        let repaired = repo.cmd(CLI, &["repair", baseline.trim()]);
+        assert!(repaired.status.success(), "{form}: {}", report(&repaired));
+        expected["importers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("apps/replaced");
+        assert_eq!(
+            graph(&repaired.stdout)["importers"],
+            expected["importers"],
+            "{form}"
+        );
+    }
+}
+
+#[test]
+fn repair_uses_native_revision_resolution_with_reference_namespaces() {
+    for namespace_in_env in [false, true] {
+        let repo = Repo::new();
+        let root = repo.0.path();
+        let native = repo.git(&["rev-parse", "HEAD"]);
+        let lock = fs::read(root.join("pnpm-lock.yaml")).unwrap();
+        repo.side("ours");
+        repo.commit("namespaced branch tip");
+        let namespaced = repo.git(&["rev-parse", "HEAD"]);
+        assert_ne!(native, namespaced);
+        repo.git(&[
+            "update-ref",
+            "refs/namespaces/foo/refs/heads/main",
+            namespaced.trim(),
+        ]);
+        repo.git(&["update-ref", "refs/heads/main", native.trim()]);
+        if !namespace_in_env {
+            repo.git(&["config", "gitoxide.core.refsNamespace", "foo"]);
+        }
+        let run = |exe: &str, args: &[&str]| {
+            let mut command = Command::new(exe);
+            command
+                .current_dir(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_NAMESPACE");
+            if namespace_in_env {
+                command.env("GIT_NAMESPACE", "foo");
+            }
+            command.output().unwrap()
+        };
+        let selected = run("git", &["rev-parse", "--verify", "main^{commit}"]);
+        assert!(selected.status.success(), "{}", report(&selected));
+        assert_eq!(String::from_utf8_lossy(&selected.stdout), native);
+        let repaired = run(CLI, &["repair", "main"]);
+        assert!(repaired.status.success(), "{}", report(&repaired));
+        assert_eq!(graph(&repaired.stdout), graph(&lock));
+    }
+}
+
+#[test]
 fn repair_respects_relative_and_absolute_shallow_file_paths() {
     let repo = Repo::new();
     let root = repo.0.path();

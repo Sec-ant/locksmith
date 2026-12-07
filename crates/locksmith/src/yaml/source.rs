@@ -38,13 +38,14 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn push_section_entries(
+    pub(super) fn push_section_entries<'a>(
         &mut self,
         section: String,
-        items: impl ExactSizeIterator<Item = (String, Range<usize>, Range<usize>)>,
+        items: impl Iterator<Item = (&'a str, Range<usize>, Range<usize>)>,
     ) {
-        let total = items.len();
-        let mut blocks = Vec::with_capacity(total);
+        let (minimum, maximum) = items.size_hint();
+        let mut blocks = Vec::with_capacity(maximum.unwrap_or(minimum));
+        let mut rewritten = false;
         let check_spelling = matches!(section.as_str(), "packages" | "snapshots");
         let is_packages = section == "packages";
         for (entry, block, header) in items {
@@ -60,17 +61,18 @@ impl Layout {
                     self.original_spelling
                         .entry(section.clone())
                         .or_default()
-                        .insert(entry, block);
+                        .insert(entry.to_owned(), block);
+                    rewritten = true;
                     continue;
                 }
             }
-            let name = EntryKey::from_source(&entry, &self.text, header);
+            let name = EntryKey::from_source(entry, &self.text, header);
             blocks.push((name, block));
         }
         if !blocks.iter().map(|(k, _)| k.text(&self.text)).is_sorted() {
             blocks.sort_unstable_by(|a, b| a.0.text(&self.text).cmp(b.0.text(&self.text)));
         }
-        if blocks.len() < total {
+        if rewritten {
             self.rewritten_sections.push(section.clone());
         }
         self.entries.insert(section, blocks);
@@ -262,7 +264,7 @@ fn layout(text: Arc<String>, range: Range<usize>, parsed: &ParsedMap) -> Layout 
                 .as_object()
                 .expect("parsed section")
                 .keys();
-            let items: Vec<_> = keys
+            let items = keys
                 .zip(entries)
                 .enumerate()
                 .filter(|&(_, (_, &line))| line > *start)
@@ -270,10 +272,9 @@ fn layout(text: Arc<String>, range: Range<usize>, parsed: &ParsedMap) -> Layout 
                     let entry_end = entries.get(index + 1).map_or(end, |next| next - 1);
                     let block = offsets[line - 1]..offsets[entry_end];
                     let header = block.start + 2..offsets[line];
-                    (entry.clone(), block, header)
-                })
-                .collect();
-            result.push_section_entries(key.clone(), items.into_iter());
+                    (entry.as_str(), block, header)
+                });
+            result.push_section_entries(key.clone(), items);
         }
     }
     result

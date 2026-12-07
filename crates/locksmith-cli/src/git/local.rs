@@ -1,7 +1,13 @@
 //! Pure-Rust Git backend powered by `gix` (Gitoxide).
 //! Supports loose objects, mmap packfiles (v1/v2, multi-pack-index, deltas),
 //! SHA-1 & SHA-256, worktrees, packed-refs, reftables, and v2/v3/v4/split index.
-use std::{collections::HashSet, env, fs, io::ErrorKind, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    io::ErrorKind,
+    path::Path,
+    sync::Arc,
+};
 
 use super::ObjectKind;
 
@@ -30,6 +36,7 @@ impl LocalRepo {
         // GIT_NO_REPLACE_OBJECTS, not its value as a boolean.
         if env::var_os("GIT_REPLACE_REF_BASE").is_some_and(|base| base != "refs/replace/")
             || env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
+            || env::var_os("GIT_NAMESPACE").is_some_and(|namespace| !namespace.is_empty())
             // Gitoxide resolves relative shallow overrides from the common
             // Git directory, while Git resolves them from the process cwd.
             || env::var_os("GIT_SHALLOW_FILE").is_some_and(|path| Path::new(&path).is_relative())
@@ -52,6 +59,11 @@ impl LocalRepo {
 
     pub(super) fn from_repo(repo: gix::Repository, prefix: String) -> Option<Self> {
         repo.workdir()?;
+        // Namespaced Gitoxide ref lookup need not resolve the same revision as
+        // native Git's local rev-parse and ls-tree commands.
+        if repo.namespace().is_some() {
+            return None;
+        }
 
         let cfg = repo.config_snapshot();
         if cfg
@@ -65,14 +77,32 @@ impl LocalRepo {
         // Gitoxide's object store applies only one substitution per lookup.
         // Decline the backend as a whole so revision and tree resolution,
         // metadata and blob reads all follow native Git's interpretation.
-        let store = repo.objects.store_ref();
-        let sources: HashSet<_> = store.replacements().map(|(source, _)| source).collect();
-        if store
-            .replacements()
-            .any(|(_, target)| sources.contains(&target))
+        let mut replacements: HashMap<_, _> = repo.objects.store_ref().replacements().collect();
+        if replacements
+            .values()
+            .any(|target| replacements.contains_key(target))
         {
             return None;
         }
+        // Native Git also recognizes nested replacement names and symbolic
+        // targets that Gitoxide omits from its object replacement table.
+        // Require every active ref to be represented by exactly the same
+        // canonical direct mapping before trusting any local object read.
+        if cfg.try_boolean("core.useReplaceRefs").ok()? != Some(false) {
+            let references = repo.references().ok()?;
+            for reference in references.prefixed("refs/replace/").ok()? {
+                let reference = reference.ok()?;
+                let source = gix::ObjectId::from_hex(
+                    reference.name().as_bstr().strip_prefix(b"refs/replace/")?,
+                )
+                .ok()?;
+                let target = reference.target().try_id()?.to_owned();
+                replacements
+                    .remove(&source)
+                    .filter(|mapped| *mapped == target)?;
+            }
+        }
+        replacements.is_empty().then_some(())?;
         // This is only a shortcut for repositories without promisor
         // configuration. Let Git parse configured boolean values, including
         // implicit and repeated declarations, and legacy remote names.

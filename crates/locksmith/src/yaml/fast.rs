@@ -97,7 +97,7 @@ pub(super) fn parse_document(
             let (ref key, start, hdr_end) = entries[i];
             let end = entries.get(i + 1).map_or(sec_end, |n| n.1);
             (
-                key.clone(),
+                key.as_str(),
                 base + start..base + end,
                 base + start + 2..base + hdr_end,
             )
@@ -195,12 +195,7 @@ pub(super) fn verify(text: &str, expected: &Value) -> Option<Result<(), Lockfile
         if parser.peek().is_some() || parser.failed {
             return None;
         }
-        let mut cursor = Flow::new(first.rest);
-        cursor.map(sink, 0).and_then(|()| {
-            rest_is_blank_or_comment(cursor.rest())
-                .then_some(())
-                .ok_or(Stop::Bail)
-        })
+        parse_inline(sink, first.rest, 0)
     } else if first.rest.starts_with('[') || is_block_sequence_item(first.rest) {
         Err(Stop::Mismatch)
     } else {
@@ -875,17 +870,17 @@ fn classify_plain(s: &str) -> Option<Scalar<'_>> {
 
 fn parse_inline<S: Sink>(sink: S, trimmed: &str, depth: usize) -> Result<S::Out, Stop> {
     match *trimmed.as_bytes().first().ok_or(Stop::Bail)? {
-        b'{' | b'[' => {
-            let mut cursor = Flow::new(trimmed);
-            let val = if trimmed.starts_with('{') {
-                cursor.map(sink, depth)?
-            } else {
-                cursor.seq(sink, depth)?
-            };
-            rest_is_blank_or_comment(cursor.rest())
-                .then_some(val)
-                .ok_or(Stop::Bail)
-        }
+        b'{' | b'[' => match parse_flow(sink, trimmed, depth) {
+            Err(Stop::Mismatch) => {
+                // A comparison can fail before the parser reaches the closing
+                // delimiter. Only report mismatch if the entire collection is
+                // supported on this line; otherwise the general parser must
+                // see the continuation. Successful comparisons need no rescan.
+                parse_flow(Skip, trimmed, depth)?;
+                Err(Stop::Mismatch)
+            }
+            result => result,
+        },
         b'\'' | b'"' => {
             let (s, rest) = parse_quoted(trimmed).ok_or(Stop::Bail)?;
             if !rest_is_blank_or_comment(rest) {
@@ -895,6 +890,18 @@ fn parse_inline<S: Sink>(sink: S, trimmed: &str, depth: usize) -> Result<S::Out,
         }
         _ => sink.scalar(classify_plain(trimmed).ok_or(Stop::Bail)?),
     }
+}
+
+fn parse_flow<S: Sink>(sink: S, trimmed: &str, depth: usize) -> Result<S::Out, Stop> {
+    let mut cursor = Flow::new(trimmed);
+    let val = if trimmed.starts_with('{') {
+        cursor.map(sink, depth)?
+    } else {
+        cursor.seq(sink, depth)?
+    };
+    rest_is_blank_or_comment(cursor.rest())
+        .then_some(val)
+        .ok_or(Stop::Bail)
 }
 
 struct Flow<'a> {

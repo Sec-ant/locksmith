@@ -1,6 +1,10 @@
 //! Common command failures and their process exit statuses.
 use locksmith::LockfileError;
-use std::{error::Error, fmt};
+use std::{
+    error::Error,
+    fmt, io,
+    thread::{self, ScopedJoinHandle},
+};
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -56,7 +60,7 @@ pub(crate) fn parallel_chunks<T: Sync, R: Send>(
     let workers = if items.len() < min_len {
         1
     } else {
-        let cpus = std::thread::available_parallelism().map_or(2, |c| c.get());
+        let cpus = thread::available_parallelism().map_or(2, |c| c.get());
         cpus.min(max_workers)
             .min(items.len().div_ceil(min_per_worker))
             .max(1)
@@ -66,15 +70,33 @@ pub(crate) fn parallel_chunks<T: Sync, R: Send>(
     }
     let chunk = items.len().div_ceil(workers);
     let f = &f;
-    std::thread::scope(|scope| {
-        let mut chunks = items.chunks(chunk);
-        let first = chunks.next().unwrap_or(&[]);
-        let handles: Vec<_> = chunks.map(|slice| scope.spawn(move || f(slice))).collect();
-        let mut results = Vec::with_capacity(handles.len() + 1);
-        results.push(f(first));
-        for handle in handles {
-            results.push(handle.join().expect("parallel worker panicked"));
-        }
-        results
+    thread::scope(|scope| {
+        collect_chunks(items, chunk, f, |slice| {
+            thread::Builder::new().spawn_scoped(scope, move || f(slice))
+        })
     })
 }
+
+fn collect_chunks<'scope, T: Sync, R: Send + 'scope>(
+    items: &'scope [T],
+    chunk: usize,
+    f: &impl Fn(&[T]) -> R,
+    spawn: impl Fn(&'scope [T]) -> io::Result<ScopedJoinHandle<'scope, R>>,
+) -> Vec<R> {
+    let mut chunks = items.chunks(chunk);
+    let first = chunks.next().unwrap_or(&[]);
+    let handles: Vec<_> = chunks.map(|slice| (slice, spawn(slice))).collect();
+    let mut results = Vec::with_capacity(handles.len() + 1);
+    results.push(f(first));
+    for (slice, worker) in handles {
+        // An OS refusal to create a worker does not stop processing its chunk.
+        results.push(match worker {
+            Ok(handle) => handle.join().expect("parallel worker panicked"),
+            Err(_) => f(slice),
+        });
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests;

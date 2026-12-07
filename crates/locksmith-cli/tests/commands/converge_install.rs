@@ -14,11 +14,22 @@ fn convergence_observes_staged_manifest_changes() {
         staged_oid,
         repo.git(&["hash-object", "--no-filters", member])
     );
+    // Installing a different worktree version after staging must use the
+    // worktree's manifest and lockfile, not either the HEAD or staged blob.
+    for file in [member, "pnpm-lock.yaml"] {
+        let text = fs::read_to_string(repo.0.path().join(file)).unwrap();
+        repo.write(file, &text.replace("2.0.0", "3.0.0"));
+    }
+    assert_eq!(repo.git(&["rev-parse", &format!(":{member}")]), staged_oid);
+    assert_ne!(
+        repo.git(&["hash-object", "--no-filters", member]),
+        staged_oid
+    );
     let staged = repo.cmd(CLI, &["converge", "HEAD"]);
     assert!(staged.status.success(), "{}", report(&staged));
     assert_eq!(
         graph(&staged.stdout)["importers"]["apps/web"]["dependencies"]["left"]["version"],
-        "2.0.0"
+        "3.0.0"
     );
 }
 

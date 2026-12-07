@@ -76,10 +76,32 @@ fn gix_backend_reads_loose_and_packed_commits_trees_blobs_and_index() {
         ));
         let paths = local.simple_index_paths().expect("read index");
         assert!(paths.contains("package.json"));
+        blob_oid.clone()
     };
 
-    check_repo(dir.path());
+    let original = check_repo(dir.path());
     // Repack into .pack/.idx and verify identical results.
     git(&["gc", "--quiet"]);
-    check_repo(dir.path());
+    assert_eq!(check_repo(dir.path()), original);
+
+    // Direct canonical replacement refs are represented by the local reader,
+    // whether loose or packed. The adapter should retain this supported path.
+    let open = || gix::open_opts(dir.path(), gix::open::Options::isolated()).unwrap();
+    let new_bytes = br#"{"name":"replacement"}"#;
+    let replacement = open().write_blob(new_bytes).unwrap().to_string();
+    git(&["replace", &original, &replacement]);
+    for packed in [false, true] {
+        if packed {
+            git(&["pack-refs", "--all"]);
+        }
+        let local = LocalRepo::from_repo(open(), String::new()).expect("canonical replacement");
+        let reader = local.reader();
+        let Some(LooseObject::Found(ObjectKind::Blob, bytes)) =
+            reader.read_object(&original, usize::MAX)
+        else {
+            panic!("expected replacement blob");
+        };
+        assert_eq!(bytes, new_bytes);
+        assert_eq!(reader.blob_size(&original), Some(new_bytes.len()));
+    }
 }

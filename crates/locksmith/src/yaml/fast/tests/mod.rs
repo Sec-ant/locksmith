@@ -151,6 +151,46 @@ fn verifier_folds_multiline_root_flow_scalars_via_the_general_parser() {
 }
 
 #[test]
+fn verifier_defers_incomplete_block_flow_values_before_reporting_mismatch() {
+    for (yaml, expected) in [
+        ("extra: [hello\nworld]\n", json!({"extra": ["hello world"]})),
+        (
+            "extra: {name: hello\nworld}\n",
+            json!({"extra": {"name": "hello world"}}),
+        ),
+        (
+            "extra:\n  [hello\nworld]\n",
+            json!({"extra": ["hello world"]}),
+        ),
+        (
+            "extra: [[hello]\n, [world]]\n",
+            json!({"extra": [["hello"], ["world"]]}),
+        ),
+        (
+            "extra:\n  - [hello\n  world]\n",
+            json!({"extra": [["hello world"]]}),
+        ),
+    ] {
+        let slow: Value =
+            serde_saphyr::from_str_with_options(yaml, super::super::document::options(yaml.len()))
+                .unwrap();
+        assert_eq!(slow, expected, "{yaml:?}");
+        assert!(verify(yaml, &expected).is_none(), "{yaml:?}");
+        assert!(
+            super::super::verify::verify(yaml, &expected).is_ok(),
+            "{yaml:?}"
+        );
+    }
+    let yaml = "extra: [hello world] # retained comment\n";
+    let expected = json!({"extra": ["hello world"]});
+    assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+    assert!(matches!(
+        verify(yaml, &json!({"extra": ["different"]})),
+        Some(Err(LockfileError::OutputMismatch))
+    ));
+}
+
+#[test]
 fn verifier_uses_the_explicit_yaml_boolean_schema() {
     let expected = json!({"extra": true});
     let yaml = "%YAML 1.1\n---\nextra: on\n";
