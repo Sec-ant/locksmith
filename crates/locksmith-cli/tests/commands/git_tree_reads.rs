@@ -62,7 +62,10 @@ fn repair_reports_a_missing_committed_member_manifest_object() {
         report(&out)
     );
     assert!(
-        report(&out).contains("apps/missing/package.json"),
+        report(&out).contains(&format!(
+            "missing manifest at {}:apps/missing/package.json",
+            commit.trim()
+        )),
         "{}",
         report(&out)
     );
@@ -515,6 +518,39 @@ fn converge_accepts_workspace_patterns_matching_no_members() {
 #[test]
 fn reading_a_partial_clone_leaves_unrelated_historical_blobs_on_the_remote() {
     check_partial_clone(false);
+}
+
+#[test]
+fn repair_reports_the_git_error_when_a_promisor_remote_is_unreachable() {
+    let source = Repo::new();
+    let lock_oid = source.git(&["rev-parse", "HEAD:pnpm-lock.yaml"]);
+    source.git(&["config", "uploadpack.allowFilter", "true"]);
+    let clone = Repo(tempfile::tempdir().unwrap());
+    source.git(&[
+        "clone",
+        "--no-local",
+        "--no-checkout",
+        "--filter=blob:none",
+        source.0.path().to_str().unwrap(),
+        clone.0.path().to_str().unwrap(),
+    ]);
+    let unavailable = source.0.path().join("unreachable-promisor.git");
+    clone.git(&["remote", "set-url", "origin", unavailable.to_str().unwrap()]);
+    let result = Command::new(CLI)
+        .current_dir(clone.0.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "0")
+        .args(["repair", "HEAD"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{error}"
+    );
+    assert!(error.contains(unavailable.to_str().unwrap()), "{error}");
+    assert!(error.contains(lock_oid.trim()), "{error}");
 }
 
 #[test]

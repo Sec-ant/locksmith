@@ -47,7 +47,9 @@ pin, graph edge, exact metadata request, or rejection for each applicable source
 Derive these expectations from the manifest and the published package. CLI tests exercise exit
 status, diagnostics and the resulting files. The installed Node tests exercise the exported API.
 
-Run `just check` while editing. After committing, run `just test-quality` on stable before pushing.
+Install Z3 and run `just check` while editing. It runs `just verify`, which checks the
+Rust behavior, Git commands, symbolic proofs and bounded contracts against the public API.
+After committing, run `just test-quality` on stable before pushing.
 Install its tools once:
 
 ```sh

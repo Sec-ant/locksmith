@@ -3,6 +3,35 @@ use locksmith::{Lockfile, LockfileError, converge};
 use serde_json::json;
 
 #[test]
+fn an_override_rebinds_nested_peer_instances_without_exposing_their_private_peers() {
+    for (roles, expected_consumer, expected_adapter) in [
+        (
+            [true, true],
+            "1.0.0(adapter@1.0.0(host@2.0.0))",
+            "1.0.0(host@2.0.0)",
+        ),
+        ([false, true], "1.0.0(host@2.0.0)", "1.0.0(host@2.0.0)"),
+        ([true, false], "1.0.0(adapter@1.0.0)", "1.0.0"),
+        ([false, false], "1.0.0", "1.0.0"),
+    ] {
+        let result = super::nested_peer_contract::project(roles, "1.0.0", "2.0.0").unwrap();
+        let doc = result.project().unwrap();
+        let consumer = &doc["importers"]["app"]["dependencies"]["consumer"]["version"];
+        assert_eq!(consumer, expected_consumer);
+        let body = &doc["snapshots"][format!("consumer@{expected_consumer}")];
+        assert_eq!(body["dependencies"]["adapter"], expected_adapter);
+        assert_eq!(
+            body.get("transitivePeerDependencies"),
+            (roles == [false, true]).then(|| json!(["host"])).as_ref()
+        );
+        assert_eq!(
+            doc["snapshots"][format!("adapter@{expected_adapter}")]["dependencies"]["host"],
+            "2.0.0"
+        );
+    }
+}
+
+#[test]
 fn overrides_apply_before_manifest_comparison_including_removal_and_parent_rules() {
     let before = json!({"name":"app","version":"1.0.0","dependencies":{"foo":"^1","gone":"1.0.0"}});
     let after = json!({"name":"app","version":"1.0.0","dependencies":{"foo":"^1","gone":"1.0.0","bar":"1.0.0"}});

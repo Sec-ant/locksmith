@@ -12,6 +12,7 @@
 
 import { execFileSync } from "node:child_process";
 import process from "node:process";
+import { readFileSync } from "node:fs";
 
 const Z3_BIN = process.env.Z3_BIN || "z3";
 
@@ -25,13 +26,16 @@ function runZ3(smt) {
   return { status: firstLine, output: out };
 }
 
-function proveUnsat(name, smt) {
+function proveUnsat(name, smt, witnesses) {
   const { status, output } = runZ3(`${smt}\n(check-sat)\n`);
   if (status === "unsat") {
     console.log(`[PROVED UNSAT] ${name}`);
     return;
   }
-  console.error(`[COUNTEREXAMPLE FOUND!] ${name}\n${output}`);
+  const detail = witnesses && status === "sat"
+    ? runZ3(`${smt}\n(check-sat)\n(get-value (${witnesses.join(" ")}))`).output
+    : output;
+  console.error(`[COUNTEREXAMPLE FOUND!] ${name}\n${detail}`);
   process.exit(1);
 }
 
@@ -746,13 +750,45 @@ function verifyOverrideKeysOrder() {
   );
 }
 
-console.log("=== Running Z3 SMT Formal Verification Suite (Node.js + SMT-LIB2) ===\n");
-verifyRelativePathInverse();
-verifyEquivalenceRelations();
-verifyThreeWayMerge();
-verifyRefreshOptional();
-verifyOverrideSelector();
-verifyLeafSkippingDiscovery();
-verifyYamlScalarSoundness();
-verifyOverrideKeysOrder();
-console.log("\nAll Z3 SMT proofs and counterexample checks succeeded.");
+// Rows come from public Rust operations. The declared domain is independent of the
+// enumerator, so a missing test case has a counterexample even if every observed row passes.
+function verifyObservations({ names, inputs, domain, rows, contract }) {
+  const header = [
+    "(set-logic QF_LIA)",
+    "(define-fun bit ((x Int)) Bool (or (= x 0) (= x 1)))",
+    ...names.map(name => `(declare-const ${name} Int)`),
+  ].join("\n");
+  const observed = columns => {
+    const cases = rows.map(row => {
+      const equalities = columns.map((name, i) => `(= ${name} ${row[i]})`);
+      return `(and ${equalities.join(" ")})`;
+    });
+    return cases.length ? `(or ${cases.join("\n")})` : "false";
+  };
+  const keys = names.slice(0, inputs);
+  proveUnsat(
+    `All bounded inputs exercised (${keys.join(", ")})`,
+    `${header}\n(assert ${domain})\n(assert (not ${observed(keys)}))`,
+    keys,
+  );
+  proveUnsat(
+    `Public API satisfies the contract on ${rows.length} observations`,
+    `${header}\n(assert ${observed(names)})\n(assert (not (and ${domain} ${contract})))`,
+    names,
+  );
+}
+
+if (process.argv[2] === "--observations") {
+  verifyObservations(JSON.parse(readFileSync(0, "utf8")));
+} else {
+  console.log("=== Running Z3 SMT Formal Verification Suite (Node.js + SMT-LIB2) ===\n");
+  verifyRelativePathInverse();
+  verifyEquivalenceRelations();
+  verifyThreeWayMerge();
+  verifyRefreshOptional();
+  verifyOverrideSelector();
+  verifyLeafSkippingDiscovery();
+  verifyYamlScalarSoundness();
+  verifyOverrideKeysOrder();
+  console.log("\nAll Z3 SMT proofs and counterexample checks succeeded.");
+}

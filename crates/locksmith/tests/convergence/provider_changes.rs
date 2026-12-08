@@ -697,3 +697,132 @@ fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independe
         json!({"transitivePeerDependencies":["host"]});
     assert!(converge(&base, &parse(invalid), &[], options).is_err());
 }
+
+pub(super) const FLAT_PLUGIN: &str = "plugin@1.0.0(runner@1.0.0)";
+
+fn flat_peer_workspace(host: &str, group: &str) -> serde_json::Value {
+    let runner = format!("1.0.0(host@{host})");
+    let pin = |range: &str, version: &str| json!({"specifier":range, "version":version});
+    let mut doc = lock(
+        json!({
+            "edited":{"dependencies":{
+                "host":pin(host,host), "runner":pin("1.0.0",&runner),
+                "plugin":pin("1.0.0","1.0.0(runner@1.0.0)")
+            }},
+            "retained":{"dependencies":{"plugin":pin("1.0.0","1.0.0(runner@1.0.0)")}}
+        }),
+        json!({
+            FLAT_PLUGIN:{"dependencies":{"leaf":"1.0.0"}},
+            format!("runner@{runner}"):{"dependencies":{"host":host}},
+            format!("host@{host}"):{},"leaf@1.0.0":{}
+        }),
+    )
+    .project()
+    .unwrap()
+    .clone();
+    doc["snapshots"][FLAT_PLUGIN][group]["runner"] = runner.into();
+    doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"runner":"^1"});
+    if group == "optionalDependencies" {
+        doc["packages"]["plugin@1.0.0"]["peerDependenciesMeta"] =
+            json!({"runner":{"optional":true}});
+    }
+    doc["packages"]["runner@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+    doc
+}
+
+pub(super) fn upgrade_flat_peer(
+    group: &str,
+    changed_artifacts: &[&str],
+    refresh_leaf: bool,
+) -> Result<locksmith::Lockfile, LockfileError> {
+    let baseline = flat_peer_workspace("1.0.0", group);
+    let mut installed = flat_peer_workspace("2.0.0", group);
+    for package in changed_artifacts {
+        installed["packages"][format!("{package}@1.0.0")]["resolution"]["integrity"] =
+            "sha512-replaced".into();
+    }
+    if refresh_leaf {
+        installed["snapshots"][FLAT_PLUGIN]["dependencies"]["leaf"] = "2.0.0".into();
+        installed["snapshots"]["leaf@2.0.0"] = json!({});
+        installed["packages"]["leaf@2.0.0"] = json!({"resolution":{"integrity":"sha512-new"}});
+    }
+    upgrade_host(baseline, installed)
+}
+
+fn upgrade_host(
+    baseline: serde_json::Value,
+    installed: serde_json::Value,
+) -> Result<locksmith::Lockfile, LockfileError> {
+    let manifest =
+        |host: &str| json!({"dependencies":{"host":host, "runner":"1.0.0","plugin":"1.0.0"}});
+    converge(
+        &parse(baseline),
+        &parse(installed),
+        &[change("edited", &manifest("1.0.0"), &manifest("2.0.0"))],
+        Default::default(),
+    )
+}
+
+#[test]
+fn shared_flat_peer_uses_the_installed_provider_context() {
+    for group in ["dependencies", "optionalDependencies"] {
+        let out = upgrade_flat_peer(group, &[], true).unwrap();
+        let project = out.project().unwrap();
+        assert_eq!(
+            project["snapshots"][FLAT_PLUGIN][group]["runner"],
+            "1.0.0(host@2.0.0)"
+        );
+        assert_eq!(
+            project["snapshots"][FLAT_PLUGIN]["dependencies"]["leaf"],
+            "1.0.0"
+        );
+        out.validate(Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn shared_flat_peer_rejects_a_changed_artifact() {
+    for changed in ["plugin", "runner"] {
+        assert!(
+            matches!(
+                upgrade_flat_peer("dependencies", &[changed], false),
+                Err(LockfileError::Conflicts(_))
+            ),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn a_separate_provider_instance_cannot_witness_the_shared_snapshot() {
+    let baseline = flat_peer_workspace("1.0.0", "dependencies");
+    let mut installed = flat_peer_workspace("2.0.0", "dependencies");
+    let separate = "1.0.0(runner@1.0.0(host@2.0.0))";
+    installed["importers"]["edited"]["dependencies"]["plugin"]["version"] = separate.into();
+    installed["snapshots"][format!("plugin@{separate}")] =
+        installed["snapshots"][FLAT_PLUGIN].clone();
+    for key in [FLAT_PLUGIN, "runner@1.0.0(host@1.0.0)", "host@1.0.0"] {
+        installed["snapshots"][key] = baseline["snapshots"][key].clone();
+    }
+    installed["packages"]["host@1.0.0"] = baseline["packages"]["host@1.0.0"].clone();
+
+    // The retained importer can keep the old shared instance or the install can
+    // move it to the fully spelled instance too. Neither witnesses the new edge
+    // under the shared key.
+    for moved in [false, true] {
+        if moved {
+            installed["importers"]["retained"]["dependencies"]["plugin"]["version"] =
+                separate.into();
+            installed["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove(FLAT_PLUGIN);
+        }
+        let result = upgrade_host(baseline.clone(), installed.clone());
+        assert!(
+            matches!(&result, Err(LockfileError::Conflicts(conflicts)) if conflicts.iter()
+                .any(|c| c.path == ["snapshots", FLAT_PLUGIN])),
+            "{result:?}"
+        );
+    }
+}

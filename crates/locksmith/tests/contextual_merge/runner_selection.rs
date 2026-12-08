@@ -9,9 +9,22 @@ fn check_manager_pin(
     manifest: serde_json::Value,
     version: &str,
     settings: serde_json::Value,
-    recorded: Option<(&str, &str)>,
+    recorded: &[(&str, &str, &str)],
     valid: bool,
 ) {
+    assert_eq!(
+        accepts_manager_pins(manifest.clone(), version, settings, recorded),
+        valid,
+        "{manifest} {recorded:?}"
+    );
+}
+
+fn accepts_manager_pins(
+    manifest: serde_json::Value,
+    version: &str,
+    settings: serde_json::Value,
+    recorded: &[(&str, &str, &str)],
+) -> bool {
     let config = WorkspaceConfig::from_pnpm_version(&settings, &version.parse().unwrap()).unwrap();
     let manifests = BTreeMap::from([(".".into(), manifest)]);
     let patches = BTreeMap::new();
@@ -43,28 +56,30 @@ fn check_manager_pin(
         ..Default::default()
     };
     let project = "lockfileVersion: '9.0'\nimporters: {.: {}}\n";
-    let yaml = match recorded {
-        None => project.to_owned(),
-        Some((specifier, resolved)) => {
-            let env = json!({"lockfileVersion":"9.0","importers":{".":{"configDependencies":{},"packageManagerDependencies":{"pnpm":{"specifier":specifier,"version":resolved}}}},
-                "packages":{format!("pnpm@{resolved}"):{"resolution":{}}},"snapshots":{format!("pnpm@{resolved}"): {}}});
-            format!("---\n{env}\n---\n{project}")
+    let yaml = if recorded.is_empty() {
+        project.to_owned()
+    } else {
+        let mut env = json!({"lockfileVersion":"9.0","importers":{".":{"configDependencies":{}}}});
+        for &(name, specifier, version) in recorded {
+            let key = format!("{name}@{version}");
+            env["importers"]["."]["packageManagerDependencies"][name] =
+                json!({"specifier":specifier, "version":version});
+            env["packages"][&key] = json!({"resolution":{}});
+            env["snapshots"][&key] = json!({});
         }
+        format!("---\n{env}\n---\n{project}")
     };
     let lock = Lockfile::parse(&yaml).unwrap();
-    assert_eq!(
-        lock.validate_workspace(
+    let valid = lock
+        .validate_workspace(
             &manifests,
             &Default::default(),
             &config,
             &patches,
             locksmith::ValidateOptions::default(),
-            |_| Ok(None)
+            |_| Ok(None),
         )
-        .is_ok(),
-        valid,
-        "validate {root} {settings}"
-    );
+        .is_ok();
     assert_eq!(
         locksmith::repair(&yaml, &repair).is_ok(),
         valid,
@@ -80,6 +95,7 @@ fn check_manager_pin(
         valid,
         "converge {root} {settings}"
     );
+    valid
 }
 
 #[test]
@@ -466,18 +482,88 @@ fn workspace_operations_check_the_recorded_package_manager_pin() {
             manifest.clone(),
             version,
             json!({}),
-            Some((specifier, resolved)),
+            &[("pnpm", specifier, resolved)],
             valid,
         );
     }
 }
 
 #[test]
+fn pnpm_12_bootstrap_can_include_a_matching_executable() {
+    let version = "12.21.0";
+    for (name, specifier, resolved, valid) in [
+        ("@pnpm/exe", version, version, true),
+        ("@pnpm/exe", "^12", "12.20.0", false),
+        ("@pnpm/exe", "^11", version, false),
+        ("other", version, version, false),
+    ] {
+        check_manager_pin(
+            json!({"packageManager":"pnpm@12.21.0"}),
+            version,
+            json!({}),
+            &[("pnpm", version, version), (name, specifier, resolved)],
+            valid,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Z3; run just verify"]
+fn bounded_contract_for_bootstrap_pins() {
+    let mut rows = Vec::new();
+    for (major, version, other) in [(11, "11.28.12", "11.28.11"), (12, "12.21.0", "12.20.0")] {
+        let manifest = json!({"devEngines":{"packageManager":{"name":"pnpm","version":version,"onFail":"download"}}});
+        for runner in [version, other] {
+            let mut variants = vec![None];
+            for name in ["@pnpm/exe", "other"] {
+                for spec in ["*", "^0"] {
+                    for resolved in [runner, "1.0.0"] {
+                        variants.push(Some((name, spec, resolved)));
+                    }
+                }
+            }
+            for extra in variants {
+                let mut pins = vec![("pnpm", runner, runner)];
+                pins.extend(extra);
+                let accepted = accepts_manager_pins(manifest.clone(), version, json!({}), &pins);
+                rows.push([
+                    major,
+                    i32::from(runner == version),
+                    i32::from(extra.is_some()),
+                    i32::from(extra.is_some_and(|(name, _, _)| name == "@pnpm/exe")),
+                    i32::from(extra.is_some_and(|(_, spec, _)| spec == "*")),
+                    i32::from(extra.is_some_and(|(_, _, resolved)| resolved == runner)),
+                    i32::from(accepted),
+                ]);
+            }
+        }
+    }
+    super::bounded::prove(
+        [
+            "major",
+            "runner_matches",
+            "has_extra",
+            "is_exe",
+            "range_matches",
+            "same_release",
+            "accepted",
+        ],
+        6,
+        "(and (or (= major 11) (= major 12)) (bit runner_matches)
+              (bit has_extra) (bit is_exe) (bit range_matches) (bit same_release)
+              (=> (= has_extra 0) (and (= is_exe 0) (= range_matches 0) (= same_release 0))))",
+        &rows,
+        "(= (= accepted 1) (and (= runner_matches 1)
+            (or (and (= major 12) (= has_extra 0)) (and (= is_exe 1) (= range_matches 1) (= same_release 1)))))",
+    );
+}
+
+#[test]
 fn the_package_manager_policy_determines_whether_a_bootstrap_pin_is_required() {
     for (version, required) in [("10.34.9", false), ("11.28.12", false), ("12.21.0", true)] {
         let manifest = json!({"packageManager":format!("pnpm@{version}")});
-        check_manager_pin(manifest.clone(), version, json!({}), None, !required);
-        check_manager_pin(manifest, version, json!({"pmOnFail":"ignore"}), None, true);
+        check_manager_pin(manifest.clone(), version, json!({}), &[], !required);
+        check_manager_pin(manifest, version, json!({"pmOnFail":"ignore"}), &[], true);
     }
 }
 
@@ -487,10 +573,10 @@ fn dev_engines_selects_the_bootstrap_package_manager_and_its_policy() {
     let engine = json!({"name":"pnpm","version":spec,"onFail":"download"});
     let manifest = json!({"packageManager":"pnpm@11.28.12","devEngines":{"packageManager":engine}});
     for (recorded, valid) in [
-        (None, false),
-        (Some((spec, "12.21.0")), true),
-        (Some(("12.21.0", "12.21.0")), true),
-        (Some(("11.28.12", "11.28.12")), false),
+        (&[][..], false),
+        (&[("pnpm", spec, "12.21.0")], true),
+        (&[("pnpm", "12.21.0", "12.21.0")], true),
+        (&[("pnpm", "11.28.12", "11.28.12")], false),
     ] {
         check_manager_pin(manifest.clone(), "12.21.0", json!({}), recorded, valid);
     }
@@ -501,22 +587,22 @@ fn dev_engines_selects_the_bootstrap_package_manager_and_its_policy() {
         managed,
         "11.28.12",
         json!({}),
-        Some(("11.28.12", "11.28.12")),
+        &[("pnpm", "11.28.12", "11.28.12")],
         false,
     );
-    check_manager_pin(ignored.clone(), "11.28.12", json!({}), None, true);
+    check_manager_pin(ignored.clone(), "11.28.12", json!({}), &[], true);
     check_manager_pin(
         ignored.clone(),
         "11.28.12",
         json!({}),
-        Some(("11.27.0", "11.27.0")),
+        &[("pnpm", "11.27.0", "11.27.0")],
         true,
     );
     check_manager_pin(
         ignored,
         "11.28.12",
         json!({"pmOnFail":"download"}),
-        None,
+        &[],
         false,
     );
     let pnpm = json!({"name":"pnpm","version":"12.21.0"});
@@ -526,7 +612,7 @@ fn dev_engines_selects_the_bootstrap_package_manager_and_its_policy() {
             json!({"devEngines":{"packageManager":engines}}),
             "12.21.0",
             json!({}),
-            None,
+            &[],
             valid,
         );
     }
