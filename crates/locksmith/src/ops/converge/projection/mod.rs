@@ -310,6 +310,29 @@ impl SnapshotEdit {
                 .insert(child.into(), after.clone());
         }
     }
+
+    fn bind_child(&mut self, package: &Value, name: &str, old: &str, selected: Instance) {
+        let (group, _) = dependency(&self.body, name).expect("retained dependency");
+        let reference = pin::reference(name, &selected.key);
+        if package["peerDependencies"].get(name).is_some() {
+            // The consumer binds the peer instance. Its nested providers belong
+            // to that instance and do not become transitive peers of the consumer.
+            if old != selected.key {
+                self.declared.insert(
+                    name.into(),
+                    (
+                        Binding::Bound(pin::reference(name, old)),
+                        Binding::Bound(reference.clone()),
+                    ),
+                );
+            }
+        } else {
+            for (peer, (before, after)) in selected.peers {
+                self.peer_change(name, &peer, &before, &after);
+            }
+        }
+        self.body[group][name] = Value::String(reference);
+    }
 }
 
 struct Projector<'a> {
@@ -421,11 +444,7 @@ impl Projector<'_> {
             }
             let witness = self.witness(name, &child, installed[group].get(name))?;
             let projected = self.visit(&child, &witness)?;
-            let (dest, _) = dependency(&edit.body, name).expect("retained dependency");
-            edit.body[dest][name] = pin::reference(name, &projected.key).into();
-            for (n, (before, after)) in projected.peers {
-                edit.peer_change(name, &n, &before, &after);
-            }
+            edit.bind_child(&donor["packages"][pkg], name, &child, projected);
         }
         self.verify_local_providers(old, next, &mut edit)?;
         let mut body = edit.body;

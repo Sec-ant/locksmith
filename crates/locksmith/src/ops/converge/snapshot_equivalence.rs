@@ -3,7 +3,10 @@ use serde_json::Map;
 
 use crate::{
     Value,
-    model::graph::{same_snapshot, snapshot_key},
+    model::{
+        graph::{self, same_snapshot, snapshot_key},
+        pin,
+    },
 };
 
 /// Resolve each edge in its source index. Flattened peer identities can also
@@ -50,6 +53,16 @@ pub(super) fn same_record(
     if left_side == right_side && same_snapshot(left, right) {
         return true;
     }
+    matching_edges(left, right, |_, name, a, b| {
+        same_reference(name, (a, left_side), (b, right_side), snapshots, false)
+    })
+}
+
+fn matching_edges<'a>(
+    left: &'a Value,
+    right: &Value,
+    mut edge_matches: impl FnMut(&'a str, &'a str, &'a str, &str) -> bool,
+) -> bool {
     let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
         return false;
     };
@@ -73,15 +86,56 @@ pub(super) fn same_record(
                         reference
                             .as_str()
                             .zip(b.get(name).and_then(Value::as_str))
-                            .is_some_and(|(a, b)| {
-                                same_reference(
-                                    name,
-                                    (a, left_side),
-                                    (b, right_side),
-                                    snapshots,
-                                    false,
-                                )
-                            })
+                            .is_some_and(|(a, b)| edge_matches(field, name, a, b))
                     })
             })
+}
+
+/// A flattened peer in a shared key names only its release. Keep the concrete
+/// binding witnessed by the install when the selected consumer asks for it.
+/// All ordinary edges, dependency groups and metadata must still agree.
+pub(super) fn installed_peer_edges<'a>(
+    docs: [&'a Value; 2],
+    key: &str,
+    (rebound, source): (&Value, usize),
+) -> Option<Vec<(&'a str, &'a str, &'a str)>> {
+    let [base, donor] = docs;
+    let release = pin::package_key(key);
+    let package = &base["packages"][release];
+    let immutable = |release: &str| {
+        let package = &base["packages"][release];
+        package["resolution"]["integrity"].is_string()
+            && graph::same_package(package, &donor["packages"][release])
+    };
+    if !immutable(release) {
+        return None;
+    }
+    let encoded = crate::peer::explicit_bindings(key)?;
+    let snapshots = docs.map(|doc| graph::section(doc, "snapshots"));
+    let installed = &donor["snapshots"][key];
+    let installed_binding = |group: &str, name: &str, old: &str, new: &str| {
+        let &version = encoded.get(name)?;
+        let witness = installed[group][name].as_str()?;
+        let (before, after) = graph::matching_child_instances(docs, name, old, witness)?;
+        let provider = pin::package_key(&before);
+        (package["peerDependencies"].get(name).is_some()
+            && provider.rsplit_once('@') == Some((name, version))
+            && immutable(provider)
+            && snapshots[0].is_some_and(|s| s.contains_key(&before))
+            && snapshots[1].is_some_and(|s| s.contains_key(&after))
+            && same_reference(name, (new, source), (witness, 1), snapshots, false))
+        .then_some(witness)
+    };
+    let mut bindings = Vec::new();
+    let compatible = matching_edges(&base["snapshots"][key], rebound, |group, name, old, new| {
+        if same_reference(name, (old, 0), (new, source), snapshots, false) {
+            return true;
+        }
+        if let Some(witness) = installed_binding(group, name, old, new) {
+            bindings.push((group, name, witness));
+            return true;
+        }
+        false
+    });
+    compatible.then_some(bindings)
 }

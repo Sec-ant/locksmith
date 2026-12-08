@@ -121,7 +121,7 @@ impl Lockfile {
             let Ok(resolved) = version.parse::<node_semver::Version>() else {
                 return false;
             };
-            // pnpm shipped its executable as a separate bootstrap dependency from 6.17.1 through 11.x.
+            // pnpm 6.17.1–11.x require the separate executable pin. pnpm 12 can retain it.
             let release = (resolved.major(), resolved.minor(), resolved.patch());
             if manager.requires_pin
                 && ((6, 17, 1)..(12, 0, 0)).contains(&release)
@@ -134,7 +134,7 @@ impl Lockfile {
                 .parse::<node_semver::Range>()
                 .is_ok_and(|range| resolved.satisfies_with_prerelease(&range, true))
                 && pins.iter().all(|(name, pin)| {
-                    (name == "pnpm" || (name == "@pnpm/exe" && resolved.major() < 12))
+                    matches!(name.as_str(), "pnpm" | "@pnpm/exe")
                         && pin["version"] == version
                         && pin["specifier"]
                             .as_str()

@@ -1,7 +1,11 @@
 mod baseline_inputs;
+#[path = "../support/bounded.rs"]
+mod bounded;
+mod bounded_contracts;
 mod catalog_projection;
 mod configuration_projection;
 mod extension_rule_evidence;
+mod nested_peer_contract;
 mod ordinary_closures;
 mod peer_witnesses;
 mod provider_changes;

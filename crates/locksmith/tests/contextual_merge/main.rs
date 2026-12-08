@@ -1,3 +1,5 @@
+#[path = "../support/bounded.rs"]
+mod bounded;
 use locksmith::{Lockfile, Value, WorkspaceConfig};
 use serde_json::json;
 

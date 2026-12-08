@@ -72,7 +72,7 @@ impl Projector<'_> {
         let [base, donor] = self.docs;
         let previous = &base["snapshots"][old];
         let installed = &donor["snapshots"][next];
-        let mut replacements = Vec::new();
+        let mut replacements = BTreeMap::<_, Vec<_>>::new();
         for provider in &edit.touched {
             if transitive(previous).any(|n| n == provider)
                 != transitive(installed).any(|n| n == provider)
@@ -131,16 +131,13 @@ impl Projector<'_> {
                     // pnpm's installed instance witnesses the changed local provider.
                     if !self.affected.contains(&key)
                         && let Some((_, supplied)) = dependency(&edit.body, provider)
-                        && let Binding::Bound(pin) = &installed_binding
-                        && self.same_binding(supplied, pin)
+                        && let Binding::Bound(pin) = installed_binding
+                        && self.same_binding(supplied, &pin)
                     {
-                        replacements.push((
-                            sibling.clone(),
-                            key,
-                            provider.clone(),
-                            binding,
-                            installed_binding,
-                        ));
+                        replacements
+                            .entry((sibling.clone(), key))
+                            .or_default()
+                            .push((provider.clone(), binding, pin));
                         continue;
                     }
                 }
@@ -152,17 +149,7 @@ impl Projector<'_> {
             previous_scope.extend(
                 edges(previous).filter_map(|(_, n, p)| Some((n.clone(), p.as_str()?.into()))),
             );
-            let mut targets = BTreeMap::<_, Bindings>::new();
-            for (sibling, key, provider, before, after) in replacements {
-                if let Binding::Bound(pin) = &after {
-                    targets
-                        .entry((sibling.clone(), key))
-                        .or_default()
-                        .insert(provider.clone(), pin.clone());
-                }
-                edit.peer_change(&sibling, &provider, &before, &after);
-            }
-            for ((sibling, key), replacements) in targets {
+            for ((sibling, key), providers) in replacements {
                 let err = || {
                     missing(
                         &["snapshots", old, &sibling],
@@ -173,13 +160,24 @@ impl Projector<'_> {
                     .peers
                     .binding_context(0, &key, &previous_scope)
                     .ok_or_else(err)?;
-                desired.extend(replacements);
+                let mut changes = Edits::new();
+                for (name, before, after) in providers {
+                    desired.insert(name.clone(), after.clone());
+                    changes.insert(name, (before, Binding::Bound(after)));
+                }
                 let rebound = self
                     .peers
                     .rebind(0, &key, &desired, &previous_scope)
                     .ok_or_else(err)?;
-                let (group, _) = dependency(&edit.body, &sibling).expect("retained sibling");
-                edit.body[group][&sibling] = pin::reference(&sibling, &rebound).into();
+                edit.bind_child(
+                    &donor["packages"][pin::package_key(next)],
+                    &sibling,
+                    &key,
+                    Instance {
+                        key: rebound,
+                        peers: changes,
+                    },
+                );
             }
         }
         Ok(())

@@ -72,6 +72,11 @@ _test-doc:
 test: _test-doc
     cargo test --workspace --all-targets --locked
 
+# Run the behavioral tests, symbolic proofs and bounded public-API contracts.
+verify: test
+    node tools/verify-invariants.mjs
+    cargo test --locked -p es-locksmith --test contextual_merge --test convergence bounded_contract -- --ignored --nocapture
+
 # Check production dependencies and the Rust/Node source contracts.
 check-sources:
     cargo run --locked --quiet -p source-checks
@@ -79,8 +84,8 @@ check-sources:
 [private]
 _check-workspace: check-changesets fmt-check check-sources lint doc-check
 
-# Run the changeset and Rust checks on the current toolchain.
-check: _check-workspace test
+# Run the repository checks and verification suite on the current toolchain.
+check: _check-workspace verify
 
 [private]
 _committed:

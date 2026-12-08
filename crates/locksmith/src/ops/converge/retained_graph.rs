@@ -98,10 +98,28 @@ pub(super) fn from_edges(
                 generated.insert(key.clone(), (source, body));
                 continue;
             };
-            if !super::snapshot_equivalence::same_record((chosen, side), (&body, source), snapshots)
+            if super::snapshot_equivalence::same_record((chosen, side), (&body, source), snapshots)
             {
-                conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
+                continue;
             }
+            if protected_snapshots.contains(key.as_str())
+                && let Some(bindings) = super::snapshot_equivalence::installed_peer_edges(
+                    [baseline, current],
+                    &key,
+                    (&body, source),
+                )
+            {
+                // Several consumers may rebind different peers of this key.
+                // Each changed edge has one installed target, regardless of visit order.
+                let record = edits
+                    .entry(key.clone())
+                    .or_insert_with(|| baseline["snapshots"][&key].clone());
+                for (group, name, reference) in bindings {
+                    record[group][name] = reference.into();
+                }
+                continue;
+            }
+            conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
         }
     }
     let mut result = base.into_converged(donor);

@@ -432,7 +432,7 @@ impl Projector<'_> {
             if old_edge == new_edge {
                 continue;
             }
-            self.replace_edge(edit, name, old_edge, new_edge)?;
+            self.replace_edge(edit, pkg, name, old_edge, new_edge)?;
         }
         Ok(())
     }
@@ -440,6 +440,7 @@ impl Projector<'_> {
     fn replace_edge(
         &mut self,
         edit: &mut SnapshotEdit,
+        parent_package: &str,
         name: &str,
         old_edge: Option<(&str, &str)>,
         new_edge: Option<(&str, &str)>,
@@ -469,7 +470,12 @@ impl Projector<'_> {
                             "missing locked extension dependency",
                         ));
                     }
-                    interfaces[side] = self.interface(side, &key)?;
+                    if self.docs[side]["packages"][parent_package]["peerDependencies"]
+                        .get(name)
+                        .is_none()
+                    {
+                        interfaces[side] = self.interface(side, &key)?;
+                    }
                     if side == 1 {
                         self.new_children.insert(key);
                     }

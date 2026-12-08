@@ -30,7 +30,7 @@ impl Batch {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()?;
         let input = Some(child.stdin.take().expect("piped git stdin"));
         let output = Some(BufReader::new(
@@ -109,8 +109,15 @@ impl Batch {
             // pipe can block waiting for the other.
             self.poisoned = true;
             let input = self.input.as_mut().expect("cat-file stdin open");
-            input.write_all(&request)?;
-            input.flush()?;
+            input
+                .write_all(&request)
+                .and_then(|()| input.flush())
+                .map_err(|error| {
+                    format!(
+                        "sending git cat-file request for {}: {error}",
+                        chunk[0].as_ref()
+                    )
+                })?;
             let output = self.output.as_mut().expect("cat-file stdout open");
             for object in chunk {
                 responses.push(read(output, object.as_ref())?);
@@ -123,10 +130,14 @@ impl Batch {
 
 fn parse_header(output: &mut BufReader<ChildStdout>, object: &str) -> Result<Option<Header>> {
     let mut header = String::new();
-    output.read_line(&mut header)?;
+    if output.read_line(&mut header)? == 0 {
+        return Err(
+            format!("git cat-file closed its output before responding for {object}").into(),
+        );
+    }
     let line = header
         .strip_suffix('\n')
-        .ok_or_else(|| format!("expected a Git object at {object}"))?;
+        .ok_or_else(|| format!("truncated git cat-file response for {object}"))?;
     if line.strip_suffix(" missing") == Some(object) {
         return Ok(None);
     }
@@ -198,6 +209,30 @@ impl Drop for Batch {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_git_pipe_reports_the_object_being_requested() {
+        for before_request in [true, false] {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                if before_request {
+                    "exit 128"
+                } else {
+                    "read -r request; read -r flush; exit 128"
+                },
+            ]);
+            let mut batch = Batch::open(&mut command).unwrap();
+            if before_request {
+                batch.child.wait().unwrap();
+            }
+            let error = batch.header("HEAD:file").unwrap_err().to_string();
+            assert!(
+                error.contains("git cat-file") && error.contains("HEAD:file"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_incomplete_or_malformed_batch_responses() {
