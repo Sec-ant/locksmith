@@ -1,10 +1,10 @@
-# How Locksmith works
+# How locksmith works
 
-This document explains the problem Locksmith solves, how a pnpm v9 lockfile represents a dependency graph, and how `merge`, `converge`, and `repair` change that graph. It assumes you have used pnpm but have not read `pnpm-lock.yaml` closely. Installation and command usage are in the [README](../README.md); `pnpmfile` hook rules and pnpm version edge cases are in [Hooks and compatibility](hooks-and-compatibility.md).
+This document explains the problem locksmith solves, how a pnpm v9 lockfile represents a dependency graph, and how `merge`, `converge`, and `repair` change that graph. It assumes you have used pnpm but have not read `pnpm-lock.yaml` closely. Installation and command usage are in the [README](../README.md); `pnpmfile` hook rules and pnpm version edge cases are in [Hooks and compatibility](hooks-and-compatibility.md).
 
 ## Architecture overview
 
-[![Locksmith system architecture and data flow](diagrams/locksmith-architecture.svg)](diagrams/locksmith-architecture.svg)
+[![locksmith system architecture and data flow](diagrams/locksmith-architecture.svg)](diagrams/locksmith-architecture.svg)
 
 [SVG](diagrams/locksmith-architecture.svg) | [High-resolution PNG](diagrams/locksmith-architecture.png) | [Module layers and dependencies](#code-map)
 
@@ -26,11 +26,11 @@ The usual workaround is to run `pnpm install` after the conflict and let pnpm re
 
 Lockfile diffs are rarely reviewed, so these changes enter the branch silently.
 
-Locksmith takes a third path. It reads the lockfile as a graph, uses the final manifests and workspace settings as constraints, and keeps every record those constraints still accept. It queries the registry only when the lockfiles do not contain enough evidence. The rest of this document describes that model and the three operations built on it.
+locksmith takes a third path. It reads the lockfile as a graph, uses the final manifests and workspace settings as constraints, and keeps every record those constraints still accept. It queries the registry only when the lockfiles do not contain enough evidence. The rest of this document describes that model and the three operations built on it.
 
 ## 2. The data model
 
-A v9 lockfile is a graph in three layers. Importers point into snapshots, snapshots point to other snapshots through their dependency edges, and `packages` holds the metadata shared by snapshots. pnpm 11 and later also write a separate environment document for package-manager dependencies; the project document below is the main input for Locksmith.
+A v9 lockfile is a graph in three layers. Importers point into snapshots, snapshots point to other snapshots through their dependency edges, and `packages` holds the metadata shared by snapshots. pnpm 11 and later also write a separate environment document for package-manager dependencies; the project document below is the main input for locksmith.
 
 [![pnpm v9.0 lockfile three-layer dependency graph](diagrams/lockfile-graph.svg)](diagrams/lockfile-graph.svg)
 
@@ -149,7 +149,7 @@ One selected root can itself provide a peer to another. Merge propagates changes
 
 When several locked candidates are equally suitable, the target branch breaks the tie. The Git driver uses the ref configured in `locksmith.mainline`. The ref must resolve to a commit. With that setting unset, the driver uses the branch pointed to by `origin/HEAD` and its local counterpart. A mainline tip takes precedence over a commit on mainline history. Other ties keep `ours`, including when no mainline is available.
 
-If a selection fails later — a peer cannot be satisfied, or a required record is missing — Locksmith does not restart from scratch. It traces the failed record back to the importer edges that selected it, flips the preference for those edges and their affected consumers, and retries with the same inputs. The retry is bounded by the number of edges involved in the failure.
+If a selection fails later — a peer cannot be satisfied, or a required record is missing — locksmith does not restart from scratch. It traces the failed record back to the importer edges that selected it, flips the preference for those edges and their affected consumers, and retries with the same inputs. The retry is bounded by the number of edges involved in the failure.
 
 With `autoDedupe` enabled, compatible transitive versions introduced by different branches can share a release when every affected parent accepts it. A locked edge or a published parent declaration provides that evidence. Without it, the instances remain separate.
 
@@ -167,7 +167,7 @@ When semantic resolution fails, the driver writes Git's text merge of the three 
 
 ### Duplicate snapshots in raw YAML
 
-A text merge can leave the same snapshot key twice. When the input is raw YAML, Locksmith can recover from this without preferring the first or last occurrence. It parses the duplicate values as alternatives, tries each combination, and accepts the result only when every combination produces the same validated graph, including override precedence. The search is capped at 16 combinations. Beyond that, the input produces `ResolutionRequired` instead of unbounded work. Recovery applies the same per-document YAML directives and tag rules as ordinary parsing.
+A text merge can leave the same snapshot key twice. When the input is raw YAML, locksmith can recover from this without preferring the first or last occurrence. It parses the duplicate values as alternatives, tries each combination, and accepts the result only when every combination produces the same validated graph, including override precedence. The search is capped at 16 combinations. Beyond that, the input produces `ResolutionRequired` instead of unbounded work. Recovery applies the same per-document YAML directives and tag rules as ordinary parsing.
 
 ### Merge context
 
@@ -183,7 +183,7 @@ For `merge --context FILE`, supply JSON like the following. The root workspace p
 }
 ```
 
-`configurations` contains the base, ours, and theirs settings in order. For a pnpm upgrade, include the root `packageManager` string from each revision in its settings entry. Entries without it use the final root manifest's version. Among compatible graphs, Locksmith prefers one produced by the final pnpm version. `configuration` holds the merged settings. `patches` maps each configured patch path to its file contents. You can omit `patches` when the workspace has no configured patches. The Git driver collects these inputs automatically. If a required project file is conflicted, it names the file and leaves the lock unmerged.
+`configurations` contains the base, ours, and theirs settings in order. For a pnpm upgrade, include the root `packageManager` string from each revision in its settings entry. Entries without it use the final root manifest's version. Among compatible graphs, locksmith prefers one produced by the final pnpm version. `configuration` holds the merged settings. `patches` maps each configured patch path to its file contents. You can omit `patches` when the workspace has no configured patches. The Git driver collects these inputs automatically. If a required project file is conflicted, it names the file and leaves the lock unmerged.
 
 ### Worked example
 
@@ -288,7 +288,7 @@ Registry access is opt-in with `--allow-network`. The lockfiles usually contain 
 
 ### Per-edge selection instead of whole-graph resolution
 
-Locksmith selects individual records and follows their edges. This preserves unrelated pins, but it depends on evidence: a record that is not in any input and has no registry metadata cannot be invented. The alternative — resolving the whole graph — is what pnpm already does, and it is the source of the unrelated changes this tool avoids.
+locksmith selects individual records and follows their edges. This preserves unrelated pins, but it depends on evidence: a record that is not in any input and has no registry metadata cannot be invented. The alternative — resolving the whole graph — is what pnpm already does, and it is the source of the unrelated changes this tool avoids.
 
 ### Parent commits in repair
 
@@ -300,13 +300,13 @@ Duplicate snapshot recovery is a search over interpretations. The budget bounds 
 
 ### Determinism and validation
 
-By default, unchanged records are reused rather than re-rendered and matching source bytes are returned directly. Passing `--canonical` (`FormatOptions { canonical: true, ..Default::default() }` / `ValidateOptions { canonical: true, ..Default::default() }`) enforces pnpm 9–12 canonical key order (`ROOT_KEYS`, `ORDERED_KEYS`, and UTF-16 code-unit lexicographic order inside sections) and canonical YAML formatting (LF line endings, 2-space indent, single-quote scalar rules, single-line flow keys) across both project and environment documents. Override order is always preserved because it affects precedence. Whenever Locksmith renders YAML, it verifies the output against the intended document; an output mismatch is an error.
+By default, unchanged records are reused rather than re-rendered and matching source bytes are returned directly. Passing `--canonical` (`FormatOptions { canonical: true, ..Default::default() }` / `ValidateOptions { canonical: true, ..Default::default() }`) enforces pnpm 9–12 canonical key order (`ROOT_KEYS`, `ORDERED_KEYS`, and UTF-16 code-unit lexicographic order inside sections) and canonical YAML formatting (LF line endings, 2-space indent, single-quote scalar rules, single-line flow keys) across both project and environment documents. Override order is always preserved because it affects precedence. Whenever locksmith renders YAML, it verifies the output against the intended document; an output mismatch is an error.
 
 ### Supported formats
 
-Locksmith supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. It reads the separate environment document that pnpm 11 and 12 write for package-manager dependencies. Experimental lockfile formats are rejected by their format version, independently of the pnpm version.
+locksmith supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. It reads the separate environment document that pnpm 11 and 12 write for package-manager dependencies. Experimental lockfile formats are rejected by their format version, independently of the pnpm version.
 
-Locksmith does not install packages, does not support older lockfile formats, and does not replace pnpm's resolver. It changes the lockfile; `pnpm install` still installs from it.
+locksmith does not install packages, does not support older lockfile formats, and does not replace pnpm's resolver. It changes the lockfile; `pnpm install` still installs from it.
 
 ### Failure contract
 

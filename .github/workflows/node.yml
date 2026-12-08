@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         if: ${{ !endsWith(matrix.platform, '-musl') }}
         with:
-          toolchain: 1.89.0
+          toolchain: 1.100.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: ${{ !endsWith(matrix.platform, '-musl') }}
         with:
@@ -76,7 +76,7 @@ jobs:
         if: endsWith(matrix.platform, '-musl')
         run: |
           docker build -t locksmith-musl - <<'DOCKERFILE'
-          FROM rust:1.89.0-alpine3.22@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 AS rust
+          FROM rust:1.100.1-alpine3.23@sha256:b9b9d6f45c5f82e9e4fa064028381e9fda9092f38dd880f90d5471355b4711ee AS rust
           FROM node:24.23.0-alpine3.23@sha256:5628fc5dfc8988bba1d56977ef27a39c4d42e3f33f6cf59c207e19e1379c8b35
           COPY --from=rust /usr/local/cargo /usr/local/cargo
           COPY --from=rust /usr/local/rustup /usr/local/rustup

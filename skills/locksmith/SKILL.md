@@ -7,9 +7,9 @@ description: >-
   For another lockfile or a package installation, use the corresponding package manager.
 ---
 
-# Locksmith
+# locksmith
 
-Locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`, pnpm 9–12) and keeps every pin and peer binding that the workspace declarations still accept.
+locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`, pnpm 9–12) and keeps every pin and peer binding that the workspace declarations still accept.
 
 | Task | Command |
 | --- | --- |
@@ -24,7 +24,7 @@ Locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`
 - **Workspace discovery**: Locate the pnpm workspace that owns the lockfile, check `git status --short`, and review manifest, configuration, and patch changes first. For `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, pass `--workspace-root <DIR>` when workspace inputs ascend above the lockfile directory (for example, Rush subspaces).
 - **CLI availability**: From the workspace root, use `./node_modules/.bin/locksmith` when the project has installed `es-locksmith`. Use that executable for the commands below. For a Homebrew or Cargo installation, use `locksmith` on `PATH`. Verify the executable with `--version`. See the [installation instructions](https://github.com/Sec-ant/locksmith#install).
 - **Scratch directory**: Put extracted inputs and candidate outputs in an absolute scratch directory (`scratch=$(mktemp -d)`). Verify candidates before copying them into the worktree, then clean up scratch files.
-- **Network access**: Pass `--allow-network` by default where supported so Locksmith can fetch missing release metadata using the project's registry settings and credentials. Omit it when the user or environment requires offline operation.
+- **Network access**: Pass `--allow-network` by default where supported so locksmith can fetch missing release metadata using the project's registry settings and credentials. Omit it when the user or environment requires offline operation.
 - **Formatting and orphans**: Pass `--no-orphans` (`converge`, `repair`, `validate`) to prune or reject unreachable `snapshots` and `packages`. Pass `--canonical` (`merge`, `converge`, `repair`, `validate`) to emit or enforce pnpm 9–12 canonical key order and YAML formatting while preserving `overrides` order.
 
 ## Inspect peer bindings
@@ -35,7 +35,7 @@ Run `locksmith inspect --json` from the workspace root (or pass a standalone loc
 
 Run `locksmith validate "$lockfile"` (defaults to `pnpm-lock.yaml`) for an offline check of YAML structure, duplicate keys, and internal references. Add `--workspace` to also verify workspace members, dependency declarations, recorded settings, patches, and active `pnpmfile` outputs without installing packages. Because `--workspace` reads files beside the target lockfile, place a scratch candidate beside matching workspace inputs before validating it.
 
-For a standalone pnpm 9 lockfile, pass the project's version with `--canonical --pnpm-version <VERSION>`. With `--workspace --canonical`, Locksmith infers the pnpm version from the root manifest and the version recorded in the lockfile.
+For a standalone pnpm 9 lockfile, pass the project's version with `--canonical --pnpm-version <VERSION>`. With `--workspace --canonical`, locksmith infers the pnpm version from the root manifest and the version recorded in the lockfile.
 
 Both modes run offline and accept `--json` / `--format json`. Exit `0` means valid, `1` means invalid content or a workspace mismatch, and `2` means the check could not complete (for example, an unavailable hook, unsupported runtime input, or unsupported lockfile version). In a merge gate, validate the final merge candidate; `pnpm install --frozen-lockfile` still checks package availability and integrity.
 

@@ -64,7 +64,7 @@ const cli = os === 'win32' ? 'locksmith.exe' : 'locksmith';
 manifest(root, { ...pkg, files: [...entrypoints, 'LICENSE.yaml'], optionalDependencies });
 manifest(native, {
   name: platformName(parts), version: pkg.version, license: pkg.license, repository: pkg.repository,
-  description: `Native Locksmith addon and CLI for ${parts.join(' ')}`,
+  description: `Native locksmith addon and CLI for ${parts.join(' ')}`,
   files: [cli, 'locksmith.node', 'LICENSE.yaml'],
   os: [os], cpu: [cpu], ...(os === 'linux' ? { libc: [abi === 'gnu' ? 'glibc' : 'musl'] } : {}),
 });

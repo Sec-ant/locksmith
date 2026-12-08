@@ -1,4 +1,4 @@
-# Contributing to Locksmith
+# Contributing to locksmith
 
 ## Commit messages
 

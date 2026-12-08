@@ -76,7 +76,7 @@ pub enum ReportFormat {
     version,
     about = "Merge, converge, repair, validate, and inspect pnpm lockfiles.",
     long_about = "Merge, converge, repair, validate, and inspect pnpm lockfiles.\n\n\
-Locksmith operates offline and non-destructively by default. Commands that produce\n\
+locksmith operates offline and non-destructively by default. Commands that produce\n\
 a lockfile write YAML to stdout unless --output, --write, --diff, or --check is given.",
     after_long_help = ROOT_EXAMPLES,
     styles = clap_styles(),

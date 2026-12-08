@@ -1,10 +1,10 @@
 # locksmith
 
-Locksmith merges and validates pnpm 9–12 lockfiles, keeps unrelated dependency changes out of your diff, and traces peer dependency issues to the workspaces they affect.
+locksmith merges and validates pnpm 9–12 lockfiles, keeps unrelated dependency changes out of your diff, and traces peer dependency issues to the workspaces they affect.
 
 When `pnpm-lock.yaml` conflicts during a merge or rebase, regenerating it with pnpm can change unrelated versions and peer bindings. Even a routine dependency edit can alter how pnpm resolves peers in other workspace projects.
 
-Locksmith operates directly on the lockfile graph and reuses compatible versions and peer bindings. It runs offline by default. `repair` returns a healthy lockfile byte-for-byte. `merge` and `converge` reuse unchanged source blocks and normalize ordering or formatting only where assembly requires it.
+locksmith operates directly on the lockfile graph and reuses compatible versions and peer bindings. It runs offline by default. `repair` returns a healthy lockfile byte-for-byte. `merge` and `converge` reuse unchanged source blocks and normalize ordering or formatting only where assembly requires it.
 
 | Starting point                                                                      | Command                                                   |
 | ----------------------------------------------------------------------------------- | --------------------------------------------------------- |
@@ -32,11 +32,11 @@ brew tap sec-ant/locksmith https://github.com/Sec-ant/locksmith.git
 brew install sec-ant/locksmith/locksmith
 ```
 
-To build from a checkout with Rust 1.89+, run `cargo install --locked --path crates/locksmith-cli` from the repository root. In `package.json` scripts or after a Homebrew or Cargo install, invoke `locksmith` directly.
+To build from a checkout with Rust 1.100.1+, run `cargo install --locked --path crates/locksmith-cli` from the repository root. In `package.json` scripts or after a Homebrew or Cargo install, invoke `locksmith` directly.
 
 ## Agent skill
 
-The [Locksmith skill](/skills/locksmith/SKILL.md) guides lockfile merges, repairs, convergence, and inspection. Install the CLI above and add `skills/locksmith/` to your agent's skills.
+The [locksmith skill](/skills/locksmith/SKILL.md) guides lockfile merges, repairs, convergence, and inspection. Install the CLI above and add `skills/locksmith/` to your agent's skills.
 
 Try asking “Resolve the `pnpm-lock.yaml` conflict in this rebase.” The skill reads workspace context when available and enables registry lookups as needed. Say “offline” to skip network access.
 
@@ -48,7 +48,7 @@ Pass the common ancestor, your lockfile, and the incoming lockfile in that order
 pnpm exec locksmith merge base.yaml ours.yaml theirs.yaml > merged.yaml
 ```
 
-Without workspace context, Locksmith runs a three-way graph comparison and reports a conflict when a reachable record disagrees. When both branches edit the same dependency, the final workspace manifests decide which version to keep. The Git driver collects those manifests automatically; scripts can pass them with `--context FILE` (see [Merge context](/docs/design.md#merge-context)). A contextual merge starts from a source lockfile with compatible recorded settings and reports any setting mismatch that requires a regenerated lockfile.
+Without workspace context, locksmith runs a three-way graph comparison and reports a conflict when a reachable record disagrees. When both branches edit the same dependency, the final workspace manifests decide which version to keep. The Git driver collects those manifests automatically; scripts can pass them with `--context FILE` (see [Merge context](/docs/design.md#merge-context)). A contextual merge starts from a source lockfile with compatible recorded settings and reports any setting mismatch that requires a regenerated lockfile.
 
 ### Configure the Git merge driver
 
@@ -68,7 +68,7 @@ pnpm exec locksmith driver setup --apply
 
 Omit `--apply` to preview the Git commands. Use `--allow-network` to enable registry lookups during a merge. For a nested lockfile, `--lockfile <PATTERN>` prints the matching `.gitattributes` entry. If its first directory starts with a hyphen, rerun `driver setup --apply` with the original scope, executable (`--bin`) and network setting (`--allow-network`) to refresh an existing driver configuration.
 
-Once registered, Git calls Locksmith during merges and rebases whenever `pnpm-lock.yaml` needs a three-way merge. The driver reads the merged workspace declarations, runs any active `pnpmfile` on the merged manifests, and prefers the mainline version when both pins fit equally well. For `pnpmfile` reuse rules and hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
+Once registered, Git calls locksmith during merges and rebases whenever `pnpm-lock.yaml` needs a three-way merge. The driver reads the merged workspace declarations, runs any active `pnpmfile` on the merged manifests, and prefers the mainline version when both pins fit equally well. For `pnpmfile` reuse rules and hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
 
 By default, the driver treats `origin/HEAD` as mainline and falls back to `ours` on ties. Override the mainline ref per clone with:
 
@@ -148,7 +148,7 @@ Each finding includes the requester's declared range, locked bindings, matching 
 
 ## Optional registry access
 
-With a complete Git clone, Locksmith works offline by default. In a partial clone, Git may fetch missing objects from its remote.
+With a complete Git clone, locksmith works offline by default. In a partial clone, Git may fetch missing objects from its remote.
 
 Contextual `merge`, `converge`, `repair`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
 
@@ -186,7 +186,7 @@ fn main() -> Result<(), LockfileError> {
 }
 ```
 
-Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API docs. For the data model and algorithms, see [How Locksmith works](/docs/design.md).
+Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API docs. For the data model and algorithms, see [How locksmith works](/docs/design.md).
 
 ## Performance
 
@@ -195,7 +195,7 @@ Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API do
 ## Compatibility and limits
 
 - Supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. Experimental lockfile formats are rejected by their format version.
-- Locksmith never installs packages. Run `pnpm install` for that.
+- locksmith never installs packages. Run `pnpm install` for that.
 - The library performs no I/O. The CLI reads project files, Git, and the registry.
 - Registry access is opt-in with `--allow-network`.
 - Git-backed commands (`converge`, revision-based `repair`, and the Git driver) require Git 2.38 or later.

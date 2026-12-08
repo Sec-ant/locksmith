@@ -160,7 +160,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - if: steps.version.outputs.publish == 'true'
-        run: rustup toolchain install 1.89.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.version.outputs.publish == 'true'
         id: crates-io-auth
@@ -168,7 +168,7 @@ jobs:
         if: steps.version.outputs.publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-        run: cargo +1.89.0 publish --locked --package es-locksmith
+        run: cargo +1.100.1 publish --locked --package es-locksmith
 
   publish-npm:
     needs: [prepare, publish]

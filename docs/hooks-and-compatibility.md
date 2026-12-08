@@ -6,11 +6,11 @@ This reference covers the embedded `pnpmfile` runtime, hook verification during 
 
 Workspace validation, revision repair, convergence, and the Git merge driver share an embedded QuickJS runtime. Projects without hooks skip runtime initialization.
 
-The runtime loads CommonJS and ES modules, runs asynchronous `readPackage` hooks, and supports Node path operations plus read-only UTF-8 file access inside the selected workspace root (up to 64 MiB per file). Workspace TypeScript helpers require a `node` executable on `PATH` with `node:module.stripTypeScriptTypes` (Node 22.13+ on the 22.x line, or Node 23.2 and later). Locksmith uses it to strip erasable types, then runs the helper inside QuickJS under the same file boundary.
+The runtime loads CommonJS and ES modules, runs asynchronous `readPackage` hooks, and supports Node path operations plus read-only UTF-8 file access inside the selected workspace root (up to 64 MiB per file). Workspace TypeScript helpers require a `node` executable on `PATH` with `node:module.stripTypeScriptTypes` (Node 22.13+ on the 22.x line, or Node 23.2 and later). locksmith uses it to strip erasable types, then runs the helper inside QuickJS under the same file boundary.
 
 A project-configured `global-pnpmfile` must resolve inside the selected workspace root. Git operations read imported helpers from the target revision. The host supports `updateConfig` and `preResolution` when their inputs are available, and checks `afterAllResolved` against the resulting lockfile.
 
-Locksmith reports an error before writing when:
+locksmith reports an error before writing when:
 - A CommonJS hook synchronously calls `require()` on an ES module (which requires the native Node loader).
 - A hook needs extra pnpm install state, mutates an already-resolved lockfile, or calls unavailable Node APIs.
 
@@ -46,10 +46,10 @@ Some pnpm releases reuse a frozen link after its target changes. Member discover
 
 By default, hooks load inside the lockfile directory and workspace globs start there. During `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, pass `--workspace-root <DIR>` to allow parent-relative workspace paths up to that ancestor. With `-C`, the CLI resolves `DIR` relative to the selected directory. The Git merge driver uses the directory containing its lockfile as the workspace boundary.
 
-A workspace with `pnpm-workspace.yaml` may omit its root `package.json`. When a workspace omits `packages` and the pnpm version is unknown, Locksmith selects only the root package. Projects that rely on pnpm's pre-10.5 recursive default should declare their pnpm version in `packageManager`.
+A workspace with `pnpm-workspace.yaml` may omit its root `package.json`. When a workspace omits `packages` and the pnpm version is unknown, locksmith selects only the root package. Projects that rely on pnpm's pre-10.5 recursive default should declare their pnpm version in `packageManager`.
 
 ### Fresh vs. frozen install checks
 
 In a merge gate, validate the final candidate lockfile. `validate` checks every recorded snapshot, including records unused by the workspace, while `pnpm install --frozen-lockfile` also checks package availability and integrity.
 
-Mixed `ignoredOptionalDependencies` rules can differ between fresh and frozen installs. For example, pnpm 11.21+ on the 11.x line keeps `is-number` on a fresh install with `["*", "!is-number"]`, then rejects that lockfile on a frozen install. Locksmith's writing commands preserve the fresh resolution, while `validate --workspace` follows the frozen check for the workspace's pnpm version. This includes the extra pnpm 12.10+ settings when `lockfile.includeResolutionSettings` is enabled and `lockfile.integrityTarget` in pnpm 12.15+.
+Mixed `ignoredOptionalDependencies` rules can differ between fresh and frozen installs. For example, pnpm 11.21+ on the 11.x line keeps `is-number` on a fresh install with `["*", "!is-number"]`, then rejects that lockfile on a frozen install. locksmith's writing commands preserve the fresh resolution, while `validate --workspace` follows the frozen check for the workspace's pnpm version. This includes the extra pnpm 12.10+ settings when `lockfile.includeResolutionSettings` is enabled and `lockfile.integrityTarget` in pnpm 12.15+.
