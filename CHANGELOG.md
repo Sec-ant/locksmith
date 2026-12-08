@@ -1,3 +1,13 @@
+## 0.6.0 (2026-12-08)
+
+### Breaking Changes
+
+- Require Rust 1.100.1 or later to build locksmith and use the Rust library. Prebuilt CLI and Node.js packages do not require users to install Rust.
+
+### Fixes
+
+- Use the lowercase locksmith name consistently in CLI help, package descriptions, documentation, and agent skills.
+
 ## 0.5.6 (2026-12-07)
 
 ### Fixes
