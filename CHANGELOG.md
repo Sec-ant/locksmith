@@ -180,7 +180,7 @@ Rust callers must now pass `ValidateOptions` to `Lockfile::validate` and `Lockfi
 ### Features
 
 - Inspect peer bindings, their workspace paths, and packages installed in multiple versions or instances with `locksmith inspect` and the Rust and Node.js APIs.
-- Expose lockfile merging, convergence, repair, and inspection to Node.js and distribute the Locksmith CLI through the `es-locksmith` npm package.
+- Expose lockfile merging, convergence, repair, and inspection to Node.js and distribute the locksmith CLI through the `es-locksmith` npm package.
 
 ### Fixes
 

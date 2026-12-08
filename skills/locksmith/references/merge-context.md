@@ -21,7 +21,7 @@ Template for a single-package workspace with no pnpm settings or patches:
 ```
 
 - `target`: `"ours"` or `"theirs"`; breaks ties between valid pins (use the intended mainline side when known).
-- `configurations`: effective pnpm settings for `[base, ours, theirs]` in order. During a pnpm upgrade, copy each revision's root `packageManager` string into its entry so Locksmith selects peer bindings for the matching pnpm version.
+- `configurations`: effective pnpm settings for `[base, ours, theirs]` in order. During a pnpm upgrade, copy each revision's root `packageManager` string into its entry so locksmith selects peer bindings for the matching pnpm version.
 - `configuration`: final merged pnpm settings (including `catalogs`, `overrides`, and `packageExtensions` where present). The Git driver merges `package.json`'s `pnpm` field, recognized legacy `.npmrc` settings for pnpm <11 (or unspecified version), and `pnpm-workspace.yaml` in that order. Keep registry credentials in the normal `.npmrc` auth config.
 - `patches`: map each configured `patchedDependencies` path to its final file contents (omit when unused).
 
