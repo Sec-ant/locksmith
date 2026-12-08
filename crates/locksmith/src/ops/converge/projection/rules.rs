@@ -451,9 +451,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
             let overridden = changed.contains(name)
                 && previous.relevant(name, parent, version) != rules
                 && !rules.is_empty()
-                && rules
-                    .iter()
-                    .all(|(s, _)| manifest::override_selector(s).2.is_none());
+                && rules.iter().all(|rule| !rule.is_ranged());
             let Some(spec) = ext.or(overridden.then_some("*")) else {
                 continue;
             };

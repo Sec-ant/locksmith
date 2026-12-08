@@ -125,8 +125,9 @@ pub(super) fn apply(
                 || override_edits.get(pkg).is_some_and(|names| {
                     donor["snapshots"].get(key).is_none()
                         || names.iter().any(|n| {
-                            dependency(&base["snapshots"][key], n)
-                                != dependency(&donor["snapshots"][key], n)
+                            let retained = dependency(&base["snapshots"][key], n);
+                            retained != dependency(&donor["snapshots"][key], n)
+                                || (registry.is_some() && retained.is_some())
                                 || ["peerDependencies", "peerDependenciesMeta"]
                                     .iter()
                                     .any(|f| {

@@ -1,0 +1,53 @@
+name: Mutation tests
+
+on:
+  pull_request:
+    paths:
+      - 'crates/locksmith/src/**'
+      - 'crates/locksmith-cli/src/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutations-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changed-code:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: "1.59.0"
+      - run: cargo install --locked cargo-mutants --version '=27.1.0'
+      - name: Test changed code and report timed-out mutants
+        run: |
+          status=0
+          just mutants "$BASE_COMMIT" || status=$?
+          report=target/test-quality/mutants.out
+          if [[ $status == 3 && -s "$report/timeout.txt" ]]; then
+            echo "::warning::Timed-out mutants require review. See timeout.txt in the mutation-results artifact."
+            cat "$report/timeout.txt" >> "$GITHUB_STEP_SUMMARY"
+            if jq -e '.missed == 0 and .timeout > 0 and
+              all(.outcomes[] | select(.summary == "Timeout"); .phase_results[-1].phase == "Test")' \
+              "$report/outcomes.json" > /dev/null; then
+              exit 0
+            fi
+          fi
+          exit "$status"
+        env:
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-results
+          path: target/test-quality/mutants.out/
+          if-no-files-found: ignore

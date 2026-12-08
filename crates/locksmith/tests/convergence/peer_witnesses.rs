@@ -1,4 +1,4 @@
-use super::{change, parse};
+use super::{change, lock, parse};
 use locksmith::{LockfileError, converge};
 use serde_json::json;
 
@@ -22,6 +22,55 @@ fn file_alias_lock(widget: &str, alias: Option<&str>, peer: &str) -> locksmith::
         doc["snapshots"][&key] = json!({});
     }
     parse(doc)
+}
+
+#[test]
+fn a_retained_child_can_follow_its_inherited_peer_while_a_local_scope_keeps_its_own() {
+    let workspace = |host: &str, child: &str| {
+        let runner = format!("1.0.0(host@{host})");
+        let parent = format!("1.0.0(host@{host})(runner@{runner})");
+        let child_pin = format!("{child}(runner@{runner})");
+        let local_runner = "1.0.0(host@3.0.0)";
+        let local_child = format!("1.0.0(runner@{local_runner})");
+        let pin = |specifier: &str, version: &str| json!({"specifier":specifier,"version":version});
+        let mut doc = lock(
+            json!({".":{"dependencies":{
+                "host":pin(host, host), "runner":pin("1.0.0", &runner), "parent":pin("1.0.0", &parent)
+            }}}),
+            json!({
+                format!("host@{host}"): {},
+                format!("runner@{runner}"): {"dependencies":{"host":host}},
+                format!("parent@{parent}"): {"dependencies":{"host":host,"runner":runner,"child":child_pin,"sandbox":"1.0.0"}},
+                format!("child@{child_pin}"): {"dependencies":{"runner":runner}},
+                "sandbox@1.0.0": {"dependencies":{"host":"3.0.0","runner":local_runner,"child":local_child}},
+                "host@3.0.0": {},
+                format!("runner@{local_runner}"): {"dependencies":{"host":"3.0.0"}},
+                format!("child@{local_child}"): {"dependencies":{"runner":local_runner}}
+            }),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["packages"]["parent@1.0.0"]["peerDependencies"] = json!({"host":"*","runner":"*"});
+        doc["packages"]["runner@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+        for release in ["1.0.0", child] {
+            doc["packages"][format!("child@{release}")]["peerDependencies"] = json!({"runner":"*"});
+        }
+        parse(doc)
+    };
+    let manifest =
+        |host: &str| json!({"dependencies":{"host":host,"parent":"1.0.0","runner":"1.0.0"}});
+    // The fresh install upgraded the ordinary child incidentally. Its retained
+    // release can use the same runner as its parent after the host edit. The
+    // sandbox owns a separate host and keeps both of its original instances.
+    let output = converge(
+        &workspace("1.0.0", "1.0.0"),
+        &workspace("2.0.0", "1.1.0"),
+        &[change(".", &manifest("1.0.0"), &manifest("2.0.0"))],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(output.project(), workspace("2.0.0", "1.0.0").project());
 }
 
 #[test]

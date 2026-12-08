@@ -2,8 +2,7 @@
 mod declarations;
 use super::{GraphSources, PeerChanges, PeerRequirements, RepairedSnapshot, peer_names};
 use crate::{
-    LockfileError, Value, model::catalog, model::error::missing, model::graph, model::manifest,
-    model::pin, peer,
+    LockfileError, Value, model::catalog, model::error::missing, model::graph, model::pin, peer,
 };
 use declarations::{extend_dependencies, repair_peer_declarations};
 use serde_json::json;
@@ -121,6 +120,23 @@ pub(super) fn repair_snapshot(
 }
 
 const SNAPSHOT_DEPENDENCIES: [&str; 2] = ["dependencies", "optionalDependencies"];
+
+// pnpm's native resolver skips an optional registry dependency when its
+// original npm version cannot be parsed by the native range grammar.
+fn unresolvable_optional_release(
+    group: &str,
+    specifier: &str,
+    config: &crate::WorkspaceConfig,
+) -> bool {
+    let release = pin::alias(specifier).map_or(specifier, |(_, v)| v);
+    group == "optionalDependencies"
+        && config
+            .pnpm_version
+            .as_ref()
+            .is_some_and(|v| v.major() == 12)
+        && release.parse::<node_semver::Range>().is_err()
+        && js_semver::Version::parse(release).is_ok()
+}
 
 fn snapshot_materialized(
     side: usize,
@@ -353,11 +369,7 @@ impl SnapshotRepair<'_, '_> {
                 .final_rules
                 .apply(&self.parent, ".", name, declaration);
         }
-        let reason = if before
-            .iter()
-            .chain(&after)
-            .any(|(rule, _)| manifest::override_selector(rule).2.is_some())
-        {
+        let reason = if before.iter().chain(&after).any(|rule| rule.is_ranged()) {
             "original dependency declaration is required to evaluate a changed qualified override"
         } else if !before.is_empty() && after.is_empty() {
             "original dependency declaration is required after removing an override"
@@ -369,10 +381,16 @@ impl SnapshotRepair<'_, '_> {
         else {
             return Ok(None);
         };
-        Ok(sources
+        let effective = sources
             .final_rules
-            .apply(&self.parent, ".", name, &declared)?
-            .map(|value| Cow::Owned(value.into_owned())))
+            .apply(&self.parent, ".", name, &declared)?;
+        if effective
+            .as_deref()
+            .is_some_and(|s| unresolvable_optional_release(group, s, sources.configuration))
+        {
+            return Ok(None);
+        }
+        Ok(effective.map(|value| Cow::Owned(value.into_owned())))
     }
 
     fn update_edge(

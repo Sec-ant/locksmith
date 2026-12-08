@@ -1,6 +1,10 @@
 //! Fast-path single-pass YAML parser, streaming verifier, and block scanner for
 //! ordinary pnpm lockfiles. Any syntax outside the fast subset bails out with
 //! `None` so callers fall back to `serde_saphyr`.
+mod tokens;
+
+use tokens::{Flow, is_reserved_start, parse_quoted, split_block_key};
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
@@ -665,28 +669,6 @@ fn is_block_sequence_item(line: &str) -> bool {
 }
 
 #[inline]
-const fn is_reserved_start(b: u8) -> bool {
-    matches!(
-        b,
-        b'&' | b'*'
-            | b'!'
-            | b'|'
-            | b'>'
-            | b'%'
-            | b'@'
-            | b'`'
-            | b'?'
-            | b','
-            | b'['
-            | b']'
-            | b'{'
-            | b'}'
-            | b'#'
-            | b'\t'
-    )
-}
-
-#[inline]
 fn rest_is_blank_or_comment(rest: &str) -> bool {
     rest.is_empty()
         || rest.strip_prefix(' ').is_some_and(|r| {
@@ -713,109 +695,6 @@ fn strip_comment(mut s: &str) -> Option<&str> {
         }
     }
     Some(s.trim_end_matches(' '))
-}
-
-fn split_block_key(line: &str) -> Option<(Cow<'_, str>, &str)> {
-    let bytes = line.as_bytes();
-    let first = *bytes.first()?;
-    if matches!(first, b'\'' | b'"') {
-        let (key, rest) = parse_quoted(line)?;
-        if line.len() - rest.len() > 1024 {
-            return None;
-        }
-        let after = rest.trim_start_matches(' ').strip_prefix(':')?;
-        return (after.is_empty() || after.starts_with(' ')).then_some((key, after));
-    }
-    if is_reserved_start(first)
-        || (matches!(first, b'-' | b':') && bytes.get(1).is_none_or(|b| matches!(b, b' ' | b'\t')))
-    {
-        return None;
-    }
-    let mut colon = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, b'\t' | b'[' | b']' | b'{' | b'}' | b',')
-            || (b == b'#' && i > 0 && bytes[i - 1] == b' ')
-        {
-            return None;
-        }
-        if b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ') {
-            colon = Some(i);
-            break;
-        }
-    }
-    let colon = colon.filter(|&c| c <= 1024)?;
-    let raw_key = line[..colon].trim_end_matches(' ');
-    (!raw_key.is_empty() && !resolves_implicitly(raw_key))
-        .then_some((Cow::Borrowed(raw_key), &line[colon + 1..]))
-}
-
-fn parse_quoted(input: &str) -> Option<(Cow<'_, str>, &str)> {
-    // Callers dispatch here only when the opening quote is already known.
-    let bytes = input.as_bytes();
-    match bytes[0] {
-        b'\'' => {
-            let mut i = 1;
-            let mut escaped = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        escaped = true;
-                        i += 2;
-                        continue;
-                    }
-                    let body = &input[1..i];
-                    let val = if escaped {
-                        Cow::Owned(body.replace("''", "'"))
-                    } else {
-                        Cow::Borrowed(body)
-                    };
-                    return Some((val, &input[i + 1..]));
-                }
-                i += 1;
-            }
-            None
-        }
-        _ => {
-            let mut i = 1;
-            let mut seg = 1;
-            let mut owned: Option<String> = None;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'"' => {
-                        let rest = &input[i + 1..];
-                        return Some(match owned {
-                            None => (Cow::Borrowed(&input[1..i]), rest),
-                            Some(mut s) => {
-                                s.push_str(&input[seg..i]);
-                                (Cow::Owned(s), rest)
-                            }
-                        });
-                    }
-                    b'\\' => {
-                        let ch = match *bytes.get(i + 1)? {
-                            b'"' => '"',
-                            b'\\' => '\\',
-                            b'/' => '/',
-                            b'b' => '\x08',
-                            b'f' => '\x0c',
-                            b'n' => '\n',
-                            b'r' => '\r',
-                            b't' => '\t',
-                            _ => return None,
-                        };
-                        let s = owned.get_or_insert_with(|| String::with_capacity(i));
-                        s.push_str(&input[seg..i]);
-                        s.push(ch);
-                        i += 2;
-                        seg = i;
-                    }
-                    0..=0x1f => return None,
-                    _ => i += 1,
-                }
-            }
-            None
-        }
-    }
 }
 
 fn classify_plain(s: &str) -> Option<Scalar<'_>> {
@@ -904,28 +783,7 @@ fn parse_flow<S: Sink>(sink: S, trimmed: &str, depth: usize) -> Result<S::Out, S
         .ok_or(Stop::Bail)
 }
 
-struct Flow<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
 impl<'a> Flow<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-        }
-    }
-    #[inline]
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-    #[inline]
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
     #[inline]
     fn skip_spaces(&mut self) -> Result<(), Stop> {
         while let Some(b) = self.peek() {
@@ -976,28 +834,6 @@ impl<'a> Flow<'a> {
         (!raw.is_empty() && !resolves_implicitly(raw)).then_some(Cow::Borrowed(raw))
     }
 
-    fn plain(&mut self) -> Option<Scalar<'a>> {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if matches!(b, b',' | b']' | b'}') {
-                break;
-            }
-            if matches!(b, b'\t' | b'[' | b'{')
-                || (b == b'#' && (self.pos == start || self.bytes[self.pos - 1] == b' '))
-                || (b == b':'
-                    && self
-                        .bytes
-                        .get(self.pos + 1)
-                        .is_none_or(|n| matches!(n, b' ' | b',' | b'}' | b']')))
-            {
-                return None;
-            }
-            self.pos += 1;
-        }
-        let raw = self.src[start..self.pos].trim_end_matches(' ');
-        (!raw.is_empty()).then(|| classify_plain(raw)).flatten()
-    }
-
     fn delim(&mut self, close: u8) -> Result<bool, Stop> {
         self.skip_spaces()?;
         match self.peek().ok_or(Stop::Bail)? {
@@ -1037,8 +873,11 @@ impl<'a> Flow<'a> {
                 sink.scalar(Scalar::Str(s))
             }
             b',' | b'}' | b']' if allow_empty => sink.scalar(Scalar::Null),
-            b',' | b'}' | b']' => Err(Stop::Bail),
-            _ => sink.scalar(self.plain().ok_or(Stop::Bail)?),
+            _ => sink.scalar(
+                self.plain_token()
+                    .and_then(classify_plain)
+                    .ok_or(Stop::Bail)?,
+            ),
         }
     }
 

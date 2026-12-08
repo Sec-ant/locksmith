@@ -251,7 +251,13 @@ fn a_catalog_tarball_uses_its_url_for_identity_and_its_manifest_version_for_the_
     // The catalog URL ends with a literal peer-shaped group. Only groups
     // appended after the complete declared URL identify peer instances.
     let literal = "https://registry.example/tool.tgz?build=(peer@2.0.0)";
-    for suffix in ["", "(host@3.0.0)", "(host@3.0.0)(peer@4.0.0)"] {
+    for suffix in [
+        "",
+        "(host@3.0.0)",
+        "(host@3.0.0)(peer@4.0.0)",
+        // pnpm can also record the first 16 bytes of SHA-256 of the peer ID.
+        "(2086f52767ffbcec3f6ff1e7d8709a05)",
+    ] {
         let reference = format!("@scope/tool@{literal}{suffix}");
         let mut doc = graph(
             json!({".":{"dependencies":{"alias":{"specifier":"catalog:","version":reference}}}}),

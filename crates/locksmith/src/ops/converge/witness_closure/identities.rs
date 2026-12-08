@@ -12,15 +12,30 @@ use petgraph::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Edge {
+    pub(super) reassigned: bool,
     pub(super) group: &'static str,
     pub(super) name: String,
     pub(super) target: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum Evidence {
     Witness,
     Descendants,
+    Importer(String),
+}
+
+impl Evidence {
+    pub(super) fn binding<'a>(
+        &'a self,
+        name: &str,
+        desired: &'a super::Bindings,
+    ) -> Option<&'a String> {
+        match self {
+            Self::Importer(pin) => Some(pin),
+            Self::Witness | Self::Descendants => desired.get(name),
+        }
+    }
 }
 
 pub(super) type Changes = BTreeMap<String, Evidence>;
@@ -44,7 +59,7 @@ pub(super) struct Context<'a> {
 #[derive(Clone, PartialEq, Eq, Ord, PartialOrd)]
 enum Provider {
     Unbound,
-    Selected(usize),
+    Selected { node: usize, reassigned: bool },
     Locked(String),
 }
 
@@ -91,7 +106,7 @@ impl Context<'_> {
         for (i, node) in nodes.into_iter().enumerate() {
             let mut body = node.body;
             for edge in node.edges {
-                if keys[edge.target] != original[edge.target] {
+                if edge.reassigned || keys[edge.target] != original[edge.target] {
                     body[edge.group][&edge.name] =
                         pin::reference(&edge.name, &keys[edge.target]).into();
                 }
@@ -128,7 +143,7 @@ impl Context<'_> {
         }
         for (i, bindings) in sources.iter().enumerate() {
             for source in bindings.values().flatten() {
-                if let Provider::Selected(j) = source {
+                if let Provider::Selected { node: j, .. } = source {
                     dependencies.update_edge(NodeIndex::new(i), NodeIndex::new(*j), ());
                 }
             }
@@ -207,7 +222,10 @@ impl Context<'_> {
                             .find(|e| e.group == group && e.name == *name)
                             .map_or_else(
                                 || Provider::Locked(reference.into()),
-                                |e| Provider::Selected(e.target),
+                                |e| Provider::Selected {
+                                    node: e.target,
+                                    reassigned: e.reassigned,
+                                },
                             )
                     },
                 );
@@ -240,7 +258,12 @@ impl Context<'_> {
         keys: &[String],
     ) -> Option<String> {
         let selected = node.key.as_str();
-        let changed = |provider: &Provider| matches!(provider, Provider::Selected(i) if keys[*i] != original[*i]);
+        let changed = |provider: &Provider| match provider {
+            Provider::Selected { node, reassigned } => {
+                *reassigned || keys[*node] != original[*node]
+            }
+            Provider::Locked(_) | Provider::Unbound => false,
+        };
         if node.changes.is_empty() && !sources.values().flatten().any(changed) {
             return Some(selected.into());
         }
@@ -248,11 +271,13 @@ impl Context<'_> {
         let mut target = (*old).clone();
         let reference = |name: &str, source: &Provider| match source {
             Provider::Unbound => None,
-            Provider::Selected(i) => Some((pin::reference(name, &keys[*i]), self.side)),
+            Provider::Selected { node: i, .. } => {
+                Some((pin::reference(name, &keys[*i]), self.side))
+            }
             Provider::Locked(reference) => Some((reference.clone(), 1 - self.side)),
         };
         for (name, evidence) in &node.changes {
-            let desired = self.desired.get(name);
+            let desired = evidence.binding(name, self.desired);
             if *evidence == Evidence::Descendants {
                 let mut bound = false;
                 for (actual, side) in sources
@@ -322,10 +347,18 @@ impl Context<'_> {
                     .original_context(other, w, &self.previous[other])
                     .map(|b| (w, b))
             });
-        let (witness, seen) = observed.unwrap_or((selected, old.clone()));
-        if target == *seen {
-            return Some(witness.into());
+        if let Some((witness, seen)) = &observed
+            && (target == **seen
+                || peers
+                    .context_identity(other, witness, &target, &self.previous[other])
+                    .as_deref()
+                    == Some(*witness))
+        {
+            // pnpm may shorten a cyclic provider to its release in the key.
+            // The concrete binding stays in the body assembled for this scope.
+            return Some((*witness).into());
         }
+        let (witness, seen) = observed.unwrap_or((selected, old.clone()));
         peers.projected_identity(
             [selected, witness],
             [&old, &seen],

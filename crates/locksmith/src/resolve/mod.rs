@@ -9,8 +9,11 @@ mod preference;
 pub(crate) mod published;
 mod rebuild;
 mod rewrite;
+mod workspace_peers;
 
 pub(crate) use preference::{WitnessUse, importer_witness};
+
+pub(crate) use workspace_peers::workspace_peer_edges;
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::error::missing, model::graph,
@@ -451,6 +454,22 @@ fn finalize_project(
 ) -> Result<(), LockfileError> {
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
+    if !sources.repair {
+        let mut branches = [Source::Ours as usize, Source::Theirs as usize];
+        branches.sort_by_key(|side| branch_order.iter().position(|ordered| ordered == side));
+        let [preferred, other] = branches;
+        let inherit = [
+            context.configurations[preferred],
+            context.configurations[other],
+            context.configuration,
+        ]
+        .map(|config| config.resolution.workspace_root_peers);
+        for ((key, group, name), reference) in
+            workspace_peer_edges(output, [docs[preferred], docs[other]], inherit)?
+        {
+            output["snapshots"][key][group][name] = reference.into();
+        }
+    }
     // pnpm omits empty graph sections, including when a frozen install writes
     // an empty workspace lockfile. Keep that representation byte-stable.
     for section in ["snapshots", "packages"] {
@@ -484,27 +503,15 @@ fn opaque(specifier: &str) -> bool {
         && (specifier.contains(':') || specifier.parse::<node_semver::Range>().is_err())
 }
 pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
-    let mut names: BTreeSet<_> = doc
-        .get("packages")
-        .and_then(|v| v.get(pin::package_key(key)))
-        .and_then(|v| v.get("peerDependencies"))
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, _)| n.clone())
-        .collect();
-    names.extend(
-        doc.get("snapshots")
-            .and_then(|v| v.get(key))
-            .and_then(|v| v.get("transitivePeerDependencies"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned),
-    );
-    names
+    peer::peer_names(
+        &doc["packages"][pin::package_key(key)],
+        &doc["snapshots"][key],
+    )
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
+
 type PackageCandidates<'a> = HashMap<&'a str, Vec<(usize, &'a str)>>;
 
 struct GraphSource<'a> {

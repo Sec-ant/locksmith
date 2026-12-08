@@ -19,7 +19,8 @@ fn external_links_respect_exact_members_ancestors_and_unique_publish_directories
             "ambiguous":{"specifier":"link:out/two","version":"link:out/two"},
             "disabled":{"specifier":"link:out/unused","version":"link:out/unused"}
         }},
-        "member":{}, "also-member":{"publishDirectory":"../member"},
+        "member":{"dependencies":{"root":{"specifier":"workspace:*","version":"link:.."}}},
+        "also-member":{"publishDirectory":"../member"},
         "owner":{"publishDirectory":"dist"}, "other":{"publishDirectory":"../owner/dist"},
         "one":{"publishDirectory":"../out/one"},
         "two":{"publishDirectory":"../out/two"}, "three":{"publishDirectory":"../out/two"},
@@ -30,6 +31,10 @@ fn external_links_respect_exact_members_ancestors_and_unique_publish_directories
     assert_eq!(
         closure.importers,
         [".", "member", "owner", "one"].map(String::from).into()
+    );
+    assert_eq!(
+        lock.dependency_closure("member").unwrap().importers,
+        closure.importers
     );
     let report = inspect(&lock, &PeerRules::default(), None).unwrap();
     let outside: Vec<_> = report

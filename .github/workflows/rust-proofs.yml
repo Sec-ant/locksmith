@@ -1,0 +1,43 @@
+name: Bounded Rust proofs
+
+on:
+  pull_request:
+    paths:
+      - 'crates/locksmith/src/model/pin.rs'
+      - 'crates/locksmith/src/model/pin/**'
+      - 'crates/locksmith/src/model/schema.rs'
+      - 'crates/locksmith/src/model/schema/**'
+      - 'crates/locksmith/src/yaml/fast.rs'
+      - 'crates/locksmith/src/yaml/fast/tokens.rs'
+      - 'crates/locksmith/src/yaml/format/implicit.rs'
+      - 'tools/proofs/**'
+      - '.github/workflows/rust-proofs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        harness:
+          - "peer_suffix::"
+          - "workspace::"
+          - "overrides::"
+          - yaml::block_key
+          - yaml::quoted_scalars
+          - yaml::flow_values
+          - yaml::implicit_
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: cargo install --locked kani-verifier --version '=0.68.0'
+      - run: cargo kani setup
+      - run: tools/proofs/check --harness "$PROOF_HARNESS"
+        env:
+          PROOF_HARNESS: ${{ matrix.harness }}

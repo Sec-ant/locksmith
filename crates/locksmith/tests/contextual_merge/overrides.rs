@@ -468,3 +468,240 @@ fn override_repair_tries_all_deferred_candidates_when_earlier_fails() {
         "2.0.0(extra@2.0.0)(shared@2.0.0)"
     );
 }
+
+#[test]
+fn a_runner_change_reuses_only_overrides_with_the_same_meaning() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut publications = RegistryMetadata::default();
+    publications
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "parent".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"parent","version":"1.0.0","dependencies":{"child":"1.2.0"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/parent.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    // Independent workspace dependencies provide both child artifacts. Only
+    // the parent declaration or an installation under the final rule can say
+    // which of those artifacts belongs on this particular edge.
+    let manifest = json!({"dependencies":{"parent":"1.0.0","old-child":"npm:child@1.2.0","new-child":"npm:child@1.5.0"}});
+    let manifests = BTreeMap::from([(".".into(), manifest)]);
+    let make = |overrides: &Value, child: &str| {
+        Lockfile::parse(&json!({
+            "lockfileVersion":"9.0","overrides":overrides,
+            "importers":{".":{"dependencies":{
+                "parent":{"specifier":"1.0.0","version":"1.0.0"},
+                "old-child":{"specifier":"npm:child@1.2.0","version":"child@1.2.0"},
+                "new-child":{"specifier":"npm:child@1.5.0","version":"child@1.5.0"}
+            }}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},
+                "child@1.2.0":{"resolution":{"integrity":integrity}},"child@1.5.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"child":child}},"child@1.2.0":{},"child@1.5.0":{}}
+        }).to_string()).unwrap()
+    };
+    for (range, legacy_pin, native_pin) in [
+        ("> =1.0.0", "1.5.0", "1.2.0"),
+        ("1.2.0", "1.5.0", "1.5.0"),
+        ("2.0.0", "1.2.0", "1.2.0"),
+    ] {
+        let overrides = json!({format!("parent>child@{range}"):"1.5.0"});
+        let config = |runner| {
+            WorkspaceConfig::from_pnpm_context(
+                &json!({"overrides":overrides,"packageManager":runner}),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let legacy = config("pnpm@9.15.9");
+        let native = config("pnpm@12.21.0");
+        for (source, target, from, to) in [
+            (&legacy, &native, legacy_pin, native_pin),
+            (&native, &legacy, native_pin, legacy_pin),
+        ] {
+            let original = make(&overrides, from);
+            let installed = make(&overrides, to);
+            let merge_with = |third, third_config, registry| {
+                merge(
+                    &original,
+                    &original,
+                    third,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [source, source, third_config],
+                        configuration: target,
+                        patches: &BTreeMap::new(),
+                        registry,
+                    }),
+                )
+                .map(|lock| {
+                    lock.project().unwrap()["snapshots"]["parent@1.0.0"]["dependencies"]["child"]
+                        .clone()
+                })
+            };
+            assert_eq!(merge_with(&installed, target, None).unwrap(), to, "{range}");
+            assert_eq!(
+                merge_with(&original, source, Some(&publications)).unwrap(),
+                to,
+                "{range}"
+            );
+            let offline = merge_with(&original, source, None);
+            if from == to {
+                assert_eq!(offline.unwrap(), to, "{range}");
+            } else {
+                assert!(
+                    matches!(offline, Err(LockfileError::ResolutionRequired {path,..})
+                    if path == ["snapshots","parent@1.0.0","child"]),
+                    "{range}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn runner_evidence_restores_or_drops_an_unresolved_optional_edge() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let overrides = json!({"consumer>leaf@^1":"2.0.0"});
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"consumer":"1.0.0"}}))]);
+    let mut publications = RegistryMetadata::default();
+    let insert = |registry: &mut RegistryMetadata, request, mut manifest: Value| {
+        manifest["dist"] =
+            json!({"integrity":integrity,"tarball":"https://example.org/package.tgz"});
+        registry
+            .insert(&request, manifest, "https://example.org/", false)
+            .unwrap();
+    };
+    // This is a valid npm version outside the native resolver's component range.
+    // Real pnpm 10 applies the override. pnpm 12 omits the unresolved optional.
+    insert(
+        &mut publications,
+        RegistryRequest::Manifest {
+            name: "consumer".into(),
+            version: "1.0.0".into(),
+        },
+        json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.0.900719925474100"}}),
+    );
+    let parent_publication = publications.clone();
+    insert(
+        &mut publications,
+        RegistryRequest::Version {
+            name: "leaf".into(),
+            selector: "2.0.0".into(),
+        },
+        json!({"name":"leaf","version":"2.0.0"}),
+    );
+    let make = |version, present, ignored, extra: Option<&str>| {
+        let mut overrides = overrides.clone();
+        if let Some(selector) = extra {
+            overrides[selector] = json!("1.0.0");
+        }
+        let config = WorkspaceConfig::from_pnpm_context(
+            &json!({"packageManager":version,"overrides":overrides,"ignoredOptionalDependencies":if ignored { vec!["leaf"] } else { vec![] }}),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut doc = json!({"lockfileVersion":"9.0","overrides":overrides,
+            "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"consumer@1.0.0":{"resolution":{"integrity":integrity}}},"snapshots":{"consumer@1.0.0":{}}});
+        if ignored {
+            doc["ignoredOptionalDependencies"] = json!(["leaf"]);
+        }
+        if present {
+            doc["packages"]["leaf@2.0.0"] = json!({"resolution":{"integrity":integrity}});
+            doc["snapshots"]["leaf@2.0.0"] = json!({});
+            doc["snapshots"]["consumer@1.0.0"] = json!({"optionalDependencies":{"leaf":"2.0.0"}});
+        }
+        (config, Lockfile::parse(&doc.to_string()).unwrap())
+    };
+    let merge_with = |original: &(WorkspaceConfig, Lockfile),
+                      target: &WorkspaceConfig,
+                      third: &(WorkspaceConfig, Lockfile),
+                      registry| {
+        merge(
+            &original.1,
+            &original.1,
+            &third.1,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configuration: target,
+                configurations: [&original.0, &original.0, &third.0],
+                patches: &BTreeMap::new(),
+                registry,
+            }),
+        )
+        .map(|lock| {
+            let consumer = &lock.project().unwrap()["snapshots"]["consumer@1.0.0"];
+            assert!(consumer["dependencies"].get("leaf").is_none());
+            consumer["optionalDependencies"]["leaf"]
+                .as_str()
+                .map(str::to_owned)
+        })
+    };
+    let legacy = make("pnpm@10.34.9", true, false, None);
+    let native = make("pnpm@12.26.0", false, false, None);
+    for (original, target, expected) in
+        [(&legacy, &native, None), (&native, &legacy, Some("2.0.0"))]
+    {
+        let run = |third, registry| merge_with(original, &target.0, third, registry);
+        assert!(
+            matches!(run(original,None),Err(LockfileError::ResolutionRequired{path,request:Some(request),..})
+            if path==["snapshots","consumer@1.0.0","leaf"] && matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer"))
+        );
+        assert_eq!(run(target, None).unwrap().as_deref(), expected);
+        assert_eq!(
+            run(original, Some(&publications)).unwrap().as_deref(),
+            expected
+        );
+        if expected.is_some() {
+            assert!(
+                matches!(run(original,Some(&parent_publication)), Err(LockfileError::ResolutionRequired{request:Some(request),..})
+                if matches!(request.as_ref(),RegistryRequest::Version{name,selector} if name=="leaf" && selector=="2.0.0"))
+            );
+        }
+    }
+
+    // pnpm 10 also omits the optional when the replacement is unpublished.
+    // Moving that empty snapshot to pnpm 12 must not create an invalid edge.
+    // The same published manifest also proves that an unused override has
+    // no declaration to restore.
+    let unused = Some("consumer>undeclared@^1");
+    let unpublished = make("pnpm@10.34.9", false, false, unused);
+    let native_unused = make("pnpm@12.26.0", false, false, unused);
+    assert_eq!(
+        merge_with(
+            &unpublished,
+            &native_unused.0,
+            &unpublished,
+            Some(&parent_publication)
+        )
+        .unwrap(),
+        None
+    );
+
+    // An explicit workspace exclusion settles the edge without fetching the parent.
+    let excluded = make("pnpm@12.26.0", false, true, None);
+    let target = make("pnpm@10.34.9", false, true, None);
+    assert_eq!(
+        merge_with(&excluded, &target.0, &excluded, None).unwrap(),
+        None
+    );
+
+    // A pnpm 10 installation can witness the missing edge for pnpm 11 even
+    // when another override in that installation differs from the final one.
+    let witness = make("pnpm@10.34.9", false, false, Some("unrelated"));
+    let target = make("pnpm@11.28.12", false, false, None);
+    assert_eq!(
+        merge_with(&native, &target.0, &witness, None).unwrap(),
+        None
+    );
+}

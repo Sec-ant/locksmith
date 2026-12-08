@@ -184,6 +184,34 @@ fn repair_rebuilds_a_wildcard_catalog_from_a_retained_prerelease_pin() {
 }
 
 #[test]
+fn repair_recovers_a_nested_members_link_to_the_workspace_root() {
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"name": "root-lib", "version": "1.0.0"})),
+        (
+            "packages/app".into(),
+            json!({"dependencies": {"root-lib": "workspace:*"}}),
+        ),
+    ]);
+    let input = json!({"lockfileVersion": "9.0", "importers": {".": {}, "packages/app": {}}});
+    let repaired = repair(
+        &input.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &WorkspaceConfig::default(),
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["importers"]["packages/app"]["dependencies"]["root-lib"],
+        json!({"specifier": "workspace:*", "version": "link:../.."})
+    );
+}
+
+#[test]
 fn local_catalog_links_keep_the_recorded_catalog_shape() {
     let manifests = BTreeMap::from([
         (".".into(), json!({"dependencies":{"sdk":"catalog:"}})),

@@ -267,39 +267,40 @@ fn two_paths_to_a_retained_consumer_can_observe_different_importer_scopes() {
     }
 }
 
+fn linked_host_graph(renderer: &str, token: Option<&str>) -> Value {
+    let host = token.map(|t| format!("(host@{t})")).unwrap_or_default();
+    let widget = format!("1.0.0{host}(renderer@{renderer})");
+    let key = format!("widget@{widget}");
+    let mut doc = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{
+            "renderer":{"specifier":"*","version":renderer},
+            "widget":{"specifier":"1.0.0","version":widget}
+        }},"con":{}},
+        "packages":{
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},
+                "peerDependencies":{"host":"*","renderer":"*"},
+                "peerDependenciesMeta":{"host":{"optional":true}}},
+            format!("renderer@{renderer}"):{"resolution":{"integrity":"sha512-renderer"}}
+        },
+        "snapshots":{&key:{"dependencies":{"renderer":renderer}},format!("renderer@{renderer}"):{}}
+    });
+    if token.is_some() {
+        doc["importers"]["."]["dependencies"]["host"] =
+            json!({"specifier":"link:con","version":"link:con"});
+        doc["snapshots"][key]["optionalDependencies"] = json!({"host":"link:con"});
+    }
+    doc
+}
+
 #[test]
 fn mixed_peer_contexts_preserve_the_link_encoding_witnessed_in_the_lock() {
     // pnpm 10 and 11 both use lockfile v9. Only the peer suffix distinguishes
     // a linked directory named "con" when the renderer stays at its old version.
-    let graph = |renderer: &str, token: Option<&str>| {
-        let host = token.map(|t| format!("(host@{t})")).unwrap_or_default();
-        let widget = format!("1.0.0{host}(renderer@{renderer})");
-        let key = format!("widget@{widget}");
-        let mut doc = json!({
-            "lockfileVersion":"9.0",
-            "importers":{".":{"dependencies":{
-                "renderer":{"specifier":"*","version":renderer},
-                "widget":{"specifier":"1.0.0","version":widget}
-            }},"con":{}},
-            "packages":{
-                "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},
-                    "peerDependencies":{"host":"*","renderer":"*"},
-                    "peerDependenciesMeta":{"host":{"optional":true}}},
-                format!("renderer@{renderer}"):{"resolution":{"integrity":"sha512-renderer"}}
-            },
-            "snapshots":{&key:{"dependencies":{"renderer":renderer}},format!("renderer@{renderer}"):{}}
-        });
-        if token.is_some() {
-            doc["importers"]["."]["dependencies"]["host"] =
-                json!({"specifier":"link:con","version":"link:con"});
-            doc["snapshots"][key]["optionalDependencies"] = json!({"host":"link:con"});
-        }
-        doc
-    };
-    let base = graph("1.0.0", None);
+    let base = linked_host_graph("1.0.0", None);
     for (pnpm, token) in [("10.34.9", "con+"), ("11.28.12", "con")] {
-        let candidate = graph("2.0.0", Some(token));
-        let expected = graph("1.0.0", Some(token));
+        let candidate = linked_host_graph("2.0.0", Some(token));
+        let expected = linked_host_graph("1.0.0", Some(token));
         for declared in [None, Some("10.34.9"), Some("11.28.12")] {
             let config = declared.map(|v| {
                 locksmith::WorkspaceConfig::from_pnpm_context(
@@ -324,4 +325,38 @@ fn mixed_peer_contexts_preserve_the_link_encoding_witnessed_in_the_lock() {
             }
         }
     }
+}
+
+#[test]
+fn a_linked_peer_leaves_an_unrelated_snapshot_with_the_same_spelling_alone() {
+    let key = "host@link:con";
+    let input = |renderer, token, integrity| {
+        let mut doc = linked_host_graph(renderer, token);
+        doc["packages"][key] = json!({"resolution":{"integrity":integrity}});
+        doc["snapshots"][key] = json!({});
+        let lock = super::parse(doc);
+        lock.validate(Default::default()).unwrap();
+        lock
+    };
+    let base = input("1.0.0", None, "sha512-retained");
+    let candidate = input("2.0.0", Some("con"), "sha512-other");
+    let before = json!({"dependencies":{"renderer":"*","widget":"1.0.0"}});
+    let mut after = before.clone();
+    after["dependencies"]["host"] = "link:con".into();
+    let out = locksmith::converge(
+        &base,
+        &candidate,
+        &[super::change(".", &before, &after)],
+        Default::default(),
+    )
+    .unwrap();
+    let doc = out.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["host"]["version"],
+        "link:con"
+    );
+    assert_eq!(
+        doc["packages"][key],
+        base.project().unwrap()["packages"][key]
+    );
 }

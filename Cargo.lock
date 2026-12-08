@@ -449,6 +449,7 @@ version = "0.6.0"
 dependencies = [
  "base64",
  "indexmap",
+ "js-semver",
  "md-5",
  "nodejs-semver",
  "oxc_syntax",
@@ -962,6 +963,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "js-semver"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b3aefc67794613205d63d536c22cf4bd2e5311b028f49a5f6f573082f42294d"
+
+[[package]]
 name = "json5"
 version = "1.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1101,6 +1108,7 @@ version = "0.0.0"
 dependencies = [
  "es-locksmith",
  "libfuzzer-sys",
+ "serde_json",
 ]
 
 [[package]]

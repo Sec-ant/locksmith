@@ -1,0 +1,436 @@
+//! Small registry graphs consumed by both property tests and the structured fuzzer.
+mod peer_workflow;
+pub mod peers;
+
+pub use peer_workflow::check_peer_edit;
+pub use peers::PeerEdit;
+
+use locksmith::{
+    ConvergeOptions, FormatOptions, Lockfile, ManifestChange, MergeContext, MergeTarget,
+    RepairContext, ValidateOptions, WorkspaceConfig, converge, inspect, merge, repair,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub struct GraphCase {
+    /// One registry release per package, encoded as the minor of 1.x.0.
+    pub versions: Vec<u8>,
+    /// One direct package membership mask per importer.
+    pub roots: Vec<u8>,
+    /// One outgoing dependency mask per package.
+    pub edges: Vec<u8>,
+    /// Independent add/remove edits on even/odd package IDs in the root importer.
+    pub left: u8,
+    pub right: u8,
+}
+
+impl GraphCase {
+    fn members(&self, mask: u8) -> impl Iterator<Item = usize> {
+        (0..self.versions.len()).filter(move |&id| mask & (1 << id) != 0)
+    }
+
+    fn name(id: usize) -> String {
+        format!("pkg-{id}")
+    }
+
+    fn pin(&self, id: usize) -> String {
+        peers::version(self.versions[id])
+    }
+
+    fn key(&self, id: usize) -> String {
+        format!("{}@{}", Self::name(id), self.pin(id))
+    }
+
+    fn importer(index: usize) -> String {
+        if index == 0 {
+            ".".into()
+        } else {
+            format!("apps/w{index}")
+        }
+    }
+
+    fn document(&self, roots: &[u8]) -> Value {
+        let mut doc =
+            json!({"lockfileVersion":"9.0", "importers":{}, "packages":{}, "snapshots":{}});
+        for (index, &mask) in roots.iter().enumerate() {
+            let mut importer = json!({});
+            for id in self.members(mask) {
+                let pin = self.pin(id);
+                importer["dependencies"][Self::name(id)] = json!({"specifier":pin, "version":pin});
+            }
+            doc["importers"][Self::importer(index)] = importer;
+        }
+        for (id, &outgoing) in self.edges.iter().enumerate() {
+            let key = self.key(id);
+            doc["packages"][&key] = json!({"resolution":{"integrity":format!("sha512-{key}")}});
+            let mut snapshot = json!({});
+            for child in self.members(outgoing) {
+                snapshot["dependencies"][Self::name(child)] = self.pin(child).into();
+            }
+            doc["snapshots"][key] = snapshot;
+        }
+        doc
+    }
+
+    fn manifests(&self, roots: &[u8]) -> BTreeMap<String, Value> {
+        roots
+            .iter()
+            .enumerate()
+            .map(|(index, &mask)| {
+                let mut manifest = json!({});
+                for id in self.members(mask) {
+                    manifest["dependencies"][Self::name(id)] = self.pin(id).into();
+                }
+                (Self::importer(index), manifest)
+            })
+            .collect()
+    }
+
+    fn one_hop(&self, reached: u8) -> u8 {
+        self.members(reached)
+            .fold(reached, |all, id| all | self.edges[id])
+    }
+
+    /// Least fixed point of the input relation, independent of traversal order.
+    fn closure(&self, roots: u8) -> BTreeSet<String> {
+        let mut seen = roots;
+        loop {
+            let next = self.one_hop(seen);
+            if next == seen {
+                return self.members(seen).map(|id| self.key(id)).collect();
+            }
+            seen = next;
+        }
+    }
+
+    /// A fresh candidate advances every release in a cyclic graph. The edited
+    /// importer pins one release exactly; every other direct range still admits
+    /// the old pin. Different workspaces can therefore need both closures.
+    fn check_version_drift(&self) {
+        let mut fresh = self.clone();
+        for minor in &mut fresh.versions {
+            *minor += 1;
+        }
+        let edited = usize::from(self.right) % self.roots.len();
+        let package = usize::from(self.left) % self.versions.len();
+        let bit = 1 << package;
+        let mut roots = self.roots.clone();
+        roots[edited] |= bit;
+        let id = Self::importer(edited);
+        let name = Self::name(package);
+        let build = |case: &GraphCase, exact: bool| {
+            let mut doc = case.document(&roots);
+            for (importer, record) in doc["importers"].as_object_mut().unwrap() {
+                for (dep, pin) in record
+                    .get_mut("dependencies")
+                    .and_then(Value::as_object_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !(exact && importer == &id && dep == &name) {
+                        pin["specifier"] = "^1.0.0".into();
+                    }
+                }
+            }
+            Lockfile::parse(&doc.to_string()).unwrap()
+        };
+        let baseline = build(self, false);
+        let installed = build(&fresh, true);
+        let mut before = json!({"dependencies":{}});
+        for id in self.members(roots[edited]) {
+            before["dependencies"][Self::name(id)] = "^1.0.0".into();
+        }
+        let mut after = before.clone();
+        after["dependencies"][&name] = fresh.pin(package).into();
+        let changes = [ManifestChange {
+            importer: &id,
+            before: Some(&before),
+            after: Some(&after),
+        }];
+        let out = converge(
+            &baseline,
+            &installed,
+            &changes,
+            ConvergeOptions {
+                no_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let doc = out.project().unwrap();
+        for (index, &mask) in roots.iter().enumerate() {
+            let importer = Self::importer(index);
+            let expected = if index == edited {
+                let mut old = self.closure(mask & !bit);
+                old.extend(fresh.closure(bit));
+                old
+            } else {
+                self.closure(mask)
+            };
+            for root in self.members(mask) {
+                let case = if index == edited && root == package {
+                    &fresh
+                } else {
+                    self
+                };
+                assert_eq!(
+                    doc["importers"][&importer]["dependencies"][Self::name(root)]["version"],
+                    case.pin(root)
+                );
+            }
+            assert_eq!(
+                out.dependency_closure(&importer).unwrap().snapshots,
+                expected
+            );
+            for key in expected {
+                let source = baseline.project().unwrap()["snapshots"]
+                    .get(&key)
+                    .or_else(|| installed.project().unwrap()["snapshots"].get(&key))
+                    .unwrap();
+                assert_eq!(doc["snapshots"][&key], *source);
+            }
+        }
+    }
+
+    fn check_peer_impact(&self, base: &Lockfile, reachable: usize) {
+        let id = usize::from(self.left) % self.versions.len();
+        let requester = self.key(id);
+        let optional = self.right & 1 == 0;
+        let mut doc = base.project().unwrap().clone();
+        let record = &mut doc["packages"][&requester];
+        record["peerDependencies"] = json!({"missing-provider":"*"});
+        if optional {
+            record["peerDependenciesMeta"] = json!({"missing-provider":{"optional":true}});
+        }
+        let input = Lockfile::parse(&doc.to_string()).unwrap();
+        let report = inspect(&input, &Default::default(), None).unwrap();
+        assert_eq!(report.summary.reachable_snapshots, reachable);
+        if optional {
+            assert!(report.peers.is_empty());
+            return;
+        }
+        let [finding] = report.peers.as_slice() else {
+            panic!("expected one missing required peer")
+        };
+        assert_eq!(finding.requirement.status, locksmith::PeerStatus::Missing);
+        assert_eq!(finding.requirement.requester, requester);
+        let mut direct = BTreeSet::new();
+        let mut affected = BTreeSet::new();
+        for (i, &mask) in self.roots.iter().enumerate() {
+            if mask & (1 << id) != 0 {
+                direct.insert(Self::importer(i));
+            }
+            if self.closure(mask).contains(&requester) {
+                affected.insert(Self::importer(i));
+            }
+        }
+        assert_eq!(
+            finding
+                .direct_workspaces
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            direct
+        );
+        assert_eq!(
+            finding
+                .reachable_workspaces
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            affected
+        );
+        assert_eq!(finding.example_path.is_some(), !affected.is_empty());
+        if let Some(path) = &finding.example_path {
+            let (from, hops) = path.split_first().unwrap();
+            let start = (0..self.roots.len())
+                .find(|&i| &Self::importer(i) == from)
+                .unwrap();
+            let mut children = self.roots[start];
+            let mut reachable_from_any_root = self.roots.iter().fold(0, |all, mask| all | mask);
+            for (i, hop) in hops.iter().enumerate() {
+                let child = self
+                    .members(children)
+                    .find(|&id| &self.key(id) == hop)
+                    .unwrap_or_else(|| panic!("path {path:?} has no edge to {hop}"));
+                children = self.edges[child];
+                if i + 1 < hops.len() {
+                    assert_eq!(
+                        reachable_from_any_root & (1 << id),
+                        0,
+                        "a shorter path exists"
+                    );
+                    reachable_from_any_root = self.one_hop(reachable_from_any_root);
+                }
+            }
+            assert_eq!(hops.last(), Some(&requester));
+        }
+    }
+
+    fn check_pruned(&self, out: &Lockfile, roots: &[u8]) {
+        let doc = out.project().unwrap();
+        let source = self.document(roots);
+        assert_eq!(doc["importers"].as_object().unwrap().len(), roots.len());
+        let expected = self.closure(roots.iter().fold(0, |mask, r| mask | r));
+        for section in ["snapshots", "packages"] {
+            let kept: BTreeSet<_> = doc[section]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k.clone())
+                .collect();
+            assert_eq!(
+                kept, expected,
+                "{section} reachable from the final importers"
+            );
+            for key in &expected {
+                assert_eq!(
+                    doc[section][key], source[section][key],
+                    "changed {section}.{key}"
+                );
+            }
+        }
+        for (index, &mask) in roots.iter().enumerate() {
+            let importer = Self::importer(index);
+            let actual = &doc["importers"][&importer];
+            assert!(actual.is_object(), "missing importer {importer}");
+            let deps = actual["dependencies"].as_object();
+            assert_eq!(deps.map_or(0, |d| d.len()), self.members(mask).count());
+            for id in self.members(mask) {
+                let name = Self::name(id);
+                assert_eq!(
+                    actual["dependencies"][&name],
+                    source["importers"][&importer]["dependencies"][&name]
+                );
+            }
+        }
+        out.validate(ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+}
+
+pub fn check_graph(case: &GraphCase) {
+    case.check_version_drift();
+    let config = WorkspaceConfig::default();
+    let patches = BTreeMap::new();
+    let text = case.document(&case.roots).to_string();
+    let base = Lockfile::parse(&text).unwrap();
+    let manifests = case.manifests(&case.roots);
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &patches,
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let expected = case.closure(case.roots.iter().fold(0, |mask, r| mask | r));
+    case.check_peer_impact(&base, expected.len());
+    for (index, &mask) in case.roots.iter().enumerate() {
+        assert_eq!(
+            base.dependency_closure(&GraphCase::importer(index))
+                .unwrap()
+                .snapshots,
+            case.closure(mask)
+        );
+    }
+    let strict = ValidateOptions {
+        no_orphans: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        base.validate(strict).is_ok(),
+        expected.len() == case.versions.len()
+    );
+    assert_eq!(
+        repair(&text, &context)
+            .unwrap()
+            .to_yaml(Default::default())
+            .unwrap(),
+        text
+    );
+    let pruned = repair(
+        &text,
+        &RepairContext {
+            no_orphans: true,
+            ..context
+        },
+    )
+    .unwrap();
+    case.check_pruned(&pruned, &case.roots);
+
+    if let Some(key) = expected.first() {
+        let mut damaged = base.project().unwrap().clone();
+        damaged["snapshots"].as_object_mut().unwrap().remove(key);
+        let parents = [(&base, &config)];
+        let restored = repair(&damaged.to_string(), &context.with_parents(&parents)).unwrap();
+        assert_eq!(
+            restored.project().unwrap()["snapshots"][key],
+            base.project().unwrap()["snapshots"][key]
+        );
+        restored.validate(Default::default()).unwrap();
+    }
+
+    let mut left = case.roots.clone();
+    let mut right = case.roots.clone();
+    let mut both = case.roots.clone();
+    left[0] ^= case.left & 0b010101;
+    right[0] ^= case.right & 0b101010;
+    both[0] ^= (case.left & 0b010101) | (case.right & 0b101010);
+    let ours = Lockfile::parse(&case.document(&left).to_string()).unwrap();
+    let theirs = Lockfile::parse(&case.document(&right).to_string()).unwrap();
+    let final_manifests = case.manifests(&both);
+    let candidate = Lockfile::parse(&case.document(&both).to_string()).unwrap();
+    let changes = [ManifestChange {
+        importer: ".",
+        before: manifests.get("."),
+        after: final_manifests.get("."),
+    }];
+    let options = ConvergeOptions {
+        no_orphans: true,
+        ..Default::default()
+    };
+    let converged = converge(&base, &candidate, &changes, options).unwrap();
+    case.check_pruned(&converged, &both);
+    assert_eq!(
+        converge(&base, &converged, &changes, options)
+            .unwrap()
+            .project(),
+        converged.project()
+    );
+    assert_eq!(
+        converge(&converged, &candidate, &[], options)
+            .unwrap()
+            .project(),
+        converged.project()
+    );
+
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &final_manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &patches,
+        registry: None,
+    };
+    for ctx in [None, Some(&context)] {
+        let out = merge(&base, &ours, &theirs, ctx).unwrap();
+        case.check_pruned(&out, &both);
+        let format = FormatOptions {
+            canonical: true,
+            ..Default::default()
+        };
+        let yaml = out.to_yaml(format).unwrap();
+        let roundtrip = Lockfile::parse(&yaml).unwrap();
+        assert_eq!(out.project(), roundtrip.project());
+        assert_eq!(roundtrip.to_yaml(format).unwrap(), yaml);
+    }
+}
+
+mod scoped_workflow;
+pub mod scopes;
+pub use scoped_workflow::check_scopes;

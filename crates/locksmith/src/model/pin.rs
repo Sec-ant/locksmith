@@ -1,29 +1,16 @@
 //! Interpret dependency specifiers and the package locators recorded in a lockfile.
+mod selectors;
+mod suffix;
+
+pub(crate) use selectors::{selector, split_override};
+
 use crate::WorkspaceConfig;
+use suffix::trailing_group;
 
 fn is_suffix_token(token: &str) -> bool {
     token.starts_with("patch_hash=")
         || token.contains('@')
         || crate::model::checksum::HashStyle::recognize(token).is_some()
-}
-
-/// Split the last balanced parenthesized group, including nested peer contexts.
-fn trailing_group(reference: &str) -> Option<(&str, &str)> {
-    let before_close = reference.strip_suffix(')')?;
-    let mut depth = 1;
-    for (i, byte) in before_close.bytes().enumerate().rev() {
-        match byte {
-            b')' => depth += 1,
-            b'(' => {
-                depth -= 1;
-                if depth == 0 {
-                    return (i > 0).then(|| (&reference[..i], &before_close[i + 1..]));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// pnpm removes all trailing groups when deriving a packages key from a snapshot.
@@ -151,14 +138,6 @@ pub(crate) fn matches_version(range: &str, version: Option<&str>) -> bool {
     let range = range.parse::<node_semver::Range>();
     let version = version.and_then(|s| s.parse::<node_semver::Version>().ok());
     matches!((range, version), (Ok(range), Some(version)) if version.satisfies(&range))
-}
-
-pub(crate) fn selector(value: &str) -> (&str, Option<&str>) {
-    value
-        .char_indices()
-        .skip(1)
-        .find(|(_, c)| *c == '@')
-        .map_or((value, None), |(i, _)| (&value[..i], Some(&value[i + 1..])))
 }
 
 // A recorded tag witnesses its own selection. A retained wildcard also

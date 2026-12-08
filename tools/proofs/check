@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+report=$(mktemp)
+trap 'rm -f "$report"' EXIT
+kani --no-assertion-reach-checks -Z unstable-options --export-json "$report" "$@" "$(dirname "$0")/lib.rs"
+# Kani exits successfully when a cover is unsatisfiable. Require every
+# harness to reach its witnesses, including one for each alternative outcome.
+jq -e '
+  (.property_details | length > 0) and
+  all(.property_details[].property_details; .satisfied > 0 and .unsatisfiable == 0)
+' "$report" >/dev/null

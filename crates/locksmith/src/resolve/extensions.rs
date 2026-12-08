@@ -90,11 +90,7 @@ pub(crate) fn plan(
                 continue;
             }
             let relevant = overrides.relevant(name, parent, version);
-            if relevant.is_empty()
-                || relevant
-                    .iter()
-                    .any(|(s, _)| manifest::override_selector(s).2.is_some())
-            {
+            if relevant.is_empty() || relevant.iter().any(|rule| rule.is_ranged()) {
                 continue;
             }
             let Some(declaration) = value.as_str() else {

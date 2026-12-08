@@ -353,6 +353,8 @@ fn select(
     // original graph. A locked peer can be reachable only through the witness.
     if !needs_descendants
         && original.keys().eq(desired.keys())
+        && !(alternate.is_some()
+            && peer::needs_joint_projection(docs[side], &key, &original, &desired))
         && let Some(rebound) = peers.rebind(side, &key, &desired, &previous[side])
     {
         return Ok(Some(Bound {
@@ -381,6 +383,7 @@ fn select(
         side,
         previous,
         original: &original,
+        final_scope: &scope.bindings,
         observed: &bindings,
         desired: &desired,
     };

@@ -2,7 +2,7 @@
 use super::{DependencyChanges, SnapshotProviders, peer_names};
 use crate::{
     LockfileError, Value,
-    model::{catalog, error::missing, graph, manifest, pin},
+    model::{catalog, error::missing, graph, pin},
     peer,
     resolve::{GraphSources, PeerRequirements, published},
 };
@@ -48,10 +48,7 @@ pub(super) fn repair_peer_declarations(
             .apply(&parent, ".", name, declaration)?
             .is_none()
             && graph::dependency(body, name).is_none()
-            && (before.is_empty()
-                || after
-                    .iter()
-                    .all(|(rule, _)| manifest::override_selector(rule).2.is_none()))
+            && (before.is_empty() || after.iter().all(|rule| !rule.is_ranged()))
         {
             for field in ["peerDependencies", "peerDependenciesMeta"] {
                 graph::remove_from_section(&mut result, field, name);
@@ -75,10 +72,7 @@ pub(super) fn repair_peer_declarations(
         let expected = if let Some(witnessed) = witnessed {
             Cow::Borrowed(witnessed)
         } else if before.is_empty()
-            || (!after.is_empty()
-                && after
-                    .iter()
-                    .all(|(rule, _)| manifest::override_selector(rule).2.is_none()))
+            || (!after.is_empty() && after.iter().all(|rule| !rule.is_ranged()))
         {
             sources
                 .final_rules
@@ -183,27 +177,83 @@ pub(super) fn extend_dependencies(
     let mut changed = BTreeSet::new();
     let mut requirements = PeerRequirements::new();
     let additions = sources.inputs[side].compatibility.additions(key);
-    if additions.is_empty() {
-        return Ok((changed, requirements));
-    }
-    let previous = previous.resolve(peers);
     let package_key = pin::package_key(key);
     let (parent_name, parent_version) = package_key.rsplit_once('@').expect("package identity");
+    let source = &sources.inputs[side];
+    let omitted = sources.final_rules.unrecorded_runner_overrides(
+        &source.rules,
+        parent_name,
+        parent_version,
+        result,
+    );
+    if additions.is_empty() && omitted.is_empty() {
+        return Ok((changed, requirements));
+    }
     let parent = json!({"name":parent_name,"version":parent_version});
-    let package = &sources.inputs[side].document["packages"][package_key];
+    let package = &source.document["packages"][package_key];
     let ignores_optional = sources.final_rules.optional_exclusion()?;
-    for addition in additions {
-        let crate::model::config::ExtensionAddition {
-            group,
+    let mut restored = Vec::new();
+    for name in omitted {
+        if ignores_optional(name) {
+            continue;
+        }
+        let rules = sources
+            .final_rules
+            .relevant(name, parent_name, parent_version);
+        let witnessed_absence = sources.order.iter().any(|&side| {
+            let other = &sources.inputs[side];
+            other.compatibility.unchanged(key)
+                && other.document["packages"][package_key].get("resolution")
+                    == package.get("resolution")
+                && other.rules.relevant(name, parent_name, parent_version) == rules
+                && (rules.len() <= 1 || other.tie_break == sources.override_tie_break)
+                && other.document["snapshots"]
+                    .get(key)
+                    .is_some_and(|body| graph::dependency(body, name).is_none())
+        });
+        if witnessed_absence {
+            continue;
+        }
+        if let Some(original) = published::original(
+            sources,
+            package,
+            key,
+            "optionalDependencies",
             name,
-            specifier,
-        } = *addition;
+            "original optional dependency declaration is required after changing the override range grammar",
+        )? && source.rules.apply(&parent, ".", name, &original)?
+            != sources.final_rules.apply(&parent, ".", name, &original)?
+        {
+            restored.push((name, original));
+        }
+    }
+    let previous = previous.resolve(peers);
+    for (group, name, specifier, restored_optional) in additions
+        .iter()
+        .map(
+            |&crate::model::config::ExtensionAddition {
+                 group,
+                 name,
+                 specifier,
+             }| (group, name, specifier, false),
+        )
+        .chain(
+            restored
+                .iter()
+                .map(|(name, original)| ("optionalDependencies", *name, original.as_str(), true)),
+        )
+    {
         if group == "optionalDependencies" && ignores_optional(name) {
             continue;
         }
         let Some(desired) = sources.final_rules.apply(&parent, ".", name, specifier)? else {
             continue;
         };
+        if restored_optional
+            && super::unresolvable_optional_release(group, &desired, sources.configuration)
+        {
+            continue;
+        }
         if package
             .get("peerDependencies")
             .and_then(|m| m.get(name))
@@ -212,7 +262,7 @@ pub(super) fn extend_dependencies(
                 .rules
                 .relevant(name, parent_name, parent_version)
                 .iter()
-                .any(|(_, replacement)| replacement.as_str() == Some("-"))
+                .any(|rule| rule.value.as_str() == Some("-"))
         {
             return Err(missing(
                 &["snapshots", key, name],
@@ -271,6 +321,16 @@ pub(super) fn extend_dependencies(
             }
         }
         let (reference, required) = selected.ok_or_else(|| {
+            if restored_optional {
+                return published::need_version(
+                    &["snapshots", key, name],
+                    actual_name,
+                    &desired,
+                    sources.configuration,
+                    sources.registry,
+                    format!("no locked resolution satisfies optional dependency {desired}"),
+                );
+            }
             missing(
                 &["snapshots", key, name],
                 format!("no locked resolution satisfies extension {desired}"),

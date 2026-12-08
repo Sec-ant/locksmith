@@ -161,14 +161,7 @@ pub fn converge(
         baseline
     };
     let mut result = select(baseline, candidate, inputs, options)?;
-    finish_converged_project(
-        &mut result,
-        baseline,
-        candidate,
-        options.configuration,
-        root,
-        options.no_orphans,
-    )?;
+    finish_converged_project(&mut result, baseline, candidate, options, root)?;
     Ok(result)
 }
 
@@ -176,10 +169,34 @@ fn finish_converged_project(
     result: &mut Lockfile,
     baseline: &Lockfile,
     candidate: &Lockfile,
-    configuration: Option<&crate::WorkspaceConfig>,
+    options: ConvergeOptions<'_>,
     root: Option<&Value>,
-    no_orphans: bool,
 ) -> Result<(), LockfileError> {
+    let configuration = options.configuration;
+    let no_orphans = options.no_orphans;
+    let base = baseline.project().expect("baseline project");
+    let installed = candidate.project().expect("candidate project");
+    let project = result.project().expect("converged project");
+    // An unchanged baseline already has the preferred edge for every consumer.
+    // Non-migration convergence requires the same root peer resolution policy.
+    let edges = if std::ptr::eq(project, base) {
+        BTreeMap::new()
+    } else {
+        let inherit = configuration.map_or_else(
+            || crate::ResolutionSettings::default().workspace_root_peers,
+            |c| c.resolution.workspace_root_peers,
+        );
+        crate::resolve::workspace_peer_edges(project, [base, installed], [inherit; 3])?
+    };
+    if !edges.is_empty() {
+        let project = result
+            .document_mut(crate::DocumentKind::Project)
+            .expect("converged project");
+        for ((key, group, name), reference) in edges {
+            project["snapshots"][key][group][name] = reference.into();
+        }
+        graph::prune_scoped(project, crate::DocumentKind::Project, base, configuration)?;
+    }
     if let Some(config) = configuration {
         let project = result.project().expect("converged project");
         config.check_recorded_settings(project)?;
@@ -218,8 +235,6 @@ fn finish_converged_project(
     if no_orphans {
         prune_lockfile_orphans(result, configuration)?;
     }
-    let base = baseline.project().expect("baseline project");
-    let installed = candidate.project().expect("candidate project");
     let project = result.project().expect("converged project");
     // A reinstall can record timestamps even when every importer stays at its baseline pin.
     let donor =

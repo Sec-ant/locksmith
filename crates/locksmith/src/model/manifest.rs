@@ -1,3 +1,8 @@
+mod override_selector;
+
+pub(crate) use override_selector::OverrideParent;
+use override_selector::{ExactRelease, OverrideRange};
+
 use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
@@ -396,10 +401,23 @@ pub(crate) fn intersects(selector: Option<&str>, specifier: &str) -> bool {
 
 #[derive(PartialEq)]
 struct OverrideRule<'a> {
-    selector: &'a str,
-    parent: Option<&'a str>,
-    range: Option<&'a str>,
-    value: &'a Value,
+    parent: Option<OverrideParent<'a>>,
+    target: OverrideTarget<'a>,
+}
+
+// The parent has already matched its actual release in Overrides::relevant.
+// The target still depends on the original child declaration and runner.
+#[derive(PartialEq)]
+pub(crate) struct OverrideTarget<'a> {
+    pub(crate) selector: &'a str,
+    range: Option<OverrideRange<'a>>,
+    pub(crate) value: &'a Value,
+}
+
+impl OverrideTarget<'_> {
+    pub(crate) fn is_ranged(&self) -> bool {
+        self.range.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -528,16 +546,50 @@ impl<'a> Overrides<'a> {
         name: &str,
         parent: &str,
         version: &str,
-    ) -> Vec<(&'a str, &'a Value)> {
+    ) -> Vec<&OverrideTarget<'a>> {
         self.by_name
             .get(name)
             .into_iter()
             .flatten()
             .filter(|rule| {
                 rule.parent
-                    .is_none_or(|s| parent_matches(s, parent, version))
+                    .as_ref()
+                    .is_none_or(|p| p.matches(Some(parent), Some(version)))
             })
-            .map(|rule| (rule.selector, rule.value))
+            .map(|rule| &rule.target)
+            .collect()
+    }
+
+    /// An optional registry dependency that failed to resolve is absent from
+    /// the snapshot. When the runner changes how its override matches, the
+    /// original declaration can make that edge appear again.
+    pub(crate) fn unrecorded_runner_overrides(
+        &self,
+        previous: &Self,
+        parent: &str,
+        version: &str,
+        body: &Value,
+    ) -> Vec<&'a str> {
+        if override_selector::npm_range_grammar(self.config)
+            == override_selector::npm_range_grammar(previous.config)
+        {
+            return Vec::new();
+        }
+        self.by_name
+            .keys()
+            .copied()
+            .filter(|name| {
+                if crate::model::graph::dependency(body, name).is_some() {
+                    return false;
+                }
+                let before = previous.relevant(name, parent, version);
+                let after = self.relevant(name, parent, version);
+                before.iter().any(|old| {
+                    after
+                        .iter()
+                        .any(|new| old.selector == new.selector && old.range != new.range)
+                })
+            })
             .collect()
     }
 
@@ -546,10 +598,12 @@ impl<'a> Overrides<'a> {
         for (rule, value) in schema::section(document, "overrides").into_iter().flatten() {
             let (parent, name, range) = override_selector(rule);
             by_name.entry(name).or_default().push(OverrideRule {
-                selector: rule,
-                parent,
-                range,
-                value,
+                parent: parent.map(|p| OverrideParent::new(p, config)),
+                target: OverrideTarget {
+                    selector: rule,
+                    range: range.map(|r| OverrideRange::new(r, config)),
+                    value,
+                },
             });
         }
         Self {
@@ -593,8 +647,8 @@ impl<'a> Overrides<'a> {
                     // of their relative position in the configuration.
                     let mut left: Vec<_> = left.iter().collect();
                     let mut right: Vec<_> = right.iter().collect();
-                    left.sort_by_key(|rule| rule.parent.map(|parent| pin::selector(parent).0));
-                    right.sort_by_key(|rule| rule.parent.map(|parent| pin::selector(parent).0));
+                    left.sort_by_key(|rule| rule.parent.as_ref().map(|parent| parent.name));
+                    right.sort_by_key(|rule| rule.parent.as_ref().map(|parent| parent.name));
                     left == right
                 })
             })
@@ -633,31 +687,29 @@ impl<'a> Overrides<'a> {
         };
         let mut generic: Option<(Option<&str>, &str)> = None;
         let mut qualified: Option<(Option<&str>, &str)> = None;
+        let stable_declaration = ExactRelease::new();
         for rule in rules {
-            let OverrideRule {
-                selector: rule,
-                parent,
-                range,
-                value,
-            } = *rule;
-            if let Some(parent) = parent {
-                let (parent_name, range) = pin::selector(parent);
-                if manifest.get("name").and_then(Value::as_str) != Some(parent_name) {
-                    continue;
-                }
-                if let Some(range) = range
-                    && !pin::matches_version(range, manifest["version"].as_str())
-                {
-                    continue;
-                }
-            }
-            if !intersects(range, specifier) {
+            if rule.parent.as_ref().is_some_and(|parent| {
+                !parent.matches(manifest["name"].as_str(), manifest["version"].as_str())
+            }) {
                 continue;
             }
-            let value = value.as_str().ok_or_else(|| {
-                LockfileError::InvalidDocument(format!("override {rule:?} must be a string"))
+            if rule
+                .target
+                .range
+                .as_ref()
+                .is_some_and(|range| !range.intersects(specifier, &stable_declaration))
+            {
+                continue;
+            }
+            let range = rule.target.range.as_ref().map(|r| r.text);
+            let value = rule.target.value.as_str().ok_or_else(|| {
+                LockfileError::InvalidDocument(format!(
+                    "override {:?} must be a string",
+                    rule.target.selector
+                ))
             })?;
-            let best = if parent.is_some() {
+            let best = if rule.parent.is_some() {
                 &mut qualified
             } else {
                 &mut generic

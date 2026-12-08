@@ -36,7 +36,7 @@ Use the Node.js 24 version in `.node-version` for development and builds. The pu
 
 GNU/Linux builds also require cargo-zigbuild, Zig and GNU binutils. The pack step targets glibc 2.28 and checks the symbol requirements of both binaries. Prereleases of all npm packages use the `next` dist-tag.
 
-Run `just test-pnpm` for the native pnpm integration tests. Pass an exact release, such as `just test-pnpm 9.15.9`, to test another version. Set `PNPM_BIN` to test an existing executable.
+Run `just test-pnpm` for the native pnpm integration tests. Pass an exact release, such as `just test-pnpm 9.15.9`, to test another version. Set `PNPM_BIN` to test an existing executable. The generated workspaces install from a loopback registry. The tests check merge, convergence and repair against native pnpm, then use Node to resolve dependencies from each workspace after a frozen install.
 
 ## Change a tested behavior
 
@@ -47,8 +47,8 @@ pin, graph edge, exact metadata request, or rejection for each applicable source
 Derive these expectations from the manifest and the published package. CLI tests exercise exit
 status, diagnostics and the resulting files. The installed Node tests exercise the exported API.
 
-Install Z3 and run `just check` while editing. It runs `just verify`, which checks the
-Rust behavior, Git commands, symbolic proofs and bounded contracts against the public API.
+Run `just check` while editing. It runs the Rust behavior and contract tests through the public APIs,
+along with CLI and Git integration tests.
 After committing, run `just test-quality` on stable before pushing.
 Install its tools once:
 
@@ -69,18 +69,22 @@ For a regression, run the same public test against the faulty and fixed implemen
 the failing assertion and the passing result in the PR. Include the neighboring case that must
 keep working. To look for weak assertions when core or CLI logic changes, install
 `cargo install --locked cargo-mutants --version '=27.1.0'` and run `just mutants` on the committed
-diff. Inspect surviving mutations against the public contract. When consolidating tests, keep
+diff. Pull requests that change core or CLI code run the same check. Review the uploaded
+`missed.txt` and `timeout.txt` separately. Surviving mutants and build timeouts fail the check.
+Mutants that time out during tests appear in the job summary for inspection. When consolidating tests, keep
 each distinct outcome and the native runs that exercise version-specific behavior.
 
 Enumerate small sets of cases, such as the 16 YAML layouts tested by `repair`. Use property tests
 for larger input spaces and commit the minimized example or proptest regression seed. Ordinary
-Rust tests replay the fixed YAML seeds and pnpm fixtures on every PR. The fuzz workflow samples
-new inputs for 15 seconds on changes to its harness, build configuration or dependencies, and for
-15 minutes on weekly and manual runs. To run locally, install nightly and
-`cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
-CI saves failures as artifacts. Minimize an input with
-`cargo +nightly fuzz tmin --features fuzzing yaml_roundtrip <artifact>` and add a regression
-that checks the expected behavior.
+Rust tests exercise the graph generator through the public API and compare the outputs with independent reachability, peer-binding and release-selection checks.
+The fuzz workflow exercises YAML round trips and structured graphs for 15 seconds per target on pull requests and 15 minutes per target on weekly and manual runs. Install nightly and
+`cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300` or `just fuzz 300 graph_operations`. Minimize a saved failure with
+`cargo +nightly fuzz tmin --features fuzzing <target> <artifact>` and add the input to its seed corpus or a regression test.
+
+With Kani 0.68.0 and jq installed, run `tools/proofs/check` for the Rust checks on YAML tokens,
+peer suffixes, workspace links and override selectors. Each harness declares its input bounds.
+The command requires every reachability witness to pass. Rust tests also exercise the full YAML
+decoder and resolve ambiguous override selectors through the upstream semver parser.
 
 ## Test the agent skill locally
 

@@ -14,6 +14,35 @@ fn fast_path_handles_standard_pnpm_lockfiles() {
 }
 
 #[test]
+fn quoted_values_preserve_unicode_around_successive_escapes() {
+    let yaml = r#"ordinary: '猫/é'
+single: '猫''é''終'
+double: "猫\né\\終\""
+"#;
+    let expected = json!({"ordinary": "猫/é", "single": "猫'é'終", "double": "猫\né\\終\""});
+    let text = Arc::new(yaml.to_owned());
+    let (fast, _) = parse_document(&text, 0..text.len()).unwrap();
+    assert_eq!(Value::Object(fast), expected);
+    assert!(matches!(verify(yaml, &expected), Some(Ok(()))));
+}
+
+#[test]
+fn unescaped_quoted_keys_at_the_yaml_limit_borrow_their_source() {
+    // The YAML simple-key limit counts the two quotes and ends at the colon.
+    let name = "k".repeat(1022);
+    let value = "v".repeat(2048);
+    for quote in ['\'', '"'] {
+        let line = format!("{quote}{name}{quote}: {value}");
+        let (key, tail) = split_block_key(&line).expect("valid ASCII simple key");
+        let Cow::Borrowed(key) = key else {
+            panic!("unescaped key was copied");
+        };
+        assert!(std::ptr::eq(key, &line[1..1 + name.len()]));
+        assert_eq!(tail.strip_prefix(' '), Some(value.as_str()));
+    }
+}
+
+#[test]
 fn fast_path_normalizes_block_sequence_items() {
     let yaml = "os:\n  - linux # supported platform\n  - darwin   \n  - 'win#32' # comment\n  - \"a # b\"  \n  - foo#bar\n";
     let expected = json!({"os": ["linux", "darwin", "win#32", "a # b", "foo#bar"]});
@@ -242,14 +271,22 @@ fn fast_verifier_distinguishes_root_keys_from_sequences() {
 fn supported_inline_and_block_forms_match_yaml_values() {
     for (yaml, expected) in [
         (
-            r#"{extra: {missing: , names: [one, two,], path: "a\/b\f",},} # trailing comment"#,
-            json!({"extra": {"missing": null, "names": ["one", "two"], "path": "a/b\u{c}"}}),
+            r#"{extra: {missing: , names: [one, two,], path: "a\/b\f", controls: "\r\t",},} # trailing comment"#,
+            json!({"extra": {"missing": null, "names": ["one", "two"], "path": "a/b\u{c}", "controls": "\r\t"}}),
         ),
         (
             "missing:\nextra:\n  [one, two]\n",
             json!({"missing": null, "extra": ["one", "two"]}),
         ),
         ("extra:\n- false\n- two\n", json!({"extra": [false, "two"]})),
+        (
+            "quoted: [\"a\tb\", 'a\tb']\n",
+            json!({"quoted": ["a\tb", "a\tb"]}),
+        ),
+        (
+            "importers:\n  packages/demo app: {}\nrevisions: [repo.git#main, repo.git#release]\n",
+            json!({"importers":{"packages/demo app":{}}, "revisions":["repo.git#main", "repo.git#release"]}),
+        ),
     ] {
         let slow: Value =
             serde_saphyr::from_str_with_options(yaml, super::super::document::options(yaml.len()))
@@ -276,7 +313,6 @@ fn valid_yaml_outside_fast_subset_uses_the_same_values() {
         "extra:\n  - # comment\n    name: value\n",
         "extra:\n  - name:\n      value\n",
         "extra: [key: value]\n",
-        "extra: \"a\tb\"\n",
         "extra: {key # comment\n  : value}\n",
         "extra: {key\t: value}\n",
         "extra:\n  [one,\n   two]\n",

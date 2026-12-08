@@ -347,7 +347,6 @@ fn added_extensions_recompute_optional_usage_through_cycles_and_aliases() {
 
 #[test]
 fn added_extensions_preserve_existing_dependencies_and_apply_qualified_overrides() {
-    let before = WorkspaceConfig::default();
     let after = cfg(&json!({"packageExtensions":{
         "parent@1":{"dependencies":{"child":"1.0.0","existing":"2.0.0"}},
         "parent":{"dependencies":{"child":"3.0.0"}}
@@ -366,23 +365,37 @@ fn added_extensions_preserve_existing_dependencies_and_apply_qualified_overrides
         "snapshots":{"child@2.0.0":{}}
     }).to_string()).unwrap();
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"parent":"1.0.0"}}))]);
-    let output = merge(
-        &source,
-        &source,
-        &donor,
-        Some(&MergeContext {
-            target: MergeTarget::Ours,
-            manifests: &manifests,
-            configurations: [&before, &before, &after],
-            configuration: &after,
-            patches: &BTreeMap::new(),
-            registry: None,
-        }),
-    )
-    .unwrap();
+    let extend = |source: &Lockfile, before: &WorkspaceConfig| {
+        merge(
+            source,
+            source,
+            &donor,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [before, before, &after],
+                configuration: &after,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        )
+    };
+    let output = extend(&source, &WorkspaceConfig::default()).unwrap();
     assert_eq!(
         output.project().unwrap()["snapshots"]["parent@1.0.0"]["dependencies"],
         json!({"existing":"1.0.0","child":"2.0.0"})
+    );
+
+    // An earlier removal hides the parent's published child declaration.
+    // The extension alone cannot establish what dependency it would fill.
+    let removed = json!({"parent>child":"-"});
+    let mut old = source.project().unwrap().clone();
+    old["overrides"] = removed.clone();
+    let old = Lockfile::parse(&old.to_string()).unwrap();
+    let result = extend(&old, &cfg(&json!({"overrides":removed})));
+    assert!(
+        matches!(result, Err(LockfileError::ResolutionRequired { path, .. })
+            if path == ["snapshots", "parent@1.0.0", "child"])
     );
 }
 

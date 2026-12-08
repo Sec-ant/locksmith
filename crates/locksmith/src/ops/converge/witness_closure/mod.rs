@@ -28,6 +28,7 @@ pub(super) struct Projection<'a> {
     pub(super) side: usize,
     pub(super) config: &'a crate::WorkspaceConfig,
     pub(super) previous: &'a [Bindings; 2],
+    pub(super) final_scope: &'a Bindings,
     pub(super) original: &'a Bindings,
     pub(super) observed: &'a Bindings,
     pub(super) desired: &'a Bindings,
@@ -38,6 +39,7 @@ struct Input {
     key: String,
     witness: Option<String>,
     inherited: Rc<BTreeSet<String>>,
+    siblings: Option<Rc<SiblingBindings>>,
 }
 
 impl Projection<'_> {
@@ -67,24 +69,67 @@ impl Projection<'_> {
         witness: Option<&str>,
         inherited: &Rc<BTreeSet<String>>,
     ) -> Option<Changes> {
-        if inherited.is_empty() {
-            return Some(Changes::new());
-        }
-        let [doc, other] = [self.docs[self.side], self.docs[1 - self.side]];
-        let mut names = binding_names(doc, key);
+        let side = self.side;
+        let other_side = 1 - side;
+        let [doc, other] = [self.docs[side], self.docs[other_side]];
+        let mut changes = Changes::new();
+        let package = &doc["packages"][pin::package_key(key)];
         if let Some(witness) = witness {
-            names.extend(binding_names(other, witness));
+            let original = &doc["snapshots"][key];
+            let candidate = &other["snapshots"][witness];
+            for (name, _) in graph::section(package, "peerDependencies")
+                .into_iter()
+                .flatten()
+            {
+                let (Some((_, old)), Some((_, new)), Some(selected)) = (
+                    graph::dependency(original, name),
+                    graph::dependency(candidate, name),
+                    self.final_scope.get(name),
+                ) else {
+                    continue;
+                };
+                if old == new {
+                    continue;
+                }
+                let before = self.previous[side].get(name).map(String::as_str);
+                let installed = self.previous[other_side].get(name).map(String::as_str);
+                if before == Some(new) || installed != Some(new) {
+                    continue;
+                }
+                // If both locked edges follow their own importer, the result
+                // follows its selected pin, including a retained range pin.
+                // To switch a local peer to the importer, the final pin must
+                // agree with the installed witness for the same artifact.
+                if before == Some(old)
+                    || selected == new
+                        && graph::matching_child_instances([doc, other], name, old, new)
+                            .is_some_and(|(key, _)| {
+                                let locator = pin::package_key(&key);
+                                graph::same_package(
+                                    &doc["packages"][locator],
+                                    &other["packages"][locator],
+                                )
+                            })
+                {
+                    changes.insert(name.clone(), Evidence::Importer(selected.clone()));
+                }
+            }
         }
-        names.retain(|n| inherited.contains(n));
-        if names.is_empty() {
-            return Some(Changes::new());
+        let mut names = BTreeSet::new();
+        if !inherited.is_empty() {
+            names = binding_names(doc, key);
+            if let Some(witness) = witness {
+                names.extend(binding_names(other, witness));
+            }
+            names.retain(|name| inherited.contains(name));
+        }
+        if names.is_empty() && changes.is_empty() {
+            return Some(changes);
         }
         let witness = witness?;
-        let old = peers.original_context(self.side, key, &self.previous[self.side])?;
-        let seen = peers.original_context(1 - self.side, witness, &self.previous[1 - self.side])?;
-        let mut changes = Changes::new();
+        let old = peers.original_context(side, key, &self.previous[side])?;
+        let seen = peers.original_context(other_side, witness, &self.previous[other_side])?;
         for name in names {
-            let side = self.side;
             if !self.same_binding(
                 &name,
                 old.get(&name),
@@ -149,6 +194,7 @@ impl Projection<'_> {
             key: key.into(),
             witness: Some(witness.into()),
             inherited: changed.clone(),
+            siblings: None,
         };
         let mut pending = VecDeque::from([root.clone()]);
         let mut ids = HashMap::from([(root, 0)]);
@@ -186,13 +232,23 @@ impl Projection<'_> {
                     .collect();
                 relevant = Some(names);
             }
+            let sibling_scope = input
+                .witness
+                .as_ref()
+                .and_then(|w| self.sibling_bindings(&input.key, w).map(Rc::new));
+            let local_pins = input
+                .siblings
+                .as_ref()
+                .and_then(|bindings| bindings.get(&(input.key.clone(), input.witness.clone()?)));
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
                     if package["peerDependencies"].get(name).is_some() && changes.contains_key(name)
                     {
                         continue;
                     }
-                    let reference = value.as_str()?;
+                    let source_reference = value.as_str()?;
+                    let sibling = local_pins.and_then(|pins| pins.get(name));
+                    let reference = sibling.map_or(source_reference, String::as_str);
                     if reference.starts_with("link:") {
                         continue;
                     }
@@ -231,6 +287,11 @@ impl Projection<'_> {
                         key: old,
                         witness: new,
                         inherited,
+                        siblings: if package["peerDependencies"].get(name).is_some() {
+                            input.siblings.clone()
+                        } else {
+                            sibling_scope.clone()
+                        },
                     };
                     let next_id = ids.len();
                     let target = *ids.entry(child.clone()).or_insert_with(|| {
@@ -238,6 +299,7 @@ impl Projection<'_> {
                         next_id
                     });
                     edges.push(identities::Edge {
+                        reassigned: sibling.is_some(),
                         group,
                         name: name.clone(),
                         target,
@@ -267,6 +329,60 @@ impl Projection<'_> {
             config: self.config,
         }
         .assemble(peers, nodes)
+    }
+
+    /// Bind peers to the ordinary siblings in this parent before projecting
+    /// them. Two ordinary parents can legitimately retain different pins.
+    fn sibling_bindings(&self, parent: &str, witness: &str) -> Option<SiblingBindings> {
+        let side = self.side;
+        let other = 1 - side;
+        let docs = [self.docs[side], self.docs[other]];
+        let locator = pin::package_key(parent);
+        let package = &docs[0]["packages"][locator];
+        if !graph::same_package(package, &docs[1]["packages"][locator]) {
+            return None;
+        }
+        let records = [
+            &docs[0]["snapshots"][parent],
+            &docs[1]["snapshots"][witness],
+        ];
+        // These are the parent's ordinary dependencies with corresponding
+        // installed instances of the same release, patch and artifact.
+        let children: BTreeMap<_, _> = graph::dep_edges(records[0])
+            .filter(|(_, name, _)| package["peerDependencies"].get(*name).is_none())
+            .filter_map(|(_, name, value)| {
+                let source = value.as_str()?;
+                let (_, installed) = graph::dependency(records[1], name)?;
+                let keys = graph::matching_child_instances(docs, name, source, installed)?;
+                let release = pin::package_key(&keys.0);
+                graph::same_package(&docs[0]["packages"][release], &docs[1]["packages"][release])
+                    .then_some((name.as_str(), (source, installed, keys)))
+            })
+            .collect();
+        let mut bindings = SiblingBindings::new();
+        for (_, _, (left, right)) in children.values() {
+            let consumer = &docs[0]["packages"][pin::package_key(left)];
+            let local: Bindings = graph::section(consumer, "peerDependencies")
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, _)| {
+                    let &(source, installed, _) = children.get(name.as_str())?;
+                    let (_, before) = graph::dependency(&docs[0]["snapshots"][left], name)?;
+                    let (_, after) = graph::dependency(&docs[1]["snapshots"][right], name)?;
+                    // The old peer used the importer. The installed peer instead
+                    // names this sibling. Project the source sibling as its provider.
+                    (before != source
+                        && self.previous[side].get(name).map(String::as_str) == Some(before)
+                        && after == installed
+                        && self.previous[other].get(name).map(String::as_str) != Some(after))
+                    .then(|| (name.clone(), source.to_owned()))
+                })
+                .collect();
+            if !local.is_empty() {
+                bindings.insert((left.clone(), right.clone()), local);
+            }
+        }
+        (!bindings.is_empty()).then_some(bindings)
     }
 
     fn importer_child(
@@ -316,21 +432,26 @@ impl Projection<'_> {
         supplied: &mut Vec<String>,
     ) -> Option<()> {
         let other = self.docs[1 - self.side];
-        for name in changes.keys() {
+        for (name, evidence) in changes {
             if package["peerDependencies"].get(name).is_none() {
                 continue;
             }
-            let desired = self.desired.get(name);
+            let desired = evidence.binding(name, self.desired);
             let mut bound = false;
             for group in ["dependencies", "optionalDependencies"] {
                 if let Some((binding, observed)) = desired.zip(candidate[group][name].as_str()) {
+                    bound = true;
+                    if let Evidence::Importer(pin) = evidence {
+                        // The final importer already supplies this concrete instance.
+                        body[group][name] = pin.as_str().into();
+                        continue;
+                    }
                     let reference = if desired == self.observed.get(name) {
                         observed
                     } else {
                         binding
                     };
                     body[group][name] = reference.into();
-                    bound = true;
                     if !reference.starts_with("link:") {
                         let provider = graph::snapshot_key(
                             name,
@@ -414,3 +535,5 @@ fn corresponding_instances(
     }
     by_source
 }
+
+type SiblingBindings = BTreeMap<(String, String), Bindings>;

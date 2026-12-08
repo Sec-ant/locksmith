@@ -26,7 +26,7 @@ pub(crate) use providers::{
     bound_reference, canonical_binding, canonical_providers, file_alias_needs_witness,
     importer_providers, importer_providers_from,
 };
-pub(crate) use rebind::same_releases;
+pub(crate) use rebind::{needs_joint_projection, same_releases};
 
 struct Origin {
     side: usize,

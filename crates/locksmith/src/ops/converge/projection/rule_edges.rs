@@ -175,12 +175,13 @@ impl Projector<'_> {
             let old_edge = dependency(previous, name);
             let installed_edge = dependency(installed, name);
             let coverage = override_coverage(self.overrides.relevant(name, parent_name, version));
+            // A pin records the selected release. Even when both locks share it,
+            // a changed ranged override matches the parent's declared specifier.
             let published = if declaration.is_none()
                 && coverage != OverrideCoverage::Fixed
                 && old_edge.is_some()
                 && (coverage == OverrideCoverage::Competing
                     || (overridden.contains(name)
-                        && old_edge != installed_edge
                         && registry.is_some_and(|r| !r.unavailable_manifests.contains(pkg))))
             {
                 let group = installed_edge.or(old_edge).unwrap().0;
@@ -253,8 +254,8 @@ impl Projector<'_> {
                     }
                     // A removed override can explain the pin even without an old extension.
                     // For a qualified selector the original declaration decides whether it applied.
-                    for (_, value) in previous_replacements() {
-                        if let Some(spec) = value.as_str()
+                    for rule in previous_replacements() {
+                        if let Some(spec) = rule.value.as_str()
                             && before
                                 .resolve(".", name, spec)?
                                 .as_deref()
@@ -520,25 +521,20 @@ enum OverrideCoverage {
 // A matching parent-specific fallback always wins over generic selectors.
 // A ranged rule only makes the result depend on the declaration if it can
 // choose a different replacement.
-fn override_coverage(mut relevant: Vec<(&str, &Value)>) -> OverrideCoverage {
-    let parent_fallback = relevant.iter().any(|(s, _)| {
-        let (parent, _, range) = manifest::override_selector(s);
-        parent.is_some() && range.is_none()
-    });
-    if parent_fallback {
-        relevant.retain(|(s, _)| manifest::override_selector(s).0.is_some());
-    }
-    let has_fallback = relevant
+fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCoverage {
+    let parent_fallback = relevant
         .iter()
-        .any(|(s, _)| manifest::override_selector(s).2.is_none());
+        .any(|rule| !rule.is_ranged() && manifest::override_selector(rule.selector).0.is_some());
+    if parent_fallback {
+        relevant.retain(|rule| manifest::override_selector(rule.selector).0.is_some());
+    }
+    let has_fallback = relevant.iter().any(|rule| !rule.is_ranged());
     if !has_fallback {
         return OverrideCoverage::Conditional;
     }
-    let competing = relevant
-        .iter()
-        .any(|(s, _)| manifest::override_selector(s).2.is_some())
+    let competing = relevant.iter().any(|rule| rule.is_ranged())
         && relevant.windows(2).any(|pair| {
-            let (left, right) = (pair[0].1, pair[1].1);
+            let (left, right) = (pair[0].value, pair[1].value);
             left != right
                 && !left
                     .as_str()

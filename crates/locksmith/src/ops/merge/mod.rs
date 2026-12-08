@@ -217,8 +217,9 @@ impl Context<'_> {
         }
         // Always visit graph maps, even when one map is unchanged. Otherwise a
         // deletion could remove an entry that a new importer still references.
-        let container = path.is_empty()
-            || (path.len() == 1 && ["packages", "snapshots"].contains(&path[0].as_str()));
+        let graph_section =
+            path.len() == 1 && ["packages", "snapshots"].contains(&path[0].as_str());
+        let container = path.is_empty() || graph_section;
         let ordered = path.len() == 1 && path[0] == "overrides";
         let equal = |left: Option<&Value>, right: Option<&Value>| {
             if ordered {
@@ -255,6 +256,19 @@ impl Context<'_> {
         {
             return Some(value);
         }
+        // pnpm omits empty graph sections and importer dependency groups. Merge
+        // missing mappings by entry so deleting the last pin composes with a sibling edit.
+        let importer_group = path.len() == 3
+            && path[0] == "importers"
+            && graph::DEPENDENCIES.contains(&path[2].as_str());
+        let empty;
+        let (ours, theirs) =
+            if (graph_section || importer_group) && (ours.is_none() || theirs.is_none()) {
+                empty = json!({});
+                (ours.or(Some(&empty)), theirs.or(Some(&empty)))
+            } else {
+                (ours, theirs)
+            };
         let recurse = !atomic(path)
             && ours.is_some_and(Value::is_object)
             && theirs.is_some_and(Value::is_object)
@@ -307,17 +321,7 @@ impl Context<'_> {
                     result.insert(name, value);
                 }
             }
-            return Some(Value::Object(result));
-        }
-        // A graph section can be absent in an otherwise nonempty document.
-        if path.len() == 1 && ["packages", "snapshots"].contains(&path[0].as_str()) {
-            let empty = json!({});
-            return self.value(
-                path,
-                base,
-                Some(ours.unwrap_or(&empty)),
-                Some(theirs.unwrap_or(&empty)),
-            );
+            return (!importer_group || !result.is_empty()).then_some(Value::Object(result));
         }
         if equal(ours, base) {
             return theirs.cloned();

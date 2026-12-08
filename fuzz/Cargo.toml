@@ -12,15 +12,24 @@ cargo-fuzz = true
 workspace = true
 
 [features]
-fuzzing = ["dep:libfuzzer-sys"]
+fuzzing = ["dep:libfuzzer-sys", "dep:serde_json"]
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
 locksmith = { package = "es-locksmith", path = "../crates/locksmith" }
+serde_json = { workspace = true, optional = true }
 
 [[bin]]
 name = "yaml_roundtrip"
 path = "fuzz_targets/yaml_roundtrip.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graph_operations"
+path = "fuzz_targets/graph_operations.rs"
 required-features = ["fuzzing"]
 test = false
 doc = false

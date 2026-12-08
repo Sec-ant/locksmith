@@ -860,12 +860,24 @@ fn check_references(
 
 /// Zero-allocation non-failing reachability from all `importers` keys.
 fn reachable_refs(document: &Value) -> (HashSet<&str>, HashSet<&str>) {
+    let snapshots = reachable_snapshots_from(
+        document,
+        section(document, "importers").into_iter().flatten(),
+    );
+    let packages = snapshots.iter().map(|key| pin::package_key(key)).collect();
+    (snapshots, packages)
+}
+
+pub(crate) fn reachable_snapshots_from<'a, 'b>(
+    document: &'a Value,
+    importers: impl IntoIterator<Item = (&'b String, &'b Value)>,
+) -> HashSet<&'a str> {
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
     };
     let mut ignored = Vec::new();
-    for (key, importer) in section(document, "importers").into_iter().flatten() {
+    for (key, importer) in importers {
         for_each_reference(
             importer,
             DocumentKind::Project,
@@ -880,9 +892,7 @@ fn reachable_refs(document: &Value) -> (HashSet<&str>, HashSet<&str>) {
             },
         );
     }
-    let mut packages = HashSet::with_capacity(traversal.visited.len());
     while let Some((key, snapshot)) = traversal.pending.pop() {
-        packages.insert(pin::package_key(key));
         for_each_reference(
             snapshot,
             DocumentKind::Project,
@@ -897,7 +907,7 @@ fn reachable_refs(document: &Value) -> (HashSet<&str>, HashSet<&str>) {
             },
         );
     }
-    (traversal.visited, packages)
+    traversal.visited
 }
 
 /// Non-failing reachability walk from all `importers` keys for orphan checks.

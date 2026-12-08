@@ -1,7 +1,4 @@
 mod baseline_inputs;
-#[path = "../support/bounded.rs"]
-mod bounded;
-mod bounded_contracts;
 mod catalog_projection;
 mod configuration_projection;
 mod extension_rule_evidence;
@@ -10,6 +7,7 @@ mod ordinary_closures;
 mod peer_witnesses;
 mod provider_changes;
 mod retained_pins;
+mod small_graph_oracle;
 
 use locksmith::{Lockfile, ManifestChange};
 use serde_json::{Value, json};
