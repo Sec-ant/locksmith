@@ -927,6 +927,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alias_provider_provenance_is_visible_by_either_name() {
+        use serde_json::json;
+        let doc = json!({"packages":{"root@1.0.0":{}},"snapshots":{"root@1.0.0":{"dependencies":{"host-alias":"host@1.0.0"}}}});
+        let pins = Bindings::from([
+            ("host-alias".into(), "host@1.0.0".into()),
+            ("host".into(), "1.0.0".into()),
+        ]);
+        let previous = [pins.clone(), pins.clone()];
+        let empty = Bindings::new();
+        let config = crate::WorkspaceConfig::default();
+        let projection = Projection {
+            docs: [&doc, &doc],
+            importer: ".",
+            side: 0,
+            config: &config,
+            previous: &previous,
+            final_scope: &pins,
+            original: &empty,
+            observed: &empty,
+            desired: &empty,
+        };
+        for observable in [
+            Bindings::from([("host-alias".into(), "host@1.0.0".into())]),
+            Bindings::from([("host".into(), "1.0.0".into())]),
+            pins.clone(),
+        ] {
+            let mut local = BTreeSet::new();
+            projection.record_local_providers(0, "root@1.0.0", &observable, &mut local);
+            assert_eq!(local, BTreeSet::from(["host-alias".into(), "host".into()]));
+        }
+        let mut local = BTreeSet::new();
+        projection.record_local_providers(
+            0,
+            "root@1.0.0",
+            &Bindings::from([("unrelated".into(), "1.0.0".into())]),
+            &mut local,
+        );
+        assert!(local.is_empty());
+    }
+
+    #[test]
     fn sibling_scope_ids_are_interned_by_value_and_keep_provider_provenance() {
         let mut scopes = SiblingScopes::default();
         assert_eq!(scopes.intern(SiblingScope::default()), None);

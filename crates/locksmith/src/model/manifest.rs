@@ -987,6 +987,50 @@ mod override_contracts {
     }
 
     #[test]
+    fn explicit_override_tie_break_is_independent_of_runner_grammar() {
+        let parent = json!({"name":"consumer","version":"1.0.0"});
+        let rules = json!({"overrides":{"leaf@^1":"2.0.0","leaf@1.x":"3.0.0"}});
+        for runner in ["10.34.9", "12.21.0"] {
+            for (tie_break, expected) in [
+                (OverrideTieBreak::First, "2.0.0"),
+                (OverrideTieBreak::Last, "3.0.0"),
+            ] {
+                let mut config =
+                    WorkspaceConfig::from_pnpm_version(&rules, &runner.parse().unwrap()).unwrap();
+                config.override_tie_break = tie_break;
+                assert_eq!(
+                    Overrides::new(&rules, &config)
+                        .select(&parent, "leaf", "1.2.0")
+                        .unwrap(),
+                    Some(expected),
+                    "{runner}, {tie_break:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_optional_patterns_follow_the_runner_order_boundary() {
+        let doc = json!({"ignoredOptionalDependencies":["*","!foo"]});
+        for (runner, sorted) in [
+            ("10.34.9", false),
+            ("11.20.0", false),
+            ("11.21.0", true),
+            ("11.28.12", true),
+            ("12.21.0", false),
+        ] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
+            let fresh = Overrides::new(&doc, &config);
+            let frozen = Overrides::for_frozen_workspace(&doc, &config);
+            assert!(!fresh.optional_exclusion().unwrap()("foo"));
+            let ignored = frozen.optional_exclusion().unwrap();
+            assert_eq!(ignored("foo"), sorted, "{runner}");
+            assert!(ignored("bar"));
+        }
+    }
+
+    #[test]
     fn complete_matching_rule_order_agrees_with_runner() {
         // Independently verified by native pnpm 9.15.9, 10.34.9, 11.28.12,
         // and 12.21.0 local-only installs. The two disjoint selectors can
