@@ -605,3 +605,179 @@ fn catalog_range_overrides_and_publish_directory_match_a_fresh_install() {
         install(&dir, &store, true);
     }
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn bundled_optional_remains_absent_when_runner_changes_override_applicability() {
+    use super::generated_installs::with_registry;
+    use locksmith::{
+        MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
+    };
+    use std::{collections::BTreeMap, env, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let consumer = json!({"name":"consumer","version":"1.2.0",
+        "optionalDependencies":{"leaf":"1.2.0"},"bundledDependencies":["leaf"]});
+    let leaf = json!({"name":"leaf","version":"1.2.0"});
+    let rules = json!({"consumer@> =1.0.0>leaf":"-"});
+    with_registry(vec![consumer.clone(), leaf], root.path(), |registry| {
+        let dir = root.path().join("project");
+        fs::create_dir(&dir).unwrap();
+        let settings = json!({"packages":[],"overrides":rules,"minimumReleaseAge":0});
+        let manifest = json!({"name":"fixture","private":true,"dependencies":{"consumer":"1.2.0","leaf":"1.2.0"},"pnpm":settings});
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        // This fixture examines registry-derived lock records. A lock-only
+        // install avoids unpacking the synthetic registry's minimal tarballs.
+        let result = Command::new(env::var_os("PNPM_BIN").unwrap())
+            .current_dir(&dir)
+            .env("CI", "true")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .args([
+                "install",
+                "--lockfile-only",
+                "--ignore-scripts",
+                "--no-frozen-lockfile",
+                "--config.manage-package-manager-versions=false",
+            ])
+            .arg(format!("--registry={registry}"))
+            .arg("--store-dir")
+            .arg(root.path().join("store"))
+            .output()
+            .unwrap();
+        super::assert_success(result);
+        let native =
+            Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+        let native_doc = native.project().unwrap();
+        assert!(
+            native_doc["snapshots"]["consumer@1.2.0"]["optionalDependencies"]
+                .get("leaf")
+                .is_none()
+        );
+        let other_version = if super::pnpm_version().major() >= 12 {
+            "10.34.9"
+        } else {
+            "12.21.0"
+        };
+        let source =
+            WorkspaceConfig::from_pnpm_version(&settings, &other_version.parse().unwrap()).unwrap();
+        let target = cfg(&settings);
+        let mut source_doc = native_doc.clone();
+        // Exercise a source without recorded bundling metadata. The published
+        // manifest must settle the omission instead of synthesizing an edge.
+        let package = source_doc["packages"]["consumer@1.2.0"]
+            .as_object_mut()
+            .unwrap();
+        package.remove("bundledDependencies");
+        package.remove("bundleDependencies");
+        let original = Lockfile::parse(&source_doc.to_string()).unwrap();
+        let mut metadata = RegistryMetadata::default();
+        let mut published = consumer.clone();
+        published["dist"] = json!({"integrity":native_doc["packages"]["consumer@1.2.0"]["resolution"]["integrity"],
+            "tarball":format!("{registry}/consumer/-/consumer-1.2.0.tgz")});
+        metadata
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "consumer".into(),
+                    version: "1.2.0".into(),
+                },
+                published,
+                registry,
+                false,
+            )
+            .unwrap();
+        let out = merge(
+            &original,
+            &original,
+            &original,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &BTreeMap::from([(".".into(), manifest)]),
+                configurations: [&source; 3],
+                configuration: &target,
+                patches: &BTreeMap::new(),
+                registry: Some(&metadata),
+            }),
+        )
+        .unwrap();
+        assert_eq!(out.project().unwrap()["snapshots"], native_doc["snapshots"]);
+    });
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN"]
+fn competing_override_order_matches_local_pnpm_install() {
+    use std::{collections::BTreeMap, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let orders = [
+        ["1.x", "2.x", "1.x || 2.x"],
+        ["1.x", "1.x || 2.x", "2.x"],
+        ["2.x", "1.x", "1.x || 2.x"],
+        ["2.x", "1.x || 2.x", "1.x"],
+        ["1.x || 2.x", "1.x", "2.x"],
+        ["1.x || 2.x", "2.x", "1.x"],
+    ];
+    for (case, ranges) in orders.into_iter().enumerate() {
+        let dir = root.path().join(case.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let overrides = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| (format!("leaf@{range}"), json!(format!("link:targets/{i}"))))
+            .collect::<serde_json::Map<_, _>>();
+        let config = json!({"packages":[],"overrides":overrides});
+        let manifest = json!({"name":"consumer","private":true,"dependencies":{"leaf":">=1.0.0 <3.0.0"},"pnpm":{"overrides":overrides}});
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        for i in 0..3 {
+            let package = dir.join("targets").join(i.to_string());
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                json!({"name":"leaf","version":format!("{}.0.0",i+1)}).to_string(),
+            )
+            .unwrap();
+        }
+        let result = Command::new(std::env::var_os("PNPM_BIN").unwrap())
+            .current_dir(&dir)
+            .env("CI", "true")
+            .args([
+                "install",
+                "--lockfile-only",
+                "--no-frozen-lockfile",
+                "--ignore-scripts",
+                "--offline",
+                "--config.manage-package-manager-versions=false",
+                "--store-dir",
+            ])
+            .arg(root.path().join("store"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let native =
+            Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+        native
+            .validate_workspace(
+                &BTreeMap::from([(".".into(), manifest)]),
+                &Default::default(),
+                &cfg(&config),
+                &BTreeMap::new(),
+                locksmith::ValidateOptions::default(),
+                |_| Ok(None),
+            )
+            .unwrap_or_else(|err| panic!("{ranges:?}: {err:?}"));
+    }
+}

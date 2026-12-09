@@ -1,3 +1,4 @@
+mod legacy_order;
 mod override_selector;
 
 pub(crate) use override_selector::OverrideParent;
@@ -718,8 +719,8 @@ impl<'a> Overrides<'a> {
         } else {
             specifier
         };
-        let mut generic: Option<(Option<&OverrideRange<'_>>, &str)> = None;
-        let mut qualified: Option<(Option<&OverrideRange<'_>>, &str)> = None;
+        let mut generic = Vec::new();
+        let mut qualified = Vec::new();
         let declaration = DeclarationRange::default();
         for rule in rules {
             if rule.parent.as_ref().is_some_and(|parent| {
@@ -747,18 +748,35 @@ impl<'a> Overrides<'a> {
             } else {
                 &mut generic
             };
-            if best.is_none_or(|(old, _)| {
-                let intersects = |left: Option<&OverrideRange<'_>>, right| {
-                    left.is_none_or(|left| left.intersects_selector(right))
-                };
-                intersects(old, range)
-                    && (self.config.override_tie_break == OverrideTieBreak::Last
-                        || !intersects(range, old))
-            }) {
-                *best = Some((range, value));
-            }
+            best.push((range, value));
         }
-        Ok(qualified.or(generic).map(|(_, value)| value))
+        let mut matches = if qualified.is_empty() {
+            generic
+        } else {
+            qualified
+        };
+        let intersects = |left: Option<&OverrideRange<'_>>, right| {
+            left.is_none_or(|left| left.intersects_selector(right))
+        };
+        if override_selector::npm_range_grammar(self.config)
+            && self.config.override_tie_break == OverrideTieBreak::Last
+        {
+            legacy_order::order(&mut matches, |(a, _), (b, _)| intersects(b, a));
+            return Ok(matches.first().map(|(_, value)| *value));
+        }
+        Ok(matches
+            .into_iter()
+            .reduce(|old, candidate| {
+                if intersects(old.0, candidate.0)
+                    && (self.config.override_tie_break == OverrideTieBreak::Last
+                        || !intersects(candidate.0, old.0))
+                {
+                    candidate
+                } else {
+                    old
+                }
+            })
+            .map(|(_, value)| value))
     }
 
     pub(crate) fn resolve(
@@ -913,6 +931,45 @@ mod override_contracts {
     }
 
     #[test]
+    fn complete_matching_rule_order_agrees_with_runner() {
+        // Independently verified by native pnpm 9.15.9, 10.34.9, 11.28.12,
+        // and 12.21.0 local-only installs. The two disjoint selectors can
+        // each intersect the declaration and the overlapping third rule.
+        let orders = [
+            ["1.x", "2.x", "1.x || 2.x"],
+            ["1.x", "1.x || 2.x", "2.x"],
+            ["2.x", "1.x", "1.x || 2.x"],
+            ["2.x", "1.x || 2.x", "1.x"],
+            ["1.x || 2.x", "1.x", "2.x"],
+            ["1.x || 2.x", "2.x", "1.x"],
+        ];
+        let legacy = ["2", "2", "2", "2", "1", "1"];
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            for (ranges, expected) in orders.iter().zip(legacy) {
+                for prefix in ["", "consumer>", "consumer@^1>"] {
+                    let rules = json!({"overrides": ranges.iter().enumerate().map(|(i, range)|
+                        (format!("{prefix}leaf@{range}"), json!(i.to_string())))
+                        .collect::<serde_json::Map<_,_>>()});
+                    let config =
+                        WorkspaceConfig::from_pnpm_version(&rules, &runner.parse().unwrap())
+                            .unwrap();
+                    let overrides = Overrides::new(&rules, &config);
+                    let parent = json!({"name":"consumer","version":"1.0.0"});
+                    assert_eq!(
+                        overrides.select(&parent, "leaf", ">=1.0.0 <3.0.0").unwrap(),
+                        Some(if runner.starts_with("12.") {
+                            "0"
+                        } else {
+                            expected
+                        }),
+                        "{runner}, {ranges:?}, {prefix}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn applicable_rules_preserve_order_and_tie_break_only_for_competing_rules() {
         let contexts = [
             json!({}),
@@ -1007,7 +1064,7 @@ mod override_contracts {
             (
                 json!({"consumer>leaf@1.2.0":"2.0.0"}),
                 json!({"consumer>leaf@1.2.0":"2.0.0"}),
-                false,
+                true,
             ),
             (json!({"consumer>leaf":"2.0.0"}), json!({}), true),
             (

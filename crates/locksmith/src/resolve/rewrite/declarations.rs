@@ -252,11 +252,10 @@ pub(super) fn extend_dependencies(
         if witnessed_absence {
             continue;
         }
-        if let Some(original) = published::original(
+        if let Some(original) = published::original_optional_edge(
             sources,
             package,
             key,
-            "optionalDependencies",
             name,
             "original optional dependency declaration is required after changing the override range grammar",
         )? && source.rules.apply(&parent, ".", name, &original)?

@@ -3,7 +3,7 @@ mod identities;
 mod inherited_scope;
 
 pub(super) use inherited_scope::binding_names;
-use inherited_scope::{local_names, observable_names};
+use inherited_scope::{local_names, observable_names, peer_observability};
 
 use identities::{Changes, Evidence};
 
@@ -48,22 +48,27 @@ struct Input {
 #[derive(Clone, Default, Eq, Hash, PartialEq)]
 struct SiblingScope {
     coincident: [BTreeSet<String>; 2],
-    reassigned: SiblingBindings,
+    reassigned: Option<SiblingBindingsId>,
 }
 
 /// An interned scope identity, distinct from a projected snapshot's ID.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct SiblingScopeId(usize);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct SiblingBindingsId(usize);
+
 #[derive(Default)]
 struct SiblingScopes {
     scopes: Vec<Rc<SiblingScope>>,
     ids: HashMap<Rc<SiblingScope>, SiblingScopeId>,
+    bindings: Vec<Rc<SiblingBindings>>,
+    binding_ids: HashMap<Rc<SiblingBindings>, SiblingBindingsId>,
 }
 
 impl SiblingScopes {
     fn intern(&mut self, scope: SiblingScope) -> Option<SiblingScopeId> {
-        if scope.coincident.iter().all(BTreeSet::is_empty) && scope.reassigned.is_empty() {
+        if scope.coincident.iter().all(BTreeSet::is_empty) && scope.reassigned.is_none() {
             return None;
         }
         let scope = Rc::new(scope);
@@ -76,6 +81,126 @@ impl SiblingScopes {
 
     fn get(&self, id: Option<SiblingScopeId>) -> Option<&SiblingScope> {
         id.map(|id| self.scopes[id.0].as_ref())
+    }
+
+    // Only sibling_bindings constructs these maps, returning None when empty.
+    fn intern_bindings(&mut self, bindings: SiblingBindings) -> SiblingBindingsId {
+        let bindings = Rc::new(bindings);
+        let next = SiblingBindingsId(self.bindings.len());
+        *self.binding_ids.entry(bindings.clone()).or_insert_with(|| {
+            self.bindings.push(bindings);
+            next
+        })
+    }
+
+    fn restrict(
+        &mut self,
+        id: Option<SiblingScopeId>,
+        source: &BTreeSet<String>,
+        witness: &BTreeSet<String>,
+        reassigned: &BTreeSet<String>,
+    ) -> Option<SiblingScopeId> {
+        let scope = self.get(id)?;
+        let mut next = scope.clone();
+        for names in &mut next.coincident {
+            names.retain(|name| {
+                source.contains(name) || witness.contains(name) || reassigned.contains(name)
+            });
+        }
+        if next == *scope {
+            id
+        } else {
+            self.intern(next)
+        }
+    }
+
+    fn reassigned(&self, id: Option<SiblingScopeId>) -> Option<Rc<SiblingBindings>> {
+        let id = self.get(id)?.reassigned?;
+        Some(self.bindings[id.0].clone())
+    }
+}
+
+type ObservableIndex = HashMap<String, Rc<BTreeSet<String>>>;
+
+/// A projection's paired reachability indexes. The active reassignment map may
+/// redirect peer edges outside a child's own raw closures; compute its union
+/// once per interned map, independent of the number of siblings or visits.
+struct ProvenanceObservability<'a> {
+    docs: [&'a Value; 2],
+    names: Rc<BTreeSet<String>>,
+    empty: Rc<BTreeSet<String>>,
+    indexes: [Option<ObservableIndex>; 2],
+    reassigned: HashMap<SiblingBindingsId, Rc<BTreeSet<String>>>,
+}
+
+impl<'a> ProvenanceObservability<'a> {
+    fn new(docs: [&'a Value; 2], roots: [&str; 2], previous: &[Bindings; 2]) -> Self {
+        let names = Rc::new(
+            previous
+                .iter()
+                .flat_map(|scope| scope.keys().cloned())
+                .collect(),
+        );
+        let indexes = std::array::from_fn(|i| peer_observability(docs[i], roots[i], &names));
+        Self {
+            docs,
+            names,
+            empty: Rc::new(BTreeSet::new()),
+            indexes,
+            reassigned: HashMap::new(),
+        }
+    }
+
+    fn for_key(&mut self, side: usize, key: Option<&str>) -> Rc<BTreeSet<String>> {
+        let Some(key) = key else {
+            return self.empty.clone();
+        };
+        if let Some(index) = &mut self.indexes[side] {
+            if let Some(names) = index.get(key) {
+                return names.clone();
+            }
+            // Fallback witnesses can enter a closure outside the paired root.
+            // Failure to inspect any branch only disables pruning for this side.
+            if let Some(additional) = peer_observability(self.docs[side], key, &self.names) {
+                index.extend(additional);
+                return index[key].clone();
+            }
+            self.indexes[side] = None;
+        }
+        self.names.clone()
+    }
+
+    fn for_reassigned(
+        &mut self,
+        id: Option<SiblingBindingsId>,
+        scopes: &SiblingScopes,
+    ) -> Rc<BTreeSet<String>> {
+        let Some(id) = id else {
+            return self.empty.clone();
+        };
+        if let Some(names) = self.reassigned.get(&id) {
+            return names.clone();
+        }
+        let mut names = BTreeSet::new();
+        for ((source, witness), bindings) in scopes.bindings[id.0].iter() {
+            // A direct or indirect peer edge may preserve the enclosing map.
+            // Include both consumers and every actual redirected source target.
+            names.extend(self.for_key(0, Some(source)).iter().cloned());
+            names.extend(self.for_key(1, Some(witness)).iter().cloned());
+            for (name, reference) in bindings {
+                if !reference.starts_with("link:") {
+                    let target = graph::snapshot_key(
+                        name,
+                        reference,
+                        graph::section(self.docs[0], "snapshots"),
+                    );
+                    names.extend(self.for_key(0, Some(&target)).iter().cloned());
+                }
+            }
+        }
+        let names = Rc::new(names);
+        self.reassigned.insert(id, names.clone());
+        names
     }
 }
 
@@ -222,6 +347,24 @@ impl Projection<'_> {
         witness: &str,
         supplied: &mut Vec<String>,
     ) -> Option<(String, BTreeMap<String, Value>)> {
+        let nodes = self.collect(peers, key, witness, supplied)?;
+        identities::Context {
+            docs: self.docs,
+            side: self.side,
+            previous: self.previous,
+            desired: self.desired,
+            config: self.config,
+        }
+        .assemble(peers, nodes)
+    }
+
+    fn collect(
+        &self,
+        peers: &mut peer::Merger<'_>,
+        key: &str,
+        witness: &str,
+        supplied: &mut Vec<String>,
+    ) -> Option<Vec<identities::Snapshot>> {
         let [doc, other] = [self.docs[self.side], self.docs[1 - self.side]];
         let changed: BTreeSet<_> = self
             .original
@@ -243,6 +386,7 @@ impl Projection<'_> {
         let mut nodes = Vec::new();
         let mut counterparts = None;
         let mut scopes = SiblingScopes::default();
+        let mut observable = None;
         while let Some(mut input) = pending.pop_front() {
             if let Some(names) = &relevant {
                 input.inherited = intersect_scope(&input.inherited, &names[&input.key]);
@@ -284,7 +428,7 @@ impl Projection<'_> {
                     .witness
                     .as_deref()
                     .and_then(|w| self.sibling_bindings(&input.key, w))
-                    .unwrap_or_default(),
+                    .map(|bindings| scopes.intern_bindings(bindings)),
             };
             for (index, parent) in [Some(input.key.as_str()), input.witness.as_deref()]
                 .into_iter()
@@ -296,11 +440,10 @@ impl Projection<'_> {
                 }
             }
             let sibling_scope = scopes.intern(sibling_scope);
-            let local_pins = scopes.get(input.siblings).and_then(|scope| {
-                scope
-                    .reassigned
-                    .get(&(input.key.clone(), input.witness.clone()?))
-            });
+            let enclosing_bindings = scopes.reassigned(input.siblings);
+            let local_pins = enclosing_bindings
+                .as_ref()
+                .and_then(|bindings| bindings.get(&(input.key.clone(), input.witness.clone()?)));
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
                     if package["peerDependencies"].get(name).is_some() && changes.contains_key(name)
@@ -362,6 +505,26 @@ impl Projection<'_> {
                             _ => return None,
                         };
                     }
+                    // Only the names observable below this paired state may
+                    // distinguish visits. Otherwise independent ordinary
+                    // diamonds accumulate a power set of irrelevant marks.
+                    let child_scope = if let Some(scope) = scopes.get(child_scope)
+                        && scope.coincident.iter().any(|names| !names.is_empty())
+                    {
+                        let observable = observable.get_or_insert_with(|| {
+                            ProvenanceObservability::new(
+                                [doc, other],
+                                [key, witness],
+                                self.previous,
+                            )
+                        });
+                        let source = observable.for_key(0, Some(&old));
+                        let candidate = observable.for_key(1, new.as_deref());
+                        let reassigned = observable.for_reassigned(scope.reassigned, &scopes);
+                        scopes.restrict(child_scope, &source, &candidate, &reassigned)
+                    } else {
+                        child_scope
+                    };
                     let child = Input {
                         key: old,
                         witness: new,
@@ -394,16 +557,7 @@ impl Projection<'_> {
                 body,
             });
         }
-        drop(ids);
-        drop(counterparts);
-        identities::Context {
-            docs: self.docs,
-            side: self.side,
-            previous: self.previous,
-            desired: self.desired,
-            config: self.config,
-        }
-        .assemble(peers, nodes)
+        Some(nodes)
     }
 
     /// Track local ordinary providers that alias the importer's concrete pin.
@@ -650,10 +804,10 @@ mod tests {
         assert_eq!(scopes.intern(SiblingScope::default()), None);
         let local = SiblingScope {
             coincident: [BTreeSet::from(["peer".into()]), BTreeSet::new()],
-            reassigned: SiblingBindings::from([(
+            reassigned: Some(scopes.intern_bindings(SiblingBindings::from([(
                 ("consumer@1.0.0".into(), "consumer@1.0.0".into()),
                 Bindings::from([("peer".into(), "1.0.0".into())]),
-            )]),
+            )]))),
         };
         let id = scopes.intern(local.clone());
         assert_eq!(scopes.intern(local.clone()), id);
@@ -664,5 +818,249 @@ mod tests {
         assert!(scopes.get(id) == Some(&local));
         assert!(scopes.get(None).is_none());
         assert_eq!(scopes.scopes.len(), 2);
+    }
+
+    fn diamonds(levels: usize) -> (Value, Bindings) {
+        use serde_json::json;
+        let mut doc = json!({"packages":{}, "snapshots":{}});
+        let mut previous = Bindings::new();
+        for i in 0..levels {
+            let name = format!("p{i}");
+            let next = format!("join-{}", i + 1);
+            let left = format!("left-{i}");
+            let right = format!("right-{i}");
+            let join = format!("join-{i}");
+            for package in [&name, &left, &right, &join] {
+                doc["packages"][format!("{package}@1.0.0")] = json!({});
+            }
+            doc["snapshots"][format!("{name}@1.0.0")] = json!({});
+            doc["snapshots"][format!("{left}@1.0.0")] =
+                json!({"dependencies":{(&name):"1.0.0",(&next):"1.0.0"}});
+            doc["snapshots"][format!("{right}@1.0.0")] = json!({"dependencies":{(&next):"1.0.0"}});
+            doc["snapshots"][format!("{join}@1.0.0")] =
+                json!({"dependencies":{(&left):"1.0.0",(&right):"1.0.0"}});
+            previous.insert(name, "1.0.0".into());
+        }
+        let terminal = format!("join-{levels}@1.0.0");
+        doc["packages"][&terminal] = json!({});
+        doc["snapshots"][&terminal] = json!({});
+        (doc, previous)
+    }
+
+    #[test]
+    fn independent_diamonds_do_not_multiply_irrelevant_provenance_states() {
+        let levels = 14;
+        let (doc, previous) = diamonds(levels);
+        let previous = [previous.clone(), previous];
+        let empty = Bindings::new();
+        let config = crate::WorkspaceConfig::default();
+        let projection = Projection {
+            docs: [&doc, &doc],
+            importer: ".",
+            side: 0,
+            config: &config,
+            previous: &previous,
+            final_scope: &previous[0],
+            original: &empty,
+            observed: &empty,
+            desired: &empty,
+        };
+        let root = "join-0@1.0.0";
+        let mut peers = peer::Merger::new([Some(&doc), Some(&doc), None]);
+        let mut supplied = Vec::new();
+        let nodes = projection
+            .collect(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert_eq!(nodes.len(), 4 * levels + 1);
+        assert!(nodes.iter().all(|node| node.changes.is_empty()));
+        let (actual, _) = projection
+            .project(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert_eq!(actual, root);
+        assert!(supplied.is_empty());
+    }
+
+    #[test]
+    fn active_sibling_reassignment_also_merges_unobservable_diamond_paths() {
+        use serde_json::json;
+        let levels = 14;
+        let (mut source, mut previous) = diamonds(levels);
+        source["packages"]["switch@1.0.0"] = json!({"peerDependencies":{"q":"*"}});
+        source["packages"]["q@1.0.0"] = json!({"peerDependencies":{"host":"*"}});
+        source["packages"]["host@1.0.0"] = json!({});
+        source["packages"]["host@2.0.0"] = json!({});
+        source["snapshots"]["host@1.0.0"] = json!({});
+        source["snapshots"]["host@2.0.0"] = json!({});
+        let local = "1.0.0(host@1.0.0)";
+        let importer = "1.0.0(host@2.0.0)";
+        let consumer = "1.0.0(q@1.0.0)";
+        source["snapshots"][format!("q@{local}")] = json!({"dependencies":{"host":"1.0.0"}});
+        source["snapshots"][format!("q@{importer}")] = json!({"dependencies":{"host":"2.0.0"}});
+        source["snapshots"][format!("switch@{consumer}")] = json!({"dependencies":{"q":importer}});
+        previous.insert("q".into(), importer.into());
+        for i in 0..levels {
+            for path in ["left", "right"] {
+                let deps = &mut source["snapshots"][format!("{path}-{i}@1.0.0")]["dependencies"];
+                deps["q"] = local.into();
+                deps["switch"] = consumer.into();
+            }
+        }
+        let mut witness = source.clone();
+        witness["snapshots"][format!("switch@{consumer}")]["dependencies"]["q"] = local.into();
+        let previous = [previous.clone(), previous];
+        let empty = Bindings::new();
+        let config = crate::WorkspaceConfig::default();
+        let projection = Projection {
+            docs: [&source, &witness],
+            importer: ".",
+            side: 0,
+            config: &config,
+            previous: &previous,
+            final_scope: &previous[0],
+            original: &empty,
+            observed: &empty,
+            desired: &empty,
+        };
+        let root = "join-0@1.0.0";
+        let mut peers = peer::Merger::new([Some(&source), Some(&witness), None]);
+        let mut supplied = Vec::new();
+        let nodes = projection
+            .collect(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert!(
+            nodes.len() <= 4 * levels + 5,
+            "visited {} states",
+            nodes.len()
+        );
+        let consumer_key = format!("switch@{consumer}");
+        let switch = nodes.iter().find(|node| node.key == consumer_key).unwrap();
+        let edge = switch.edges.iter().find(|edge| edge.name == "q").unwrap();
+        assert!(edge.reassigned);
+        assert_eq!(nodes[edge.target].key, format!("q@{local}"));
+        let (actual, records) = projection
+            .project(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert_eq!(actual, root);
+        assert_eq!(records[&consumer_key]["dependencies"]["q"], local);
+    }
+
+    #[test]
+    fn active_reassignment_conservatively_observes_its_outside_targets() {
+        use serde_json::json;
+        let source = json!({
+            "packages":{
+                "root@1.0.0":{},
+                "consumer@1.0.0":{"peerDependencies":{"target":"*"}},
+                "target@1.0.0":{"peerDependencies":{"p":"*"}}
+            },
+            "snapshots":{
+                "root@1.0.0":{},
+                "consumer@1.0.0":{},
+                "target@1.0.0":{}
+            }
+        });
+        let mut witness = source.clone();
+        witness["packages"]["consumer@1.0.0"]["peerDependencies"]["q"] = "*".into();
+        let previous = std::array::from_fn(|_| {
+            ["target", "p", "q", "unused"]
+                .into_iter()
+                .map(|name| (name.to_owned(), "1.0.0".into()))
+                .collect()
+        });
+        let mut observable =
+            ProvenanceObservability::new([&source, &witness], ["root@1.0.0"; 2], &previous);
+        let mut scopes = SiblingScopes::default();
+        let id = Some(scopes.intern_bindings(SiblingBindings::from([(
+            ("consumer@1.0.0".into(), "consumer@1.0.0".into()),
+            Bindings::from([
+                ("target".into(), "1.0.0".into()),
+                ("local".into(), "link:../local".into()),
+            ]),
+        )])));
+        let names = observable.for_reassigned(id, &scopes);
+        assert_eq!(
+            *names,
+            BTreeSet::from(["target".into(), "p".into(), "q".into()])
+        );
+        assert!(Rc::ptr_eq(&names, &observable.for_reassigned(id, &scopes)));
+        let initial = scopes.intern(SiblingScope {
+            coincident: std::array::from_fn(|_| previous[0].keys().cloned().collect()),
+            reassigned: id,
+        });
+        let restricted = scopes.restrict(initial, &BTreeSet::new(), &BTreeSet::new(), &names);
+        let retained = scopes.get(restricted).unwrap();
+        assert_eq!(retained.reassigned, id);
+        assert_eq!(retained.coincident, [(*names).clone(), (*names).clone()]);
+        // Incomplete alternative witness paths retain the whole name set.
+        assert_eq!(
+            observable.for_key(1, Some("missing@1.0.0")),
+            observable.names
+        );
+    }
+
+    #[test]
+    fn witness_only_direct_peer_keeps_its_provenance_relevant() {
+        use serde_json::json;
+        let doc = json!({
+            "packages":{"root@1.0.0":{},"leaf@1.0.0":{"peerDependencies":{"p":"*"}}},
+            "snapshots":{"root@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}
+        });
+        let mut source = doc.clone();
+        source["packages"]["leaf@1.0.0"] = json!({});
+        let names = BTreeSet::from(["p".into(), "unused".into()]);
+        let source = peer_observability(&source, "root@1.0.0", &names).unwrap();
+        let witness = peer_observability(&doc, "root@1.0.0", &names).unwrap();
+        let mut scopes = SiblingScopes::default();
+        let initial = scopes.intern(SiblingScope {
+            coincident: [names.clone(), names],
+            reassigned: None,
+        });
+        let restricted = scopes.restrict(
+            initial,
+            &source["root@1.0.0"],
+            &witness["root@1.0.0"],
+            &BTreeSet::new(),
+        );
+        let retained = &scopes.get(restricted).unwrap().coincident;
+        assert_eq!(
+            retained,
+            &[BTreeSet::from(["p".into()]), BTreeSet::from(["p".into()])]
+        );
+    }
+
+    #[test]
+    fn unusable_witness_only_branch_does_not_invalidate_selected_projection() {
+        use serde_json::json;
+        let source = json!({
+            "packages":{"root@1.0.0":{},"p@1.0.0":{},"child@1.0.0":{}},
+            "snapshots":{
+                "root@1.0.0":{"dependencies":{"p":"1.0.0","child":"1.0.0"}},
+                "p@1.0.0":{},
+                "child@1.0.0":{}
+            }
+        });
+        let mut witness = source.clone();
+        witness["snapshots"]["root@1.0.0"]["dependencies"]["unavailable"] = "1.0.0".into();
+        let previous = std::array::from_fn(|_| Bindings::from([("p".into(), "1.0.0".into())]));
+        let empty = Bindings::new();
+        let config = crate::WorkspaceConfig::default();
+        let projection = Projection {
+            docs: [&source, &witness],
+            importer: ".",
+            side: 0,
+            config: &config,
+            previous: &previous,
+            final_scope: &previous[0],
+            original: &empty,
+            observed: &empty,
+            desired: &empty,
+        };
+        let mut peers = peer::Merger::new([Some(&source), Some(&witness), None]);
+        let mut supplied = Vec::new();
+        let nodes = projection
+            .collect(&mut peers, "root@1.0.0", "root@1.0.0", &mut supplied)
+            .unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().all(|node| node.changes.is_empty()));
     }
 }

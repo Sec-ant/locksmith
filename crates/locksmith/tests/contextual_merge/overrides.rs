@@ -552,15 +552,14 @@ fn a_runner_change_reuses_only_overrides_with_the_same_meaning() {
                 "{range}"
             );
             let offline = merge_with(&original, source, None);
-            if from == to {
-                assert_eq!(offline.unwrap(), to, "{range}");
-            } else {
-                assert!(
-                    matches!(offline, Err(LockfileError::ResolutionRequired {path,..})
-                    if path == ["snapshots","parent@1.0.0","child"]),
-                    "{range}"
-                );
-            }
+            // A canonical exact selector can match a differently spelled
+            // authored declaration in one runner but not the other. Every
+            // ranged rule therefore needs source declaration or final witness.
+            assert!(
+                matches!(offline, Err(LockfileError::ResolutionRequired {path,..})
+                if path == ["snapshots","parent@1.0.0","child"]),
+                "{range}"
+            );
         }
     }
 }
@@ -773,7 +772,71 @@ fn omitted_optional_edges_follow_parent_applicability_and_removal_transitions() 
         target_doc["snapshots"]["consumer@1.2.0"]["optionalDependencies"] =
             json!({"leaf":expected});
         let target = Lockfile::parse(&target_doc.to_string()).unwrap();
-        let metadata = publish(declaration);
+        let metadata = publish(json!(declaration));
+        // Distribution metadata may identify the release without validating
+        // its dependency selectors. Refuse malformed evidence explicitly,
+        // identifying the edge instead of silently treating it as absent.
+        for invalid in [json!(null), json!(1), json!({"range":"1.2.0"})] {
+            let registry = publish(invalid.clone());
+            let error = merge(
+                &original,
+                &original,
+                &original,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&baseline_cfg; 3],
+                    configuration: &final_cfg,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&registry),
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, LockfileError::ResolutionRequired { path, message, request: None, .. }
+                    if path == ["snapshots", "consumer@1.2.0", "leaf"]
+                        && message == "invalid published dependency declaration"),
+                "{selector}, malformed declaration: {invalid}"
+            );
+        }
+        // Even when the override stops removing a published optional,
+        // bundled dependencies remain part of the release's tarball.
+        if value == "-" {
+            for (field, bundle, restored) in [
+                ("bundledDependencies", json!(["leaf"]), false),
+                ("bundleDependencies", json!(["leaf"]), false),
+                ("bundledDependencies", json!(true), false),
+                ("bundleDependencies", json!(true), false),
+                ("bundledDependencies", json!(["unrelated"]), true),
+                ("bundledDependencies", json!(false), true),
+            ] {
+                let mut registry = RegistryMetadata::default();
+                registry.insert(
+                    &RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()},
+                    json!({"name":"consumer","version":"1.2.0","optionalDependencies":{"leaf":declaration},field:bundle,"dist":{"integrity":integrity,"tarball":"https://example.org/consumer.tgz"}}),
+                    "https://example.org/",false
+                ).unwrap();
+                let output = merge(
+                    &original,
+                    &original,
+                    &original,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [&baseline_cfg; 3],
+                        configuration: &final_cfg,
+                        patches: &BTreeMap::new(),
+                        registry: Some(&registry),
+                    }),
+                )
+                .unwrap();
+                assert_eq!(
+                    output.project().unwrap()["snapshots"]["consumer@1.2.0"]["optionalDependencies"]["leaf"].as_str(),
+                    restored.then_some(expected),
+                    "{selector} {field}:{bundle}"
+                );
+            }
+        }
         for (third, third_cfg, registry) in [
             (&original, &baseline_cfg, Some(&metadata)),
             (&target, &final_cfg, None),

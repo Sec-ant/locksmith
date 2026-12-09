@@ -175,14 +175,20 @@ impl Projector<'_> {
             let old_edge = dependency(previous, name);
             let installed_edge = dependency(installed, name);
             let coverage = override_coverage(self.overrides.relevant(name, parent_name, version));
-            // A pin records the selected release. Even when both locks share it,
-            // a changed ranged override matches the parent's declared specifier.
+            // A pin records the selected release, not the authored selector.
+            // Equal installed edges witness no change for noncompeting rules
+            // if that parent has no publication; unrelated cached manifests
+            // must not force a lookup. Check actual publication evidence and
+            // competing outcomes even when the two pins agree.
             let published = if declaration.is_none()
                 && coverage != OverrideCoverage::Fixed
                 && old_edge.is_some()
                 && (coverage == OverrideCoverage::Competing
                     || (overridden.contains(name)
-                        && registry.is_some_and(|r| !r.unavailable_manifests.contains(pkg))))
+                        && (has_publication
+                            || (old_edge != installed_edge
+                                && registry
+                                    .is_some_and(|r| !r.unavailable_manifests.contains(pkg))))))
             {
                 let group = installed_edge.or(old_edge).unwrap().0;
                 resolve::published::declaration(

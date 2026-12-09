@@ -53,15 +53,18 @@ impl PublishedDeclarations {
     }
 }
 
+fn bundles(raw: &Value, name: &str) -> bool {
+    raw.get("bundledDependencies")
+        .or_else(|| raw.get("bundleDependencies"))
+        .is_some_and(|v| v == true || v.as_array().is_some_and(|a| a.iter().any(|v| v == name)))
+}
+
 fn published_declarations(
     raw: &Value,
     key: &str,
     rules: &manifest::Overrides<'_>,
     config: &WorkspaceConfig,
 ) -> Result<PublishedDeclarations, LockfileError> {
-    let bundle = raw
-        .get("bundledDependencies")
-        .or_else(|| raw.get("bundleDependencies"));
     // pnpm 9.15.1 removed a package's own name from its peer requirements.
     let exclude_self = config
         .pnpm_version
@@ -127,9 +130,7 @@ fn published_declarations(
                 effective_optional.insert(name.as_str());
             }
             if (group == "dependencies" && raw["optionalDependencies"].get(name).is_some())
-                || bundle.is_some_and(|v| {
-                    v == true || v.as_array().is_some_and(|a| a.iter().any(|v| v == name))
-                })
+                || bundles(raw, name)
             {
                 continue;
             }
@@ -277,6 +278,43 @@ pub(crate) fn declaration(
     } else {
         vec!["snapshots", key, name]
     };
+    let raw = published_manifest(registry, config, package, key, &path, reason)?;
+    dependency_declaration(&raw, group, name, &path)
+}
+
+/// An omitted optional dependency can become a snapshot edge only when the
+/// release does not bundle it. A bundled declaration belongs to the tarball.
+pub(super) fn original_optional_edge(
+    sources: &super::GraphSources<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+    reason: &str,
+) -> Result<Option<String>, LockfileError> {
+    let key = pin::package_key(key);
+    let path = ["snapshots", key, name];
+    let raw = published_manifest(
+        sources.registry,
+        sources.configuration,
+        package,
+        key,
+        &path,
+        reason,
+    )?;
+    if bundles(&raw, name) {
+        return Ok(None);
+    }
+    dependency_declaration(&raw, "optionalDependencies", name, &path)
+}
+
+fn published_manifest<'a>(
+    registry: Option<&'a RegistryMetadata>,
+    config: &WorkspaceConfig,
+    package: &Value,
+    key: &str,
+    path: &[&str],
+    reason: &str,
+) -> Result<Cow<'a, Value>, LockfileError> {
     let lookup = if !config.resolution.has_pnpmfile() || registry.is_some_and(|r| r.hook_processed)
     {
         RegistryRequest::manifest(key)
@@ -286,10 +324,10 @@ pub(crate) fn declaration(
     let publication = lookup
         .as_ref()
         .and_then(|_| registry?.releases.get(key))
-        .ok_or_else(|| request(missing(&path, reason), lookup))?;
+        .ok_or_else(|| request(missing(path, reason), lookup))?;
     if package["resolution"].get("integrity") != publication.resolution.get("integrity") {
         return Err(missing(
-            &path,
+            path,
             "published distribution integrity differs from the locked release",
         ));
     }
@@ -298,12 +336,21 @@ pub(crate) fn declaration(
     } else {
         config.extend_manifest(&publication.manifest)?
     };
+    Ok(raw)
+}
+
+fn dependency_declaration(
+    raw: &Value,
+    group: &str,
+    name: &str,
+    path: &[&str],
+) -> Result<Option<String>, LockfileError> {
     raw[group]
         .get(name)
         .map(|v| {
             v.as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| missing(&path, "invalid published dependency declaration"))
+                .ok_or_else(|| missing(path, "invalid published dependency declaration"))
         })
         .transpose()
 }

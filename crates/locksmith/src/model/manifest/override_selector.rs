@@ -24,14 +24,9 @@ pub(super) struct OverrideRange<'a> {
 
 impl PartialEq for OverrideRange<'_> {
     fn eq(&self, other: &Self) -> bool {
-        // Exact releases have the same meaning in both grammars when used as
-        // selectors. Retain the runner distinction for noncanonical ranges.
-        self.text == other.text
-            && (self.npm_grammar == other.npm_grammar
-                || self
-                    .text
-                    .parse::<node_semver::Version>()
-                    .is_ok_and(|v| v.to_string() == self.text))
+        // Even exact selectors can intersect a runner-specific declaration
+        // differently, so the source declaration grammar is part of identity.
+        self.text == other.text && self.npm_grammar == other.npm_grammar
     }
 }
 
@@ -65,7 +60,7 @@ impl<'a> OverrideRange<'a> {
                 .ok()
                 .filter(|v| v.pre_release.is_empty())
         }) {
-            return range.range.satisfies(version);
+            return range.satisfies(version);
         }
         parsed
             .npm
@@ -97,7 +92,7 @@ impl<'a> OverrideRange<'a> {
             self.npm
                 .as_ref()
                 .zip(js_semver::Version::parse(version).ok())
-                .is_some_and(|(range, version)| range.range.satisfies(&version))
+                .is_some_and(|(range, version)| range.satisfies(&version))
         } else {
             pin::matches_version(self.text, Some(version))
         }
@@ -213,7 +208,7 @@ fn comparator_intersects(first: Option<&Comparator>, second: Option<&Comparator>
 type ComparatorSets = Vec<Vec<Option<Comparator>>>;
 
 struct NpmRange {
-    range: js_semver::Range,
+    ranges: Vec<js_semver::Range>,
     // Normalization is needed only for intersections of two actual ranges;
     // common exact-release checks stay on js-semver's fast membership path.
     sets: OnceCell<ComparatorSets>,
@@ -221,17 +216,50 @@ struct NpmRange {
 
 impl NpmRange {
     fn parse(text: &str) -> Option<Self> {
+        // npm permits long unions; js-semver bounds the total input length.
+        // Parse each alternative independently and reject malformed alternatives
+        // even when another one is unrestricted.
+        let ranges = match text.parse() {
+            Ok(range) => vec![range],
+            Err(_) if text.contains("||") => {
+                let mut alternatives = text
+                    .split("||")
+                    .map(str::parse)
+                    .collect::<Result<Vec<js_semver::Range>, _>>()
+                    .ok()?;
+                // npm's Range constructor collapses a union containing ANY
+                // to that one comparator set, even for prerelease membership.
+                if let Some(index) = alternatives
+                    .iter()
+                    .position(|range| range.to_string() == "*")
+                {
+                    alternatives = vec![alternatives.swap_remove(index)];
+                }
+                alternatives
+            }
+            Err(_) => return None,
+        };
         Some(Self {
-            range: text.parse().ok()?,
+            ranges,
             sets: OnceCell::new(),
         })
     }
 
+    fn satisfies(&self, version: &js_semver::Version) -> bool {
+        self.ranges.iter().any(|range| range.satisfies(version))
+    }
+
     fn sets(&self) -> &ComparatorSets {
         self.sets.get_or_init(|| {
-            self.range
-                .to_string()
-                .split("||")
+            let normalized: Vec<_> = self.ranges.iter().map(ToString::to_string).collect();
+            let alternatives: Vec<_> = normalized
+                .iter()
+                .flat_map(|range| range.split("||"))
+                .collect();
+            let nonempty = alternatives.iter().any(|set| *set != "<0.0.0-0");
+            alternatives
+                .into_iter()
+                .filter(|set| !nonempty || *set != "<0.0.0-0")
                 .filter_map(|set| {
                     set.split_whitespace()
                         .map(|token| {
@@ -293,6 +321,66 @@ impl<'a> OverrideParent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npm_long_union_retains_all_alternatives_and_wildcard_semantics() {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"10.34.9".parse().unwrap())
+                .unwrap();
+        // Each alternative is legal independently. The complete expression
+        // grows beyond js-semver's aggregate 256-byte limit.
+        let union = (1..70)
+            .map(|n| format!("{n}.2.3"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        assert!(union.len() > 256);
+        assert!(union.parse::<js_semver::Range>().is_err());
+        let selector = OverrideRange::new(&union, &config);
+        for release in ["1.2.3", "35.2.3", "69.2.3"] {
+            assert!(selector.matches_release(release));
+            assert!(selector.intersects(release, &DeclarationRange::default()));
+            assert!(
+                OverrideRange::new(release, &config)
+                    .intersects(&union, &DeclarationRange::default())
+            );
+        }
+        for release in ["0.2.3", "35.2.4", "70.2.3", "35.2.3-beta"] {
+            assert!(!selector.matches_release(release));
+            assert!(!selector.intersects(release, &DeclarationRange::default()));
+        }
+        assert!(selector.intersects(">=69.0.0 <70.0.0", &DeclarationRange::default()));
+        assert!(!selector.intersects(">=70.0.0 <71.0.0", &DeclarationRange::default()));
+        let wildcard = format!("{union} || * || 1.2.3-beta");
+        let wildcard = OverrideRange::new(&wildcard, &config);
+        assert!(wildcard.matches_release("100.2.3"));
+        assert!(!wildcard.matches_release("1.2.3-beta"));
+        let invalid = format!("{union} || invalid");
+        assert!(!OverrideRange::new(&invalid, &config).matches_release("1.2.3"));
+        let invalid = format!("{union} || * || invalid");
+        assert!(!OverrideRange::new(&invalid, &config).matches_release("1.2.3"));
+        // Empty/null alternatives are discarded unless every alternative
+        // is null. They must not admit a stable release on their own.
+        let with_null = format!("{union} || <0.0.0-0");
+        assert!(
+            !OverrideRange::new(&with_null, &config)
+                .intersects("0.0.0", &DeclarationRange::default())
+        );
+    }
+
+    #[test]
+    fn exact_selector_identity_preserves_declaration_grammar() {
+        let config = |runner: &str| {
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &runner.parse().unwrap())
+                .unwrap()
+        };
+        let legacy = config("10.34.9");
+        let native = config("12.21.0");
+        let a = OverrideRange::new("1.2.0", &legacy);
+        let b = OverrideRange::new("1.2.0", &native);
+        assert!(a != b);
+        assert!(a.intersects("> =1.0.0", &DeclarationRange::default()));
+        assert!(!b.intersects("> =1.0.0", &DeclarationRange::default()));
+    }
 
     #[test]
     fn npm_intersection_agrees_with_runner_semantics() {

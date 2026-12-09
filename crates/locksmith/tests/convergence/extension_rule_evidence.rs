@@ -595,3 +595,73 @@ fn an_unchanged_fixed_alias_override_witnesses_its_locked_tag() {
         );
     }
 }
+
+#[test]
+fn equal_conditional_override_pins_are_independent_of_unrelated_registry_evidence() {
+    // The authored range ^1 matches neither rule. Both installed graphs
+    // witness the same pin, regardless of unrelated registry publications.
+    let before = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra@^2":"2.0.0"})),
+        false,
+    );
+    let after = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra@^2":"2.1.0"})),
+        false,
+    );
+    let mut partial = RegistryMetadata::default();
+    partial.insert(
+        &RegistryRequest::Manifest {name:"unrelated".into(),version:"1.0.0".into()},
+        json!({"name":"unrelated","version":"1.0.0","dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/unrelated.tgz"}}),
+        "https://example.org/", false,
+    ).unwrap();
+    let mut unavailable = partial.clone();
+    unavailable.skip_manifest("host", "1.0.0");
+    let matching = host_declaration(json!({"extra":"^1"}));
+    for registry in [None, Some(&partial), Some(&unavailable), Some(&matching)] {
+        EdgeOutcome::Installed.check(
+            "equal noncompeting pins",
+            converge_edge(&before, &after, registry),
+            &after.1,
+        );
+    }
+    // Actual evidence must still be checked; equal pins alone cannot replace
+    // the known declaration when the rule requires a different release.
+    let contradictory = host_declaration(json!({"extra":"^2"}));
+    EdgeOutcome::Reject.check(
+        "contradictory publication",
+        converge_edge(&before, &after, Some(&contradictory)),
+        &after.1,
+    );
+    // The installed pin changed, so missing publication remains a request
+    // rather than silently retaining or accepting it.
+    let changed = configured_edge(
+        "dependencies",
+        None,
+        "1.1.0",
+        Some(json!({"host>extra@^2":"2.1.0"})),
+        false,
+    );
+    EdgeOutcome::Request(host_manifest()).check(
+        "changed conditional pin",
+        converge_edge(&before, &changed, Some(&partial)),
+        &changed.1,
+    );
+    let competing = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra":"1.0.0","host>extra@^2":"2.1.0"})),
+        false,
+    );
+    EdgeOutcome::Request(host_manifest()).check(
+        "competing rules",
+        converge_edge(&before, &competing, Some(&partial)),
+        &competing.1,
+    );
+}

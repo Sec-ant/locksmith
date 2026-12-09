@@ -51,6 +51,26 @@ pub(super) fn observable_names(
     root: &str,
     changed: &BTreeSet<String>,
 ) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
+    observable_names_for(doc, root, changed, false)
+}
+
+/// Names whose concrete provider provenance can be observed by a direct peer
+/// consumer below the selected snapshot. Do not stop at ordinary providers:
+/// paired witness fallback and sibling peer edges can reach a different scope.
+pub(super) fn peer_observability(
+    doc: &Value,
+    root: &str,
+    names: &BTreeSet<String>,
+) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
+    observable_names_for(doc, root, names, true)
+}
+
+fn observable_names_for(
+    doc: &Value,
+    root: &str,
+    changed: &BTreeSet<String>,
+    provenance: bool,
+) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
     #[derive(Default)]
     struct Node {
         parents: Vec<usize>,
@@ -66,16 +86,27 @@ pub(super) fn observable_names(
     while let Some((key, id)) = pending.pop() {
         let package = &doc["packages"][pin::package_key(&key)];
         let body = snapshots.get(&key)?;
-        for name in binding_names(doc, &key) {
-            if changed.contains(&name) {
-                requests.push((id, name));
+        if provenance {
+            for (name, _) in graph::section(package, "peerDependencies")
+                .into_iter()
+                .flatten()
+            {
+                if changed.contains(name) {
+                    requests.push((id, name.clone()));
+                }
             }
+        } else {
+            for name in binding_names(doc, &key) {
+                if changed.contains(&name) {
+                    requests.push((id, name));
+                }
+            }
+            nodes[id].local.extend(
+                local_names(body, package)
+                    .filter(|name| changed.contains(*name))
+                    .map(str::to_owned),
+            );
         }
-        nodes[id].local.extend(
-            local_names(body, package)
-                .filter(|name| changed.contains(*name))
-                .map(str::to_owned),
-        );
         for group in ["dependencies", "optionalDependencies"] {
             for (name, edge) in graph::section(body, group).into_iter().flatten() {
                 let reference = edge.as_str()?;
