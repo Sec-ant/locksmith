@@ -582,6 +582,7 @@ type NativeWitness = (usize, String);
 struct NativeClosureCache {
     checked: HashMap<NativeWitness, HashSet<String>>,
     by_body: HashMap<String, HashSet<NativeWitness>>,
+    memberships: usize,
 }
 
 impl NativeClosureCache {
@@ -589,7 +590,16 @@ impl NativeClosureCache {
         self.checked.contains_key(witness)
     }
 
-    fn record(&mut self, witness: NativeWitness, bodies: HashSet<String>) {
+    fn record(&mut self, witness: NativeWitness, bodies: HashSet<String>, snapshot_count: usize) {
+        // Keep the sum of footprints linear in the staged graph, even when
+        // distinct providers share most of their descendants. Each footprint
+        // contains only retained snapshot keys, so one always fits. Evict
+        // old checks as a batch rather than making cache hits mutate an LRU.
+        let budget = snapshot_count.saturating_mul(2);
+        if self.memberships.saturating_add(bodies.len()) > budget {
+            *self = Self::default();
+        }
+        self.memberships += bodies.len();
         for body in &bodies {
             self.by_body
                 .entry(body.clone())
@@ -602,7 +612,9 @@ impl NativeClosureCache {
     fn invalidate_body(&mut self, body: &str) {
         if let Some(witnesses) = self.by_body.remove(body) {
             for witness in witnesses {
-                for key in self.checked.remove(&witness).expect("indexed witness") {
+                let bodies = self.checked.remove(&witness).expect("indexed witness");
+                self.memberships -= bodies.len();
+                for key in bodies {
                     if let Some(entries) = self.by_body.get_mut(&key) {
                         entries.remove(&witness);
                         if entries.is_empty() {
@@ -657,7 +669,13 @@ fn provider_closure(
             witnessed_closure(output, inputs, side, provider, can_adopt)?;
         if snapshots.is_empty() {
             if packages.is_empty() && native.is_some() {
-                cache.record(witness, bodies);
+                cache.record(
+                    witness,
+                    bodies,
+                    graph::section(output, "snapshots")
+                        .expect("retained closure")
+                        .len(),
+                );
             }
             return Some((snapshots, packages));
         }
@@ -1470,6 +1488,61 @@ mod tests {
             .remove("leaf@1.0.0");
         assert!(check(&staged, &mut cache));
         assert!(!cache.contains(&witness));
+    }
+
+    #[test]
+    fn overlapping_native_closure_cache_has_a_linear_membership_budget() {
+        let mut donor = json!({"packages": {}, "snapshots": {}});
+        for index in 0..4 {
+            let key = format!("shared-{index}@1.0.0");
+            donor["packages"][&key] = json!({});
+            donor["snapshots"][&key] = if index == 0 {
+                json!({})
+            } else {
+                json!({"dependencies":{(format!("shared-{}", index - 1)):"1.0.0"}})
+            };
+            let key = format!("provider-{index}@1.0.0");
+            donor["packages"][&key] = json!({});
+            donor["snapshots"][&key] = json!({"dependencies":{"shared-3":"1.0.0"}});
+        }
+        let mut cache = NativeClosureCache::default();
+        for index in 0..4 {
+            let name = format!("provider-{index}");
+            let provider = format!("{name}@1.0.0");
+            assert!(
+                provider_closure(
+                    &donor,
+                    [&donor, &donor],
+                    ClosureChoice {
+                        name: &name,
+                        reference: "1.0.0",
+                        provider: &provider,
+                        native: Some(0),
+                        edited: None
+                    },
+                    &mut None,
+                    &mut cache,
+                    &|_, _, _| true
+                )
+                .is_some()
+            );
+            assert!(cache.memberships <= 2 * 8);
+            assert_eq!(
+                cache.memberships,
+                cache.checked.values().map(HashSet::len).sum::<usize>()
+            );
+            assert_eq!(
+                cache.memberships,
+                cache.by_body.values().map(HashSet::len).sum::<usize>()
+            );
+        }
+        // Three five-body witnesses fit; the fourth evicts old footprints.
+        assert_eq!(cache.memberships, 5);
+        assert!(cache.contains(&(0, "provider-3@1.0.0".to_owned())));
+        assert!(!cache.contains(&(0, "provider-0@1.0.0".to_owned())));
+        cache.invalidate_body("shared-0@1.0.0");
+        assert_eq!(cache.memberships, 0);
+        assert!(cache.checked.is_empty() && cache.by_body.is_empty());
     }
 
     #[test]
