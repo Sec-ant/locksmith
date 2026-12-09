@@ -191,6 +191,15 @@ impl ScopedGraph {
     }
 }
 
+/// v9 importer edges are mappings, while snapshot edges are scalar references.
+pub fn edge_reference(edge: &Value, importer: bool) -> Option<&str> {
+    if importer {
+        edge.get("version")?.as_str()
+    } else {
+        edge.as_str()
+    }
+}
+
 /// A path through the v9 fixtures carries both the snapshot edge group and
 /// its complete reference, including peer suffixes. No production graph
 /// traversal or suffix parser is needed to compare known installed witnesses.
@@ -208,10 +217,8 @@ pub fn trace_path<'a>(
         let edge = edges.next();
         assert!(edges.next().is_none(), "ambiguous edge: {id} -> {path:?}");
         let observed = edge.map(|(group, edge)| {
-            let reference = edge
-                .as_str()
-                .or_else(|| edge["version"].as_str())
-                .expect("expected a concrete snapshot reference");
+            let reference = edge_reference(edge, i == 0)
+                .unwrap_or_else(|| panic!("invalid v9 edge shape at {id} -> {path:?}[{i}]"));
             (group, reference)
         });
         trace.push(observed);
@@ -250,6 +257,16 @@ pub fn assert_observations(doc: &Value, observations: Vec<(String, Vec<String>, 
             "{id} -> {path:?}"
         );
     }
+}
+
+#[test]
+fn v9_references_require_the_documented_edge_shape() {
+    let importer = json!({"specifier":"^1","version":"1.0.0"});
+    let snapshot = json!("1.0.0");
+    assert_eq!(edge_reference(&importer, true), Some("1.0.0"));
+    assert_eq!(edge_reference(&snapshot, false), Some("1.0.0"));
+    assert_eq!(edge_reference(&importer, false), None);
+    assert_eq!(edge_reference(&snapshot, true), None);
 }
 
 #[test]

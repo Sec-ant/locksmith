@@ -19,19 +19,29 @@ fn an_override_rebinds_nested_peer_instances_without_exposing_their_private_peer
             ] {
                 let output = super::nested_peer_contract::project(roles, old, new).unwrap();
                 let doc = output.project().unwrap();
-                let roots = &doc["importers"]["app"]["dependencies"];
-                assert_eq!(roots["consumer"]["version"], expected_consumer);
-                let body = &doc["snapshots"][format!("consumer@{expected_consumer}")];
-                assert_eq!(roots["adapter"]["version"], expected_adapter);
-                assert_eq!(body["dependencies"]["adapter"], expected_adapter);
                 assert_eq!(
-                    body.get("transitivePeerDependencies"),
-                    (roles == [false, true]).then(|| json!(["host"])).as_ref()
+                    doc["importers"],
+                    json!({
+                        ".":{"dependencies":{"host":{"specifier":new,"version":new}}},
+                        "app":{"dependencies":{
+                            "consumer":{"specifier":"1.0.0","version":expected_consumer},
+                            "adapter":{"specifier":"1.0.0","version":expected_adapter}
+                        }}
+                    })
+                );
+                let mut expected_body = json!({"dependencies":{"adapter":expected_adapter}});
+                if roles == [false, true] {
+                    expected_body["transitivePeerDependencies"] = json!(["host"]);
+                }
+                assert_eq!(
+                    doc["snapshots"][format!("consumer@{expected_consumer}")],
+                    expected_body
                 );
                 assert_eq!(
-                    doc["snapshots"][format!("adapter@{expected_adapter}")]["dependencies"]["host"],
-                    new
+                    doc["snapshots"][format!("adapter@{expected_adapter}")],
+                    json!({"dependencies":{"host":new}})
                 );
+                assert_eq!(doc["snapshots"][format!("host@{new}")], json!({}));
             }
         }
     }

@@ -946,30 +946,63 @@ fn restored_optional_dependency_transitions_between_ordinary_and_peer_roles() {
 #[test]
 #[ignore = "requires PNPM_BIN and local HTTP registry"]
 fn unresolved_optional_takes_native_precedence_over_promoted_alias() {
-    native_optional_and_promoted_peer_roles("1.0.900719925474100");
+    native_optional_and_promoted_peer_roles(Some("1.0.900719925474100"), false, false);
 }
 
 #[test]
 #[ignore = "requires PNPM_BIN and local HTTP registry"]
 fn exposed_peer_alias_is_an_ordinary_dependency_after_runner_change() {
-    native_optional_and_promoted_peer_roles("1.2.0");
+    native_optional_and_promoted_peer_roles(Some("1.2.0"), false, false);
 }
 
-fn native_optional_and_promoted_peer_roles(selector: &str) {
+#[test]
+#[ignore = "requires PNPM_BIN and local HTTP registry"]
+fn excluded_optional_alias_still_has_a_runner_specific_peer_role() {
+    native_optional_and_promoted_peer_roles(Some("1.2.0"), true, false);
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and local HTTP registry"]
+fn peer_only_promoted_alias_records_native_fallback_metadata() {
+    native_optional_and_promoted_peer_roles(None, false, false);
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and local HTTP registry"]
+fn peer_only_same_name_alias_uses_native_runner_role() {
+    native_optional_and_promoted_peer_roles(None, false, true);
+}
+
+fn native_optional_and_promoted_peer_roles(
+    selector: Option<&str>,
+    ignored: bool,
+    self_alias: bool,
+) {
     use super::generated_installs::{native_install, with_registry};
     use locksmith::{
         MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
     };
     use std::collections::BTreeMap;
     // pnpm 9 and 10 represent non-range peer overrides differently.
-    // The reviewed transition is between the pinned 11 and 12 runners.
-    if super::pnpm_version().major() < 11 {
+    // This witness models the two pinned runner policies. Earlier 11.x/12.x
+    // releases have distinct fallback-metadata and promotion policies.
+    if !["11.28.12", "12.21.0"]
+        .iter()
+        .any(|runner| super::pnpm_version() == &runner.parse::<node_semver::Version>().unwrap())
+    {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let consumer = json!({"name":"consumer","version":"1.0.0",
-        "optionalDependencies":{"leaf":selector},
+    let alias_reference = if self_alias {
+        "1.2.0"
+    } else {
+        "replacement@0.5.0"
+    };
+    let mut consumer = json!({"name":"consumer","version":"1.0.0",
         "peerDependencies":{"leaf":"^0.5"}});
+    if let Some(selector) = selector {
+        consumer["optionalDependencies"] = json!({"leaf":selector});
+    }
     let holder = json!({"name":"holder","version":"1.0.0","dependencies":{"leaf":"1.2.0"}});
     let leaf = json!({"name":"leaf","version":"1.2.0"});
     let replacement = json!({"name":"replacement","version":"0.5.0"});
@@ -979,9 +1012,18 @@ fn native_optional_and_promoted_peer_roles(selector: &str) {
         |registry| {
             let dir = root.path().join("project");
             fs::create_dir(&dir).unwrap();
-            let settings = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,"overrides":{
+            let mut settings = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,"ignoredOptionalDependencies":if ignored {vec!["leaf"]} else {vec![]},"overrides":{
                 "consumer>leaf@> =1.0.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"
             }});
+            if self_alias {
+                settings["overrides"]["consumer>leaf@^0.5"] = json!("npm:leaf@1.2.0");
+            }
+            if selector.is_none() {
+                settings["overrides"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("consumer>leaf@> =1.0.0");
+            }
             let manifest = json!({"name":"fixture","private":true,
             "dependencies":{"consumer":"1.0.0","holder":"1.0.0","replacement":"0.5.0"},
             "pnpm":settings});
@@ -994,32 +1036,45 @@ fn native_optional_and_promoted_peer_roles(selector: &str) {
             let native = native_install(&dir, &root.path().join("store"), registry, false);
             let doc = native.project().unwrap();
             let modern = super::pnpm_version().major() >= 12;
-            let resolvable = selector == "1.2.0";
+            let resolvable = selector == Some("1.2.0");
+            let peer_only = selector.is_none();
             assert_eq!(
                 doc["snapshots"]["consumer@1.0.0"]["dependencies"]["leaf"].as_str(),
-                (!modern).then_some("replacement@0.5.0")
+                (!modern).then_some(alias_reference)
             );
             assert_eq!(
                 doc["snapshots"]["consumer@1.0.0"]["optionalDependencies"]["leaf"].as_str(),
-                (modern && resolvable).then_some("1.2.0")
+                (modern && resolvable && !ignored).then_some("1.2.0")
             );
             assert_eq!(
                 doc["packages"]["consumer@1.0.0"]["peerDependencies"]["leaf"].as_str(),
-                (!modern).then_some("^0.5")
+                (!modern || ignored || peer_only).then_some("^0.5")
             );
             let mut before_doc = doc.clone();
-            let before_runner = if modern {
-                before_doc["packages"]["consumer@1.0.0"]["peerDependencies"] =
-                    json!({"leaf":"^0.5"});
-                before_doc["snapshots"]["consumer@1.0.0"] =
-                    json!({"dependencies":{"leaf":"replacement@0.5.0"}});
-                "11.28.12"
-            } else {
+            let before_runner = if peer_only {
+                // The pre-11.28.7 npm runner promoted ordinary peer aliases
+                // without retaining their declaration in package metadata.
                 before_doc["packages"]["consumer@1.0.0"]
                     .as_object_mut()
                     .unwrap()
                     .remove("peerDependencies");
-                before_doc["snapshots"]["consumer@1.0.0"] = if resolvable {
+                before_doc["snapshots"]["consumer@1.0.0"] =
+                    json!({"dependencies":{"leaf":alias_reference}});
+                "11.28.6"
+            } else if modern {
+                before_doc["packages"]["consumer@1.0.0"]["peerDependencies"] =
+                    json!({"leaf":"^0.5"});
+                before_doc["snapshots"]["consumer@1.0.0"] =
+                    json!({"dependencies":{"leaf":alias_reference}});
+                "11.28.12"
+            } else {
+                if !ignored {
+                    before_doc["packages"]["consumer@1.0.0"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("peerDependencies");
+                }
+                before_doc["snapshots"]["consumer@1.0.0"] = if resolvable && !ignored {
                     json!({"optionalDependencies":{"leaf":"1.2.0"}})
                 } else {
                     json!({})

@@ -91,7 +91,9 @@ fn published_declarations(
                 && !manifest::valid_peer_range(&spec);
             // pnpm drops a same-name ordinary edge when ignoring an optional
             // dependency. The peer's original range then applies again.
-            let restore_peer = promoted && removed_optional.contains(name.as_str());
+            let restore_peer = promoted
+                && (removed_optional.contains(name.as_str())
+                    || !manifest::promotes_nonrange_peers(config));
             if restore_peer {
                 spec = Cow::Borrowed(value);
             }
@@ -343,35 +345,72 @@ pub(super) fn exposed_peer(
     Ok(published_declarations(&raw, key, &sources.final_rules, sources.configuration)?.role(name))
 }
 
-/// A runner can change a same-name optional/peer declaration's effective
-/// role without retaining peer metadata in the source lock. Compare the
-/// source and final publication projections, not merely the optional
-/// selector or the recorded edge's group.
-pub(super) fn runner_optional_transition(
-    sources: &super::GraphSources<'_>,
-    side: usize,
-    package: &Value,
-    key: &str,
-    name: &str,
-) -> Result<Option<Option<ExposedDependency>>, LockfileError> {
-    let key = pin::package_key(key);
-    let path = ["snapshots", key, name];
-    let raw = published_manifest(
-        sources.registry,
-        sources.configuration,
-        package,
-        key,
-        &path,
-        "original optional dependency declaration is required after changing the override range grammar",
-    )?;
-    if dependency_declaration(&raw, "optionalDependencies", name, &path)?.is_none() {
-        return Ok(None);
+/// Compare publication roles under both rule/runner contexts once per
+/// affected release. Each locked edge must still select its own witness and
+/// resolve its pin in its own provider scope.
+pub(super) struct PublishedRoleTransitions {
+    before: PublishedDeclarations,
+    after: PublishedDeclarations,
+    optional: BTreeSet<String>,
+    peers: BTreeSet<String>,
+}
+
+impl PublishedRoleTransitions {
+    pub(super) fn load(
+        sources: &super::GraphSources<'_>,
+        side: usize,
+        package: &Value,
+        key: &str,
+        name: &str,
+    ) -> Result<Self, LockfileError> {
+        let key = pin::package_key(key);
+        let path = ["snapshots", key, name];
+        let raw = published_manifest(
+            sources.registry,
+            sources.configuration,
+            package,
+            key,
+            &path,
+            "original dependency declaration is required after changing the override runner policy",
+        )?;
+        // Preserve the precise edge diagnostic for malformed input before
+        // computing release-wide projections.
+        for group in ["optionalDependencies", "peerDependencies"] {
+            dependency_declaration(&raw, group, name, &path)?;
+        }
+        let source = &sources.inputs[side].rules;
+        let before = published_declarations(&raw, key, source, source.configuration())?;
+        let after = published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
+        let declared_names = |group| {
+            graph::section(&raw, group)
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        Ok(Self {
+            before,
+            after,
+            optional: declared_names("optionalDependencies"),
+            peers: declared_names("peerDependencies"),
+        })
     }
-    let source = &sources.inputs[side].rules;
-    let before = published_declarations(&raw, key, source, source.configuration())?.role(name);
-    let after =
-        published_declarations(&raw, key, &sources.final_rules, sources.configuration)?.role(name);
-    Ok((before != after).then_some(after))
+
+    pub(super) fn transition(&self, name: &str) -> Option<Option<ExposedDependency>> {
+        if !self.optional.contains(name) && !self.peers.contains(name) {
+            return None;
+        }
+        let before = self.before.role(name);
+        let after = self.after.role(name);
+        // Even if the promoted peer's effective role is unchanged, ordinary
+        // edge repair must use the projected selector, not look for a
+        // nonexistent authored dependency declaration.
+        let ordinary_peer_role = self.peers.contains(name)
+            && !self.optional.contains(name)
+            && matches!(after, Some(ExposedDependency::Ordinary { .. }));
+        let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
+        (before != after || ordinary_peer_role || external_peer_role).then_some(after)
+    }
 }
 
 /// Metadata can record a local peer fallback even though the ordinary edge
@@ -906,6 +945,53 @@ fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDecla
 #[cfg(test)]
 mod declaration_contracts {
     use super::*;
+
+    #[test]
+    fn role_proof_preserves_unchanged_promoted_peers_without_creating_optional_edges() {
+        let key = "consumer@1.0.0";
+        let raw = json!({"name":"consumer","version":"1.0.0",
+            "dependencies":{"ordinary":"1.0.0"},
+            "optionalDependencies":{"both":"1.2.0","optional":"1.2.0"},
+            "peerDependencies":{"both":"^0.5","peer-only":"^0.5"}});
+        let doc = json!({"overrides":{
+            "consumer>both@^0.5":"npm:replacement@0.5.0",
+            "consumer>peer-only@^0.5":"npm:replacement@0.5.0"
+        }});
+        let project = |runner: &str| {
+            let configuration =
+                WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
+            let rules = manifest::Overrides::new(&doc, &configuration);
+            published_declarations(&raw, key, &rules, &configuration).unwrap()
+        };
+        let transition = |before, after| PublishedRoleTransitions {
+            before: project(before),
+            after: project(after),
+            optional: BTreeSet::from(["both".into(), "optional".into()]),
+            peers: BTreeSet::from(["both".into(), "peer-only".into()]),
+        };
+        // A changed runner policy can leave a peer-only promoted edge exactly
+        // the same. Preserve the effective alias even though the original
+        // publication never authored it as an ordinary dependency.
+        let early = transition("11.28.12", "12.15.0");
+        assert!(early.before.role("peer-only") == early.after.role("peer-only"));
+        assert!(matches!(early.transition("peer-only"),
+            Some(Some(ExposedDependency::Ordinary {group:"dependencies",specifier,peer_metadata:Some((range,false))}))
+                if specifier=="npm:replacement@0.5.0" && range=="^0.5"));
+        assert!(matches!(early.transition("both"),
+            Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+                if specifier=="npm:replacement@0.5.0"));
+        assert!(early.transition("optional").is_none());
+        assert!(early.transition("ordinary").is_none());
+
+        let late = transition("11.28.12", "12.21.0");
+        assert!(matches!(late.transition("peer-only"),
+            Some(Some(ExposedDependency::Peer(range,false))) if range=="^0.5"));
+        // An unchanged optional fallback is not an instruction to synthesize
+        // a pin if an earlier installation omitted it for unrelated reasons.
+        assert!(late.before.role("both") == late.after.role("both"));
+        assert!(late.transition("both").is_none());
+        assert!(late.transition("optional").is_none());
+    }
 
     #[test]
     fn early_native_promotion_that_cannot_resolve_omits_the_optional_edge() {

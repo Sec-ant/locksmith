@@ -1,4 +1,4 @@
-use super::super::scopes::trace_path;
+use super::super::scopes::{edge_reference, trace_path};
 use super::*;
 
 // In these native locks the layer owns plugin and partner under its local
@@ -23,10 +23,7 @@ fn inner_layer(doc: &Value, workspace: usize, depth: usize) -> &Value {
     let mut parent = &doc["importers"][format!("apps/w{workspace}")]["dependencies"];
     for index in 0..depth {
         let layer = format!("layer-{index}");
-        let reference = parent[&layer]
-            .as_str()
-            .or_else(|| parent[&layer]["version"].as_str())
-            .unwrap();
+        let reference = edge_reference(&parent[&layer], index == 0).unwrap();
         parent = &doc["snapshots"][format!("{layer}@{reference}")]["dependencies"];
     }
     parent
@@ -72,6 +69,30 @@ fn assert_graph(doc: &Value, scopes: &[Scope], shadow: u8, leaf: u8) {
     }
 }
 
+fn assert_workspace_cycle_edges(doc: &Value, id: &str) {
+    // Full references distinguish same-release cycle members and retain
+    // runner-specific peer suffixes.
+    for (name, peer) in [("plugin", "partner"), ("partner", "plugin")] {
+        let root = trace_path(doc, id, &[peer.to_owned()]);
+        let local = trace_path(doc, id, &["layer-0".into(), name.into(), peer.into()]);
+        assert_eq!(
+            local[2], root[0],
+            "{id}: {name} back-edge must select {peer}"
+        );
+    }
+}
+
+fn assert_workspace_cycle_reentry(doc: &Value) {
+    let root = trace_path(doc, "apps/w0", &["plugin".into()]);
+    let cycle_path = ["layer-0", "plugin", "partner", "plugin"].map(str::to_owned);
+    let cycle = trace_path(doc, "apps/w0", &cycle_path);
+    assert_eq!(
+        cycle[3], root[0],
+        "cyclic re-entry selects the workspace plugin"
+    );
+    assert_ne!(cycle[1], root[0], "local plugin has a distinct instance");
+}
+
 #[test]
 fn each_workspace_keeps_its_witnessed_cyclic_provider_across_a_local_shadow() {
     let graph = topology(0);
@@ -101,8 +122,10 @@ fn each_workspace_keeps_its_witnessed_cyclic_provider_across_a_local_shadow() {
     let witness = install(&graph, &both, 2);
     assert_graph(old.project().unwrap(), &base, 0, 0);
     assert_graph(witness.project().unwrap(), &both, 0, 2);
+    assert_workspace_cycle_reentry(witness.project().unwrap());
     let plain = merge(&old, &ours, &theirs, None).unwrap();
     assert_graph(plain.project().unwrap(), &both, 0, 0);
+    assert_workspace_cycle_reentry(plain.project().unwrap());
     let manifests = graph.manifests(&both);
     let before = graph.manifests(&base);
     for target in [MergeTarget::Ours, MergeTarget::Theirs] {
@@ -116,6 +139,7 @@ fn each_workspace_keeps_its_witnessed_cyclic_provider_across_a_local_shadow() {
         };
         let out = merge(&old, &ours, &theirs, Some(&context)).unwrap();
         assert_graph(out.project().unwrap(), &both, 0, 0);
+        assert_workspace_cycle_reentry(out.project().unwrap());
     }
     let changes = ["apps/w0", "apps/w1"].map(|id| ManifestChange {
         importer: id,
@@ -129,6 +153,7 @@ fn each_workspace_keeps_its_witnessed_cyclic_provider_across_a_local_shadow() {
     };
     let out = converge(&old, &witness, &changes, options).unwrap();
     assert_graph(out.project().unwrap(), &both, 0, 0);
+    assert_workspace_cycle_reentry(out.project().unwrap());
 
     // Also change a visible binding of the layer itself. This forces the
     // joint projection of both siblings before their back edges can settle.
@@ -693,6 +718,7 @@ fn a_reinstalled_cyclic_peer_follows_the_retained_workspace_range_pin() {
             1,
             0,
         );
+        assert_workspace_cycle_edges(out.project().unwrap(), "apps/w0");
         assert_observations(
             out.project().unwrap(),
             vec![(
@@ -828,6 +854,13 @@ fn a_newly_named_root_uses_the_compatible_peer_pin_from_its_old_alias() {
         },
     )
     .unwrap();
+    let dependencies = &out.project().unwrap()["importers"]["apps/w0"];
+    for group in ["dependencies", "optionalDependencies", "devDependencies"] {
+        assert!(
+            dependencies[group].get("old-layer").is_none(),
+            "old alias survived in {group}"
+        );
+    }
     assert_graph(
         out.project().unwrap(),
         &[Scope {
@@ -837,6 +870,7 @@ fn a_newly_named_root_uses_the_compatible_peer_pin_from_its_old_alias() {
         1,
         0,
     );
+    assert_workspace_cycle_edges(out.project().unwrap(), "apps/w0");
     assert_observations(
         out.project().unwrap(),
         vec![(

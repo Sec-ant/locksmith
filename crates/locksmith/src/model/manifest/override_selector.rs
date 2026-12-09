@@ -441,19 +441,28 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     if !arm.contains('+') && !arm.chars().any(npm_whitespace) {
         return parse_atom(arm);
     }
-    let stripped = strip_build_metadata(arm);
-    if stripped.contains('+') {
-        return None;
-    }
-    let normalized = stripped
+    // npm collapses whitespace before removing build metadata. A detached
+    // build token can therefore leave extra separator whitespace behind.
+    let normalized = arm
         .split(npm_whitespace)
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let stripped = strip_build_metadata(&normalized);
+    if stripped.contains('+') {
+        return None;
+    }
     let mut atoms = Vec::new();
     // A hyphen range occupies the entire arm in npm grammar. Its endpoints
     // can have partial versions and its combined length can exceed 256.
-    if let Some((lower, upper)) = normalized.split_once(" - ") {
+    if let Some((lower, upper)) = stripped.split_once(" - ") {
+        // The npm hyphen separator consumes exactly one normalized space
+        // on each side. Leading whitespace belongs to the lower endpoint;
+        // at most one extra space can precede or follow the upper endpoint.
+        // In particular, an extra space before the separator is invalid.
+        let lower = lower.trim_start_matches(' ');
+        let upper = upper.strip_prefix(' ').unwrap_or(upper);
+        let upper = upper.strip_suffix(' ').unwrap_or(upper);
         for (op, endpoint) in [(">=", lower), ("<=", upper)] {
             // npm permits exactly one optional lowercase v prefix. The
             // endpoint itself is not a comparator (in particular, not "=v").
@@ -471,7 +480,7 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
         // trimming tilde and caret. Preserve that order for inputs such as
         // "^ = 1.2.3" and "~ > 1.2.3".
         let primitive = |token: &str| matches!(token, ">" | ">=" | "<" | "<=" | "=");
-        let mut tokens = normalized.split(' ').filter(|token| !token.is_empty());
+        let mut tokens = stripped.split(' ').filter(|token| !token.is_empty());
         let mut joined = Vec::new();
         while let Some(token) = tokens.next() {
             if primitive(token) || token.strip_prefix(['~', '^']).is_some_and(primitive) {
@@ -517,7 +526,10 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
 /// need the original summary predicate.
 struct IntersectionIndex<'a> {
     ordered: Vec<&'a IntersectionSet>,
-    prefix_upper: Vec<Option<&'a Comparator>>,
+    // Each node stores the index of the greatest upper endpoint within
+    // its subtree, or None for an empty subtree.
+    max_upper: Vec<Option<usize>>,
+    leaf_start: usize,
 }
 
 impl<'a> IntersectionIndex<'a> {
@@ -529,42 +541,79 @@ impl<'a> IntersectionIndex<'a> {
             set.lower_endpoint()
                 .map(|bound| (&bound.version, !bound.inclusive()))
         });
-        let mut prefix_upper: Vec<Option<&Comparator>> = Vec::with_capacity(ordered.len());
-        for set in &ordered {
-            let upper = set.upper_endpoint();
-            // Upper endpoints: absent means positive infinity, inclusive
-            // sorts after exclusive at the same version.
-            let previous = prefix_upper.last().copied().flatten();
-            let max = if prefix_upper.is_empty() {
-                upper
-            } else {
-                match (previous, upper) {
-                    (Some(a), Some(b)) => {
-                        if (&a.version, a.inclusive()) >= (&b.version, b.inclusive()) {
-                            Some(a)
-                        } else {
-                            Some(b)
+        let leaf_start = ordered.len().next_power_of_two();
+        let mut max_upper = vec![None; leaf_start * 2];
+        for i in 0..ordered.len() {
+            max_upper[leaf_start + i] = Some(i);
+        }
+        for node in (1..leaf_start).rev() {
+            max_upper[node] = match (max_upper[node * 2], max_upper[node * 2 + 1]) {
+                (Some(a), Some(b)) => Some(
+                    match (ordered[a].upper_endpoint(), ordered[b].upper_endpoint()) {
+                        // An absent upper endpoint is positive infinity.
+                        (None, _) => a,
+                        (_, None) => b,
+                        (Some(left), Some(right)) => {
+                            if (&left.version, left.inclusive())
+                                >= (&right.version, right.inclusive())
+                            {
+                                a
+                            } else {
+                                b
+                            }
                         }
-                    }
-                    _ => None,
-                }
+                    },
+                ),
+                (a, b) => a.or(b),
             };
-            prefix_upper.push(max);
         }
         Self {
             ordered,
-            prefix_upper,
+            max_upper,
+            leaf_start,
         }
     }
 
-    fn candidates(&self, declaration: &IntersectionSet) -> &[&IntersectionSet] {
+    fn any_candidate(
+        &self,
+        declaration: &IntersectionSet,
+        mut predicate: impl FnMut(&IntersectionSet) -> bool,
+    ) -> bool {
         let end = self.ordered.partition_point(|set| {
             Comparator::bounds_overlap(set.lower_endpoint(), declaration.upper_endpoint())
         });
-        let start = self.prefix_upper[..end].partition_point(|upper| {
-            !Comparator::bounds_overlap(declaration.lower_endpoint(), *upper)
-        });
-        &self.ordered[start..end]
+        self.query(
+            1,
+            0,
+            self.leaf_start,
+            end,
+            declaration.lower_endpoint(),
+            &mut predicate,
+        )
+    }
+
+    fn query(
+        &self,
+        node: usize,
+        start: usize,
+        width: usize,
+        end: usize,
+        lower: Option<&Comparator>,
+        predicate: &mut impl FnMut(&IntersectionSet) -> bool,
+    ) -> bool {
+        if start >= end
+            || self.max_upper[node].is_none_or(|i| {
+                !Comparator::bounds_overlap(lower, self.ordered[i].upper_endpoint())
+            })
+        {
+            return false;
+        }
+        if width == 1 {
+            return predicate(self.ordered[start]);
+        }
+        let half = width / 2;
+        self.query(node * 2, start, half, end, lower, predicate)
+            || self.query(node * 2 + 1, start + half, half, end, lower, predicate)
     }
 }
 
@@ -577,11 +626,9 @@ fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
             .any(|a| selector.iter().any(|b| a.intersects(b)));
     }
     let index = IntersectionIndex::new(selector);
-    declaration.iter().any(|a| {
-        index.candidates(a).iter().any(|b| {
-            Comparator::bounds_overlap(a.lower_endpoint(), b.upper_endpoint()) && a.intersects(b)
-        })
-    })
+    declaration
+        .iter()
+        .any(|a| index.any_candidate(a, |b| a.intersects(b)))
 }
 
 #[derive(PartialEq)]
@@ -688,6 +735,41 @@ mod tests {
     }
 
     #[test]
+    fn hyphen_range_retains_whitespace_left_by_build_metadata() {
+        // npm 7.8.5 first normalizes whitespace, then removes build tokens.
+        for invalid in [
+            "1.0.0 +build - 2.0.0",
+            "1.0.0+build +more - 2.0.0",
+            "1.0.0 - +build +more 2.0.0",
+            "1.0.0 - 2.0.0 +build +more",
+        ] {
+            assert!(NpmRange::parse(invalid).is_none(), "{invalid}");
+        }
+        for valid in [
+            "1.0.0  -  2.0.0",
+            "1.0.0+build - 2.0.0+other",
+            "+build 1.0.0 - 2.0.0",
+            "1.0.0 - +build 2.0.0",
+            "1.0.0 - 2.0.0 +build",
+        ] {
+            let range = NpmRange::parse(valid).unwrap();
+            for (version, expected) in [
+                ("0.9.0", false),
+                ("1.0.0", true),
+                ("1.5.0", true),
+                ("2.0.0", true),
+                ("2.0.1", false),
+            ] {
+                assert_eq!(
+                    range.satisfies(&js_semver::Version::parse(version).unwrap()),
+                    expected,
+                    "{valid}: {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn indexed_or_ranges_preserve_pairwise_intersection() {
         // Include open and closed touching bounds, exact releases with
         // additional comparators, prereleases and strict zero bounds.
@@ -732,12 +814,45 @@ mod tests {
                     expected,
                     "{left} vs {right}"
                 );
+                let index = IntersectionIndex::new(selector.sets());
+                for query in declaration.sets() {
+                    let mut count = 0;
+                    index.any_candidate(query, |_| {
+                        count += 1;
+                        false
+                    });
+                    assert_eq!(
+                        count,
+                        selector
+                            .sets()
+                            .iter()
+                            .filter(|set| {
+                                Comparator::bounds_overlap(
+                                    query.lower_endpoint(),
+                                    set.upper_endpoint(),
+                                ) && Comparator::bounds_overlap(
+                                    set.lower_endpoint(),
+                                    query.upper_endpoint(),
+                                )
+                            })
+                            .count(),
+                        "candidate intervals {left} vs {right}"
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn interval_index_prunes_disjoint_alternatives() {
+        fn candidate_count(index: &IntersectionIndex<'_>, declaration: &IntersectionSet) -> usize {
+            let mut count = 0;
+            index.any_candidate(declaration, |_| {
+                count += 1;
+                false
+            });
+            count
+        }
         // Inspect candidate counts rather than a machine-specific runtime.
         // Deliberately reverse selector order to exercise sorted indexing.
         let selector =
@@ -751,7 +866,7 @@ mod tests {
             declaration
                 .sets()
                 .iter()
-                .all(|set| index.candidates(set).is_empty())
+                .all(|set| candidate_count(&index, set) == 0)
         );
         assert!(!npm_intersects(&selector, &declaration));
 
@@ -760,11 +875,26 @@ mod tests {
             touching
                 .sets()
                 .iter()
-                .map(|set| index.candidates(set).len())
+                .map(|set| candidate_count(&index, set))
                 .collect::<Vec<_>>(),
             vec![1, 1]
         );
         assert!(npm_intersects(&selector, &touching));
+
+        // A wide interval must not force unrelated narrower alternatives
+        // into the candidate enumeration.
+        let mixed = NpmRange::parse(">=1.0.0 <6.0.0 || 1.5.0 || 2.5.0 || 3.5.0 || 4.5.0").unwrap();
+        let query = NpmRange::parse(">=4.0.0 <5.0.0 || >=7.0.0 <8.0.0").unwrap();
+        let index = IntersectionIndex::new(mixed.sets());
+        assert_eq!(
+            query
+                .sets()
+                .iter()
+                .map(|set| candidate_count(&index, set))
+                .collect::<Vec<_>>(),
+            vec![2, 0]
+        );
+        assert!(npm_intersects(&mixed, &query));
     }
 
     #[test]

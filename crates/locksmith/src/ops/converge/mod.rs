@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 
 use crate::{Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema};
 
@@ -187,6 +190,9 @@ fn finish_converged_project(
         let base_config = options.baseline_configuration.unwrap_or(final_config);
         let inherit = [base_config, final_config, final_config]
             .map(|config| config.resolution.workspace_root_peers);
+        // Only baseline closure adoption needs these indexes. Reuse them for
+        // every parent considered, including their parsed rule caches.
+        let compatible_rules = OnceCell::new();
         crate::resolve::reconcile_workspace_peers(
             project,
             [base, installed],
@@ -195,15 +201,23 @@ fn finish_converged_project(
                 if side == 1 {
                     return true;
                 }
-                let previous = manifest::Overrides::new(base, base_config);
-                let current = manifest::Overrides::new(installed, final_config);
-                base_config == final_config
-                    && base.get("patchedDependencies") == installed.get("patchedDependencies")
-                    && crate::model::pin::package_key(key)
-                        .rsplit_once('@')
-                        .is_some_and(|(parent, version)| {
-                            previous.same_parent_rules(&current, parent, version)
-                        })
+                let Some([previous, current]) = compatible_rules.get_or_init(|| {
+                    (base_config == final_config
+                        && base.get("patchedDependencies") == installed.get("patchedDependencies"))
+                    .then(|| {
+                        [
+                            manifest::Overrides::new(base, base_config),
+                            manifest::Overrides::new(installed, final_config),
+                        ]
+                    })
+                }) else {
+                    return false;
+                };
+                crate::model::pin::package_key(key)
+                    .rsplit_once('@')
+                    .is_some_and(|(parent, version)| {
+                        previous.same_parent_rules(current, parent, version)
+                    })
             },
         )?
     };
@@ -692,17 +706,47 @@ mod finishing_contracts {
         // A changed rule on the baseline provider disqualifies that closure,
         // even when the declaration is absent from the snapshot. The installed
         // provider remains a compatible witness for the same final scope.
-        let incompatible = peer_layout("1.0.0", "2.0.0", json!({"partner>unused":"1.0.0"}));
-        let mut staged = incompatible.clone();
+        // Check both the provider itself and another parent deeper in its
+        // closure: reusing the indexes must not reuse one parent's verdict.
+        for parent in ["partner", "leaf"] {
+            let incompatible = peer_layout(
+                "1.0.0",
+                "2.0.0",
+                json!({(format!("{parent}>unused")):"1.0.0"}),
+            );
+            let mut staged = incompatible.clone();
+            finish_converged_project(
+                &mut staged,
+                &before,
+                &incompatible,
+                ConvergeOptions::default(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(staged.project(), incompatible.project());
+        }
+
+        let installed = peer_layout("1.0.0", "2.0.0", json!({}));
+        let before_config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":false}))
+                .unwrap();
+        let final_config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":true}))
+                .unwrap();
+        let mut staged = installed.clone();
         finish_converged_project(
             &mut staged,
             &before,
-            &incompatible,
-            ConvergeOptions::default(),
+            &installed,
+            ConvergeOptions {
+                baseline_configuration: Some(&before_config),
+                configuration: Some(&final_config),
+                ..Default::default()
+            },
             None,
         )
         .unwrap();
-        assert_eq!(staged.project(), incompatible.project());
+        assert_eq!(staged.project(), installed.project());
 
         // If the installed source observes a different workspace scope, its
         // already-present provider is not an admissible fallback. The final

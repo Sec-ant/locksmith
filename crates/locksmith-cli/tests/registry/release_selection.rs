@@ -461,52 +461,63 @@ fn selects_exact_legacy_optional_override_before_distribution_tag() {
         (
             "consumer",
             json!({"name":"consumer","dist-tags":{"latest":"1.0.0"},
+            "time":{"1.0.0":"2020-01-01T00:00:00Z"},
             "versions":{"1.0.0":{"optionalDependencies":{"leaf":"1.2.0"}}}}),
         ),
         (
             "leaf",
             json!({"name":"leaf","dist-tags":{"latest":"2.0.0","stable":"1.2.0",huge:"2.0.0"},
+            "time":{"1.2.0":"2020-01-01T00:00:00Z","2.0.0":"2020-01-01T00:00:00Z",huge:"2099-01-01T00:00:00Z"},
             "versions":{"1.2.0":{},"2.0.0":{},huge:{}}}),
         ),
     ]));
-    let config = json!({"registry":registry.base,"minimumReleaseAge":0,
-        "overrides":{"consumer>leaf":huge}});
-    write(
-        root,
-        "ctx",
-        &json!({"target":"ours","manifests":{".":{"packageManager":"pnpm@11.28.12",
-        "dependencies":{"consumer":"1.0.0","exact":"npm:leaf@1.2.0","tag":"npm:leaf@stable"}}},
-        "configuration":config,"configurations":[config,config,config],"patches":{}}),
-    );
     write(
         root,
         "lock",
         &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
     );
-    let graph = output(run(
-        root,
-        CLI,
-        &[
-            "merge",
-            "lock",
-            "lock",
-            "lock",
-            "--context",
+    for (age, strict) in [(0, false), (1440, false), (1440, true)] {
+        let config = json!({"registry":registry.base,"minimumReleaseAge":age,
+            "minimumReleaseAgeStrict":strict,"overrides":{"consumer>leaf":huge}});
+        write(
+            root,
             "ctx",
-            "--allow-network",
-        ],
-    ));
-    assert_eq!(
-        graph["snapshots"]["consumer@1.0.0"]["optionalDependencies"]["leaf"],
-        huge
-    );
-    assert_eq!(
-        graph["importers"]["."]["dependencies"]["exact"]["version"],
-        "leaf@1.2.0"
-    );
-    assert_eq!(
-        graph["importers"]["."]["dependencies"]["tag"]["version"],
-        "leaf@1.2.0"
-    );
-    assert_eq!(registry.finish().len(), 2);
+            &json!({"target":"ours","manifests":{".":{"packageManager":"pnpm@11.28.12",
+            "dependencies":{"consumer":"1.0.0","exact":"npm:leaf@1.2.0","tag":"npm:leaf@stable"}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+        );
+        let result = run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        );
+        if strict {
+            assert_eq!(result.status.code(), Some(1));
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains("no eligible registry version"), "{stderr}");
+            continue;
+        }
+        let graph = output(result);
+        assert_eq!(
+            graph["snapshots"]["consumer@1.0.0"]["optionalDependencies"]["leaf"],
+            huge
+        );
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["exact"]["version"],
+            "leaf@1.2.0"
+        );
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["tag"]["version"],
+            "leaf@1.2.0"
+        );
+    }
+    assert_eq!(registry.finish().len(), 6);
 }

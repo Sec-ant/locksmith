@@ -1088,133 +1088,143 @@ fn removing_optional_exposes_promoted_peer_as_ordinary_dependency() {
     use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
     let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
     let rules = json!({"consumer>leaf@> =1.0.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"});
-    let config = |runner: &str| {
-        WorkspaceConfig::from_pnpm_version(
-            &json!({"overrides":rules,"autoInstallPeers":false}),
-            &runner.parse().unwrap(),
-        )
-        .unwrap()
-    };
-    let modern = config("12.21.0");
-    let legacy = config("11.28.12");
-    let manifests = BTreeMap::from([(
-        ".".into(),
-        json!({"dependencies":{
-            "consumer":"1.0.0", "holder":"1.0.0","replacement":"0.5.0"
-        }}),
-    )]);
-    let mut registry = RegistryMetadata::default();
-    let published = json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0"},
+    for ignored in [false, true] {
+        let config = |runner: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules,"autoInstallPeers":false,
+                "ignoredOptionalDependencies":if ignored {vec!["leaf"]} else {vec![]}}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let modern = config("12.21.0");
+        let legacy = config("11.28.12");
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{
+                "consumer":"1.0.0", "holder":"1.0.0","replacement":"0.5.0"
+            }}),
+        )]);
+        let mut registry = RegistryMetadata::default();
+        let published = json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0"},
         "peerDependencies":{"leaf":"^0.5"},
         "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
-    registry
-        .insert(
-            &RegistryRequest::Manifest {
-                name: "consumer".into(),
-                version: "1.0.0".into(),
-            },
-            published.clone(),
-            "https://example.org/",
-            false,
-        )
-        .unwrap();
-    let mut fresh_registry = registry.clone();
-    fresh_registry
-        .insert(
-            &RegistryRequest::Version {
-                name: "consumer".into(),
-                selector: "1.0.0".into(),
-            },
-            published,
-            "https://example.org/",
-            false,
-        )
-        .unwrap();
-    for materialized in [false, true] {
-        let doc = json!({"lockfileVersion":"9.0",
-            "settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
-            "overrides":rules,
-            "importers":{".":{"dependencies":{
-                "consumer":{"specifier":"1.0.0","version":"1.0.0"},
-                "holder":{"specifier":"1.0.0","version":"1.0.0"},
-                "replacement":{"specifier":"0.5.0","version":"0.5.0"}
-            }}},
-            "packages":{"consumer@1.0.0":{"resolution":{"integrity":integrity}},
-                "holder@1.0.0":{"resolution":{"integrity":integrity}},
-                "leaf@1.2.0":{"resolution":{"integrity":integrity}},
-                "replacement@0.5.0":{"resolution":{"integrity":integrity}}
-            },
-            "snapshots":{"consumer@1.0.0":if materialized {json!({"optionalDependencies":{"leaf":"1.2.0"}})} else {json!({})},
-                "holder@1.0.0":{"dependencies":{"leaf":"1.2.0"}},
-                "leaf@1.2.0":{}, "replacement@0.5.0":{}
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "consumer".into(),
+                    version: "1.0.0".into(),
+                },
+                published.clone(),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let mut fresh_registry = registry.clone();
+        fresh_registry
+            .insert(
+                &RegistryRequest::Version {
+                    name: "consumer".into(),
+                    selector: "1.0.0".into(),
+                },
+                published,
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        for materialized in [false, true] {
+            if ignored && materialized {
+                continue;
             }
-        });
-        let source = Lockfile::parse(&doc.to_string()).unwrap();
-        let mut target_doc = doc;
-        target_doc["snapshots"]["consumer@1.0.0"] =
-            json!({"dependencies":{"leaf":"replacement@0.5.0"}});
-        target_doc["packages"]["consumer@1.0.0"]["peerDependencies"] = json!({"leaf":"^0.5"});
-        let target = Lockfile::parse(&target_doc.to_string()).unwrap();
-        let mut fresh_doc = target_doc.clone();
-        fresh_doc["importers"]["."]["dependencies"]
-            .as_object_mut()
-            .unwrap()
-            .remove("consumer");
-        fresh_doc["packages"]
-            .as_object_mut()
-            .unwrap()
-            .remove("consumer@1.0.0");
-        fresh_doc["snapshots"]
-            .as_object_mut()
-            .unwrap()
-            .remove("consumer@1.0.0");
-        let fresh = Lockfile::parse(&fresh_doc.to_string()).unwrap();
-        let expanded = merge(
-            &fresh,
-            &fresh,
-            &fresh,
-            Some(&MergeContext {
-                target: MergeTarget::Ours,
-                manifests: &manifests,
-                configurations: [&legacy; 3],
-                configuration: &legacy,
-                patches: &BTreeMap::new(),
-                registry: Some(&fresh_registry),
-            }),
-        )
-        .unwrap();
-        for field in ["importers", "packages", "snapshots"] {
-            assert_eq!(
-                expanded.project().unwrap()[field],
-                target.project().unwrap()[field],
-                "fresh expansion {field}"
-            );
-        }
-        let run = |third, third_cfg, registry| {
-            merge(
-                &source,
-                &source,
-                third,
+            let mut doc = json!({"lockfileVersion":"9.0",
+                "settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+                "overrides":rules,
+                "importers":{".":{"dependencies":{
+                    "consumer":{"specifier":"1.0.0","version":"1.0.0"},
+                    "holder":{"specifier":"1.0.0","version":"1.0.0"},
+                    "replacement":{"specifier":"0.5.0","version":"0.5.0"}
+                }}},
+                "packages":{"consumer@1.0.0":{"resolution":{"integrity":integrity}},
+                    "holder@1.0.0":{"resolution":{"integrity":integrity}},
+                    "leaf@1.2.0":{"resolution":{"integrity":integrity}},
+                    "replacement@0.5.0":{"resolution":{"integrity":integrity}}
+                },
+                "snapshots":{"consumer@1.0.0":if materialized {json!({"optionalDependencies":{"leaf":"1.2.0"}})} else {json!({})},
+                    "holder@1.0.0":{"dependencies":{"leaf":"1.2.0"}},
+                    "leaf@1.2.0":{}, "replacement@0.5.0":{}
+                }
+            });
+            if ignored {
+                doc["ignoredOptionalDependencies"] = json!(["leaf"]);
+                doc["packages"]["consumer@1.0.0"]["peerDependencies"] = json!({"leaf":"^0.5"});
+            }
+            let source = Lockfile::parse(&doc.to_string()).unwrap();
+            let mut target_doc = doc;
+            target_doc["snapshots"]["consumer@1.0.0"] =
+                json!({"dependencies":{"leaf":"replacement@0.5.0"}});
+            target_doc["packages"]["consumer@1.0.0"]["peerDependencies"] = json!({"leaf":"^0.5"});
+            let target = Lockfile::parse(&target_doc.to_string()).unwrap();
+            let mut fresh_doc = target_doc.clone();
+            fresh_doc["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+            fresh_doc["packages"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            fresh_doc["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            let fresh = Lockfile::parse(&fresh_doc.to_string()).unwrap();
+            let expanded = merge(
+                &fresh,
+                &fresh,
+                &fresh,
                 Some(&MergeContext {
                     target: MergeTarget::Ours,
                     manifests: &manifests,
-                    configurations: [&modern, &modern, third_cfg],
+                    configurations: [&legacy; 3],
                     configuration: &legacy,
                     patches: &BTreeMap::new(),
-                    registry,
+                    registry: Some(&fresh_registry),
                 }),
             )
-        };
-        for output in [
-            run(&source, &modern, Some(&registry)).unwrap(),
-            run(&target, &legacy, None).unwrap(),
-        ] {
+            .unwrap();
             for field in ["importers", "packages", "snapshots"] {
                 assert_eq!(
-                    output.project().unwrap()[field],
+                    expanded.project().unwrap()[field],
                     target.project().unwrap()[field],
-                    "{materialized} {field}"
+                    "fresh expansion {field}"
                 );
+            }
+            let run = |third, third_cfg, registry| {
+                merge(
+                    &source,
+                    &source,
+                    third,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [&modern, &modern, third_cfg],
+                        configuration: &legacy,
+                        patches: &BTreeMap::new(),
+                        registry,
+                    }),
+                )
+            };
+            for output in [
+                run(&source, &modern, Some(&registry)).unwrap(),
+                run(&target, &legacy, None).unwrap(),
+            ] {
+                for field in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        output.project().unwrap()[field],
+                        target.project().unwrap()[field],
+                        "{materialized} {field}"
+                    );
+                }
             }
         }
     }
@@ -1523,4 +1533,193 @@ fn removing_a_local_provider_without_an_enclosing_binding_requires_evidence() {
         if path==&["snapshots","consumer@1.0.0","child"]),
         "{result:?}"
     );
+}
+
+#[test]
+fn promoted_peer_only_role_reconciles_fallback_metadata_in_both_directions() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let rules = json!({"consumer>leaf@^0.5":"npm:replacement@0.5.0"});
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.0.0","replacement":"0.5.0"}}),
+    )]);
+    let publication = json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^0.5"},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "consumer".into(),
+                version: "1.0.0".into(),
+            },
+            publication.clone(),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    registry
+        .insert(
+            &RegistryRequest::Version {
+                name: "consumer".into(),
+                selector: "1.0.0".into(),
+            },
+            publication,
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let config = |version: &str| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":rules,"autoInstallPeers":false}),
+            &version.parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let configs = ["11.28.6", "11.28.12", "12.21.0", "12.15.0"].map(config);
+    let base = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+        "overrides":rules,
+        "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"},
+            "replacement":{"specifier":"0.5.0","version":"0.5.0"}}}},
+        "packages":{"consumer@1.0.0":{"resolution":{"integrity":integrity}},"replacement@0.5.0":{"resolution":{"integrity":integrity}}},
+        "snapshots":{"consumer@1.0.0":{"dependencies":{"leaf":"replacement@0.5.0"}},"replacement@0.5.0":{}}});
+    let docs = [0, 1, 2, 3].map(|policy| {
+        let mut doc = base.clone();
+        if policy != 0 {
+            doc["packages"]["consumer@1.0.0"]["peerDependencies"] = json!({"leaf":"^0.5"});
+        }
+        if policy == 2 {
+            doc["snapshots"]["consumer@1.0.0"] = json!({});
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    });
+    let mut fresh = base.clone();
+    fresh["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("consumer@1.0.0");
+    fresh["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("consumer@1.0.0");
+    fresh["importers"]["."]["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("consumer");
+    let fresh = Lockfile::parse(&fresh.to_string()).unwrap();
+    for (from, to) in [
+        (0, 1),
+        (1, 0),
+        (1, 2),
+        (0, 2),
+        (2, 0),
+        (1, 3),
+        (3, 1),
+        (3, 2),
+        (2, 3),
+    ] {
+        let run = |base: &Lockfile,
+                   witness: &Lockfile,
+                   from_cfg: &WorkspaceConfig,
+                   witness_cfg: &WorkspaceConfig,
+                   evidence| {
+            merge(
+                base,
+                base,
+                witness,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [from_cfg, from_cfg, witness_cfg],
+                    configuration: &configs[to],
+                    patches: &BTreeMap::new(),
+                    registry: evidence,
+                }),
+            )
+        };
+        for output in [
+            run(
+                &docs[from],
+                &docs[from],
+                &configs[from],
+                &configs[from],
+                Some(&registry),
+            )
+            .unwrap(),
+            run(&docs[from], &docs[to], &configs[from], &configs[to], None).unwrap(),
+            run(&fresh, &fresh, &configs[to], &configs[to], Some(&registry)).unwrap(),
+        ] {
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(
+                    output.project().unwrap()[field],
+                    docs[to].project().unwrap()[field],
+                    "{from}->{to} {field}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tie_break_only_changes_recover_all_omitted_optional_roles() {
+    use locksmith::{OverrideTieBreak, RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let key = "consumer@1.0.0";
+    let rules = json!({"consumer>leaf@^1":"-","consumer>leaf@1.x":"2.0.0",
+        "consumer>branch@^1":"-","consumer>branch@1.x":"3.0.0"});
+    let mut before = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules}),
+        &"12.21.0".parse().unwrap(),
+    )
+    .unwrap();
+    before.override_tie_break = OverrideTieBreak::First;
+    let mut after = before.clone();
+    after.override_tie_break = OverrideTieBreak::Last;
+    let source = json!({"lockfileVersion":"9.0","overrides":rules,
+        "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"},
+          "leaf":{"specifier":"2.0.0","version":"2.0.0"},"branch":{"specifier":"3.0.0","version":"3.0.0"}}}},
+        "packages":{key:{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}},"branch@3.0.0":{"resolution":{"integrity":integrity}}},
+        "snapshots":{key:{},"leaf@2.0.0":{},"branch@3.0.0":{}}});
+    let mut target = source.clone();
+    target["snapshots"][key] = json!({"optionalDependencies":{"leaf":"2.0.0","branch":"3.0.0"}});
+    let [source, target] = [source, target].map(|doc| Lockfile::parse(&doc.to_string()).unwrap());
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.0.0","leaf":"2.0.0","branch":"3.0.0"}}),
+    )]);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.0.0".into()},json!({
+        "name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0","branch":"1.2.0"},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+    let run = |witness: &Lockfile, witness_cfg: &WorkspaceConfig, registry| {
+        merge(
+            &source,
+            &source,
+            witness,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&before, &before, witness_cfg],
+                configuration: &after,
+                patches: &BTreeMap::new(),
+                registry,
+            }),
+        )
+    };
+    assert!(matches!(
+        run(&source,&before,None),Err(LockfileError::ResolutionRequired{request:Some(request),..})
+        if matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer")
+    ));
+    for output in [
+        run(&source, &before, Some(&registry)).unwrap(),
+        run(&target, &after, None).unwrap(),
+    ] {
+        for field in ["importers", "packages", "snapshots"] {
+            assert_eq!(
+                output.project().unwrap()[field],
+                target.project().unwrap()[field],
+                "{field}"
+            );
+        }
+    }
 }

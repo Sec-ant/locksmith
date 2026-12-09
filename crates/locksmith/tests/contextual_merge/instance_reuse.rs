@@ -650,17 +650,15 @@ fn merged_workspaces_share_a_peer_cycle_after_selecting_the_same_provider() {
     .unwrap();
 
     let doc = merged.project().unwrap();
-    for workspace in [".", "app"] {
-        let deps = &doc["importers"][workspace]["dependencies"];
-        let pin = |name: &str| deps[name]["version"].as_str().unwrap();
-        let edges = |name: &str| &doc["snapshots"][format!("{name}@{}", pin(name))]["dependencies"];
-        assert_eq!(pin("engine"), "2.0.0");
-        assert_eq!(pin("adapter").split('(').next(), Some("2.0.0"));
-        assert_eq!(edges("bundle")["adapter"], pin("adapter"));
-        assert_eq!(edges("bundle")["runner"], pin("runner"));
-        assert_eq!(edges("adapter")["engine"], pin("engine"));
-        assert_eq!(edges("runner")["engine"], pin("engine"));
-        assert_eq!(edges("adapter")["runner"], pin("runner"));
-        assert_eq!(edges("runner")["adapter"], pin("adapter"));
+    let witness = input("2.0.0", ["2.0.0"; 2]);
+    let witness = witness.project().unwrap();
+    // Both workspaces must choose the same complete references and actual
+    // reciprocal edges as the combined provider witness, not just releases.
+    assert_eq!(doc["importers"], witness["importers"]);
+    for section in ["snapshots", "packages"] {
+        for (key, record) in witness[section].as_object().unwrap() {
+            assert_eq!(&doc[section][key], record, "{section}.{key}");
+        }
     }
+    merged.validate(Default::default()).unwrap();
 }

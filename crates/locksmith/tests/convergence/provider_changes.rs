@@ -837,21 +837,17 @@ fn shared_flat_peer_rebinds_only_when_the_consumer_and_provider_keep_their_artif
                 let output = result.unwrap();
                 output.validate(Default::default()).unwrap();
                 let doc = output.project().unwrap();
-                let expected_plugin = FLAT_PLUGIN.strip_prefix("plugin@").unwrap();
-                for id in ["edited", "retained"] {
-                    assert_eq!(
-                        doc["importers"][id]["dependencies"]["plugin"]["version"], expected_plugin,
-                        "{id}: shared consumer identity"
-                    );
+                // The selected peer has the fresh host while the ordinary
+                // child keeps its baseline pin. Compare complete records so
+                // a duplicate or moved dependency group cannot pass.
+                let expected = flat_peer_workspace("2.0.0", group);
+                assert_eq!(doc["importers"], expected["importers"]);
+                for (key, record) in expected["snapshots"].as_object().unwrap() {
+                    assert_eq!(&doc["snapshots"][key], record, "snapshot {key}");
                 }
-                let snapshots = &doc["snapshots"];
-                let runner = snapshots[FLAT_PLUGIN][group]["runner"].as_str().unwrap();
-                assert_eq!(runner, "1.0.0(host@2.0.0)");
-                assert_eq!(
-                    snapshots[format!("runner@{runner}")]["dependencies"]["host"],
-                    "2.0.0"
-                );
-                assert_eq!(snapshots[FLAT_PLUGIN]["dependencies"]["leaf"], "1.0.0");
+                for (key, record) in expected["packages"].as_object().unwrap() {
+                    assert_eq!(&doc["packages"][key], record, "package {key}");
+                }
             }
         }
     }

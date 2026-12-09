@@ -40,7 +40,7 @@ impl Graph {
         )
     }
 
-    fn lock(&self) -> Lockfile {
+    fn document(&self) -> Value {
         let mut doc = json!({"lockfileVersion":"9.0","importers":{},"packages":{},"snapshots":{}});
         for (index, site) in SITES.iter().enumerate() {
             let host = version(self.hosts[index]);
@@ -66,7 +66,11 @@ impl Graph {
                     json!({"dependencies":{"host":host}});
             }
         }
-        parse(doc)
+        doc
+    }
+
+    fn lock(&self) -> Lockfile {
+        parse(self.document())
     }
 }
 
@@ -119,19 +123,19 @@ fn solutions(original: &Graph, installed: &Graph, edited: usize) -> Vec<Assignme
 }
 
 fn observes(doc: &Value, installed: &Graph, assignment: &Assignment) -> bool {
-    SITES.iter().enumerate().all(|(site, id)| {
-        let plugin = installed.plugins[site].unwrap();
-        let host = version(assignment.hosts[site]);
-        let release = version(plugin);
-        let key = format!("{release}(host@{host})");
-        let roots = &doc["importers"][id]["dependencies"];
-        roots["host"]["version"] == host
-            && roots["plugin"]["version"] == key
-            && roots["leaf"]["version"] == version(assignment.leaves[site])
-            && doc["snapshots"][format!("plugin@{key}")] == json!({"dependencies":{"host":host}})
-            && doc["packages"][format!("plugin@{release}")]["resolution"]["integrity"]
-                == format!("sha512-plugin-{plugin}-{}", assignment.artifacts[plugin])
-    })
+    // The independently enumerated assignment determines every expected
+    // importer, snapshot, and artifact, not only the plugin's peer binding.
+    let expected = Graph {
+        hosts: assignment.hosts,
+        plugins: installed.plugins,
+        leaves: assignment.leaves,
+        leaf_request: installed.leaf_request,
+        artifacts: assignment.artifacts,
+    }
+    .document();
+    ["importers", "packages", "snapshots"]
+        .into_iter()
+        .all(|section| doc[section] == expected[section])
 }
 
 #[test]

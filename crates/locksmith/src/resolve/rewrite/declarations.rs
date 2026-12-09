@@ -486,6 +486,7 @@ pub(super) struct ExtendedDependencies {
     pub(super) suppressed_peers: BTreeSet<String>,
     pub(super) removed_peers: BTreeSet<String>,
     pub(super) exposed_peers: BTreeMap<String, (String, bool)>,
+    pub(super) reconciled_peers: BTreeSet<String>,
     pub(super) ordinary_peer_metadata: BTreeMap<String, (String, bool)>,
 }
 
@@ -503,6 +504,7 @@ pub(super) fn extend_dependencies(
     let mut suppressed_peers = BTreeSet::new();
     let mut removed_peers = BTreeSet::new();
     let mut exposed_peers = BTreeMap::new();
+    let mut reconciled_peers = BTreeSet::new();
     let mut ordinary_peer_metadata = BTreeMap::new();
     let additions = sources.inputs[side].compatibility.additions(key);
     let package_key = pin::package_key(key);
@@ -538,13 +540,32 @@ pub(super) fn extend_dependencies(
     let parent = json!({"name":parent_name,"version":parent_version});
     let ignores_optional = sources.final_rules.optional_exclusion()?;
     let mut reconstructed = BTreeMap::new();
+    let mut publication_roles = None;
+    let source_ignores_optional = source.rules.optional_exclusion()?;
     for name in omitted {
-        if ignores_optional(name) {
-            continue;
-        }
         let after = sources
             .final_rules
             .relevant(name, parent_name, parent_version);
+        // Exclusion is a property of the ordinary optional declaration,
+        // not its alias. An already absent alias under both exclusions can
+        // stay offline only when neither rule context promotes a peer.
+        if ignores_optional(name)
+            && source_ignores_optional(name)
+            && graph::dependency(result, name).is_none()
+            && package["peerDependencies"].get(name).is_none()
+            && source
+                .rules
+                .relevant(name, parent_name, parent_version)
+                .iter()
+                .chain(&after)
+                .all(|rule| {
+                    rule.value.as_str().is_some_and(|value| {
+                        value == "-" || crate::model::manifest::valid_peer_range(value)
+                    })
+                })
+        {
+            continue;
+        }
         // An absent optional edge cannot materialize when every final
         // unconditional replacement is outside the runner's release grammar.
         // Explicit peer metadata still needs the ordinary/peer role proof.
@@ -580,26 +601,37 @@ pub(super) fn extend_dependencies(
         let role = if let Some(witnessed) = witnessed {
             witnessed
         } else {
-            let Some(role) =
-                published::runner_optional_transition(sources, side, package, key, name)?
-            else {
+            let projections = match &publication_roles {
+                Some(projections) => projections,
+                None => publication_roles.insert(published::PublishedRoleTransitions::load(
+                    sources, side, package, key, name,
+                )?),
+            };
+            let Some(role) = projections.transition(name) else {
                 continue;
             };
             role
         };
         let had_peer = package["peerDependencies"].get(name).is_some();
+        if had_peer {
+            reconciled_peers.insert(name.to_owned());
+        }
         match role {
             Some(ExposedDependency::Peer(range, optional)) => {
                 let source_role = witnessed_exposed_declaration(package, result, key, name);
-                if !had_peer
-                    || matches!(source_role, Some(Some(ExposedDependency::Ordinary { .. })))
-                {
+                let source_is_ordinary =
+                    matches!(source_role, Some(Some(ExposedDependency::Ordinary { .. })));
+                let metadata_changed = package["peerDependencies"][name].as_str() != Some(&range)
+                    || (package["peerDependenciesMeta"][name]["optional"] == true) != optional;
+                if !had_peer || source_is_ordinary || metadata_changed {
                     exposed_peers.insert(name.to_owned(), (range, optional));
                     if had_peer {
                         suppressed_peers.insert(name.to_owned());
                     }
                     // An old ordinary promoted edge is not an external binding.
-                    if graph::dependency(result, name).is_some() {
+                    if (source_is_ordinary || !had_peer)
+                        && graph::dependency(result, name).is_some()
+                    {
                         for group in ["dependencies", "optionalDependencies"] {
                             graph::remove_from_section(result, group, name);
                         }
@@ -697,6 +729,7 @@ pub(super) fn extend_dependencies(
         suppressed_peers,
         removed_peers,
         exposed_peers,
+        reconciled_peers,
         ordinary_peer_metadata,
     })
 }

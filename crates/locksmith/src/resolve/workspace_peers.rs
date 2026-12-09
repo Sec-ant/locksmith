@@ -46,6 +46,7 @@ impl Dispute<'_> {
         let mut names = super::peer_names(output, key);
         names.extend(super::peer_names(docs[0], &provider));
         let mut common: Option<Vec<&str>> = None;
+        let matching_owners = [owners[0] == owners[2], owners[1] == owners[2]];
         for &id in owners[2] {
             let scopes = &workspaces[id];
             if !names
@@ -63,7 +64,7 @@ impl Dispute<'_> {
                 if !owners[side].contains(id) {
                     continue;
                 }
-                let same_owners = owners[side] == owners[2];
+                let same_owners = matching_owners[side];
                 let source_provider = scopes[side].get(name).map(String::as_str);
                 if same_owners
                     && names

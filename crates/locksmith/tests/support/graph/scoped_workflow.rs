@@ -330,9 +330,15 @@ fn check_shared_snapshot(
             doc["importers"][importer]["dependencies"]["bridge"]["version"],
             bridge
         );
+        let actual = super::scopes::trace_path(doc, importer, &path);
+        assert_eq!(actual[1].map(|(group, _)| group), Some("dependencies"));
+        let leaf_path = ["bridge", "leaf"].map(str::to_owned);
         assert_eq!(
-            super::scopes::trace_path(doc, importer, &path),
-            expected,
+            super::scopes::trace_path(doc, importer, &leaf_path)[1],
+            Some(("dependencies", "1.0.0"))
+        );
+        assert_eq!(
+            actual, expected,
             "{importer}: shared bridge retains its complete installed peer path"
         );
     }

@@ -63,6 +63,7 @@ pub(super) fn repair_snapshot(
         suppressed_peers,
         removed_peers,
         exposed_peers,
+        reconciled_peers,
         ordinary_peer_metadata,
     } = extend_dependencies(
         key,
@@ -78,7 +79,7 @@ pub(super) fn repair_snapshot(
         side,
         package,
         body,
-        &suppressed_peers,
+        &reconciled_peers,
         sources,
     )?;
     for name in suppressed_peers {

@@ -466,6 +466,14 @@ fn ordinary_sibling_that_shared_the_importer_instance_retains_its_host_pin() {
                 )
             })
             .collect();
+        for lock in [&base, &fresh, &out] {
+            let layer_host = scopes::trace_path(lock.project().unwrap(), ".", &paths[1].1);
+            assert_eq!(
+                layer_host[1].map(|(group, _)| group),
+                Some("dependencies"),
+                "layer's host is a required ordinary dependency"
+            );
+        }
         scopes::assert_observations(out.project().unwrap(), expected.clone());
         let dir = root.join("converged");
         install(&dir, &new, false);

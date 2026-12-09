@@ -131,9 +131,8 @@ impl Registry {
             // before attempting distribution-tag lookup.
             if range.is_none()
                 && let Some((version, _)) = doc.versions.get_key_value(specifier)
-                && eligible(version)?
             {
-                return Ok(Some(version));
+                return Ok(eligible(version)?.then_some(version));
             }
             let tag = if range.is_some() { "latest" } else { specifier };
             if !lowest

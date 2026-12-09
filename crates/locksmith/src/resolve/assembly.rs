@@ -8,6 +8,30 @@ use serde_json::json;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+// A newly rebound snapshot can converge to an already installed identity.
+// If the exact, preferred record attests the same direct peer context, its
+// ordinary child pins should win instead of inheriting the donor's graph.
+// A flattened edge with different concrete providers, or a transitive scope,
+// still needs the rebound witness rather than this direct shortcut.
+fn same_direct_peer_context(
+    preferred_package: &Value,
+    donor_package: &Value,
+    preferred: &Value,
+    rebound: &Value,
+) -> bool {
+    preferred_package == donor_package
+        && graph::transitive(preferred).next().is_none()
+        && graph::transitive(rebound).next().is_none()
+        && graph::section(preferred_package, "peerDependencies").is_some_and(|peers| {
+            !peers.is_empty()
+                && peers.keys().all(|name| {
+                    ["dependencies", "optionalDependencies"]
+                        .into_iter()
+                        .all(|group| preferred[group].get(name) == rebound[group].get(name))
+                })
+        })
+}
+
 pub(super) fn assemble(
     output: &mut Value,
     sources: &GraphSources<'_>,
@@ -117,11 +141,37 @@ pub(super) fn assemble(
                 }
             }
             let selected = selected.or(reconstructed);
-            if let Some((side, _)) = &selected
-                && peers.origin_side(&key) == Some(*side)
-                && peers.origin_key(&key) != key
-            {
-                peers.discard_generated(&key);
+            if let Some((side, body)) = &selected {
+                let prefer_exact =
+                    peers
+                        .rebound_snapshot(&key)
+                        .is_some_and(|(origin, generated)| {
+                            let rank = |source| {
+                                configured_sources
+                                    .get(&key)
+                                    .copied()
+                                    .into_iter()
+                                    .chain(order)
+                                    .position(|candidate| candidate == source)
+                                    .unwrap()
+                            };
+                            rank(*side) < rank(origin)
+                                && [*side, origin].into_iter().all(|source| {
+                                    sources.inputs[source].unchanged_rules
+                                        && sources.inputs[source].compatibility.unchanged(&key)
+                                })
+                                && same_direct_peer_context(
+                                    &docs[*side]["packages"][package_key],
+                                    &docs[origin]["packages"][package_key],
+                                    body,
+                                    generated,
+                                )
+                        });
+                if prefer_exact
+                    || (peers.origin_side(&key) == Some(*side) && peers.origin_key(&key) != key)
+                {
+                    peers.discard_generated(&key);
+                }
             }
             let (side, body) = if let Some((side, body)) = peers.rebound_snapshot(&key) {
                 (side, Cow::Owned(body.clone()))
@@ -265,4 +315,72 @@ pub(super) fn assemble(
         }
     }
     Ok(extended)
+}
+
+#[cfg(test)]
+mod exact_context_contracts {
+    use super::*;
+
+    #[test]
+    fn an_exact_snapshot_can_replace_only_an_equivalent_direct_peer_context() {
+        let package = json!({
+            "resolution":{"integrity":"artifact"},
+            "peerDependencies":{"host":"*","optional":"*"},
+            "peerDependenciesMeta":{"optional":{"optional":true}}
+        });
+        let preferred = json!({
+            "dependencies":{"host":"1.0.0(peer@1.0.0)","leaf":"1.0.0"},
+            "optionalDependencies":{"optional":"1.0.0"}
+        });
+        let mut donor = preferred.clone();
+        donor["dependencies"]["leaf"] = "2.0.0".into();
+        assert!(same_direct_peer_context(
+            &package, &package, &preferred, &donor
+        ));
+        for (field, replacement) in [
+            (
+                "dependencies",
+                json!({"host":"1.0.0(peer@2.0.0)","leaf":"2.0.0"}),
+            ),
+            ("optionalDependencies", json!({"optional":"2.0.0"})),
+            (
+                "optionalDependencies",
+                json!({"optional":"1.0.0","host":"1.0.0(peer@1.0.0)"}),
+            ),
+            ("transitivePeerDependencies", json!(["inherited"])),
+        ] {
+            let mut changed = donor.clone();
+            changed[field] = replacement;
+            assert!(
+                !same_direct_peer_context(&package, &package, &preferred, &changed),
+                "{field}"
+            );
+            assert!(
+                !same_direct_peer_context(&package, &package, &changed, &preferred),
+                "{field}"
+            );
+        }
+        let mut moved = donor.clone();
+        moved["dependencies"]["optional"] = "1.0.0".into();
+        moved
+            .as_object_mut()
+            .unwrap()
+            .remove("optionalDependencies");
+        assert!(!same_direct_peer_context(
+            &package, &package, &preferred, &moved
+        ));
+        let mut changed_package = package.clone();
+        changed_package["resolution"]["integrity"] = "other-artifact".into();
+        assert!(!same_direct_peer_context(
+            &package,
+            &changed_package,
+            &preferred,
+            &donor
+        ));
+        for non_peer in [json!({}), json!({"peerDependencies":{}})] {
+            assert!(!same_direct_peer_context(
+                &non_peer, &non_peer, &preferred, &donor
+            ));
+        }
+    }
 }

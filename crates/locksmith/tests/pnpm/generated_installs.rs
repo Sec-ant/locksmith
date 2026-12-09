@@ -13,6 +13,7 @@ use std::{
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
+    time::Duration,
 };
 
 #[path = "../support/graph/peers.rs"]
@@ -65,6 +66,8 @@ fn disconnected(error: &io::Error) -> bool {
         io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
     )
 }
 
@@ -137,6 +140,8 @@ fn cancelled_registry_connections_are_isolated() {
         io::ErrorKind::ConnectionAborted,
         io::ErrorKind::ConnectionReset,
         io::ErrorKind::BrokenPipe,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::WouldBlock,
     ] {
         handle_connection(&mut Failure(kind), &mut Vec::new(), &resources).unwrap();
         let mut input = request;
@@ -198,6 +203,12 @@ pub(super) fn with_registry(
                 }
                 // The downloader can also cancel a connection during request
                 // reads or response writes. Keep serving subsequent requests.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 handle_connection(&mut &stream, &mut &stream, &resources).unwrap();
             }
         });

@@ -350,13 +350,10 @@ fn a_linked_peer_leaves_an_unrelated_snapshot_with_the_same_spelling_alone() {
         Default::default(),
     )
     .unwrap();
-    let doc = out.project().unwrap();
-    assert_eq!(
-        doc["importers"]["."]["dependencies"]["host"]["version"],
-        "link:con"
-    );
-    assert_eq!(
-        doc["packages"][key],
-        base.project().unwrap()["packages"][key]
-    );
+    let mut expected = linked_host_graph("1.0.0", Some("con"));
+    expected["packages"][key] = base.project().unwrap()["packages"][key].clone();
+    expected["snapshots"][key] = base.project().unwrap()["snapshots"][key].clone();
+    // The registry-snapshot spelling collides with a link, but the widget
+    // must still use the exact linked optional peer and retained renderer.
+    assert_eq!(out.project(), Some(&expected));
 }

@@ -76,16 +76,31 @@ fn solutions(inputs: &[[Binding; 2]; 3], request: Request) -> Vec<Binding> {
     solutions
 }
 
-fn observes(doc: &Value, importer: &str, solution: Binding) -> bool {
+fn observes(doc: &Value, importer: &str, request: Request, solution: Binding) -> bool {
     let Binding { host, plugin, leaf } = solution;
     let host = version(host);
     let instance = format!("{}(host@{host})", version(plugin));
-    let roots = &doc["importers"][importer]["dependencies"];
+    let importer_record = &doc["importers"][importer];
     let snapshot = &doc["snapshots"][format!("plugin@{instance}")];
-    roots["host"]["version"] == host
-        && roots["plugin"]["version"] == instance
-        && snapshot["dependencies"] == json!({"host":host, "leaf":version(leaf)})
-        && snapshot.get("optionalDependencies").is_none()
+    let leaf = version(leaf);
+    let plugin = version(plugin);
+    *importer_record
+        == json!({"dependencies":{
+            "host":{"specifier":spec(request.host),"version":host},
+            "plugin":{"specifier":spec(request.plugin),"version":instance}
+        }})
+        && *snapshot == json!({"dependencies":{"host":host, "leaf":leaf}})
+        && doc["snapshots"][format!("host@{host}")] == json!({})
+        && doc["snapshots"][format!("leaf@{leaf}")] == json!({})
+        && ["host", "leaf"]
+            .into_iter()
+            .zip([&host, &leaf])
+            .all(|(name, release)| {
+                doc["packages"][format!("{name}@{release}")]
+                    == json!({"resolution":{"integrity":format!("sha512-{name}-{release}")}})
+            })
+        && doc["packages"][format!("plugin@{plugin}")]
+            == json!({"resolution":{"integrity":format!("sha512-plugin-{plugin}")},"peerDependencies":{"host":"*"}})
 }
 
 fn check(inputs: [[Binding; 2]; 3], requests: [Request; 2], target: MergeTarget) {
@@ -141,6 +156,11 @@ fn check(inputs: [[Binding; 2]; 3], requests: [Request; 2], target: MergeTarget)
         )
         .unwrap();
     let doc = output.project().unwrap();
+    assert_eq!(
+        doc["importers"].as_object().unwrap().len(),
+        manifests.len(),
+        "no extra importer records"
+    );
     for (key, record) in doc["packages"].as_object().unwrap() {
         assert!(
             locks
@@ -152,8 +172,9 @@ fn check(inputs: [[Binding; 2]; 3], requests: [Request; 2], target: MergeTarget)
     assert!(
         joint.iter().any(|pair| IMPORTERS
             .into_iter()
+            .zip(requests)
             .zip(pair)
-            .all(|(id, binding)| observes(doc, id, *binding))),
+            .all(|((id, request), binding)| observes(doc, id, request, *binding))),
         "no joint assignment justifies the importers: {doc}; candidates: {joint:?}"
     );
     for (i, importer) in IMPORTERS.into_iter().enumerate() {
@@ -166,15 +187,9 @@ fn check(inputs: [[Binding; 2]; 3], requests: [Request; 2], target: MergeTarget)
         if requests[i].host.is_none_or(|v| v == preferred.host)
             && requests[i].plugin.is_none_or(|v| v == preferred.plugin)
         {
-            let deps = &doc["importers"][importer]["dependencies"];
-            assert_eq!(deps["host"]["version"], version(preferred.host));
-            assert_eq!(
-                deps["plugin"]["version"],
-                format!(
-                    "{}(host@{})",
-                    version(preferred.plugin),
-                    version(preferred.host)
-                )
+            assert!(
+                observes(doc, importer, requests[i], preferred),
+                "{importer}: compatible target must preserve its full ordinary and peer context"
             );
         }
     }
@@ -256,6 +271,10 @@ fn merging_peer_contexts_cannot_discard_a_selected_ordinary_child() {
                     assert!(observes(
                         out.project().unwrap(),
                         importer,
+                        Request {
+                            host: Some(2),
+                            plugin: Some(1)
+                        },
                         Binding {
                             host: 2,
                             plugin: 1,
@@ -291,4 +310,64 @@ fn both_target_branches_break_a_real_tie_in_each_workspace() {
             target,
         );
     }
+}
+
+#[test]
+fn a_newly_rebound_importer_keeps_an_existing_target_instance_ordinary_child() {
+    // App needs plugin 2 from Theirs, rebound under its retained host 1.
+    // The root already has that exact instance in the target branch with
+    // leaf 1; the newly rebound donor's leaf 2 must not overwrite it.
+    let b = |host, plugin, leaf| Binding { host, plugin, leaf };
+    let [base, ours, theirs] = [
+        [b(1, 1, 1), b(1, 1, 1)],
+        [b(1, 2, 1), b(1, 1, 1)],
+        [b(1, 1, 1), b(2, 2, 2)],
+    ]
+    .map(branch);
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"host":"*","plugin":"*"}}),
+        ),
+        (
+            "app".into(),
+            json!({"dependencies":{"host":"*","plugin":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::default();
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configuration: &config,
+        configurations: [&config; 3],
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let out = merge(&base, &ours, &theirs, Some(&context)).unwrap();
+    let expected = json!({
+        "importers":{
+            ".":{"dependencies":{"host":{"specifier":"*","version":"1.0.0"},
+                "plugin":{"specifier":"*","version":"2.0.0(host@1.0.0)"}}},
+            "app":{"dependencies":{"host":{"specifier":"*","version":"1.0.0"},
+                "plugin":{"specifier":"2.0.0","version":"2.0.0(host@1.0.0)"}}}
+        },
+        "packages":{
+            "host@1.0.0":{"resolution":{"integrity":"sha512-host-1.0.0"}},
+            "plugin@2.0.0":{"resolution":{"integrity":"sha512-plugin-2.0.0"},"peerDependencies":{"host":"*"}},
+            "leaf@1.0.0":{"resolution":{"integrity":"sha512-leaf-1.0.0"}}
+        },
+        "snapshots":{
+            "host@1.0.0":{},"leaf@1.0.0":{},
+            "plugin@2.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0","leaf":"1.0.0"}}
+        }
+    });
+    let doc = out.project().unwrap();
+    for section in ["importers", "packages", "snapshots"] {
+        assert_eq!(doc[section], expected[section], "{section}");
+    }
+    out.validate(locksmith::ValidateOptions {
+        no_orphans: true,
+        ..Default::default()
+    })
+    .unwrap();
 }

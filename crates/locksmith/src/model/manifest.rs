@@ -133,9 +133,15 @@ pub(crate) fn declarations<'a>(
                 Some(value) => overrides.resolve(importer, name, value)?,
                 None => Some(Cow::Borrowed(specifier)),
             };
-            let Some(effective) = effective else { continue };
+            let Some(mut effective) = effective else {
+                continue;
+            };
             if field == "peerDependencies" {
-                let promoted = replacement.is_some() && !valid_peer_range(&effective);
+                let nonrange = replacement.is_some() && !valid_peer_range(&effective);
+                let promoted = nonrange && promotes_nonrange_peers(overrides.config);
+                if nonrange && !promoted {
+                    effective = Cow::Borrowed(specifier);
+                }
                 // pnpm 10 through 12.16 promoted a peer overridden to a local
                 // link even when the importer already declared it for development.
                 let replaces_dev = promoted
@@ -175,6 +181,15 @@ pub(crate) fn records_fallback_peers(config: &WorkspaceConfig) -> bool {
             12 => v >= &Version::from((12, 15, 0)),
             major => major > 12,
         })
+}
+
+/// pnpm 12.17 stopped adding non-range peer overrides to dependencies
+/// (pnpm #5391, v12.17 release notes).
+pub(crate) fn promotes_nonrange_peers(config: &WorkspaceConfig) -> bool {
+    config
+        .pnpm_version
+        .as_ref()
+        .is_none_or(|v| v < &node_semver::Version::from((12, 17, 0)))
 }
 
 pub(crate) fn promotes_over_optional(config: &WorkspaceConfig) -> bool {
@@ -635,7 +650,9 @@ impl<'a> Overrides<'a> {
                             || (promotes_over_optional(self.config)
                                 == promotes_over_optional(other.config)
                                 && records_fallback_peers(self.config)
-                                    == records_fallback_peers(other.config)))
+                                    == records_fallback_peers(other.config)
+                                && promotes_nonrange_peers(self.config)
+                                    == promotes_nonrange_peers(other.config)))
                 })
             })
     }
@@ -664,6 +681,8 @@ impl<'a> Overrides<'a> {
             == override_selector::npm_range_grammar(previous.config)
             && promotes_over_optional(self.config) == promotes_over_optional(previous.config)
             && records_fallback_peers(self.config) == records_fallback_peers(previous.config)
+            && self.config.override_tie_break == previous.config.override_tie_break
+            && promotes_nonrange_peers(self.config) == promotes_nonrange_peers(previous.config)
         {
             return Vec::new();
         }
