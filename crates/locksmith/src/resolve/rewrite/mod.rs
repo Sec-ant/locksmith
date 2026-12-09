@@ -896,6 +896,30 @@ mod optional_resolution_contracts {
     use serde_json::json;
 
     #[test]
+    fn javascript_optional_alias_checks_the_inner_range_and_preserves_other_selectors() {
+        for (runner, omitted) in [("10.28.2", true), ("10.29.1", false)] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            for group in ["dependencies", "optionalDependencies"] {
+                for (specifier, legacy_omission) in [
+                    ("npm:replacement@^1.2+build", true),
+                    ("npm:replacement@latest", false),
+                    ("npm:replacement@^1.2", false),
+                    ("npm:replacement@https://example.org/replacement.tgz", false),
+                    ("npm:replacement", false),
+                    ("^1.2+build", false),
+                ] {
+                    assert_eq!(
+                        unresolvable_optional_release(group, specifier, &config),
+                        group == "optionalDependencies" && omitted && legacy_omission,
+                        "{runner} {group} {specifier}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_optional_omission_requires_all_three_semantic_facts() {
         let default = WorkspaceConfig::default();
         for (runner, config) in [

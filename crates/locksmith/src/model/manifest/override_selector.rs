@@ -478,14 +478,16 @@ fn parse_versioned_atom(atom: &str, syntax: NpmRangeSyntax) -> Option<Comparator
         Cow::Borrowed(atom)
     };
     let atom = version_build(&normalized)?;
-    // The earlier x-range grammar allows a component following a
-    // wildcard. Validate that tail before discarding it.
-    if syntax != NpmRangeSyntax::OrderedWildcards {
-        let operand = atom.trim_start_matches(['<', '>', '=', '~', '^', 'v']);
-        let prefix = &atom[..atom.len() - operand.len()];
+    // Legacy x-ranges and all caret/tilde ranges allow components
+    // following a wildcard. Validate the tail before discarding it.
+    let operand = atom.trim_start_matches(['<', '>', '=', '~', '^', 'v']);
+    let prefix = &atom[..atom.len() - operand.len()];
+    if syntax != NpmRangeSyntax::OrderedWildcards || prefix.starts_with(['^', '~']) {
         let core = operand.split('-').next()?;
         let parts: Vec<_> = core.split('.').collect();
-        if parts.len() == 3 && parts.iter().any(|part| matches!(*part, "*" | "x" | "X")) {
+        if (2..=3).contains(&parts.len())
+            && parts.iter().any(|part| matches!(*part, "*" | "x" | "X"))
+        {
             let endpoint = hyphen_endpoint(operand, false)?;
             return parse_atom(&format!("{prefix}{endpoint}"));
         }
@@ -986,7 +988,15 @@ mod tests {
                 ("^ +foo 1.2.3", global_build),
                 ("1.0.0 - +build 2.0.0", global_build),
                 ("1.x.2", !ordered_wildcards),
+                ("x.2", !ordered_wildcards),
+                ("=1.x.2", !ordered_wildcards),
                 ("^1.x.2", true),
+                ("~1.x.2", true),
+                ("~>1.x.2", true),
+                ("^x.2", true),
+                ("x.02", false),
+                ("1.x.02", false),
+                ("^1.x.02", false),
                 ("^1.2.3+foo", true),
                 ("1.0.0+build - 2.0.0+other", true),
                 ("1.0.0 - 2+build", global_build),

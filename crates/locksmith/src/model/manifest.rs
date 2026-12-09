@@ -186,9 +186,28 @@ pub(crate) fn promotes_over_optional(config: &WorkspaceConfig) -> bool {
 
 pub(crate) fn unresolvable_optional_specifier(specifier: &str, config: &WorkspaceConfig) -> bool {
     let release = crate::model::pin::alias(specifier).map_or(specifier, |(_, v)| v);
-    config.runner_semantics().native_optional_release_grammar()
-        && release.parse::<node_semver::Range>().is_err()
-        && js_semver::Version::parse(release).is_ok()
+    if config.runner_semantics().native_optional_release_grammar() {
+        return release.parse::<node_semver::Range>().is_err()
+            && js_semver::Version::parse(release).is_ok();
+    }
+
+    // An npm alias can hide a runner-specific range even though the whole
+    // expression is not a peer range. Keep dist-tags and non-range protocols
+    // out of this check; require positive range evidence in another JS stage.
+    use crate::model::config::NpmRangeSyntax;
+    config.runner_semantics().npm_range_syntax().is_some()
+        && pin::alias(config.registry_specifier(specifier)).is_some_and(|(_, selector)| {
+            !config.valid_range(selector)
+                && !pin::is_dist_tag(selector)
+                && [
+                    NpmRangeSyntax::VersionBuild,
+                    NpmRangeSyntax::ComparatorBuild,
+                    NpmRangeSyntax::GlobalBuild,
+                    NpmRangeSyntax::OrderedWildcards,
+                ]
+                .into_iter()
+                .any(|syntax| NpmRange::parse_with_syntax(selector, syntax).is_some())
+        })
 }
 
 pub(crate) fn valid_peer_range(specifier: &str, config: &WorkspaceConfig) -> bool {

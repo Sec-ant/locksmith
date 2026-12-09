@@ -594,7 +594,9 @@ fn a_workspace_provider_cannot_transfer_a_concrete_peer_across_different_artifac
         let ours = Lockfile::parse(&ours.to_string()).unwrap();
         let error = merge(&base, &ours, &theirs, Some(&context)).unwrap_err();
         assert!(
-            matches!(&error, LockfileError::ResolutionRequired{path,..} if path.len()==4 && path[0]=="snapshots" && path[2]=="dependencies"),
+            matches!(&error, LockfileError::ResolutionRequired{path,..}
+                if (path.len()==4 && path[0]=="snapshots" && path[2]=="dependencies")
+                    || path == &["packages", artifact, "resolution"]),
             "{error}"
         );
     }

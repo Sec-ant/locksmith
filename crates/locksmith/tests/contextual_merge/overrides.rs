@@ -782,6 +782,14 @@ fn omitted_optional_edges_follow_parent_applicability_and_removal_transitions() 
             "12.21.0",
             "1.2.0",
         ),
+        (
+            "consumer>leaf",
+            "npm:leaf@^1.2+build",
+            "1.2.0",
+            "10.28.2",
+            "10.29.1",
+            "1.2.0",
+        ),
     ] {
         let rules = json!({selector:value});
         let config = |runner: &str| {

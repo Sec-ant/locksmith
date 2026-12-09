@@ -235,6 +235,7 @@ pub(crate) fn reconcile_workspace_peers(
     let mut initial_owners = BTreeMap::<String, BTreeSet<String>>::new();
     let mut source_owners = None;
     let mut retained = None;
+    let mut cache = NativeClosureCache::default();
     loop {
         let mut disputes = Vec::new();
         let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
@@ -321,7 +322,8 @@ pub(crate) fn reconcile_workspace_peers(
                 initial_owners.get(edge.key).unwrap_or(&no_owners),
             )?;
             if choices.first().is_some_and(|choice| {
-                current["snapshots"][edge.key][edge.group][edge.name] != choice.reference
+                choice.native.is_some()
+                    || current["snapshots"][edge.key][edge.group][edge.name] != choice.reference
             }) {
                 plans.push((
                     edge.key.to_owned(),
@@ -345,10 +347,7 @@ pub(crate) fn reconcile_workspace_peers(
             // each common choice in preference order against the staged graph.
             for choice in choices {
                 let reference = &choice.reference;
-                if current["snapshots"][&key][group][&name] == *reference {
-                    selected = true;
-                    break;
-                }
+                let same_reference = current["snapshots"][&key][group][&name] == *reference;
                 let Some(provider) = dispute.provider(inputs, &current, &choice) else {
                     continue;
                 };
@@ -363,10 +362,15 @@ pub(crate) fn reconcile_workspace_peers(
                         edited: Some((&key, group, &name)),
                     },
                     &mut retained,
+                    &mut cache,
                     &can_adopt,
                 ) else {
                     continue;
                 };
+                if same_reference && snapshots.is_empty() && packages.is_empty() {
+                    selected = true;
+                    break;
+                }
                 if !changed {
                     // Repeated states mean the consumer/provider constraints have
                     // not reached a fixed point.
@@ -380,6 +384,13 @@ pub(crate) fn reconcile_workspace_peers(
                     index.remove(&name, previous);
                     index.add(&name, reference);
                     index.add_snapshots(&snapshots);
+                }
+                // Adding records may change alias lookup, even for an unchanged
+                // edge. An ordinary edge edit changes only its owning body.
+                if snapshots.is_empty() && packages.is_empty() {
+                    cache.invalidate_body(&key);
+                } else {
+                    cache = NativeClosureCache::default();
                 }
                 let graph = current.to_mut();
                 install_closure(graph, snapshots, packages);
@@ -563,6 +574,47 @@ struct ClosureChoice<'a> {
     edited: Option<EditedEdge<'a>>,
 }
 
+type NativeWitness = (usize, String);
+
+/// Successful, fully retained native closures, indexed by each body read.
+/// Adding any record invalidates all checks because alias lookup can change.
+#[derive(Default)]
+struct NativeClosureCache {
+    checked: HashMap<NativeWitness, HashSet<String>>,
+    by_body: HashMap<String, HashSet<NativeWitness>>,
+}
+
+impl NativeClosureCache {
+    fn contains(&self, witness: &NativeWitness) -> bool {
+        self.checked.contains_key(witness)
+    }
+
+    fn record(&mut self, witness: NativeWitness, bodies: HashSet<String>) {
+        for body in &bodies {
+            self.by_body
+                .entry(body.clone())
+                .or_default()
+                .insert(witness.clone());
+        }
+        self.checked.insert(witness, bodies);
+    }
+
+    fn invalidate_body(&mut self, body: &str) {
+        if let Some(witnesses) = self.by_body.remove(body) {
+            for witness in witnesses {
+                for key in self.checked.remove(&witness).expect("indexed witness") {
+                    if let Some(entries) = self.by_body.get_mut(&key) {
+                        entries.remove(&witness);
+                        if entries.is_empty() {
+                            self.by_body.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Plan a full, already witnessed dependency closure. Existing records retain
 /// their selected bodies; new records come from one compatible input.
 fn provider_closure(
@@ -570,6 +622,7 @@ fn provider_closure(
     inputs: [&Value; 2],
     choice: ClosureChoice<'_>,
     retained: &mut Option<RetainedReferences>,
+    cache: &mut NativeClosureCache,
     can_adopt: &impl Fn(usize, &str, &Value) -> bool,
 ) -> Option<(Records, Records)> {
     let ClosureChoice {
@@ -596,8 +649,16 @@ fn provider_closure(
         if key != provider {
             return None;
         }
-        let (snapshots, packages) = witnessed_closure(output, inputs, side, provider, can_adopt)?;
+        let witness = (side, provider.to_owned());
+        if cache.contains(&witness) {
+            return Some((Records::new(), Records::new()));
+        }
+        let (snapshots, packages, bodies) =
+            witnessed_closure(output, inputs, side, provider, can_adopt)?;
         if snapshots.is_empty() {
+            if packages.is_empty() && native.is_some() {
+                cache.record(witness, bodies);
+            }
             return Some((snapshots, packages));
         }
         // Only missing providers need the retained-reference index. Build it
@@ -695,7 +756,7 @@ fn witnessed_closure(
     side: usize,
     root: &str,
     can_adopt: &impl Fn(usize, &str, &Value) -> bool,
-) -> Option<(Records, Records)> {
+) -> Option<(Records, Records, HashSet<String>)> {
     let input = inputs[side];
     let mut snapshots = Records::new();
     let mut packages = Records::new();
@@ -747,9 +808,9 @@ fn witnessed_closure(
     // the retained index checks old edges outside the adopted closure too.
     let combined_key =
         |name: &str, reference: &str| combined_snapshot_key(output, &snapshots, name, reference);
-    for key in seen {
-        let body = &input["snapshots"][&key];
-        let retained = output["snapshots"].get(&key);
+    for key in &seen {
+        let body = &input["snapshots"][key];
+        let retained = output["snapshots"].get(key);
         for (group, name, edge) in graph::dep_edges(body) {
             if retained.is_some_and(|existing| existing[group].get(name) != Some(edge)) {
                 continue;
@@ -763,7 +824,7 @@ fn witnessed_closure(
             }
         }
     }
-    Some((snapshots, packages))
+    Some((snapshots, packages, seen))
 }
 
 #[cfg(test)]
@@ -790,6 +851,7 @@ mod tests {
                 edited: None,
             },
             &mut None,
+            &mut NativeClosureCache::default(),
             can_adopt,
         )
         .ok_or_else(|| missing_provider(&["snapshots", provider]))?;
@@ -1138,6 +1200,7 @@ mod tests {
                     edited: edit,
                 },
                 &mut None,
+                &mut NativeClosureCache::default(),
                 &|_, _, _| true,
             )
         };
@@ -1338,6 +1401,75 @@ mod tests {
             Err(LockfileError::ResolutionRequired { .. })
         ));
         assert_eq!(staged, original);
+
+        // Equality of the selected reference does not witness its body.
+        staged["snapshots"][consumer]["dependencies"]["partner"] = second.into();
+        let original = staged.clone();
+        assert!(matches!(
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+        assert_eq!(staged, original);
+        staged["snapshots"][&key] = b["snapshots"][&key].clone();
+        staged["packages"]["leaf@2.0.0"] = b["packages"]["leaf@2.0.0"].clone();
+        staged["snapshots"]["leaf@2.0.0"] = b["snapshots"]["leaf@2.0.0"].clone();
+        assert!(
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_closure_cache_tracks_retained_body_dependencies() {
+        let donor = json!({
+            "packages":{"provider@1.0.0":{},"helper@1.0.0":{},"leaf@1.0.0":{}},
+            "snapshots":{
+                "provider@1.0.0":{"dependencies":{"helper":"1.0.0"}},
+                "helper@1.0.0":{"dependencies":{"leaf":"1.0.0"}},
+                "leaf@1.0.0":{}
+            }
+        });
+        let mut staged = donor.clone();
+        let mut cache = NativeClosureCache::default();
+        let witness = (0, "provider@1.0.0".to_owned());
+        let check = |output: &Value, cache: &mut NativeClosureCache| {
+            provider_closure(
+                output,
+                [&donor, &donor],
+                ClosureChoice {
+                    name: "provider",
+                    reference: "1.0.0",
+                    provider: "provider@1.0.0",
+                    native: Some(0),
+                    edited: None,
+                },
+                &mut None,
+                cache,
+                &|_, _, _| true,
+            )
+            .is_some()
+        };
+        assert!(check(&staged, &mut cache));
+        assert!(cache.contains(&witness));
+        cache.invalidate_body("unrelated@1.0.0");
+        assert!(cache.contains(&witness));
+        assert!(check(&staged, &mut cache));
+        cache.invalidate_body("helper@1.0.0");
+        assert!(!cache.contains(&witness));
+        assert!(cache.by_body.is_empty());
+        staged["snapshots"]["helper@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
+        assert!(!check(&staged, &mut cache));
+
+        // A body can be present before its package metadata has been
+        // materialized. A closure requiring additions is not cached.
+        staged = donor.clone();
+        staged["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf@1.0.0");
+        assert!(check(&staged, &mut cache));
+        assert!(!cache.contains(&witness));
     }
 
     #[test]
@@ -1418,6 +1550,7 @@ mod tests {
                     edited: None,
                 },
                 &mut None,
+                &mut NativeClosureCache::default(),
                 &|_, _, _| false,
             )
         };
