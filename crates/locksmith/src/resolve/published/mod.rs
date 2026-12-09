@@ -140,6 +140,12 @@ fn published_declarations(
                 continue;
             }
             let group = if promoted {
+                // Modern pnpm resolves optional declaration precedence
+                // before attempting the release. A bundled or unresolvable
+                // optional still suppresses a same-name promoted peer.
+                if effective_optional.contains(name.as_str()) && !promotes_over_optional {
+                    continue;
+                }
                 // Recent runners retain the authored peer metadata when a
                 // promoted dependency itself supplies that peer. It remains
                 // package metadata, not an external scope requirement.
@@ -155,12 +161,16 @@ fn published_declarations(
                         ),
                     );
                 }
-                match declarations.ordinary.get(name) {
-                    Some(("optionalDependencies", _)) if promotes_over_optional => {
-                        "optionalDependencies"
+                if effective_optional.contains(name.as_str()) {
+                    // Earlier native runners promote into the optional
+                    // group rather than turning it into a required edge.
+                    if super::unresolvable_optional_release("optionalDependencies", &spec, config) {
+                        declarations.ordinary.shift_remove(name);
+                        continue;
                     }
-                    Some(("optionalDependencies", _)) => continue,
-                    _ => "dependencies",
+                    "optionalDependencies"
+                } else {
+                    "dependencies"
                 }
             } else {
                 group
@@ -302,44 +312,36 @@ pub(crate) fn declaration(
     dependency_declaration(&raw, group, name, &path)
 }
 
-/// An omitted optional declaration may affect peer metadata even when it is
-/// bundled and therefore never materializes as a snapshot edge.
-pub(super) fn original_optional_declaration(
-    sources: &super::GraphSources<'_>,
-    package: &Value,
-    key: &str,
-    name: &str,
-    reason: &str,
-) -> Result<Option<(String, bool)>, LockfileError> {
-    let key = pin::package_key(key);
-    let path = ["snapshots", key, name];
-    let raw = published_manifest(
-        sources.registry,
-        sources.configuration,
-        package,
-        key,
-        &path,
-        reason,
-    )?;
-    Ok(
-        dependency_declaration(&raw, "optionalDependencies", name, &path)?
-            .map(|specifier| (specifier, bundles(&raw, name))),
-    )
-}
-
-/// Effective role of a declaration which had been suppressed by an ordinary
-/// optional dependency. A non-range peer override can promote it into the
-/// ordinary dependency graph rather than the enclosing peer scope.
+/// Effective role of a declaration, as computed by the same publication
+/// projection used for newly introduced releases.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum ExposedDependency {
     Peer(String, bool),
     Ordinary {
+        group: &'static str,
         specifier: String,
         peer_metadata: Option<(String, bool)>,
     },
 }
 
-/// Reconstruct the final declaration role from the same publication and
-/// rules used for newly introduced releases.
+impl PublishedDeclarations {
+    fn role(&self, name: &str) -> Option<ExposedDependency> {
+        if let Some((group, specifier)) = self.ordinary.get(name) {
+            Some(ExposedDependency::Ordinary {
+                group,
+                specifier: specifier.clone(),
+                peer_metadata: self.peers.get(name).cloned(),
+            })
+        } else {
+            self.peers
+                .get(name)
+                .map(|(range, optional)| ExposedDependency::Peer(range.clone(), *optional))
+        }
+    }
+}
+
+/// Reconstruct the final declaration role from the same publication used
+/// for registry expansion.
 pub(super) fn exposed_peer(
     sources: &super::GraphSources<'_>,
     package: &Value,
@@ -355,21 +357,38 @@ pub(super) fn exposed_peer(
         &["packages", key, "peerDependencies", name],
         "original peer declaration is required after removing an ordinary optional dependency",
     )?;
-    let declarations =
-        published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
-    if let Some((_, peer)) = declarations
-        .external_peers()
-        .find(|(peer, _)| peer.as_str() == name)
-    {
-        return Ok(Some(ExposedDependency::Peer(peer.0.clone(), peer.1)));
+    Ok(published_declarations(&raw, key, &sources.final_rules, sources.configuration)?.role(name))
+}
+
+/// A runner can change a same-name optional/peer declaration's effective
+/// role without retaining peer metadata in the source lock. Compare the
+/// source and final publication projections, not merely the optional
+/// selector or the recorded edge's group.
+pub(super) fn runner_optional_transition(
+    sources: &super::GraphSources<'_>,
+    side: usize,
+    package: &Value,
+    key: &str,
+    name: &str,
+) -> Result<Option<Option<ExposedDependency>>, LockfileError> {
+    let key = pin::package_key(key);
+    let path = ["snapshots", key, name];
+    let raw = published_manifest(
+        sources.registry,
+        sources.configuration,
+        package,
+        key,
+        &path,
+        "original optional dependency declaration is required after changing the override range grammar",
+    )?;
+    if dependency_declaration(&raw, "optionalDependencies", name, &path)?.is_none() {
+        return Ok(None);
     }
-    Ok(declarations
-        .ordinary
-        .get(name)
-        .map(|(_, specifier)| ExposedDependency::Ordinary {
-            specifier: specifier.clone(),
-            peer_metadata: declarations.peers.get(name).cloned(),
-        }))
+    let source = &sources.inputs[side].rules;
+    let before = published_declarations(&raw, key, source, source.configuration())?.role(name);
+    let after =
+        published_declarations(&raw, key, &sources.final_rules, sources.configuration)?.role(name);
+    Ok((before != after).then_some(after))
 }
 
 /// Metadata can record a local peer fallback even though the ordinary edge
@@ -904,6 +923,32 @@ fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDecla
 #[cfg(test)]
 mod declaration_contracts {
     use super::*;
+
+    #[test]
+    fn early_native_promotion_that_cannot_resolve_omits_the_optional_edge() {
+        let legacy_only = "1.0.900719925474100";
+        let raw = json!({"name":"consumer","version":"1.0.0",
+            "optionalDependencies":{"leaf":"1.2.0"},"peerDependencies":{"leaf":"^0.5"}});
+        let document = json!({"overrides":{"consumer>leaf@^0.5":legacy_only}});
+        // 12.15 promotes the non-range selector into the optional group;
+        // the selected release is outside the native resolver's grammar.
+        // 12.21 preserves the original ordinary optional declaration.
+        for (runner, omitted) in [("12.15.0", true), ("12.21.0", false)] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&document, &runner.parse().unwrap()).unwrap();
+            let rules = manifest::Overrides::new(&document, &config);
+            let declarations =
+                published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
+            if omitted {
+                assert!(declarations.role("leaf").is_none());
+            } else {
+                assert!(
+                    matches!(declarations.role("leaf"),Some(ExposedDependency::Ordinary{group:"optionalDependencies",specifier,..}) if specifier=="1.2.0")
+                );
+            }
+            assert!(declarations.peers.is_empty());
+        }
+    }
 
     #[test]
     fn published_dependency_group_distinguishes_absence_from_invalidity() {

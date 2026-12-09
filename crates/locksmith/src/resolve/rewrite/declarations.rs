@@ -38,6 +38,7 @@ pub(super) fn repair_peer_declarations(
     side: usize,
     package: &Value,
     body: &Value,
+    reconciled: &BTreeSet<String>,
     sources: &GraphSources<'_>,
 ) -> Result<(Value, BTreeSet<String>), LockfileError> {
     let mut result = package.clone();
@@ -53,6 +54,9 @@ pub(super) fn repair_peer_declarations(
         .into_iter()
         .flatten()
     {
+        if reconciled.contains(name) {
+            continue;
+        }
         let before = sources.inputs[side]
             .rules
             .relevant(name, parent_name, parent_version);
@@ -177,6 +181,7 @@ pub(super) fn restore_exposed_peers(
         &Value::Null,
     ) {
         if !changes.removed.contains(name)
+            || changes.omitted_optional.contains(name)
             || body["optionalDependencies"].get(name).is_none()
             || package["peerDependencies"].get(name).is_some()
             || source.document["packages"][package_key]["peerDependencies"]
@@ -217,6 +222,7 @@ pub(super) fn restore_exposed_peers(
                 expose_peer(package, changes, name, range, optional);
             }
             Some(ExposedDependency::Ordinary {
+                group,
                 specifier,
                 peer_metadata,
             }) => {
@@ -224,10 +230,10 @@ pub(super) fn restore_exposed_peers(
                     record_peer_metadata(package, name, range, optional);
                 }
                 let previous = previous.resolve(peers);
-                let (reference, required) = resolve_promoted_dependency(
+                let (reference, required) = resolve_reconstructed_dependency(
                     key, name, &specifier, previous, metadata, sources, peers,
                 )?;
-                insert_promoted_edge(result, previous, name, reference);
+                insert_reconstructed_edge(result, previous, group, name, reference);
                 changes.removed.remove(name);
                 changes.changed.insert(name.to_owned());
                 extended.insert(name.to_owned());
@@ -256,9 +262,9 @@ fn witnessed_exposed_declaration(
             package["peerDependenciesMeta"][name]["optional"] == true,
         )
     });
-    let ordinary = body["dependencies"][name].as_str();
+    let ordinary = graph::dependency(body, name);
     if let Some((range, optional)) = &peer_metadata {
-        let external = if let Some(reference) = ordinary {
+        let external = if let Some((_, reference)) = ordinary {
             // Peer keys encode the canonical provider name (including alias
             // targets). An unrelated suffix does not make a local fallback
             // external. An opaque key gives no safe evidence of this role.
@@ -272,9 +278,10 @@ fn witnessed_exposed_declaration(
             return Some(Some(ExposedDependency::Peer(range.clone(), *optional)));
         }
     }
-    Some(ordinary.map(|reference| {
+    Some(ordinary.map(|(group, reference)| {
         let reference = pin::package_key(reference);
         ExposedDependency::Ordinary {
+            group,
             specifier: if reference.starts_with("link:") || reference.rsplit_once('@').is_none() {
                 reference.to_owned()
             } else {
@@ -285,14 +292,20 @@ fn witnessed_exposed_declaration(
     }))
 }
 
-fn insert_promoted_edge(
+fn insert_reconstructed_edge(
     result: &mut Value,
     previous: &mut BTreeMap<String, String>,
+    group: &str,
     name: &str,
     reference: String,
 ) {
-    graph::remove_from_section(result, "optionalDependencies", name);
-    result["dependencies"][name] = json!(reference);
+    let other = if group == "dependencies" {
+        "optionalDependencies"
+    } else {
+        "dependencies"
+    };
+    graph::remove_from_section(result, other, name);
+    result[group][name] = json!(reference);
     previous.insert(name.into(), reference);
 }
 
@@ -356,24 +369,18 @@ pub(super) fn retirement_candidates(
     retired
 }
 
-/// An absent optional edge is witnessed only by the same artifact in a
-/// compatible installation under equivalent rules. An unrelated empty
-/// snapshot is not evidence that the current dependency fails to resolve.
-fn witnesses_optional_absence(
+/// A final dependency role is evidenced by a snapshot of the same artifact
+/// in a compatible installation under equivalent rules.
+fn witnesses_dependency_role(
     package: &Value,
     candidate: Option<&Value>,
     snapshot: Option<&Value>,
-    name: &str,
     compatible: bool,
     equivalent_rules: bool,
 ) -> bool {
     match (compatible, equivalent_rules, candidate, snapshot) {
-        (true, true, Some(candidate), Some(body)) => {
+        (true, true, Some(candidate), Some(_)) => {
             candidate.get("resolution") == package.get("resolution")
-                && (body["optionalDependencies"].get(name).is_none()
-                    // The effective optional declaration would suppress this
-                    // peer, so a native final peer also witnesses its absence.
-                    || candidate["peerDependencies"].get(name).is_some())
         }
         _ => false,
     }
@@ -431,7 +438,7 @@ fn resolve_locked_declaration(
     selected
 }
 
-fn resolve_promoted_dependency(
+fn resolve_reconstructed_dependency(
     key: &str,
     name: &str,
     desired: &str,
@@ -451,7 +458,7 @@ fn resolve_promoted_dependency(
             desired,
             sources.configuration,
             sources.registry,
-            format!("no locked resolution satisfies promoted dependency {desired}"),
+            format!("no locked resolution satisfies reconstructed dependency {desired}"),
         )
     })
 }
@@ -493,6 +500,16 @@ pub(super) fn extend_dependencies(
         .filter(|name| {
             graph::dependency(result, name).is_none()
                 || package["peerDependencies"].get(*name).is_some()
+                || (result["dependencies"].get(*name).is_some()
+                    && source
+                        .rules
+                        .relevant(name, parent_name, parent_version)
+                        .iter()
+                        .any(|rule| {
+                            rule.value.as_str().is_some_and(|value| {
+                                value != "-" && !crate::model::manifest::valid_peer_range(value)
+                            })
+                        }))
         })
         .collect();
     if additions.is_empty() && omitted.is_empty() {
@@ -500,21 +517,19 @@ pub(super) fn extend_dependencies(
     }
     let parent = json!({"name":parent_name,"version":parent_version});
     let ignores_optional = sources.final_rules.optional_exclusion()?;
-    let mut restored = Vec::new();
-    let mut promoted = BTreeMap::new();
+    let mut reconstructed = BTreeMap::new();
     for name in omitted {
         if ignores_optional(name) {
             continue;
         }
-        let witnessed_absence = sources.order.iter().find_map(|&side| {
+        let witnessed = sources.order.iter().find_map(|&side| {
             let other = &sources.inputs[side];
             let candidate = other.document["packages"].get(package_key);
             let snapshot = other.document["snapshots"].get(key);
-            witnesses_optional_absence(
+            witnesses_dependency_role(
                 package,
                 candidate,
                 snapshot,
-                name,
                 other.compatibility.unchanged(key),
                 other.rules.same_applicable_rules(
                     &sources.final_rules,
@@ -533,27 +548,22 @@ pub(super) fn extend_dependencies(
             })
             .flatten()
         });
-        if let Some(witnessed) = witnessed_absence {
-            match witnessed {
-                Some(ExposedDependency::Peer(range, optional)) => {
-                    if package["peerDependencies"].get(name).is_none() {
-                        exposed_peers.insert(name.to_owned(), (range, optional));
-                    }
-                }
-                Some(ExposedDependency::Ordinary {
-                    specifier,
-                    peer_metadata,
-                }) => {
-                    promoted.insert(name, specifier);
-                    if let Some(peer) = peer_metadata {
-                        ordinary_peer_metadata.insert(name.to_owned(), peer);
-                    }
-                    if package["peerDependencies"].get(name).is_some() {
-                        suppressed_peers.insert(name.to_owned());
-                    }
-                }
-                None if package["peerDependencies"].get(name).is_some() => {
-                    suppressed_peers.insert(name.to_owned());
+        let role = if let Some(witnessed) = witnessed {
+            witnessed
+        } else {
+            let Some(role) =
+                published::runner_optional_transition(sources, side, package, key, name)?
+            else {
+                continue;
+            };
+            role
+        };
+        let had_peer = package["peerDependencies"].get(name).is_some();
+        match role {
+            Some(ExposedDependency::Peer(range, optional)) => {
+                if !had_peer {
+                    exposed_peers.insert(name.to_owned(), (range, optional));
+                    // An old ordinary promoted edge is not an external binding.
                     if graph::dependency(result, name).is_some() {
                         for group in ["dependencies", "optionalDependencies"] {
                             graph::remove_from_section(result, group, name);
@@ -561,67 +571,39 @@ pub(super) fn extend_dependencies(
                         removed_peers.insert(name.to_owned());
                     }
                 }
-                None => {}
             }
-            continue;
-        }
-        let Some((original, bundled)) = published::original_optional_declaration(
-            sources,
-            package,
-            key,
-            name,
-            "original optional dependency declaration is required after changing the override range grammar",
-        )?
-        else {
-            continue;
-        };
-        let before = source.rules.apply(&parent, ".", name, &original)?;
-        let after = sources.final_rules.apply(&parent, ".", name, &original)?;
-        if before == after {
-            continue;
-        }
-        if after.is_none() {
-            if package["peerDependencies"].get(name).is_none()
-                && let Some(declaration) = published::exposed_peer(sources, package, key, name)?
-            {
-                match declaration {
-                    ExposedDependency::Peer(range, optional) => {
-                        exposed_peers.insert(name.to_owned(), (range, optional));
-                    }
-                    ExposedDependency::Ordinary {
-                        specifier,
-                        peer_metadata,
-                    } => {
-                        promoted.insert(name, specifier);
-                        if let Some(peer) = peer_metadata {
-                            ordinary_peer_metadata.insert(name.to_owned(), peer);
-                        }
-                    }
+            Some(ExposedDependency::Ordinary {
+                group,
+                specifier,
+                peer_metadata,
+            }) => {
+                reconstructed.insert(name, (group, specifier));
+                if let Some(peer) = peer_metadata {
+                    ordinary_peer_metadata.insert(name.to_owned(), peer);
+                }
+                if had_peer {
+                    suppressed_peers.insert(name.to_owned());
                 }
             }
-        } else {
-            restored.push((name, original, bundled));
+            None => {
+                if had_peer {
+                    suppressed_peers.insert(name.to_owned());
+                }
+                if graph::dependency(result, name).is_some() {
+                    for group in ["dependencies", "optionalDependencies"] {
+                        graph::remove_from_section(result, group, name);
+                    }
+                    removed_peers.insert(name.to_owned());
+                }
+            }
         }
     }
     let previous = previous.resolve(peers);
-    for (group, name, specifier, restored_optional, bundled) in additions
-        .iter()
-        .map(
-            |&crate::model::config::ExtensionAddition {
-                 group,
-                 name,
-                 specifier,
-             }| (group, name, specifier, false, false),
-        )
-        .chain(restored.iter().map(|(name, original, bundled)| {
-            (
-                "optionalDependencies",
-                *name,
-                original.as_str(),
-                true,
-                *bundled,
-            )
-        }))
+    for &crate::model::config::ExtensionAddition {
+        group,
+        name,
+        specifier,
+    } in additions
     {
         if group == "optionalDependencies" && ignores_optional(name) {
             continue;
@@ -629,87 +611,46 @@ pub(super) fn extend_dependencies(
         let Some(desired) = sources.final_rules.apply(&parent, ".", name, specifier)? else {
             continue;
         };
-        // pnpm's effective ordinary optional declaration takes precedence
-        // over a same-name peer declaration, even when no provider resolves.
-        // The published release, not a pin coincidence, establishes that role.
-        let declared_peer = package["peerDependencies"].get(name).is_some();
-        if restored_optional && declared_peer {
-            suppressed_peers.insert(name.to_owned());
-        }
-        if restored_optional
-            && (bundled
-                || super::unresolvable_optional_release(group, &desired, sources.configuration))
-        {
-            // A bundled or unresolvable optional takes precedence in package
-            // metadata without introducing an ordinary snapshot edge. Retire
-            // any old external peer edge and its identity as well.
-            if declared_peer && graph::dependency(result, name).is_some() {
-                for group in ["dependencies", "optionalDependencies"] {
-                    graph::remove_from_section(result, group, name);
-                }
-                removed_peers.insert(name.to_owned());
-            }
-            continue;
-        }
-        if (!restored_optional && declared_peer)
-            || (!restored_optional
-                && sources.inputs[side]
-                    .rules
-                    .relevant(name, parent_name, parent_version)
-                    .iter()
-                    .any(|rule| rule.value.as_str() == Some("-")))
+        if package["peerDependencies"].get(name).is_some()
+            || sources.inputs[side]
+                .rules
+                .relevant(name, parent_name, parent_version)
+                .iter()
+                .any(|rule| rule.value.as_str() == Some("-"))
         {
             return Err(missing(
                 &["snapshots", key, name],
                 "adding an extension to a peer or previously removed dependency requires its original declaration",
             ));
         }
-        if !(restored_optional && declared_peer)
-            && (result.get(group).and_then(|m| m.get(name)).is_some()
-                || (group == "dependencies"
-                    && result
-                        .get("optionalDependencies")
-                        .and_then(|m| m.get(name))
-                        .is_some()))
+        if result.get(group).and_then(|m| m.get(name)).is_some()
+            || (group == "dependencies"
+                && result
+                    .get("optionalDependencies")
+                    .and_then(|m| m.get(name))
+                    .is_some())
         {
             continue;
         }
-        let (actual_name, _) = sources.configuration.registry_request(name, &desired);
-        let selected =
-            resolve_locked_declaration(name, &desired, previous, metadata, sources, peers);
-        let (reference, required) = selected.ok_or_else(|| {
-            if restored_optional {
-                return published::need_version(
-                    &["snapshots", key, name],
-                    actual_name,
-                    &desired,
-                    sources.configuration,
-                    sources.registry,
-                    format!("no locked resolution satisfies optional dependency {desired}"),
-                );
-            }
-            missing(
-                &["snapshots", key, name],
-                format!("no locked resolution satisfies extension {desired}"),
-            )
-        })?;
-        if group == "optionalDependencies" {
-            graph::remove_from_section(result, "dependencies", name);
-        }
-        if result.get(group).is_none() {
-            result[group] = json!({});
-        }
-        result[group][name] = json!(reference);
-        previous.insert(name.into(), reference);
-        changed.insert(name.into());
+        let (reference, required) =
+            resolve_locked_declaration(name, &desired, previous, metadata, sources, peers)
+                .ok_or_else(|| {
+                    missing(
+                        &["snapshots", key, name],
+                        format!("no locked resolution satisfies extension {desired}"),
+                    )
+                })?;
+        insert_reconstructed_edge(result, previous, group, name, reference);
+        changed.insert(name.to_owned());
         if !required.is_empty() {
-            requirements.insert(name.into(), required);
+            requirements.insert(name.to_owned(), required);
         }
     }
-    for (name, desired) in promoted {
-        let (reference, required) =
-            resolve_promoted_dependency(key, name, &desired, previous, metadata, sources, peers)?;
-        insert_promoted_edge(result, previous, name, reference);
+    for (name, (group, desired)) in reconstructed {
+        let (reference, required) = resolve_reconstructed_dependency(
+            key, name, &desired, previous, metadata, sources, peers,
+        )?;
+        insert_reconstructed_edge(result, previous, group, name, reference);
         changed.insert(name.to_owned());
         if !required.is_empty() {
             requirements.insert(name.to_owned(), required);
@@ -800,7 +741,8 @@ mod transition_contracts {
                     order: [0, 1, 2, 3],
                     candidates: Default::default(),
                 };
-                let result = repair_peer_declarations(key, 0, &package, &body, &sources);
+                let result =
+                    repair_peer_declarations(key, 0, &package, &body, &BTreeSet::new(), &sources);
                 match (expected, bound) {
                     (None, true) => assert!(result.unwrap_err().to_string().contains(
                         "removing a peer override requires the original dependency declarations"
@@ -823,11 +765,10 @@ mod transition_contracts {
         let ordinary = json!({"dependencies":{"leaf":"1.0.0"}});
         let optional = json!({"optionalDependencies":{"leaf":"1.0.0"}});
         let optional_peer = json!({"resolution":{"integrity":"original"},"peerDependencies":{"leaf":"^1"},"peerDependenciesMeta":{"leaf":{"optional":true}}});
-        assert!(witnesses_optional_absence(
+        assert!(witnesses_dependency_role(
             &package,
             Some(&optional_peer),
             Some(&optional),
-            "leaf",
             true,
             true
         ));
@@ -835,14 +776,14 @@ mod transition_contracts {
             for (snapshot, omitted) in [
                 (Some(&empty), true),
                 (Some(&ordinary), true),
-                (Some(&optional), false),
+                (Some(&optional), true),
                 (None, false),
             ] {
                 for compatible in [false, true] {
                     for equivalent in [false, true] {
                         assert_eq!(
-                            witnesses_optional_absence(
-                                &package, candidate, snapshot, "leaf", compatible, equivalent
+                            witnesses_dependency_role(
+                                &package, candidate, snapshot, compatible, equivalent
                             ),
                             same && omitted && compatible && equivalent
                         );
@@ -905,7 +846,7 @@ mod transition_contracts {
         ] {
             assert!(
                 matches!(witnessed_exposed_declaration(&package,&body,key,"leaf"),
-                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:Some((range,true))}))
+                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:Some((range,true)),..}))
                 if specifier=="npm:replacement@0.5.0" && range=="^0.5")
             );
         }
@@ -931,7 +872,7 @@ mod transition_contracts {
             let body = json!({"dependencies":{"leaf":reference}});
             assert!(
                 matches!(witnessed_exposed_declaration(&json!({}),&body,"consumer@1.0.0","leaf"),
-                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:None})) if specifier==expected)
+                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:None,..})) if specifier==expected)
             );
         }
         assert!(matches!(
@@ -1134,7 +1075,7 @@ mod transition_contracts {
         let mut peers = peer::Merger::new([Some(&empty), Some(&empty), Some(&empty)]);
         let previous = BTreeMap::new();
         assert_eq!(
-            resolve_promoted_dependency(
+            resolve_reconstructed_dependency(
                 "consumer@1.0.0",
                 "leaf",
                 "link:local",
@@ -1146,7 +1087,7 @@ mod transition_contracts {
             .unwrap(),
             ("link:local".into(), BTreeSet::new())
         );
-        let error = resolve_promoted_dependency(
+        let error = resolve_reconstructed_dependency(
             "consumer@1.0.0",
             "leaf",
             "npm:replacement@0.5.0",
@@ -1216,6 +1157,137 @@ mod transition_contracts {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn removing_optional_or_promoted_edges_uses_the_final_role_witness() {
+        let key = "consumer@1.0.0";
+        let package = json!({"resolution":{"integrity":"same"}});
+        let config = |rules: &Value, runner: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        // A source optional may be explicitly removed without exposing any
+        // peer. A compatible final witness proves the already-removed edge
+        // should remain absent, so no publication is needed.
+        let rules = json!({"consumer>leaf@> =1.0.0":"-"});
+        let modern = config(&rules, "12.21.0");
+        let legacy = config(&rules, "11.28.12");
+        let initial = json!({"optionalDependencies":{"leaf":"1.2.0"}});
+        let source = json!({"overrides":rules,"packages":{key:package},"snapshots":{key:initial}});
+        let target = json!({"overrides":rules,"packages":{key:package},"snapshots":{key:{}}});
+        let docs = [&source, &target, &source, &source];
+        let sources = stage_sources(
+            docs,
+            [&modern, &legacy, &modern, &modern],
+            &target,
+            &legacy,
+            None,
+        );
+        let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+        let mut previous = SnapshotProviders {
+            source: None,
+            providers: Default::default(),
+        };
+        let mut result = json!({});
+        let mut repaired = package.clone();
+        let mut extended = BTreeSet::new();
+        let mut changes = DependencyChanges {
+            removed: BTreeSet::from(["leaf".into()]),
+            ..Default::default()
+        };
+        restore_exposed_peers(
+            key,
+            0,
+            &mut repaired,
+            &initial,
+            &mut result,
+            &mut previous,
+            &mut changes,
+            &mut extended,
+            &target,
+            &sources,
+            &mut peers,
+        )
+        .unwrap();
+        assert_eq!(repaired, package);
+        assert_eq!(result, json!({}));
+        assert_eq!(changes.removed, BTreeSet::from(["leaf".into()]));
+        assert!(
+            changes.changed.is_empty() && changes.changed_peers.is_empty() && extended.is_empty()
+        );
+
+        // The old runner promoted a peer into an ordinary dependency,
+        // without retaining peer metadata. The final runner keeps its
+        // authored peer range. Its new binding must be scoped afresh.
+        let old_rules =
+            json!({"consumer>leaf@> =1.0.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"});
+        let new_rules = json!({"consumer>leaf@1.2.0":"-"});
+        let before = config(&old_rules, "11.28.6");
+        let after = config(&new_rules, "12.21.0");
+        let initial = json!({"dependencies":{"leaf":"replacement@0.5.0"}});
+        let source = json!({"overrides":old_rules,"packages":{key:package,"replacement@0.5.0":{}},"snapshots":{key:initial,"replacement@0.5.0":{}}});
+        let mut target_package = package.clone();
+        target_package["peerDependencies"] = json!({"leaf":"^0.5"});
+        target_package["peerDependenciesMeta"] = json!({"leaf":{"optional":true}});
+        let target =
+            json!({"overrides":new_rules,"packages":{key:target_package},"snapshots":{key:{}}});
+        let docs = [&source, &target, &source, &source];
+        let sources = stage_sources(
+            docs,
+            [&before, &after, &before, &before],
+            &target,
+            &after,
+            None,
+        );
+        let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+        let mut previous = SnapshotProviders {
+            source: None,
+            providers: Default::default(),
+        };
+        let mut result = initial.clone();
+        let extended = extend_dependencies(
+            key,
+            0,
+            &mut result,
+            &mut previous,
+            &target,
+            &sources,
+            &mut peers,
+        )
+        .unwrap();
+        assert_eq!(result, json!({}));
+        assert_eq!(
+            extended.exposed_peers,
+            BTreeMap::from([("leaf".into(), ("^0.5".into(), true))])
+        );
+        assert_eq!(extended.removed_peers, BTreeSet::from(["leaf".into()]));
+    }
+
+    #[test]
+    fn opaque_full_snapshot_key_is_preserved_without_parent_identity() {
+        // Snapshot lookup also supports direct artifact references. An
+        // opaque full key has no package name/version on which to evaluate
+        // parent-qualified overrides; preserve its already recorded body.
+        let key = "https://example.org/archive.tgz";
+        let package = json!({"resolution":{"tarball":key}});
+        let body = json!({"dependencies":{"leaf":"1.0.0"}});
+        let old = json!({"packages":{key:package,"leaf@1.0.0":{}},"snapshots":{key:body,"leaf@1.0.0":{}}});
+        let new = json!({"overrides":{"consumer>leaf":"2.0.0"}});
+        let old_cfg = WorkspaceConfig::default();
+        let new_cfg = WorkspaceConfig::from_pnpm(&new).unwrap();
+        let docs = [&old; 4];
+        let sources = stage_sources(docs, [&old_cfg; 4], &new, &new_cfg, None);
+        let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+        let repaired =
+            super::super::repair_snapshot(key, 0, &body, &package, &new, &sources, &mut peers)
+                .unwrap();
+        assert_eq!(repaired.body, body);
+        assert_eq!(repaired.package, package);
+        assert!(!repaired.extended);
     }
 
     #[test]

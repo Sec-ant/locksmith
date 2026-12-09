@@ -270,6 +270,31 @@ fn merging_deletions_omits_the_empty_importer_dependency_group() {
 }
 
 #[test]
+fn explicit_empty_importer_groups_are_omitted_after_whole_record_shortcuts() {
+    for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let doc = |importer| {
+            lock(graph(
+                json!({"app":importer,"other":{"dependencies":{"b":dep("1.0.0")}}}),
+                json!({"a@1.0.0":{},"b@1.0.0":{}}),
+            ))
+        };
+        let base = doc(json!({group:{"a":dep("1.0.0")}}));
+        let empty = doc(json!({group:{}}));
+        for (ours, theirs) in [(&empty, &empty), (&empty, &base), (&base, &empty)] {
+            let merged = merge(&base, ours, theirs, None).unwrap();
+            let result = merged.project().unwrap();
+            assert_eq!(result["importers"]["app"], json!({}));
+            assert_eq!(
+                result["importers"]["other"]["dependencies"],
+                json!({"b":dep("1.0.0")})
+            );
+            assert!(result["snapshots"].get("a@1.0.0").is_none());
+            assert!(result["packages"].get("a@1.0.0").is_none());
+        }
+    }
+}
+
+#[test]
 fn removing_the_last_pin_merges_with_a_sibling_edit_and_conflicts_with_an_edit_to_that_pin() {
     let doc = |importer| {
         lock(graph(

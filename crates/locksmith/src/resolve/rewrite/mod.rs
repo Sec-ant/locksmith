@@ -43,20 +43,18 @@ pub(super) fn repair_snapshot(
     sources: &GraphSources<'_>,
     peers: &mut peer::Merger<'_>,
 ) -> Result<RepairedSnapshot, LockfileError> {
-    let (mut package, mut changed_peers) =
-        repair_peer_declarations(pin::package_key(key), side, package, body, sources)?;
     let unchanged = |package| RepairedSnapshot {
         body: body.clone(),
         package,
         peers: PeerChanges::default(),
         extended: false,
     };
-    if snapshot_materialized(side, body, sources, peers) && changed_peers.is_empty() {
-        return Ok(unchanged(package));
+    if snapshot_materialized(side, body, sources, peers) {
+        return Ok(unchanged(package.clone()));
     }
     let mut previous = snapshot_providers(key, side, body)?;
     let Some((parent_name, parent_version)) = pin::package_key(key).rsplit_once('@') else {
-        return Ok(unchanged(package));
+        return Ok(unchanged(package.clone()));
     };
     let mut result = body.clone();
     let declarations::ExtendedDependencies {
@@ -74,6 +72,14 @@ pub(super) fn repair_snapshot(
         metadata,
         sources,
         peers,
+    )?;
+    let (mut package, mut changed_peers) = repair_peer_declarations(
+        pin::package_key(key),
+        side,
+        package,
+        body,
+        &suppressed_peers,
+        sources,
     )?;
     for name in suppressed_peers {
         for group in ["peerDependencies", "peerDependenciesMeta"] {
@@ -237,6 +243,7 @@ struct DependencyChanges {
     changed: BTreeSet<String>,
     changed_peers: BTreeSet<String>,
     removed: BTreeSet<String>,
+    omitted_optional: BTreeSet<String>,
     unresolved: BTreeSet<String>,
     added_peers: PeerRequirements,
     changed_contexts: PeerRequirements,
@@ -406,7 +413,12 @@ impl SnapshotRepair<'_, '_> {
         } else if !before.is_empty() && after.is_empty() {
             "original dependency declaration is required after removing an override"
         } else {
-            return Ok(expected);
+            // Every relevant target selector is unconditional here. Use
+            // the complete final rule context, including parent-qualified
+            // rules, rather than the provisional unqualified replacement.
+            return sources
+                .final_rules
+                .apply(&self.parent, ".", name, pin::package_key(reference));
         };
         let Some(declared) =
             super::published::original(sources, package, key, group, name, reason)?
@@ -416,12 +428,6 @@ impl SnapshotRepair<'_, '_> {
         let effective = sources
             .final_rules
             .apply(&self.parent, ".", name, &declared)?;
-        if effective
-            .as_deref()
-            .is_some_and(|s| unresolvable_optional_release(group, s, sources.configuration))
-        {
-            return Ok(None);
-        }
         Ok(effective.map(|value| Cow::Owned(value.into_owned())))
     }
 
@@ -457,6 +463,16 @@ impl SnapshotRepair<'_, '_> {
             changes.changed_peers.contains(name),
             ignores_optional,
         )?;
+        // Omission depends on the final effective selector, whether it came
+        // from a fixed override, a publication, or a locked final witness.
+        if !own_peer
+            && expected.as_deref().is_some_and(|desired| {
+                unresolvable_optional_release(group, desired, sources.configuration)
+            })
+        {
+            expected = None;
+            changes.omitted_optional.insert(name.to_owned());
+        }
         let mut needs_override = expected.as_ref().is_none_or(|range| {
             range.as_ref() != pin::package_key(reference)
                 && !catalog::accepts_pin_from(
@@ -517,7 +533,7 @@ impl SnapshotRepair<'_, '_> {
             return Ok(());
         }
         let Some(expected) = expected else {
-            result[group].as_object_mut().unwrap().remove(name);
+            graph::remove_from_section(result, group, name);
             changes.removed.insert(name.into());
             return Ok(());
         };

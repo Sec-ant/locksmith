@@ -425,6 +425,22 @@ fn a_matching_workspace_install_can_bind_a_cyclic_peer_to_the_inner_sibling() {
     }
     // The host release alone cannot distinguish two partners with different
     // providers or peer suffixes; check the exact selected inner sibling.
+    let candidate_doc = candidate.project().unwrap();
+    let output_doc = out.project().unwrap();
+    let layer_path = ["layer-0", "layer-1"].map(str::to_owned);
+    assert_eq!(
+        trace_path(output_doc, "apps/w0", &layer_path),
+        trace_path(candidate_doc, "apps/w0", &layer_path),
+        "w0 selects the witnessed inner layer"
+    );
+    let candidate_local = inner_layer(candidate_doc, 0, graph.shadow.len());
+    let output_local = inner_layer(output_doc, 0, graph.shadow.len());
+    for name in ["plugin", "partner"] {
+        assert_eq!(
+            output_local[name], candidate_local[name],
+            "w0's selected inner {name}"
+        );
+    }
     for lock in [&candidate, &out] {
         let doc = lock.project().unwrap();
         let local = inner_layer(doc, 0, graph.shadow.len());
@@ -985,6 +1001,7 @@ fn shared_peer_selection_materializes_the_preferred_witness_closure() {
 
     // A source closure with a changed parent rule cannot establish the
     // final declaration, even if that dependency is absent in the source.
+    // Keep the installed provider instead when both scopes accept it.
     let incompatible = document("2.0.0", json!({"partner>unused":"1.0.0"}));
     let incompatible_cfg =
         WorkspaceConfig::from_pnpm(&json!({"overrides":{"partner>unused":"1.0.0"}})).unwrap();
@@ -993,8 +1010,10 @@ fn shared_peer_selection_materializes_the_preferred_witness_closure() {
         configurations: [&incompatible_cfg; 3],
         ..context
     };
-    assert!(matches!(
-        merge(&a, &a, &incompatible, Some(&incompatible_context)),
-        Err(LockfileError::ResolutionRequired { .. })
-    ));
+    let installed = merge(&a, &a, &incompatible, Some(&incompatible_context)).unwrap();
+    assert_eq!(
+        installed.project().unwrap()["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+        "1.0.0(host@2.0.0)"
+    );
+    installed.validate(Default::default()).unwrap();
 }

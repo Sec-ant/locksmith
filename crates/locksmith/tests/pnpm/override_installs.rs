@@ -939,7 +939,17 @@ fn restored_optional_dependency_transitions_between_ordinary_and_peer_roles() {
 
 #[test]
 #[ignore = "requires PNPM_BIN and local HTTP registry"]
+fn unresolved_optional_takes_native_precedence_over_promoted_alias() {
+    native_optional_and_promoted_peer_roles("1.0.900719925474100");
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and local HTTP registry"]
 fn exposed_peer_alias_is_an_ordinary_dependency_after_runner_change() {
+    native_optional_and_promoted_peer_roles("1.2.0");
+}
+
+fn native_optional_and_promoted_peer_roles(selector: &str) {
     use super::generated_installs::{native_install, with_registry};
     use locksmith::{
         MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
@@ -952,7 +962,7 @@ fn exposed_peer_alias_is_an_ordinary_dependency_after_runner_change() {
     }
     let root = tempfile::tempdir().unwrap();
     let consumer = json!({"name":"consumer","version":"1.0.0",
-        "optionalDependencies":{"leaf":"1.2.0"},
+        "optionalDependencies":{"leaf":selector},
         "peerDependencies":{"leaf":"^0.5"}});
     let holder = json!({"name":"holder","version":"1.0.0","dependencies":{"leaf":"1.2.0"}});
     let leaf = json!({"name":"leaf","version":"1.2.0"});
@@ -978,31 +988,42 @@ fn exposed_peer_alias_is_an_ordinary_dependency_after_runner_change() {
             let native = native_install(&dir, &root.path().join("store"), registry, false);
             let doc = native.project().unwrap();
             let modern = super::pnpm_version().major() >= 12;
+            let resolvable = selector == "1.2.0";
             assert_eq!(
                 doc["snapshots"]["consumer@1.0.0"]["dependencies"]["leaf"].as_str(),
                 (!modern).then_some("replacement@0.5.0")
             );
             assert_eq!(
                 doc["snapshots"]["consumer@1.0.0"]["optionalDependencies"]["leaf"].as_str(),
-                modern.then_some("1.2.0")
+                (modern && resolvable).then_some("1.2.0")
             );
             assert_eq!(
                 doc["packages"]["consumer@1.0.0"]["peerDependencies"]["leaf"].as_str(),
                 (!modern).then_some("^0.5")
             );
-            if modern {
-                return;
-            }
             let mut before_doc = doc.clone();
-            before_doc["packages"]["consumer@1.0.0"]
-                .as_object_mut()
-                .unwrap()
-                .remove("peerDependencies");
-            before_doc["snapshots"]["consumer@1.0.0"] =
-                json!({"optionalDependencies":{"leaf":"1.2.0"}});
+            let before_runner = if modern {
+                before_doc["packages"]["consumer@1.0.0"]["peerDependencies"] =
+                    json!({"leaf":"^0.5"});
+                before_doc["snapshots"]["consumer@1.0.0"] =
+                    json!({"dependencies":{"leaf":"replacement@0.5.0"}});
+                "11.28.12"
+            } else {
+                before_doc["packages"]["consumer@1.0.0"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("peerDependencies");
+                before_doc["snapshots"]["consumer@1.0.0"] = if resolvable {
+                    json!({"optionalDependencies":{"leaf":"1.2.0"}})
+                } else {
+                    json!({})
+                };
+                "12.21.0"
+            };
             let before_lock = Lockfile::parse(&before_doc.to_string()).unwrap();
             let before =
-                WorkspaceConfig::from_pnpm_version(&settings, &"12.21.0".parse().unwrap()).unwrap();
+                WorkspaceConfig::from_pnpm_version(&settings, &before_runner.parse().unwrap())
+                    .unwrap();
             let after = cfg(&settings);
             let manifests = BTreeMap::from([(".".into(), manifest)]);
             let mut publications = RegistryMetadata::default();
@@ -1014,11 +1035,58 @@ fn exposed_peer_alias_is_an_ordinary_dependency_after_runner_change() {
                         name: "consumer".into(),
                         version: "1.0.0".into(),
                     },
+                    published.clone(),
+                    registry,
+                    false,
+                )
+                .unwrap();
+            let mut fresh_registry = publications.clone();
+            fresh_registry
+                .insert(
+                    &RegistryRequest::Version {
+                        name: "consumer".into(),
+                        selector: "1.0.0".into(),
+                    },
                     published,
                     registry,
                     false,
                 )
                 .unwrap();
+            let mut fresh_doc = doc.clone();
+            fresh_doc["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+            fresh_doc["packages"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            fresh_doc["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            let fresh = Lockfile::parse(&fresh_doc.to_string()).unwrap();
+            let expanded = merge(
+                &fresh,
+                &fresh,
+                &fresh,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&after; 3],
+                    configuration: &after,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&fresh_registry),
+                }),
+            )
+            .unwrap();
+            for section in ["importers", "packages", "snapshots"] {
+                assert_eq!(
+                    expanded.project().unwrap()[section],
+                    doc[section],
+                    "expansion {section}"
+                );
+            }
             let output = merge(
                 &before_lock,
                 &before_lock,
@@ -1052,4 +1120,76 @@ fn exposed_peer_alias_is_an_ordinary_dependency_after_runner_change() {
             }
         },
     );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and local HTTP registry"]
+fn fixed_optional_override_omission_matches_native_without_publication() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{MergeContext, MergeTarget, WorkspaceConfig, merge};
+    use std::collections::BTreeMap;
+    if super::pnpm_version().major() < 12 {
+        return;
+    }
+    for (generic, expected) in [("1.0.900719925474100", None), ("3.0.0", Some("3.0.0"))] {
+        let root = tempfile::tempdir().unwrap();
+        let consumer =
+            json!({"name":"consumer","version":"1.2.0","optionalDependencies":{"leaf":"1.0.0"}});
+        let holder = json!({"name":"holder","version":"1.0.0","dependencies":{"other":"npm:leaf@3.0.0","prior":"npm:leaf@2.0.0"}});
+        let leaf2 = json!({"name":"leaf","version":"2.0.0"});
+        let leaf3 = json!({"name":"leaf","version":"3.0.0"});
+        with_registry(
+            vec![consumer, holder, leaf2, leaf3],
+            root.path(),
+            |registry| {
+                let dir = root.path().join("project");
+                fs::create_dir(&dir).unwrap();
+                let settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{
+                "consumer@> =1.0.0>leaf":"2.0.0","leaf":generic}});
+                let manifest = json!({"name":"fixture","private":true,
+                "dependencies":{"consumer":"1.2.0","holder":"1.0.0"},"pnpm":settings});
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(
+                    dir.join("pnpm-workspace.yaml"),
+                    serde_saphyr::to_string(&settings).unwrap(),
+                )
+                .unwrap();
+                let native = native_install(&dir, &root.path().join("store"), registry, false);
+                let doc = native.project().unwrap();
+                assert_eq!(
+                    doc["snapshots"]["consumer@1.2.0"]["optionalDependencies"]["leaf"].as_str(),
+                    expected
+                );
+                let mut old_doc = doc.clone();
+                old_doc["snapshots"]["consumer@1.2.0"] =
+                    json!({"optionalDependencies":{"leaf":"2.0.0"}});
+                let old_lock = Lockfile::parse(&old_doc.to_string()).unwrap();
+                let before =
+                    WorkspaceConfig::from_pnpm_version(&settings, &"11.28.12".parse().unwrap())
+                        .unwrap();
+                let after = cfg(&settings);
+                let output = merge(
+                    &old_lock,
+                    &old_lock,
+                    &old_lock,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &BTreeMap::from([(".".into(), manifest)]),
+                        configurations: [&before; 3],
+                        configuration: &after,
+                        patches: &BTreeMap::new(),
+                        registry: None,
+                    }),
+                )
+                .unwrap();
+                for section in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        output.project().unwrap()[section],
+                        doc[section],
+                        "{generic}: {section}"
+                    );
+                }
+            },
+        );
+    }
 }

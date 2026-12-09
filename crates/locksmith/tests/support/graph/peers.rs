@@ -102,7 +102,12 @@ impl PeerEdit {
         let nested = if self.direct {
             child(doc, "consumer", consumer, "adapter")
         } else {
-            doc["snapshots"][format!("consumer@{consumer}")]["dependencies"]["adapter"]
+            let record = &doc["snapshots"][format!("consumer@{consumer}")];
+            assert!(
+                record["optionalDependencies"].get("adapter").is_none(),
+                "{path}: ordinary adapter is duplicated in optionalDependencies"
+            );
+            record["dependencies"]["adapter"]
                 .as_str()
                 .expect("ordinary consumer -> adapter dependency")
         };

@@ -96,13 +96,13 @@ impl SiblingScopes {
     fn restrict(
         &mut self,
         id: Option<SiblingScopeId>,
-        source: &BTreeSet<String>,
-        reassigned: &BTreeSet<String>,
+        source: &ObservableMarks,
+        reassigned: &ObservableMarks,
     ) -> Option<SiblingScopeId> {
         let scope = self.get(id)?;
         let mut next = scope.clone();
-        for names in &mut next.coincident {
-            names.retain(|name| source.contains(name) || reassigned.contains(name));
+        for (i, names) in next.coincident.iter_mut().enumerate() {
+            names.retain(|name| source[i].contains(name) || reassigned[i].contains(name));
         }
         if next == *scope {
             id
@@ -117,40 +117,103 @@ impl SiblingScopes {
     }
 }
 
+/// Which coincidence bits the two importer-evidence branches can read.
+/// If the source edge is the importer pin, the original branch subsumes
+/// the same-artifact branch and needs both bits. Otherwise only the latter
+/// can apply, and it reads the donor coincidence bit alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImporterRole {
+    Both,
+    Donor,
+}
+
+impl ImporterRole {
+    fn observed(self) -> [bool; 2] {
+        match self {
+            Self::Both => [true, true],
+            Self::Donor => [false, true],
+        }
+    }
+
+    fn binds(self, coincident: [bool; 2]) -> bool {
+        match self {
+            Self::Both => !coincident[0] || !coincident[1],
+            Self::Donor => !coincident[1],
+        }
+    }
+}
+
+struct RoleEvidence<'a> {
+    docs: [&'a Value; 2],
+    before: &'a Bindings,
+    installed: &'a Bindings,
+    selected: &'a Bindings,
+}
+
+impl RoleEvidence<'_> {
+    /// Potential importer-role transitions must have a selected provider
+    /// and a different installed importer pin. The observability index and
+    /// concrete rewrites use precisely the same precondition.
+    fn candidate(&self, name: &str) -> Option<(&String, &String)> {
+        let selected = self.selected.get(name)?;
+        let installed = self.installed.get(name)?;
+        (self.before.get(name) != Some(installed)).then_some((installed, selected))
+    }
+
+    fn role(&self, name: &str, old: &str, new: &str) -> Option<(ImporterRole, &String)> {
+        let (installed, selected) = self.candidate(name)?;
+        if old == new || installed != new {
+            return None;
+        }
+        if self.before.get(name).map(String::as_str) == Some(old) {
+            return Some((ImporterRole::Both, selected));
+        }
+        let [doc, other] = self.docs;
+        if selected == new
+            && graph::matching_child_instances(self.docs, name, old, new).is_some_and(|(key, _)| {
+                let locator = pin::package_key(&key);
+                graph::same_package(&doc["packages"][locator], &other["packages"][locator])
+            })
+        {
+            return Some((ImporterRole::Donor, selected));
+        }
+        None
+    }
+}
+
 type ObservableIndex = HashMap<String, Rc<BTreeSet<String>>>;
+type ObservableMarks = [Rc<BTreeSet<String>>; 2];
 
 /// The source reachability index bounds every direct peer role decision,
 /// even if an alternative witness is chosen. An active reassignment map may
 /// redirect an edge outside a child's raw closure, so cache the observable
 /// union of its source consumers and targets once per interned map.
 struct ProvenanceObservability<'a> {
-    doc: &'a Value,
-    witness: &'a Value,
+    role: RoleEvidence<'a>,
     donor: usize,
     pins: &'a Bindings,
     supported: HashMap<(String, String), bool>,
-    names: Rc<BTreeSet<String>>,
-    empty: Rc<BTreeSet<String>>,
-    index: Option<ObservableIndex>,
-    reassigned: HashMap<SiblingBindingsId, Rc<BTreeSet<String>>>,
+    names: ObservableMarks,
+    empty: ObservableMarks,
+    index: Option<[ObservableIndex; 2]>,
+    reassigned: HashMap<SiblingBindingsId, ObservableMarks>,
 }
 
 impl<'a> ProvenanceObservability<'a> {
     fn new(
-        [doc, witness]: [&'a Value; 2],
+        role: RoleEvidence<'a>,
         donor: usize,
         root: &str,
         pins: &'a Bindings,
         peers: &peer::Merger<'_>,
     ) -> Self {
-        let names = Rc::new(pins.keys().cloned().collect());
+        let names = Rc::new(pins.keys().cloned().collect::<BTreeSet<_>>());
         let mut result = Self {
-            doc,
-            witness,
+            role,
             donor,
             pins,
-            names,
-            empty: Rc::new(BTreeSet::new()),
+            names: [names.clone(), names],
+            empty: std::array::from_fn(|_| Rc::new(BTreeSet::new())),
             index: None,
             supported: HashMap::new(),
             reassigned: HashMap::new(),
@@ -159,37 +222,48 @@ impl<'a> ProvenanceObservability<'a> {
         result
     }
 
-    fn observe(&mut self, root: &str, peers: &peer::Merger<'_>) -> Option<ObservableIndex> {
+    fn observe(&mut self, root: &str, peers: &peer::Merger<'_>) -> Option<[ObservableIndex; 2]> {
+        let [doc, witness] = self.role.docs;
         // Any alternative counterpart still belongs to this release in the
         // immutable witness graph. Check all its locked variants with the
         // shared release index, not just the originally paired path.
-        peer_observability(self.doc, root, self.pins, |key, name, installed| {
+        peer_observability(doc, root, self.pins, |key, name, old, installed| {
+            let Some((role, _)) = self.role.role(name, old, installed) else {
+                return [false; 2];
+            };
             let release = pin::package_key(key);
-            *self
+            let supported = *self
                 .supported
                 .entry((release.into(), name.into()))
                 .or_insert_with(|| {
                     peers
                         .locked_instances(self.donor, release)
                         .any(|candidate| {
-                            graph::dependency(&self.witness["snapshots"][candidate], name)
+                            graph::dependency(&witness["snapshots"][candidate], name)
                                 .is_some_and(|(_, pin)| pin == installed)
                         })
-                })
+                });
+            if supported {
+                role.observed()
+            } else {
+                [false; 2]
+            }
         })
     }
 
-    fn for_key(&mut self, key: &str, peers: &peer::Merger<'_>) -> Rc<BTreeSet<String>> {
+    fn for_key(&mut self, key: &str, peers: &peer::Merger<'_>) -> ObservableMarks {
         if let Some(index) = &self.index {
-            if let Some(names) = index.get(key) {
-                return names.clone();
+            if index[0].contains_key(key) {
+                return std::array::from_fn(|i| index[i][key].clone());
             }
             // An active reassignment may enter a closure outside this key.
             // Failure to inspect a branch only disables pruning.
             if let Some(additional) = self.observe(key, peers) {
                 let index = self.index.as_mut().expect("existing index");
-                index.extend(additional);
-                return index[key].clone();
+                for (index, additional) in index.iter_mut().zip(additional) {
+                    index.extend(additional);
+                }
+                return std::array::from_fn(|i| index[i][key].clone());
             }
             self.index = None;
         }
@@ -201,44 +275,62 @@ impl<'a> ProvenanceObservability<'a> {
         id: Option<SiblingBindingsId>,
         scopes: &SiblingScopes,
         peers: &peer::Merger<'_>,
-    ) -> Rc<BTreeSet<String>> {
+    ) -> ObservableMarks {
         let Some(id) = id else {
             return self.empty.clone();
         };
         if let Some(names) = self.reassigned.get(&id) {
             return names.clone();
         }
-        let mut names = BTreeSet::new();
+        let mut names: [BTreeSet<String>; 2] = Default::default();
+        let mut extend = |marks: ObservableMarks| {
+            for (i, mark) in marks.iter().enumerate() {
+                names[i].extend(mark.iter().cloned());
+            }
+        };
         for ((source, _), bindings) in scopes.bindings[id.0].iter() {
-            names.extend(self.for_key(source, peers).iter().cloned());
+            extend(self.for_key(source, peers));
             for (name, reference) in bindings {
                 if !reference.starts_with("link:") {
-                    let target =
-                        graph::snapshot_key(name, reference, graph::section(self.doc, "snapshots"));
-                    names.extend(self.for_key(&target, peers).iter().cloned());
+                    let target = graph::snapshot_key(
+                        name,
+                        reference,
+                        graph::section(self.role.docs[0], "snapshots"),
+                    );
+                    extend(self.for_key(&target, peers));
                 }
             }
         }
-        let names = Rc::new(names);
+        let names = names.map(Rc::new);
         self.reassigned.insert(id, names.clone());
         names
     }
 }
 
 impl Projection<'_> {
+    fn role_evidence(&self) -> RoleEvidence<'_> {
+        RoleEvidence {
+            docs: [self.docs[self.side], self.docs[1 - self.side]],
+            before: &self.previous[self.side],
+            installed: &self.previous[1 - self.side],
+            selected: self.final_scope,
+        }
+    }
+
     /// Necessary conditions shared with changes(): the witness direct edge
     /// must equal its importer pin, differ from the source importer pin,
     /// and have a selected final provider. Equal importers cannot observe
     /// coincident local provenance, even if the name is a direct peer.
     fn provenance_pins(&self) -> Bindings {
-        let before = &self.previous[self.side];
-        let installed = &self.previous[1 - self.side];
-        installed
-            .iter()
-            .filter(|(name, pin)| {
-                self.final_scope.contains_key(*name) && before.get(*name) != Some(*pin)
+        let evidence = self.role_evidence();
+        evidence
+            .installed
+            .keys()
+            .filter_map(|name| {
+                evidence
+                    .candidate(name)
+                    .map(|(pin, _)| (name.clone(), pin.clone()))
             })
-            .map(|(name, pin)| (name.clone(), pin.clone()))
             .collect()
     }
 
@@ -281,40 +373,23 @@ impl Projection<'_> {
                 .into_iter()
                 .flatten()
             {
-                let (Some((_, old)), Some((_, new)), Some(selected)) = (
+                let (Some((_, old)), Some((_, new))) = (
                     graph::dependency(original, name),
                     graph::dependency(candidate, name),
-                    self.final_scope.get(name),
                 ) else {
                     continue;
                 };
-                if old == new {
+                let evidence = self.role_evidence();
+                let Some((role, selected)) = evidence.role(name, old, new) else {
                     continue;
-                }
-                let before = self.previous[side].get(name).map(String::as_str);
-                let installed = self.previous[other_side].get(name).map(String::as_str);
-                if before == Some(new) || installed != Some(new) {
-                    continue;
-                }
-                // Pin equality alone cannot identify the provider: a local
-                // sibling can share the importer's instance until either scope
-                // changes. A distinct importer reference in either input
-                // witnesses that role. If both inputs coincide locally, keep
-                // the local edge instead of creating an importer binding.
-                let old_local = scope.is_some_and(|scope| scope.coincident[0].contains(name));
-                let new_local = scope.is_some_and(|scope| scope.coincident[1].contains(name));
-                if before == Some(old) && (!old_local || !new_local)
-                    || !new_local
-                        && selected == new
-                        && graph::matching_child_instances([doc, other], name, old, new)
-                            .is_some_and(|(key, _)| {
-                                let locator = pin::package_key(&key);
-                                graph::same_package(
-                                    &doc["packages"][locator],
-                                    &other["packages"][locator],
-                                )
-                            })
-                {
+                };
+                // Equal concrete pins do not prove a local edge was supplied
+                // by the importer. Only the bits relevant to this role can
+                // distinguish identical locked references.
+                let coincident = std::array::from_fn(|i| {
+                    scope.is_some_and(|scope| scope.coincident[i].contains(name))
+                });
+                if role.binds(coincident) {
                     changes.insert(name.clone(), Evidence::Importer(selected.clone()));
                 }
             }
@@ -556,7 +631,7 @@ impl Projection<'_> {
                     {
                         let observable = observable.get_or_insert_with(|| {
                             ProvenanceObservability::new(
-                                [doc, other],
+                                self.role_evidence(),
                                 1 - self.side,
                                 key,
                                 &provenance_pins,
@@ -1055,6 +1130,226 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_wrapper_pins_do_not_observe_earlier_importer_coincidences() {
+        use serde_json::json;
+        let levels = 20;
+        let (mut source, before) = diamonds(levels);
+        let mut witness = source.clone();
+        let installed: Bindings = before
+            .keys()
+            .map(|name| (name.clone(), "2.0.0".into()))
+            .collect();
+        let local: Bindings = before
+            .keys()
+            .map(|name| (name.clone(), "3.0.0".into()))
+            .collect();
+        for i in 0..levels {
+            witness["snapshots"][format!("left-{i}@1.0.0")]["dependencies"][format!("p{i}")] =
+                "2.0.0".into();
+        }
+        let wrapper = format!("join-{levels}@1.0.0");
+        for (doc, bindings) in [(&mut source, &local), (&mut witness, &installed)] {
+            let suffix = bindings
+                .iter()
+                .map(|(name, pin)| format!("({name}@{pin})"))
+                .collect::<String>();
+            let terminal = format!("terminal@1.0.0{suffix}");
+            doc["packages"]["terminal@1.0.0"]["peerDependencies"] = json!(
+                bindings
+                    .keys()
+                    .map(|name| (name.as_str(), "*"))
+                    .collect::<BTreeMap<_, _>>()
+            );
+            doc["snapshots"][&terminal] = json!({"dependencies":bindings});
+            let mut ordinary = bindings.clone();
+            ordinary.insert("terminal".into(), format!("1.0.0{suffix}"));
+            doc["snapshots"][&wrapper] = json!({"dependencies":ordinary});
+            for (name, pin) in bindings {
+                doc["packages"][format!("{name}@{pin}")] = json!({});
+                doc["snapshots"][format!("{name}@{pin}")] = json!({});
+            }
+        }
+        let previous = [before, installed];
+        let empty = Bindings::new();
+        let config = crate::WorkspaceConfig::default();
+        let projection = Projection {
+            docs: [&source, &witness],
+            importer: ".",
+            side: 0,
+            config: &config,
+            previous: &previous,
+            final_scope: &previous[1],
+            original: &empty,
+            observed: &empty,
+            desired: &empty,
+        };
+        let root = "join-0@1.0.0";
+        let mut peers = peer::Merger::new([Some(&source), Some(&witness), None]);
+        let mut supplied = Vec::new();
+        let nodes = projection
+            .collect(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert_eq!(nodes.len(), 5 * levels + 2);
+        assert!(nodes.iter().all(|node| node.changes.is_empty()));
+        let (actual, records) = projection
+            .project(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert_eq!(actual, root);
+        assert_eq!(records[&wrapper], source["snapshots"][&wrapper]);
+    }
+
+    #[test]
+    fn donor_only_role_does_not_accumulate_irrelevant_source_marks() {
+        use serde_json::json;
+        let levels = 20;
+        let (mut source, names) = diamonds(levels);
+        let mut witness = source.clone();
+        let old = "1.0.0(host@1.0.0)";
+        let donor = "1.0.0(host@2.0.0)";
+        let source_importer = "1.0.0(host@3.0.0)";
+        let before: Bindings = names
+            .keys()
+            .map(|name| (name.clone(), source_importer.into()))
+            .collect();
+        let installed: Bindings = names
+            .keys()
+            .map(|name| (name.clone(), donor.into()))
+            .collect();
+        for i in 0..levels {
+            source["snapshots"][format!("left-{i}@1.0.0")]["dependencies"][format!("p{i}")] =
+                source_importer.into();
+            witness["snapshots"][format!("left-{i}@1.0.0")]["dependencies"][format!("p{i}")] =
+                old.into();
+        }
+        let terminal = |doc: &mut Value, bindings: &Bindings, local: &str| {
+            let release = format!("join-{levels}@1.0.0");
+            let suffix = bindings
+                .iter()
+                .map(|(name, pin)| format!("({name}@{pin})"))
+                .collect::<String>();
+            let key = format!("{release}{suffix}");
+            doc["packages"][&release]["peerDependencies"] = json!(
+                bindings
+                    .keys()
+                    .map(|name| (name.as_str(), "*"))
+                    .collect::<BTreeMap<_, _>>()
+            );
+            doc["snapshots"].as_object_mut().unwrap().remove(&release);
+            doc["snapshots"][&key] = json!({"dependencies":bindings});
+            for branch in ["left", "right"] {
+                doc["snapshots"][format!("{branch}-{}@1.0.0", levels - 1)]["dependencies"]
+                    [format!("join-{levels}")] = format!("1.0.0{suffix}").into();
+            }
+            for (name, pin) in bindings {
+                doc["packages"][format!("{name}@1.0.0")]["peerDependencies"] = json!({"host":"*"});
+                doc["snapshots"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&format!("{name}@1.0.0"));
+                for instance in [local, pin.as_str()] {
+                    let host =
+                        peer::explicit_bindings(&format!("{name}@{instance}")).unwrap()["host"]
+                            .to_owned();
+                    doc["packages"][format!("host@{host}")] = json!({});
+                    doc["snapshots"][format!("host@{host}")] = json!({});
+                    doc["snapshots"][format!("{name}@{instance}")] =
+                        json!({"dependencies":{"host":host}});
+                }
+            }
+            key
+        };
+        let source_bindings: Bindings = names
+            .keys()
+            .map(|name| (name.clone(), old.into()))
+            .collect();
+        let key = terminal(&mut source, &source_bindings, source_importer);
+        terminal(&mut witness, &installed, old);
+        let previous = [before, installed];
+        let empty = Bindings::new();
+        let config = crate::WorkspaceConfig::default();
+        let projection = Projection {
+            docs: [&source, &witness],
+            importer: ".",
+            side: 0,
+            config: &config,
+            previous: &previous,
+            final_scope: &previous[1],
+            original: &empty,
+            observed: &empty,
+            desired: &empty,
+        };
+        let root = "join-0@1.0.0";
+        let mut peers = peer::Merger::new([Some(&source), Some(&witness), None]);
+        let mut supplied = Vec::new();
+        let nodes = projection
+            .collect(&mut peers, root, root, &mut supplied)
+            .unwrap();
+        assert_eq!(nodes.len(), 4 * levels + 2);
+        let consumer: Vec<_> = nodes.iter().filter(|node| node.key == key).collect();
+        assert_eq!(consumer.len(), 1);
+        assert_eq!(consumer[0].changes.len(), levels);
+        for name in names.keys() {
+            assert!(consumer[0].changes.get(name) == Some(&Evidence::Importer(donor.into())));
+        }
+    }
+
+    #[test]
+    fn importer_role_evidence_tracks_only_the_bits_read_by_either_branch() {
+        use serde_json::json;
+        let old = "1.0.0(host@1.0.0)";
+        let new = "1.0.0(host@2.0.0)";
+        let mut source = json!({"packages":{"p@1.0.0":{"resolution":{"integrity":"same"}}},
+            "snapshots":{(format!("p@{old}")):{}}});
+        let witness = json!({"packages":{"p@1.0.0":{"resolution":{"integrity":"same"}}},
+            "snapshots":{(format!("p@{new}")):{}}});
+        let installed = Bindings::from([("p".into(), new.into())]);
+        let mut before = Bindings::from([("p".into(), old.into())]);
+        for (previous, expected) in [
+            (old, ImporterRole::Both),
+            ("1.0.0(host@3.0.0)", ImporterRole::Donor),
+        ] {
+            before.insert("p".into(), previous.into());
+            let role = RoleEvidence {
+                docs: [&source, &witness],
+                before: &before,
+                installed: &installed,
+                selected: &installed,
+            };
+            let (actual, selected) = role.role("p", old, new).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(selected, new);
+            for old_local in [false, true] {
+                for new_local in [false, true] {
+                    assert_eq!(
+                        actual.binds([old_local, new_local]),
+                        if expected == ImporterRole::Both {
+                            !old_local || !new_local
+                        } else {
+                            !new_local
+                        }
+                    );
+                }
+            }
+            assert_eq!(
+                actual.observed(),
+                if expected == ImporterRole::Both {
+                    [true, true]
+                } else {
+                    [false, true]
+                }
+            );
+        }
+        source["packages"]["p@1.0.0"]["resolution"]["integrity"] = "different".into();
+        let role = RoleEvidence {
+            docs: [&source, &witness],
+            before: &before,
+            installed: &installed,
+            selected: &installed,
+        };
+        assert!(role.role("p", old, new).is_none());
+    }
+
+    #[test]
     fn active_sibling_reassignment_also_merges_unobservable_diamond_paths() {
         use serde_json::json;
         let levels = 14;
@@ -1150,8 +1445,23 @@ mod tests {
         witness["packages"]["target@3.0.0"] = json!({});
         witness["packages"]["p@2.0.0"] = json!({});
         let peers = peer::Merger::new([Some(&source), Some(&witness), None]);
-        let mut observable =
-            ProvenanceObservability::new([&source, &witness], 1, "root@1.0.0", &pins, &peers);
+        let before = Bindings::from([
+            ("target".into(), "2.0.0".into()),
+            ("p".into(), "1.0.0".into()),
+            ("unused".into(), "1.0.0".into()),
+        ]);
+        let mut observable = ProvenanceObservability::new(
+            RoleEvidence {
+                docs: [&source, &witness],
+                before: &before,
+                installed: &pins,
+                selected: &pins,
+            },
+            1,
+            "root@1.0.0",
+            &pins,
+            &peers,
+        );
         let mut scopes = SiblingScopes::default();
         let id = Some(scopes.intern_bindings(SiblingBindings::from([(
             ("consumer@1.0.0".into(), "consumer@1.0.0".into()),
@@ -1161,19 +1471,27 @@ mod tests {
             ]),
         )])));
         let names = observable.for_reassigned(id, &scopes, &peers);
-        assert_eq!(*names, BTreeSet::from(["target".into(), "p".into()]));
-        assert!(Rc::ptr_eq(
-            &names,
-            &observable.for_reassigned(id, &scopes, &peers)
-        ));
+        let expected = BTreeSet::from(["target".into(), "p".into()]);
+        assert_eq!(names, [Rc::new(expected.clone()), Rc::new(expected)]);
+        let cached = observable.for_reassigned(id, &scopes, &peers);
+        assert!(
+            names
+                .iter()
+                .zip(cached)
+                .all(|(first, second)| Rc::ptr_eq(first, &second))
+        );
         let initial = scopes.intern(SiblingScope {
             coincident: std::array::from_fn(|_| pins.keys().cloned().collect()),
             reassigned: id,
         });
-        let restricted = scopes.restrict(initial, &BTreeSet::new(), &names);
+        let restricted = scopes.restrict(
+            initial,
+            &std::array::from_fn(|_| Rc::new(BTreeSet::new())),
+            &names,
+        );
         let retained = scopes.get(restricted).unwrap();
         assert_eq!(retained.reassigned, id);
-        assert_eq!(retained.coincident, [(*names).clone(), (*names).clone()]);
+        assert_eq!(retained.coincident, names.map(|names| (*names).clone()));
         // Incomplete source fallback paths retain the whole name set.
         assert_eq!(
             observable.for_key("missing@1.0.0", &peers),
@@ -1198,17 +1516,17 @@ mod tests {
         // A source declaration alone is insufficient, whether or not a
         // witness has a different peer declaration.
         assert!(
-            peer_observability(&doc, "root@1.0.0", &pins, |_, _, _| true).unwrap()["root@1.0.0"]
+            peer_observability(&doc, "root@1.0.0", &pins, |_, _, _, _| [true;2]).unwrap()[0]["root@1.0.0"]
                 .is_empty()
         );
         doc["snapshots"]["leaf@1.0.0"]["dependencies"] = json!({"p":"1.0.0"});
         assert!(
-            peer_observability(&doc, "root@1.0.0", &pins, |_, _, _| true).unwrap()["root@1.0.0"]
+            peer_observability(&doc, "root@1.0.0", &pins, |_, _, _, _| [true;2]).unwrap()[0]["root@1.0.0"]
                 .is_empty()
         );
         let pins = Bindings::from([("p".into(), "2.0.0".into())]);
         assert_eq!(
-            *peer_observability(&doc, "root@1.0.0", &pins, |_, _, _| true).unwrap()["root@1.0.0"],
+            *peer_observability(&doc, "root@1.0.0", &pins, |_, _, _, _| [true; 2]).unwrap()[0]["root@1.0.0"],
             BTreeSet::from(["p".into()])
         );
     }

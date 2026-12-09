@@ -160,6 +160,7 @@ impl GraphCase {
         .unwrap();
         let doc = out.project().unwrap();
         let mut expected_importers = json!({});
+        let mut expected_reachable = BTreeSet::new();
         for (index, &mask) in roots.iter().enumerate() {
             let importer = Self::importer(index);
             let expected = if index == edited {
@@ -184,15 +185,30 @@ impl GraphCase {
                 out.dependency_closure(&importer).unwrap().snapshots,
                 expected
             );
-            for key in expected {
-                let source = baseline.project().unwrap()["snapshots"]
-                    .get(&key)
-                    .or_else(|| installed.project().unwrap()["snapshots"].get(&key))
-                    .unwrap();
-                assert_eq!(doc["snapshots"][&key], *source);
-            }
+            expected_reachable.extend(expected);
         }
         assert_eq!(doc["importers"], expected_importers, "complete importers");
+        // The independent union covers every reachable record, even if no
+        // importer path in isolation would expose a stray retained package.
+        for section in ["packages", "snapshots"] {
+            let actual: BTreeSet<_> = doc[section].as_object().unwrap().keys().cloned().collect();
+            assert_eq!(
+                actual, expected_reachable,
+                "{section}: exact reachable keys"
+            );
+        }
+        for key in expected_reachable {
+            let source = [baseline.project().unwrap(), installed.project().unwrap()]
+                .into_iter()
+                .find(|source| source["snapshots"].get(&key).is_some())
+                .unwrap();
+            for section in ["packages", "snapshots"] {
+                assert_eq!(
+                    doc[section][&key], source[section][&key],
+                    "{section}.{key}: selected input record"
+                );
+            }
+        }
     }
 
     fn check_peer_impact(&self, base: &Lockfile, reachable: usize) {
@@ -349,7 +365,16 @@ fn graph_oracles_reject_group_drift_with_identical_releases_and_closure() {
     let consumer = doc["importers"]["."]["dependencies"]["consumer"]["version"]
         .as_str()
         .unwrap();
-    let record = &mut altered["snapshots"][format!("consumer@{consumer}")];
+    let key = format!("consumer@{consumer}");
+    let mut duplicate = doc.clone();
+    duplicate["snapshots"][&key]["optionalDependencies"]["adapter"] =
+        doc["snapshots"][&key]["dependencies"]["adapter"].clone();
+    assert!(
+        std::panic::catch_unwind(|| peer.assert_workspace(&duplicate, ".", "1.0.0", "1.0.0"))
+            .is_err(),
+        "oracle accepted an ordinary adapter duplicated as optional"
+    );
+    let record = &mut altered["snapshots"][&key];
     let adapter = record["dependencies"]
         .as_object_mut()
         .unwrap()

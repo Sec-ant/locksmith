@@ -557,7 +557,8 @@ impl<'a> Overrides<'a> {
         parent: &str,
         version: &str,
     ) -> Vec<&OverrideTarget<'a>> {
-        self.by_name
+        let rules: Vec<_> = self
+            .by_name
             .get(name)
             .into_iter()
             .flatten()
@@ -566,6 +567,15 @@ impl<'a> Overrides<'a> {
                     .as_ref()
                     .is_none_or(|p| p.matches(Some(parent), Some(version)))
             })
+            .collect();
+        // An unconditional parent-qualified selector always matches the
+        // declaration, so generic selectors can never enter the ranking.
+        let qualified = rules
+            .iter()
+            .any(|rule| rule.parent.is_some() && !rule.target.is_ranged());
+        rules
+            .into_iter()
+            .filter(|rule| !qualified || rule.parent.is_some())
             .map(|rule| &rule.target)
             .collect()
     }
@@ -1000,6 +1010,40 @@ mod override_contracts {
     }
 
     #[test]
+    fn unconditional_parent_override_shadows_generic_rules_across_runners() {
+        // Native pnpm 10.34.9 and 12.21.0 omit leaf from the consumer
+        // importer in both rule orders.
+        let old_doc = json!({"overrides":{"leaf":"2.0.0","consumer>leaf":"-"}});
+        let new_doc = json!({"overrides":{"consumer>leaf":"-","leaf":"3.0.0"}});
+        let legacy =
+            WorkspaceConfig::from_pnpm_version(&old_doc, &"10.34.9".parse().unwrap()).unwrap();
+        let native =
+            WorkspaceConfig::from_pnpm_version(&new_doc, &"12.21.0".parse().unwrap()).unwrap();
+        let old = Overrides::new(&old_doc, &legacy);
+        let new = Overrides::new(&new_doc, &native);
+        let parent = json!({"name":"consumer","version":"1.0.0"});
+        for rules in [&old, &new] {
+            assert_eq!(rules.select(&parent, "leaf", "1.0.0").unwrap(), Some("-"));
+            assert_eq!(rules.relevant("leaf", "consumer", "1.0.0").len(), 1);
+        }
+        assert!(old.same_applicable_rules(&new, "leaf", "consumer", "1.0.0"));
+        assert!(old.same_parent_rules(&new, "consumer", "1.0.0"));
+        assert!(
+            new.unrecorded_runner_overrides(&old, "consumer", "1.0.0", &json!({}))
+                .is_empty()
+        );
+        assert!(!old.same_applicable_rules(&new, "leaf", "other", "1.0.0"));
+
+        let ranged_doc = json!({"overrides":{"leaf":"2.0.0","consumer>leaf@^1":"-"}});
+        let ranged = Overrides::new(&ranged_doc, &legacy);
+        assert_eq!(ranged.relevant("leaf", "consumer", "1.0.0").len(), 2);
+        assert_eq!(
+            ranged.select(&parent, "leaf", "2.0.0").unwrap(),
+            Some("2.0.0")
+        );
+    }
+
+    #[test]
     fn parent_context_includes_every_applicable_target_in_either_source() {
         let config = WorkspaceConfig::default();
         let source =
@@ -1075,7 +1119,7 @@ mod override_contracts {
             (
                 json!({"leaf":"2.0.0","consumer>leaf":"3.0.0"}),
                 json!({"leaf":"2.0.0","consumer>leaf":"3.0.0"}),
-                true,
+                false,
             ),
             (
                 json!({"other>leaf":"2.0.0"}),

@@ -687,22 +687,46 @@ mod finishing_contracts {
         assert!(project["snapshots"].get("leaf@2.0.0").is_none());
         staged.validate(Default::default()).unwrap();
 
-        // A changed rule on the adopted provider may alter a declaration that
-        // is absent from the snapshot. Reject reuse of that old closure.
+        // A changed rule on the baseline provider disqualifies that closure,
+        // even when the declaration is absent from the snapshot. The installed
+        // provider remains a compatible witness for the same final scope.
         let incompatible = peer_layout("1.0.0", "2.0.0", json!({"partner>unused":"1.0.0"}));
         let mut staged = incompatible.clone();
-        let unchanged = staged.project().unwrap().clone();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &incompatible,
+            ConvergeOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(staged.project(), incompatible.project());
+
+        // If the installed source observes a different workspace scope, its
+        // already-present provider is not an admissible fallback. The final
+        // configuration rules still disqualify the only matching old closure.
+        let incompatible = peer_layout("2.0.0", "2.0.0", json!({"partner>unused":"1.0.0"}));
+        let mut assembled = incompatible.project().unwrap().clone();
+        assembled["importers"] = before.project().unwrap()["importers"].clone();
+        assembled["packages"]["host@1.0.0"] =
+            before.project().unwrap()["packages"]["host@1.0.0"].clone();
+        assembled["snapshots"]["host@1.0.0"] = json!({});
+        let mut staged = Lockfile::parse(&assembled.to_string()).unwrap();
+        staged.validate(Default::default()).unwrap();
+        let error = finish_converged_project(
+            &mut staged,
+            &before,
+            &incompatible,
+            ConvergeOptions::default(),
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(
-            finish_converged_project(
-                &mut staged,
-                &before,
-                &incompatible,
-                ConvergeOptions::default(),
-                None
-            ),
-            Err(LockfileError::ResolutionRequired { .. })
+            error,
+            LockfileError::ResolutionRequired { path, .. }
+                if path == ["snapshots", "plugin@1.0.0(partner@1.0.0)", "dependencies", "partner"]
         ));
-        assert_eq!(staged.project().unwrap(), &unchanged);
+        assert_eq!(staged.project().unwrap(), &assembled);
 
         // Independent root pin changes may leave the prior provider in the
         // staged graph. The installed source can supply its missing closure.

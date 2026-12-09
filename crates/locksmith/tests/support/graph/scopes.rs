@@ -161,18 +161,29 @@ impl ScopedGraph {
                 if depth != 0 && depth != self.shadow.len() {
                     continue;
                 }
-                let mut plugin = chain.clone();
-                plugin.push("plugin".into());
-                observe(&plugin, "tool", Some(self.tool_version()));
-                observe(&plugin, "host", Some(version(host)));
-                observe(&plugin, "accent", scope.accent.map(version));
-                if self.cycle {
-                    plugin.push("partner".into());
-                    observe(&plugin, "tool", Some(self.tool_version()));
-                    observe(&plugin, "host", Some(version(host)));
-                    plugin.push("plugin".into());
-                    observe(&plugin, "host", Some(version(host)));
-                    observe(&plugin, "accent", scope.accent.map(version));
+                // Both cycle members declare the same tool, host and optional
+                // accent. Exercise their full observations symmetrically from
+                // the ordinary sibling, across each peer edge and on re-entry.
+                let starts: &[&str] = if self.cycle {
+                    &["plugin", "partner"]
+                } else {
+                    &["plugin"]
+                };
+                for &start in starts {
+                    let mut consumer = chain.clone();
+                    let mut member = start;
+                    let hops = if self.cycle { 3 } else { 1 };
+                    for _ in 0..hops {
+                        consumer.push(member.into());
+                        observe(&consumer, "tool", Some(self.tool_version()));
+                        observe(&consumer, "host", Some(version(host)));
+                        observe(&consumer, "accent", scope.accent.map(version));
+                        member = if member == "plugin" {
+                            "partner"
+                        } else {
+                            "plugin"
+                        };
+                    }
                 }
             }
         }

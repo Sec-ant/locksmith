@@ -16,6 +16,7 @@ fn a_noop_registry_rule_does_not_revalidate_unchanged_directory_ancestors() {
     let registry = RegistryMetadata::default();
     for (rules, leaf) in [
         (json!({"host>leaf@^1":"^1"}), "1.0.0"),
+        (json!({"wrapper>host@^1":"^1"}), "1.0.0"),
         (json!({"host>leaf":"2.0.0"}), "2.0.0"),
     ] {
         let mut installed = original.clone();
@@ -54,6 +55,28 @@ fn a_noop_registry_rule_does_not_revalidate_unchanged_directory_ancestors() {
         );
         out.validate(Default::default()).unwrap();
     }
+
+    // The equal pin of a different directory cannot independently witness
+    // a rule applied to the retained package.
+    let rules = json!({"wrapper>host@^1":"^1"});
+    let mut unrelated = original.clone();
+    unrelated["overrides"] = rules.clone();
+    unrelated["packages"]["wrapper@file:wrapper"]["resolution"]["directory"] = "other".into();
+    let after = WorkspaceConfig::from_pnpm(&json!({"overrides":rules})).unwrap();
+    let err = converge(
+        &base,
+        &parse(unrelated),
+        &[],
+        ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            registry: Some(&registry),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err,LockfileError::ResolutionRequired {path,..}
+        if path.as_slice() == ["packages","wrapper@file:wrapper"]));
 
     // A direct rewrite of a directory package's own dependency still needs
     // verified artifact evidence; no-op ancestors are the safe exception.

@@ -55,11 +55,10 @@ impl<'a> OverrideRange<'a> {
         let Some(range) = &self.npm else {
             return false;
         };
-        if let Some(version) = parsed.version.get_or_init(|| {
-            js_semver::Version::parse(declaration)
-                .ok()
-                .filter(|v| v.pre_release.is_empty())
-        }) {
+        if let Some(version) = parsed
+            .version
+            .get_or_init(|| parse_npm_version(declaration).filter(|v| v.pre_release.is_empty()))
+        {
             return range.satisfies(version);
         }
         parsed
@@ -91,7 +90,7 @@ impl<'a> OverrideRange<'a> {
         if self.npm_grammar {
             self.npm
                 .as_ref()
-                .zip(js_semver::Version::parse(version).ok())
+                .zip(parse_npm_version(version))
                 .is_some_and(|(range, version)| range.satisfies(&version))
         } else {
             pin::matches_version(self.text, Some(version))
@@ -261,6 +260,13 @@ impl IntersectionSet {
                 || self.common_prerelease == Some(core(version)))
     }
 
+    fn stable_exact(&self) -> Option<&js_semver::Version> {
+        self.exact
+            .as_ref()
+            .filter(|c| self.bounds_count == 0 && c.version.pre_release.is_empty())
+            .map(|c| &c.version)
+    }
+
     fn is_any(&self) -> bool {
         self.exact.is_none() && self.bounds_count == 0
     }
@@ -348,6 +354,10 @@ fn null_set(set: &ComparatorSet) -> bool {
 }
 
 fn parse_extended(text: &str) -> Option<ComparatorSets> {
+    // Rust and js-semver accept NEL as whitespace; ECMAScript does not.
+    if text.contains('\u{0085}') {
+        return None;
+    }
     // Keep every OR arm. In npm strict mode a malformed arm invalidates the
     // whole range, even when another arm is ANY or the null set.
     let mut sets = text
@@ -363,6 +373,13 @@ fn parse_extended(text: &str) -> Option<ComparatorSets> {
         sets = vec![sets.swap_remove(index)];
     }
     Some(sets)
+}
+
+fn parse_npm_version(text: &str) -> Option<js_semver::Version> {
+    if text.contains('\u{0085}') {
+        return None;
+    }
+    js_semver::Version::parse(text).ok()
 }
 
 fn npm_whitespace(ch: char) -> bool {
@@ -434,11 +451,12 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     // can have partial versions and its combined length can exceed 256.
     if let Some((lower, upper)) = normalized.split_once(" - ") {
         for (op, endpoint) in [(">=", lower), ("<=", upper)] {
-            let endpoint =
-                endpoint.trim_start_matches(|ch| matches!(ch, 'v' | '=') || npm_whitespace(ch));
+            // npm permits exactly one optional lowercase v prefix. The
+            // endpoint itself is not a comparator (in particular, not "=v").
+            let endpoint = endpoint.strip_prefix('v').unwrap_or(endpoint);
             if endpoint.is_empty()
                 || endpoint.contains(' ')
-                || endpoint.starts_with(['<', '>', '^', '~'])
+                || endpoint.starts_with(['<', '>', '^', '~', '=', 'v'])
             {
                 return None;
             }
@@ -490,10 +508,31 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
 }
 
 fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
-    declaration
-        .sets()
-        .iter()
-        .any(|a| selector.sets().iter().any(|b| a.intersects(b)))
+    let selector = selector.sets();
+    let declaration = declaration.sets();
+    if selector.len() <= 1 || declaration.len() <= 1 {
+        return declaration
+            .iter()
+            .any(|a| selector.iter().any(|b| a.intersects(b)));
+    }
+    // Exact stable alternatives need only equality. Index them once, while
+    // retaining comparator intersection semantics for every other arm.
+    let mut exact = BTreeSet::new();
+    let mut other = Vec::new();
+    for set in selector {
+        if let Some(version) = set.stable_exact() {
+            exact.insert(version);
+        } else {
+            other.push(set);
+        }
+    }
+    declaration.iter().any(|a| {
+        if let Some(version) = a.stable_exact() {
+            exact.contains(version) || other.iter().any(|b| a.intersects(b))
+        } else {
+            selector.iter().any(|b| a.intersects(b))
+        }
+    })
 }
 
 #[derive(PartialEq)]
@@ -567,6 +606,63 @@ mod tests {
             !OverrideRange::new(&with_null, &config)
                 .intersects("0.0.0", &DeclarationRange::default())
         );
+    }
+
+    #[test]
+    fn npm_whitespace_and_hyphen_endpoint_grammar_match_node_semver() {
+        // Verified with node-semver 7.8.5 bundled by pnpm 10.34.9.
+        for invalid in [
+            "1.0.0\u{0085}",
+            "\u{0085}1.0.0",
+            "1.0.0\u{0085}||2.0.0",
+            "1.0.0 - =2.0.0",
+            "=1.0.0 - 2.0.0",
+            "vv1.0.0 - 2.0.0",
+            "1.0.0 - vv2.0.0",
+            "1.0.0 - v 2.0.0",
+            "1.0.0 - V2.0.0",
+        ] {
+            assert!(NpmRange::parse(invalid).is_none(), "{invalid}");
+        }
+        let config =
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"10.34.9".parse().unwrap())
+                .unwrap();
+        let selector = OverrideRange::new("^1", &config);
+        for invalid in ["1.0.0\u{0085}", "\u{0085}1.0.0"] {
+            assert!(!selector.intersects(invalid, &DeclarationRange::default()));
+            assert!(!selector.matches_release(invalid));
+        }
+        for valid in ["v1.0.0 - v2.0.0", "1.0.0 - v2.0.0", "1.0.0 - v*"] {
+            let range = NpmRange::parse(valid).unwrap();
+            assert!(range.satisfies(&js_semver::Version::parse("2.0.0").unwrap()));
+        }
+    }
+
+    #[test]
+    fn exact_or_intersection_preserves_mixed_and_prerelease_comparators() {
+        // Pairwise truth values independently checked with node-semver 7.8.5.
+        for (left, right, expected) in [
+            ("1.0.0 || 2.0.0", "2.0.0 || 3.0.0", true),
+            ("1.0.0 || 2.0.0", "3.0.0 || 4.0.0", false),
+            ("1.0.0 || 2.0.0-alpha", "3.0.0 || 2.0.0-alpha", true),
+            ("1.0.0 || 2.0.0-alpha", "3.0.0 || 2.0.0", false),
+            ("1.0.0 || >=2.0.0 <3.0.0", "0.5.0 || 2.5.0", true),
+            (
+                "1.0.0 || >=2.0.0-alpha <2.0.0",
+                "0.5.0 || 2.0.0-beta",
+                false,
+            ),
+            (
+                "1.0.0 || >=2.0.0-alpha <2.0.0-alpha.5",
+                "0.5.0 || 2.0.0-alpha.2",
+                true,
+            ),
+        ] {
+            let left = NpmRange::parse(left).unwrap();
+            let right = NpmRange::parse(right).unwrap();
+            assert_eq!(npm_intersects(&left, &right), expected);
+            assert_eq!(npm_intersects(&right, &left), expected);
+        }
     }
 
     #[test]

@@ -140,6 +140,29 @@ fn three_way(
             theirs.document(kind),
         );
         if let Some(mut document) = document {
+            // Deleting the last pin omits the group even when equality or
+            // one-sided shortcuts adopted an entire importer/document. Keep
+            // pre-existing explicit empty maps (and bootstrap layout) intact.
+            if kind == DocumentKind::Project
+                && let Some(importers) =
+                    document.get_mut("importers").and_then(Value::as_object_mut)
+            {
+                let original_importers = base
+                    .project()
+                    .and_then(|doc| graph::section(doc, "importers"));
+                for (path, importer) in importers.iter_mut().filter_map(|(path, importer)| {
+                    importer.as_object_mut().map(|record| (path, record))
+                }) {
+                    let original = original_importers.and_then(|map| map.get(path));
+                    importer.retain(|name, value| {
+                        !graph::DEPENDENCIES.contains(&name.as_str())
+                            || !value.as_object().is_some_and(Map::is_empty)
+                            || !original
+                                .and_then(|record| graph::section(record, name))
+                                .is_some_and(|group| !group.is_empty())
+                    });
+                }
+            }
             for (key, value) in context.peers.into_generated() {
                 let snapshots = document
                     .as_object_mut()

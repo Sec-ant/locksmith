@@ -424,12 +424,12 @@ impl Projector<'_> {
             )
             .into()
         };
-        // Directly edited declarations need artifact evidence even if their
-        // selected versions ultimately remain unchanged. An ancestor reached
-        // only to verify descendants may retain its existing, unmodified
-        // ordinary snapshot without proving the artifact again.
+        // An unchanged package can witness a no-op declaration edit even
+        // for a directory resolution without registry integrity. A different
+        // unverified package cannot prove that its declaration is the same.
         if (!self.policy.unchanged(old) || self.override_edits.contains_key(pkg))
             && !verified_artifact
+            && !graph::same_package(&base["packages"][pkg], &donor["packages"][pkg])
         {
             return Err(artifact_error());
         }
@@ -462,6 +462,9 @@ impl Projector<'_> {
         self.verify_local_providers(old, next, &mut edit)?;
         let mut body = edit.body;
         let result = self.parent(old, next, &mut body, edit.peers, edit.declared)?;
+        // Rule checking above must still complete successfully. Any direct
+        // metadata change already required artifact evidence before applying
+        // the rules; now require that evidence for graph/identity edits too.
         if !verified_artifact
             && (result.key != old || body != *previous || !result.peers.is_empty())
         {

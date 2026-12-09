@@ -323,10 +323,17 @@ fn check_shared_snapshot(
         shared_install.project().unwrap()["importers"][id]["dependencies"]["plugin"]["version"]
     );
     assert_eq!(snap["leaf"], "1.0.0");
+    let path = ["bridge", "plugin", "host"].map(str::to_owned);
+    let expected = super::scopes::trace_path(shared_install.project().unwrap(), id, &path);
     for importer in [id, "observer"] {
         assert_eq!(
             doc["importers"][importer]["dependencies"]["bridge"]["version"],
             bridge
+        );
+        assert_eq!(
+            super::scopes::trace_path(doc, importer, &path),
+            expected,
+            "{importer}: shared bridge retains its complete installed peer path"
         );
     }
 }
@@ -390,5 +397,17 @@ fn both_paths_through_a_diamond_keep_the_rebound_provider() {
             Some(pin.into()),
         )
     });
-    assert_observations(converged.project().unwrap(), checks.into());
+    let doc = converged.project().unwrap();
+    assert_observations(doc, checks.into());
+    let direct = ["layer-0", "plugin", "host"].map(str::to_owned);
+    let via_relay = ["layer-0", "relay", "plugin", "host"].map(str::to_owned);
+    let direct = super::scopes::trace_path(doc, "apps/w0", &direct);
+    let relayed = super::scopes::trace_path(doc, "apps/w0", &via_relay);
+    for edge in [direct[1], relayed[1], relayed[2]] {
+        assert_eq!(edge.unwrap().0, "dependencies");
+    }
+    assert_eq!(
+        direct[1], relayed[2],
+        "both paths reach the same full plugin reference"
+    );
 }
