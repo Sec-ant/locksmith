@@ -504,7 +504,7 @@ impl<'a> Overrides<'a> {
         }
         if npm_range_grammar(self.config) {
             // A non-registry selector or pin has no range-membership check.
-            let ok = npm_range_membership(range, version).unwrap_or(true);
+            let ok = npm_range_membership(range, version, self.config).unwrap_or(true);
             if ok {
                 let mut pairs = self.verified_pairs.borrow_mut();
                 if pairs.len() < 128 {
@@ -672,8 +672,8 @@ impl<'a> Overrides<'a> {
         version: &str,
         body: &Value,
     ) -> Vec<&'a str> {
-        if override_selector::npm_range_grammar(self.config)
-            == override_selector::npm_range_grammar(previous.config)
+        if self.config.runner_semantics().npm_range_syntax()
+            == previous.config.runner_semantics().npm_range_syntax()
             && promotes_over_optional(self.config) == promotes_over_optional(previous.config)
             && records_fallback_peers(self.config) == records_fallback_peers(previous.config)
             && self.same_ranking_policy(previous)

@@ -123,6 +123,29 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
             .is_some_and(|(range, version)| range.matches(&version))
     }
 
+    /// Return the header version together with retention evidence, so
+    /// callers never need to reinterpret the alias-qualified reference.
+    pub(crate) fn retained_version<'pin>(
+        self,
+        name: &str,
+        specifier: &str,
+        reference: &'pin str,
+        recorded: Option<&str>,
+        config: &WorkspaceConfig,
+    ) -> Option<&'pin str> {
+        let (target, _) = pin::alias(self.effective).unwrap_or((name, self.effective));
+        let version = pin::version_from_pin(name, target, pin::package_key(reference))?;
+        pin::retains_interpreted_release(
+            name,
+            specifier,
+            self.effective,
+            reference,
+            recorded,
+            config,
+        )
+        .then_some(version)
+    }
+
     pub(crate) fn consumer_fits(
         self,
         document: &Value,

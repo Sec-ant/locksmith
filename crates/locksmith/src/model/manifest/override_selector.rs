@@ -1,4 +1,5 @@
 use super::{WorkspaceConfig, intersects, pin};
+use crate::model::config::NpmRangeSyntax;
 use std::{
     borrow::Cow,
     cell::OnceCell,
@@ -9,12 +10,22 @@ pub(crate) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
     config.runner_semantics().range_grammar() == crate::RangeGrammar::Npm
 }
 
-pub(crate) fn npm_range_valid(range: &str) -> bool {
-    NpmRange::parse(range).is_some()
+pub(crate) fn npm_range_valid(range: &str, config: &WorkspaceConfig) -> bool {
+    config
+        .runner_semantics()
+        .npm_range_syntax()
+        .is_some_and(|syntax| NpmRange::parse_with_syntax(range, syntax).is_some())
 }
 
-pub(crate) fn npm_range_membership(range: &str, version: &str) -> Option<bool> {
-    Some(NpmRange::parse(range)?.satisfies(&parse_npm_version(version)?))
+pub(crate) fn npm_range_membership(
+    range: &str,
+    version: &str,
+    config: &WorkspaceConfig,
+) -> Option<bool> {
+    Some(
+        NpmRange::parse_with_syntax(range, config.runner_semantics().npm_range_syntax()?)?
+            .satisfies(&parse_npm_version(version)?),
+    )
 }
 
 pub(crate) fn npm_version_valid(version: &str) -> bool {
@@ -31,7 +42,7 @@ pub(super) struct DeclarationRange {
 
 pub(super) struct OverrideRange<'a> {
     text: &'a str,
-    npm_grammar: bool,
+    syntax: Option<NpmRangeSyntax>,
     npm: Option<NpmRange>,
 }
 
@@ -39,29 +50,21 @@ impl PartialEq for OverrideRange<'_> {
     fn eq(&self, other: &Self) -> bool {
         // Even exact selectors can intersect a runner-specific declaration
         // differently, so the source declaration grammar is part of identity.
-        self.text == other.text && self.npm_grammar == other.npm_grammar
+        self.text == other.text && self.syntax == other.syntax
     }
 }
 
 impl<'a> OverrideRange<'a> {
     pub(super) fn new(text: &'a str, config: &WorkspaceConfig) -> Self {
-        let npm_grammar = npm_range_grammar(config);
-        let npm = if npm_grammar {
-            NpmRange::parse(text)
-        } else {
-            None
-        };
-        Self {
-            text,
-            npm_grammar,
-            npm,
-        }
+        let syntax = config.runner_semantics().npm_range_syntax();
+        let npm = syntax.and_then(|syntax| NpmRange::parse_with_syntax(text, syntax));
+        Self { text, syntax, npm }
     }
 
     pub(super) fn intersects(&self, declaration: &str, parsed: &DeclarationRange) -> bool {
-        if !self.npm_grammar {
+        let Some(syntax) = self.syntax else {
             return intersects(Some(self.text), declaration);
-        }
+        };
         if self.text.is_empty() || self.text == declaration {
             return true;
         }
@@ -76,7 +79,7 @@ impl<'a> OverrideRange<'a> {
         }
         parsed
             .npm
-            .get_or_init(|| NpmRange::parse(declaration))
+            .get_or_init(|| NpmRange::parse_with_syntax(declaration, syntax))
             .as_ref()
             .is_some_and(|other| npm_intersects(range, other))
     }
@@ -84,7 +87,7 @@ impl<'a> OverrideRange<'a> {
     /// Use the same grammar for applicability and ranking. Keep the
     /// asymmetric treatment of an unconditional selector used by pnpm.
     pub(super) fn intersects_selector(&self, other: Option<&Self>) -> bool {
-        if !self.npm_grammar {
+        if self.syntax.is_none() {
             return intersects(Some(self.text), other.map_or("", |r| r.text));
         }
         let Some(other) = other else {
@@ -100,7 +103,7 @@ impl<'a> OverrideRange<'a> {
     }
 
     fn matches_release(&self, version: &str) -> bool {
-        if self.npm_grammar {
+        if self.syntax.is_some() {
             self.npm
                 .as_ref()
                 .zip(parse_npm_version(version))
@@ -329,12 +332,16 @@ pub(crate) struct NpmRange {
 }
 
 impl NpmRange {
+    #[cfg(test)]
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        // Use one npm-compatible grammar regardless of aggregate input
-        // length. Each complete comparator expression is normalized by
-        // js-semver; only the individual version has a length limit.
+        Self::parse_with_syntax(text, NpmRangeSyntax::OrderedWildcards)
+    }
+
+    pub(crate) fn parse_with_syntax(text: &str, syntax: NpmRangeSyntax) -> Option<Self> {
+        // Each complete comparator expression is normalized by js-semver;
+        // only the individual version has a length limit.
         Some(Self {
-            parsed: parse_extended(text)?,
+            parsed: parse_extended(text, syntax)?,
             intersections: OnceCell::new(),
         })
     }
@@ -377,7 +384,7 @@ fn null_set(set: &ComparatorSet) -> bool {
         .is_some_and(|c| c.operator == Operator::Less && c.version.to_string() == "0.0.0-0")
 }
 
-fn parse_extended(text: &str) -> Option<ComparatorSets> {
+fn parse_extended(text: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSets> {
     // Rust and js-semver accept NEL as whitespace; ECMAScript does not.
     if text.contains('\u{0085}') {
         return None;
@@ -386,7 +393,7 @@ fn parse_extended(text: &str) -> Option<ComparatorSets> {
     // whole range, even when another arm is ANY or the null set.
     let mut sets = text
         .split("||")
-        .map(parse_arm)
+        .map(|arm| parse_arm(arm, syntax))
         .collect::<Option<Vec<_>>>()?;
     if sets.iter().any(|set| !null_set(set)) {
         sets.retain(|set| !null_set(set));
@@ -410,7 +417,7 @@ fn npm_whitespace(ch: char) -> bool {
     (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}'
 }
 
-fn strip_build_metadata(text: &str) -> Cow<'_, str> {
+fn strip_build_metadata(text: &str, global: bool) -> Cow<'_, str> {
     // npm strips build identifiers before comparator expansion. Match the
     // complete dot-separated identifiers, leaving malformed punctuation to
     // fail ordinary comparator parsing.
@@ -435,9 +442,55 @@ fn strip_build_metadata(text: &str) -> Cow<'_, str> {
             }
         }
         remainder = suffix;
+        if !global {
+            break;
+        }
     }
     result.push_str(remainder);
     Cow::Owned(result)
+}
+
+/// Before global stripping, build metadata must be attached to a
+/// complete core (three numeric or wildcard components).
+fn version_build(atom: &str) -> Option<&str> {
+    let Some((version, build)) = atom.split_once('+') else {
+        return Some(atom);
+    };
+    let operand = version.trim_start_matches(['<', '>', '=', '~', '^', 'v', ' ']);
+    let core = operand.split('-').next()?;
+    if core.split('.').count() != 3
+        || build.split('.').any(|id| {
+            id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+        })
+    {
+        return None;
+    }
+    Some(version)
+}
+
+fn parse_versioned_atom(atom: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
+    let normalized = if syntax == NpmRangeSyntax::ComparatorBuild {
+        strip_build_metadata(atom, false)
+    } else {
+        Cow::Borrowed(atom)
+    };
+    let atom = version_build(&normalized)?;
+    // The earlier x-range grammar allows a component following a
+    // wildcard. Validate that tail before discarding it.
+    if syntax != NpmRangeSyntax::OrderedWildcards {
+        let operand = atom.trim_start_matches(['<', '>', '=', '~', '^', 'v']);
+        let prefix = &atom[..atom.len() - operand.len()];
+        let core = operand.split('-').next()?;
+        let parts: Vec<_> = core.split('.').collect();
+        if parts.len() == 3 && parts.iter().any(|part| matches!(*part, "*" | "x" | "X")) {
+            let endpoint = hyphen_endpoint(operand, false)?;
+            return parse_atom(&format!("{prefix}{endpoint}"));
+        }
+    }
+    parse_atom(atom)
 }
 
 fn parse_atom(atom: &str) -> Option<ComparatorSet> {
@@ -518,11 +571,11 @@ fn hyphen_endpoint(endpoint: &str, upper: bool) -> Option<Cow<'_, str>> {
 /// js-semver for every complete comparator expression, preserving AND
 /// rather than treating individual expressions as ranges whose answers
 /// can be unioned.
-fn parse_arm(arm: &str) -> Option<ComparatorSet> {
+fn parse_arm(arm: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
     let arm = arm.trim_matches(npm_whitespace);
     // Common exact, partial, caret, and tilde ranges have one atom.
     if !arm.contains('+') && !arm.chars().any(npm_whitespace) {
-        return parse_atom(arm);
+        return parse_versioned_atom(arm, syntax);
     }
     // npm collapses whitespace before removing build metadata. A detached
     // build token can therefore leave extra separator whitespace behind.
@@ -531,10 +584,18 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let stripped = strip_build_metadata(&normalized);
-    if stripped.contains('+') {
-        return None;
-    }
+    let stripped = if matches!(
+        syntax,
+        NpmRangeSyntax::GlobalBuild | NpmRangeSyntax::OrderedWildcards
+    ) {
+        let stripped = strip_build_metadata(&normalized, true);
+        if stripped.contains('+') {
+            return None;
+        }
+        stripped
+    } else {
+        Cow::Borrowed(normalized.as_str())
+    };
     let mut atoms = Vec::new();
     // A hyphen range occupies the entire arm in npm grammar. Its endpoints
     // can have partial versions and its combined length can exceed 256.
@@ -545,7 +606,7 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
         let lower = lower.trim_start_matches(' ');
         let upper = upper.strip_suffix(' ').unwrap_or(upper);
         for (op, endpoint, is_upper) in [(">=", lower, false), ("<=", upper, true)] {
-            let endpoint = hyphen_endpoint(endpoint, is_upper)?;
+            let endpoint = hyphen_endpoint(version_build(endpoint)?, is_upper)?;
             atoms.push(format!("{op}{endpoint}"));
         }
     } else {
@@ -574,7 +635,7 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     let mut seen = BTreeSet::new();
     let mut comparators = Vec::new();
     for atom in atoms {
-        for comparator in parse_atom(&atom)?.into_iter().flatten() {
+        for comparator in parse_versioned_atom(&atom, syntax)?.into_iter().flatten() {
             if seen.insert(comparator.clone()) {
                 comparators.push(Some(comparator));
             }
@@ -897,8 +958,68 @@ mod tests {
     }
 
     #[test]
+    fn bundled_javascript_range_grammar_changes_at_runner_boundaries() {
+        // Source pins in the pnpm release lockfiles agree for npm-resolver
+        // and read-package-hook. Verified 7.7.0/7.7.4 against the shipped
+        // pnpm 9.15.9/10.34.9 bundles, and 7.8.6 in pnpm 11.28.12.
+        for (runner, comparator_build, global_build, ordered_wildcards) in [
+            ("9.15.9", false, false, false),
+            ("10.28.1", false, false, false),
+            ("10.28.2", false, false, false),
+            ("10.29.1", true, false, false),
+            ("10.34.9", true, false, false),
+            ("11.2.2", true, false, false),
+            ("11.3.0", true, true, false),
+            ("11.6.0", true, true, false),
+            ("11.7.0", true, true, true),
+            ("11.28.12", true, true, true),
+        ] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &serde_json::json!({}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            for (text, expected) in [
+                ("^1.2+build", comparator_build),
+                (">=1.2.3+foo+bar", comparator_build),
+                ("1.2.3 +foo", comparator_build),
+                ("^ +foo 1.2.3", global_build),
+                ("1.0.0 - +build 2.0.0", global_build),
+                ("1.x.2", !ordered_wildcards),
+                ("^1.x.2", true),
+                ("^1.2.3+foo", true),
+                ("1.0.0+build - 2.0.0+other", true),
+                ("1.0.0 - 2+build", global_build),
+            ] {
+                assert_eq!(config.valid_range(text), expected, "{runner}: {text}");
+                assert_eq!(
+                    config.version_matches(text, Some("1.2.3")),
+                    expected,
+                    "{runner}: {text}"
+                );
+                assert_eq!(
+                    crate::DependencyRange::parse(text, config.runner_semantics())
+                        .zip(crate::DependencyVersion::parse(
+                            "1.2.3",
+                            config.runner_semantics()
+                        ))
+                        .is_some_and(|(range, version)| range.matches(&version)),
+                    expected,
+                    "{runner}: {text}"
+                );
+                let selector = OverrideRange::new(text, &config);
+                assert_eq!(
+                    selector.intersects("1.2.3", &DeclarationRange::default()),
+                    expected,
+                    "{runner}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn npm_whitespace_and_hyphen_endpoint_grammar_match_node_semver() {
-        // Verified with node-semver 7.8.5 bundled by pnpm 10.34.9.
+        // Verified with node-semver 7.8.5, used by pnpm 11.20.0.
         for invalid in [
             "1.0.0\u{0085}",
             "\u{0085}1.0.0",
@@ -1258,7 +1379,7 @@ mod tests {
 
     #[test]
     fn npm_extended_comparator_sets_match_node_semver_truth_table() {
-        // Independent pnpm 10.34.9's node-semver 7.8.5 reference for every
+        // Independent node-semver 7.8.5 reference (pnpm 11.20.0's hooked grammar) for every
         // ordered pair and every release (scripts/npm-long-range-oracle.cjs). Conjunctions include duplicate
         // atoms, operator spacing, invalid syntax, null/ANY union arms,
         // hyphen endpoints, Unicode whitespace and prerelease policy.
@@ -1357,7 +1478,7 @@ mod tests {
             0xcac12881,
         ];
         let config =
-            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"10.34.9".parse().unwrap())
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"11.20.0".parse().unwrap())
                 .unwrap();
         for (i, left) in cases.iter().enumerate() {
             let selector = OverrideRange::new(left, &config);
@@ -1679,7 +1800,7 @@ mod tests {
             0x1f77c3fb, 0x22000003,
         ];
         let config =
-            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"10.34.9".parse().unwrap())
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"11.20.0".parse().unwrap())
                 .unwrap();
         for (i, left) in cases.iter().enumerate() {
             let a = OverrideRange::new(left, &config);

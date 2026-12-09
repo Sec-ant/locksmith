@@ -138,7 +138,7 @@ impl WorkspaceConfig {
 
     pub(crate) fn valid_range(&self, range: &str) -> bool {
         if npm_range_grammar(self) {
-            npm_range_valid(range)
+            npm_range_valid(range, self)
         } else {
             range.parse::<node_semver::Range>().is_ok()
         }
@@ -146,7 +146,7 @@ impl WorkspaceConfig {
 
     pub(crate) fn version_matches(&self, range: &str, version: Option<&str>) -> bool {
         if npm_range_grammar(self) {
-            version.and_then(|v| npm_range_membership(range, v)) == Some(true)
+            version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
         } else {
             matches_version(range, version)
         }
@@ -197,6 +197,20 @@ pub(crate) fn retains_declared_release(
     recorded: Option<&str>,
     config: &WorkspaceConfig,
 ) -> bool {
+    let range = pinned_specifier(range, reference, Some(config));
+    retains_interpreted_release(name, specifier, range, reference, recorded, config)
+}
+
+/// Test an already resolved registry selector without allowing a candidate
+/// reference to reinterpret its identity.
+pub(crate) fn retains_interpreted_release(
+    name: &str,
+    specifier: &str,
+    range: &str,
+    reference: &str,
+    recorded: Option<&str>,
+    config: &WorkspaceConfig,
+) -> bool {
     let same = recorded == Some(specifier);
     if reference.starts_with("link:") {
         return same;
@@ -204,7 +218,6 @@ pub(crate) fn retains_declared_release(
     if same && recorded_tag_alias_for(name, specifier, reference, Some(config)) {
         return true;
     }
-    let range = pinned_specifier(range, reference, Some(config));
     if range == "*"
         && version_from_pin(name, name, package_key(reference))
             .is_some_and(|v| config.valid_version(v))

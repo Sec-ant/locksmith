@@ -62,7 +62,7 @@ pub(super) fn repair_snapshot(
         removed_peers,
         exposed_peers,
         reconciled_peers,
-        ordinary_peer_metadata,
+        refreshed_peer_metadata,
     } = extend_dependencies(
         key,
         side,
@@ -96,7 +96,7 @@ pub(super) fn repair_snapshot(
     for (name, (range, optional)) in exposed_peers {
         declarations::expose_peer(&mut package, &mut changes, &name, range, optional);
     }
-    for (name, (range, optional)) in ordinary_peer_metadata {
+    for (name, (range, optional)) in refreshed_peer_metadata {
         declarations::record_peer_metadata(&mut package, &name, range, optional);
     }
     let repair = SnapshotRepair {

@@ -313,6 +313,29 @@ pub(crate) fn resolve<'a>(
             }
         }
     }
+    // A direct dependency moved into a catalog retains the identity of its
+    // unchanged authored declaration. Index only surviving final consumers
+    // and never infer an identity from unrelated packages in the graph.
+    let direct_consumers = docs.map(|doc| {
+        let mut records = std::collections::BTreeMap::<_, Vec<&Value>>::new();
+        for (id, entries) in &final_consumers {
+            for (name, catalog) in entries {
+                for group in schema::DEPENDENCY_GROUPS {
+                    if let Some(dep) = doc["importers"][*id][group].get(name)
+                        && dep["specifier"]
+                            .as_str()
+                            .is_some_and(|specifier| schema::catalog_name(specifier).is_none())
+                    {
+                        records
+                            .entry((catalog.as_str(), name.as_str()))
+                            .or_default()
+                            .push(dep);
+                    }
+                }
+            }
+        }
+        records
+    });
     let consumers = docs.map(catalog::consumers);
     let mut tarball_refs = [None, None, None];
     let mut versions = std::array::from_fn::<_, 3, _>(|_| None);
@@ -321,6 +344,7 @@ pub(crate) fn resolve<'a>(
             let specifier = specifier.as_str();
             let final_consumers_ref = &final_consumers;
             let consumers_ref = &consumers;
+            let direct_consumers_ref = &direct_consumers;
             let identities = |side: usize, final_only: bool| {
                 consumers_ref[side]
                     .get(&(catalog.as_str(), name.as_str()))
@@ -360,7 +384,22 @@ pub(crate) fn resolve<'a>(
                             .and_then(|entries| entries.get(name))
                             .is_some_and(|recorded| recorded == specifier)
                     })
-                    .flat_map(|side| identities(side, true)),
+                    .flat_map(|side| identities(side, true))
+                    .chain((0..3).flat_map(|side| {
+                        direct_consumers_ref[side]
+                            .get(&(catalog.as_str(), name.as_str()))
+                            .into_iter()
+                            .flatten()
+                            .filter_map(move |dep| {
+                                (dep["specifier"].as_str() == Some(specifier)).then_some(())?;
+                                catalog::CatalogSpecifier::evidence_identity(
+                                    name,
+                                    specifier,
+                                    dep,
+                                    context.configurations[side],
+                                )
+                            })
+                    })),
                 config,
             )
             .ok_or_else(|| {

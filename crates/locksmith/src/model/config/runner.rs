@@ -13,6 +13,19 @@ pub enum RangeGrammar {
     Native,
 }
 
+/// Range build normalization stages of the bundled JavaScript semver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NpmRangeSyntax {
+    /// Build suffixes are part of complete versions.
+    VersionBuild,
+    /// One build suffix is removed per comparator after hyphen expansion.
+    ComparatorBuild,
+    /// Build suffixes are removed globally before comparator expansion.
+    GlobalBuild,
+    /// Global removal plus the newer bare x-range wildcard-order check.
+    OrderedWildcards,
+}
+
 /// Behavior of a peer override with a non-range replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerOverridePolicy {
@@ -102,6 +115,23 @@ impl<'a> RunnerSemantics<'a> {
         } else {
             RangeGrammar::Native
         }
+    }
+
+    /// JavaScript syntax follows the resolver and hook dependencies in the
+    /// tagged pnpm lockfiles, not the semver package shipped outside the bundle.
+    pub(crate) fn npm_range_syntax(self) -> Option<NpmRangeSyntax> {
+        if self.range_grammar() != RangeGrammar::Npm {
+            return None;
+        }
+        Some(if self.before((10, 29, 0)) {
+            NpmRangeSyntax::VersionBuild
+        } else if self.before((11, 3, 0)) {
+            NpmRangeSyntax::ComparatorBuild
+        } else if self.before((11, 7, 0)) {
+            NpmRangeSyntax::GlobalBuild
+        } else {
+            NpmRangeSyntax::OrderedWildcards
+        })
     }
 
     /// Default override tie-breaking rule; explicit API overrides may replace it.

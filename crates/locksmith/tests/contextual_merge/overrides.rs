@@ -695,13 +695,49 @@ fn runner_evidence_restores_or_drops_an_unresolved_optional_edge() {
         None
     );
 
-    // A pnpm 10 installation can witness the missing edge for pnpm 11 even
-    // when another override in that installation differs from the final one.
-    let witness = make("pnpm@10.34.9", false, false, Some("unrelated"));
+    // A runner with the same bundled semver grammar can witness the
+    // missing edge even if another override differs from the final one.
+    let witness = make("pnpm@11.7.0", false, false, Some("unrelated"));
     let target = make("pnpm@11.28.12", false, false, None);
     assert_eq!(
         merge_with(&native, &target.0, &witness, None).unwrap(),
         None
+    );
+
+    // A pnpm 10.34.9 witness uses semver 7.7.4, while pnpm 11.28.12
+    // uses 7.8.6. An absent declaration might start matching the very
+    // same override under the newer grammar. Require the publication.
+    let older_grammar = make("pnpm@10.34.9", false, false, Some("unrelated"));
+    assert!(matches!(merge_with(&native,&target.0,&older_grammar,None),
+            Err(LockfileError::ResolutionRequired{path,request:Some(request),..})
+            if path==["snapshots","consumer@1.0.0","leaf"] && matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer")));
+    let mut syntax_publications = RegistryMetadata::default();
+    insert(
+        &mut syntax_publications,
+        RegistryRequest::Manifest {
+            name: "consumer".into(),
+            version: "1.0.0".into(),
+        },
+        json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"^ +build 1.2.3"}}),
+    );
+    insert(
+        &mut syntax_publications,
+        RegistryRequest::Version {
+            name: "leaf".into(),
+            selector: "2.0.0".into(),
+        },
+        json!({"name":"leaf","version":"2.0.0"}),
+    );
+    assert_eq!(
+        merge_with(
+            &older_grammar,
+            &target.0,
+            &older_grammar,
+            Some(&syntax_publications)
+        )
+        .unwrap()
+        .as_deref(),
+        Some("2.0.0")
     );
 }
 

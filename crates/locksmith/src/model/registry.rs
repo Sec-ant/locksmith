@@ -51,7 +51,10 @@ impl DependencyRange {
     #[must_use]
     pub fn parse(text: &str, runner: RunnerSemantics<'_>) -> Option<Self> {
         Some(Self(match runner.range_grammar() {
-            RangeGrammar::Npm => RangeKind::Npm(NpmRange::parse(text)?),
+            RangeGrammar::Npm => RangeKind::Npm(NpmRange::parse_with_syntax(
+                text,
+                runner.npm_range_syntax()?,
+            )?),
             RangeGrammar::Native => RangeKind::Native(text.parse().ok()?),
         }))
     }

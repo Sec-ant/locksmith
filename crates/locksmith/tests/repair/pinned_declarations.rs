@@ -713,3 +713,51 @@ fn repair_preserves_and_recovers_parenthesized_catalog_tarballs() {
         }
     }
 }
+
+#[test]
+fn a_removed_local_catalog_provider_is_replaced_by_the_locked_registry_release() {
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"catalog":{"sdk":"^1"},"linkWorkspacePackages":true}))
+            .unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"sdk":"catalog:"}}))]);
+    let stale = json!({
+        "lockfileVersion":"9.0",
+        "catalogs":{"default":{"sdk":{"specifier":"^1","version":"^1"}}},
+        "importers":{
+            ".":{"dependencies":{"sdk":{"specifier":"catalog:","version":"link:sdk"}}},
+            "sdk":{}
+        }
+    });
+    let installed = json!({
+        "lockfileVersion":"9.0",
+        "catalogs":{"default":{"sdk":{"specifier":"^1","version":"1.2.0"}}},
+        "importers":{".":{"dependencies":{"sdk":{"specifier":"catalog:","version":"1.2.0"}}}},
+        "packages":{"sdk@1.2.0":{"resolution":{}}},
+        "snapshots":{"sdk@1.2.0":{}}
+    });
+    let parent = Lockfile::parse(&installed.to_string()).unwrap();
+    let patches = BTreeMap::new();
+    let repaired = repair(
+        &stale.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(repaired.project().unwrap(), &installed);
+    repaired
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &config,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+}

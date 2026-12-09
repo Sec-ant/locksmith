@@ -106,29 +106,42 @@ pub(super) fn repair<'a>(
                 None
             };
             let tarball = catalog.is_some() && catalog::is_tarball_url(range);
-            let retained = prior.and_then(|dep| dep["version"].as_str()).filter(|v| {
+            // Carry the validated catalog header version with the retained
+            // reference. Link and tarball headers have separate semantics.
+            let retained = prior.and_then(|dep| dep["version"].as_str()).and_then(|v| {
                 if let Some((link, _)) = &workspace_link {
-                    return crate::model::workspace_links::same_link_pin(link, v);
+                    return crate::model::workspace_links::same_link_pin(link, v).then_some((v, v));
                 }
                 if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
-                    return false;
+                    return None;
                 }
                 if let Some(catalog) = catalog.filter(|_| tarball) {
                     return metadata["catalogs"][catalog][name]["version"]
                         .as_str()
-                        .is_some_and(|version| {
+                        .filter(|version| {
                             catalog::tarball_record_matches(doc, name, range, v, version)
                                 != Some(false)
-                        });
+                        })
+                        .map(|version| (v, version));
                 }
-                pin::retains_declared_release(
-                    name,
-                    &spec,
-                    range,
-                    v,
-                    prior.and_then(|d| d["specifier"].as_str()),
-                    context.configuration,
-                )
+                let recorded = prior.and_then(|d| d["specifier"].as_str());
+                if let Some(catalog) = catalog {
+                    resolved_metadata
+                        .catalog(catalog, name)
+                        .expect("configured catalog")
+                        .retained_version(name, &spec, v, recorded, context.configuration)
+                        .map(|version| (v, version))
+                } else {
+                    pin::retains_declared_release(
+                        name,
+                        &spec,
+                        range,
+                        v,
+                        recorded,
+                        context.configuration,
+                    )
+                    .then_some((v, v))
+                }
             });
             if let Some(catalog) = catalog {
                 used_catalogs.insert((catalog.to_owned(), name.to_owned()));
@@ -139,10 +152,11 @@ pub(super) fn repair<'a>(
                     catalog,
                     name,
                     range,
-                    retained,
+                    retained.map(|(_, version)| version),
                     workspace_link.as_ref(),
                 )?;
             }
+            let retained = retained.map(|(reference, _)| reference);
             let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
                 let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
                 doc["packages"].get(pin::package_key(&key)).is_some()
@@ -314,18 +328,13 @@ fn update_catalog(
         let proposed = metadata["catalogs"][catalog].get(name);
         let entry = if let Some(entry) = proposed.filter(|e| entry_fits(e)) {
             entry.clone()
-        } else if let Some(pin) = retained.filter(|_| !tarball) {
+        } else if let Some(version) = retained.filter(|_| !tarball) {
             let version = if let Some((_, pkg)) = workspace_link {
                 pkg.and_then(|p| p["version"].as_str())
                     .filter(|v| interpreted.version_fits(v, true))
                     .unwrap_or(range)
-                    .to_owned()
             } else {
-                let base = pin::package_key(pin);
-                let target = interpreted.target_range(name).0;
-                pin::version_from_pin(name, target, base)
-                    .unwrap_or(base)
-                    .to_owned()
+                version
             };
             json!({"specifier":range,"version":version})
         } else {

@@ -20,6 +20,7 @@ pub(crate) use record_reuse::{
     EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
     extension_fields, matches_patterns, optional_patterns,
 };
+pub(crate) use runner::NpmRangeSyntax;
 
 /// Which declaration wins when matching override ranges have equal priority.
 /// pnpm 9–11 prefer the last matching declaration; pnpm 12 prefers the first.

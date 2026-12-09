@@ -1202,13 +1202,24 @@ fn joint_optional_scope_preserves_indirect_observers_and_independent_root_pins()
         )
     };
     let direct = observe_path(&["plugin"]);
-    let chain = observe_path(&["watcher", "observer", "plugin", "accent"]);
+    let watcher_path = ["watcher", "observer", "plugin", "accent"].map(str::to_owned);
+    let chain = trace_path(doc, id, &watcher_path);
+    assert_eq!(
+        chain,
+        trace_path(theirs.project().unwrap(), id, &watcher_path),
+        "watcher retains the complete donor peer chain"
+    );
+    assert_eq!(chain[1], observe_path(&["observer"])[0]);
     assert_eq!(chain[2], direct[0]);
     assert_eq!(chain[3].as_ref().unwrap().1, "1.1.0");
+    let quiet_path = ["quiet", "tone"].map(str::to_owned);
+    let quiet = trace_path(doc, id, &quiet_path);
     assert_eq!(
-        observe_path(&["quiet", "tone"])[1].as_ref().unwrap().1,
-        "1.1.0"
+        quiet,
+        trace_path(ours.project().unwrap(), id, &quiet_path),
+        "unrelated quiet context retains the complete target peer chain"
     );
+    assert_eq!(quiet[1].as_ref().unwrap().1, "1.1.0");
     assert_eq!(importer["local"]["version"], "link:../local");
     assert_eq!(importer["switch"]["version"], "1.0.0");
     assert_eq!(importer["spare"]["version"], "1.0.0");

@@ -588,3 +588,118 @@ fn retired_catalog_consumers_do_not_determine_surviving_identity() {
             .unwrap();
     }
 }
+
+#[test]
+fn moving_an_unchanged_direct_alias_into_a_catalog_keeps_its_registry_identity() {
+    let raw = json!({"catalog":{"tool":"npm:1"}});
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
+    let patches = BTreeMap::new();
+    for (runner, pin, package, version) in [
+        (None, "1@2.0.0", "1@2.0.0", "2.0.0"),
+        (None, "1.2.0", "tool@1.2.0", "1.2.0"),
+        (Some("10.34.9"), "1@2.0.0", "1@2.0.0", "2.0.0"),
+        (Some("11.28.12"), "1.2.0", "tool@1.2.0", "1.2.0"),
+    ] {
+        let configure = |raw: &serde_json::Value| match runner {
+            Some(runner) => {
+                WorkspaceConfig::from_pnpm_version(raw, &runner.parse().unwrap()).unwrap()
+            }
+            None => WorkspaceConfig::from_pnpm(raw).unwrap(),
+        };
+        let before = configure(&json!({}));
+        let config = configure(&raw);
+        let mut doc = json!({"lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"tool":{"specifier":"npm:1","version":pin}}}},
+            "packages":{package:{"resolution":{}}},"snapshots":{package:{}}
+        });
+        let direct = Lockfile::parse(&doc.to_string()).unwrap();
+        let output = merge(
+            &direct,
+            &direct,
+            &direct,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&before; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        // A stale cached declaration may attest a different compatible
+        // release of the same package, but not a different package identity.
+        // In particular an old own-name header cannot witness a numeric alias.
+        doc["catalogs"] = json!({"default":{"tool":{"specifier":"^1","version":"1.0.0"}}});
+        let repaired = repair(
+            &doc.to_string(),
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        let repaired_header = if pin.starts_with("1@") {
+            version
+        } else {
+            "1.0.0"
+        };
+        for (result, cached_release) in [(&output, version), (&repaired, repaired_header)] {
+            let project = result.project().unwrap();
+            assert_eq!(
+                project["importers"]["."]["dependencies"]["tool"],
+                json!({"specifier":"catalog:","version":pin}),
+                "{runner:?}"
+            );
+            assert_eq!(
+                project["catalogs"]["default"]["tool"],
+                json!({"specifier":"npm:1","version":cached_release}),
+                "{runner:?}"
+            );
+            assert_eq!(project["snapshots"], doc["snapshots"]);
+            result
+                .validate_workspace(
+                    &manifests,
+                    &Default::default(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    |_| Ok(None),
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_direct_catalog_transition_cannot_combine_conflicting_unknown_runner_identities() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"npm:1"}})).unwrap();
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"dependencies":{"tool":"catalog:"}})),
+        ("app".into(), json!({"dependencies":{"tool":"catalog:"}})),
+    ]);
+    let doc = json!({"lockfileVersion":"9.0",
+        "catalogs":{"default":{"tool":{"specifier":"npm:1","version":"1.2.0"}}},
+        "importers":{
+            ".":{"dependencies":{"tool":{"specifier":"catalog:","version":"1.2.0"}}},
+            "app":{"dependencies":{"tool":{"specifier":"npm:1","version":"1@2.0.0"}}}
+        },
+        "packages":{"tool@1.2.0":{"resolution":{}},"1@2.0.0":{"resolution":{}}},
+        "snapshots":{"tool@1.2.0":{},"1@2.0.0":{}}
+    });
+    assert!(matches!(
+        repair(&doc.to_string(), &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        }),
+        Err(locksmith::LockfileError::ResolutionRequired{path,..}) if path==["catalogs","default","tool"]
+    ));
+}
