@@ -52,7 +52,12 @@ jobs:
           if [[ -n "$BASE_REF" && ! -s target/test-quality/source.diff ]]; then
             candidates=0
           else
-            candidates=$(cargo mutants "${args[@]}" --list --json | jq -er 'length')
+            listing=$(cargo mutants "${args[@]}" --list --json)
+            if [[ -z "$listing" ]]; then
+              candidates=0
+            else
+              candidates=$(jq -er 'if type == "array" then length else error("expected mutation list array") end' <<< "$listing")
+            fi
           fi
           if [[ "$candidates" == 0 ]]; then
             mkdir -p "$report"

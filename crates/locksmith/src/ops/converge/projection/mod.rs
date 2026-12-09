@@ -414,14 +414,24 @@ impl Projector<'_> {
         }
         let [base, donor] = self.docs;
         let pkg = pin::package_key(old);
-        if base["packages"][pkg].get("resolution") != donor["packages"][pkg].get("resolution")
-            || !base["packages"][pkg]["resolution"]["integrity"].is_string()
-        {
-            return Err(missing(
+        let verified_artifact = base["packages"][pkg].get("resolution")
+            == donor["packages"][pkg].get("resolution")
+            && base["packages"][pkg]["resolution"]["integrity"].is_string();
+        let artifact_error = || {
+            missing(
                 &["packages", pkg],
                 "workspace edit requires the same verified package artifact",
             )
-            .into());
+            .into()
+        };
+        // Directly edited declarations need artifact evidence even if their
+        // selected versions ultimately remain unchanged. An ancestor reached
+        // only to verify descendants may retain its existing, unmodified
+        // ordinary snapshot without proving the artifact again.
+        if (!self.policy.unchanged(old) || self.override_edits.contains_key(pkg))
+            && !verified_artifact
+        {
+            return Err(artifact_error());
         }
         let previous = &base["snapshots"][old];
         let installed = &donor["snapshots"][next];
@@ -445,11 +455,18 @@ impl Projector<'_> {
             }
             let witness = self.witness(name, &child, installed[group].get(name))?;
             let projected = self.visit(&child, &witness)?;
-            edit.bind_child(&donor["packages"][pkg], name, &child, projected);
+            if projected.key != child || !projected.peers.is_empty() {
+                edit.bind_child(&donor["packages"][pkg], name, &child, projected);
+            }
         }
         self.verify_local_providers(old, next, &mut edit)?;
         let mut body = edit.body;
         let result = self.parent(old, next, &mut body, edit.peers, edit.declared)?;
+        if !verified_artifact
+            && (result.key != old || body != *previous || !result.peers.is_empty())
+        {
+            return Err(artifact_error());
+        }
         if let Some(existing) = self.records.get(&result.key) {
             if existing != &body {
                 return Err(ProjectionError::MixedPeers);
@@ -533,8 +550,10 @@ impl Projector<'_> {
                     }
                     let next = self.witness(name, &old, current.get("version"))?;
                     let selected = self.visit(&old, &next)?;
-                    output["importers"][id][group][name]["version"] =
-                        pin::reference(name, &selected.key).into();
+                    if selected.key != old {
+                        output["importers"][id][group][name]["version"] =
+                            pin::reference(name, &selected.key).into();
+                    }
                     if !selected.peers.is_empty() {
                         bindings.push(bindings::Root {
                             id: id.clone(),

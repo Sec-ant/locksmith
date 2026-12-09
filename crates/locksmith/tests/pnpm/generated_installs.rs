@@ -298,11 +298,15 @@ fn compare(case: PeerEdit) {
         case.assert_bindings(out.project().unwrap(), case.after, "1.0.0");
         case.assert_peer_instances(candidate.project().unwrap(), out.project().unwrap());
         let lock = out.to_yaml(FormatOptions::default()).unwrap();
-        fs::write(installed.join("pnpm-lock.yaml"), &lock).unwrap();
-        native_install(&installed, &store, registry, true);
+        // A separate workspace starts without candidate node_modules links.
+        // Only the converged lock and shared store can determine its peer graph.
+        let frozen = tmp.path().join("frozen");
+        prepare(&frozen, case, case.after, false, registry);
+        fs::write(frozen.join("pnpm-lock.yaml"), &lock).unwrap();
+        native_install(&frozen, &store, registry, true);
         // Ask Node which providers the installed consumer actually resolves.
         let observed = Command::new("node")
-            .current_dir(&installed)
+            .current_dir(&frozen)
             .args([
                 "-e",
                 r#"
@@ -331,7 +335,7 @@ fn compare(case: PeerEdit) {
             vec![[peers::version(case.after), "1.0.0".to_owned()]; manifests.len()]
         );
         assert_eq!(
-            fs::read_to_string(installed.join("pnpm-lock.yaml")).unwrap(),
+            fs::read_to_string(frozen.join("pnpm-lock.yaml")).unwrap(),
             lock
         );
     });

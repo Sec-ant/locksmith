@@ -168,6 +168,7 @@ impl ScopedGraph {
                 observe(&plugin, "accent", scope.accent.map(version));
                 if self.cycle {
                     plugin.push("partner".into());
+                    observe(&plugin, "tool", Some(self.tool_version()));
                     observe(&plugin, "host", Some(version(host)));
                     plugin.push("plugin".into());
                     observe(&plugin, "host", Some(version(host)));

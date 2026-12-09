@@ -159,6 +159,7 @@ impl GraphCase {
         )
         .unwrap();
         let doc = out.project().unwrap();
+        let mut expected_importers = json!({});
         for (index, &mask) in roots.iter().enumerate() {
             let importer = Self::importer(index);
             let expected = if index == edited {
@@ -168,17 +169,17 @@ impl GraphCase {
             } else {
                 self.closure(mask)
             };
+            let mut record = json!({});
             for root in self.members(mask) {
-                let case = if index == edited && root == package {
-                    &fresh
+                let (selected, specifier) = if index == edited && root == package {
+                    (fresh.pin(root), fresh.pin(root))
                 } else {
-                    self
+                    (self.pin(root), "^1.0.0".to_owned())
                 };
-                assert_eq!(
-                    doc["importers"][&importer]["dependencies"][Self::name(root)]["version"],
-                    case.pin(root)
-                );
+                record["dependencies"][Self::name(root)] =
+                    json!({"specifier":specifier,"version":selected});
             }
+            expected_importers[&importer] = record;
             assert_eq!(
                 out.dependency_closure(&importer).unwrap().snapshots,
                 expected
@@ -191,6 +192,7 @@ impl GraphCase {
                 assert_eq!(doc["snapshots"][&key], *source);
             }
         }
+        assert_eq!(doc["importers"], expected_importers, "complete importers");
     }
 
     fn check_peer_impact(&self, base: &Lockfile, reachable: usize) {

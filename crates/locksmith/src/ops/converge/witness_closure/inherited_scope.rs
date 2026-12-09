@@ -6,7 +6,7 @@ use crate::{
     resolve::peer_names,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -51,25 +51,33 @@ pub(super) fn observable_names(
     root: &str,
     changed: &BTreeSet<String>,
 ) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
-    observable_names_for(doc, root, changed, false)
+    observable_names_for(doc, root, Observable::Inherited(changed), |_, _, _| false)
 }
 
-/// Names whose concrete provider provenance can be observed by a direct peer
-/// consumer below the selected snapshot. Do not stop at ordinary providers:
-/// paired witness fallback and sibling peer edges can reach a different scope.
+/// Coincident local-provider provenance can change a projection only when a
+/// source direct peer edge differs from the witness importer's concrete pin.
+/// A witness-only name is irrelevant to provenance: the role decision iterates
+/// source peer declarations. Do not stop at ordinary providers, since paired
+/// fallback and sibling peer edges can reach a different scope.
 pub(super) fn peer_observability(
     doc: &Value,
     root: &str,
-    names: &BTreeSet<String>,
+    pins: &BTreeMap<String, String>,
+    supported: impl FnMut(&str, &str, &str) -> bool,
 ) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
-    observable_names_for(doc, root, names, true)
+    observable_names_for(doc, root, Observable::Provenance(pins), supported)
+}
+
+enum Observable<'a> {
+    Inherited(&'a BTreeSet<String>),
+    Provenance(&'a BTreeMap<String, String>),
 }
 
 fn observable_names_for(
     doc: &Value,
     root: &str,
-    changed: &BTreeSet<String>,
-    provenance: bool,
+    observable: Observable<'_>,
+    mut supported: impl FnMut(&str, &str, &str) -> bool,
 ) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
     #[derive(Default)]
     struct Node {
@@ -86,26 +94,32 @@ fn observable_names_for(
     while let Some((key, id)) = pending.pop() {
         let package = &doc["packages"][pin::package_key(&key)];
         let body = snapshots.get(&key)?;
-        if provenance {
-            for (name, _) in graph::section(package, "peerDependencies")
-                .into_iter()
-                .flatten()
-            {
-                if changed.contains(name) {
-                    requests.push((id, name.clone()));
+        match observable {
+            Observable::Provenance(pins) => {
+                for (name, _) in graph::section(package, "peerDependencies")
+                    .into_iter()
+                    .flatten()
+                {
+                    if pins.get(name).is_some_and(|installed| {
+                        graph::dependency(body, name).is_some_and(|(_, old)| old != installed)
+                            && supported(&key, name, installed)
+                    }) {
+                        requests.push((id, name.clone()));
+                    }
                 }
             }
-        } else {
-            for name in binding_names(doc, &key) {
-                if changed.contains(&name) {
-                    requests.push((id, name));
+            Observable::Inherited(changed) => {
+                for name in binding_names(doc, &key) {
+                    if changed.contains(&name) {
+                        requests.push((id, name));
+                    }
                 }
+                nodes[id].local.extend(
+                    local_names(body, package)
+                        .filter(|name| changed.contains(*name))
+                        .map(str::to_owned),
+                );
             }
-            nodes[id].local.extend(
-                local_names(body, package)
-                    .filter(|name| changed.contains(*name))
-                    .map(str::to_owned),
-            );
         }
         for group in ["dependencies", "optionalDependencies"] {
             for (name, edge) in graph::section(body, group).into_iter().flatten() {

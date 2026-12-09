@@ -60,11 +60,12 @@ pub(super) fn repair_snapshot(
     };
     let mut result = body.clone();
     let declarations::ExtendedDependencies {
-        changed: extended,
+        changed: mut extended,
         required: added_peers,
         suppressed_peers,
         removed_peers,
         exposed_peers,
+        ordinary_peer_metadata,
     } = extend_dependencies(
         key,
         side,
@@ -89,6 +90,9 @@ pub(super) fn repair_snapshot(
     };
     for (name, (range, optional)) in exposed_peers {
         declarations::expose_peer(&mut package, &mut changes, &name, range, optional);
+    }
+    for (name, (range, optional)) in ordinary_peer_metadata {
+        declarations::record_peer_metadata(&mut package, &name, range, optional);
     }
     let repair = SnapshotRepair {
         key,
@@ -121,7 +125,19 @@ pub(super) fn repair_snapshot(
             )?;
         }
     }
-    declarations::restore_exposed_peers(key, side, &mut package, body, &mut changes, sources)?;
+    declarations::restore_exposed_peers(
+        key,
+        side,
+        &mut package,
+        body,
+        &mut result,
+        &mut previous,
+        &mut changes,
+        &mut extended,
+        metadata,
+        sources,
+        peers,
+    )?;
     let repair = SnapshotRepair {
         key,
         side,
@@ -723,9 +739,10 @@ impl SnapshotRepair<'_, '_> {
             changed
                 .iter()
                 .filter(|name| {
-                    package
-                        .get("peerDependencies")
-                        .is_some_and(|peers| peers.get(*name).is_some())
+                    !extended.contains(*name)
+                        && package
+                            .get("peerDependencies")
+                            .is_some_and(|peers| peers.get(*name).is_some())
                 })
                 .cloned(),
         );

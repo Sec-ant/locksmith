@@ -164,117 +164,167 @@ impl Comparator {
         }
     }
 
-    fn accepts_exact(&self, version: &js_semver::Version) -> bool {
-        // Comparator.intersects tests an exact version against a range
-        // consisting of this comparator alone, including prerelease policy.
-        self.test(version) && (version.pre_release.is_empty() || self.admits_prerelease(version))
+    fn strict_zero_upper(&self) -> bool {
+        self.operator == Operator::Less
+            && (self.version.major, self.version.minor, self.version.patch) == (0, 0, 0)
     }
 
-    fn intersects(&self, other: &Self) -> bool {
-        if self.operator == Operator::Equal {
-            return other.accepts_exact(&self.version);
-        }
-        if other.operator == Operator::Equal {
-            return self.accepts_exact(&other.version);
-        }
-        // npm excludes bounds below 0.0.0 for default prerelease policy.
-        let empty = |c: &Self| {
-            c.upper()
-                && c.operator == Operator::Less
-                && (c.version.major, c.version.minor, c.version.patch) == (0, 0, 0)
-        };
-        if empty(self) || empty(other) {
-            return false;
-        }
-        if self.upper() == other.upper() {
-            return true;
-        }
-        let (lower, upper) = if self.upper() {
-            (other, self)
-        } else {
-            (self, other)
-        };
-        lower.version < upper.version
-            || (lower.version == upper.version && lower.inclusive() && upper.inclusive())
-    }
-}
-
-// npm's wrapper passes the declaration as the first range to intersects.
-// A wildcard comparator on that side returns true. In the opposite
-// direction an exact prerelease tested against the wildcard is excluded.
-fn comparator_intersects(first: Option<&Comparator>, second: Option<&Comparator>) -> bool {
-    match (first, second) {
-        (None, _) => true,
-        (Some(a), None) => a.operator != Operator::Equal || a.version.pre_release.is_empty(),
-        (Some(a), Some(b)) => a.intersects(b),
+    fn bounds_overlap(lower: Option<&Self>, upper: Option<&Self>) -> bool {
+        lower.zip(upper).is_none_or(|(lower, upper)| {
+            lower.version < upper.version
+                || (lower.version == upper.version && lower.inclusive() && upper.inclusive())
+        })
     }
 }
 
 type ComparatorSet = Vec<Option<Comparator>>;
 type ComparatorSets = Vec<ComparatorSet>;
 
-enum ParsedNpmRange {
-    Native(js_semver::Range),
-    Extended(ComparatorSets),
+type VersionCore = (u64, u64, u64);
+
+fn core(v: &js_semver::Version) -> VersionCore {
+    (v.major, v.minor, v.patch)
+}
+
+/// npm's Range.intersects evaluates all comparator pairs, rather than
+/// ordinary range membership. Summarize precisely what those pairs observe:
+/// extreme lower/upper bounds, any strict zero upper, an exact version,
+/// and whether every bound independently admits the same prerelease core.
+/// No quadratic scan is necessary, including when both sets are long.
+#[derive(Default)]
+struct IntersectionSet {
+    exact: Option<Comparator>,
+    lower: Option<Comparator>,
+    upper: Option<Comparator>,
+    bounds_count: usize,
+    strict_zero_upper: bool,
+    common_prerelease: Option<VersionCore>,
+}
+
+impl IntersectionSet {
+    fn from_set(set: &ComparatorSet) -> Option<Self> {
+        let mut summary = Self::default();
+        for c in set.iter().flatten() {
+            if c.operator == Operator::Equal {
+                if summary.exact.as_ref().is_some_and(|old| old != c) {
+                    return None;
+                }
+                summary.exact = Some(c.clone());
+                continue;
+            }
+            let prerelease = (!c.version.pre_release.is_empty()).then(|| core(&c.version));
+            if summary.bounds_count == 0 {
+                summary.common_prerelease = prerelease;
+            } else if summary.common_prerelease != prerelease {
+                summary.common_prerelease = None;
+            }
+            summary.bounds_count += 1;
+            summary.strict_zero_upper |= c.strict_zero_upper();
+            let upper = c.upper();
+            let strongest = if upper {
+                &mut summary.upper
+            } else {
+                &mut summary.lower
+            };
+            if strongest.as_ref().is_none_or(|old| {
+                if c.version == old.version {
+                    old.inclusive() && !c.inclusive()
+                } else if upper {
+                    c.version < old.version
+                } else {
+                    c.version > old.version
+                }
+            }) {
+                *strongest = Some(c.clone());
+            }
+        }
+        // A strict upper bound on 0.0.0 is incompatible with every
+        // other nonexact bound in npm's comparator intersection.
+        if (summary.bounds_count > 1 && summary.strict_zero_upper)
+            || !Comparator::bounds_overlap(summary.lower.as_ref(), summary.upper.as_ref())
+            || summary
+                .exact
+                .as_ref()
+                .is_some_and(|c| !summary.accepts_exact(&c.version))
+        {
+            return None;
+        }
+        Some(summary)
+    }
+
+    fn accepts_exact(&self, version: &js_semver::Version) -> bool {
+        self.exact.as_ref().is_none_or(|exact| exact.test(version))
+            && self.lower.as_ref().is_none_or(|bound| bound.test(version))
+            && self.upper.as_ref().is_none_or(|bound| bound.test(version))
+            && (self.bounds_count == 0
+                || version.pre_release.is_empty()
+                || self.common_prerelease == Some(core(version)))
+    }
+
+    fn is_any(&self) -> bool {
+        self.exact.is_none() && self.bounds_count == 0
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        // The first set is the declaration, the second is the selector.
+        // npm's wildcard comparator has asymmetric exact-prerelease behavior.
+        if self.is_any() {
+            return true;
+        }
+        if other.is_any() {
+            return self
+                .exact
+                .as_ref()
+                .is_none_or(|c| c.version.pre_release.is_empty());
+        }
+        self.exact
+            .as_ref()
+            .is_none_or(|c| other.accepts_exact(&c.version))
+            && other
+                .exact
+                .as_ref()
+                .is_none_or(|c| self.accepts_exact(&c.version))
+            && (self.bounds_count == 0
+                || other.bounds_count == 0
+                || (!self.strict_zero_upper
+                    && !other.strict_zero_upper
+                    && Comparator::bounds_overlap(self.lower.as_ref(), other.upper.as_ref())
+                    && Comparator::bounds_overlap(other.lower.as_ref(), self.upper.as_ref())))
+    }
 }
 
 struct NpmRange {
-    parsed: ParsedNpmRange,
-    // Intersection checks require pairwise satisfiability, unlike membership.
-    // Cache normalized viable sets; membership keeps the original sets.
-    sets: OnceCell<ComparatorSets>,
+    parsed: ComparatorSets,
+    intersections: OnceCell<Vec<IntersectionSet>>,
 }
 
 impl NpmRange {
     fn parse(text: &str) -> Option<Self> {
-        // js-semver bounds the entire input, while npm bounds individual
-        // versions and allows arbitrarily many comparator expressions.
-        // Route long expressions through the unbounded parser consistently:
-        // the bounded parser can accept a long wildcard-only arm but
-        // otherwise rejects semantically equivalent long conjunctions.
-        let parsed = if text.len() <= 256 {
-            ParsedNpmRange::Native(text.parse().ok()?)
-        } else {
-            ParsedNpmRange::Extended(parse_extended(text)?)
-        };
+        // Use one npm-compatible grammar regardless of aggregate input
+        // length. Each complete comparator expression is normalized by
+        // js-semver; only the individual version has a length limit.
         Some(Self {
-            parsed,
-            sets: OnceCell::new(),
+            parsed: parse_extended(text)?,
+            intersections: OnceCell::new(),
         })
     }
 
     fn satisfies(&self, version: &js_semver::Version) -> bool {
-        match &self.parsed {
-            ParsedNpmRange::Native(range) => range.satisfies(version),
-            ParsedNpmRange::Extended(sets) => sets.iter().any(|set| {
-                // npm tests every comparator by its ordinary version order.
-                // A prerelease needs only ONE comparator with the same
-                // version core admitting prereleases, not every comparator.
-                set.iter().flatten().all(|c| c.test(version))
-                    && (version.pre_release.is_empty()
-                        || set.iter().flatten().any(|c| c.admits_prerelease(version)))
-            }),
-        }
+        self.parsed.iter().any(|set| {
+            // Membership's prerelease admission is existential across
+            // comparators, unlike the pairwise intersection rule.
+            set.iter().flatten().all(|c| c.test(version))
+                && (version.pre_release.is_empty()
+                    || set.iter().flatten().any(|c| c.admits_prerelease(version)))
+        })
     }
 
-    fn sets(&self) -> &ComparatorSets {
-        self.sets.get_or_init(|| {
-            let mut sets = match &self.parsed {
-                ParsedNpmRange::Native(range) => range
-                    .to_string()
-                    .split("||")
-                    .filter_map(parse_normalized)
-                    .collect(),
-                ParsedNpmRange::Extended(sets) => sets.clone(),
-            };
-            sets.retain(|comparators| {
-                comparators.iter().enumerate().all(|(i, c)| {
-                    comparators[..i]
-                        .iter()
-                        .all(|other| comparator_intersects(c.as_ref(), other.as_ref()))
-                })
-            });
-            sets
+    fn sets(&self) -> &[IntersectionSet] {
+        self.intersections.get_or_init(|| {
+            self.parsed
+                .iter()
+                .filter_map(IntersectionSet::from_set)
+                .collect()
         })
     }
 }
@@ -349,11 +399,27 @@ fn strip_build_metadata(text: &str) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 
+fn parse_atom(atom: &str) -> Option<ComparatorSet> {
+    // npm allows a single optional '>' within a tilde operator, whereas
+    // js-semver also consumes repeated '>' characters.
+    if let Some(tilde) = atom.strip_prefix('~')
+        && tilde.strip_prefix('>').unwrap_or(tilde).contains('>')
+    {
+        return None;
+    }
+    parse_normalized(&atom.parse::<js_semver::Range>().ok()?.to_string())
+}
+
 /// Parse an OR arm without imposing an aggregate length limit. Reuse
 /// js-semver for every complete comparator expression, preserving AND
 /// rather than treating individual expressions as ranges whose answers
 /// can be unioned.
 fn parse_arm(arm: &str) -> Option<ComparatorSet> {
+    let arm = arm.trim_matches(npm_whitespace);
+    // Common exact, partial, caret, and tilde ranges have one atom.
+    if !arm.contains('+') && !arm.chars().any(npm_whitespace) {
+        return parse_atom(arm);
+    }
     let stripped = strip_build_metadata(arm);
     if stripped.contains('+') {
         return None;
@@ -404,15 +470,7 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     let mut seen = BTreeSet::new();
     let mut comparators = Vec::new();
     for atom in atoms {
-        // npm allows a single optional '>' within a tilde operator,
-        // whereas js-semver also consumes repeated '>' characters.
-        if let Some(tilde) = atom.strip_prefix('~')
-            && tilde.strip_prefix('>').unwrap_or(tilde).contains('>')
-        {
-            return None;
-        }
-        let range = atom.parse::<js_semver::Range>().ok()?;
-        for comparator in parse_normalized(&range.to_string())?.into_iter().flatten() {
+        for comparator in parse_atom(&atom)?.into_iter().flatten() {
             if seen.insert(comparator.clone()) {
                 comparators.push(Some(comparator));
             }
@@ -432,14 +490,10 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
 }
 
 fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
-    declaration.sets().iter().any(|a| {
-        selector.sets().iter().any(|b| {
-            a.iter().all(|c| {
-                b.iter()
-                    .all(|other| comparator_intersects(c.as_ref(), other.as_ref()))
-            })
-        })
-    })
+    declaration
+        .sets()
+        .iter()
+        .any(|a| selector.sets().iter().any(|b| a.intersects(b)))
 }
 
 #[derive(PartialEq)]
@@ -729,6 +783,151 @@ mod tests {
         let union = NpmRange::parse(&format!("{text} || 3.0.0")).unwrap();
         assert!(union.satisfies(&js_semver::Version::parse("3.0.0").unwrap()));
         assert!(!union.satisfies(&js_semver::Version::parse("2.0.0").unwrap()));
+    }
+
+    #[test]
+    fn short_and_long_operator_spacing_have_one_grammar() {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"10.34.9".parse().unwrap())
+                .unwrap();
+        let selector = OverrideRange::new("1.2.1", &config);
+        for declaration in [
+            "~ > 1.2.0",
+            "~>1.2.0",
+            "~ >= 1.2.0",
+            "^ = 1.2.0",
+            "~ >>1.2.0",
+            "~>>1.2.0",
+        ] {
+            let expected = !declaration.contains(">>");
+            for text in [
+                declaration.to_owned(),
+                format!("{} {declaration}", vec![">=0.1.0"; 35].join(" ")),
+            ] {
+                assert_eq!(
+                    selector.intersects(&text, &DeclarationRange::default()),
+                    expected,
+                    "{text}"
+                );
+                let declaration = OverrideRange::new(&text, &config);
+                assert_eq!(declaration.matches_release("1.2.1"), expected);
+                assert_eq!(selector.intersects_selector(Some(&declaration)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn intersection_summary_preserves_pairwise_npm_comparator_contract() {
+        // Reference algorithm deliberately examines every comparator pair,
+        // matching npm's Range.intersects separately from the production
+        // summary. Include exact prereleases and strict zero uppers, whose
+        // pairing rules differ from ordinary interval overlap.
+        fn pair(a: Option<&Comparator>, b: Option<&Comparator>) -> bool {
+            let Some(a) = a else {
+                return true;
+            };
+            let Some(b) = b else {
+                return a.operator != Operator::Equal || a.version.pre_release.is_empty();
+            };
+            let accepts_exact = |bound: &Comparator, v: &js_semver::Version| {
+                bound.test(v) && (v.pre_release.is_empty() || bound.admits_prerelease(v))
+            };
+            if a.operator == Operator::Equal {
+                return accepts_exact(b, &a.version);
+            }
+            if b.operator == Operator::Equal {
+                return accepts_exact(a, &b.version);
+            }
+            if a.strict_zero_upper() || b.strict_zero_upper() {
+                return false;
+            }
+            if a.upper() == b.upper() {
+                return true;
+            }
+            let (lower, upper) = if a.upper() { (b, a) } else { (a, b) };
+            lower.version < upper.version
+                || (lower.version == upper.version && lower.inclusive() && upper.inclusive())
+        }
+        let atoms = [
+            "<0.0.0",
+            "<0.0.0-beta",
+            "<=0.0.0-alpha",
+            "0.0.0-alpha",
+            "0.0.0",
+            ">0.0.0",
+            ">0.0.0-0",
+            "1.2.0",
+            "1.2.0-beta",
+            ">=1.2.0-alpha",
+            "<=1.2.0-beta",
+            ">1.2.0-beta",
+            "<2.0.0",
+            ">=1.2.0",
+            ">1.2.0",
+            "<=1.2.0",
+            "<1.2.0",
+            ">2.0.0",
+        ]
+        .map(|text| Comparator::parse(text).unwrap());
+        let mut sets = vec![vec![None]];
+        for i in 0..atoms.len() {
+            for j in i..atoms.len() {
+                for k in j..atoms.len() {
+                    let mut set = vec![
+                        Some(atoms[i].clone()),
+                        Some(atoms[j].clone()),
+                        Some(atoms[k].clone()),
+                    ];
+                    set.dedup();
+                    sets.push(set);
+                }
+            }
+        }
+        let summaries: Vec<_> = sets.iter().map(IntersectionSet::from_set).collect();
+        for (set, summary) in sets.iter().zip(&summaries) {
+            assert_eq!(
+                summary.is_some(),
+                set.iter().enumerate().all(|(i, c)| {
+                    set[..i]
+                        .iter()
+                        .all(|other| pair(c.as_ref(), other.as_ref()))
+                })
+            );
+        }
+        for (set, summary) in sets.iter().zip(&summaries) {
+            let Some(summary) = summary else { continue };
+            for (other, other_summary) in sets.iter().zip(&summaries) {
+                let Some(other_summary) = other_summary else {
+                    continue;
+                };
+                assert_eq!(
+                    summary.intersects(other_summary),
+                    set.iter()
+                        .all(|a| other.iter().all(|b| pair(a.as_ref(), b.as_ref())))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn very_large_bound_sets_use_compact_intersection_summary() {
+        let ranges = (0..20_000)
+            .map(|minor| format!(">=1.{minor}.0"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let first = NpmRange::parse(&ranges).unwrap();
+        let second = NpmRange::parse(&ranges.replace(">=1.", ">=2.")).unwrap();
+        assert_eq!(first.sets().len(), 1);
+        assert_eq!(first.sets()[0].bounds_count, 20_000);
+        assert!(npm_intersects(&first, &second));
+        assert!(!npm_intersects(
+            &first,
+            &NpmRange::parse("<1.19999.0").unwrap()
+        ));
+        assert!(npm_intersects(
+            &first,
+            &NpmRange::parse("<=1.19999.0").unwrap()
+        ));
     }
 
     #[test]

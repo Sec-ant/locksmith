@@ -112,11 +112,11 @@ impl Workspace<'_> {
             {
                 let installed = installed.expect("required host in an installed peer cycle");
                 let valid = manifests[importer.as_str()]["dependencies"]["host"] == installed
-                    || self
-                        .graph
-                        .shadow
+                    || path
                         .iter()
-                        .flatten()
+                        .take_while(|name| name.starts_with("layer-"))
+                        .filter_map(|name| name.strip_prefix("layer-")?.parse::<usize>().ok())
+                        .filter_map(|layer| self.graph.shadow.get(layer).copied().flatten())
                         .any(|minor| installed == format!("1.{minor}.0"));
                 assert!(
                     valid,

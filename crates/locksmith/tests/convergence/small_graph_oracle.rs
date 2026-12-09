@@ -128,7 +128,7 @@ fn observes(doc: &Value, installed: &Graph, assignment: &Assignment) -> bool {
         roots["host"]["version"] == host
             && roots["plugin"]["version"] == key
             && roots["leaf"]["version"] == version(assignment.leaves[site])
-            && doc["snapshots"][format!("plugin@{key}")]["dependencies"] == json!({"host":host})
+            && doc["snapshots"][format!("plugin@{key}")] == json!({"dependencies":{"host":host}})
             && doc["packages"][format!("plugin@{release}")]["resolution"]["integrity"]
                 == format!("sha512-plugin-{plugin}-{}", assignment.artifacts[plugin])
     })
@@ -219,7 +219,10 @@ fn local_edits_with_shared_snapshots_have_exactly_the_witnessed_solutions() {
                     &Default::default(),
                     &config,
                     &Default::default(),
-                    Default::default(),
+                    locksmith::ValidateOptions {
+                        no_orphans: true,
+                        ..Default::default()
+                    },
                     |_| Ok(None),
                 )
                 .unwrap();

@@ -4,7 +4,10 @@ use crate::{
     LockfileError, Value,
     model::{catalog, error::missing, graph, manifest::OverrideTarget, pin},
     peer,
-    resolve::{GraphSources, PeerRequirements, published},
+    resolve::{
+        GraphSources, PeerRequirements,
+        published::{self, ExposedDependency},
+    },
 };
 use serde_json::json;
 use std::{
@@ -147,13 +150,19 @@ pub(super) fn repair_peer_declarations(
 /// Removing an ordinary optional edge can expose its suppressed peer
 /// declaration. Restore the metadata from a compatible final witness or the
 /// publication; a concrete provider must still come from the enclosing scope.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn restore_exposed_peers(
     key: &str,
     side: usize,
     package: &mut Value,
     body: &Value,
+    result: &mut Value,
+    previous: &mut SnapshotProviders<'_>,
     changes: &mut DependencyChanges,
+    extended: &mut BTreeSet<String>,
+    metadata: &Value,
     sources: &GraphSources<'_>,
+    peers: &mut peer::Merger<'_>,
 ) -> Result<(), LockfileError> {
     if changes.removed.is_empty() {
         return Ok(());
@@ -179,6 +188,12 @@ pub(super) fn restore_exposed_peers(
         let witnessed = sources.order.iter().find_map(|&i| {
             let candidate = &sources.inputs[i];
             let metadata = candidate.document["packages"].get(package_key)?;
+            // Peer metadata is shared by all instances of the release. An
+            // ordinary edge (or its absence), however, needs a snapshot.
+            let snapshot = candidate.document["snapshots"].get(key);
+            if metadata["peerDependencies"].get(name).is_none() && snapshot.is_none() {
+                return None;
+            }
             (candidate.compatibility.unchanged(key)
                 && metadata.get("resolution") == package.get("resolution")
                 && candidate.rules.same_applicable_rules(
@@ -188,24 +203,97 @@ pub(super) fn restore_exposed_peers(
                     version,
                 ))
             .then(|| {
-                metadata["peerDependencies"][name].as_str().map(|range| {
-                    (
-                        range.to_owned(),
-                        metadata["peerDependenciesMeta"][name]["optional"] == true,
-                    )
-                })
+                witnessed_exposed_declaration(metadata, snapshot.unwrap_or(&Value::Null), key, name)
             })
+            .flatten()
         });
         let peer = if let Some(witnessed) = witnessed {
             witnessed
         } else {
             published::exposed_peer(sources, package, key, name)?
         };
-        if let Some((range, optional)) = peer {
-            expose_peer(package, changes, name, range, optional);
+        match peer {
+            Some(ExposedDependency::Peer(range, optional)) => {
+                expose_peer(package, changes, name, range, optional);
+            }
+            Some(ExposedDependency::Ordinary {
+                specifier,
+                peer_metadata,
+            }) => {
+                if let Some((range, optional)) = peer_metadata {
+                    record_peer_metadata(package, name, range, optional);
+                }
+                let previous = previous.resolve(peers);
+                let (reference, required) = resolve_promoted_dependency(
+                    key, name, &specifier, previous, metadata, sources, peers,
+                )?;
+                insert_promoted_edge(result, previous, name, reference);
+                changes.removed.remove(name);
+                changes.changed.insert(name.to_owned());
+                extended.insert(name.to_owned());
+                if !required.is_empty() {
+                    changes.added_peers.insert(name.to_owned(), required);
+                }
+            }
+            None => {}
         }
     }
     Ok(())
+}
+
+/// A native witness may retain metadata for a locally supplied peer.
+/// The outer Option is evidence availability; the inner None witnesses
+/// that neither an external peer nor an ordinary dependency remains.
+fn witnessed_exposed_declaration(
+    package: &Value,
+    body: &Value,
+    key: &str,
+    name: &str,
+) -> Option<Option<ExposedDependency>> {
+    let peer_metadata = package["peerDependencies"][name].as_str().map(|range| {
+        (
+            range.to_owned(),
+            package["peerDependenciesMeta"][name]["optional"] == true,
+        )
+    });
+    let ordinary = body["dependencies"][name].as_str();
+    if let Some((range, optional)) = &peer_metadata {
+        let external = if let Some(reference) = ordinary {
+            // Peer keys encode the canonical provider name (including alias
+            // targets). An unrelated suffix does not make a local fallback
+            // external. An opaque key gives no safe evidence of this role.
+            let bindings = peer::explicit_bindings(key)?;
+            let actual = peer::canonical_binding(name, reference).0;
+            bindings.contains_key(name) || bindings.contains_key(actual)
+        } else {
+            true
+        };
+        if external {
+            return Some(Some(ExposedDependency::Peer(range.clone(), *optional)));
+        }
+    }
+    Some(ordinary.map(|reference| {
+        let reference = pin::package_key(reference);
+        ExposedDependency::Ordinary {
+            specifier: if reference.starts_with("link:") || reference.rsplit_once('@').is_none() {
+                reference.to_owned()
+            } else {
+                format!("npm:{reference}")
+            },
+            peer_metadata,
+        }
+    }))
+}
+
+fn insert_promoted_edge(
+    result: &mut Value,
+    previous: &mut BTreeMap<String, String>,
+    name: &str,
+    reference: String,
+) {
+    graph::remove_from_section(result, "optionalDependencies", name);
+    result["dependencies"][name] = json!(reference);
+    previous.insert(name.into(), reference);
 }
 
 pub(super) fn expose_peer(
@@ -215,13 +303,17 @@ pub(super) fn expose_peer(
     range: String,
     optional: bool,
 ) {
+    record_peer_metadata(package, name, range, optional);
+    changes.changed.insert(name.to_owned());
+    changes.unresolved.insert(name.to_owned());
+    changes.changed_peers.insert(name.to_owned());
+}
+
+pub(super) fn record_peer_metadata(package: &mut Value, name: &str, range: String, optional: bool) {
     package["peerDependencies"][name] = range.into();
     if optional {
         package["peerDependenciesMeta"][name] = json!({"optional":true});
     }
-    changes.changed.insert(name.to_owned());
-    changes.unresolved.insert(name.to_owned());
-    changes.changed_peers.insert(name.to_owned());
 }
 
 /// Identify requirements that lost their original consumer. Rebuilding checks
@@ -278,13 +370,90 @@ fn witnesses_optional_absence(
     match (compatible, equivalent_rules, candidate, snapshot) {
         (true, true, Some(candidate), Some(body)) => {
             candidate.get("resolution") == package.get("resolution")
-                && (graph::dependency(body, name).is_none()
+                && (body["optionalDependencies"].get(name).is_none()
                     // The effective optional declaration would suppress this
                     // peer, so a native final peer also witnesses its absence.
                     || candidate["peerDependencies"].get(name).is_some())
         }
         _ => false,
     }
+}
+
+fn resolve_locked_declaration(
+    name: &str,
+    desired: &str,
+    previous: &BTreeMap<String, String>,
+    metadata: &Value,
+    sources: &GraphSources<'_>,
+    peers: &mut peer::Merger<'_>,
+) -> Option<(String, BTreeSet<String>)> {
+    let (actual_name, _) = sources.configuration.registry_request(name, desired);
+    let mut selected = None;
+    for existing_patch in [true, false] {
+        for (candidate_side, candidate) in
+            sources.candidates().get(actual_name).into_iter().flatten()
+        {
+            let candidate_ref = pin::reference(name, candidate);
+            if !catalog::accepts_pin_from(
+                name,
+                desired,
+                &candidate_ref,
+                metadata,
+                sources.inputs[*candidate_side].document,
+                Some(sources.configuration),
+            ) || sources.authorized_patch(candidate, metadata) != existing_patch
+            {
+                continue;
+            }
+            let Ok(hash) = sources.desired_patch(candidate, metadata) else {
+                continue;
+            };
+            let Some(bindings) = peers.source_context(*candidate_side, candidate, previous) else {
+                continue;
+            };
+            let Some(resolved) = peers
+                .recontextualize_source(*candidate_side, candidate, &bindings, previous)
+                .and_then(|key| peers.repatch(*candidate_side, &key, hash))
+            else {
+                continue;
+            };
+            let required = bindings
+                .into_keys()
+                .filter(|name| name != "patch_hash")
+                .collect::<BTreeSet<_>>();
+            selected = Some((pin::reference(name, &resolved), required));
+            break;
+        }
+        if selected.is_some() {
+            break;
+        }
+    }
+    selected
+}
+
+fn resolve_promoted_dependency(
+    key: &str,
+    name: &str,
+    desired: &str,
+    previous: &BTreeMap<String, String>,
+    metadata: &Value,
+    sources: &GraphSources<'_>,
+    peers: &mut peer::Merger<'_>,
+) -> Result<(String, BTreeSet<String>), LockfileError> {
+    if desired.starts_with("link:") {
+        return Ok((desired.to_owned(), BTreeSet::new()));
+    }
+    resolve_locked_declaration(name, desired, previous, metadata, sources, peers).ok_or_else(|| {
+        let (actual_name, _) = sources.configuration.registry_request(name, desired);
+        published::need_version(
+            &["snapshots", key, name],
+            actual_name,
+            desired,
+            sources.configuration,
+            sources.registry,
+            format!("no locked resolution satisfies promoted dependency {desired}"),
+        )
+    })
 }
 
 #[derive(Default)]
@@ -294,6 +463,7 @@ pub(super) struct ExtendedDependencies {
     pub(super) suppressed_peers: BTreeSet<String>,
     pub(super) removed_peers: BTreeSet<String>,
     pub(super) exposed_peers: BTreeMap<String, (String, bool)>,
+    pub(super) ordinary_peer_metadata: BTreeMap<String, (String, bool)>,
 }
 
 pub(super) fn extend_dependencies(
@@ -310,6 +480,7 @@ pub(super) fn extend_dependencies(
     let mut suppressed_peers = BTreeSet::new();
     let mut removed_peers = BTreeSet::new();
     let mut exposed_peers = BTreeMap::new();
+    let mut ordinary_peer_metadata = BTreeMap::new();
     let additions = sources.inputs[side].compatibility.additions(key);
     let package_key = pin::package_key(key);
     let (parent_name, parent_version) = package_key.rsplit_once('@').expect("package identity");
@@ -330,6 +501,7 @@ pub(super) fn extend_dependencies(
     let parent = json!({"name":parent_name,"version":parent_version});
     let ignores_optional = sources.final_rules.optional_exclusion()?;
     let mut restored = Vec::new();
+    let mut promoted = BTreeMap::new();
     for name in omitted {
         if ignores_optional(name) {
             continue;
@@ -337,10 +509,11 @@ pub(super) fn extend_dependencies(
         let witnessed_absence = sources.order.iter().find_map(|&side| {
             let other = &sources.inputs[side];
             let candidate = other.document["packages"].get(package_key);
+            let snapshot = other.document["snapshots"].get(key);
             witnesses_optional_absence(
                 package,
                 candidate,
-                other.document["snapshots"].get(key),
+                snapshot,
                 name,
                 other.compatibility.unchanged(key),
                 other.rules.same_applicable_rules(
@@ -350,28 +523,45 @@ pub(super) fn extend_dependencies(
                     parent_version,
                 ),
             )
-            .then_some(candidate)
+            .then(|| {
+                witnessed_exposed_declaration(
+                    candidate.expect("witnessed package"),
+                    snapshot.expect("witnessed snapshot"),
+                    key,
+                    name,
+                )
+            })
             .flatten()
         });
-        if let Some(candidate) = witnessed_absence {
-            if let Some(range) = candidate["peerDependencies"][name].as_str() {
-                if package["peerDependencies"].get(name).is_none() {
-                    exposed_peers.insert(
-                        name.to_owned(),
-                        (
-                            range.to_owned(),
-                            candidate["peerDependenciesMeta"][name]["optional"] == true,
-                        ),
-                    );
-                }
-            } else if package["peerDependencies"].get(name).is_some() {
-                suppressed_peers.insert(name.to_owned());
-                if graph::dependency(result, name).is_some() {
-                    for group in ["dependencies", "optionalDependencies"] {
-                        graph::remove_from_section(result, group, name);
+        if let Some(witnessed) = witnessed_absence {
+            match witnessed {
+                Some(ExposedDependency::Peer(range, optional)) => {
+                    if package["peerDependencies"].get(name).is_none() {
+                        exposed_peers.insert(name.to_owned(), (range, optional));
                     }
-                    removed_peers.insert(name.to_owned());
                 }
+                Some(ExposedDependency::Ordinary {
+                    specifier,
+                    peer_metadata,
+                }) => {
+                    promoted.insert(name, specifier);
+                    if let Some(peer) = peer_metadata {
+                        ordinary_peer_metadata.insert(name.to_owned(), peer);
+                    }
+                    if package["peerDependencies"].get(name).is_some() {
+                        suppressed_peers.insert(name.to_owned());
+                    }
+                }
+                None if package["peerDependencies"].get(name).is_some() => {
+                    suppressed_peers.insert(name.to_owned());
+                    if graph::dependency(result, name).is_some() {
+                        for group in ["dependencies", "optionalDependencies"] {
+                            graph::remove_from_section(result, group, name);
+                        }
+                        removed_peers.insert(name.to_owned());
+                    }
+                }
+                None => {}
             }
             continue;
         }
@@ -392,9 +582,22 @@ pub(super) fn extend_dependencies(
         }
         if after.is_none() {
             if package["peerDependencies"].get(name).is_none()
-                && let Some(peer) = published::exposed_peer(sources, package, key, name)?
+                && let Some(declaration) = published::exposed_peer(sources, package, key, name)?
             {
-                exposed_peers.insert(name.to_owned(), peer);
+                match declaration {
+                    ExposedDependency::Peer(range, optional) => {
+                        exposed_peers.insert(name.to_owned(), (range, optional));
+                    }
+                    ExposedDependency::Ordinary {
+                        specifier,
+                        peer_metadata,
+                    } => {
+                        promoted.insert(name, specifier);
+                        if let Some(peer) = peer_metadata {
+                            ordinary_peer_metadata.insert(name.to_owned(), peer);
+                        }
+                    }
+                }
             }
         } else {
             restored.push((name, original, bundled));
@@ -472,47 +675,8 @@ pub(super) fn extend_dependencies(
             continue;
         }
         let (actual_name, _) = sources.configuration.registry_request(name, &desired);
-        let mut selected = None;
-        for existing_patch in [true, false] {
-            for (candidate_side, candidate) in
-                sources.candidates().get(actual_name).into_iter().flatten()
-            {
-                let candidate_ref = pin::reference(name, candidate);
-                if !catalog::accepts_pin_from(
-                    name,
-                    &desired,
-                    &candidate_ref,
-                    metadata,
-                    sources.inputs[*candidate_side].document,
-                    Some(sources.configuration),
-                ) || sources.authorized_patch(candidate, metadata) != existing_patch
-                {
-                    continue;
-                }
-                let Ok(hash) = sources.desired_patch(candidate, metadata) else {
-                    continue;
-                };
-                let Some(bindings) = peers.source_context(*candidate_side, candidate, previous)
-                else {
-                    continue;
-                };
-                let Some(resolved) = peers
-                    .recontextualize_source(*candidate_side, candidate, &bindings, previous)
-                    .and_then(|key| peers.repatch(*candidate_side, &key, hash))
-                else {
-                    continue;
-                };
-                let required = bindings
-                    .into_keys()
-                    .filter(|name| name != "patch_hash")
-                    .collect::<BTreeSet<_>>();
-                selected = Some((pin::reference(name, &resolved), required));
-                break;
-            }
-            if selected.is_some() {
-                break;
-            }
-        }
+        let selected =
+            resolve_locked_declaration(name, &desired, previous, metadata, sources, peers);
         let (reference, required) = selected.ok_or_else(|| {
             if restored_optional {
                 return published::need_version(
@@ -542,12 +706,22 @@ pub(super) fn extend_dependencies(
             requirements.insert(name.into(), required);
         }
     }
+    for (name, desired) in promoted {
+        let (reference, required) =
+            resolve_promoted_dependency(key, name, &desired, previous, metadata, sources, peers)?;
+        insert_promoted_edge(result, previous, name, reference);
+        changed.insert(name.to_owned());
+        if !required.is_empty() {
+            requirements.insert(name.to_owned(), required);
+        }
+    }
     Ok(ExtendedDependencies {
         changed,
         required: requirements,
         suppressed_peers,
         removed_peers,
         exposed_peers,
+        ordinary_peer_metadata,
     })
 }
 
@@ -660,7 +834,7 @@ mod transition_contracts {
         for (candidate, same) in [(Some(&package), true), (Some(&other), false), (None, false)] {
             for (snapshot, omitted) in [
                 (Some(&empty), true),
-                (Some(&ordinary), false),
+                (Some(&ordinary), true),
                 (Some(&optional), false),
                 (None, false),
             ] {
@@ -721,6 +895,330 @@ mod transition_contracts {
     }
 
     #[test]
+    fn witness_uses_provider_identity_not_presence_of_any_peer_suffix() {
+        let package = json!({"peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}}});
+        let body = json!({"dependencies":{"leaf":"replacement@0.5.0"}});
+        for key in [
+            "consumer@1.0.0",
+            "consumer@1.0.0(other@1.0.0)",
+            "consumer@1.0.0(patch_hash=abc)",
+        ] {
+            assert!(
+                matches!(witnessed_exposed_declaration(&package,&body,key,"leaf"),
+                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:Some((range,true))}))
+                if specifier=="npm:replacement@0.5.0" && range=="^0.5")
+            );
+        }
+        for key in [
+            "consumer@1.0.0(leaf@0.5.0)",
+            "consumer@1.0.0(replacement@0.5.0)",
+        ] {
+            assert!(
+                matches!(witnessed_exposed_declaration(&package,&body,key,"leaf"),
+                Some(Some(ExposedDependency::Peer(range,true))) if range=="^0.5")
+            );
+        }
+        assert!(
+            witnessed_exposed_declaration(
+                &package,
+                &body,
+                "consumer@1.0.0(ffffffffffffffffffffffffffffffff)",
+                "leaf"
+            )
+            .is_none()
+        );
+        for (reference, expected) in [("0.5.0", "0.5.0"), ("link:./local", "link:./local")] {
+            let body = json!({"dependencies":{"leaf":reference}});
+            assert!(
+                matches!(witnessed_exposed_declaration(&json!({}),&body,"consumer@1.0.0","leaf"),
+                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:None})) if specifier==expected)
+            );
+        }
+        assert!(matches!(
+            witnessed_exposed_declaration(&json!({}), &json!({}), "consumer@1.0.0", "leaf"),
+            Some(None)
+        ));
+    }
+
+    #[test]
+    fn promoted_witnesses_supply_their_child_peers_and_retire_old_roles() {
+        let key = "consumer@1.0.0";
+        let child = "replacement@0.5.0(host@1.0.0)";
+        let final_rules =
+            json!({"consumer>leaf@1.2.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"});
+        let source_rules = json!({"consumer>leaf@> =1.0.0":"-"});
+        let config = |rules: &Value, runner: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let old = config(&source_rules, "11.28.12");
+        let modern = config(&source_rules, "12.21.0");
+        for retained_metadata in [false, true] {
+            let target_runner = if retained_metadata {
+                "11.28.12"
+            } else {
+                "11.28.6"
+            };
+            let target_config = config(&final_rules, target_runner);
+            let mut final_package = json!({"resolution":{"integrity":"same"}});
+            if retained_metadata {
+                final_package["peerDependencies"] = json!({"leaf":"^0.5"});
+            }
+            let witness = json!({
+                "overrides":final_rules,
+                "packages": {
+                    key:final_package,
+                    "replacement@0.5.0":{"peerDependencies":{"host":"^1"}},
+                    "host@1.0.0":{},
+                },
+                "snapshots":{
+                    key:{"dependencies":{"leaf":"replacement@0.5.0(host@1.0.0)"}},
+                    child:{"dependencies":{"host":"1.0.0"}},
+                    "host@1.0.0":{},
+                }
+            });
+            // A package-only record cannot witness the locally supplied
+            // ordinary edge. The following full installation can.
+            let package_only = json!({
+                "overrides":final_rules,
+                "packages":{key:{"resolution":{"integrity":"same"}}},
+                "snapshots":{}
+            });
+            for (materialized, source_has_peer) in [(true, false), (false, false), (false, true)] {
+                // The reverse transition targets a recent native runner,
+                // which retains the authored local fallback metadata.
+                if source_has_peer && !retained_metadata {
+                    continue;
+                }
+                let mut package = json!({"resolution":{"integrity":"same"}});
+                if source_has_peer {
+                    package["peerDependencies"] = json!({"leaf":"^0.5"});
+                }
+                let initial = if materialized {
+                    json!({"optionalDependencies":{"leaf":"1.2.0"}})
+                } else {
+                    json!({})
+                };
+                let source = json!({
+                    "overrides":source_rules,
+                    "packages":{key:package},
+                    "snapshots":{key:initial},
+                });
+                let docs = [&source, &package_only, &witness, &source];
+                // For the source with exposed peer metadata, use a legacy
+                // source and native target so the old rule context changes.
+                let native_target = config(&final_rules, "12.21.0");
+                let (before, after) = if source_has_peer {
+                    (&old, &native_target)
+                } else {
+                    (&modern, &target_config)
+                };
+                let sources =
+                    stage_sources(docs, [before, after, after, before], &witness, after, None);
+                let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+                let mut previous = SnapshotProviders {
+                    source: None,
+                    providers: Default::default(),
+                };
+                let mut result = json!({});
+                let expected_required =
+                    BTreeMap::from([("leaf".into(), BTreeSet::from(["host".into()]))]);
+                if materialized {
+                    let mut repaired = package.clone();
+                    let mut extended = BTreeSet::new();
+                    let mut changes = DependencyChanges {
+                        removed: BTreeSet::from(["leaf".into()]),
+                        ..Default::default()
+                    };
+                    restore_exposed_peers(
+                        key,
+                        0,
+                        &mut repaired,
+                        &initial,
+                        &mut result,
+                        &mut previous,
+                        &mut changes,
+                        &mut extended,
+                        &witness,
+                        &sources,
+                        &mut peers,
+                    )
+                    .unwrap();
+                    assert_eq!(repaired, final_package);
+                    assert_eq!(changes.changed, BTreeSet::from(["leaf".into()]));
+                    assert!(changes.removed.is_empty());
+                    assert_eq!(changes.added_peers, expected_required);
+                    assert!(changes.unresolved.is_empty());
+                } else {
+                    let extended = extend_dependencies(
+                        key,
+                        0,
+                        &mut result,
+                        &mut previous,
+                        &witness,
+                        &sources,
+                        &mut peers,
+                    )
+                    .unwrap();
+                    assert_eq!(extended.changed, BTreeSet::from(["leaf".into()]));
+                    assert_eq!(extended.required, expected_required);
+                    assert_eq!(extended.suppressed_peers.contains("leaf"), source_has_peer);
+                    assert_eq!(
+                        extended.ordinary_peer_metadata.contains_key("leaf"),
+                        retained_metadata
+                    );
+                    assert!(extended.exposed_peers.is_empty());
+                }
+                assert_eq!(result, witness["snapshots"][key]);
+                assert_eq!(previous.providers["leaf"], "replacement@0.5.0(host@1.0.0)");
+            }
+        }
+    }
+
+    #[test]
+    fn promoted_publication_without_retained_peer_metadata_remains_an_ordinary_edge() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "consumer@1.0.0";
+        let rules =
+            json!({"consumer>leaf@> =1.0.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"});
+        let configuration = |runner: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let modern = configuration("12.21.0");
+        // Earlier runner predates recording local fallback metadata.
+        let legacy = configuration("11.28.6");
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let source = json!({"overrides":rules,"packages":{
+            key:{"resolution":{"integrity":integrity}},"replacement@0.5.0":{}
+        },"snapshots":{key:{},"replacement@0.5.0":{}}});
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.0.0".into()},
+            json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0"},"peerDependencies":{"leaf":"^0.5"},
+              "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+        let docs = [&source; 4];
+        let sources = stage_sources(docs, [&modern; 4], &source, &legacy, Some(&registry));
+        let mut previous = SnapshotProviders {
+            source: None,
+            providers: Default::default(),
+        };
+        let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+        let mut result = json!({});
+        let extended = extend_dependencies(
+            key,
+            0,
+            &mut result,
+            &mut previous,
+            &source,
+            &sources,
+            &mut peers,
+        )
+        .unwrap();
+        assert!(extended.ordinary_peer_metadata.is_empty());
+        assert!(extended.exposed_peers.is_empty());
+        assert_eq!(result["dependencies"]["leaf"], "replacement@0.5.0");
+    }
+
+    #[test]
+    fn promoted_dependencies_use_known_links_or_request_the_missing_release() {
+        use crate::RegistryRequest;
+        let config = WorkspaceConfig::default();
+        let empty = json!({"packages":{},"snapshots":{}});
+        let sources = stage_sources([&empty; 4], [&config; 4], &empty, &config, None);
+        let mut peers = peer::Merger::new([Some(&empty), Some(&empty), Some(&empty)]);
+        let previous = BTreeMap::new();
+        assert_eq!(
+            resolve_promoted_dependency(
+                "consumer@1.0.0",
+                "leaf",
+                "link:local",
+                &previous,
+                &empty,
+                &sources,
+                &mut peers
+            )
+            .unwrap(),
+            ("link:local".into(), BTreeSet::new())
+        );
+        let error = resolve_promoted_dependency(
+            "consumer@1.0.0",
+            "leaf",
+            "npm:replacement@0.5.0",
+            &previous,
+            &empty,
+            &sources,
+            &mut peers,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error,LockfileError::ResolutionRequired{request:Some(request),..}
+            if matches!(request.as_ref(),RegistryRequest::Version{name,..} if name=="replacement"))
+        );
+    }
+
+    #[test]
+    fn locked_declaration_search_skips_invalid_patch_or_peer_evidence() {
+        let config = WorkspaceConfig::default();
+        let plain = "replacement@0.5.0";
+        let opaque = "replacement@0.5.0(ffffffffffffffffffffffffffffffff)";
+        let first = json!({"packages":{
+            plain:{}, "leaf@1.0.0":{}
+        },"snapshots":{plain:{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}});
+        let malformed = json!({"packages":{plain:{"peerDependencies":{"host":"^1"}}},
+            "snapshots":{opaque:{}}});
+        let alternative = json!({"packages":{plain:{},"leaf@2.0.0":{}},
+            "snapshots":{plain:{"dependencies":{"leaf":"2.0.0"}},"leaf@2.0.0":{}}});
+        let docs = [&malformed, &first, &alternative, &alternative];
+        let sources = stage_sources(docs, [&config; 4], &alternative, &config, None);
+        let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+        let previous = BTreeMap::new();
+        // Seed one selected branch's concrete body. A conflicting generated
+        // identity must never overwrite that body when scanning alternatives.
+        assert_eq!(
+            peers.rebind(2, plain, &previous, &previous).as_deref(),
+            Some(plain)
+        );
+        let selected = resolve_locked_declaration(
+            "leaf",
+            "npm:replacement@0.5.0",
+            &previous,
+            &alternative,
+            &sources,
+            &mut peers,
+        )
+        .unwrap();
+        assert_eq!(selected.0, plain);
+        assert_eq!(
+            peers.rebound_snapshot(plain).unwrap().1,
+            &alternative["snapshots"][plain]
+        );
+
+        // Two incomparable patch ranges match the release. Such candidates
+        // are rejected rather than arbitrarily selecting either patch.
+        let patches = json!({"patchedDependencies":{
+            "replacement@>=0.1.0 <0.6.0":"hash-one",
+            "replacement@>=0.4.0 <1.0.0":"hash-two"
+        }});
+        assert!(
+            resolve_locked_declaration(
+                "leaf",
+                "npm:replacement@0.5.0",
+                &previous,
+                &patches,
+                &sources,
+                &mut peers
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn native_optional_role_witness_reconciles_metadata_and_concrete_edges() {
         let rules = json!({"consumer>leaf@> =1.0.0":"-"});
         let config = |version: &str| {
@@ -752,8 +1250,27 @@ mod transition_contracts {
                     removed: BTreeSet::from(["leaf".into()]),
                     ..Default::default()
                 };
-                restore_exposed_peers(key, 0, &mut repaired, &initial, &mut changes, &sources)
-                    .unwrap();
+                let mut body = json!({});
+                let mut previous = SnapshotProviders {
+                    source: None,
+                    providers: Default::default(),
+                };
+                let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+                let mut extended = BTreeSet::new();
+                restore_exposed_peers(
+                    key,
+                    0,
+                    &mut repaired,
+                    &initial,
+                    &mut body,
+                    &mut previous,
+                    &mut changes,
+                    &mut extended,
+                    &legacy,
+                    &sources,
+                    &mut peers,
+                )
+                .unwrap();
                 assert_eq!(repaired, peer_package);
                 assert_eq!(changes.unresolved, BTreeSet::from(["leaf".into()]));
                 assert_eq!(changes.changed, BTreeSet::from(["leaf".into()]));

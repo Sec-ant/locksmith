@@ -423,6 +423,19 @@ fn a_matching_workspace_install_can_bind_a_cyclic_peer_to_the_inner_sibling() {
             vec![("apps/w0".into(), path.clone(), Some(version(minor)))],
         );
     }
+    // The host release alone cannot distinguish two partners with different
+    // providers or peer suffixes; check the exact selected inner sibling.
+    for lock in [&candidate, &out] {
+        let doc = lock.project().unwrap();
+        let local = inner_layer(doc, 0, graph.shadow.len());
+        for (consumer, partner) in [("plugin", "partner"), ("partner", "plugin")] {
+            let key = format!("{consumer}@{}", local[consumer].as_str().unwrap());
+            assert_eq!(
+                doc["snapshots"][key]["dependencies"][partner],
+                local[partner]
+            );
+        }
+    }
 }
 
 #[test]
@@ -955,11 +968,14 @@ fn shared_peer_selection_materializes_the_preferred_witness_closure() {
         out.project().unwrap()["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
         "1.0.0(host@1.0.0)"
     );
-    assert!(
-        out.project().unwrap()["snapshots"]
-            .get("leaf@1.0.0")
-            .is_some()
-    );
+    let snapshots = &out.project().unwrap()["snapshots"];
+    let partner = snapshots["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"]
+        .as_str()
+        .unwrap();
+    let selected = &snapshots[format!("partner@{partner}")];
+    assert_eq!(selected["dependencies"]["leaf"], "1.0.0");
+    assert!(selected["optionalDependencies"].get("leaf").is_none());
+    assert!(snapshots.get("leaf@1.0.0").is_some());
     assert!(
         out.project().unwrap()["snapshots"]
             .get("leaf@2.0.0")

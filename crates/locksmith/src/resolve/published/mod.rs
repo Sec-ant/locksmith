@@ -140,6 +140,21 @@ fn published_declarations(
                 continue;
             }
             let group = if promoted {
+                // Recent runners retain the authored peer metadata when a
+                // promoted dependency itself supplies that peer. It remains
+                // package metadata, not an external scope requirement.
+                if records_fallback_peers(config)
+                    && !effective_optional.contains(name.as_str())
+                    && (!exclude_self || own_name != Some(name))
+                {
+                    declarations.peers.insert(
+                        name.clone(),
+                        (
+                            value.to_owned(),
+                            raw["peerDependenciesMeta"][name]["optional"] == true,
+                        ),
+                    );
+                }
                 match declarations.ordinary.get(name) {
                     Some(("optionalDependencies", _)) if promotes_over_optional => {
                         "optionalDependencies"
@@ -312,15 +327,25 @@ pub(super) fn original_optional_declaration(
     )
 }
 
-/// A removed ordinary optional declaration may expose a peer that the old
-/// package metadata suppressed. Reconstruct the final external requirement
-/// from the same publication and rules used for newly introduced releases.
+/// Effective role of a declaration which had been suppressed by an ordinary
+/// optional dependency. A non-range peer override can promote it into the
+/// ordinary dependency graph rather than the enclosing peer scope.
+pub(super) enum ExposedDependency {
+    Peer(String, bool),
+    Ordinary {
+        specifier: String,
+        peer_metadata: Option<(String, bool)>,
+    },
+}
+
+/// Reconstruct the final declaration role from the same publication and
+/// rules used for newly introduced releases.
 pub(super) fn exposed_peer(
     sources: &super::GraphSources<'_>,
     package: &Value,
     key: &str,
     name: &str,
-) -> Result<Option<(String, bool)>, LockfileError> {
+) -> Result<Option<ExposedDependency>, LockfileError> {
     let key = pin::package_key(key);
     let raw = published_manifest(
         sources.registry,
@@ -332,10 +357,46 @@ pub(super) fn exposed_peer(
     )?;
     let declarations =
         published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
-    Ok(declarations
+    if let Some((_, peer)) = declarations
         .external_peers()
         .find(|(peer, _)| peer.as_str() == name)
-        .map(|(_, peer)| peer.clone()))
+    {
+        return Ok(Some(ExposedDependency::Peer(peer.0.clone(), peer.1)));
+    }
+    Ok(declarations
+        .ordinary
+        .get(name)
+        .map(|(_, specifier)| ExposedDependency::Ordinary {
+            specifier: specifier.clone(),
+            peer_metadata: declarations.peers.get(name).cloned(),
+        }))
+}
+
+/// Metadata can record a local peer fallback even though the ordinary edge
+/// supplies that dependency. Export only external peer requirements when
+/// installing a newly materialized publication.
+pub(super) fn external_requirements(
+    sources: &super::GraphSources<'_>,
+    doc: &Value,
+    key: &str,
+    mut names: BTreeSet<String>,
+) -> Result<BTreeSet<String>, LockfileError> {
+    if names.is_empty() {
+        return Ok(names);
+    }
+    let release = pin::package_key(key);
+    let raw = published_manifest(
+        sources.registry,
+        sources.configuration,
+        &doc["packages"][release],
+        release,
+        &["packages", release, "peerDependencies"],
+        "published declarations are required to identify external peer requirements",
+    )?;
+    let declarations =
+        published_declarations(&raw, release, &sources.final_rules, sources.configuration)?;
+    names.retain(|name| !declarations.ordinary.contains_key(name));
+    Ok(names)
 }
 
 fn published_manifest<'a>(

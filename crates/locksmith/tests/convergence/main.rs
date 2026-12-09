@@ -1,6 +1,7 @@
 mod baseline_inputs;
 mod catalog_projection;
 mod configuration_projection;
+mod configuration_provenance;
 mod extension_rule_evidence;
 mod nested_peer_contract;
 mod ordinary_closures;

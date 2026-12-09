@@ -178,25 +178,23 @@ fn finish_converged_project(
     let installed = candidate.project().expect("candidate project");
     let project = result.project().expect("converged project");
     // An unchanged baseline already has the preferred edge for every consumer.
-    // Non-migration convergence requires the same root peer resolution policy.
+    // Read each input under its own root peer resolution policy.
     let reconciled = if std::ptr::eq(project, base) {
         None
     } else {
-        let inherit = configuration.map_or_else(
-            || crate::ResolutionSettings::default().workspace_root_peers,
-            |c| c.resolution.workspace_root_peers,
-        );
+        let default = crate::WorkspaceConfig::default();
+        let final_config = configuration.unwrap_or(&default);
+        let base_config = options.baseline_configuration.unwrap_or(final_config);
+        let inherit = [base_config, final_config, final_config]
+            .map(|config| config.resolution.workspace_root_peers);
         crate::resolve::reconcile_workspace_peers(
             project,
             [base, installed],
-            [inherit; 3],
+            inherit,
             |side, key, _| {
                 if side == 1 {
                     return true;
                 }
-                let default = crate::WorkspaceConfig::default();
-                let final_config = configuration.unwrap_or(&default);
-                let base_config = options.baseline_configuration.unwrap_or(final_config);
                 let previous = manifest::Overrides::new(base, base_config);
                 let current = manifest::Overrides::new(installed, final_config);
                 base_config == final_config
@@ -619,6 +617,46 @@ mod finishing_contracts {
         let lock = Lockfile::parse(&doc.to_string()).unwrap();
         lock.validate(Default::default()).unwrap();
         lock
+    }
+
+    #[test]
+    fn finishing_interprets_each_peer_witness_under_its_own_root_policy() {
+        let workspace = |lock: Lockfile| {
+            let mut doc = lock.project().unwrap().clone();
+            let plugin = doc["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("plugin")
+                .unwrap();
+            doc["importers"]["app"] = json!({"dependencies":{"plugin":plugin}});
+            let lock = Lockfile::parse(&doc.to_string()).unwrap();
+            lock.validate(Default::default()).unwrap();
+            lock
+        };
+        let before = workspace(peer_layout("1.0.0", "2.0.0", json!({})));
+        let candidate = workspace(peer_layout("1.0.0", "1.0.0", json!({})));
+        let old =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":false}))
+                .unwrap();
+        let final_config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":true}))
+                .unwrap();
+        // The baseline app never inherited the root pin. Only the installed
+        // witness observes the same scope as this final staged graph.
+        let mut staged = candidate.clone();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &candidate,
+            ConvergeOptions {
+                baseline_configuration: Some(&old),
+                configuration: Some(&final_config),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(staged.project(), candidate.project());
     }
 
     #[test]

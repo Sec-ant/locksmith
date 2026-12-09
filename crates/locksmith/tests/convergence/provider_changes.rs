@@ -836,7 +836,15 @@ fn shared_flat_peer_rebinds_only_when_the_consumer_and_provider_keep_their_artif
                 }
                 let output = result.unwrap();
                 output.validate(Default::default()).unwrap();
-                let snapshots = &output.project().unwrap()["snapshots"];
+                let doc = output.project().unwrap();
+                let expected_plugin = FLAT_PLUGIN.strip_prefix("plugin@").unwrap();
+                for id in ["edited", "retained"] {
+                    assert_eq!(
+                        doc["importers"][id]["dependencies"]["plugin"]["version"], expected_plugin,
+                        "{id}: shared consumer identity"
+                    );
+                }
+                let snapshots = &doc["snapshots"];
                 let runner = snapshots[FLAT_PLUGIN][group]["runner"].as_str().unwrap();
                 assert_eq!(runner, "1.0.0(host@2.0.0)");
                 assert_eq!(

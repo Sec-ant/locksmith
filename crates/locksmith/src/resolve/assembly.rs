@@ -174,7 +174,12 @@ pub(super) fn assemble(
                 .ok_or_else(|| missing(&["packages", package_key], "missing package metadata"))?;
             let mut repaired = repair_snapshot(&key, side, &body, package, output, sources, peers)?;
             if side == super::PUBLISHED {
-                let names = peer_names(docs[side], &key);
+                let names = super::published::external_requirements(
+                    sources,
+                    docs[side],
+                    &key,
+                    peer_names(docs[side], &key),
+                )?;
                 if !names.is_empty() {
                     repaired
                         .peers
