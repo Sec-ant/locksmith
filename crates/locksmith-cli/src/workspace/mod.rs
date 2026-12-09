@@ -1,6 +1,7 @@
 mod discovery;
 mod npmrc;
 mod patterns;
+mod specifiers;
 
 use locksmith::workspace_file_path;
 use std::{
@@ -338,7 +339,13 @@ pub fn settings(
     let workspace = read("pnpm-workspace.yaml")?;
     if let Some(text) = &workspace {
         let settings: Option<serde_json::Map<String, Value>> =
-            serde_saphyr::from_str(text).map_err(|e| format!("pnpm-workspace.yaml: {e}"))?;
+            if semantics.grouped_package_maps() {
+                serde_saphyr::from_str::<Option<specifiers::WorkspaceSpecifiers>>(text)
+                    .map(|settings| settings.map(|settings| settings.0))
+            } else {
+                serde_saphyr::from_str(text)
+            }
+            .map_err(|e| format!("pnpm-workspace.yaml: {e}"))?;
         if let Some(mut settings) = settings {
             if semantics.requires_workspace_packages_key()
                 && !settings.is_empty()

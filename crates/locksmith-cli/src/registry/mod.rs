@@ -155,6 +155,7 @@ pub fn resolve(
                                 pnpm_version,
                                 project,
                                 hooks.reads_packages(),
+                                ui,
                             )?),
                         };
                         if !prefetched {
@@ -220,6 +221,7 @@ impl Registry {
         pnpm_version: Option<&node_semver::Version>,
         project: ProjectRc<'_>,
         reads_packages: bool,
+        ui: &Ui,
     ) -> Result<Self> {
         let mut settings = RegistrySettings::load(workspace, project)?;
         let min_age =
@@ -230,6 +232,7 @@ impl Registry {
             &settings.config,
             pnpm_version,
             env_config("pnpm", "reference_time").as_deref(),
+            |message| ui.warning(message),
         )?;
         let rc = &settings.rc;
         let mut builder = Agent::config_builder()

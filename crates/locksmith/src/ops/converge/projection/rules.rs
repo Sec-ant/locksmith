@@ -30,7 +30,7 @@ fn catalog_pin_fits(
 ) -> bool {
     if let Some(path) = pin.strip_prefix("link:") {
         links.contains_target(importer, path)
-            && entry.is_none_or(|entry| catalog::link_entry_fits(spec, entry))
+            && entry.is_none_or(|entry| catalog::link_entry_fits(spec, entry, Some(config)))
             && catalog_link_destination(spec, importer, config).is_none_or(|(from, declared)| {
                 graph::linked_importer(importer, path) == graph::linked_importer(from, declared)
             })
@@ -121,12 +121,14 @@ pub(super) fn catalogs(
                     "locked catalog entry does not match its workspace declaration",
                 )
             };
-            for (entry, spec) in [(base, before), (installed, after)] {
+            for (entry, spec, config) in
+                [(base, before, configs[0]), (installed, after, configs[1])]
+            {
                 if let Some(v) = entry {
                     let Some(spec) = spec else {
                         return Err(error());
                     };
-                    if !catalog::link_entry_fits(spec, v) {
+                    if !catalog::link_entry_fits(spec, v, Some(config)) {
                         return Err(error());
                     }
                 }
@@ -171,7 +173,7 @@ pub(super) fn catalogs(
                 if let (Some(before), Some(pin)) =
                     (before, base.and_then(|v| v["version"].as_str()))
                     && pin::alias(before).map(|a| a.0) == pin::alias(spec).map(|a| a.0)
-                    && catalog::version_fits(spec, pin, Some(before))
+                    && catalog::version_fits(spec, pin, Some(before), Some(configs[1]))
                 {
                     let target = pin::alias(spec).map_or(name.as_str(), |(n, _)| n);
                     let key = format!("{target}@{pin}");

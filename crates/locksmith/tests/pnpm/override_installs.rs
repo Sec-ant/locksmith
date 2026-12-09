@@ -706,10 +706,23 @@ fn bundled_optional_remains_absent_when_runner_changes_override_applicability() 
                 }),
             )
         };
-        assert!(
-            matches!(run(None), Err(locksmith::LockfileError::ResolutionRequired {request:Some(request),..})
-            if request.as_ref() == &RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()})
-        );
+        let runner = super::pnpm_version();
+        if runner.major() == 11 && runner >= &node_semver::Version::from((11, 28, 6)) {
+            // The npm grammar matches the unconditional parent-qualified
+            // removal, and these runners also remove metadata-only peers.
+            // Every possible authored role is therefore absent, independent
+            // of the omitted bundling metadata; no registry evidence needed.
+            let offline = run(None).unwrap();
+            assert_eq!(
+                offline.project().unwrap()["snapshots"],
+                native_doc["snapshots"]
+            );
+        } else {
+            assert!(
+                matches!(run(None), Err(locksmith::LockfileError::ResolutionRequired {request:Some(request),..})
+                if request.as_ref() == &RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()})
+            );
+        }
         let out = run(Some(&metadata)).unwrap();
         assert_eq!(out.project().unwrap()["snapshots"], native_doc["snapshots"]);
     });
@@ -1483,4 +1496,85 @@ fn metadata_only_peer_overrides_follow_native_runner() {
             }
         }
     });
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn unchanged_promoted_alias_preserves_native_npm_snapshot_across_removal_policy_boundary() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
+    };
+    use std::collections::BTreeMap;
+    // The fixture uses the exact pinned npm runner's installation and
+    // compares the documented 11.28.6 policy boundary (before retention
+    // of fallback metadata began in 11.28.7).
+    if super::pnpm_version() != &"10.34.9".parse::<node_semver::Version>().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let consumer = json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0"},
+        "peerDependencies":{"leaf":"^0.5"}});
+    let leaf = json!({"name":"leaf","version":"1.2.0"});
+    let replacement = json!({"name":"replacement","version":"0.5.0"});
+    with_registry(
+        vec![consumer.clone(), leaf, replacement],
+        root.path(),
+        |registry| {
+            let dir = root.path().join("project");
+            fs::create_dir(&dir).unwrap();
+            let settings = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,
+            "overrides":{"consumer>leaf@1.2.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"}});
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"consumer":"1.0.0","replacement":"0.5.0"},"pnpm":settings});
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            fs::write(
+                dir.join("pnpm-workspace.yaml"),
+                serde_saphyr::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+            let native = native_install(&dir, &root.path().join("store"), registry, false);
+            let doc = native.project().unwrap();
+            let key = "consumer@1.0.0";
+            assert_eq!(
+                doc["snapshots"][key],
+                json!({"dependencies":{"leaf":"replacement@0.5.0"}})
+            );
+            assert!(doc["packages"][key].get("peerDependencies").is_none());
+            let source = cfg(&settings);
+            let target =
+                WorkspaceConfig::from_pnpm_version(&settings, &"11.28.6".parse().unwrap()).unwrap();
+            let mut published = consumer.clone();
+            published["dist"] = json!({"integrity":doc["packages"][key]["resolution"]["integrity"],
+            "tarball":format!("{registry}/consumer/-/consumer-1.0.0.tgz")});
+            let mut publications = RegistryMetadata::default();
+            publications
+                .insert(
+                    &RegistryRequest::Manifest {
+                        name: "consumer".into(),
+                        version: "1.0.0".into(),
+                    },
+                    published,
+                    registry,
+                    false,
+                )
+                .unwrap();
+            let output = merge(
+                &native,
+                &native,
+                &native,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &BTreeMap::from([(".".into(), manifest)]),
+                    configurations: [&source; 3],
+                    configuration: &target,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&publications),
+                }),
+            )
+            .unwrap();
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(output.project().unwrap()[field], doc[field], "{field}");
+            }
+        },
+    );
 }

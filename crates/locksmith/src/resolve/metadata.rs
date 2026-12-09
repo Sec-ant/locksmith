@@ -243,12 +243,13 @@ pub(crate) fn resolve(
                             return None;
                         }
                     }
-                    catalog::version_fits(effective, version, Some(recorded))
+                    catalog::version_fits(effective, version, Some(recorded), Some(config))
                         .then(|| json!({"specifier":specifier,"version":version}))
                 })
                 .or_else(|| {
                     let (actual, range) = config.registry_request(name, specifier);
-                    let range = range.parse::<node_semver::Range>().ok()?;
+                    let runner = config.runner_semantics();
+                    let range = crate::DependencyRange::parse(range, runner)?;
                     order.iter().find_map(|&side| {
                         let index = versions[side].get_or_insert_with(|| {
                             let mut index = std::collections::HashMap::<_, Vec<_>>::new();
@@ -266,10 +267,10 @@ pub(crate) fn resolve(
                             .get(actual)?
                             .iter()
                             .filter_map(|&v| {
-                                let parsed = v.parse::<node_semver::Version>().ok()?;
-                                parsed.satisfies(&range).then_some((parsed, v))
+                                let parsed = crate::DependencyVersion::parse(v, runner)?;
+                                range.matches(&parsed).then_some((parsed, v))
                             })
-                            .max_by(|(a, _), (b, _)| a.cmp(b))
+                            .max_by(|(a, _), (b, _)| a.partial_cmp(b).expect("same runner grammar"))
                             .map(|(_, v)| v)?;
                         Some(json!({"specifier":specifier,"version":version}))
                     })

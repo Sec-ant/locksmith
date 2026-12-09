@@ -8,10 +8,10 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -178,47 +178,177 @@ fn cancelled_registry_connections_are_isolated() {
     assert!(response.ends_with(b"ok"));
 }
 
+#[derive(Default)]
+struct RegistryState {
+    stopping: bool,
+    active: Option<TcpStream>,
+}
+
+impl RegistryState {
+    fn begin(&mut self, stream: &TcpStream) -> io::Result<bool> {
+        if self.stopping {
+            return Ok(false);
+        }
+        self.active = Some(stream.try_clone()?);
+        Ok(true)
+    }
+
+    fn finish(&mut self) {
+        self.active = None;
+    }
+}
+
+// On normal return or unwind, stop the active connection (if any) before
+// joining the scoped listener. Otherwise wake the listener's pending accept.
+struct RegistryShutdown<'a> {
+    state: &'a Mutex<RegistryState>,
+    address: SocketAddr,
+}
+
+impl Drop for RegistryShutdown<'_> {
+    fn drop(&mut self) {
+        let active = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.stopping = true;
+            state.active.take()
+        };
+        if let Some(stream) = active {
+            // A completed request can already have closed its connection.
+            let _ = stream.shutdown(Shutdown::Both);
+        } else {
+            // The worker may have already left the accept loop.
+            let _ = TcpStream::connect(self.address);
+        }
+    }
+}
+
+fn serve_registry(listener: TcpListener, resources: &Resources, state: &Mutex<RegistryState>) {
+    while !state.lock().unwrap().stopping {
+        let stream = match listener.accept() {
+            // The downloader can cancel a speculative connection before accept().
+            Err(error) if disconnected(&error) => continue,
+            result => result.unwrap().0,
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if !state.lock().unwrap().begin(&stream).unwrap() {
+            break;
+        }
+        // Speculative downloads can be cancelled during either read or write.
+        let result = handle_connection(&mut &stream, &mut &stream, resources);
+        state.lock().unwrap().finish();
+        result.unwrap();
+    }
+}
+
+fn with_registry_resources(listener: TcpListener, resources: &Resources, test: impl FnOnce(&str)) {
+    let address = listener.local_addr().unwrap();
+    let registry = format!("http://{address}");
+    let state = Mutex::new(RegistryState::default());
+    thread::scope(|scope| {
+        let _shutdown = RegistryShutdown {
+            state: &state,
+            address,
+        };
+        scope.spawn(|| serve_registry(listener, resources, &state));
+        test(&registry);
+    });
+}
+
+#[test]
+fn registry_callback_lifecycle_serves_requests_and_joins_worker() {
+    let resources = Resources::from([("/fixture".into(), ("text/plain", b"ok".to_vec()))]);
+    // An empty callback can finish before the worker reaches accept.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Returning from thread::scope certifies the worker was joined. The OS
+    // may immediately reuse this ephemeral port in a parallel fixture.
+    with_registry_resources(listener, &resources, |_| {});
+    for panics in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            with_registry_resources(listener, &resources, |registry| {
+                assert_eq!(registry, format!("http://{address}"));
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .write_all(b"GET /fixture HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .unwrap();
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+                assert!(response.ends_with(b"ok"));
+                assert!(!panics, "callback failure");
+            });
+        });
+        if panics {
+            let failure = outcome.unwrap_err();
+            assert_eq!(failure.downcast_ref::<&str>(), Some(&"callback failure"));
+        } else {
+            outcome.unwrap();
+        }
+    }
+}
+
+#[test]
+fn registry_shutdown_closes_the_registered_connection() {
+    // Exercise the connection lifecycle without a request parser or external client.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    let (connection, _) = listener.accept().unwrap();
+    let state = Mutex::new(RegistryState::default());
+    assert!(state.lock().unwrap().begin(&connection).unwrap());
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut stream = &connection;
+            assert_eq!(
+                stream.read(&mut [0; 1]).unwrap(),
+                0,
+                "active worker read was not interrupted by shutdown"
+            );
+        });
+        let shutdown = RegistryShutdown {
+            state: &state,
+            address,
+        };
+        drop(shutdown);
+        worker.join().unwrap();
+    });
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        client.read(&mut [0; 1]).unwrap(),
+        0,
+        "active connection not shut down"
+    );
+    let mut state = state.lock().unwrap();
+    assert!(state.active.is_none());
+    assert!(
+        !state.begin(&connection).unwrap(),
+        "shutdown must prevent new active work"
+    );
+}
+
 pub(super) fn with_registry(
     manifests: Vec<serde_json::Value>,
     root: &Path,
     test: impl FnOnce(&str),
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let registry = format!("http://{address}");
+    let registry = format!("http://{}", listener.local_addr().unwrap());
     let resources = resources(manifests, root, &registry);
-
-    // Scope the listener to this generated registry, including when an assertion panics.
-    let stop = AtomicBool::new(false);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            for stream in listener.incoming() {
-                let stream = match stream {
-                    // The downloader can cancel a speculative connection before accept().
-                    Err(error) if disconnected(&error) => continue,
-                    result => result.unwrap(),
-                };
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                // The downloader can also cancel a connection during request
-                // reads or response writes. Keep serving subsequent requests.
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                handle_connection(&mut &stream, &mut &stream, &resources).unwrap();
-            }
-        });
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&registry)));
-        stop.store(true, Ordering::Release);
-        TcpStream::connect(address).unwrap();
-        if let Err(failure) = outcome {
-            std::panic::resume_unwind(failure);
-        }
-    });
+    with_registry_resources(listener, &resources, test);
 }
 
 pub(super) fn native_install(dir: &Path, store: &Path, registry: &str, frozen: bool) -> Lockfile {

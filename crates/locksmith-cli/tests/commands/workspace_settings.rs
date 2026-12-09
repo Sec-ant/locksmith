@@ -252,6 +252,35 @@ fn grouped_overrides_resolve_root_references_without_reclassifying_a_flat_select
 }
 
 #[test]
+fn grouped_specifier_yaml_preserves_numeric_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({"packageManager":"pnpm@12.24.0"}),
+    );
+    let mut lock = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{}},
+        "overrides":{"z":"1.20", "a":"1.20"}
+    });
+    for spec in ["1.20", "'1.20'"] {
+        let workspace = format!(
+            "packages: []\npmOnFail: ignore\ncatalog: {{entries: {{leaf: {spec}}}}}\noverrides: {{rules: {{z: {spec}, a: '1.20'}}}}\n"
+        );
+        write_input(root, "pnpm-workspace.yaml", workspace);
+        write_input(root, "pnpm-lock.yaml", &lock);
+        check_workspace(root, 0, spec);
+        lock["overrides"]["z"] = "1.2".into();
+        write_input(root, "pnpm-lock.yaml", &lock);
+        let result = check_workspace(root, 1, spec);
+        assert!(String::from_utf8_lossy(&result.stderr).contains("overrides"));
+        lock["overrides"]["z"] = "1.20".into();
+    }
+}
+
+#[test]
 fn validate_rejects_mismatched_recorded_resolution_settings() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

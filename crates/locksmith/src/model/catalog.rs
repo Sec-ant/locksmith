@@ -1,24 +1,42 @@
 //! Match catalog declarations and resolved pins against dependency references.
 use crate::{Value, WorkspaceConfig, model::pin};
 
-pub(crate) fn version_fits(specifier: &str, version: &str, recorded: Option<&str>) -> bool {
-    let range = pin::alias(specifier).map_or(specifier, |(_, range)| range);
-    match range.parse::<node_semver::Range>() {
-        Ok(wanted) => version
-            .parse::<node_semver::Version>()
-            .is_ok_and(|pin| range == "*" || pin.satisfies(&wanted)),
-        Err(_) => recorded == Some(specifier),
+pub(crate) fn version_fits(
+    specifier: &str,
+    version: &str,
+    recorded: Option<&str>,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
+    let normalized = configuration.map_or(specifier, |config| config.registry_specifier(specifier));
+    let range = pin::alias(normalized).map_or(normalized, |(_, range)| range);
+    let runner = configuration.map_or_else(
+        || crate::RunnerSemantics::for_version(None),
+        WorkspaceConfig::runner_semantics,
+    );
+    match crate::DependencyRange::parse(range, runner) {
+        Some(wanted) => crate::DependencyVersion::parse(version, runner)
+            .is_some_and(|pin| range == "*" || wanted.matches(&pin)),
+        None => recorded == Some(specifier),
     }
 }
 
-pub(crate) fn entry_version<'a>(specifier: &str, entry: &'a Value) -> Option<&'a str> {
+pub(crate) fn entry_version<'a>(
+    specifier: &str,
+    entry: &'a Value,
+    configuration: Option<&WorkspaceConfig>,
+) -> Option<&'a str> {
     let version = entry["version"].as_str()?;
-    (entry["specifier"] == specifier && version_fits(specifier, version, Some(specifier)))
-        .then_some(version)
+    (entry["specifier"] == specifier
+        && version_fits(specifier, version, Some(specifier), configuration))
+    .then_some(version)
 }
 
-pub(crate) fn link_entry_fits(specifier: &str, entry: &Value) -> bool {
-    entry_version(specifier, entry).is_some()
+pub(crate) fn link_entry_fits(
+    specifier: &str,
+    entry: &Value,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
+    entry_version(specifier, entry, configuration).is_some()
         || (entry["specifier"] == specifier && entry["version"] == specifier)
 }
 
@@ -33,10 +51,10 @@ pub(crate) fn consumer_fits(
 ) -> bool {
     let effective = pin::pinned_specifier(spec, reference, configuration);
     if let Some(entry) = entry {
-        let Some(version) = entry_version(spec, entry) else {
+        let Some(version) = entry_version(spec, entry, configuration) else {
             return false;
         };
-        if effective != spec && !version_fits(effective, version, None) {
+        if effective != spec && !version_fits(effective, version, None, configuration) {
             return false;
         }
         if pin_matches(document, name, Some(effective), version, reference) {
@@ -227,4 +245,56 @@ pub(crate) fn tarball_record_matches(
         .get(pin::package_key(&snapshot_key))
         .or_else(|| packages.get(&snapshot_key))
         .map(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recorded_catalog_entries_use_runner_membership() {
+        // Native pnpm 10.34.9 and 11.28.12 preserve this catalog range
+        // and local release pin; the native 12 resolver rejects the range.
+        let spec = "> =1.0.0";
+        let entry = json!({"specifier":spec,"version":"1.2.0"});
+        let invalid = json!({"specifier":spec,"version":"0.9.0"});
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            let legacy = !runner.starts_with("12.");
+            assert_eq!(
+                entry_version(spec, &entry, Some(&config)),
+                legacy.then_some("1.2.0")
+            );
+            assert!(entry_version(spec, &invalid, Some(&config)).is_none());
+            assert_eq!(link_entry_fits(spec, &entry, Some(&config)), legacy);
+            assert_eq!(
+                consumer_fits(
+                    &json!({}),
+                    "leaf",
+                    spec,
+                    "1.2.0",
+                    Some(&entry),
+                    Some(&config)
+                ),
+                legacy
+            );
+            assert!(!consumer_fits(
+                &json!({}),
+                "leaf",
+                spec,
+                "0.9.0",
+                Some(&invalid),
+                Some(&config)
+            ));
+            assert!(version_fits(
+                "stable",
+                "1.2.0",
+                Some("stable"),
+                Some(&config)
+            ));
+        }
+        assert!(entry_version(spec, &entry, None).is_none());
+    }
 }

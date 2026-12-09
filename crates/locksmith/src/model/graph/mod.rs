@@ -708,7 +708,7 @@ fn check_catalogs(
             let fits = if let Some(path) = pin.and_then(|v| v.strip_prefix("link:")) {
                 links.contains_target(key, path)
                     && match (spec, entry) {
-                        (Some(spec), Some(entry)) => catalog::link_entry_fits(spec, entry),
+                        (Some(spec), Some(entry)) => catalog::link_entry_fits(spec, entry, config),
                         (Some(_), None) => true,
                         // pnpm 12.0–12.5 omitted catalog records used only by local links.
                         (None, None) => config.is_none(),

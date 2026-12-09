@@ -627,6 +627,13 @@ fn selects_exact_legacy_optional_override_before_distribution_tag() {
 fn reference_time_preserves_historical_release_selection() {
     let dir = tempdir().unwrap();
     let root = dir.path();
+    // Global config does not define a project's reference time.
+    fs::create_dir_all(root.join("config/pnpm")).unwrap();
+    write(
+        root,
+        "config/pnpm/config.yaml",
+        &json!({"referenceTime":"not-a-time"}),
+    );
     let registry = Registry::serve(BTreeMap::from([(
         "lib",
         json!({"name":"lib","dist-tags":{"latest":"1.1.0"},
@@ -639,17 +646,27 @@ fn reference_time_preserves_historical_release_selection() {
         &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
     );
     for (version, reference, env_time, expected) in [
-        ("12.23.0", "2024-01-15T12:00:00Z", None, "1.0.0"),
+        ("12.23.0", Some("2024-01-15T12:00:00Z"), None, "1.0.0"),
         (
             "12.23.0",
-            "2024-01-15T12:00:00Z",
+            Some("2024-01-15T12:00:00Z"),
             Some("2024-01-17T00:00:00Z"),
             "1.1.0",
         ),
-        ("12.21.0", "2024-01-15T12:00:00Z", None, "1.1.0"),
+        (
+            "12.24.0",
+            Some("2024-01-15T12:00:00Z"),
+            Some("not-a-time"),
+            "1.0.0",
+        ),
+        ("12.24.0", None, None, "1.1.0"),
+        ("12.21.0", Some("2024-01-15T12:00:00Z"), None, "1.1.0"),
     ] {
-        let config = json!({"registry":registry.base,"minimumReleaseAge":1440,
-            "referenceTime":reference,"pmOnFail":"ignore"});
+        let mut config =
+            json!({"registry":registry.base,"minimumReleaseAge":1440,"pmOnFail":"ignore"});
+        if let Some(reference) = reference {
+            config["referenceTime"] = reference.into();
+        }
         write(
             root,
             "ctx",
@@ -673,11 +690,44 @@ fn reference_time_preserves_historical_release_selection() {
             process.env_remove("PNPM_CONFIG_REFERENCE_TIME");
             process.env_remove("pnpm_config_reference_time");
         }
-        let graph = output(process.output().unwrap());
+        let result = process.output().unwrap();
+        if env_time == Some("not-a-time") {
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("ignoring PNPM_CONFIG_REFERENCE_TIME")
+            );
+        }
+        let graph = output(result);
         assert_eq!(
             graph["importers"]["."]["dependencies"]["lib"]["version"],
             expected
         );
     }
-    assert_eq!(registry.finish().len(), 3);
+    let config = json!({"registry":registry.base,"minimumReleaseAge":1440,"pmOnFail":"ignore","referenceTime":"not-a-time"});
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours","manifests":{".":{
+        "packageManager":"pnpm@12.24.0","dependencies":{"lib":"^1"}}},
+        "configuration":config,"configurations":[config,config,config]}),
+    );
+    let invalid = run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    );
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("referenceTime must be an RFC 3339 timestamp")
+    );
+    assert_eq!(registry.finish().len(), 5);
 }

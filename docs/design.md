@@ -314,7 +314,7 @@ The [runner semantics model](../crates/locksmith/src/model/config/runner.rs) tra
 
 When two releases can produce different graphs, compare the relevant source and destination policies before reusing source evidence. A change in one policy should affect only the graph contracts it governs. Add a boundary test on each side of the release and, when possible, a native installation or frozen-lockfile witness.
 
-Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. New configuration includes, dependency-group or wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
+Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. The CLI rejects unresolved configuration includes; Rust and Node callers supply effective configuration with includes already resolved. Dependency-group or wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
 
 ### Failure contract
 

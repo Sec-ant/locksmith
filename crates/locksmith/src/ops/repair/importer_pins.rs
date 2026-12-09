@@ -1,8 +1,8 @@
 //! Keep every compatible importer pin and update only stale declarations.
 use super::Evidence;
 use crate::{
-    LockfileError, Value, model::catalog, model::error::missing, model::graph, model::manifest,
-    model::pin, model::schema, resolve,
+    LockfileError, Value, WorkspaceConfig, model::catalog, model::error::missing, model::graph,
+    model::manifest, model::pin, model::schema, resolve,
 };
 use serde_json::{Map, json};
 use std::{
@@ -238,7 +238,7 @@ pub(super) fn check_tarballs(
     for ((catalog, name), consumers) in pins {
         let url = &context.configuration.catalogs[&catalog][&name];
         let matches = |entry: &Value| {
-            catalog::entry_version(url, entry).is_some_and(|version| {
+            catalog::entry_version(url, entry, Some(context.configuration)).is_some_and(|version| {
                 consumers.iter().all(|(id, group)| {
                     result["importers"][id][*group][&name]["version"]
                         .as_str()
@@ -286,9 +286,9 @@ fn update_catalog(
     let current = result["catalogs"][catalog].get(name);
     let entry_fits = |entry: &Value| {
         if workspace_link.is_some() {
-            catalog::link_entry_fits(range, entry)
+            catalog::link_entry_fits(range, entry, Some(config))
         } else {
-            catalog_fits(range, entry)
+            catalog_fits(range, entry, config)
         }
     };
     let tarball = catalog::is_tarball_url(range);
@@ -312,7 +312,7 @@ fn update_catalog(
         } else if let Some(pin) = retained.filter(|_| !tarball) {
             let version = if let Some((_, pkg)) = workspace_link {
                 pkg.and_then(|p| p["version"].as_str())
-                    .filter(|v| catalog::version_fits(range, v, Some(range)))
+                    .filter(|v| catalog::version_fits(range, v, Some(range), Some(config)))
                     .unwrap_or(range)
                     .to_owned()
             } else {
@@ -362,8 +362,8 @@ fn prune_catalogs(
                     .and_then(|m| m.get(name))
                     .is_none_or(|r| {
                         let (target, _) = context.configuration.registry_request(name, r);
-                        !(catalog_fits(r, entry)
-                            || catalog::link_entry_fits(r, entry)
+                        !(catalog_fits(r, entry, context.configuration)
+                            || catalog::link_entry_fits(r, entry, Some(context.configuration))
                                 && context
                                     .manifests
                                     .values()
@@ -383,6 +383,6 @@ fn prune_catalogs(
     Ok(())
 }
 
-fn catalog_fits(spec: &str, entry: &Value) -> bool {
-    catalog::entry_version(spec, entry).is_some()
+fn catalog_fits(spec: &str, entry: &Value, config: &WorkspaceConfig) -> bool {
+    catalog::entry_version(spec, entry, Some(config)).is_some()
 }

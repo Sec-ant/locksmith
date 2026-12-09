@@ -1225,6 +1225,12 @@ fn removing_optional_exposes_promoted_peer_as_ordinary_dependency() {
                         "{materialized} {field}"
                     );
                 }
+                if ignored {
+                    assert_eq!(
+                        output.project().unwrap()["ignoredOptionalDependencies"],
+                        target.project().unwrap()["ignoredOptionalDependencies"]
+                    );
+                }
             }
         }
     }
@@ -1617,6 +1623,7 @@ fn promoted_peer_only_role_reconciles_fallback_metadata_in_both_directions() {
         (3, 1),
         (3, 2),
         (2, 3),
+        (2, 1),
     ] {
         let run = |base: &Lockfile,
                    witness: &Lockfile,
@@ -1708,7 +1715,7 @@ fn tie_break_only_changes_recover_all_omitted_optional_roles() {
     };
     assert!(matches!(
         run(&source,&before,None),Err(LockfileError::ResolutionRequired{request:Some(request),..})
-        if matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer")
+        if matches!(request.as_ref(),RegistryRequest::Manifest{name,version} if name=="consumer" && version=="1.0.0")
     ));
     for output in [
         run(&source, &before, Some(&registry)).unwrap(),
@@ -1844,7 +1851,7 @@ fn metadata_only_optional_peer_removal_respects_runner_and_authored_wildcard() {
                     } else {
                         assert!(matches!(run(&source, &before, None),
                             Err(LockfileError::ResolutionRequired { request: Some(request), .. })
-                                if matches!(request.as_ref(),RegistryRequest::Manifest {name,..} if name=="consumer")
+                                if matches!(request.as_ref(),RegistryRequest::Manifest {name,version} if name=="consumer" && version=="1.0.0")
                         ));
                     }
                 }
@@ -1912,6 +1919,94 @@ fn metadata_only_optional_peer_removal_respects_runner_and_authored_wildcard() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn unchanged_promoted_alias_survives_removal_policy_boundary() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let key = "consumer@1.0.0";
+    let rules = json!({"consumer>leaf@1.2.0":"-","consumer>leaf@^0.5":"npm:replacement@0.5.0"});
+    let settings = json!({"overrides":rules,"autoInstallPeers":false});
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.0.0","replacement":"0.5.0"}}),
+    )]);
+    let data = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+        "overrides":rules,
+        "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"},
+            "replacement":{"specifier":"0.5.0","version":"0.5.0"}}}},
+        "packages":{key:{"resolution":{"integrity":integrity}},
+            "replacement@0.5.0":{"resolution":{"integrity":integrity}}},
+        "snapshots":{key:{"dependencies":{"leaf":"replacement@0.5.0"}},"replacement@0.5.0":{}}});
+    let lock = Lockfile::parse(&data.to_string()).unwrap();
+    let raw = json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0"},
+        "peerDependencies":{"leaf":"^0.5"},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "consumer".into(),
+                version: "1.0.0".into(),
+            },
+            raw.clone(),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let mut expansion = registry.clone();
+    expansion
+        .insert(
+            &RegistryRequest::Version {
+                name: "consumer".into(),
+                selector: "1.0.0".into(),
+            },
+            raw,
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let [old, new] = ["10.34.9", "11.28.6"].map(|runner| {
+        WorkspaceConfig::from_pnpm_version(&settings, &runner.parse().unwrap()).unwrap()
+    });
+    let mut fresh = data.clone();
+    fresh["packages"].as_object_mut().unwrap().remove(key);
+    fresh["snapshots"].as_object_mut().unwrap().remove(key);
+    fresh["importers"]["."]["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("consumer");
+    let fresh = Lockfile::parse(&fresh.to_string()).unwrap();
+    for (before, after) in [(&old, &new), (&new, &old)] {
+        let run = |source: &Lockfile, from: &WorkspaceConfig, evidence| {
+            merge(
+                source,
+                source,
+                source,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [from; 3],
+                    configuration: after,
+                    patches: &BTreeMap::new(),
+                    registry: evidence,
+                }),
+            )
+        };
+        assert!(
+            matches!(run(&lock,before,None),Err(LockfileError::ResolutionRequired{request:Some(request),..})
+            if matches!(request.as_ref(),RegistryRequest::Manifest{name,version} if name=="consumer" && version=="1.0.0"))
+        );
+        for output in [
+            run(&lock, before, Some(&registry)).unwrap(),
+            run(&fresh, after, Some(&expansion)).unwrap(),
+        ] {
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(output.project().unwrap()[field], data[field], "{field}");
             }
         }
     }

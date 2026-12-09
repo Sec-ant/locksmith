@@ -408,18 +408,24 @@ impl PublishedRoleTransitions {
         })
     }
 
-    pub(super) fn transition(&self, name: &str) -> Option<Option<ExposedDependency>> {
+    pub(super) fn transition(
+        &self,
+        name: &str,
+        recorded_group: Option<&str>,
+    ) -> Option<Option<ExposedDependency>> {
         if !self.optional.contains(name) && !self.peers.contains(name) {
             return None;
         }
         let before = self.before.role(name);
         let after = self.after.role(name);
-        // Even if the promoted peer's effective role is unchanged, ordinary
-        // edge repair must use the projected selector, not look for a
-        // nonexistent authored dependency declaration.
+        // A recorded ordinary edge can be supplied by a promoted peer, even
+        // when an authored optional declaration of the same name was removed.
+        // Use the projected role for that edge, rather than reinterpreting
+        // it as an authored dependency. An unchanged omitted edge, however,
+        // is not evidence that a release should be reconstructed.
         let ordinary_peer_role = self.peers.contains(name)
-            && !self.optional.contains(name)
-            && matches!(after, Some(ExposedDependency::Ordinary { .. }));
+            && matches!(&after, Some(ExposedDependency::Ordinary { group, .. })
+                if recorded_group == Some(*group));
         let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
         (before != after || ordinary_peer_role || external_peer_role).then_some(after)
     }
@@ -986,23 +992,33 @@ mod declaration_contracts {
         // publication never authored it as an ordinary dependency.
         let early = transition("11.28.12", "12.15.0");
         assert!(early.before.role("peer-only") == early.after.role("peer-only"));
-        assert!(matches!(early.transition("peer-only"),
+        assert!(
+            matches!(early.transition("peer-only", Some("dependencies")),
             Some(Some(ExposedDependency::Ordinary {group:"dependencies",specifier,peer_metadata:Some((range,false))}))
-                if specifier=="npm:replacement@0.5.0" && range=="^0.5"));
-        assert!(matches!(early.transition("both"),
+                if specifier=="npm:replacement@0.5.0" && range=="^0.5")
+        );
+        assert!(
+            matches!(early.transition("both", Some("optionalDependencies")),
             Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
-                if specifier=="npm:replacement@0.5.0"));
-        assert!(early.transition("optional").is_none());
-        assert!(early.transition("ordinary").is_none());
+                if specifier=="npm:replacement@0.5.0")
+        );
+        assert!(early.transition("optional", None).is_none());
+        assert!(early.transition("ordinary", Some("dependencies")).is_none());
 
         let late = transition("11.28.12", "12.21.0");
-        assert!(matches!(late.transition("peer-only"),
+        assert!(matches!(late.transition("peer-only", Some("dependencies")),
             Some(Some(ExposedDependency::Peer(range,false))) if range=="^0.5"));
         // An unchanged optional fallback is not an instruction to synthesize
         // a pin if an earlier installation omitted it for unrelated reasons.
         assert!(late.before.role("both") == late.after.role("both"));
-        assert!(late.transition("both").is_none());
-        assert!(late.transition("optional").is_none());
+        assert!(late.transition("both", None).is_none());
+        assert!(late.transition("both", Some("dependencies")).is_none());
+        assert!(
+            matches!(late.transition("both", Some("optionalDependencies")),
+            Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+                if specifier=="1.2.0")
+        );
+        assert!(late.transition("optional", None).is_none());
     }
 
     #[test]

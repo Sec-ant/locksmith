@@ -83,14 +83,16 @@ fn assert_workspace_cycle_edges(doc: &Value, id: &str) {
 }
 
 fn assert_workspace_cycle_reentry(doc: &Value) {
-    let root = trace_path(doc, "apps/w0", &["plugin".into()]);
-    let cycle_path = ["layer-0", "plugin", "partner", "plugin"].map(str::to_owned);
-    let cycle = trace_path(doc, "apps/w0", &cycle_path);
-    assert_eq!(
-        cycle[3], root[0],
-        "cyclic re-entry selects the workspace plugin"
-    );
-    assert_ne!(cycle[1], root[0], "local plugin has a distinct instance");
+    for (name, peer) in [("plugin", "partner"), ("partner", "plugin")] {
+        let root = trace_path(doc, "apps/w0", &[name.into()]);
+        let cycle_path = ["layer-0", name, peer, name].map(str::to_owned);
+        let cycle = trace_path(doc, "apps/w0", &cycle_path);
+        assert_eq!(
+            cycle[3], root[0],
+            "cyclic re-entry selects the workspace {name}"
+        );
+        assert_ne!(cycle[1], root[0], "local {name} has a distinct instance");
+    }
 }
 
 #[test]

@@ -312,6 +312,28 @@ fn repair_preserves_legacy_catalog_self_link_without_registry_evidence() {
     )
     .unwrap();
     assert_eq!(result.project().unwrap(), &lock);
+
+    // A stale catalog header must be reconstructed from the known linked
+    // workspace version, without consulting the registry.
+    let mut stale = lock.clone();
+    stale["catalogs"]["default"]["app"] = json!({"specifier":"^0", "version":"0.1.0"});
+    let repaired = repair(
+        &stale.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["catalogs"]["default"]["app"],
+        json!({"specifier":"^1","version":"1.2.0"})
+    );
+    assert_eq!(repaired.project().unwrap()["importers"], lock["importers"]);
 }
 
 #[test]

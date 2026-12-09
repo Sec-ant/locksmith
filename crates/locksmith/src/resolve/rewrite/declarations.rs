@@ -663,7 +663,8 @@ pub(super) fn extend_dependencies(
                     sources, side, package, key, name,
                 )?),
             };
-            let Some(role) = projections.transition(name) else {
+            let recorded_group = graph::dependency(result, name).map(|(group, _)| group);
+            let Some(role) = projections.transition(name, recorded_group) else {
                 continue;
             };
             role

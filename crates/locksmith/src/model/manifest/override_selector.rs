@@ -1,5 +1,9 @@
 use super::{WorkspaceConfig, intersects, pin};
-use std::{borrow::Cow, cell::OnceCell, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(crate) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
     config.runner_semantics().range_grammar() == crate::RangeGrammar::Npm
@@ -272,6 +276,13 @@ impl IntersectionSet {
                 || self.common_prerelease == Some(core(version)))
     }
 
+    fn exact_prerelease_core(&self) -> Option<VersionCore> {
+        self.exact
+            .as_ref()
+            .filter(|exact| !exact.version.pre_release.is_empty())
+            .map(|exact| core(&exact.version))
+    }
+
     fn lower_endpoint(&self) -> Option<&Comparator> {
         self.exact.as_ref().or(self.lower.as_ref())
     }
@@ -440,6 +451,52 @@ fn parse_atom(atom: &str) -> Option<ComparatorSet> {
     parse_normalized(&atom.parse::<js_semver::Range>().ok()?.to_string())
 }
 
+/// npm hyphen endpoints allow a numeric or wildcard component after an
+/// earlier wildcard. The subsequent components and a valid prerelease
+/// suffix do not constrain the interval, but their syntax must be checked.
+fn hyphen_endpoint(endpoint: &str) -> Option<Cow<'_, str>> {
+    let endpoint = endpoint.strip_prefix('v').unwrap_or(endpoint);
+    if endpoint.is_empty()
+        || endpoint.contains(' ')
+        || endpoint.starts_with(['<', '>', '^', '~', '=', 'v'])
+    {
+        return None;
+    }
+    let (core, prerelease) = endpoint
+        .split_once('-')
+        .map_or((endpoint, None), |(core, pre)| (core, Some(pre)));
+    let parts: Vec<_> = core.split('.').collect();
+    let wildcard = |part: &str| matches!(part, "*" | "x" | "X");
+    let Some(first) = parts.iter().position(|part| wildcard(part)) else {
+        return Some(Cow::Borrowed(endpoint));
+    };
+    if parts.len() > 3
+        || parts.iter().any(|part| {
+            !wildcard(part)
+                && (part.is_empty()
+                    || !part.bytes().all(|c| c.is_ascii_digit())
+                    || (part.len() > 1 && part.starts_with('0')))
+        })
+        || prerelease.is_some_and(|pre| {
+            parts.len() != 3
+                || pre.split('.').any(|id| {
+                    id.is_empty()
+                        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        || (id.len() > 1
+                            && id.starts_with('0')
+                            && id.bytes().all(|c| c.is_ascii_digit()))
+                })
+        })
+    {
+        return None;
+    }
+    if first == 0 {
+        Some(Cow::Borrowed("*"))
+    } else {
+        Some(Cow::Owned(parts[..first].join(".")))
+    }
+}
+
 /// Parse an OR arm without imposing an aggregate length limit. Reuse
 /// js-semver for every complete comparator expression, preserving AND
 /// rather than treating individual expressions as ranges whose answers
@@ -466,22 +523,29 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     // can have partial versions and its combined length can exceed 256.
     if let Some((lower, upper)) = stripped.split_once(" - ") {
         // The npm hyphen separator consumes exactly one normalized space
-        // on each side. Leading whitespace belongs to the lower endpoint;
-        // at most one extra space can precede or follow the upper endpoint.
-        // In particular, an extra space before the separator is invalid.
+        // on each side. Leading whitespace belongs to the lower endpoint.
+        // A partial or prerelease upper endpoint is synthesized from its
+        // captures, so extra leading space left by stripped build metadata
+        // disappears. A full stable endpoint keeps its raw text and permits
+        // just one extra leading space in the resulting <= comparator.
         let lower = lower.trim_start_matches(' ');
-        let upper = upper.strip_prefix(' ').unwrap_or(upper);
         let upper = upper.strip_suffix(' ').unwrap_or(upper);
+        let trimmed = upper.trim_start_matches(' ');
+        let core = trimmed.split('-').next().unwrap_or(trimmed);
+        let synthesized = trimmed.contains('-')
+            || core.split('.').count() < 3
+            || core
+                .split('.')
+                .any(|part| matches!(part.trim_start_matches('v'), "*" | "x" | "X"));
+        let upper = if synthesized {
+            trimmed
+        } else {
+            upper.strip_prefix(' ').unwrap_or(upper)
+        };
         for (op, endpoint) in [(">=", lower), ("<=", upper)] {
             // npm permits exactly one optional lowercase v prefix. The
             // endpoint itself is not a comparator (in particular, not "=v").
-            let endpoint = endpoint.strip_prefix('v').unwrap_or(endpoint);
-            if endpoint.is_empty()
-                || endpoint.contains(' ')
-                || endpoint.starts_with(['<', '>', '^', '~', '=', 'v'])
-            {
-                return None;
-            }
+            let endpoint = hyphen_endpoint(endpoint)?;
             atoms.push(format!("{op}{endpoint}"));
         }
     } else {
@@ -542,8 +606,13 @@ struct IntersectionIndex<'a> {
 }
 
 impl<'a> IntersectionIndex<'a> {
+    #[cfg(test)]
     fn new(sets: &'a [IntersectionSet]) -> Self {
-        let mut ordered: Vec<_> = sets.iter().collect();
+        Self::from_sets(sets.iter())
+    }
+
+    fn from_sets(sets: impl IntoIterator<Item = &'a IntersectionSet>) -> Self {
+        let mut ordered: Vec<_> = sets.into_iter().collect();
         // Lower endpoints: absent means negative infinity, inclusive sorts
         // before exclusive at the same version.
         ordered.sort_unstable_by_key(|set| {
@@ -626,6 +695,74 @@ impl<'a> IntersectionIndex<'a> {
     }
 }
 
+/// Exact prereleases require matching prerelease cores in every bound.
+/// Keep them and the compatible bound alternatives separately, so a
+/// geometric overlap alone does not enumerate ineligible alternatives.
+struct RangeIntersectionIndex<'a> {
+    ordinary: IntersectionIndex<'a>,
+    prerelease_exact: BTreeMap<VersionCore, IntersectionIndex<'a>>,
+    prerelease_bounds: BTreeMap<VersionCore, IntersectionIndex<'a>>,
+}
+
+impl<'a> RangeIntersectionIndex<'a> {
+    fn new(sets: &'a [IntersectionSet]) -> Self {
+        let mut ordinary = Vec::new();
+        let mut exact = BTreeMap::<_, Vec<_>>::new();
+        let mut bounds = BTreeMap::<_, Vec<_>>::new();
+        for set in sets {
+            if let Some(core) = set.exact_prerelease_core() {
+                exact.entry(core).or_default().push(set);
+            } else {
+                ordinary.push(set);
+                if let Some(core) = set.common_prerelease {
+                    bounds.entry(core).or_default().push(set);
+                }
+            }
+        }
+        let indexes = |groups: BTreeMap<VersionCore, Vec<&'a IntersectionSet>>| {
+            groups
+                .into_iter()
+                .map(|(core, sets)| (core, IntersectionIndex::from_sets(sets)))
+                .collect()
+        };
+        Self {
+            ordinary: IntersectionIndex::from_sets(ordinary),
+            prerelease_exact: indexes(exact),
+            prerelease_bounds: indexes(bounds),
+        }
+    }
+
+    fn any_candidate(
+        &self,
+        declaration: &IntersectionSet,
+        mut predicate: impl FnMut(&IntersectionSet) -> bool,
+    ) -> bool {
+        let exact = declaration.exact_prerelease_core();
+        if let Some(core) = exact {
+            return self
+                .prerelease_exact
+                .get(&core)
+                .is_some_and(|index| index.any_candidate(declaration, &mut predicate))
+                || self
+                    .prerelease_bounds
+                    .get(&core)
+                    .is_some_and(|index| index.any_candidate(declaration, &mut predicate));
+        }
+        self.ordinary.any_candidate(declaration, &mut predicate)
+            || declaration
+                .common_prerelease
+                .and_then(|core| self.prerelease_exact.get(&core))
+                .is_some_and(|index| index.any_candidate(declaration, &mut predicate))
+            // ANY declaration accepts all selector alternatives, including
+            // exact prereleases, regardless of the directional reverse rule.
+            || (declaration.is_any()
+                && self
+                    .prerelease_exact
+                    .values()
+                    .any(|index| index.any_candidate(declaration, &mut predicate)))
+    }
+}
+
 fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
     let selector = selector.sets();
     let declaration = declaration.sets();
@@ -634,7 +771,7 @@ fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
             .iter()
             .any(|a| selector.iter().any(|b| a.intersects(b)));
     }
-    let index = IntersectionIndex::new(selector);
+    let index = RangeIntersectionIndex::new(selector);
     declaration
         .iter()
         .any(|a| index.any_candidate(a, |b| a.intersects(b)))
@@ -776,6 +913,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn partial_hyphen_endpoints_match_npm_wildcard_grammar() {
+        // Independent npm semver 7.8.5 results for partial endpoints.
+        for (text, valid, excluded) in [
+            ("1.0.0 - +build +more 2", "2.9.0", "3.0.0"),
+            ("1.0.0 - +build +more 2.0", "2.0.9", "2.1.0"),
+            ("1.0.0 - +build +more 2.x", "2.9.0", "3.0.0"),
+            ("1.0.0 - +build +more 2.0.0-alpha", "1.9.0", "2.0.0"),
+            ("1.0.0 - 2.x.3", "2.9.0", "3.0.0"),
+            ("1.0.0 - 2.*.3", "2.9.0", "3.0.0"),
+            ("1.0.0 - 2.1.x-alpha", "2.1.9", "2.2.0"),
+            ("1.0.0 - 2.x.x-alpha", "2.9.0", "3.0.0"),
+            ("1.0.0 - x.2.3", "5.0.0", "0.9.0"),
+            ("1.x.3 - 2.0.0", "1.5.0", "0.9.0"),
+        ] {
+            let range = NpmRange::parse(text).unwrap();
+            assert!(
+                range.satisfies(&js_semver::Version::parse(valid).unwrap()),
+                "{text}"
+            );
+            assert!(
+                !range.satisfies(&js_semver::Version::parse(excluded).unwrap()),
+                "{text}"
+            );
+        }
+        for invalid in [
+            "1 - 2.1-alpha",
+            "1 - 2.x-alpha",
+            "1 - 2.x.3-01",
+            "1 - 2.x.03",
+            "1 - 2.x.foo",
+            "1 - 2.x.3.4",
+        ] {
+            assert!(NpmRange::parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn prerelease_candidate_index_filters_incompatible_bound_cores() {
+        // Exact prereleases may match geometrically overlapping bounds
+        // only when every bound admits the same prerelease core.
+        let selector = NpmRange::parse(
+            ">=1.0.0 <2.0.0 || 1.2.0-beta || >=1.2.0-alpha <1.2.0-z || >=1.3.0-alpha <1.3.0-z",
+        )
+        .unwrap();
+        let declaration = NpmRange::parse("1.2.0-beta || 1.4.0-beta").unwrap();
+        let index = RangeIntersectionIndex::new(selector.sets());
+        let count = |query: &IntersectionSet| {
+            let mut count = 0;
+            index.any_candidate(query, |_| {
+                count += 1;
+                false
+            });
+            count
+        };
+        assert_eq!(
+            declaration.sets().iter().map(count).collect::<Vec<_>>(),
+            vec![2, 0]
+        );
+        assert!(npm_intersects(&selector, &declaration));
+
+        let selector = NpmRange::parse("1.2.0-beta || 1.3.0-beta").unwrap();
+        let index = RangeIntersectionIndex::new(selector.sets());
+        let stable_bounds = NpmRange::parse(">=1.0.0 <2.0.0").unwrap();
+        assert!(!index.any_candidate(&stable_bounds.sets()[0], |_| true));
+        let prerelease_bounds = NpmRange::parse(">=1.2.0-alpha <1.2.0-z").unwrap();
+        assert!(
+            index.any_candidate(&prerelease_bounds.sets()[0], |candidate| prerelease_bounds
+                .sets()[0]
+                .intersects(candidate))
+        );
+        let any = NpmRange::parse("*").unwrap();
+        assert!(index.any_candidate(&any.sets()[0], |_| true));
     }
 
     #[test]
