@@ -170,3 +170,20 @@ fn resolves_timestamp(string: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::resolves_implicitly;
+
+    #[test]
+    fn implicit_scalar_spellings_require_a_valid_final_digit() {
+        for prefix in ["-1e+", "0xF", "2024-12-1"] {
+            for suffix in '0'..='9' {
+                let spelling = format!("{prefix}{suffix}");
+                assert!(resolves_implicitly(&spelling), "{spelling}");
+            }
+            let spelling = format!("{prefix}x");
+            assert!(!resolves_implicitly(&spelling), "{spelling}");
+        }
+    }
+}

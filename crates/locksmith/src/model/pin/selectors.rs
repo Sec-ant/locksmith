@@ -58,3 +58,29 @@ pub(crate) fn split_override(
     let (name, range) = selector(target);
     (parent, name, range)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::split_override;
+
+    #[test]
+    fn comparator_disambiguation_respects_scoped_ranges_and_probe() {
+        for (rule, comparator, expected, expected_probes) in [
+            ("p>@s/a@~>1", false, (Some("p"), "@s/a", Some("~>1")), 0),
+            ("p>@s/a@>=1", false, (Some("p"), "@s/a", Some(">=1")), 0),
+            ("p@1 >x", true, (None, "p", Some("1 >x")), 1),
+            ("p@1 >x", false, (Some("p@1"), "x", None), 1),
+        ] {
+            let probes = Cell::new(0);
+            let actual = split_override(rule, |after| {
+                assert_eq!(after, "x");
+                probes.set(probes.get() + 1);
+                comparator
+            });
+            assert_eq!(actual, expected, "{rule}");
+            assert_eq!(probes.get(), expected_probes, "{rule}");
+        }
+    }
+}

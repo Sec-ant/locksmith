@@ -48,6 +48,16 @@ mod tests {
     use super::{linked_importer, relative_path};
 
     #[test]
+    fn relative_links_render_across_siblings() {
+        for (target, expected) in [("p/a", "."), ("p/b", "../b"), ("q/b", "../../q/b")] {
+            let link = relative_path("p/a", target).unwrap();
+            assert_eq!(link, expected);
+            assert_eq!(linked_importer("p/a", &link), target);
+        }
+        assert_eq!(relative_path("..", "p/a"), None);
+    }
+
+    #[test]
     fn relative_links_round_trip_across_normalized_workspace_paths() {
         let mut paths = Vec::new();
         for (outside, prefix) in [(0, "."), (1, ".."), (2, "../..")] {

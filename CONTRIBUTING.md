@@ -98,9 +98,11 @@ The fuzz workflow exercises YAML round trips and structured graphs for 15 second
 `cargo +nightly fuzz tmin --features fuzzing <target> <artifact>` and add the input to its seed corpus or a regression test.
 
 With Kani 0.68.0 and jq installed, run `tools/proofs/check` for the Rust checks on YAML tokens,
-peer suffixes, workspace links and override selectors. Each harness declares its input bounds.
-The command requires every reachability witness to pass. Rust tests also exercise the full YAML
-decoder and resolve ambiguous override selectors through the upstream semver parser.
+peer suffixes and package-name/range splitting. The six harnesses use arbitrary valid UTF-8
+inputs within their documented bounds (four bytes for YAML and selectors, eight for peer
+suffixes). The command requires every reachability witness to pass. Use ordinary Rust tests
+for finite semantic examples, including implicit YAML scalar spellings, workspace relative
+links and override comparator disambiguation.
 
 ## Test the agent skill locally
 

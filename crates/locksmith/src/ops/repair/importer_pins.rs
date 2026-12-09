@@ -287,6 +287,8 @@ fn update_catalog(
     let entry_fits = |entry: &Value| {
         if workspace_link.is_some() {
             catalog::link_entry_fits(range, entry, Some(config))
+        } else if let Some(pin) = retained {
+            catalog::entry_version_with_pin(range, entry, pin, Some(config)).is_some()
         } else {
             catalog_fits(range, entry, config)
         }
@@ -306,7 +308,14 @@ fn update_catalog(
         None => tarball || retained.is_none(),
     };
     if needs_entry {
-        let proposed = metadata["catalogs"][catalog].get(name);
+        let proposed = metadata["catalogs"][catalog].get(name).filter(|_| {
+            // Metadata selection uses the configured runner's default request.
+            // When a retained pin establishes a different alias interpretation,
+            // rebuild from that pin rather than borrowing another package's version.
+            retained.is_none_or(|pin| {
+                pin::pinned_specifier(range, pin, Some(config)) == config.registry_specifier(range)
+            })
+        });
         let entry = if let Some(entry) = proposed.filter(|e| entry_fits(e)) {
             entry.clone()
         } else if let Some(pin) = retained.filter(|_| !tarball) {

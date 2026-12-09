@@ -24,10 +24,18 @@ use crate::{
 /// workspace overrides apply.
 #[derive(Default)]
 struct PublishedDeclarations {
-    /// Group and selector by alias, in manifest order.
-    ordinary: IndexMap<String, (&'static str, String)>,
+    /// Ordinary declarations by alias, in manifest order.
+    ordinary: IndexMap<String, OrdinaryDeclaration>,
     /// Range and optionality by peer name.
     peers: BTreeMap<String, (String, bool)>,
+}
+
+struct OrdinaryDeclaration {
+    group: &'static str,
+    specifier: String,
+    /// The effective edge was synthesized from a non-range peer override,
+    /// not from an authored ordinary dependency.
+    promoted_peer: bool,
 }
 
 impl PublishedDeclarations {
@@ -157,9 +165,14 @@ fn published_declarations(
             } else {
                 group
             };
-            declarations
-                .ordinary
-                .insert(name.clone(), (group, spec.into_owned()));
+            declarations.ordinary.insert(
+                name.clone(),
+                OrdinaryDeclaration {
+                    group,
+                    specifier: spec.into_owned(),
+                    promoted_peer: promoted,
+                },
+            );
         }
     }
     // Optional metadata alone can declare a peer without a selector.
@@ -314,10 +327,10 @@ pub(super) enum ExposedDependency {
 
 impl PublishedDeclarations {
     fn role(&self, name: &str) -> Option<ExposedDependency> {
-        if let Some((group, specifier)) = self.ordinary.get(name) {
+        if let Some(declaration) = self.ordinary.get(name) {
             Some(ExposedDependency::Ordinary {
-                group,
-                specifier: specifier.clone(),
+                group: declaration.group,
+                specifier: declaration.specifier.clone(),
                 peer_metadata: self.peers.get(name).cloned(),
             })
         } else {
@@ -418,14 +431,13 @@ impl PublishedRoleTransitions {
         }
         let before = self.before.role(name);
         let after = self.after.role(name);
-        // A recorded ordinary edge can be supplied by a promoted peer, even
-        // when an authored optional declaration of the same name was removed.
-        // Use the projected role for that edge, rather than reinterpreting
-        // it as an authored dependency. An unchanged omitted edge, however,
-        // is not evidence that a release should be reconstructed.
-        let ordinary_peer_role = self.peers.contains(name)
-            && matches!(&after, Some(ExposedDependency::Ordinary { group, .. })
-                if recorded_group == Some(*group));
+        // Only a recorded promoted edge needs role recovery when its role
+        // is otherwise unchanged: ordinary repair cannot find its authored
+        // declaration. An authored ordinary optional must retain its locked
+        // compatible pin, even when the manifest also declared a peer.
+        let ordinary_peer_role = self.after.ordinary.get(name).is_some_and(|declaration| {
+            declaration.promoted_peer && recorded_group == Some(declaration.group)
+        });
         let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
         (before != after || ordinary_peer_role || external_peer_role).then_some(after)
     }
@@ -774,7 +786,7 @@ pub(super) fn records(
             for (name, spec) in declarations
                 .ordinary
                 .iter()
-                .map(|(n, (_, s))| (n, s))
+                .map(|(n, declaration)| (n, &declaration.specifier))
                 .chain(declarations.external_peers().map(|(n, (s, _))| (n, s)))
             {
                 if let Some(request) = lookup(name, spec, config) {
@@ -826,7 +838,7 @@ pub(super) fn records(
         for (name, field, spec, peer) in declarations
             .ordinary
             .iter()
-            .map(|(name, (group, spec))| (name, *group, spec, None))
+            .map(|(name, declaration)| (name, declaration.group, &declaration.specifier, None))
             .chain(
                 declarations
                     .external_peers()
@@ -1005,6 +1017,17 @@ mod declaration_contracts {
         assert!(early.transition("optional", None).is_none());
         assert!(early.transition("ordinary", Some("dependencies")).is_none());
 
+        // Before 12.17, a peer promotion can supply the optional group.
+        // Its provenance, rather than the group name, makes recovery necessary.
+        let promoted_optional = transition("12.15.0", "12.16.0");
+        assert!(promoted_optional.before.role("both") == promoted_optional.after.role("both"));
+        assert!(
+            matches!(promoted_optional.transition("both", Some("optionalDependencies")),
+            Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+                if specifier=="npm:replacement@0.5.0")
+        );
+        assert!(promoted_optional.transition("both", None).is_none());
+
         let late = transition("11.28.12", "12.21.0");
         assert!(matches!(late.transition("peer-only", Some("dependencies")),
             Some(Some(ExposedDependency::Peer(range,false))) if range=="^0.5"));
@@ -1014,9 +1037,8 @@ mod declaration_contracts {
         assert!(late.transition("both", None).is_none());
         assert!(late.transition("both", Some("dependencies")).is_none());
         assert!(
-            matches!(late.transition("both", Some("optionalDependencies")),
-            Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
-                if specifier=="1.2.0")
+            late.transition("both", Some("optionalDependencies"))
+                .is_none()
         );
         assert!(late.transition("optional", None).is_none());
     }

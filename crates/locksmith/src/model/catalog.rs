@@ -8,7 +8,21 @@ pub(crate) fn version_fits(
     configuration: Option<&WorkspaceConfig>,
 ) -> bool {
     let normalized = configuration.map_or(specifier, |config| config.registry_specifier(specifier));
-    let range = pin::alias(normalized).map_or(normalized, |(_, range)| range);
+    effective_version_fits(
+        normalized,
+        version,
+        recorded == Some(specifier),
+        configuration,
+    )
+}
+
+fn effective_version_fits(
+    effective: &str,
+    version: &str,
+    recorded_matches: bool,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
+    let range = pin::alias(effective).map_or(effective, |(_, range)| range);
     let runner = configuration.map_or_else(
         || crate::RunnerSemantics::for_version(None),
         WorkspaceConfig::runner_semantics,
@@ -16,7 +30,7 @@ pub(crate) fn version_fits(
     match crate::DependencyRange::parse(range, runner) {
         Some(wanted) => crate::DependencyVersion::parse(version, runner)
             .is_some_and(|pin| range == "*" || wanted.matches(&pin)),
-        None => recorded == Some(specifier),
+        None => recorded_matches,
     }
 }
 
@@ -25,9 +39,32 @@ pub(crate) fn entry_version<'a>(
     entry: &'a Value,
     configuration: Option<&WorkspaceConfig>,
 ) -> Option<&'a str> {
+    let effective = configuration.map_or(specifier, |config| config.registry_specifier(specifier));
+    entry_version_for_effective(specifier, effective, entry, configuration)
+}
+
+/// Check a catalog header in the interpretation established by its importer pin.
+/// In particular, a qualified numeric alias can establish the older npm: alias
+/// meaning when the runner is unknown; it must not be normalized again as shorthand.
+pub(crate) fn entry_version_with_pin<'a>(
+    specifier: &str,
+    entry: &'a Value,
+    reference: &str,
+    configuration: Option<&WorkspaceConfig>,
+) -> Option<&'a str> {
+    let effective = pin::pinned_specifier(specifier, reference, configuration);
+    entry_version_for_effective(specifier, effective, entry, configuration)
+}
+
+fn entry_version_for_effective<'a>(
+    specifier: &str,
+    effective: &str,
+    entry: &'a Value,
+    configuration: Option<&WorkspaceConfig>,
+) -> Option<&'a str> {
     let version = entry["version"].as_str()?;
     (entry["specifier"] == specifier
-        && version_fits(specifier, version, Some(specifier), configuration))
+        && effective_version_fits(effective, version, effective == specifier, configuration))
     .then_some(version)
 }
 
@@ -51,12 +88,10 @@ pub(crate) fn consumer_fits(
 ) -> bool {
     let effective = pin::pinned_specifier(spec, reference, configuration);
     if let Some(entry) = entry {
-        let Some(version) = entry_version(spec, entry, configuration) else {
+        let Some(version) = entry_version_for_effective(spec, effective, entry, configuration)
+        else {
             return false;
         };
-        if effective != spec && !version_fits(effective, version, None, configuration) {
-            return false;
-        }
         if pin_matches(document, name, Some(effective), version, reference) {
             return true;
         }

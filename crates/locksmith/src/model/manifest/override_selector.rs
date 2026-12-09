@@ -454,8 +454,25 @@ fn parse_atom(atom: &str) -> Option<ComparatorSet> {
 /// npm hyphen endpoints allow a numeric or wildcard component after an
 /// earlier wildcard. The subsequent components and a valid prerelease
 /// suffix do not constrain the interval, but their syntax must be checked.
-fn hyphen_endpoint(endpoint: &str) -> Option<Cow<'_, str>> {
-    let endpoint = endpoint.strip_prefix('v').unwrap_or(endpoint);
+fn hyphen_endpoint(endpoint: &str, upper: bool) -> Option<Cow<'_, str>> {
+    // npm's hyphen replacement synthesizes a bound for a partial
+    // endpoint or a prerelease upper endpoint from the captured core.
+    // Only these cases may discard arbitrary v/= prefix characters.
+    let captures = endpoint.trim_start_matches(['v', '=', ' ']);
+    let core = captures.split('-').next().unwrap_or(captures);
+    let synthesized = core.split('.').count() < 3
+        || core.split('.').any(|part| matches!(part, "*" | "x" | "X"))
+        || (upper && captures.contains('-'));
+    let endpoint = if synthesized {
+        captures
+    } else {
+        let endpoint = if upper {
+            endpoint.strip_prefix(' ').unwrap_or(endpoint)
+        } else {
+            endpoint
+        };
+        endpoint.strip_prefix('v').unwrap_or(endpoint)
+    };
     if endpoint.is_empty()
         || endpoint.contains(' ')
         || endpoint.starts_with(['<', '>', '^', '~', '=', 'v'])
@@ -522,30 +539,13 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     // A hyphen range occupies the entire arm in npm grammar. Its endpoints
     // can have partial versions and its combined length can exceed 256.
     if let Some((lower, upper)) = stripped.split_once(" - ") {
-        // The npm hyphen separator consumes exactly one normalized space
-        // on each side. Leading whitespace belongs to the lower endpoint.
-        // A partial or prerelease upper endpoint is synthesized from its
-        // captures, so extra leading space left by stripped build metadata
-        // disappears. A full stable endpoint keeps its raw text and permits
-        // just one extra leading space in the resulting <= comparator.
+        // The npm hyphen separator consumes one normalized space on
+        // either side. The endpoint replacement determines whether
+        // additional leading prefix whitespace can be discarded.
         let lower = lower.trim_start_matches(' ');
         let upper = upper.strip_suffix(' ').unwrap_or(upper);
-        let trimmed = upper.trim_start_matches(' ');
-        let core = trimmed.split('-').next().unwrap_or(trimmed);
-        let synthesized = trimmed.contains('-')
-            || core.split('.').count() < 3
-            || core
-                .split('.')
-                .any(|part| matches!(part.trim_start_matches('v'), "*" | "x" | "X"));
-        let upper = if synthesized {
-            trimmed
-        } else {
-            upper.strip_prefix(' ').unwrap_or(upper)
-        };
-        for (op, endpoint) in [(">=", lower), ("<=", upper)] {
-            // npm permits exactly one optional lowercase v prefix. The
-            // endpoint itself is not a comparator (in particular, not "=v").
-            let endpoint = hyphen_endpoint(endpoint)?;
+        for (op, endpoint, is_upper) in [(">=", lower, false), ("<=", upper, true)] {
+            let endpoint = hyphen_endpoint(endpoint, is_upper)?;
             atoms.push(format!("{op}{endpoint}"));
         }
     } else {
@@ -698,14 +698,14 @@ impl<'a> IntersectionIndex<'a> {
 /// Exact prereleases require matching prerelease cores in every bound.
 /// Keep them and the compatible bound alternatives separately, so a
 /// geometric overlap alone does not enumerate ineligible alternatives.
-struct RangeIntersectionIndex<'a> {
+struct PrereleaseIntersectionIndex<'a> {
     ordinary: IntersectionIndex<'a>,
     prerelease_exact: BTreeMap<VersionCore, IntersectionIndex<'a>>,
     prerelease_bounds: BTreeMap<VersionCore, IntersectionIndex<'a>>,
 }
 
-impl<'a> RangeIntersectionIndex<'a> {
-    fn new(sets: &'a [IntersectionSet]) -> Self {
+impl<'a> PrereleaseIntersectionIndex<'a> {
+    fn new(sets: impl IntoIterator<Item = &'a IntersectionSet>) -> Self {
         let mut ordinary = Vec::new();
         let mut exact = BTreeMap::<_, Vec<_>>::new();
         let mut bounds = BTreeMap::<_, Vec<_>>::new();
@@ -760,6 +760,52 @@ impl<'a> RangeIntersectionIndex<'a> {
                     .prerelease_exact
                     .values()
                     .any(|index| index.any_candidate(declaration, &mut predicate)))
+    }
+}
+
+/// npm treats a strict upper bound on the zero version as incompatible
+/// with another nonexact bound. Partition by bound eligibility before
+/// geometric and prerelease filtering.
+struct RangeIntersectionIndex<'a> {
+    without_bounds: PrereleaseIntersectionIndex<'a>,
+    ordinary_bounds: PrereleaseIntersectionIndex<'a>,
+    strict_zero: PrereleaseIntersectionIndex<'a>,
+}
+
+impl<'a> RangeIntersectionIndex<'a> {
+    fn new(sets: &'a [IntersectionSet]) -> Self {
+        let mut without_bounds = Vec::new();
+        let mut ordinary_bounds = Vec::new();
+        let mut strict_zero = Vec::new();
+        for set in sets {
+            if set.bounds_count == 0 {
+                without_bounds.push(set);
+            } else if set.strict_zero_upper {
+                strict_zero.push(set);
+            } else {
+                ordinary_bounds.push(set);
+            }
+        }
+        Self {
+            without_bounds: PrereleaseIntersectionIndex::new(without_bounds),
+            ordinary_bounds: PrereleaseIntersectionIndex::new(ordinary_bounds),
+            strict_zero: PrereleaseIntersectionIndex::new(strict_zero),
+        }
+    }
+
+    fn any_candidate(
+        &self,
+        declaration: &IntersectionSet,
+        mut predicate: impl FnMut(&IntersectionSet) -> bool,
+    ) -> bool {
+        self.without_bounds
+            .any_candidate(declaration, &mut predicate)
+            || (!declaration.strict_zero_upper
+                && self
+                    .ordinary_bounds
+                    .any_candidate(declaration, &mut predicate))
+            || (declaration.bounds_count == 0
+                && self.strict_zero.any_candidate(declaration, &mut predicate))
     }
 }
 
@@ -950,6 +996,71 @@ mod tests {
         ] {
             assert!(NpmRange::parse(invalid).is_none(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn hyphen_partial_prefixes_follow_npm_synthesized_bounds() {
+        // Independent npm semver 7.8.5 oracle: synthesized endpoints
+        // discard their captured prefix, full stable endpoints do not.
+        for (text, included, excluded) in [
+            ("1.0.0 - =2", "2.9.0", "3.0.0"),
+            ("1.0.0 - =2.0", "2.0.9", "2.1.0"),
+            ("1.0.0 - =2.x", "2.9.0", "3.0.0"),
+            ("1.0.0 - ==2", "2.9.0", "3.0.0"),
+            ("1.0.0 - vv2", "2.9.0", "3.0.0"),
+            ("1.0.0 - v = 2", "2.9.0", "3.0.0"),
+            ("1.0.0 - =2.0.0-alpha", "1.9.0", "2.0.0"),
+            ("=1 - 2", "1.5.0", "0.9.0"),
+        ] {
+            let range = NpmRange::parse(text).unwrap();
+            assert!(
+                range.satisfies(&js_semver::Version::parse(included).unwrap()),
+                "{text}"
+            );
+            assert!(
+                !range.satisfies(&js_semver::Version::parse(excluded).unwrap()),
+                "{text}"
+            );
+        }
+        for invalid in [
+            "1.0.0 - =2.0.0",
+            "1.0.0 - vv2.0.0",
+            "1.0.0 - v 2.0.0",
+            "=1.0.0 - 2",
+            "=1.0.0-alpha - 2",
+        ] {
+            assert!(NpmRange::parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn strict_zero_candidate_eligibility_preserves_exact_and_any_alternatives() {
+        let selector = NpmRange::parse("<0.0.0-z || 0.0.0-alpha || >=0.0.0-alpha").unwrap();
+        let index = RangeIntersectionIndex::new(selector.sets());
+        // node-semver 7.8.5's pairwise intersection regards strict-zero
+        // and other bound comparators as incompatible. Exact prereleases
+        // of the same core and directional ANY remain eligible.
+        for (text, expected_count) in [
+            ("<0.0.0-beta", 1),
+            (">=0.0.0-alpha", 2),
+            ("0.0.0-alpha", 3),
+            ("*", 3),
+        ] {
+            let query = NpmRange::parse(text).unwrap();
+            let declaration = &query.sets()[0];
+            let mut count = 0;
+            index.any_candidate(declaration, |candidate| {
+                assert!(declaration.intersects(candidate), "{text}");
+                count += 1;
+                false
+            });
+            assert_eq!(count, expected_count, "{text}");
+            assert!(npm_intersects(&selector, &query));
+        }
+        let incompatible = NpmRange::parse("<0.0.0-beta || <0.0.0-gamma").unwrap();
+        let bounded = NpmRange::parse(">=0.0.0-alpha || >=1.0.0 <2.0.0").unwrap();
+        assert!(!npm_intersects(&incompatible, &bounded));
+        assert!(!npm_intersects(&bounded, &incompatible));
     }
 
     #[test]

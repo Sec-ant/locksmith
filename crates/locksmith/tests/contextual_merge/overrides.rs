@@ -2011,3 +2011,67 @@ fn unchanged_promoted_alias_survives_removal_policy_boundary() {
         }
     }
 }
+
+#[test]
+fn unchanged_authored_optional_retains_its_compatible_pin_despite_competing_candidates() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let key = "consumer@1.0.0";
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    // The first case is the ordinary late-native migration. The second
+    // changes optional precedence while neither authored range matches the
+    // peer override, forcing role proof for the unchanged optional edge.
+    for (selector, runners) in [
+        ("consumer>leaf@^0.5", ["11.28.12", "12.21.0"]),
+        ("consumer>leaf@^2", ["11.28.12", "12.15.0"]),
+    ] {
+        let rules = json!({selector:"npm:replacement@0.5.0"});
+        let settings = json!({"overrides":rules,"autoInstallPeers":false});
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{
+                "consumer":"1.0.0","older":"npm:leaf@1.0.0"
+            }}),
+        )]);
+        // Both versions satisfy the parent's authored range. The older release
+        // precedes the installed 1.2.0 in the source candidate index, so a
+        // gratuitous reconstruction changes the lockfile.
+        let document = json!({"lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},"overrides":rules,
+        "importers":{".":{"dependencies":{
+            "consumer":{"specifier":"1.0.0","version":"1.0.0"},
+            "older":{"specifier":"npm:leaf@1.0.0","version":"leaf@1.0.0"}
+        }}},
+        "packages":{key:{"resolution":{"integrity":integrity}},
+            "leaf@1.0.0":{"resolution":{"integrity":integrity}},
+            "leaf@1.2.0":{"resolution":{"integrity":integrity}}},
+        "snapshots":{"leaf@1.0.0":{},key:{"optionalDependencies":{"leaf":"1.2.0"}},"leaf@1.2.0":{}}});
+        let lock = Lockfile::parse(&document.to_string()).unwrap();
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.0.0".into()},json!({
+        "name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"peerDependencies":{"leaf":"^0.5"},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}
+    }),"https://example.org/",false).unwrap();
+        let [npm, native] = runners.map(|runner| {
+            WorkspaceConfig::from_pnpm_version(&settings, &runner.parse().unwrap()).unwrap()
+        });
+        for (from, to) in [(&npm, &native), (&native, &npm)] {
+            let output = merge(
+                &lock,
+                &lock,
+                &lock,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [from; 3],
+                    configuration: to,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&registry),
+                }),
+            )
+            .unwrap();
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(output.project().unwrap()[field], document[field], "{field}");
+            }
+        }
+    }
+}

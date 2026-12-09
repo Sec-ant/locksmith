@@ -5,8 +5,6 @@ on:
     paths:
       - 'crates/locksmith/src/model/pin.rs'
       - 'crates/locksmith/src/model/pin/**'
-      - 'crates/locksmith/src/model/schema.rs'
-      - 'crates/locksmith/src/model/schema/**'
       - 'crates/locksmith/src/yaml/fast.rs'
       - 'crates/locksmith/src/yaml/fast/tokens.rs'
       - 'crates/locksmith/src/yaml/format/implicit.rs'
@@ -24,12 +22,10 @@ jobs:
       matrix:
         harness:
           - "peer_suffix::"
-          - "workspace::"
           - "overrides::"
           - yaml::block_key
           - yaml::quoted_scalars
           - yaml::flow_values
-          - yaml::implicit_
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
