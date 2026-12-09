@@ -1,7 +1,7 @@
 //! Small registry graphs consumed by both property tests and the structured fuzzer.
 mod peer_workflow;
 pub mod peers;
-mod records;
+use super::records;
 
 pub use peer_workflow::check_peer_edit;
 pub use peers::PeerEdit;

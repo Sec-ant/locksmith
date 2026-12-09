@@ -1,3 +1,5 @@
+#[path = "../support/graph/records.rs"]
+mod records;
 #[path = "../support/graph/recovery.rs"]
 mod recovery;
 

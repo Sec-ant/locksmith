@@ -1,10 +1,9 @@
 //! A selected package has one ordinary child. Two parents can supply the
 //! missing snapshot only when their evidence for that package agrees.
+use super::records;
 use locksmith::{Lockfile, LockfileError, RepairContext, RepairInput, WorkspaceConfig, repair};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-#[path = "records.rs"]
-mod records;
 
 pub fn check_repair(pins: [u8; 3], group: u8, reverse: bool) {
     let [left, right, current] = pins.map(|v| format!("1.{v}.0"));

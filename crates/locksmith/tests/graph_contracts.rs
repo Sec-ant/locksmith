@@ -1,5 +1,7 @@
 #[path = "support/graph/mod.rs"]
 mod graph;
+#[path = "support/graph/records.rs"]
+mod records;
 
 use graph::scopes::{Scope, ScopedGraph};
 use graph::{GraphCase, PeerEdit, check_graph, check_peer_edit};

@@ -2,6 +2,8 @@
 
 #[path = "../../crates/locksmith/tests/support/graph/mod.rs"]
 mod graph;
+#[path = "../../crates/locksmith/tests/support/graph/records.rs"]
+mod records;
 #[path = "../../crates/locksmith/tests/support/graph/recovery.rs"]
 mod recovery;
 
