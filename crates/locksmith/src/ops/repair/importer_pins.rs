@@ -309,9 +309,9 @@ fn update_catalog(
     };
     if needs_entry {
         let proposed = metadata["catalogs"][catalog].get(name).filter(|_| {
-            // Metadata selection uses the configured runner's default request.
-            // When a retained pin establishes a different alias interpretation,
-            // rebuild from that pin rather than borrowing another package's version.
+            // An inferred numeric alias has stronger importer provenance than
+            // a catalog header proposed from other inputs. Rebuild a stale header
+            // from the retained release instead of adopting a different version.
             retained.is_none_or(|pin| {
                 pin::pinned_specifier(range, pin, Some(config)) == config.registry_specifier(range)
             })

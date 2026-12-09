@@ -755,6 +755,51 @@ fn check_overrides(
     }
 }
 
+// A shared catalog header cannot describe two different registry identities
+// in the same installation. With a known runner the per-consumer check
+// already enforces its interpretation; infer a single one for unknown runners.
+fn check_shared_catalog_evidence(
+    document: &Value,
+    kind: DocumentKind,
+    config: Option<&crate::WorkspaceConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if config.is_some_and(|cfg| cfg.pnpm_version.is_some())
+        || (document.get("catalogs").is_none() && config.is_none_or(|cfg| cfg.catalogs.is_empty()))
+    {
+        return;
+    }
+    let default = crate::WorkspaceConfig::default();
+    let interpreted = config.unwrap_or(&default);
+    for ((catalog, name), consumers) in catalog::consumers(document) {
+        let specifier = if let Some(config) = config {
+            config
+                .catalogs
+                .get(catalog)
+                .and_then(|entries| entries.get(name))
+                .map(String::as_str)
+        } else {
+            document["catalogs"][catalog][name]["specifier"].as_str()
+        };
+        if let Some(specifier) = specifier
+            && catalog::CatalogSpecifier::from_pins(
+                specifier,
+                consumers
+                    .iter()
+                    .filter_map(|(_, _, dep)| dep["version"].as_str()),
+                interpreted,
+            )
+            .is_none()
+        {
+            issues.push(issue(
+                kind,
+                &["catalogs", catalog, name],
+                "inconsistent catalog alias interpretations",
+            ));
+        }
+    }
+}
+
 pub(super) fn check_importer_rules(
     document: &Value,
     kind: DocumentKind,
@@ -767,6 +812,7 @@ pub(super) fn check_importer_rules(
     ) {
         issues.push(issue(kind, &["settings"], error.to_string()));
     }
+    check_shared_catalog_evidence(document, kind, config, issues);
     let overrides = schema::unconditional_overrides(document);
     let links = LinkedProjects::new(document.get("importers"));
     for (key, importer) in section(document, "importers").into_iter().flatten() {

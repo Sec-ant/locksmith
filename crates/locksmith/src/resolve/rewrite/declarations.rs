@@ -6,7 +6,7 @@ use crate::{
     peer,
     resolve::{
         GraphSources, PeerRequirements,
-        published::{self, ExposedDependency},
+        published::{self, ExposedDependency, KnownDependencyRole},
     },
 };
 use serde_json::json;
@@ -197,10 +197,10 @@ pub(super) fn restore_exposed_peers(
             published::exposed_peer(sources, package, key, name)?
         };
         match peer {
-            Some(ExposedDependency::Peer(range, optional)) => {
+            KnownDependencyRole::Present(ExposedDependency::Peer(range, optional)) => {
                 expose_peer(package, changes, name, range, optional);
             }
-            Some(ExposedDependency::Ordinary {
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
                 group,
                 specifier,
                 peer_metadata,
@@ -220,21 +220,21 @@ pub(super) fn restore_exposed_peers(
                     changes.added_peers.insert(name.to_owned(), required);
                 }
             }
-            None => {}
+            KnownDependencyRole::Absent => {}
         }
     }
     Ok(())
 }
 
 /// A native witness may retain metadata for a locally supplied peer.
-/// The outer Option is evidence availability; the inner None witnesses
-/// that neither an external peer nor an ordinary dependency remains.
+/// None means the installation cannot attest the role; Absent explicitly
+/// attests that neither an external peer nor an ordinary dependency remains.
 fn witnessed_exposed_declaration(
     package: &Value,
     body: &Value,
     key: &str,
     name: &str,
-) -> Option<Option<ExposedDependency>> {
+) -> Option<KnownDependencyRole> {
     let peer_metadata = package["peerDependencies"][name].as_str().map(|range| {
         (
             range.to_owned(),
@@ -254,21 +254,30 @@ fn witnessed_exposed_declaration(
             true
         };
         if external {
-            return Some(Some(ExposedDependency::Peer(range.clone(), *optional)));
+            return Some(KnownDependencyRole::Present(ExposedDependency::Peer(
+                range.clone(),
+                *optional,
+            )));
         }
     }
-    Some(ordinary.map(|(group, reference)| {
-        let reference = pin::package_key(reference);
-        ExposedDependency::Ordinary {
-            group,
-            specifier: if reference.starts_with("link:") || reference.rsplit_once('@').is_none() {
-                reference.to_owned()
-            } else {
-                format!("npm:{reference}")
-            },
-            peer_metadata,
-        }
-    }))
+    Some(
+        ordinary
+            .map(|(group, reference)| {
+                let reference = pin::package_key(reference);
+                ExposedDependency::Ordinary {
+                    group,
+                    specifier: if reference.starts_with("link:")
+                        || reference.rsplit_once('@').is_none()
+                    {
+                        reference.to_owned()
+                    } else {
+                        format!("npm:{reference}")
+                    },
+                    peer_metadata,
+                }
+            })
+            .into(),
+    )
 }
 
 fn insert_reconstructed_edge(
@@ -375,7 +384,7 @@ fn final_dependency_role(
     name: &str,
     parent: &str,
     version: &str,
-) -> Option<Option<ExposedDependency>> {
+) -> Option<KnownDependencyRole> {
     let package_key = pin::package_key(key);
     sources.order.iter().find_map(|&side| {
         // Publication records are provisional: a plain instance may already
@@ -536,7 +545,11 @@ pub(super) fn extend_dependencies(
                         .iter()
                         .any(|rule| {
                             rule.value.as_str().is_some_and(|value| {
-                                value != "-" && !crate::model::manifest::valid_peer_range(value)
+                                value != "-"
+                                    && !crate::model::manifest::valid_peer_range(
+                                        value,
+                                        source.rules.configuration(),
+                                    )
                             })
                         }))
         })
@@ -580,15 +593,21 @@ pub(super) fn extend_dependencies(
             && source_ignores_optional(name)
             && graph::dependency(result, name).is_none()
             && package["peerDependencies"].get(name).is_none()
-            && source
-                .rules
-                .relevant(name, parent_name, parent_version)
-                .iter()
-                .chain(&after)
-                .all(|rule| {
-                    rule.value.as_str().is_some_and(|value| {
-                        value == "-" || crate::model::manifest::valid_peer_range(value)
-                    })
+            && [&source.rules, &sources.final_rules]
+                .into_iter()
+                .all(|rules| {
+                    rules
+                        .relevant(name, parent_name, parent_version)
+                        .iter()
+                        .all(|rule| {
+                            rule.value.as_str().is_some_and(|value| {
+                                value == "-"
+                                    || crate::model::manifest::valid_peer_range(
+                                        value,
+                                        rules.configuration(),
+                                    )
+                            })
+                        })
                 })
         {
             continue;
@@ -674,10 +693,14 @@ pub(super) fn extend_dependencies(
             reconciled_peers.insert(name.to_owned());
         }
         match role {
-            Some(ExposedDependency::Peer(range, optional)) => {
+            KnownDependencyRole::Present(ExposedDependency::Peer(range, optional)) => {
                 let source_role = witnessed_exposed_declaration(package, result, key, name);
-                let source_is_ordinary =
-                    matches!(source_role, Some(Some(ExposedDependency::Ordinary { .. })));
+                let source_is_ordinary = matches!(
+                    source_role,
+                    Some(KnownDependencyRole::Present(
+                        ExposedDependency::Ordinary { .. }
+                    ))
+                );
                 let metadata_changed = package["peerDependencies"][name].as_str() != Some(&range)
                     || (package["peerDependenciesMeta"][name]["optional"] == true) != optional;
                 if !had_peer || source_is_ordinary || metadata_changed {
@@ -696,7 +719,7 @@ pub(super) fn extend_dependencies(
                     }
                 }
             }
-            Some(ExposedDependency::Ordinary {
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
                 group,
                 specifier,
                 peer_metadata,
@@ -709,7 +732,7 @@ pub(super) fn extend_dependencies(
                     suppressed_peers.insert(name.to_owned());
                 }
             }
-            None => {
+            KnownDependencyRole::Absent => {
                 if had_peer {
                     suppressed_peers.insert(name.to_owned());
                 }
@@ -971,7 +994,7 @@ mod transition_contracts {
         ] {
             assert!(
                 matches!(witnessed_exposed_declaration(&package,&body,key,"leaf"),
-                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:Some((range,true)),..}))
+                Some(KnownDependencyRole::Present(ExposedDependency::Ordinary{specifier,peer_metadata:Some((range,true)),..}))
                 if specifier=="npm:replacement@0.5.0" && range=="^0.5")
             );
         }
@@ -981,7 +1004,7 @@ mod transition_contracts {
         ] {
             assert!(
                 matches!(witnessed_exposed_declaration(&package,&body,key,"leaf"),
-                Some(Some(ExposedDependency::Peer(range,true))) if range=="^0.5")
+                Some(KnownDependencyRole::Present(ExposedDependency::Peer(range,true))) if range=="^0.5")
             );
         }
         assert!(
@@ -997,12 +1020,12 @@ mod transition_contracts {
             let body = json!({"dependencies":{"leaf":reference}});
             assert!(
                 matches!(witnessed_exposed_declaration(&json!({}),&body,"consumer@1.0.0","leaf"),
-                Some(Some(ExposedDependency::Ordinary{specifier,peer_metadata:None,..})) if specifier==expected)
+                Some(KnownDependencyRole::Present(ExposedDependency::Ordinary{specifier,peer_metadata:None,..})) if specifier==expected)
             );
         }
         assert!(matches!(
             witnessed_exposed_declaration(&json!({}), &json!({}), "consumer@1.0.0", "leaf"),
-            Some(None)
+            Some(KnownDependencyRole::Absent)
         ));
     }
 

@@ -206,36 +206,66 @@ pub(crate) fn resolve(
         }
     }
     let catalogs = &config.catalogs;
+    let consumers = docs.map(catalog::consumers);
     let mut tarball_refs = [None, None, None];
     let mut versions = std::array::from_fn::<_, 3, _>(|_| None);
     for (catalog, entries) in catalogs {
         for (name, specifier) in entries {
             let specifier = specifier.as_str();
+            let pins = |side: usize| {
+                consumers[side]
+                    .get(&(catalog.as_str(), name.as_str()))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, _, dep)| dep["version"].as_str())
+            };
+            // Only records under the final declaration may disambiguate
+            // an unknown runner's registry shorthand.
+            let effective = catalog::CatalogSpecifier::from_pins(
+                specifier,
+                (0..3)
+                    .filter(|&side| {
+                        context.configurations[side]
+                            .catalogs
+                            .get(catalog)
+                            .and_then(|entries| entries.get(name))
+                            .is_some_and(|recorded| recorded == specifier)
+                    })
+                    .flat_map(pins),
+                config,
+            )
+            .ok_or_else(|| {
+                missing(
+                    &["catalogs", catalog, name],
+                    "inconsistent catalog alias interpretations",
+                )
+            })?;
             let entry = order
                 .iter()
                 .find_map(|side| {
                     let entry = docs[*side].get("catalogs")?.get(catalog)?.get(name)?;
                     let version = entry.get("version")?.as_str()?;
-                    let recorded = context.configurations[*side]
-                        .registry_specifier(entry["specifier"].as_str()?);
-                    let effective = config.registry_specifier(specifier);
-                    if pin::alias(recorded).map(|(n, _)| n) != pin::alias(effective).map(|(n, _)| n)
-                    {
+                    let recorded = catalog::CatalogSpecifier::from_pins(
+                        entry["specifier"].as_str()?,
+                        pins(*side),
+                        context.configurations[*side],
+                    )?;
+                    if recorded.target_range(name).0 != effective.target_range(name).0 {
                         return None;
                     }
-                    if catalog::is_tarball_url(effective) {
+                    if let Some(url) = effective.tarball_url() {
                         let doc = docs[*side];
                         let refs = tarball_refs[*side]
                             .get_or_insert_with(|| catalog::tarball_references(doc));
-                        if catalog::tarball_record_matches(doc, name, effective, effective, version)
+                        if catalog::tarball_record_matches(doc, name, url, url, version)
                             == Some(false)
                             || refs
                                 .get(&(catalog.as_str(), name.as_str()))
                                 .is_some_and(|refs| {
                                     refs.iter().any(|r| {
-                                        catalog::tarball_snapshot_key(name, effective, r).is_some()
+                                        catalog::tarball_snapshot_key(name, url, r).is_some()
                                             && catalog::tarball_record_matches(
-                                                doc, name, effective, r, version,
+                                                doc, name, url, r, version,
                                             ) == Some(false)
                                     })
                                 })
@@ -243,11 +273,12 @@ pub(crate) fn resolve(
                             return None;
                         }
                     }
-                    catalog::version_fits(effective, version, Some(recorded), Some(config))
+                    effective
+                        .version_fits(version, effective.same_effective(recorded))
                         .then(|| json!({"specifier":specifier,"version":version}))
                 })
                 .or_else(|| {
-                    let (actual, range) = config.registry_request(name, specifier);
+                    let (actual, range) = effective.target_range(name);
                     let runner = config.runner_semantics();
                     let range = crate::DependencyRange::parse(range, runner)?;
                     order.iter().find_map(|&side| {
@@ -276,8 +307,11 @@ pub(crate) fn resolve(
                     })
                 })
                 .or_else(|| {
-                    super::published::catalog_version(config, context.registry, name, specifier)
-                        .map(|version| json!({"specifier":specifier,"version":version}))
+                    super::published::catalog_version(
+                        context.registry,
+                        effective.target_range(name),
+                    )
+                    .map(|version| json!({"specifier":specifier,"version":version}))
                 });
             if let Some(entry) = entry {
                 if output.get("catalogs").is_none() {

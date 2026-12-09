@@ -1578,3 +1578,101 @@ fn unchanged_promoted_alias_preserves_native_npm_snapshot_across_removal_policy_
         },
     );
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn peer_override_range_classification_uses_runner_grammar() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        ConvergeOptions, MergeContext, MergeTarget, RepairContext, converge, merge, repair,
+    };
+    use std::collections::BTreeMap;
+    let runner = super::pnpm_version();
+    // pnpm 9 predates this peer-range classification in its override hook.
+    if !matches!(runner.major(), 10 | 11) {
+        return;
+    }
+    let version = "1.0.900719925474100";
+    let root = tempfile::tempdir().unwrap();
+    let consumer = json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^1"}});
+    let leaf = json!({"name":"leaf","version":version});
+    with_registry(vec![consumer, leaf], root.path(), |registry| {
+        let dir = root.path().join("workspace");
+        fs::create_dir(&dir).unwrap();
+        let rules = json!({"consumer>leaf":version});
+        let settings = json!({"packages":[],"autoInstallPeers":false,"overrides":rules});
+        let manifest = json!({"name":"fixture","private":true,"pnpm":{"overrides":rules},"dependencies":{"consumer":"1.0.0","leaf":version}});
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join(".npmrc"), "auto-install-peers=false\n").unwrap();
+        let lock = native_install(&dir, &root.path().join("store"), registry, false);
+        let doc = lock.project().unwrap();
+        assert_eq!(
+            doc["packages"]["consumer@1.0.0"]["peerDependencies"]["leaf"],
+            version
+        );
+        let key = format!("consumer@1.0.0(leaf@{version})");
+        assert_eq!(doc["snapshots"][key]["dependencies"]["leaf"], version);
+        let configuration = cfg(&settings);
+        let manifests = BTreeMap::from([(".".into(), manifest)]);
+        let patches = BTreeMap::new();
+        lock.validate_workspace(
+            &manifests,
+            &Default::default(),
+            &configuration,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+        let repaired = repair(
+            &lock.to_yaml(Default::default()).unwrap(),
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &configuration,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        let converged = converge(
+            &lock,
+            &lock,
+            &[],
+            ConvergeOptions {
+                configuration: Some(&configuration),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&configuration; 3],
+                configuration: &configuration,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        for result in [repaired, converged, merged] {
+            for section in ["importers", "packages", "snapshots"] {
+                assert_eq!(
+                    result.project().unwrap()[section],
+                    doc[section],
+                    "{section}"
+                );
+            }
+        }
+    });
+}

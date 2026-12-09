@@ -137,7 +137,8 @@ pub(crate) fn declarations<'a>(
                 continue;
             };
             if field == "peerDependencies" {
-                let nonrange = replacement.is_some() && !valid_peer_range(&effective);
+                let nonrange =
+                    replacement.is_some() && !valid_peer_range(&effective, overrides.config);
                 let promoted = nonrange && promotes_nonrange_peers(overrides.config);
                 if nonrange && !promoted {
                     effective = Cow::Borrowed(specifier);
@@ -190,10 +191,10 @@ pub(crate) fn unresolvable_optional_specifier(specifier: &str, config: &Workspac
         && js_semver::Version::parse(release).is_ok()
 }
 
-pub(crate) fn valid_peer_range(specifier: &str) -> bool {
+pub(crate) fn valid_peer_range(specifier: &str, config: &WorkspaceConfig) -> bool {
     specifier.contains("workspace:")
         || specifier.contains("catalog:")
-        || specifier.parse::<node_semver::Range>().is_ok()
+        || config.valid_range(specifier)
 }
 
 pub(crate) fn check(
@@ -636,14 +637,17 @@ impl<'a> Overrides<'a> {
                         && (value != "-"
                             || removes_metadata_only_peers(self.config)
                                 == removes_metadata_only_peers(other.config))
-                        && (value == "-"
-                            || valid_peer_range(value)
-                            || (promotes_over_optional(self.config)
-                                == promotes_over_optional(other.config)
-                                && records_fallback_peers(self.config)
-                                    == records_fallback_peers(other.config)
-                                && promotes_nonrange_peers(self.config)
-                                    == promotes_nonrange_peers(other.config)))
+                        && (value == "-" || {
+                            let range = valid_peer_range(value, self.config);
+                            range == valid_peer_range(value, other.config)
+                                && (range
+                                    || (promotes_over_optional(self.config)
+                                        == promotes_over_optional(other.config)
+                                        && records_fallback_peers(self.config)
+                                            == records_fallback_peers(other.config)
+                                        && promotes_nonrange_peers(self.config)
+                                            == promotes_nonrange_peers(other.config)))
+                        })
                 })
             })
     }

@@ -93,6 +93,18 @@ evidence for an omitted optional edge. For coupled peer rewrites, check the actu
 owners and the full closure of any newly selected provider. An accepted candidate must remain
 stable when the same constraints are applied again.
 
+For a shared dependency semantic, review every read and write of that decision across public
+operations. Encode the common interpretation once in the model, preferably as a value that
+carries its runner semantics and evidence, rather than passing the same string through repeated
+normalization. Extend `tests/semantic_contracts.rs` with a shared fixture and an independent
+expected identity, pin-retention and validation contract for all affected public operations
+(validate, repair, merge, converge). Test both runner boundaries and missing or conflicting
+evidence. An operation-specific regression is appropriate only for behavior unique to that
+operation. The existing workspace test suite runs these shared contracts on every PR.
+Before proposing a semantic change, audit sibling call sites and challenge its assumptions
+with a separate reverse review: which inputs should remain unchanged, which may be reconstructed,
+and which require new evidence? A coverage percentage alone cannot answer those questions.
+
 The fuzz workflow exercises YAML round trips and structured graphs for 15 seconds per target on pull requests and 15 minutes per target on weekly and manual runs. Install nightly and
 `cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300` or `just fuzz 300 graph_operations`. Minimize a saved failure with
 `cargo +nightly fuzz tmin --features fuzzing <target> <artifact>` and add the input to its seed corpus or a regression test.

@@ -93,7 +93,7 @@ fn published_declarations(
             };
             let promoted = group == "peerDependencies"
                 && replacement.is_some()
-                && !manifest::valid_peer_range(&spec);
+                && !manifest::valid_peer_range(&spec, config);
             // pnpm drops a same-name ordinary edge when ignoring an optional
             // dependency. The peer's original range then applies again.
             let restore_peer = promoted
@@ -325,6 +325,22 @@ pub(super) enum ExposedDependency {
     },
 }
 
+/// A role established by publication or installed evidence. Confirmed
+/// absence is distinct from the caller having no decision/evidence.
+pub(super) enum KnownDependencyRole {
+    Absent,
+    Present(ExposedDependency),
+}
+
+impl From<Option<ExposedDependency>> for KnownDependencyRole {
+    fn from(role: Option<ExposedDependency>) -> Self {
+        match role {
+            Some(role) => Self::Present(role),
+            None => Self::Absent,
+        }
+    }
+}
+
 impl PublishedDeclarations {
     fn role(&self, name: &str) -> Option<ExposedDependency> {
         if let Some(declaration) = self.ordinary.get(name) {
@@ -348,7 +364,7 @@ pub(super) fn exposed_peer(
     package: &Value,
     key: &str,
     name: &str,
-) -> Result<Option<ExposedDependency>, LockfileError> {
+) -> Result<KnownDependencyRole, LockfileError> {
     let key = pin::package_key(key);
     let raw = published_manifest(
         sources.registry,
@@ -358,7 +374,11 @@ pub(super) fn exposed_peer(
         &["packages", key, "peerDependencies", name],
         "original peer declaration is required after removing an ordinary optional dependency",
     )?;
-    Ok(published_declarations(&raw, key, &sources.final_rules, sources.configuration)?.role(name))
+    Ok(
+        published_declarations(&raw, key, &sources.final_rules, sources.configuration)?
+            .role(name)
+            .into(),
+    )
 }
 
 /// Compare publication roles under both rule/runner contexts once per
@@ -425,7 +445,7 @@ impl PublishedRoleTransitions {
         &self,
         name: &str,
         recorded_group: Option<&str>,
-    ) -> Option<Option<ExposedDependency>> {
+    ) -> Option<KnownDependencyRole> {
         if !self.optional.contains(name) && !self.peers.contains(name) {
             return None;
         }
@@ -439,7 +459,7 @@ impl PublishedRoleTransitions {
             declaration.promoted_peer && recorded_group == Some(declaration.group)
         });
         let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
-        (before != after || ordinary_peer_role || external_peer_role).then_some(after)
+        (before != after || ordinary_peer_role || external_peer_role).then(|| after.into())
     }
 }
 
@@ -525,12 +545,9 @@ fn dependency_declaration(
 }
 
 pub(super) fn catalog_version<'a>(
-    config: &WorkspaceConfig,
     registry: Option<&'a RegistryMetadata>,
-    name: &str,
-    specifier: &str,
+    (actual, range): (&str, &str),
 ) -> Option<&'a str> {
-    let (actual, range) = config.registry_request(name, specifier);
     registry?
         .selected_direct(actual, range)?
         .rsplit_once('@')
@@ -977,6 +994,50 @@ mod declaration_contracts {
     use super::*;
 
     #[test]
+    fn peer_override_range_classification_uses_the_runner_grammar() {
+        let legacy_only = "1.0.900719925474100";
+        let raw = json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^1"}});
+        let document = json!({"settings":{"autoInstallPeers":false},"overrides":{"consumer>leaf":legacy_only}});
+        for (runner, expected_peer, ordinary) in [
+            ("10.34.9", Some(legacy_only), false),
+            ("11.28.12", Some(legacy_only), false),
+            ("12.14.0", None, true),
+            ("12.21.0", Some("^1"), false),
+        ] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&document, &runner.parse().unwrap()).unwrap();
+            let rules = manifest::Overrides::new(&document, &config);
+            let declarations =
+                published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
+            assert_eq!(
+                declarations.ordinary.contains_key("leaf"),
+                ordinary,
+                "{runner}"
+            );
+            assert_eq!(
+                manifest::declarations(&raw, &rules, ".")
+                    .unwrap()
+                    .contains_key("leaf"),
+                ordinary,
+                "{runner} importer"
+            );
+            assert_eq!(
+                declarations.peers.get("leaf").map(|(s, _)| s.as_str()),
+                expected_peer,
+                "{runner}"
+            );
+        }
+        let legacy =
+            WorkspaceConfig::from_pnpm_version(&document, &"10.34.9".parse().unwrap()).unwrap();
+        let native =
+            WorkspaceConfig::from_pnpm_version(&document, &"12.14.0".parse().unwrap()).unwrap();
+        let legacy_rules = manifest::Overrides::new(&document, &legacy);
+        let native_rules = manifest::Overrides::new(&document, &native);
+        assert!(!legacy_rules.same_applicable_rules(&native_rules, "leaf", "consumer", "1.0.0"));
+        assert!(!native_rules.same_applicable_rules(&legacy_rules, "leaf", "consumer", "1.0.0"));
+    }
+
+    #[test]
     fn role_proof_preserves_unchanged_promoted_peers_without_creating_optional_edges() {
         let key = "consumer@1.0.0";
         let raw = json!({"name":"consumer","version":"1.0.0",
@@ -1006,12 +1067,12 @@ mod declaration_contracts {
         assert!(early.before.role("peer-only") == early.after.role("peer-only"));
         assert!(
             matches!(early.transition("peer-only", Some("dependencies")),
-            Some(Some(ExposedDependency::Ordinary {group:"dependencies",specifier,peer_metadata:Some((range,false))}))
+            Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"dependencies",specifier,peer_metadata:Some((range,false))}))
                 if specifier=="npm:replacement@0.5.0" && range=="^0.5")
         );
         assert!(
             matches!(early.transition("both", Some("optionalDependencies")),
-            Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+            Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
                 if specifier=="npm:replacement@0.5.0")
         );
         assert!(early.transition("optional", None).is_none());
@@ -1023,14 +1084,14 @@ mod declaration_contracts {
         assert!(promoted_optional.before.role("both") == promoted_optional.after.role("both"));
         assert!(
             matches!(promoted_optional.transition("both", Some("optionalDependencies")),
-            Some(Some(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+            Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
                 if specifier=="npm:replacement@0.5.0")
         );
         assert!(promoted_optional.transition("both", None).is_none());
 
         let late = transition("11.28.12", "12.21.0");
         assert!(matches!(late.transition("peer-only", Some("dependencies")),
-            Some(Some(ExposedDependency::Peer(range,false))) if range=="^0.5"));
+            Some(KnownDependencyRole::Present(ExposedDependency::Peer(range,false))) if range=="^0.5"));
         // An unchanged optional fallback is not an instruction to synthesize
         // a pin if an earlier installation omitted it for unrelated reasons.
         assert!(late.before.role("both") == late.after.role("both"));

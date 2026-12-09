@@ -77,6 +77,34 @@ Several top-level fields change which pins (locked versions) are valid:
 
 Package extensions and workspace settings live in the workspace configuration; the lockfile stores their effects or checksums.
 
+### Semantic types and evidence boundaries
+
+Keep raw YAML as the lossless serialization/editing form. At the model boundary, interpret
+a declaration with its runner policy and the applicable recorded evidence. Downstream
+operations should consume the typed result rather than normalize the original string again.
+
+- **Runner policy:** `RunnerSemantics` centralizes version boundaries independently of
+  explicit workspace settings; it borrows the actual selected version.
+- **Catalog identity:** `CatalogSpecifier` carries the authored spelling, effective
+  registry interpretation and runner together. Importer evidence settles ambiguous
+  shorthand only for unknown runners; conflicting evidence needs an explicit policy.
+  Validation, repair, merge and convergence share the interpretation.
+- **Publication role:** a recorded ordinary declaration carries its actual origin
+  (authored versus promoted peer). `KnownDependencyRole` distinguishes established
+  absence from present roles; absence of a decision still means evidence is unavailable,
+  not that an edge should be deleted.
+
+Prefer typed, borrowed projections if a raw record has several possible interpretations.
+The next important boundaries are package release versus snapshot-instance identity versus
+importer reference, and partial repair input versus a checked graph. These should have
+distinct types where they cross an operation boundary, while keeping unknown YAML fields
+and source-preserving edits intact. Repair must accept partial and inconsistent inputs;
+requiring a fully checked graph at its entry point would prevent its intended recovery.
+
+The compiler can enforce these distinctions once the types exist. Native pnpm comparisons
+remain the oracle for release-specific grammar and semantics; a shared cross-operation
+contract belongs in the ordinary test suite rather than separate copies for each operation.
+
 ### A minimal example
 
 ```yaml

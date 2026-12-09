@@ -91,19 +91,7 @@ pub(super) fn catalogs(
 ) -> Result<RootChoices, LockfileError> {
     let mut choices = RootChoices::new();
     let links = docs.map(|doc| graph::LinkedProjects::new(doc.get("importers")));
-    let mut consumers = BTreeMap::<_, Vec<_>>::new();
-    for (id, root) in graph::section(docs[1], "importers").into_iter().flatten() {
-        for group in schema::DEPENDENCY_GROUPS {
-            for (name, dep) in graph::section(root, group).into_iter().flatten() {
-                if let Some(catalog) = dep["specifier"].as_str().and_then(schema::catalog_name) {
-                    consumers
-                        .entry((catalog, name.as_str()))
-                        .or_default()
-                        .push((id, group, dep));
-                }
-            }
-        }
-    }
+    let consumers = docs.map(catalog::consumers);
     let [old, new] = configs.map(|c| &c.catalogs);
     let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     for catalog in names {
@@ -121,24 +109,37 @@ pub(super) fn catalogs(
                     "locked catalog entry does not match its workspace declaration",
                 )
             };
-            for (entry, spec, config) in
-                [(base, before, configs[0]), (installed, after, configs[1])]
+            let users = consumers.each_ref().map(|entries| {
+                entries
+                    .get(&(catalog.as_str(), name.as_str()))
+                    .map_or(&[][..], Vec::as_slice)
+            });
+            let mut effective = [None; 2];
+            for (side, (entry, spec)) in
+                [(base, before), (installed, after)].into_iter().enumerate()
             {
-                if let Some(v) = entry {
-                    let Some(spec) = spec else {
-                        return Err(error());
-                    };
-                    if !catalog::link_entry_fits(spec, v, Some(config)) {
+                if let Some(spec) = spec {
+                    let interpreted = catalog::CatalogSpecifier::from_pins(
+                        spec,
+                        users[side]
+                            .iter()
+                            .filter_map(|(_, _, dep)| dep["version"].as_str()),
+                        configs[side],
+                    )
+                    .ok_or_else(error)?;
+                    effective[side] = Some(interpreted);
+                    if let Some(v) = entry
+                        && !interpreted.link_entry_fits(v)
+                    {
                         return Err(error());
                     }
+                } else if entry.is_some() {
+                    return Err(error());
                 }
             }
             if let (Some(spec), Some(installed)) = (after, installed) {
                 let mut entry = installed.clone();
-                let users = consumers
-                    .get(&(catalog.as_str(), name.as_str()))
-                    .into_iter()
-                    .flatten();
+                let users = users[1].iter().copied();
                 for (id, group, dep) in users.clone() {
                     if !dep["version"].as_str().is_some_and(|pin| {
                         catalog_pin_fits(
@@ -159,7 +160,8 @@ pub(super) fn catalogs(
                 }
                 // pnpm may omit the catalog record for an existing exact
                 // release. A new consumer can use that same locked release.
-                let (target, range) = pin::alias(spec).unwrap_or((name, spec));
+                let final_spec = effective[1].expect("configured catalog");
+                let (target, range) = final_spec.target_range(name);
                 if before == after
                     && base.is_none()
                     && range.parse::<node_semver::Version>().is_ok()
@@ -172,10 +174,9 @@ pub(super) fn catalogs(
                 }
                 if let (Some(before), Some(pin)) =
                     (before, base.and_then(|v| v["version"].as_str()))
-                    && pin::alias(before).map(|a| a.0) == pin::alias(spec).map(|a| a.0)
-                    && catalog::version_fits(spec, pin, Some(before), Some(configs[1]))
+                    && effective[0].is_some_and(|prior| prior.target_range(name).0 == target)
+                    && final_spec.version_fits(pin, before == spec)
                 {
-                    let target = pin::alias(spec).map_or(name.as_str(), |(n, _)| n);
                     let key = format!("{target}@{pin}");
                     // A peer-free snapshot can serve a new importer directly. A
                     // contextual instance needs evidence from that consumer.
