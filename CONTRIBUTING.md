@@ -96,8 +96,8 @@ stable when the same constraints are applied again.
 For a shared dependency semantic, review every read and write of that decision across public
 operations. Encode the common interpretation once in the model, preferably as a value that
 carries its runner semantics and evidence, rather than passing the same string through repeated
-normalization. Extend `tests/semantic_contracts.rs` with a shared fixture and an independent
-expected identity, pin-retention and validation contract for all affected public operations
+normalization. Extend `crates/locksmith/tests/semantic_contracts.rs` with a shared fixture and an
+independent expected identity, pin-retention and validation contract for all affected public operations
 (validate, repair, merge, converge). Test both runner boundaries and missing or conflicting
 evidence. An operation-specific regression is appropriate only for behavior unique to that
 operation. The existing workspace test suite runs these shared contracts on every PR.

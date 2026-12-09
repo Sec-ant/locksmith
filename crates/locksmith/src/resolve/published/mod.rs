@@ -254,7 +254,7 @@ pub(crate) fn missing_locked(
     ))
 }
 
-fn need_publication(
+pub(crate) fn need_publication(
     path: &[&str],
     lookup: Option<RegistryRequest>,
     config: &WorkspaceConfig,
@@ -311,6 +311,50 @@ pub(crate) fn declaration(
     };
     let raw = published_manifest(registry, config, package, key, &path, reason)?;
     dependency_declaration(&raw, group, name, &path)
+}
+
+pub(crate) struct EffectiveOrdinaryDeclaration {
+    pub(crate) group: &'static str,
+    pub(crate) specifier: String,
+    pub(crate) overridden: bool,
+}
+
+/// Verify a publication and project its ordinary edge independently of the
+/// dependency group a candidate happened to record. A confirmed absent edge
+/// is distinct from missing publication evidence.
+pub(crate) fn effective_ordinary_declaration(
+    registry: Option<&RegistryMetadata>,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+    reason: &str,
+) -> Result<Option<EffectiveOrdinaryDeclaration>, LockfileError> {
+    let key = pin::package_key(key);
+    let path = ["snapshots", key, name];
+    let raw = published_manifest(registry, config, package, key, &path, reason)?;
+    let mut projected = published_declarations(&raw, key, rules, config)?;
+    let Some(decl) = projected.ordinary.shift_remove(name) else {
+        return Ok(None);
+    };
+    // A promoted peer has a selected override by construction. Ordinary
+    // declarations may instead be the immutable authored selector.
+    let overridden = decl.promoted_peer
+        || rules
+            .select(
+                &raw,
+                name,
+                raw[decl.group][name]
+                    .as_str()
+                    .expect("projected ordinary declaration originates in publication"),
+            )?
+            .is_some();
+    Ok(Some(EffectiveOrdinaryDeclaration {
+        group: decl.group,
+        specifier: decl.specifier,
+        overridden,
+    }))
 }
 
 /// Effective role of a declaration, as computed by the same publication
@@ -460,6 +504,23 @@ impl PublishedRoleTransitions {
         });
         let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
         (before != after || ordinary_peer_role || external_peer_role).then(|| after.into())
+    }
+
+    /// A promoted ordinary edge with the same authored group and selector
+    /// retains its prior pin preference, even if its fallback peer metadata
+    /// changes. The resolver still verifies that pin in the final policy.
+    pub(super) fn retains_promoted_pin(&self, name: &str, recorded_group: Option<&str>) -> bool {
+        self.before
+            .ordinary
+            .get(name)
+            .zip(self.after.ordinary.get(name))
+            .is_some_and(|(before, after)| {
+                before.promoted_peer
+                    && after.promoted_peer
+                    && before.group == after.group
+                    && before.specifier == after.specifier
+                    && recorded_group == Some(after.group)
+            })
     }
 }
 
@@ -705,7 +766,7 @@ fn required_releases<'r>(
                                     )
                                 })
                                 || spec.starts_with("catalog:")
-                                    && accepts_pin(name, spec, reference, metadata, Some(config))
+                                    && accepts_pin(name, spec, reference, metadata, config)
                         })
                 }),
             );
@@ -744,6 +805,7 @@ fn required_releases<'r>(
 pub(super) fn records(
     context: &MergeContext<'_>,
     metadata: &Value,
+    catalogs: &super::metadata::CatalogInterpretations<'_>,
     docs: [&Value; 3],
     order: [usize; 3],
     repair: Option<&Value>,
@@ -806,7 +868,7 @@ pub(super) fn records(
                 .map(|(n, declaration)| (n, &declaration.specifier))
                 .chain(declarations.external_peers().map(|(n, (s, _))| (n, s)))
             {
-                if let Some(request) = lookup(name, spec, config) {
+                if let Some(request) = catalogs.registry_request(name, spec, config) {
                     needed.insert(request.name().to_owned());
                 }
             }
@@ -837,7 +899,7 @@ pub(super) fn records(
     let locked = |name: &str, spec: &str, request: &RegistryRequest| -> Option<String> {
         index.get(request.name())?.iter().find_map(|key| {
             let value = reference(name, key);
-            (accepts_pin(name, spec, &value, metadata, Some(config))
+            (catalogs.accepts_pin_from(name, spec, &value, metadata, metadata, config)
                 && desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
                     == Ok(patch::hash_in_key(key)))
             .then_some(value)
@@ -876,7 +938,14 @@ pub(super) fn records(
                     // Another importer may supply this peer under a different
                     // selector. The workspace resolver applies its actual scope.
                     registry.peer_selections(req.name()).find(|key| {
-                        accepts_pin(name, spec, &reference(name, key), metadata, Some(config))
+                        catalogs.accepts_pin_from(
+                            name,
+                            spec,
+                            &reference(name, key),
+                            metadata,
+                            metadata,
+                            config,
+                        )
                     })
                 })?;
                 let hash =
@@ -886,7 +955,8 @@ pub(super) fn records(
                     hash.map_or_else(|| locator.clone(), |h| format!("{locator}(patch_hash={h})"));
                 Some(reference(name, &locator))
             };
-            let value = lookup(name, spec, config)
+            let value = catalogs
+                .registry_request(name, spec, config)
                 .and_then(|request| locked(name, spec, &request).or_else(|| published(&request)));
             if let Some(optional) = peer
                 && value.is_none()
@@ -901,10 +971,9 @@ pub(super) fn records(
                 continue;
             }
             let Some(value) = value else {
-                let error = need_version(
+                let error = need_publication(
                     &["snapshots", key, name],
-                    name,
-                    spec,
+                    catalogs.registry_request(name, spec, config),
                     config,
                     Some(registry),
                     format!("no locked resolution satisfies {spec}"),
@@ -994,6 +1063,44 @@ mod declaration_contracts {
     use super::*;
 
     #[test]
+    fn a_catalog_tag_header_can_witness_a_reachable_missing_release() {
+        let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"leaf":"latest"}})).unwrap();
+        let manifests =
+            BTreeMap::from([("app".into(), json!({"dependencies":{"leaf":"catalog:"}}))]);
+        let patches = BTreeMap::new();
+        let mut registry = RegistryMetadata::default();
+        registry.releases.insert(
+            "leaf@1.2.0".into(),
+            crate::model::registry::Publication {
+                manifest: json!({"name":"leaf","version":"1.2.0"}),
+                resolution: json!({"integrity":"sha512-test"}),
+            },
+        );
+        let context = MergeContext {
+            target: crate::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &patches,
+            registry: Some(&registry),
+        };
+        let doc = json!({"importers":{"app":{"dependencies":{
+            "leaf":{"specifier":"^1.0.0","version":"1.2.0"}
+        }}}});
+        let rules = manifest::Overrides::new(&doc, &config);
+        for (version, expected) in [("1.2.0", true), ("1.3.0", false)] {
+            let metadata =
+                json!({"catalogs":{"default":{"leaf":{"specifier":"latest","version":version}}}});
+            let required =
+                required_releases(&registry, Some(&doc), &context, &rules, &metadata).unwrap();
+            assert_eq!(
+                required.get(&"leaf@1.2.0".to_owned()).copied(),
+                expected.then_some(true)
+            );
+        }
+    }
+
+    #[test]
     fn peer_override_range_classification_uses_the_runner_grammar() {
         let legacy_only = "1.0.900719925474100";
         let raw = json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^1"}});
@@ -1065,6 +1172,15 @@ mod declaration_contracts {
         // publication never authored it as an ordinary dependency.
         let early = transition("11.28.12", "12.15.0");
         assert!(early.before.role("peer-only") == early.after.role("peer-only"));
+        assert!(early.retains_promoted_pin("peer-only", Some("dependencies")));
+        assert!(!early.retains_promoted_pin("peer-only", None));
+        assert!(!early.retains_promoted_pin("both", Some("optionalDependencies")));
+        assert!(!early.retains_promoted_pin("ordinary", Some("dependencies")));
+        // New fallback peer metadata does not redefine the ordinary edge.
+        assert!(
+            transition("11.28.6", "11.28.12")
+                .retains_promoted_pin("peer-only", Some("dependencies"))
+        );
         assert!(
             matches!(early.transition("peer-only", Some("dependencies")),
             Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"dependencies",specifier,peer_metadata:Some((range,false))}))
@@ -1082,6 +1198,7 @@ mod declaration_contracts {
         // Its provenance, rather than the group name, makes recovery necessary.
         let promoted_optional = transition("12.15.0", "12.16.0");
         assert!(promoted_optional.before.role("both") == promoted_optional.after.role("both"));
+        assert!(promoted_optional.retains_promoted_pin("both", Some("optionalDependencies")));
         assert!(
             matches!(promoted_optional.transition("both", Some("optionalDependencies")),
             Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
@@ -1090,6 +1207,7 @@ mod declaration_contracts {
         assert!(promoted_optional.transition("both", None).is_none());
 
         let late = transition("11.28.12", "12.21.0");
+        assert!(!late.retains_promoted_pin("peer-only", Some("dependencies")));
         assert!(matches!(late.transition("peer-only", Some("dependencies")),
             Some(KnownDependencyRole::Present(ExposedDependency::Peer(range,false))) if range=="^0.5"));
         // An unchanged optional fallback is not an instruction to synthesize

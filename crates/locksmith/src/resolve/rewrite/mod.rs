@@ -4,9 +4,7 @@ use super::{
     GraphSources, PeerChanges, PeerRequirements, RepairedSnapshot, peer_names,
     unresolvable_optional_release,
 };
-use crate::{
-    LockfileError, Value, model::catalog, model::error::missing, model::graph, model::pin, peer,
-};
+use crate::{LockfileError, Value, model::error::missing, model::graph, model::pin, peer};
 use declarations::{extend_dependencies, repair_peer_declarations};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -259,7 +257,7 @@ enum ReplacementMode<'a> {
 
 struct ReplacementCandidate<'a> {
     side: usize,
-    key: &'a str,
+    key: pin::SnapshotKey<&'a str>,
     hash: Option<&'a str>,
     bindings: BTreeMap<String, String>,
     affected: BTreeSet<String>,
@@ -274,7 +272,8 @@ impl ReplacementCandidate<'_> {
         changes: &mut DependencyChanges,
         peers: &mut peer::Merger<'_>,
     ) -> Option<String> {
-        let key = peers.recontextualize_source(self.side, self.key, &self.bindings, previous)?;
+        let key =
+            peers.recontextualize_source(self.side, self.key.as_str(), &self.bindings, previous)?;
         let patched = peers.repatch(self.side, &key, self.hash)?;
         if !self.affected.is_empty() {
             changes.changed_contexts.insert(name.into(), self.affected);
@@ -350,14 +349,14 @@ impl SnapshotRepair<'_, '_> {
             .flatten()
             .filter(|(source, candidate)| {
                 parent_version.parse::<node_semver::Version>().is_ok()
-                    && pin::package_key(candidate) == pin::package_key(key)
+                    && candidate.package().as_str() == pin::package_key(key)
                     && sources.inputs[*source]
                         .document
                         .get("packages")
-                        .and_then(|v| v.get(pin::package_key(candidate)))
+                        .and_then(|v| v.get(candidate.package().into_str()))
                         .and_then(|v| v.get("resolution"))
                         == package.get("resolution")
-                    && sources.authorized_patch(candidate, metadata)
+                    && sources.authorized_patch(candidate.as_str(), metadata)
                     && sources.inputs[*source].rules.same_applicable_rules(
                         &sources.final_rules,
                         name,
@@ -369,7 +368,7 @@ impl SnapshotRepair<'_, '_> {
             sources.inputs[*source]
                 .document
                 .get("snapshots")?
-                .get(*candidate)?
+                .get(candidate.as_str())?
                 .get(group)?
                 .get(name)?
                 .as_str()
@@ -385,11 +384,11 @@ impl SnapshotRepair<'_, '_> {
         if let Some(declaration) = witnesses.find_map(|(source, candidate)| {
             let addition = sources.inputs[*source]
                 .compatibility
-                .additions(candidate)
+                .additions(candidate.as_str())
                 .iter()
                 .find(|addition| addition.group == group && addition.name == name)?;
-            let body = &sources.inputs[*source].document["snapshots"][*candidate];
-            if sources.inputs[*source].document["packages"][pin::package_key(candidate)]
+            let body = &sources.inputs[*source].document["snapshots"][candidate.as_str()];
+            if sources.inputs[*source].document["packages"][candidate.package().into_str()]
                 .get("peerDependencies")
                 .is_some_and(|peers| peers.get(name).is_some())
                 || (group == "dependencies"
@@ -476,13 +475,12 @@ impl SnapshotRepair<'_, '_> {
         }
         let mut needs_override = expected.as_ref().is_none_or(|range| {
             range.as_ref() != pin::package_key(reference)
-                && !catalog::accepts_pin_from(
+                && !sources.accepts_pin_from(
                     name,
                     range,
                     reference,
                     metadata,
                     sources.inputs[self.side].document,
-                    Some(sources.configuration),
                 )
         });
         let needs_patch =
@@ -512,18 +510,17 @@ impl SnapshotRepair<'_, '_> {
                         .into_iter()
                         .flatten()
                         .any(|(_, candidate)| {
-                            pin::package_key(candidate) == pin::package_key(&old_key)
-                                && sources.authorized_patch(candidate, metadata)
+                            candidate.package().as_str() == pin::package_key(&old_key)
+                                && sources.authorized_patch(candidate.as_str(), metadata)
                         })
                 })
             && let Some(declaration) = package["peerDependencies"][name].as_str()
-            && !catalog::accepts_pin_from(
+            && !sources.accepts_pin_from(
                 name,
                 declaration,
                 reference,
                 metadata,
                 sources.inputs[self.side].document,
-                Some(sources.configuration),
             )
         {
             expected = Some(Cow::Borrowed(declaration));
@@ -653,30 +650,29 @@ impl SnapshotRepair<'_, '_> {
                 let mut deferred = Vec::new();
                 for &(side, key) in sources.candidates().get(actual_name).into_iter().flatten() {
                     let matches = match mode {
-                        ReplacementMode::Override(desired) => catalog::accepts_pin_from(
+                        ReplacementMode::Override(desired) => sources.accepts_pin_from(
                             name,
                             desired,
-                            &pin::reference(name, key),
+                            &pin::reference(name, key.as_str()),
                             metadata,
                             sources.inputs[side].document,
-                            Some(sources.configuration),
                         ),
                         ReplacementMode::SameRelease | ReplacementMode::PatchOnly => {
-                            pin::package_key(key) == pin::package_key(old_key)
+                            key.package().as_str() == pin::package_key(old_key)
                         }
                     };
-                    if sources.inputs[side].compatibility.unchanged(key) == reconstructed
+                    if sources.inputs[side].compatibility.unchanged(key.as_str()) == reconstructed
                         || !matches
                     {
                         continue;
                     }
-                    let Ok(hash) = sources.desired_patch(key, metadata) else {
+                    let Ok(hash) = sources.desired_patch(key.as_str(), metadata) else {
                         continue;
                     };
-                    if (hash == crate::model::patch::hash_in_key(key)) != existing_patch {
+                    if (hash == crate::model::patch::hash_in_key(key.as_str())) != existing_patch {
                         continue;
                     }
-                    let Some(bindings) = peers.source_context(side, key, previous) else {
+                    let Some(bindings) = peers.source_context(side, key.as_str(), previous) else {
                         continue;
                     };
                     let affected = bindings

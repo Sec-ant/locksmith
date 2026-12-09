@@ -1542,6 +1542,73 @@ fn removing_a_local_provider_without_an_enclosing_binding_requires_evidence() {
 }
 
 #[test]
+fn unchanged_promoted_peer_retains_its_compatible_release() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let rules = json!({"consumer>leaf@^0.5":"npm:replacement@^0.5"});
+    let config = |runner: &str| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":rules,"autoInstallPeers":false}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let before = config("11.28.12");
+    let after = config("12.15.0");
+    let doc = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+        "overrides":rules,
+        "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"},
+            "replacement":{"specifier":"0.5.1","version":"0.5.1"}}}},
+        "packages":{"consumer@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^0.5"}},
+            "replacement@0.5.1":{"resolution":{"integrity":integrity}},"replacement@0.5.2":{"resolution":{"integrity":integrity}}},
+        "snapshots":{"consumer@1.0.0":{"dependencies":{"leaf":"replacement@0.5.2"}},
+            "replacement@0.5.1":{},"replacement@0.5.2":{}}});
+    let source = Lockfile::parse(&doc.to_string()).unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.0.0","replacement":"0.5.1"}}),
+    )]);
+    let validate = |lock: &Lockfile, cfg: &WorkspaceConfig| {
+        lock.validate_workspace(
+            &manifests,
+            &Default::default(),
+            cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+    };
+    validate(&source, &before).unwrap();
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&RegistryRequest::Manifest{name:"consumer".into(), version:"1.0.0".into()},
+        json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^0.5"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}}),
+        "https://example.org/", false).unwrap();
+    let merged = merge(
+        &source,
+        &source,
+        &source,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before; 3],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: Some(&registry),
+        }),
+    )
+    .unwrap();
+    validate(&merged, &after).unwrap();
+    // Both releases satisfy the promoted alias, and the earlier 0.5.1
+    // candidate is independently retained as a root dependency. Recovery
+    // of the consumer's unchanged role must keep its own newer release.
+    let merged = merged.project().unwrap();
+    for field in ["importers", "packages", "snapshots"] {
+        assert_eq!(merged[field], doc[field], "{field}");
+    }
+}
+
+#[test]
 fn promoted_peer_only_role_reconciles_fallback_metadata_in_both_directions() {
     use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
     let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";

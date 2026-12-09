@@ -5,7 +5,7 @@ use serde::{
     de::{DeserializeSeed, MapAccess, Visitor},
 };
 use serde_json::{Map, Value};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 pub(super) struct WorkspaceSpecifiers(pub(super) Map<String, Value>);
 
@@ -29,6 +29,10 @@ impl<'de> Visitor<'de> for WorkspaceMap {
             let value = match key.as_str() {
                 "catalog" => source.next_value_seed(Section("entries"))?,
                 "overrides" => source.next_value_seed(Section("rules"))?,
+                "catalogs" => serde_json::to_value(
+                    source.next_value::<Option<BTreeMap<String, BTreeMap<String, String>>>>()?,
+                )
+                .map_err(serde::de::Error::custom)?,
                 _ => source.next_value()?,
             };
             settings.insert(key, value);
@@ -113,7 +117,7 @@ mod tests {
     #[test]
     fn specifiers_preserve_scalar_text_and_order() {
         let settings = serde_saphyr::from_str::<WorkspaceSpecifiers>(
-            "packages: []\nautoInstallPeers: false\ncatalog: {entries: {z: 1.20, a: '1.20'}}\noverrides: {rules: {z: 1.20, a: '1.20'}, unused: ignore}\n",
+            "packages: []\nautoInstallPeers: false\ncatalog: {entries: {z: 1.20, a: '1.20'}}\ncatalogs: {tools: {leaf: 1.20, other: '1.20'}}\noverrides: {rules: {z: 1.20, a: '1.20'}, unused: ignore}\n",
         ).unwrap().0;
         assert_eq!(
             settings["catalog"]["entries"],
@@ -130,6 +134,10 @@ mod tests {
                 .keys()
                 .collect::<Vec<_>>(),
             ["z", "a"]
+        );
+        assert_eq!(
+            settings["catalogs"]["tools"],
+            json!({"leaf":"1.20", "other":"1.20"})
         );
         assert_eq!(settings["autoInstallPeers"], false);
         assert_eq!(settings["packages"], json!([]));

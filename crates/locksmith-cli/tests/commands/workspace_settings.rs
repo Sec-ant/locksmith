@@ -267,7 +267,7 @@ fn grouped_specifier_yaml_preserves_numeric_spelling() {
     });
     for spec in ["1.20", "'1.20'"] {
         let workspace = format!(
-            "packages: []\npmOnFail: ignore\ncatalog: {{entries: {{leaf: {spec}}}}}\noverrides: {{rules: {{z: {spec}, a: '1.20'}}}}\n"
+            "packages: []\npmOnFail: ignore\ncatalog: {{entries: {{leaf: {spec}}}}}\ncatalogs: {{tools: {{leaf: {spec}}}}}\noverrides: {{rules: {{z: {spec}, a: '1.20'}}}}\n"
         );
         write_input(root, "pnpm-workspace.yaml", workspace);
         write_input(root, "pnpm-lock.yaml", &lock);

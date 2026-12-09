@@ -9,18 +9,22 @@ use crate::{
 };
 
 pub(super) fn converge(
-    baseline: &Lockfile,
+    baseline: &crate::lockfile::CheckedProjectLockfile<'_, '_>,
     candidate: &Lockfile,
     inputs: ChangeSet<'_>,
-    before: &WorkspaceConfig,
     after: &WorkspaceConfig,
     no_orphans: bool,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Lockfile, LockfileError> {
-    baseline.validate_with_config(Some(before))?;
-    candidate.validate_with_config(Some(after))?;
-    let base = baseline.project().expect("workspace project checked");
-    let donor = candidate.project().expect("workspace project checked");
+    let checked_candidate = candidate.checked_project_with_config(Some(after))?;
+    let checked_base = baseline.project();
+    let checked_donor = checked_candidate.project();
+    let base = checked_base.document();
+    let donor = checked_donor.document();
+    let before = checked_base
+        .configuration()
+        .expect("baseline checked against workspace configuration");
+    let baseline = baseline.lockfile();
     check_manifests([base, donor], inputs, before, after)?;
     let policy = config::ResolutionCompatibility::new(before, after, base);
     let overrides = super::projection::override_names([base, donor]);
@@ -124,9 +128,9 @@ fn restorations<'a>(
                     if peers.contains(name.as_str())
                         || overrides.contains(name.as_str())
                         || root
-                            && !entry["specifier"].as_str().is_some_and(|s| {
-                                catalog::accepts_pin(name, s, prior, donor, Some(after))
-                            })
+                            && !entry["specifier"]
+                                .as_str()
+                                .is_some_and(|s| catalog::accepts_pin(name, s, prior, donor, after))
                     {
                         continue;
                     }

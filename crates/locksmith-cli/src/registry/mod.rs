@@ -49,7 +49,7 @@ struct Registry {
     trust_exclusions: selection::Exclusions,
     full_metadata: bool,
     min_age: u64,
-    now: i64,
+    now: jiff::Timestamp,
     pnpm_version: Option<node_semver::Version>,
 }
 
@@ -274,7 +274,7 @@ impl Registry {
             packages: BTreeMap::new(),
             full_metadata: reads_packages || min_age > 0,
             min_age,
-            now: now.as_second(),
+            now,
             pnpm_version: pnpm_version.cloned(),
         })
     }

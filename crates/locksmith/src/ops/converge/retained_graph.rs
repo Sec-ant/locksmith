@@ -325,7 +325,7 @@ fn retain_children(
                                 &range,
                                 pin::reference(name, k).as_str(),
                                 base,
-                                options.configuration,
+                                config,
                             )
                     };
                     previous

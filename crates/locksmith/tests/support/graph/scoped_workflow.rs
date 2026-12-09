@@ -271,6 +271,16 @@ fn scoped_oracle_observes_ordinary_edge_group_even_when_peer_paths_agree() {
     assert!(
         std::panic::catch_unwind(|| graph.assert_declaration_groups(&changed, &expected)).is_err()
     );
+
+    // An undeclared edge to an already present release leaves every expected
+    // observation, peer instance and global reachable key unchanged. It must
+    // still fail the complete ordinary-edge oracle.
+    let mut extra = doc.clone();
+    extra["snapshots"][format!("plugin@{plugin}")]["dependencies"]["leaf"] = "1.0.0".into();
+    assert_observations(&extra, expected.clone());
+    assert!(
+        std::panic::catch_unwind(|| graph.assert_declaration_groups(&extra, &expected)).is_err()
+    );
 }
 
 fn check_shared_snapshot(

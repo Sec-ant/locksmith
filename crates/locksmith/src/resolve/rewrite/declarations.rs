@@ -2,7 +2,12 @@
 use super::{DependencyChanges, SnapshotProviders, peer_names};
 use crate::{
     LockfileError, Value,
-    model::{catalog, error::missing, graph, manifest::OverrideTarget, pin},
+    model::{
+        error::missing,
+        graph,
+        manifest::{OverrideTarget, valid_peer_range},
+        pin,
+    },
     peer,
     resolve::{
         GraphSources, PeerRequirements,
@@ -138,7 +143,7 @@ pub(super) fn repair_peer_declarations(
             )
         };
         if expected != declaration {
-            if expected.parse::<node_semver::Range>().is_err() {
+            if !valid_peer_range(&expected, sources.configuration) {
                 return Err(missing(
                     &["packages", key, "peerDependencies", name],
                     "non-range peer overrides require ordinary dependency metadata",
@@ -210,7 +215,7 @@ pub(super) fn restore_exposed_peers(
                 }
                 let previous = previous.resolve(peers);
                 let (reference, required) = resolve_reconstructed_dependency(
-                    key, name, &specifier, previous, metadata, sources, peers,
+                    key, name, &specifier, previous, metadata, sources, peers, None,
                 )?;
                 insert_reconstructed_edge(result, previous, group, name, reference);
                 changes.removed.remove(name);
@@ -425,51 +430,72 @@ fn resolve_locked_declaration(
     metadata: &Value,
     sources: &GraphSources<'_>,
     peers: &mut peer::Merger<'_>,
+    preferred: Option<(usize, &str)>,
 ) -> Option<(String, BTreeSet<String>)> {
-    let (actual_name, _) = sources.configuration.registry_request(name, desired);
-    let mut selected = None;
-    for existing_patch in [true, false] {
-        for (candidate_side, candidate) in
-            sources.candidates().get(actual_name).into_iter().flatten()
-        {
-            let candidate_ref = pin::reference(name, candidate);
-            if !catalog::accepts_pin_from(
+    let (actual_name, _) = sources.registry_target(name, desired)?;
+    let mut resolve_candidate =
+        |candidate_side: usize, candidate: pin::SnapshotKey<&str>, existing_patch: bool| {
+            let candidate_ref = pin::reference(name, candidate.as_str());
+            if !sources.accepts_pin_from(
                 name,
                 desired,
                 &candidate_ref,
                 metadata,
-                sources.inputs[*candidate_side].document,
-                Some(sources.configuration),
-            ) || sources.authorized_patch(candidate, metadata) != existing_patch
+                sources.inputs[candidate_side].document,
+            ) || sources.authorized_patch(candidate.as_str(), metadata) != existing_patch
             {
-                continue;
+                return None;
             }
-            let Ok(hash) = sources.desired_patch(candidate, metadata) else {
-                continue;
-            };
-            let Some(bindings) = peers.source_context(*candidate_side, candidate, previous) else {
-                continue;
-            };
-            let Some(resolved) = peers
-                .recontextualize_source(*candidate_side, candidate, &bindings, previous)
-                .and_then(|key| peers.repatch(*candidate_side, &key, hash))
-            else {
-                continue;
-            };
+            let hash = sources.desired_patch(candidate.as_str(), metadata).ok()?;
+            let bindings = peers.source_context(candidate_side, candidate.as_str(), previous)?;
+            let resolved = peers
+                .recontextualize_source(candidate_side, candidate.as_str(), &bindings, previous)
+                .and_then(|key| peers.repatch(candidate_side, &key, hash))?;
             let required = bindings
                 .into_keys()
                 .filter(|name| name != "patch_hash")
                 .collect::<BTreeSet<_>>();
-            selected = Some((pin::reference(name, &resolved), required));
-            break;
-        }
-        if selected.is_some() {
-            break;
+            Some((pin::reference(name, &resolved), required))
+        };
+    // Recover the exact recorded instance from its own source, rather than
+    // letting a broad alias selector choose the first compatible release.
+    // This is only a preference: the final selector, patch, compatibility and
+    // provider scope checks are the same as for all other candidates.
+    if let Some((side, reference)) = preferred
+        && let Some(locator) = pin::SnapshotLocator::from_raw(reference)
+    {
+        let source = &sources.inputs[side];
+        let key = crate::model::schema::typed_snapshot_key(
+            name,
+            locator,
+            graph::section(source.document, "snapshots"),
+        );
+        if source.document["snapshots"].get(key.as_str()).is_some()
+            && source.compatibility.accepts(key.as_str())
+            && key
+                .package()
+                .as_str()
+                .rsplit_once('@')
+                .is_some_and(|(actual, _)| actual == actual_name)
+            && let Some(resolved) =
+                resolve_candidate(side, pin::SnapshotKey::from_record(key.as_str()), true)
+        {
+            return Some(resolved);
         }
     }
-    selected
+    for existing_patch in [true, false] {
+        for &(candidate_side, candidate) in
+            sources.candidates().get(actual_name).into_iter().flatten()
+        {
+            if let Some(resolved) = resolve_candidate(candidate_side, candidate, existing_patch) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_reconstructed_dependency(
     key: &str,
     name: &str,
@@ -478,21 +504,21 @@ fn resolve_reconstructed_dependency(
     metadata: &Value,
     sources: &GraphSources<'_>,
     peers: &mut peer::Merger<'_>,
+    preferred: Option<(usize, &str)>,
 ) -> Result<(String, BTreeSet<String>), LockfileError> {
     if desired.starts_with("link:") {
         return Ok((desired.to_owned(), BTreeSet::new()));
     }
-    resolve_locked_declaration(name, desired, previous, metadata, sources, peers).ok_or_else(|| {
-        let (actual_name, _) = sources.configuration.registry_request(name, desired);
-        published::need_version(
-            &["snapshots", key, name],
-            actual_name,
-            desired,
-            sources.configuration,
-            sources.registry,
-            format!("no locked resolution satisfies reconstructed dependency {desired}"),
-        )
-    })
+    resolve_locked_declaration(name, desired, previous, metadata, sources, peers, preferred)
+        .ok_or_else(|| {
+            published::need_publication(
+                &["snapshots", key, name],
+                sources.registry_request(name, desired),
+                sources.configuration,
+                sources.registry,
+                format!("no locked resolution satisfies reconstructed dependency {desired}"),
+            )
+        })
 }
 
 #[derive(Default)]
@@ -586,48 +612,45 @@ pub(super) fn extend_dependencies(
         let after = sources
             .final_rules
             .relevant(name, parent_name, parent_version);
-        // Exclusion is a property of the ordinary optional declaration,
-        // not its alias. An already absent alias under both exclusions can
-        // stay offline only when neither rule context promotes a peer.
-        if ignores_optional(name)
-            && source_ignores_optional(name)
-            && graph::dependency(result, name).is_none()
-            && package["peerDependencies"].get(name).is_none()
-            && [&source.rules, &sources.final_rules]
-                .into_iter()
-                .all(|rules| {
-                    rules
-                        .relevant(name, parent_name, parent_version)
-                        .iter()
-                        .all(|rule| {
-                            rule.value.as_str().is_some_and(|value| {
-                                value == "-"
-                                    || crate::model::manifest::valid_peer_range(
-                                        value,
-                                        rules.configuration(),
-                                    )
-                            })
-                        })
-                })
-        {
-            continue;
-        }
-        // An absent optional edge cannot materialize when every final
-        // unconditional replacement is outside the runner's release grammar.
-        // Explicit peer metadata still needs the ordinary/peer role proof.
-        if graph::dependency(result, name).is_none()
-            && package["peerDependencies"].get(name).is_none()
-            && OverrideTarget::all_unconditional(&after)
-            && after.iter().all(|rule| {
+        // An absent locked role is evidence about authored peers only if the
+        // source rules could not have removed or promoted a peer. Optional
+        // exclusion and release grammar constrain ordinary optional edges;
+        // neither determines whether a previously removed peer is restored.
+        let source_preserved_peers = source
+            .rules
+            .relevant(name, parent_name, parent_version)
+            .iter()
+            .all(|rule| {
                 rule.value.as_str().is_some_and(|value| {
-                    crate::model::manifest::unresolvable_optional_specifier(
-                        value,
-                        sources.configuration,
-                    )
+                    crate::model::manifest::valid_peer_range(value, source.rules.configuration())
                 })
-            })
-        {
-            continue;
+            });
+        let no_recorded_role = graph::dependency(result, name).is_none()
+            && package["peerDependencies"].get(name).is_none();
+        if no_recorded_role && source_preserved_peers {
+            let excluded_optional = ignores_optional(name)
+                && source_ignores_optional(name)
+                && after.iter().all(|rule| {
+                    rule.value.as_str().is_some_and(|value| {
+                        value == "-"
+                            || crate::model::manifest::valid_peer_range(
+                                value,
+                                sources.configuration,
+                            )
+                    })
+                });
+            let unresolvable_optional = OverrideTarget::all_unconditional(&after)
+                && after.iter().all(|rule| {
+                    rule.value.as_str().is_some_and(|value| {
+                        crate::model::manifest::unresolvable_optional_specifier(
+                            value,
+                            sources.configuration,
+                        )
+                    })
+                });
+            if excluded_optional || unresolvable_optional {
+                continue;
+            }
         }
         // A final unconditional removal applies to every authored dependency
         // of this alias, including an implicit metadata-only peer on runners
@@ -673,8 +696,8 @@ pub(super) fn extend_dependencies(
         }
         let witnessed =
             final_dependency_role(sources, package, key, name, parent_name, parent_version);
-        let role = if let Some(witnessed) = witnessed {
-            witnessed
+        let (role, retain_recorded) = if let Some(witnessed) = witnessed {
+            (witnessed, false)
         } else {
             let projections = match &publication_roles {
                 Some(projections) => projections,
@@ -686,7 +709,7 @@ pub(super) fn extend_dependencies(
             let Some(role) = projections.transition(name, recorded_group) else {
                 continue;
             };
-            role
+            (role, projections.retains_promoted_pin(name, recorded_group))
         };
         let had_peer = package["peerDependencies"].get(name).is_some();
         if had_peer {
@@ -724,7 +747,7 @@ pub(super) fn extend_dependencies(
                 specifier,
                 peer_metadata,
             }) => {
-                reconstructed.insert(name, (group, specifier));
+                reconstructed.insert(name, (group, specifier, retain_recorded));
                 if let Some(peer) = peer_metadata {
                     ordinary_peer_metadata.insert(name.to_owned(), peer);
                 }
@@ -780,7 +803,7 @@ pub(super) fn extend_dependencies(
             continue;
         }
         let (reference, required) =
-            resolve_locked_declaration(name, &desired, previous, metadata, sources, peers)
+            resolve_locked_declaration(name, &desired, previous, metadata, sources, peers, None)
                 .ok_or_else(|| {
                     missing(
                         &["snapshots", key, name],
@@ -793,9 +816,12 @@ pub(super) fn extend_dependencies(
             requirements.insert(name.to_owned(), required);
         }
     }
-    for (name, (group, desired)) in reconstructed {
+    for (name, (group, desired, retain_recorded)) in reconstructed {
+        let preferred = retain_recorded
+            .then(|| result[group][name].as_str().map(|pin| (side, pin)))
+            .flatten();
         let (reference, required) = resolve_reconstructed_dependency(
-            key, name, &desired, previous, metadata, sources, peers,
+            key, name, &desired, previous, metadata, sources, peers, preferred,
         )?;
         insert_reconstructed_edge(result, previous, group, name, reference);
         changed.insert(name.to_owned());
@@ -818,6 +844,34 @@ pub(super) fn extend_dependencies(
 mod transition_contracts {
     use super::*;
     use crate::{WorkspaceConfig, model::manifest::Overrides};
+
+    #[test]
+    fn same_runner_peer_override_reconstruction_uses_npm_range_grammar() {
+        let key = "consumer@1.0.0";
+        let package = json!({"resolution":{"integrity":"original"},
+            "peerDependencies":{"leaf":"^0.5"},
+            "peerDependenciesMeta":{"leaf":{"optional":true}}});
+        let source = json!({"packages":{key:package},"snapshots":{key:{}}});
+        let version = "11.28.12".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+        let release = "1.0.900719925474100";
+        let final_doc = json!({"overrides":{"consumer>leaf":release}});
+        let after = WorkspaceConfig::from_pnpm_version(&final_doc, &version).unwrap();
+        let sources = stage_sources([&source; 4], [&before; 4], &final_doc, &after, None);
+        let (repaired, changed) = repair_peer_declarations(
+            key,
+            0,
+            &package,
+            &source["snapshots"][key],
+            &BTreeSet::new(),
+            &sources,
+        )
+        .unwrap();
+        let mut expected = package.clone();
+        expected["peerDependencies"]["leaf"] = json!(release);
+        assert_eq!(repaired, expected);
+        assert_eq!(changed, BTreeSet::from(["leaf".into()]));
+    }
 
     #[test]
     fn peer_reconstruction_respects_witness_and_bound_removal() {
@@ -888,6 +942,7 @@ mod transition_contracts {
                     override_tie_break: OverrideTieBreak::Last,
                     order: [0, 1, 2, 3],
                     candidates: Default::default(),
+                    catalogs: Default::default(),
                 };
                 let result =
                     repair_peer_declarations(key, 0, &package, &body, &BTreeSet::new(), &sources);
@@ -980,6 +1035,7 @@ mod transition_contracts {
             override_tie_break: OverrideTieBreak::Last,
             order: [0, 1, 2, 3],
             candidates: Default::default(),
+            catalogs: Default::default(),
         }
     }
 
@@ -1230,7 +1286,8 @@ mod transition_contracts {
                 &previous,
                 &empty,
                 &sources,
-                &mut peers
+                &mut peers,
+                None,
             )
             .unwrap(),
             ("link:local".into(), BTreeSet::new())
@@ -1243,6 +1300,7 @@ mod transition_contracts {
             &empty,
             &sources,
             &mut peers,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -1280,6 +1338,7 @@ mod transition_contracts {
             &alternative,
             &sources,
             &mut peers,
+            Some((0, opaque)),
         )
         .unwrap();
         assert_eq!(selected.0, plain);
@@ -1301,7 +1360,8 @@ mod transition_contracts {
                 &previous,
                 &patches,
                 &sources,
-                &mut peers
+                &mut peers,
+                Some((1, plain)),
             )
             .is_none()
         );
@@ -1813,6 +1873,102 @@ mod transition_contracts {
                         repaired.package,
                         json!({"resolution":{"integrity":integrity}})
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_omission_does_not_prove_absence_of_a_previously_removed_peer() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "consumer@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let before = json!({"overrides":{"consumer>leaf":"-"}});
+        for (ignored, authored_optional, expected_peer) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let mut before = before.clone();
+            let mut after = if ignored {
+                json!({})
+            } else {
+                json!({"overrides":{"consumer>leaf":"1.0.900719925474100"}})
+            };
+            if ignored {
+                before["ignoredOptionalDependencies"] = json!(["leaf"]);
+                after["ignoredOptionalDependencies"] = json!(["leaf"]);
+            }
+            let old =
+                WorkspaceConfig::from_pnpm_version(&before, &"11.28.12".parse().unwrap()).unwrap();
+            let modern =
+                WorkspaceConfig::from_pnpm_version(&after, &"12.21.0".parse().unwrap()).unwrap();
+            let package = json!({"resolution":{"integrity":integrity}});
+            let mut source = before;
+            source["packages"][key] = package.clone();
+            source["snapshots"][key] = json!({});
+            let mut witness = after.clone();
+            witness["packages"][key] = package.clone();
+            witness["snapshots"][key] = json!({});
+            if expected_peer {
+                witness["packages"][key]["peerDependencies"] = json!({"leaf":"^0.5"});
+                witness["packages"][key]["peerDependenciesMeta"] =
+                    json!({"leaf":{"optional":true}});
+            }
+            let mut publication = json!({"name":"consumer","version":"1.0.0",
+                "peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+            if authored_optional {
+                publication["optionalDependencies"] = json!({"leaf":"^1"});
+            }
+            let request = RegistryRequest::Manifest {
+                name: "consumer".into(),
+                version: "1.0.0".into(),
+            };
+            let mut registry = RegistryMetadata::default();
+            registry
+                .insert(&request, publication, "https://example.org/", false)
+                .unwrap();
+            for (third, third_config, registry) in [
+                (&source, &old, None),
+                (&witness, &modern, None),
+                (&source, &old, Some(&registry)),
+            ] {
+                let docs = [&source, &source, third, &source];
+                let sources = stage_sources(
+                    docs,
+                    [&old, &old, third_config, &old],
+                    &after,
+                    &modern,
+                    registry,
+                );
+                let mut previous = SnapshotProviders {
+                    source: None,
+                    providers: Default::default(),
+                };
+                let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+                let mut body = json!({});
+                let result = extend_dependencies(
+                    key,
+                    0,
+                    &mut body,
+                    &mut previous,
+                    &after,
+                    &sources,
+                    &mut peers,
+                );
+                if registry.is_none() && third_config == &old {
+                    assert!(
+                        matches!(result, Err(LockfileError::ResolutionRequired{request:Some(actual),..}) if *actual==request)
+                    );
+                } else {
+                    let extended = result.unwrap();
+                    assert_eq!(
+                        extended.exposed_peers.get("leaf"),
+                        expected_peer.then_some(&("^0.5".into(), true))
+                    );
+                    assert_eq!(body, json!({}));
+                    assert!(extended.changed.is_empty());
                 }
             }
         }

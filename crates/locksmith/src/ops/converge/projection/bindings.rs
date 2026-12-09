@@ -416,7 +416,7 @@ impl super::Projection {
                     && let Some(range) =
                         doc["packages"][pin::package_key(&instance.key)]["peerDependencies"][&peer]
                             .as_str()
-                    && catalog::accepts_pin(&peer, range, target, doc, Some(config))
+                    && catalog::accepts_pin(&peer, range, target, doc, config)
                 {
                     return Err(missing(
                         &["importers", &id, group, &name, &peer],
@@ -504,4 +504,57 @@ pub(super) fn insert_rebound(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod root_binding_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_projected_unbound_peer_cannot_ignore_a_compatible_importer_provider() {
+        let fixture = |provider: &str| {
+            crate::Lockfile::parse(&json!({
+                "lockfileVersion":"9.0",
+                "importers":{"app":{"dependencies":{
+                    "consumer":{"specifier":"1.0.0","version":"1.0.0"},
+                    "host":{"specifier":provider,"version":provider}
+                }}},
+                "packages":{
+                    "consumer@1.0.0":{"resolution":{"integrity":"sha512-test"},"peerDependencies":{"host":"^1"},"peerDependenciesMeta":{"host":{"optional":true}}},
+                    format!("host@{provider}"):{"resolution":{"integrity":"sha512-test"}}
+                },
+                "snapshots":{"consumer@1.0.0":{},format!("host@{provider}"):{}}
+            }).to_string()).unwrap()
+        };
+        let config = crate::WorkspaceConfig::default();
+        for (version, compatible) in [("1.2.0", true), ("2.0.0", false)] {
+            let baseline = fixture(version);
+            let mut result = baseline.clone();
+            let projection = super::super::Projection {
+                roots: Default::default(),
+                bindings: vec![Root {
+                    id: "app".into(),
+                    group: "dependencies",
+                    name: "consumer".into(),
+                    instance: Instance {
+                        key: "consumer@1.0.0".into(),
+                        peers: BTreeMap::from([(
+                            "host".into(),
+                            (Binding::Bound("1.0.0".into()), Binding::Unbound),
+                        )]),
+                    },
+                }],
+                unprojected: Default::default(),
+            };
+            let outcome = projection.bind_roots(&mut result, &baseline, &baseline, &config);
+            if compatible {
+                assert!(
+                    matches!(outcome, Err(LockfileError::ResolutionRequired { path, .. }) if path == ["importers","app","dependencies","consumer","host"])
+                );
+            } else {
+                outcome.unwrap();
+            }
+        }
+    }
 }

@@ -3,7 +3,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
-use crate::{Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema};
+use crate::{
+    DocumentKind, Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema,
+};
 
 mod installed;
 mod manifest_changes;
@@ -150,10 +152,9 @@ pub fn converge(
                 ..Default::default()
             };
             let config = options.configuration.unwrap_or(&inferred);
-            let issues = graph::validate_with_config(&environment, kind, Some(config));
-            if !issues.is_empty() {
-                return Err(LockfileError::InvalidGraph(issues));
-            }
+            graph::RawGraph::new(&environment, kind)
+                .check(Some(config))
+                .map_err(LockfileError::InvalidGraph)?;
             Some(environment)
         } else {
             None
@@ -231,8 +232,11 @@ fn finish_converged_project(
     if let Some(config) = configuration {
         let project = result.project().expect("converged project");
         config.check_recorded_settings(project)?;
-        let mut plan =
-            crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
+        let mut plan = crate::resolve::extensions::plan(
+            graph::RawGraph::new(project, DocumentKind::Project),
+            config,
+            candidate.project(),
+        )?;
         if !plan.is_empty() {
             let project = result
                 .document_mut(crate::DocumentKind::Project)
@@ -248,8 +252,11 @@ fn finish_converged_project(
                         "package extension application did not reach a stable graph",
                     ));
                 }
-                plan =
-                    crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
+                plan = crate::resolve::extensions::plan(
+                    graph::RawGraph::new(project, DocumentKind::Project),
+                    config,
+                    candidate.project(),
+                )?;
             }
             if no_orphans {
                 graph::prune_orphans(project, crate::DocumentKind::Project, Some(config))?;
@@ -295,7 +302,7 @@ fn prune_lockfile_orphans(
     ] {
         let needs_prune = result
             .document(kind)
-            .is_some_and(|doc| !graph::orphan_issues(doc, kind).is_empty());
+            .is_some_and(|doc| !graph::RawGraph::new(doc, kind).orphan_issues().is_empty());
         if needs_prune {
             let doc = result.document_mut(kind).expect("checked document");
             graph::prune_orphans(doc, kind, configuration)?;
@@ -364,11 +371,12 @@ fn select(
     let before = options.baseline_configuration.or_else(|| {
         options.configuration.filter(|config| {
             !config.catalogs.is_empty()
-                && baseline.project().and_then(|v| v.get("catalogs"))
+                && (baseline.project().and_then(|v| v.get("catalogs"))
                     != candidate.project().and_then(|v| v.get("catalogs"))
+                    || projection::ambiguous_catalog_identity(config))
         })
     });
-    let configured = if let Some(before) = before {
+    let (configured, checked_baseline) = if let Some(before) = before {
         let after = options.configuration.ok_or_else(|| {
             crate::model::error::missing(
                 &["configuration"],
@@ -376,23 +384,22 @@ fn select(
             )
         })?;
         let inferred = options.baseline_configuration.is_none();
-        baseline.validate_with_config(Some(before))?;
+        let checked = baseline.checked_project_with_config(Some(before))?;
         match projection::apply(
-            baseline,
+            &checked,
             candidate,
-            [before, after],
+            after,
             inputs,
             options.registry,
             inferred,
         ) {
-            Ok(plan) => plan,
+            Ok(plan) => (plan, Some(checked)),
             Err(projection::ProjectionError::Input(error)) => return Err(error),
             Err(projection::ProjectionError::MixedPeers) => {
                 return installed::converge(
-                    baseline,
+                    &checked,
                     candidate,
                     inputs,
-                    before,
                     after,
                     options.no_orphans,
                     options.registry,
@@ -400,7 +407,7 @@ fn select(
             }
         }
     } else {
-        None
+        (None, None)
     };
     let (projected, configured) = match configured {
         Some((lock, rules)) => (lock, Some(rules)),
@@ -413,6 +420,7 @@ fn select(
         inputs,
         options,
         configured.as_ref(),
+        checked_baseline.as_ref(),
     ) {
         Err(LockfileError::Conflicts(conflicts))
             if configured.is_some()
@@ -422,10 +430,11 @@ fn select(
                 }) =>
         {
             return installed::converge(
-                baseline,
+                checked_baseline
+                    .as_ref()
+                    .expect("verified baseline configuration"),
                 candidate,
                 inputs,
-                before.expect("verified baseline configuration"),
                 options.configuration.unwrap(),
                 options.no_orphans,
                 options.registry,

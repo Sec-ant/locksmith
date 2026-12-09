@@ -50,7 +50,7 @@ fn topology(shadow: u8) -> ScopedGraph {
 fn assert_graph(doc: &Value, scopes: &[Scope], shadow: u8, leaf: u8) {
     for (i, scope) in scopes.iter().enumerate() {
         let id = format!("apps/w{i}");
-        let mut observations = Vec::new();
+        let mut observations = vec![(id.clone(), vec!["accent".into()], scope.accent.map(version))];
         for (name, peer) in [("plugin", "partner"), ("partner", "plugin")] {
             for (path, minor) in [
                 (vec!["leaf"], leaf),
@@ -62,6 +62,17 @@ fn assert_graph(doc: &Value, scopes: &[Scope], shadow: u8, leaf: u8) {
                     id.clone(),
                     path.into_iter().map(str::to_owned).collect(),
                     Some(version(minor)),
+                ));
+            }
+            for path in [
+                vec![name, "accent"],
+                vec!["layer-0", name, "accent"],
+                vec!["layer-0", name, peer, "accent"],
+            ] {
+                observations.push((
+                    id.clone(),
+                    path.into_iter().map(str::to_owned).collect(),
+                    scope.accent.map(version),
                 ));
             }
         }
@@ -1062,4 +1073,158 @@ fn shared_peer_selection_materializes_the_preferred_witness_closure() {
         "1.0.0(host@2.0.0)"
     );
     installed.validate(Default::default()).unwrap();
+}
+
+#[test]
+fn joint_optional_scope_preserves_indirect_observers_and_independent_root_pins() {
+    use sha2::{Digest, Sha256};
+    let graph = topology(0);
+    let old_scope = Scope {
+        host: 1,
+        accent: None,
+    };
+    let final_scope = Scope {
+        accent: Some(1),
+        ..old_scope
+    };
+    let branch = |scope, tone: &str, linked_switch: bool| {
+        let mut doc = install(&graph, &[scope], 0).project().unwrap().clone();
+        let id = "apps/w0";
+        let plugin = doc["importers"][id]["dependencies"]["plugin"]["version"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let observer = format!("1.0.0(plugin@{plugin})");
+        let watcher = format!("1.0.0(observer@{observer})");
+        let quiet = format!("1.0.0(tone@{tone})");
+        for (name, peer, reference, provider) in [
+            ("observer", "plugin", observer.as_str(), plugin.as_str()),
+            ("watcher", "observer", watcher.as_str(), observer.as_str()),
+            ("quiet", "tone", quiet.as_str(), tone),
+        ] {
+            doc["packages"][format!("{name}@1.0.0")] =
+                json!({"resolution":{},"peerDependencies":{(peer):"*"}});
+            doc["snapshots"][format!("{name}@{reference}")] =
+                json!({"dependencies":{(peer):provider}});
+            doc["importers"][id]["dependencies"][name] =
+                json!({"specifier":"1.0.0","version":reference});
+        }
+        for (name, release, reference) in [
+            ("tone", tone, tone),
+            ("plain", "1.0.0", "1.0.0"),
+            // Both spellings select the same peer-free package; preserve
+            // the chosen root rather than adopting unrelated donor formatting.
+            (
+                "spare",
+                "1.0.0",
+                if linked_switch {
+                    "spare@1.0.0"
+                } else {
+                    "1.0.0"
+                },
+            ),
+        ] {
+            doc["packages"][format!("{name}@{release}")] = json!({"resolution":{}});
+            doc["snapshots"][format!("{name}@{release}")] = json!({});
+            doc["importers"][id]["dependencies"][name] =
+                json!({"specifier":release,"version":reference});
+        }
+        doc["importers"][id]["dependencies"]["local"] =
+            json!({"specifier":"workspace:*","version":"link:../local"});
+        doc["importers"]["apps/local"] = json!({});
+        if linked_switch {
+            doc["importers"][id]["dependencies"]["switch"] =
+                json!({"specifier":"workspace:*","version":"link:../switch"});
+            doc["importers"]["apps/switch"] = json!({});
+        } else {
+            doc["importers"][id]["dependencies"]["switch"] =
+                json!({"specifier":"1.0.0","version":"1.0.0"});
+            doc["packages"]["switch@1.0.0"] = json!({"resolution":{}});
+            doc["snapshots"]["switch@1.0.0"] = json!({});
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let base = branch(old_scope, "1.0.0", false);
+    let ours = branch(old_scope, "1.1.0", false);
+    let theirs = branch(final_scope, "1.0.0", true);
+    let mut manifests = graph.manifests(&[final_scope]);
+    manifests.insert(
+        "apps/local".into(),
+        json!({"name":"local","version":"1.0.0"}),
+    );
+    let dependencies = manifests["apps/w0"]["dependencies"]
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut dependencies = dependencies;
+    for (name, specifier) in [
+        ("observer", "1.0.0"),
+        ("watcher", "1.0.0"),
+        ("quiet", "1.0.0"),
+        ("tone", "1.1.0"),
+        ("plain", "1.0.0"),
+        ("spare", "1.0.0"),
+        ("local", "workspace:*"),
+        ("switch", "1.0.0"),
+    ] {
+        dependencies.insert(name.into(), specifier.into());
+    }
+    manifests.get_mut("apps/w0").unwrap()["dependencies"] = dependencies.into();
+    let before = WorkspaceConfig::from_pnpm(&graph.configuration()).unwrap();
+    let mut settings = graph.configuration();
+    settings["patchedDependencies"] = json!({"plain":"plain.patch"});
+    let after = WorkspaceConfig::from_pnpm(&settings).unwrap();
+    let contents = "independent patch\n";
+    let patches = std::collections::BTreeMap::from([("plain.patch".into(), contents.into())]);
+    let out = merge(
+        &base,
+        &ours,
+        &theirs,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before; 3],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let doc = out.project().unwrap();
+    assert_graph(doc, &[final_scope], 0, 0);
+    let id = "apps/w0";
+    let importer = &doc["importers"][id]["dependencies"];
+    let observe_path = |names: &[&str]| {
+        trace_path(
+            doc,
+            id,
+            &names.iter().map(|name| (*name).into()).collect::<Vec<_>>(),
+        )
+    };
+    let direct = observe_path(&["plugin"]);
+    let chain = observe_path(&["watcher", "observer", "plugin", "accent"]);
+    assert_eq!(chain[2], direct[0]);
+    assert_eq!(chain[3].as_ref().unwrap().1, "1.1.0");
+    assert_eq!(
+        observe_path(&["quiet", "tone"])[1].as_ref().unwrap().1,
+        "1.1.0"
+    );
+    assert_eq!(importer["local"]["version"], "link:../local");
+    assert_eq!(importer["switch"]["version"], "1.0.0");
+    assert_eq!(importer["spare"]["version"], "1.0.0");
+    let patched = format!(
+        "1.0.0(patch_hash={:x})",
+        Sha256::digest(contents.as_bytes())
+    );
+    assert_eq!(importer["plain"]["version"], patched);
+    assert_eq!(doc["snapshots"][format!("plain@{patched}")], json!({}));
+    out.validate_workspace(
+        &manifests,
+        &Default::default(),
+        &after,
+        &patches,
+        Default::default(),
+        |_| Ok(None),
+    )
+    .unwrap();
 }

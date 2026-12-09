@@ -17,8 +17,8 @@ use serde_json::Map;
 
 use super::{PeerChanges, PeerRequirements};
 use crate::{
-    LockfileError, Value, WorkspaceConfig, model::error::missing, model::graph,
-    model::patch::hash_in_key, model::pin::package_key, peer,
+    LockfileError, PeerVersionMatching, Value, WorkspaceConfig, model::error::missing,
+    model::graph, model::patch::hash_in_key, model::pin::package_key, peer,
 };
 
 pub(super) fn rebuild(
@@ -127,6 +127,13 @@ pub(super) fn rebuild(
         peers,
         source,
         policy: &config.resolution,
+        peer_matching: match PeerVersionMatching::for_pnpm(config.pnpm_version.as_ref()) {
+            // Selecting a new competing provider is a stronger claim than
+            // inspecting a recorded one. Retain conservative semver when
+            // no specific runner was selected.
+            PeerVersionMatching::Unspecified => PeerVersionMatching::Semver,
+            selected => selected,
+        },
         global: &global,
         project: BTreeSet::new(),
         scope_id: 0,
@@ -266,6 +273,7 @@ struct Resolver<'a, 'm, 'd, F> {
     peers: &'m mut peer::Merger<'d>,
     source: F,
     policy: &'a crate::ResolutionSettings,
+    peer_matching: PeerVersionMatching,
     global: &'a BTreeSet<String>,
     project: BTreeSet<String>,
     scope_id: usize,

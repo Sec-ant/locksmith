@@ -94,12 +94,25 @@ operations should consume the typed result rather than normalize the original st
   absence from present roles; absence of a decision still means evidence is unavailable,
   not that an edge should be deleted.
 
-Prefer typed, borrowed projections if a raw record has several possible interpretations.
-The next important boundaries are package release versus snapshot-instance identity versus
-importer reference, and partial repair input versus a checked graph. These should have
-distinct types where they cross an operation boundary, while keeping unknown YAML fields
-and source-preserving edits intact. Repair must accept partial and inconsistent inputs;
-requiring a fully checked graph at its entry point would prevent its intended recovery.
+- **Graph identity:** `PackageKey` identifies a metadata record; `SnapshotKey` identifies
+  the complete installed instance, including peer and patch suffixes. Only an instance
+  projects to its release metadata key. Importer and snapshot references are parsed from
+  their distinct record shapes, and named versus full-key lookup has one implementation.
+  The peer/release indexes, reachable sets and selected pins use these distinct types.
+  Local links do not carry a snapshot key.
+- **Graph phases:** `RawGraph` borrows the lossless document. `ScopedGraph` binds a
+  verified reachable closure to that document; repair can preserve unrelated stale records.
+  `RepairableGraph` additionally records the explicit deferred snapshot bodies, and
+  `CheckedGraph` attests the complete graph under a borrowed configuration. A deferred
+  graph can be reused as complete only after its deferred set is empty. Convergence uses
+  the checked baseline through projection and fallback; extension repair consumes its
+  exact scoped proof. Borrowed proofs cannot outlive a mutation of their document or policy.
+
+Prefer typed, borrowed projections when a raw record has several possible interpretations.
+None of these views replaces the serialized YAML or copies the dependency graph. Repair
+must accept partial and inconsistent inputs; a fully checked graph is a separate stage.
+A merge carries its effective catalog interpretations through pin selection and registry
+requests instead of reconstructing them from the serialized raw header.
 
 The compiler can enforce these distinctions once the types exist. Native pnpm comparisons
 remain the oracle for release-specific grammar and semantics; a shared cross-operation

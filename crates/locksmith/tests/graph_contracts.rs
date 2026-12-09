@@ -140,3 +140,46 @@ fn global_overrides_rebind_peers_and_retain_unrelated_pins() {
         }
     }
 }
+
+#[test]
+fn a_scoped_closure_does_not_claim_unrelated_records_are_checked() {
+    let text = r#"lockfileVersion: '9.0'
+# Keep the source available for a later repair.
+importers:
+  .:
+    dependencies:
+      host: {specifier: 1.0.0, version: 1.0.0}
+packages:
+  host@1.0.0: {resolution: {}}
+  stale@1.0.0: {resolution: {}}
+snapshots:
+  host@1.0.0: {}
+  stale@1.0.0: {dependencies: {missing: 1.0.0}}
+"#;
+    let lock = locksmith::Lockfile::parse(text).unwrap();
+    let closure = lock.dependency_closure(".").unwrap();
+    assert_eq!(closure.snapshots, ["host@1.0.0".to_owned()].into());
+    let error = lock
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(error, locksmith::LockfileError::InvalidGraph(issues)
+        if issues.iter().any(|issue| issue.path == ["snapshots","stale@1.0.0","missing"]))
+    );
+    let strict = lock
+        .validate(locksmith::ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(strict, locksmith::LockfileError::InvalidGraph(issues)
+        if issues.iter().any(|issue| issue.path == ["snapshots","stale@1.0.0","missing"])
+            && issues.iter().any(|issue| issue.path == ["snapshots","stale@1.0.0"] && issue.message == "unreachable snapshot")
+            && issues.iter().any(|issue| issue.path == ["packages","stale@1.0.0"] && issue.message == "unreachable package"))
+    );
+    assert_eq!(
+        lock.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+        text
+    );
+}

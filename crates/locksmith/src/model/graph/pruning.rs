@@ -5,7 +5,10 @@ use super::{
     DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
     closure_with_snapshots, section,
 };
-use crate::{DocumentKind, LockfileError, Value, model::error::issue};
+use crate::{
+    DocumentKind, LockfileError, Value,
+    model::{error::issue, pin},
+};
 
 /// Shared completion policy for convergence and merges.
 /// Only reachable graph conflicts survive pruning; other conflicts remain atomic.
@@ -56,9 +59,13 @@ pub(crate) fn prune_orphans(
     let drop_snaps = collect_unreached(document, "snapshots", &snaps);
     let drop_pkgs = collect_unreached(document, "packages", &pkgs);
     let has_orphans = !drop_snaps.is_empty() || !drop_pkgs.is_empty();
-    let live_snaps: Option<HashSet<String>> = (kind == DocumentKind::Project
-        && !drop_snaps.is_empty())
-    .then(|| snaps.into_iter().map(str::to_owned).collect());
+    let live_snaps: Option<HashSet<String>> =
+        (kind == DocumentKind::Project && !drop_snaps.is_empty()).then(|| {
+            snaps
+                .into_iter()
+                .map(|key| key.into_str().to_owned())
+                .collect()
+        });
     if kind == DocumentKind::Project {
         if saw_optional {
             refresh_optional_in(document, live_snaps.as_ref())?;
@@ -111,10 +118,10 @@ fn refresh_optional_in(
                 let reference = dependency["version"]
                     .as_str()
                     .expect("validated importer reference");
-                if !reference.starts_with("link:") {
+                if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
                     traversal.push(
                         name,
-                        reference,
+                        locator,
                         DocumentKind::Project,
                         "importers",
                         id,
@@ -125,12 +132,13 @@ fn refresh_optional_in(
         }
     }
     while let Some((key, record)) = traversal.pending.pop() {
+        let key = key.into_str();
         for (name, value) in section(record, "dependencies").into_iter().flatten() {
             let reference = value.as_str().expect("validated snapshot reference");
-            if !reference.starts_with("link:") {
+            if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
                 traversal.push(
                     name,
-                    reference,
+                    locator,
                     DocumentKind::Project,
                     "snapshots",
                     key,
@@ -223,8 +231,12 @@ pub(crate) fn prune_scoped(
             .into_iter()
             .flatten()
             .all(|(k, _)| reached_pkgs.contains(k.as_str()));
-    let live_snaps: Option<HashSet<String>> =
-        (!drop_snaps.is_empty()).then(|| reached_snaps.iter().map(|s| (*s).to_owned()).collect());
+    let live_snaps: Option<HashSet<String>> = (!drop_snaps.is_empty()).then(|| {
+        reached_snaps
+            .iter()
+            .map(|key| key.into_str().to_owned())
+            .collect()
+    });
     let (old_snapshots, old_packages) = if skip_baseline {
         drop((reached_snaps, reached_pkgs));
         (BTreeSet::new(), BTreeSet::new())
@@ -268,7 +280,11 @@ pub(crate) fn prune_scoped(
     drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
 }
 
-fn collect_unreached(document: &Value, field: &str, keep: &HashSet<&str>) -> Vec<String> {
+fn collect_unreached<K: Eq + std::hash::Hash + std::borrow::Borrow<str>>(
+    document: &Value,
+    field: &str,
+    keep: &HashSet<K>,
+) -> Vec<String> {
     let Some(map) = section(document, field) else {
         return Vec::new();
     };
@@ -281,7 +297,11 @@ fn collect_unreached(document: &Value, field: &str, keep: &HashSet<&str>) -> Vec
         .collect()
 }
 
-fn collect_unreached_set(document: &Value, field: &str, keep: &HashSet<&str>) -> BTreeSet<String> {
+fn collect_unreached_set<K: Eq + std::hash::Hash + std::borrow::Borrow<str>>(
+    document: &Value,
+    field: &str,
+    keep: &HashSet<K>,
+) -> BTreeSet<String> {
     let Some(map) = section(document, field) else {
         return BTreeSet::new();
     };

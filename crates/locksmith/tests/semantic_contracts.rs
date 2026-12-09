@@ -81,41 +81,36 @@ fn catalog_registry_identity_agrees_across_all_operations() {
             baseline.project(),
             "{runner:?} converge"
         );
-        let merged = merge(
-            &baseline,
-            &baseline,
-            &installed,
-            Some(&MergeContext {
-                target: MergeTarget::Ours,
-                manifests: &manifests,
-                configurations: [&config; 3],
-                configuration: &config,
-                patches: &patches,
-                registry: None,
-            }),
-        )
-        .unwrap();
-        for output in [&converged, &merged] {
-            validate(output);
-            let doc = output.project().unwrap();
-            let pin = doc["importers"]["."]["dependencies"]["tool"]["version"]
-                .as_str()
-                .unwrap();
-            let selected = doc["catalogs"]["default"]["tool"]["version"]
-                .as_str()
-                .unwrap();
-            assert!([old, new].contains(&selected), "{runner:?} catalog");
-            let expected = if qualified {
-                format!("{package}@{selected}")
-            } else {
-                selected.to_owned()
-            };
-            assert_eq!(pin, expected, "{runner:?} importer identity");
-            assert!(
-                doc["packages"]
-                    .get(format!("{package}@{selected}"))
-                    .is_some()
-            );
+        validate(&converged);
+        // Both inputs satisfy the same final configuration. The contextual
+        // merge contract breaks this tie by target branch, not by whichever
+        // valid catalog release the resolver happened to choose.
+        for (target, expected) in [
+            (MergeTarget::Ours, &baseline),
+            (MergeTarget::Theirs, &installed),
+        ] {
+            let merged = merge(
+                &baseline,
+                &baseline,
+                &installed,
+                Some(&MergeContext {
+                    target,
+                    manifests: &manifests,
+                    configurations: [&config; 3],
+                    configuration: &config,
+                    patches: &patches,
+                    registry: None,
+                }),
+            )
+            .unwrap();
+            validate(&merged);
+            for section in ["catalogs", "importers", "packages", "snapshots"] {
+                assert_eq!(
+                    merged.project().unwrap()[section],
+                    expected.project().unwrap()[section],
+                    "{runner:?} {section}"
+                );
+            }
         }
     }
 }
@@ -210,23 +205,33 @@ fn conflicting_unknown_runner_catalog_evidence_requires_configuration() {
         .unwrap()
     };
     let legacy = make("1", "2.0.0", "1@2.0.0");
-    let shorthand = make("tool", "1.2.0", "1.2.0");
-    let result = merge(
-        &legacy,
-        &legacy,
-        &shorthand,
-        Some(&MergeContext {
-            target: MergeTarget::Ours,
-            manifests: &manifests,
-            configurations: [&config; 3],
-            configuration: &config,
-            patches: &BTreeMap::new(),
-            registry: None,
-        }),
-    );
-    assert!(
-        matches!(result, Err(locksmith::LockfileError::ResolutionRequired { path, .. }) if path == ["catalogs","default","tool"])
-    );
+    let modern = WorkspaceConfig::from_pnpm_version(&raw, &"12.21.0".parse().unwrap()).unwrap();
+    for (source, release, reference) in [
+        (&config, "1.2.0", "1.2.0"),
+        // The stale release requires repair, but identifies the own-name package.
+        (&config, "1.2.0", "2.0.0"),
+        // Source runner identity is known regardless of qualified pin spelling.
+        (&modern, "1.2.0", "tool@1.2.0"),
+    ] {
+        let shorthand = make("tool", release, reference);
+        let result = merge(
+            &legacy,
+            &legacy,
+            &shorthand,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config, &config, source],
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        );
+        assert!(
+            matches!(result, Err(locksmith::LockfileError::ResolutionRequired { path, .. }) if path == ["catalogs","default","tool"]),
+            "source reference {reference}"
+        );
+    }
 }
 
 #[test]
@@ -389,4 +394,197 @@ fn an_explicit_final_catalog_replaces_ambiguous_historical_evidence() {
         result.project().unwrap()["importers"],
         installed.project().unwrap()["importers"]
     );
+}
+
+#[test]
+fn final_catalog_identity_is_used_for_both_existing_and_new_consumers() {
+    // Identical release numbers do not identify identical registry packages.
+    // The final authored catalog and donor's qualified reference establish
+    // package "1"; the baseline's own-name release is not transferable.
+    let before = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"^1"}})).unwrap();
+    let after = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"npm:1"}})).unwrap();
+    let make = |spec: &str, package: &str, reference: &str| {
+        let key = format!("{package}@1.2.0");
+        Lockfile::parse(&json!({"lockfileVersion":"9.0",
+            "catalogs":{"default":{"tool":{"specifier":spec,"version":"1.2.0"}}},
+            "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":reference}}}},
+            "packages":{&key:{"resolution":{}}},"snapshots":{&key:{}}}).to_string()).unwrap()
+    };
+    let base = make("^1", "tool", "1.2.0");
+    let donor = make("npm:1", "1", "1@1.2.0");
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"dependencies":{"tool":"catalog:"}})),
+        ("app".into(), json!({"dependencies":{"tool":"catalog:"}})),
+    ]);
+    let patches = BTreeMap::new();
+    let output = merge(
+        &base,
+        &base,
+        &donor,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &before, &after],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    for id in [".", "app"] {
+        assert_eq!(
+            output.project().unwrap()["importers"][id]["dependencies"]["tool"]["version"],
+            "1@1.2.0"
+        );
+    }
+    assert!(
+        output.project().unwrap()["packages"]
+            .get("1@1.2.0")
+            .is_some()
+    );
+    assert!(
+        output.project().unwrap()["packages"]
+            .get("tool@1.2.0")
+            .is_none()
+    );
+    output
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &after,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+}
+
+#[test]
+fn repair_recovers_a_missing_catalog_consumer_from_qualified_parent_evidence() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"npm:1"}})).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
+    let parent = Lockfile::parse(&json!({"lockfileVersion":"9.0",
+        "catalogs":{"default":{"tool":{"specifier":"npm:1","version":"2.0.0"}}},
+        "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":"1@2.0.0"}}}},
+        "packages":{"1@2.0.0":{"resolution":{}}},"snapshots":{"1@2.0.0":{}}
+    }).to_string()).unwrap();
+    let patches = BTreeMap::new();
+    let repaired = repair(
+        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(repaired.project(), parent.project());
+    repaired
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &config,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+}
+
+#[test]
+fn malformed_catalog_importer_is_not_registry_identity_evidence() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"npm:1"}})).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
+    let valid = json!({"lockfileVersion":"9.0",
+        "catalogs":{"default":{"tool":{"specifier":"npm:1","version":"1.2.0"}}},
+        "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":"1.2.0"}}}},
+        "packages":{"tool@1.2.0":{"resolution":{}}},"snapshots":{"tool@1.2.0":{}}
+    });
+    let parent = Lockfile::parse(&valid.to_string()).unwrap();
+    let patches = BTreeMap::new();
+    for malformed in [json!("broken"), json!("unrelated@2.0.0"), json!(true)] {
+        let mut damaged = valid.clone();
+        damaged["importers"]["."]["dependencies"]["tool"]["version"] = malformed;
+        let repaired = repair(
+            &damaged.to_string(),
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[(&parent, &config)],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(repaired.project(), parent.project());
+    }
+}
+
+#[test]
+fn retired_catalog_consumers_do_not_determine_surviving_identity() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"npm:1"}})).unwrap();
+    let make = |id: &str, package: &str, version: &str, reference: &str| {
+        let key = format!("{package}@{version}");
+        Lockfile::parse(&json!({"lockfileVersion":"9.0",
+            "catalogs":{"default":{"tool":{"specifier":"npm:1","version":version}}},
+            "importers":{".":{"dependencies":{"helper":{"specifier":"1.0.0","version":"1.0.0"}}},(id):{"dependencies":{"tool":{"specifier":"catalog:","version":reference}}}},
+            "packages":{&key:{"resolution":{}},"helper@1.0.0":{"resolution":{}}},"snapshots":{&key:{},"helper@1.0.0":{}}
+        }).to_string()).unwrap()
+    };
+    let legacy = make("retired", "1", "2.0.0", "1@2.0.0");
+    let shorthand = make("app", "tool", "1.2.0", "1.2.0");
+    let patches = BTreeMap::new();
+    for survives in [false, true] {
+        let mut manifests =
+            BTreeMap::from([(".".into(), json!({"dependencies":{"helper":"1.0.0"}}))]);
+        if survives {
+            manifests.insert("app".into(), json!({"dependencies":{"tool":"catalog:"}}));
+        }
+        let output = merge(
+            &legacy,
+            &legacy,
+            &shorthand,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        let project = output.project().unwrap();
+        assert!(project["importers"].get("retired").is_none());
+        if survives {
+            for field in ["importers", "packages", "snapshots", "catalogs"] {
+                assert_eq!(project[field], shorthand.project().unwrap()[field]);
+            }
+        } else {
+            assert_eq!(
+                project["importers"],
+                json!({".":{"dependencies":{"helper":{"specifier":"1.0.0","version":"1.0.0"}}}})
+            );
+            assert!(project.get("catalogs").is_none());
+            assert_eq!(
+                project["packages"],
+                json!({"helper@1.0.0":{"resolution":{}}})
+            );
+            assert_eq!(project["snapshots"], json!({"helper@1.0.0":{}}));
+        }
+        output
+            .validate_workspace(
+                &manifests,
+                &Default::default(),
+                &config,
+                &patches,
+                Default::default(),
+                |_| Ok(None),
+            )
+            .unwrap();
+    }
 }

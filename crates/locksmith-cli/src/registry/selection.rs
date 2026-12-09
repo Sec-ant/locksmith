@@ -83,16 +83,16 @@ impl Registry {
         if self.min_age == 0 || self.age_exclusions.matches(&doc.name, version)? {
             return Ok(true);
         }
-        let published_secs = match doc.time.get(version) {
-            Some(Value::String(date)) => date.parse::<Timestamp>()?.as_second(),
+        let published = match doc.time.get(version) {
+            Some(Value::String(date)) => date.parse::<Timestamp>()?,
             Some(Value::Number(num)) => {
                 let raw = num
                     .as_i64()
                     .ok_or_else(|| format!("invalid publish time for {}@{version}", doc.name))?;
                 if !(-999_999_999_999..=999_999_999_999).contains(&raw) {
-                    raw / 1000
+                    Timestamp::from_millisecond(raw)?
                 } else {
-                    raw
+                    Timestamp::from_second(raw)?
                 }
             }
             _ => {
@@ -103,7 +103,10 @@ impl Registry {
             }
         };
         let seconds = i64::try_from(self.min_age.saturating_mul(60)).unwrap_or(i64::MAX);
-        Ok(published_secs <= self.now.saturating_sub(seconds))
+        Ok(self
+            .now
+            .checked_sub(jiff::SignedDuration::from_secs(seconds))
+            .is_ok_and(|cutoff| published <= cutoff))
     }
 
     pub(super) fn select<'p>(

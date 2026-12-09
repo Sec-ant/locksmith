@@ -81,6 +81,7 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
                             self.snapshots,
                             self.packages,
                             self.required,
+                            self.peer_matching,
                         )
                     })
                     .clone();

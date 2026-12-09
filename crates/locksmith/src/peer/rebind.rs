@@ -384,20 +384,21 @@ impl<'a> Merger<'a> {
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
-        let candidates = self.index.candidates().get(key.as_str())?.clone();
+        let release = pin::PackageKey::from_record(&key);
+        let candidates = self.release_candidates(release)?.to_vec();
         let order = self
             .preferred_sources
             .unwrap_or_else(|| fallback_source_order(side));
         for source in order {
             for (candidate, _) in &candidates {
                 if self.documents[source]
-                    .and_then(|doc| doc.get("snapshots")?.get(*candidate))
+                    .and_then(|doc| doc.get("snapshots")?.get(candidate.as_str()))
                     .is_none()
                 {
                     continue;
                 }
                 if let Some(resolved) =
-                    self.recontextualize_source(source, candidate, &scope, &scope)
+                    self.recontextualize_source(source, candidate.as_str(), &scope, &scope)
                 {
                     return Some(reference(name, &resolved));
                 }

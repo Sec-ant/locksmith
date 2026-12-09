@@ -10,7 +10,7 @@ use locksmith::{
 };
 use proptest::prelude::*;
 use serde_json::json;
-use std::{fs, path::Path, process::Command};
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 #[path = "../support/graph/scopes.rs"]
 mod scopes;
@@ -48,6 +48,45 @@ fn prepare(dir: &Path, graph: &ScopedGraph, scopes: &[Scope], registry: &str) {
 }
 
 type Observation = (String, Vec<String>, Option<String>);
+
+/// For these acyclic fixtures every reachable release is fixed by the same
+/// declarations, override and lexical peer providers in both installations.
+/// Inspect complete records along the independently enumerated paths: equal
+/// terminal releases alone do not identify equal nested peer instances.
+fn assert_native_acyclic_graph(
+    doc: &serde_json::Value,
+    witness: &serde_json::Value,
+    checks: &[Observation],
+    operation: &str,
+) {
+    let mut reached = BTreeSet::new();
+    for (id, path, _) in checks {
+        let actual = scopes::trace_path(doc, id, path);
+        let expected = scopes::trace_path(witness, id, path);
+        assert_eq!(
+            actual, expected,
+            "{operation}: {id} -> {path:?}: full reference and group trace"
+        );
+        for (name, edge) in path.iter().zip(actual) {
+            if let Some((_, reference)) = edge {
+                let key = format!("{name}@{reference}");
+                if reached.insert(key.clone()) {
+                    assert_eq!(
+                        doc["snapshots"][&key], witness["snapshots"][&key],
+                        "{operation}: snapshot {key}"
+                    );
+                    // The generated registry references use a release followed
+                    // only by peer suffixes (no aliases or source protocols).
+                    let package = format!("{name}@{}", reference.split('(').next().unwrap());
+                    assert_eq!(
+                        doc["packages"][&package], witness["packages"][&package],
+                        "{operation}: package {package}"
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// Resolve from each consumer's real module location, including re-entry into a peer cycle.
 fn observe_node(dir: &Path, paths: &[Observation]) -> Vec<Option<String>> {
@@ -152,6 +191,9 @@ impl Workspace<'_> {
             fresh.project().unwrap()["importers"],
             "{name}: peer instance identity"
         );
+        if !self.graph.cycle {
+            assert_native_acyclic_graph(doc, fresh.project().unwrap(), checks, name);
+        }
         let dir = self.root.join(name);
         prepare(&dir, self.graph, layout, self.registry);
         let text = lock.to_yaml(FormatOptions::default()).unwrap();
@@ -201,8 +243,6 @@ fn converge_edits(
 }
 
 fn compare(graph: &ScopedGraph, initial_host: u8, initial_accent: u8) {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
     let base = [
         Scope {
             host: initial_host,
@@ -217,6 +257,12 @@ fn compare(graph: &ScopedGraph, initial_host: u8, initial_accent: u8) {
     ours[0].host = (initial_host + 2) % 3;
     let mut theirs = base;
     theirs[1].accent = Some((initial_accent + 1) % 3);
+    compare_layouts(graph, base, ours, theirs);
+}
+
+fn compare_layouts(graph: &ScopedGraph, base: [Scope; 2], ours: [Scope; 2], theirs: [Scope; 2]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
     let final_scopes = [ours[0], theirs[1]];
     with_registry(graph.registry(), root, |registry| {
         let workspace = Workspace {
@@ -276,6 +322,15 @@ fn compare(graph: &ScopedGraph, initial_host: u8, initial_accent: u8) {
             );
         }
         let repaired = repair(&input, &context_for_repair).unwrap();
+        // Here the single missing record has an exact parent witness. This
+        // repair must restore the complete original graph even with cycles.
+        for section in ["importers", "packages", "snapshots"] {
+            assert_eq!(
+                repaired.project().unwrap()[section],
+                witness.project().unwrap()[section],
+                "repair: {section}"
+            );
+        }
         workspace.verify("repaired", &repaired, &final_scopes, &witness, &checks);
         let converged = converge_edits(graph, &old, &witness, &base, &final_scopes);
         workspace.verify("converged", &converged, &final_scopes, &witness, &checks);
@@ -296,6 +351,40 @@ proptest! {
         compare(&ScopedGraph { shadow, cycle, auto_install, reverse_overrides,
             last_override_wins: override_tie_break()==OverrideTieBreak::Last }, initial_host, initial_accent);
     }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN, Node and tar; uses a loopback npm registry"]
+fn acyclic_scoped_edits_match_complete_native_graph() {
+    let graph = ScopedGraph {
+        shadow: vec![None, Some(0)],
+        cycle: false,
+        auto_install: false,
+        reverse_overrides: false,
+        last_override_wins: override_tie_break() == OverrideTieBreak::Last,
+    };
+    let base = [
+        Scope {
+            host: 0,
+            accent: Some(0),
+        },
+        Scope {
+            host: 1,
+            accent: Some(1),
+        },
+    ];
+    // Unlike compare's added optional provider, this branch removes one
+    // while another importer changes host. The same competing tool override
+    // policy must survive along the exact ordinary and peer paths.
+    let ours = [Scope { host: 2, ..base[0] }, base[1]];
+    let theirs = [
+        base[0],
+        Scope {
+            accent: None,
+            ..base[1]
+        },
+    ];
+    compare_layouts(&graph, base, ours, theirs);
 }
 
 #[test]

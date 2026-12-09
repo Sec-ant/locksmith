@@ -14,12 +14,13 @@ pub(super) type TarballPins = BTreeMap<(String, String), Vec<(String, &'static s
 
 pub(super) fn repair<'a>(
     doc: &'a Value,
-    metadata: &Value,
+    resolved_metadata: &resolve::metadata::ResolvedMetadata<'_>,
     evidence: &Evidence<'_>,
     effective_manifests: bool,
     tarball_pins: &mut TarballPins,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
+    let metadata = &resolved_metadata.document;
     let mut result = Cow::Borrowed(doc);
     let mut donor = None;
     let mut used_catalogs = BTreeSet::new();
@@ -133,7 +134,7 @@ pub(super) fn repair<'a>(
                 used_catalogs.insert((catalog.to_owned(), name.to_owned()));
                 update_catalog(
                     &mut result,
-                    metadata,
+                    resolved_metadata,
                     context,
                     catalog,
                     name,
@@ -272,7 +273,7 @@ pub(super) fn check_tarballs(
 #[allow(clippy::too_many_arguments)]
 fn update_catalog(
     result: &mut Cow<'_, Value>,
-    metadata: &Value,
+    resolved_metadata: &resolve::metadata::ResolvedMetadata<'_>,
     context: &super::ParentSlots<'_>,
     catalog: &str,
     name: &str,
@@ -283,14 +284,16 @@ fn update_catalog(
     // pnpm accepts a satisfied importer even when the lock contains
     // no snapshot for this catalog entry.
     let config = context.configuration;
+    let metadata = &resolved_metadata.document;
+    let interpreted = resolved_metadata
+        .catalog(catalog, name)
+        .expect("configured catalog");
     let current = result["catalogs"][catalog].get(name);
     let entry_fits = |entry: &Value| {
         if workspace_link.is_some() {
-            catalog::link_entry_fits(range, entry, Some(config))
-        } else if let Some(pin) = retained {
-            catalog::entry_version_with_pin(range, entry, pin, Some(config)).is_some()
+            interpreted.link_entry_fits(entry)
         } else {
-            catalog_fits(range, entry, config)
+            interpreted.entry_version(entry).is_some()
         }
     };
     let tarball = catalog::is_tarball_url(range);
@@ -308,36 +311,27 @@ fn update_catalog(
         None => tarball || retained.is_none(),
     };
     if needs_entry {
-        let proposed = metadata["catalogs"][catalog].get(name).filter(|_| {
-            // An inferred numeric alias has stronger importer provenance than
-            // a catalog header proposed from other inputs. Rebuild a stale header
-            // from the retained release instead of adopting a different version.
-            retained.is_none_or(|pin| {
-                pin::pinned_specifier(range, pin, Some(config)) == config.registry_specifier(range)
-            })
-        });
+        let proposed = metadata["catalogs"][catalog].get(name);
         let entry = if let Some(entry) = proposed.filter(|e| entry_fits(e)) {
             entry.clone()
         } else if let Some(pin) = retained.filter(|_| !tarball) {
             let version = if let Some((_, pkg)) = workspace_link {
                 pkg.and_then(|p| p["version"].as_str())
-                    .filter(|v| catalog::version_fits(range, v, Some(range), Some(config)))
+                    .filter(|v| interpreted.version_fits(v, true))
                     .unwrap_or(range)
                     .to_owned()
             } else {
                 let base = pin::package_key(pin);
-                let effective = pin::pinned_specifier(range, pin, Some(config));
-                let target = pin::alias(effective).map_or(name, |(target, _)| target);
+                let target = interpreted.target_range(name).0;
                 pin::version_from_pin(name, target, base)
                     .unwrap_or(base)
                     .to_owned()
             };
             json!({"specifier":range,"version":version})
         } else {
-            return Err(resolve::published::need_version(
+            return Err(resolve::published::need_publication(
                 &["catalogs", catalog, name],
-                name,
-                range,
+                interpreted.registry_request(name),
                 config,
                 context.registry,
                 "missing catalog resolution".into(),

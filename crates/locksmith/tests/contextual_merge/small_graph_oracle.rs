@@ -29,7 +29,7 @@ fn spec(major: Option<u8>) -> String {
 
 const IMPORTERS: [&str; 2] = [".", "app"];
 
-fn branch(bindings: [Binding; 2]) -> Lockfile {
+fn branch_doc(bindings: [Binding; 2]) -> Value {
     let mut doc = json!({"lockfileVersion":"9.0",
         "settings":{"autoInstallPeers":true, "excludeLinksFromLockfile":false},
         "importers":{}, "packages":{}, "snapshots":{}});
@@ -49,7 +49,11 @@ fn branch(bindings: [Binding; 2]) -> Lockfile {
         doc["snapshots"][format!("plugin@{instance}")] =
             json!({"dependencies":{"host":host,"leaf":leaf}});
     }
-    Lockfile::parse(&doc.to_string()).unwrap()
+    doc
+}
+
+fn branch(bindings: [Binding; 2]) -> Lockfile {
+    Lockfile::parse(&branch_doc(bindings).to_string()).unwrap()
 }
 
 // Enumerate assignments from the finite universe, independently of branch order,
@@ -170,12 +174,21 @@ fn check(inputs: [[Binding; 2]; 3], requests: [Request; 2], target: MergeTarget)
         );
     }
     assert!(
-        joint.iter().any(|pair| IMPORTERS
-            .into_iter()
-            .zip(requests)
-            .zip(pair)
-            .all(|((id, request), binding)| observes(doc, id, request, *binding))),
-        "no joint assignment justifies the importers: {doc}; candidates: {joint:?}"
+        joint.iter().any(|pair| {
+            if !IMPORTERS
+                .into_iter()
+                .zip(requests)
+                .zip(pair)
+                .all(|((id, request), binding)| observes(doc, id, request, *binding))
+            {
+                return false;
+            }
+            let expected = branch_doc(*pair);
+            ["packages", "snapshots"]
+                .into_iter()
+                .all(|table| doc[table] == expected[table])
+        }),
+        "no joint assignment justifies the complete reachable graph: {doc}; candidates: {joint:?}"
     );
     for (i, importer) in IMPORTERS.into_iter().enumerate() {
         let preferred = match target {

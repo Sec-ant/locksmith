@@ -34,6 +34,23 @@ impl Plan {
 /// Find exact, consumer-specific corrections. An installed lock can also
 /// witness records discarded when convergence selected a baseline subtree.
 pub(crate) fn plan(
+    graph: graph::RawGraph<'_>,
+    cfg: &WorkspaceConfig,
+    installed: Option<&Value>,
+) -> Result<Plan, LockfileError> {
+    plan_inner(graph.document(), cfg, installed, None)
+}
+
+/// Repair may preserve unrelated stale records. Its verified reachable scope
+/// binds the closure to the exact document used for extension planning.
+pub(crate) fn plan_scoped(
+    graph: &graph::ScopedGraph<'_>,
+    cfg: &WorkspaceConfig,
+) -> Result<Plan, LockfileError> {
+    plan_inner(graph.document(), cfg, None, Some(graph.closure()))
+}
+
+fn plan_inner(
     doc: &Value,
     cfg: &WorkspaceConfig,
     installed: Option<&Value>,
@@ -127,7 +144,7 @@ pub(crate) fn plan(
         let mut changes = Vec::new();
         for (name, spec) in targets {
             let edge = graph::dependency(body, name);
-            if edge.is_some_and(|(_, pin)| catalog::accepts_pin(name, spec, pin, doc, Some(cfg))) {
+            if edge.is_some_and(|(_, pin)| catalog::accepts_pin(name, spec, pin, doc, cfg)) {
                 continue;
             }
             let pin = peers

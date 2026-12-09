@@ -1,7 +1,12 @@
 //! Interpret dependency specifiers and the package locators recorded in a lockfile.
+mod identity;
 mod selectors;
 mod suffix;
 
+pub(crate) use identity::{
+    ImporterReference, PackageKey, SnapshotKey, SnapshotLocator, SnapshotReference,
+};
+pub(crate) use identity::{find_snapshot, write_named as write_snapshot_key};
 pub(crate) use selectors::{selector, split_override};
 
 use crate::{
@@ -207,7 +212,7 @@ pub(crate) fn retains_declared_release(
         return true;
     }
     if range.starts_with("npm:") || config.valid_range(range) {
-        return range_accepts(name, range, reference, Some(config));
+        return range_accepts(name, range, reference, config);
     }
     same
 }
@@ -218,9 +223,9 @@ pub(crate) fn exact_legacy_release_matches(
     name: &str,
     specifier: &str,
     reference: &str,
-    configuration: Option<&WorkspaceConfig>,
+    configuration: &WorkspaceConfig,
 ) -> bool {
-    if !configuration.is_some_and(|config| config.runner_semantics().javascript_resolver()) {
+    if !configuration.runner_semantics().javascript_resolver() {
         return false;
     }
     let (target, release) = alias(specifier).unwrap_or((name, specifier));
@@ -233,14 +238,11 @@ pub(crate) fn range_accepts(
     name: &str,
     specifier: &str,
     reference: &str,
-    configuration: Option<&WorkspaceConfig>,
+    configuration: &WorkspaceConfig,
 ) -> bool {
     let (target, range) = alias(specifier).unwrap_or((name, specifier));
     let version = version_from_pin(name, target, package_key(reference));
-    configuration.map_or_else(
-        || matches_version(range, version),
-        |config| config.version_matches(range, version),
-    )
+    configuration.version_matches(range, version)
 }
 
 pub(crate) fn version_from_pin<'a>(name: &str, target: &str, pin: &'a str) -> Option<&'a str> {
@@ -269,8 +271,8 @@ mod tests {
             }
             assert_eq!(config.version_matches(range, Some("1.2.0")), legacy);
             assert!(!config.version_matches(range, Some("0.9.0")));
-            assert_eq!(range_accepts("leaf", range, "1.2.0", Some(&config)), legacy);
-            assert!(!range_accepts("leaf", range, "0.9.0", Some(&config)));
+            assert_eq!(range_accepts("leaf", range, "1.2.0", &config), legacy);
+            assert!(!range_accepts("leaf", range, "0.9.0", &config));
             if legacy {
                 assert_eq!(
                     config.registry_request("leaf", "npm:> =1.0.0"),

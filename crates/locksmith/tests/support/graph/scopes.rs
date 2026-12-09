@@ -1,6 +1,6 @@
 //! Registry manifests and observations shared by the synthetic and installed workspace tests.
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope {
@@ -100,9 +100,11 @@ impl ScopedGraph {
         packages
     }
 
-    /// Ordinary edge groups come from the generated package manifests,
-    /// independently of the lockfile metadata or the implementation's
-    /// provider selection. Peer-only edges can have runner-specific placement.
+    /// Compare the complete ordinary edge sets of each reached instance
+    /// against the generated registry manifests. Merely observing expected
+    /// paths misses an added, otherwise valid dependency. Peer-only edges can
+    /// have runner-specific placement; their bindings and optional absence
+    /// are checked by the scope observations.
     pub fn assert_declaration_groups(
         &self,
         doc: &Value,
@@ -113,16 +115,17 @@ impl ScopedGraph {
             .iter()
             .map(|manifest| (manifest["name"].as_str().unwrap(), manifest))
             .collect();
+        let mut reached = BTreeSet::new();
         for (id, path, _) in observations {
             let trace = trace_path(doc, id, path);
-            for (i, child) in path.iter().enumerate().skip(1) {
-                let declaration = declarations[path[i - 1].as_str()];
-                for group in ["dependencies", "optionalDependencies"] {
-                    if declaration[group].get(child).is_some() {
-                        assert_eq!(
-                            trace[i].map(|(group, _)| group),
-                            Some(group),
-                            "{id} -> {path:?}: registry-declared edge group at {child}"
+            for (name, edge) in path.iter().zip(trace) {
+                if let Some((_, reference)) = edge {
+                    let key = format!("{name}@{reference}");
+                    if reached.insert(key.clone()) {
+                        assert_snapshot_declarations(
+                            &doc["snapshots"][&key],
+                            declarations[name.as_str()],
+                            &key,
                         );
                     }
                 }
@@ -188,6 +191,63 @@ impl ScopedGraph {
             }
         }
         checks
+    }
+}
+
+fn assert_snapshot_declarations(snapshot: &Value, declaration: &Value, key: &str) {
+    let groups = ["dependencies", "optionalDependencies"];
+    // An ordinary declaration of the same name takes precedence over its
+    // peer metadata; only names that are exclusively peers can move groups.
+    let ordinary: BTreeSet<_> = groups
+        .into_iter()
+        .flat_map(|group| {
+            declaration[group]
+                .as_object()
+                .into_iter()
+                .flat_map(|entries| entries.keys())
+        })
+        .map(String::as_str)
+        .collect();
+    let mut seen = BTreeSet::new();
+    for group in groups {
+        let expected: BTreeSet<_> = declaration[group]
+            .as_object()
+            .into_iter()
+            .flat_map(|entries| entries.keys())
+            .map(String::as_str)
+            .collect();
+        let mut actual = BTreeSet::new();
+        for name in snapshot
+            .get(group)
+            .map(|value| value.as_object().expect("snapshot dependency group"))
+            .into_iter()
+            .flat_map(|entries| entries.keys())
+            .map(String::as_str)
+        {
+            assert!(seen.insert(name), "{key}: duplicate edge {name}");
+            if ordinary.contains(name) || declaration["peerDependencies"].get(name).is_none() {
+                actual.insert(name);
+            }
+        }
+        assert_eq!(actual, expected, "{key}: complete ordinary {group}");
+    }
+    assert!(
+        snapshot
+            .get("devDependencies")
+            .is_none_or(|v| v.as_object().is_some_and(serde_json::Map::is_empty)),
+        "{key}: invalid snapshot devDependencies"
+    );
+    for peer in declaration["peerDependencies"]
+        .as_object()
+        .into_iter()
+        .flat_map(|entries| entries.keys())
+    {
+        if declaration["peerDependenciesMeta"][peer]["optional"] != true {
+            assert!(
+                seen.contains(peer.as_str()),
+                "{key}: required peer {peer} is missing"
+            );
+        }
     }
 }
 

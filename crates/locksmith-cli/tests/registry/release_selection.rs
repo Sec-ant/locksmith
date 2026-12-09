@@ -731,3 +731,62 @@ fn reference_time_preserves_historical_release_selection() {
     );
     assert_eq!(registry.finish().len(), 5);
 }
+
+#[test]
+fn minimum_release_age_preserves_fractional_publication_cutoffs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "lib",
+            json!({"name":"lib","dist-tags":{"latest":"1.1.0"},
+            "time":{"1.0.0":"2024-01-14T23:59:00.100Z","1.1.0":"2024-01-14T23:59:00.900Z"},
+            "versions":{"1.0.0":{},"1.1.0":{}}}),
+        ),
+        (
+            "numeric",
+            json!({"name":"numeric","dist-tags":{"latest":"1.1.0"},
+            "time":{"1.0.0":1705276740_i64,"1.1.0":1705276740900_i64},
+            "versions":{"1.0.0":{},"1.1.0":{}}}),
+        ),
+    ]));
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for (reference, expected) in [
+        ("2024-01-15T00:00:00.100Z", "1.0.0"),
+        ("2024-01-15T00:00:00.900Z", "1.1.0"),
+    ] {
+        let config = json!({"registry":registry.base,"minimumReleaseAge":1,
+            "minimumReleaseAgeStrict":true,"pmOnFail":"ignore","referenceTime":reference});
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{
+            "packageManager":"pnpm@12.23.0","dependencies":{"lib":"^1","numeric":"^1"}}},
+            "configuration":config,"configurations":[config,config,config]}),
+        );
+        let mut process = command(root, CLI);
+        process.args([
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ]);
+        process.env_remove("PNPM_CONFIG_REFERENCE_TIME");
+        process.env_remove("pnpm_config_reference_time");
+        let graph = output(process.output().unwrap());
+        for name in ["lib", "numeric"] {
+            assert_eq!(
+                graph["importers"]["."]["dependencies"][name]["version"],
+                expected
+            );
+        }
+    }
+    assert_eq!(registry.finish().len(), 4);
+}

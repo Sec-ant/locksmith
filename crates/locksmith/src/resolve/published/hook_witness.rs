@@ -277,7 +277,7 @@ fn verify_hook_edges(
             }
             continue;
         }
-        if accepts_pin(name, spec, locked, doc, Some(config)) {
+        if accepts_pin(name, spec, locked, doc, config) {
             continue;
         }
         let (target, selector) = config.registry_request(name, spec);

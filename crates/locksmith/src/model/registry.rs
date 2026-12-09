@@ -373,11 +373,8 @@ impl RegistryMetadata {
         let valid = match request {
             RegistryRequest::Manifest { .. } => version == selector,
             RegistryRequest::Version { .. } => match DependencyRange::parse(selector, runner) {
-                Some(range) => {
-                    selector == "*"
-                        || DependencyVersion::parse(version, runner)
-                            .is_some_and(|v| range.matches(&v))
-                }
+                Some(range) => DependencyVersion::parse(version, runner)
+                    .is_some_and(|v| selector == "*" || range.matches(&v)),
                 None if js_semver::Version::parse(selector).is_ok() => version == selector,
                 None => {
                     pin::is_dist_tag(selector)
@@ -611,6 +608,26 @@ mod legacy_release_contract {
                 )
                 .is_err()
             );
+            let wildcard = RegistryRequest::version("leaf", "*", profile).unwrap();
+            for (release, accepted) in [
+                ("1.2.0", true),
+                ("1.2.0-beta.1", true),
+                ("1.0.900719925474100", legacy),
+            ] {
+                assert_eq!(
+                    data.insert_with_runner(
+                        &wildcard,
+                        publication(release),
+                        "https://example.org/",
+                        false,
+                        None,
+                        profile,
+                    )
+                    .is_ok(),
+                    accepted,
+                    "{runner}: wildcard {release}"
+                );
+            }
         }
     }
 

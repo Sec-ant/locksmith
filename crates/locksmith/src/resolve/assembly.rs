@@ -45,13 +45,14 @@ pub(super) fn assemble(
     output["snapshots"] = json!({});
     output["packages"] = json!({});
     let mut pending = Vec::new();
-    let mut catalog_sources = BTreeMap::<String, [bool; 4]>::new();
+    let mut catalog_sources = BTreeMap::<pin::PackageKey<String>, [bool; 4]>::new();
     for (_, record) in graph::section(output, "importers").into_iter().flatten() {
         for group in schema::DEPENDENCY_GROUPS {
             for (name, dep) in graph::section(record, group).into_iter().flatten() {
-                let value = dep["version"].as_str().expect("selected version");
-                if !value.starts_with("link:") {
-                    let key = peers.snapshot_key(name, value);
+                let reference = pin::ImporterReference::from_record(dep).expect("selected version");
+                let value = reference.as_str();
+                if let Some(locator) = reference.snapshot() {
+                    let key = peers.typed_snapshot_key(name, locator);
                     if let Some(spec) = dep["specifier"]
                         .as_str()
                         .filter(|s| s.starts_with("catalog:"))
@@ -59,20 +60,13 @@ pub(super) fn assemble(
                     {
                         // A URL-keyed package can have a different version on each side.
                         // Every instance shares the package record written for this key.
-                        let package = pin::package_key(&key);
+                        let package = key.package();
                         let allowed = catalog_sources
                             .entry(package.to_owned())
                             .or_insert([true; 4]);
                         for (side, doc) in docs.iter().enumerate() {
-                            allowed[side] &= doc["packages"].get(package).is_some()
-                                && crate::model::catalog::accepts_pin_from(
-                                    name,
-                                    spec,
-                                    value,
-                                    output,
-                                    doc,
-                                    Some(sources.configuration),
-                                );
+                            allowed[side] &= doc["packages"].get(package.as_str()).is_some()
+                                && sources.accepts_pin_from(name, spec, value, output, doc);
                         }
                     }
                     pending.push(key);
@@ -83,24 +77,28 @@ pub(super) fn assemble(
     let catalog_fits = |key: &str, side: usize| {
         catalog_sources.is_empty()
             || catalog_sources
-                .get(pin::package_key(key))
+                .get(pin::SnapshotKey::from_record(key).package().as_str())
                 .is_none_or(|allowed| allowed[side])
     };
     let mut seen = BTreeSet::new();
     let mut extended = false;
     loop {
         let mut new_peers = PeerChanges::default();
-        while let Some(key) = pending.pop() {
-            if !seen.insert(key.clone()) || output["snapshots"].get(&key).is_some() {
+        while let Some(instance) = pending.pop() {
+            if !seen.insert(instance.clone())
+                || output["snapshots"].get(instance.as_str()).is_some()
+            {
                 continue;
             }
+            let key = instance.into_string();
             if !sources.authorized_patch(&key, output) {
                 return Err(missing(
                     &["snapshots", &key],
                     "instance does not use the final patch",
                 ));
             }
-            let package_key = pin::package_key(&key);
+            let package = pin::SnapshotKey::from_record(&key).package();
+            let package_key = package.as_str();
             let mut selected = None;
             let mut reconstructed = None;
             let mut order = source_order;
@@ -261,11 +259,12 @@ pub(super) fn assemble(
             }
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(&body, group).into_iter().flatten() {
-                    let value = value.as_str().ok_or_else(|| {
+                    let reference = pin::SnapshotReference::from_record(value);
+                    let reference = reference.ok_or_else(|| {
                         missing(&["snapshots", &key, name], "expected dependency reference")
                     })?;
-                    if !value.starts_with("link:") {
-                        pending.push(peers.snapshot_key(name, value));
+                    if let Some(locator) = reference.snapshot() {
+                        pending.push(peers.typed_snapshot_key(name, locator));
                     }
                 }
             }
@@ -309,7 +308,10 @@ pub(super) fn assemble(
                                 .is_some()
                     })
                 })
-        })?;
+        })?
+        .into_iter()
+        .map(pin::SnapshotKey::from_record_owned)
+        .collect();
         if pending.is_empty() {
             break;
         }

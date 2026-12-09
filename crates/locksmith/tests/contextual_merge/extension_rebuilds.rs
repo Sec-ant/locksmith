@@ -109,6 +109,87 @@ fn package_extensions_only_restrict_sources_for_matching_packages() {
 }
 
 #[test]
+fn retiring_a_provider_extension_uses_the_consumers_peer_declaration() {
+    let before = cfg(&json!({"packageExtensions":{"host@1":{"dependencies":{"leaf":"1.0.0"}}}}));
+    let after = cfg(&json!({}));
+    let old = Lockfile::parse(
+        &json!({
+            "lockfileVersion":"9.0",
+            "packageExtensionsChecksum":"34ef0037d356c29dddf818d21913a435",
+            "importers":{".":{"dependencies":{
+                "host":{"specifier":"1.0.0","version":"1.0.0"},
+                "plugin":{"specifier":"1.0.0","version":"1.0.0(host@1.0.0)"}
+            }}},
+            "packages":{
+                "host@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}},
+                "plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^2"}}
+            },
+            "snapshots":{
+                "host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},
+                "plugin@1.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0"}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    old.validate_workspace(
+        &BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"host":"1.0.0","plugin":"1.0.0"}}),
+        )]),
+        &Default::default(),
+        &before,
+        &BTreeMap::new(),
+        Default::default(),
+        |_| Ok(None),
+    )
+    .unwrap();
+    let upgraded = Lockfile::parse(
+        &json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"host":{"specifier":"2.0.0","version":"2.0.0"}}}},
+            "packages":{"host@2.0.0":{"resolution":{}}},"snapshots":{"host@2.0.0":{}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"plugin":"1.0.0"}}))]);
+    let output = merge(
+        &old,
+        &old,
+        &upgraded,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &before, &after],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let project = output.project().unwrap();
+    assert_eq!(
+        project["importers"]["."]["dependencies"]["plugin"]["version"],
+        "1.0.0(host@2.0.0)"
+    );
+    assert_eq!(
+        project["snapshots"]["plugin@1.0.0(host@2.0.0)"]["dependencies"]["host"],
+        "2.0.0"
+    );
+    output
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &after,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+}
+
+#[test]
 fn changed_extensions_rebind_nested_instances_and_propagate_new_peers() {
     let make = |wrapper: u8, a: u8, b: u8, extended: bool| {
         let suffix = format!(

@@ -52,10 +52,21 @@ pub(super) fn checked_checksum(doc: &Value, cfg: &WorkspaceConfig) -> Result<(),
     }
 }
 
+/// An unknown runner may interpret an npm: catalog as either a legacy
+/// package alias or an own-name shorthand; equal headers do not attest identity.
+pub(super) fn ambiguous_catalog_identity(config: &WorkspaceConfig) -> bool {
+    config.pnpm_version.is_none()
+        && config
+            .catalogs
+            .values()
+            .flat_map(|entries| entries.values())
+            .any(|specifier| config.registry_specifier(specifier) != specifier)
+}
+
 pub(super) fn apply(
-    baseline: &Lockfile,
+    baseline: &crate::lockfile::CheckedProjectLockfile<'_, '_>,
     candidate: &Lockfile,
-    [before, after]: [&WorkspaceConfig; 2],
+    after: &WorkspaceConfig,
     inputs: super::ChangeSet<'_>,
     registry: Option<&crate::RegistryMetadata>,
     inferred: bool,
@@ -66,9 +77,11 @@ pub(super) fn apply(
             .as_ref()
             .and_then(Value::as_object)
     }
-    let base = baseline
-        .project()
-        .ok_or_else(|| missing(&[], "missing baseline project lockfile"))?;
+    let checked = baseline.project();
+    let base = checked.document();
+    let before = checked
+        .configuration()
+        .expect("baseline checked against workspace configuration");
     let donor = candidate
         .project()
         .ok_or_else(|| missing(&[], "missing installed project lockfile"))?;
@@ -81,10 +94,26 @@ pub(super) fn apply(
         .into_iter()
         .flatten()
         .eq(rules(after).into_iter().flatten());
+    let docs = [base, donor];
+    let configs = [before, after];
+    let catalogs_changed =
+        before.catalogs != after.catalogs || base.get("catalogs") != donor.get("catalogs");
+    let catalog_evidence = if !catalogs_changed
+        && configs
+            .iter()
+            .any(|config| ambiguous_catalog_identity(config))
+    {
+        Some(rules::CatalogEvidence::new(docs, configs)?)
+    } else {
+        None
+    };
     if before == after
         && !changes_overrides
         && !changes_extensions
-        && base.get("catalogs") == donor.get("catalogs")
+        && !catalogs_changed
+        && !catalog_evidence
+            .as_ref()
+            .is_some_and(rules::CatalogEvidence::identities_changed)
     {
         return Ok(None);
     }
@@ -106,8 +135,10 @@ pub(super) fn apply(
     }
     checked_checksum(base, before)?;
     checked_checksum(donor, after)?;
-    let docs = [base, donor];
-    let configs = [before, after];
+    let catalog_evidence = match catalog_evidence {
+        Some(evidence) => evidence,
+        None => rules::CatalogEvidence::new(docs, configs)?,
+    };
     let header = override_header(docs, configs, root, changes_overrides)?;
     let names = if changes_overrides {
         rules::override_names(docs)
@@ -156,12 +187,11 @@ pub(super) fn apply(
         BTreeSet::new()
     };
     let mut output = base.clone();
-    let catalog_roots =
-        if before.catalogs != after.catalogs || base.get("catalogs") != donor.get("catalogs") {
-            rules::catalogs(&mut output, docs, configs, &affected)?
-        } else {
-            RootChoices::new()
-        };
+    let catalog_roots = if catalogs_changed || catalog_evidence.identities_changed() {
+        rules::catalogs(&mut output, docs, configs, &affected, &catalog_evidence)?
+    } else {
+        RootChoices::new()
+    };
     match header {
         OverrideHeader::Keep => {}
         OverrideHeader::Replace(value) => output["overrides"] = value,
@@ -172,7 +202,14 @@ pub(super) fn apply(
                 .remove("overrides");
         }
     }
-    let roots = rules::importer_choices(docs, configs, &output, &names, catalog_roots)?;
+    let roots = rules::importer_choices(
+        docs,
+        configs,
+        &output,
+        &names,
+        catalog_roots,
+        &catalog_evidence,
+    )?;
     if let Some(checksum) = donor.get("packageExtensionsChecksum") {
         output["packageExtensionsChecksum"] = checksum.clone();
     } else {
@@ -210,7 +247,7 @@ pub(super) fn apply(
         unprojected = walk.materialize(&mut output)?;
     }
     Ok(Some((
-        baseline.converged_project(output, candidate),
+        baseline.lockfile().converged_project(output, candidate),
         Projection {
             roots,
             bindings,
@@ -560,7 +597,7 @@ impl Projector<'_> {
                                 .any(|m| m.importer == id && m.before != m.after))
                     {
                         let fits = current["specifier"].as_str().is_some_and(|s| {
-                            catalog::accepts_pin(name, s, pin, output, Some(self.config))
+                            catalog::accepts_pin(name, s, pin, output, self.config)
                         });
                         if !fits {
                             continue;

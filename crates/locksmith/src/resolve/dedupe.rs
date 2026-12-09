@@ -6,8 +6,8 @@ use node_semver::Version;
 use serde_json::json;
 
 use super::{GraphSources, published};
+use crate::model::pin::reference;
 use crate::{LockfileError, Value, model::graph, model::pin, model::schema};
-use crate::{model::catalog::accepts_pin, model::pin::reference};
 
 struct Edge<'a> {
     parent: &'a str,
@@ -183,11 +183,5 @@ fn allows(
     else {
         return Ok(false);
     };
-    Ok(accepts_pin(
-        edge.name,
-        &range,
-        pin,
-        output,
-        Some(sources.configuration),
-    ))
+    Ok(sources.accepts_pin_from(edge.name, &range, pin, output, output))
 }

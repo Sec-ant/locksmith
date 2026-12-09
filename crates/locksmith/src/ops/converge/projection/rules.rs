@@ -23,19 +23,21 @@ fn catalog_pin_fits(
     (document, links): (&Value, &graph::LinkedProjects<'_>),
     importer: &str,
     name: &str,
-    spec: &str,
+    spec: catalog::CatalogSpecifier<'_, '_>,
     pin: &str,
     entry: Option<&Value>,
     config: &WorkspaceConfig,
 ) -> bool {
     if let Some(path) = pin.strip_prefix("link:") {
         links.contains_target(importer, path)
-            && entry.is_none_or(|entry| catalog::link_entry_fits(spec, entry, Some(config)))
-            && catalog_link_destination(spec, importer, config).is_none_or(|(from, declared)| {
-                graph::linked_importer(importer, path) == graph::linked_importer(from, declared)
-            })
+            && entry.is_none_or(|entry| spec.link_entry_fits(entry))
+            && catalog_link_destination(spec.declared(), importer, config).is_none_or(
+                |(from, declared)| {
+                    graph::linked_importer(importer, path) == graph::linked_importer(from, declared)
+                },
+            )
     } else {
-        catalog::consumer_fits(document, name, spec, pin, entry, Some(config))
+        spec.consumer_fits(document, name, pin, entry)
     }
 }
 
@@ -83,15 +85,91 @@ pub(in crate::ops::converge) fn checked_overrides(
     Ok(expected.or_else(|| actual.cloned()))
 }
 
+/// Interpret the shared catalog once per source and installed artifact,
+/// using each side's complete consumer evidence. A retained candidate must
+/// satisfy the selected final interpretation, rather than create its own.
+type InterpretedCatalogs<'cfg> =
+    BTreeMap<&'cfg str, BTreeMap<&'cfg str, catalog::CatalogSpecifier<'cfg, 'cfg>>>;
+
+pub(super) struct CatalogEvidence<'doc, 'cfg> {
+    consumers: [catalog::Consumers<'doc>; 2],
+    interpreted: [InterpretedCatalogs<'cfg>; 2],
+}
+
+impl<'doc, 'cfg> CatalogEvidence<'doc, 'cfg> {
+    pub(super) fn new(
+        docs: [&'doc Value; 2],
+        configs: [&'cfg WorkspaceConfig; 2],
+    ) -> Result<Self, LockfileError> {
+        let consumers = [0, 1].map(|side| {
+            if configs[side].catalogs.is_empty() {
+                catalog::Consumers::new()
+            } else {
+                catalog::consumers(docs[side])
+            }
+        });
+        let mut interpreted = [BTreeMap::new(), BTreeMap::new()];
+        for (side, config) in configs.into_iter().enumerate() {
+            for (catalog, entries) in &config.catalogs {
+                let mut values = BTreeMap::new();
+                for (name, spec) in entries {
+                    let pins = consumers[side]
+                        .get(&(catalog.as_str(), name.as_str()))
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(_, _, dep)| dep["version"].as_str());
+                    let specifier = catalog::CatalogSpecifier::from_pins(spec, pins, config)
+                        .ok_or_else(|| {
+                            missing(
+                                &["catalogs", catalog, name],
+                                "inconsistent catalog alias interpretations",
+                            )
+                        })?;
+                    values.insert(name.as_str(), specifier);
+                }
+                interpreted[side].insert(catalog.as_str(), values);
+            }
+        }
+        Ok(Self {
+            consumers,
+            interpreted,
+        })
+    }
+
+    fn specifier(
+        &self,
+        side: usize,
+        catalog: &str,
+        name: &str,
+    ) -> Option<catalog::CatalogSpecifier<'cfg, 'cfg>> {
+        self.interpreted[side].get(catalog)?.get(name).copied()
+    }
+
+    fn identity_changed(&self, catalog: &str, name: &str) -> bool {
+        self.specifier(0, catalog, name)
+            .zip(self.specifier(1, catalog, name))
+            .is_some_and(|(before, after)| !before.same_effective(after))
+    }
+
+    pub(super) fn identities_changed(&self) -> bool {
+        self.interpreted[1].iter().any(|(catalog, entries)| {
+            entries
+                .keys()
+                .any(|name| self.identity_changed(catalog, name))
+        })
+    }
+}
+
 pub(super) fn catalogs(
     output: &mut Value,
     docs: [&Value; 2],
     configs: [&WorkspaceConfig; 2],
     affected: &BTreeSet<String>,
+    evidence: &CatalogEvidence<'_, '_>,
 ) -> Result<RootChoices, LockfileError> {
     let mut choices = RootChoices::new();
     let links = docs.map(|doc| graph::LinkedProjects::new(doc.get("importers")));
-    let consumers = docs.map(catalog::consumers);
+    let consumers = &evidence.consumers;
     let [old, new] = configs.map(|c| &c.catalogs);
     let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     for catalog in names {
@@ -100,7 +178,7 @@ pub(super) fn catalogs(
         for name in names {
             let [before, after] = slots.map(|m| m.and_then(|v| v.get(name)));
             let [base, installed] = docs.map(|d| d.get("catalogs")?.get(catalog)?.get(name));
-            if before == after && base == installed {
+            if before == after && base == installed && !evidence.identity_changed(catalog, name) {
                 continue;
             }
             let error = || {
@@ -114,31 +192,17 @@ pub(super) fn catalogs(
                     .get(&(catalog.as_str(), name.as_str()))
                     .map_or(&[][..], Vec::as_slice)
             });
-            let mut effective = [None; 2];
-            for (side, (entry, spec)) in
-                [(base, before), (installed, after)].into_iter().enumerate()
-            {
-                if let Some(spec) = spec {
-                    let interpreted = catalog::CatalogSpecifier::from_pins(
-                        spec,
-                        users[side]
-                            .iter()
-                            .filter_map(|(_, _, dep)| dep["version"].as_str()),
-                        configs[side],
-                    )
-                    .ok_or_else(error)?;
-                    effective[side] = Some(interpreted);
-                    if let Some(v) = entry
-                        && !interpreted.link_entry_fits(v)
-                    {
-                        return Err(error());
-                    }
-                } else if entry.is_some() {
+            let effective = [0, 1].map(|side| evidence.specifier(side, catalog, name));
+            for (entry, interpreted) in [(base, effective[0]), (installed, effective[1])] {
+                if let Some(entry) = entry
+                    && interpreted.is_none_or(|specifier| !specifier.link_entry_fits(entry))
+                {
                     return Err(error());
                 }
             }
             if let (Some(spec), Some(installed)) = (after, installed) {
                 let mut entry = installed.clone();
+                let final_spec = effective[1].expect("configured catalog");
                 let users = users[1].iter().copied();
                 for (id, group, dep) in users.clone() {
                     if !dep["version"].as_str().is_some_and(|pin| {
@@ -146,7 +210,7 @@ pub(super) fn catalogs(
                             (docs[1], &links[1]),
                             id,
                             name,
-                            spec,
+                            final_spec,
                             pin,
                             Some(installed),
                             configs[1],
@@ -160,11 +224,10 @@ pub(super) fn catalogs(
                 }
                 // pnpm may omit the catalog record for an existing exact
                 // release. A new consumer can use that same locked release.
-                let final_spec = effective[1].expect("configured catalog");
                 let (target, range) = final_spec.target_range(name);
                 if before == after
                     && base.is_none()
-                    && range.parse::<node_semver::Version>().is_ok()
+                    && configs[1].valid_version(range)
                     && installed["version"].as_str() == Some(range)
                     && docs[0]["packages"]
                         .get(format!("{target}@{range}"))
@@ -197,7 +260,7 @@ pub(super) fn catalogs(
                                     (docs[0], &links[0]),
                                     id,
                                     name,
-                                    spec,
+                                    final_spec,
                                     p,
                                     Some(installed),
                                     configs[1],
@@ -265,10 +328,12 @@ pub(super) fn importer_choices(
     output: &Value,
     overrides: &BTreeSet<&str>,
     mut choices: RootChoices,
+    evidence: &CatalogEvidence<'_, '_>,
 ) -> Result<RootChoices, LockfileError> {
     if configs[0].catalogs == configs[1].catalogs
         && overrides.is_empty()
         && docs[0].get("catalogs") == docs[1].get("catalogs")
+        && !evidence.identities_changed()
     {
         return Ok(choices);
     }
@@ -303,6 +368,7 @@ pub(super) fn importer_choices(
                     configs[0].catalogs.get(c).and_then(|m| m.get(name))
                         != configs[1].catalogs.get(c).and_then(|m| m.get(name))
                         || docs[0]["catalogs"][c].get(name) != docs[1]["catalogs"][c].get(name)
+                        || evidence.identity_changed(c, name)
                 });
             if !(changed_catalog || overrides.contains(name.as_str()) && old != new) {
                 continue;
@@ -311,38 +377,34 @@ pub(super) fn importer_choices(
                 (Some(left), Some(right), Some(spec)) => {
                     let catalog = catalog_name(spec);
                     let entry = catalog.and_then(|c| output["catalogs"][c].get(name));
-                    let effective = if let Some(c) = catalog {
-                        configs[1]
-                            .catalogs
-                            .get(c)
-                            .and_then(|m| m.get(name))
-                            .ok_or_else(|| {
+                    let interpreted = catalog
+                        .map(|c| {
+                            evidence.specifier(1, c, name).ok_or_else(|| {
                                 missing(
                                     &["catalogs", c, name],
                                     "referenced catalog declaration is missing",
                                 )
-                            })?
-                            .as_str()
-                    } else {
-                        spec
-                    };
+                            })
+                        })
+                        .transpose()?;
+                    let effective = interpreted.map_or(spec, |specifier| specifier.declared());
                     let accepts = |dep: &Value, doc: &Value, links: &graph::LinkedProjects<'_>| {
                         dep["version"].as_str().is_some_and(|pin| {
-                            if catalog.is_some() && pin.starts_with("link:") {
-                                return catalog_pin_fits(
+                            let fits = match interpreted {
+                                Some(specifier) if pin.starts_with("link:") => catalog_pin_fits(
                                     (doc, links),
                                     id,
                                     name,
-                                    effective,
+                                    specifier,
                                     pin,
                                     entry,
                                     configs[1],
-                                );
-                            }
-                            catalog::accepts_pin(name, effective, pin, doc, Some(configs[1]))
-                                || (effective.parse::<node_semver::Range>().is_err()
-                                    && pin::alias(effective).is_none()
-                                    && dep == right)
+                                ),
+                                Some(specifier) => specifier.range_accepts(name, pin),
+                                None => catalog::accepts_pin(name, effective, pin, doc, configs[1]),
+                            };
+                            fits || (!checkable_registry_selector(configs[1], effective)
+                                && dep == right)
                         })
                     };
                     if !accepts(right, docs[1], &installed_links) {
@@ -352,16 +414,18 @@ pub(super) fn importer_choices(
                         ));
                     }
                     let fits_catalog = entry.is_none()
-                        || left["version"].as_str().is_some_and(|p| {
-                            catalog_pin_fits(
-                                (docs[0], &base_links),
-                                id,
-                                name,
-                                effective,
-                                p,
-                                entry,
-                                configs[1],
-                            )
+                        || interpreted.is_some_and(|specifier| {
+                            left["version"].as_str().is_some_and(|p| {
+                                catalog_pin_fits(
+                                    (docs[0], &base_links),
+                                    id,
+                                    name,
+                                    specifier,
+                                    p,
+                                    entry,
+                                    configs[1],
+                                )
+                            })
                         });
                     if accepts(left, docs[0], &base_links) && fits_catalog {
                         RootChoice::Baseline
@@ -378,6 +442,52 @@ pub(super) fn importer_choices(
         }
     }
     Ok(choices)
+}
+
+/// Publication evidence for an ordinary snapshot edge. The selector is
+/// carried separately because tag resolution can replace it with a pin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublicationRole {
+    NotChecked,
+    ProvenAbsent,
+    Present(&'static str),
+}
+
+impl PublicationRole {
+    pub(super) fn constraint<'a>(
+        declaration: Option<resolve::published::EffectiveOrdinaryDeclaration>,
+    ) -> (Option<std::borrow::Cow<'a, str>>, Self) {
+        match declaration {
+            Some(role) => (
+                Some(std::borrow::Cow::Owned(role.specifier)),
+                Self::Present(role.group),
+            ),
+            None => (None, Self::ProvenAbsent),
+        }
+    }
+
+    pub(super) fn group(self) -> Option<&'static str> {
+        match self {
+            Self::Present(group) => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(super) fn permits_omission(self, otherwise: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::NotChecked => otherwise(),
+            Self::ProvenAbsent => true,
+            Self::Present(group) => group == "optionalDependencies",
+        }
+    }
+}
+
+// Keep opaque recorded specifiers as witnesses, but verify every registry
+// range, exact release and alias using the selected runner's grammar.
+pub(super) fn checkable_registry_selector(config: &WorkspaceConfig, specifier: &str) -> bool {
+    config.valid_range(specifier)
+        || config.valid_version(specifier)
+        || pin::alias(specifier).is_some()
 }
 
 /// The installed edge has an independently checkable, fixed replacement
@@ -483,37 +593,40 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 && !current.same_applicable_rules(&previous, name, parent, version)
                 && super::rule_edges::competing_override(&current, name, parent, version)
                 && previous_edge.is_some();
-            let publication = if competing {
-                let group = pin.or(previous_edge).expect("retained dependency").0;
-                resolve::published::declaration(
+            let (spec, published_group) = if competing {
+                let role = resolve::published::effective_ordinary_declaration(
                     registry,
                     after,
+                    &current,
                     new_pkg,
                     pkg,
-                    group,
                     name,
                     "original dependency declaration is needed to verify the installed competing override",
-                )?
+                )?;
+                PublicationRole::constraint(role)
             } else {
-                None
+                let Some(spec) = ext.or(overridden.then_some("*")) else {
+                    continue;
+                };
+                let parent = serde_json::json!({"name":parent,"version":version});
+                (
+                    current.apply(&parent, ".", name, spec)?,
+                    PublicationRole::NotChecked,
+                )
             };
-            let published_required = publication.is_some()
-                && pin
-                    .or(previous_edge)
-                    .is_some_and(|(group, _)| group == "dependencies");
-            let Some(spec) = publication.as_deref().or(ext).or(overridden.then_some("*")) else {
-                continue;
-            };
-            let parent = serde_json::json!({"name":parent,"version":version});
-            let spec = current.apply(&parent, ".", name, spec)?;
             let valid = match (spec.as_deref(), pin) {
-                (None, p) => p.is_none(),
-                (Some(_), None) => {
-                    !published_required && (required.is_none() || expected[1][1].contains_key(name))
-                }
-                (Some(s), Some((_, p))) if competing || overridden || previous_edge.is_none() => {
-                    s.parse::<node_semver::Range>().is_err() && pin::alias(s).is_none()
-                        || catalog::accepts_pin(name, s, p, donor, Some(after))
+                (spec, None) => published_group.permits_omission(|| {
+                    spec.is_none() || required.is_none() || expected[1][1].contains_key(name)
+                }),
+                (None, Some(_)) => false,
+                (Some(s), Some((group, p)))
+                    if competing || overridden || previous_edge.is_none() =>
+                {
+                    published_group
+                        .group()
+                        .is_none_or(|expected| expected == group)
+                        && (!checkable_registry_selector(after, s)
+                            || catalog::accepts_pin(name, s, p, donor, after))
                 }
                 _ => true,
             };
@@ -559,20 +672,145 @@ mod override_transition_contracts {
             matches!(check(&donor,None),Err(LockfileError::ResolutionRequired{request:Some(request),..})
             if matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="host"))
         );
-        for (selector, valid) in [("^1", true), ("^2", false)] {
-            let mut registry = RegistryMetadata::default();
-            registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
-                json!({"name":"host","version":"1.0.0","dependencies":{"leaf":selector},
-                    "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
-            assert_eq!(check(&donor, Some(&registry)).is_ok(), valid);
-            if valid {
+        for authored_group in ["dependencies", "optionalDependencies"] {
+            for (selector, valid) in [("^1", true), ("^2", false)] {
+                let mut registry = RegistryMetadata::default();
+                registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+                    json!({"name":"host","version":"1.0.0",(authored_group):{"leaf":selector},
+                        "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+                for installed_group in ["dependencies", "optionalDependencies"] {
+                    let mut candidate = donor.clone();
+                    candidate["snapshots"]["host@1.0.0"] =
+                        json!({(installed_group):{"leaf":"1.0.0"}});
+                    assert_eq!(
+                        check(&candidate, Some(&registry)).is_ok(),
+                        valid && authored_group == installed_group,
+                        "{authored_group}, {installed_group}, {selector}"
+                    );
+                }
                 let mut missing = donor.clone();
                 missing["snapshots"]["host@1.0.0"] = json!({});
-                assert!(
-                    matches!(check(&missing,Some(&registry)),Err(LockfileError::ResolutionRequired{path,..})
-                    if path==["snapshots","host@1.0.0","leaf"])
-                );
+                let result = check(&missing, Some(&registry));
+                if authored_group == "optionalDependencies" {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result,Err(LockfileError::ResolutionRequired{path,..})
+                        if path==["snapshots","host@1.0.0","leaf"])
+                    );
+                }
             }
+        }
+        // A competing rule may also remove an independently published edge.
+        let mut removed = donor.clone();
+        removed["overrides"] = json!({"host>leaf":"1.0.0","host>leaf@^2":"-"});
+        let remove_config =
+            WorkspaceConfig::from_pnpm(&json!({"overrides":removed["overrides"]})).unwrap();
+        let removal_policy =
+            crate::model::config::ResolutionCompatibility::new(&before, &remove_config, &base);
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^2"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+        assert!(
+            check_installed_rules(
+                [&base, &removed],
+                [&before, &remove_config],
+                &removal_policy,
+                &changed,
+                Some(&registry)
+            )
+            .is_err()
+        );
+        removed["snapshots"]["host@1.0.0"] = json!({});
+        check_installed_rules(
+            [&base, &removed],
+            [&before, &remove_config],
+            &removal_policy,
+            &changed,
+            Some(&registry),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn installed_fallback_checks_exact_releases_using_the_selected_runner() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let version = "11.28.12".parse().unwrap();
+        let replacement = "1.0.900719925474100";
+        assert!(replacement.parse::<node_semver::Range>().is_err());
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+        assert!(before.valid_version(replacement));
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+        let rules = json!({"host>leaf":replacement,"host>leaf@^2":"2.0.0"});
+        let after =
+            WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &version).unwrap();
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+        let mut candidate = base.clone();
+        candidate["overrides"] = rules;
+        for (pin, valid) in [("1.0.0", false), (replacement, true)] {
+            candidate["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = pin.into();
+            assert_eq!(
+                check_installed_rules(
+                    [&base, &candidate],
+                    [&before, &after],
+                    &policy,
+                    &changed,
+                    Some(&registry)
+                )
+                .is_ok(),
+                valid,
+                "{pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn installed_fallback_proves_the_promoted_ordinary_role_from_publication() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let version = "9.15.9".parse().unwrap();
+        let old_rules = json!({"host>leaf":"npm:replacement@1.0.0"});
+        let new_rules =
+            json!({"host>leaf":"npm:replacement@2.0.0","host>leaf@^2":"npm:replacement@3.0.0"});
+        let before =
+            WorkspaceConfig::from_pnpm_version(&json!({"overrides":old_rules}), &version).unwrap();
+        let after =
+            WorkspaceConfig::from_pnpm_version(&json!({"overrides":new_rules}), &version).unwrap();
+        // A non-range override promoted the authored peer to an ordinary
+        // dependency on this runner, so there is no ordinary declaration
+        // in the publication or peer metadata in the locked package.
+        let base = json!({"overrides":old_rules,"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"replacement@1.0.0"}}}});
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","peerDependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+        let mut donor = base.clone();
+        donor["overrides"] = new_rules;
+        for (pin, valid) in [("replacement@1.0.0", false), ("replacement@2.0.0", true)] {
+            donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = pin.into();
+            assert_eq!(
+                check_installed_rules(
+                    [&base, &donor],
+                    [&before, &after],
+                    &policy,
+                    &changed,
+                    Some(&registry)
+                )
+                .is_ok(),
+                valid,
+                "{pin}"
+            );
         }
     }
 

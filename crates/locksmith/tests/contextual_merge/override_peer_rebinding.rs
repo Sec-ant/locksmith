@@ -140,7 +140,8 @@ fn override_upgrades_reuse_parent_instances_with_new_transitive_peers() {
             "overrides":{"runtime":runtime},
             "importers":{".":{"dependencies":{
                 "a":{"specifier":"*","version":format!("{provider}.0.0")},
-                "lib":{"specifier":"1.0.0","version":format!("1.0.0{suffix}")}
+                "lib":{"specifier":"1.0.0","version":format!("1.0.0{suffix}")},
+                "local":{"specifier":"link:local","version":"link:local"}
             }}},
             "packages":{
                 format!("a@{provider}.0.0"):{"resolution":{"integrity":"sha512-a"}},
@@ -169,7 +170,10 @@ fn override_upgrades_reuse_parent_instances_with_new_transitive_peers() {
     let before = cfg(&json!({"overrides":{"runtime":"1.0.0"}}));
     let after = cfg(&json!({"overrides":{"runtime":"2.0.0"}}));
     let final_config = cfg(&json!({"overrides":{"runtime":"2.0.0","unrelated":"3.0.0"}}));
-    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"a":"*","lib":"1.0.0"}}))]);
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"a":"*","lib":"1.0.0","local":"link:local"}}),
+    )]);
     let patches = BTreeMap::new();
     let context = MergeContext {
         target: MergeTarget::Theirs,
@@ -184,6 +188,12 @@ fn override_upgrades_reuse_parent_instances_with_new_transitive_peers() {
     assert_eq!(
         data["importers"]["."]["dependencies"]["lib"]["version"],
         "1.0.0(a@2.0.0)"
+    );
+    // The configured registry witness changes peer context while the local
+    // sibling remains a link, never a candidate snapshot identity.
+    assert_eq!(
+        data["importers"]["."]["dependencies"]["local"],
+        json!({"specifier":"link:local","version":"link:local"})
     );
     assert_eq!(
         data["snapshots"]["lib@1.0.0(a@2.0.0)"]["dependencies"],

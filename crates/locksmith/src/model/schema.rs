@@ -222,23 +222,42 @@ pub(crate) fn snapshot_key(
     reference: &str,
     snapshots: Option<&Map<String, Value>>,
 ) -> String {
-    let mut named = String::new();
-    write_snapshot_key(&mut named, name, reference);
-    if snapshots.is_some_and(|map| map.contains_key(reference) && !map.contains_key(&named)) {
-        reference.into()
-    } else {
-        named
-    }
+    // The historical helper accepts arbitrary raw text. New graph callers
+    // should resolve a typed non-link locator instead.
+    pin::SnapshotKey::resolve(name, reference, |key| {
+        snapshots.is_some_and(|map| map.contains_key(key))
+    })
+    .into_string()
+}
+
+pub(crate) fn typed_snapshot_key(
+    name: &str,
+    reference: pin::SnapshotLocator<'_>,
+    snapshots: Option<&Map<String, Value>>,
+) -> pin::SnapshotKey<String> {
+    pin::SnapshotKey::resolve(name, reference.as_str(), |key| {
+        snapshots.is_some_and(|map| map.contains_key(key))
+    })
+}
+
+/// Resolve an existing snapshot without allocating a new key. The scratch
+/// buffer retains the expected named spelling on a miss for diagnostics.
+pub(crate) fn resolve_snapshot_record<'doc>(
+    name: &str,
+    reference: pin::SnapshotLocator<'_>,
+    snapshots: Option<&'doc Map<String, Value>>,
+    scratch: &mut String,
+) -> Option<(pin::SnapshotKey<&'doc str>, &'doc Value)> {
+    let raw = reference.as_str();
+    write_snapshot_key(scratch, name, raw);
+    let entries = snapshots?;
+    let (_, (key, record)) =
+        pin::find_snapshot(scratch.as_str(), raw, |key| entries.get_key_value(key))?;
+    Some((pin::SnapshotKey::from_record(key), record))
 }
 
 /// Write the ordinary snapshot key into a reusable lookup buffer.
-pub(crate) fn write_snapshot_key(buffer: &mut String, name: &str, reference: &str) {
-    buffer.clear();
-    buffer.reserve(name.len() + 1 + reference.len());
-    buffer.push_str(name);
-    buffer.push('@');
-    buffer.push_str(reference);
-}
+pub(crate) use pin::write_snapshot_key;
 
 pub(crate) struct PnpmManager<'a> {
     pub specifier: &'a str,
@@ -352,4 +371,45 @@ pub(crate) fn catalog_name(specifier: &str) -> Option<&str> {
     specifier
         .strip_prefix("catalog:")
         .map(|name| if name.is_empty() { "default" } else { name })
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn named_and_full_snapshot_forms_use_the_same_precedence() {
+        let reference = "real@file:vendor/pkg(host@2.0.0)";
+        let named = format!("alias@{reference}");
+        let mut entries = json!({(&named):{"named":true},(reference):{"full":true}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let locator = pin::SnapshotLocator::from_raw(reference).unwrap();
+        let mut scratch = String::new();
+        for (expected, present) in [
+            (named.as_str(), true),
+            (reference, true),
+            (named.as_str(), false),
+        ] {
+            let key = typed_snapshot_key("alias", locator, Some(&entries));
+            assert_eq!(key.as_str(), expected);
+            assert_eq!(snapshot_key("alias", reference, Some(&entries)), expected);
+            let found = resolve_snapshot_record("alias", locator, Some(&entries), &mut scratch);
+            assert_eq!(
+                found.map(|(k, _)| k.into_str()),
+                present.then_some(expected)
+            );
+            assert_eq!(scratch, named);
+            if present {
+                assert!(entries.remove(expected).is_some());
+            }
+        }
+        assert_eq!(
+            typed_snapshot_key("alias", locator, None).into_string(),
+            named
+        );
+        assert!(resolve_snapshot_record("alias", locator, None, &mut scratch).is_none());
+    }
 }
