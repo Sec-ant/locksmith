@@ -294,9 +294,12 @@ impl SnapshotRepair<'_, '_> {
         let after = sources
             .final_rules
             .relevant(name, parent_name, parent_version);
-        if before == after
-            && (after.len() <= 1 || sources.inputs[side].tie_break == sources.override_tie_break)
-        {
+        if sources.inputs[side].rules.same_applicable_rules(
+            &sources.final_rules,
+            name,
+            parent_name,
+            parent_version,
+        ) {
             return Ok(expected);
         }
         // The same package release in another peer context can
@@ -318,12 +321,12 @@ impl SnapshotRepair<'_, '_> {
                         .and_then(|v| v.get("resolution"))
                         == package.get("resolution")
                     && sources.authorized_patch(candidate, metadata)
-                    && (after.len() <= 1
-                        || sources.inputs[*source].tie_break == sources.override_tie_break)
-                    && sources.inputs[*source]
-                        .rules
-                        .relevant(name, parent_name, parent_version)
-                        == after
+                    && sources.inputs[*source].rules.same_applicable_rules(
+                        &sources.final_rules,
+                        name,
+                        parent_name,
+                        parent_version,
+                    )
             });
         let locked_reference = witnesses.clone().find_map(|(source, candidate)| {
             sources.inputs[*source]
@@ -807,5 +810,47 @@ impl SnapshotRepair<'_, '_> {
             }
         }
         Ok(affected)
+    }
+}
+
+#[cfg(test)]
+mod optional_resolution_contracts {
+    use super::unresolvable_optional_release;
+    use crate::WorkspaceConfig;
+    use serde_json::json;
+
+    #[test]
+    fn native_optional_omission_requires_all_three_semantic_facts() {
+        let default = WorkspaceConfig::default();
+        for (runner, config) in [
+            ("unknown", default),
+            (
+                "9.15.9",
+                WorkspaceConfig::from_pnpm_version(&json!({}), &"9.15.9".parse().unwrap()).unwrap(),
+            ),
+            (
+                "12.21.0",
+                WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap())
+                    .unwrap(),
+            ),
+        ] {
+            for group in ["dependencies", "optionalDependencies"] {
+                for (specifier, legacy_only) in [
+                    ("1.2.0", false),
+                    ("^1.2.0", false),
+                    ("latest", false),
+                    ("1.0.900719925474100", true),
+                    ("npm:other@1.0.900719925474100", true),
+                ] {
+                    let expected =
+                        runner.starts_with("12.") && group == "optionalDependencies" && legacy_only;
+                    assert_eq!(
+                        unresolvable_optional_release(group, specifier, &config),
+                        expected,
+                        "{runner} {group} {specifier}"
+                    );
+                }
+            }
+        }
     }
 }

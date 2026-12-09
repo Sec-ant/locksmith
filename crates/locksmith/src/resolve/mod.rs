@@ -13,7 +13,7 @@ mod workspace_peers;
 
 pub(crate) use preference::{WitnessUse, importer_witness};
 
-pub(crate) use workspace_peers::workspace_peer_edges;
+pub(crate) use workspace_peers::reconcile_workspace_peers;
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::error::missing, model::graph,
@@ -464,10 +464,25 @@ fn finalize_project(
             context.configuration,
         ]
         .map(|config| config.resolution.workspace_root_peers);
-        for ((key, group, name), reference) in
-            workspace_peer_edges(output, [docs[preferred], docs[other]], inherit)?
-        {
-            output["snapshots"][key][group][name] = reference.into();
+        if let Some(reconciled) = reconcile_workspace_peers(
+            output,
+            [docs[preferred], docs[other]],
+            inherit,
+            |side, key, metadata| {
+                let source = [preferred, other][side];
+                let input = &sources.inputs[source];
+                input.compatibility.unchanged(key)
+                    && sources.authorized_patch(key, metadata)
+                    && pin::package_key(key)
+                        .rsplit_once('@')
+                        .is_some_and(|(parent, version)| {
+                            input
+                                .rules
+                                .same_parent_rules(&sources.final_rules, parent, version)
+                        })
+            },
+        )? {
+            *output = reconciled;
         }
     }
     // pnpm omits empty graph sections, including when a frozen install writes

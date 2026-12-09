@@ -90,7 +90,7 @@ pub(crate) fn plan(
                 continue;
             }
             let relevant = overrides.relevant(name, parent, version);
-            if relevant.is_empty() || relevant.iter().any(|rule| rule.is_ranged()) {
+            if !manifest::OverrideTarget::all_unconditional(&relevant) {
                 continue;
             }
             let Some(declaration) = value.as_str() else {

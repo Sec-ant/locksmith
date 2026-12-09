@@ -1,12 +1,14 @@
 //! Choose the concrete providers hidden by shared, flattened peer identities.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crate::{
     LockfileError, Value,
     model::{error::missing, graph, pin},
 };
 
-type Edge = (String, &'static str, String);
 type WorkspaceScopes = [BTreeMap<String, String>; 3];
 
 struct Dispute<'a> {
@@ -22,7 +24,8 @@ impl Dispute<'_> {
         docs: [&Value; 3],
         owners: &[BTreeSet<&str>; 3],
         workspaces: &BTreeMap<&str, WorkspaceScopes>,
-    ) -> Result<Option<String>, LockfileError> {
+        original_owners: &BTreeSet<String>,
+    ) -> Result<Option<(String, String)>, LockfileError> {
         let Self {
             key,
             group,
@@ -74,7 +77,22 @@ impl Dispute<'_> {
                 choices.extend(selected_provider);
             }
             if choices.is_empty() {
-                continue;
+                // An existing consumer without an independent native witness
+                // retains the binding established by assembly. This is not
+                // permission to switch that binding: include it in the
+                // intersection. A consumer reached for the first time by our
+                // rewrite needs its own evidence.
+                if !original_owners.contains(id) {
+                    return Err(missing(
+                        &path,
+                        "a newly reached consumer has no compatible concrete provider witness",
+                    ));
+                }
+                choices.push(
+                    output["snapshots"][key][group][name]
+                        .as_str()
+                        .expect("disputed reference"),
+                );
             }
             if let Some(allowed) = &mut common {
                 allowed.retain(|pin| choices.contains(pin));
@@ -97,20 +115,35 @@ impl Dispute<'_> {
             return Ok(None);
         };
         let same_artifact = |locator: &str| {
-            docs[..2].iter().all(|doc| {
-                graph::same_package(&doc["packages"][locator], &output["packages"][locator])
+            let a = &docs[0]["packages"][locator];
+            graph::same_package(a, &docs[1]["packages"][locator])
+                && output["packages"]
+                    .get(locator)
+                    .is_none_or(|b| graph::same_package(a, b))
+        };
+        // Resolve a chosen reference in a graph where the full instance exists,
+        // including aliases. Metadata equality alone does not witness a snapshot.
+        let existing = graph::snapshot_key(name, chosen, graph::section(output, "snapshots"));
+        let provider = if output["snapshots"].get(&existing).is_some() {
+            // A reference already present in the output must resolve there;
+            // a matching alias in a different input cannot excuse a collision.
+            graph::matching_child_instances([docs[0], output], name, refs[0], chosen)
+        } else {
+            docs[..2].iter().find_map(|doc| {
+                let candidate = graph::snapshot_key(name, chosen, graph::section(doc, "snapshots"));
+                doc["snapshots"].get(&candidate)?;
+                graph::matching_child_instances([docs[0], doc], name, refs[0], chosen)
             })
         };
-        let provider_matches =
-            graph::matching_child_instances([docs[0], output], name, refs[0], chosen)
-                .is_some_and(|(provider, _)| same_artifact(pin::package_key(&provider)));
-        if !same_artifact(pin::package_key(key)) || !provider_matches {
+        let Some((_, provider)) = provider.filter(|(source, _)| {
+            same_artifact(pin::package_key(key)) && same_artifact(pin::package_key(source))
+        }) else {
             return Err(missing(
                 &path,
                 "selected concrete provider is not witnessed for the same release, patch and artifacts",
             ));
-        }
-        Ok(Some(chosen.into()))
+        };
+        Ok(Some((chosen.into(), provider)))
     }
 }
 
@@ -118,70 +151,543 @@ impl Dispute<'_> {
 /// install and partner@1(host@2) in another. Compare its consuming workspaces
 /// before choosing a concrete peer from either graph. The first input wins
 /// when all final consumers accept both concrete layouts.
-pub(crate) fn workspace_peer_edges(
+/// Reconcile the disputed bindings against the actual final reachability graph.
+/// Staging is atomic: a failed provider choice cannot leave partially rewritten
+/// edges in the output. Source closures may be adopted only when the caller
+/// establishes that their declaration/patch configuration is still applicable.
+pub(crate) fn reconcile_workspace_peers(
     output: &Value,
     inputs: [&Value; 2],
     inherit_root: [bool; 3],
-) -> Result<BTreeMap<Edge, String>, LockfileError> {
-    let mut disputes = Vec::new();
-    let mut owners = BTreeMap::<&str, [BTreeSet<&str>; 3]>::new();
-    for (key, body) in graph::section(output, "snapshots").into_iter().flatten() {
-        let [Some(a), Some(b)] = inputs.map(|d| d["snapshots"].get(key)) else {
-            continue;
-        };
-        if a == b {
-            continue;
-        }
-        let metadata = &output["packages"][pin::package_key(key)];
-        for (group, name, value) in graph::dep_edges(body) {
-            if metadata["peerDependencies"].get(name).is_none() {
-                continue;
-            }
-            let Some((left, right)) = a[group][name].as_str().zip(b[group][name].as_str()) else {
+    can_adopt: impl Fn(usize, &str, &Value) -> bool,
+) -> Result<Option<Value>, LockfileError> {
+    let mut current = Cow::Borrowed(output);
+    let mut seen = BTreeSet::new();
+    let mut eligible = BTreeSet::new();
+    let mut initial_owners = BTreeMap::<String, BTreeSet<String>>::new();
+    loop {
+        let mut disputes = Vec::new();
+        let mut owners = BTreeMap::<&str, [BTreeSet<&str>; 3]>::new();
+        for (key, body) in graph::section(&current, "snapshots").into_iter().flatten() {
+            let [Some(a), Some(b)] = inputs.map(|d| d["snapshots"].get(key)) else {
                 continue;
             };
-            if left != right
-                && value
-                    .as_str()
-                    .is_some_and(|pin| [left, right].contains(&pin))
-                && graph::matching_child_instances(inputs, name, left, right).is_some()
-            {
-                owners.entry(key).or_default();
-                disputes.push(Dispute {
-                    key,
-                    group,
-                    name,
-                    refs: [left, right],
-                });
+            if a == b {
+                continue;
             }
-        }
-    }
-    let mut edits = BTreeMap::new();
-    if disputes.is_empty() {
-        return Ok(edits);
-    }
-    let docs = [inputs[0], inputs[1], output];
-    for (side, doc) in docs.into_iter().enumerate() {
-        for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
-            for key in graph::reachable_snapshots_from(doc, [(id, record)]) {
-                if let Some(owners) = owners.get_mut(key) {
-                    owners[side].insert(id);
+            let metadata = &current["packages"][pin::package_key(key)];
+            for (group, name, value) in graph::dep_edges(body) {
+                if metadata["peerDependencies"].get(name).is_none() {
+                    continue;
+                }
+                let Some((left, right)) = a[group][name].as_str().zip(b[group][name].as_str())
+                else {
+                    continue;
+                };
+                if left == right {
+                    continue;
+                }
+                let edge = (key.clone(), group, name.clone());
+                // A synthesized third binding from the main solver is outside
+                // this pass. Once this pass elects a binding, keep it eligible
+                // for subsequent owner checks, even if it is an importer pin.
+                if (eligible.contains(&edge)
+                    || value
+                        .as_str()
+                        .is_some_and(|pin| [left, right].contains(&pin)))
+                    && graph::matching_child_instances(inputs, name, left, right).is_some()
+                {
+                    eligible.insert(edge);
+                    owners.entry(key).or_default();
+                    disputes.push(Dispute {
+                        key,
+                        group,
+                        name,
+                        refs: [left, right],
+                    });
                 }
             }
         }
+        if disputes.is_empty() {
+            break;
+        }
+        let docs = [inputs[0], inputs[1], &*current];
+        for (side, doc) in docs.into_iter().enumerate() {
+            for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
+                for key in graph::reachable_snapshots_from(doc, [(id, record)]) {
+                    if let Some(owners) = owners.get_mut(key) {
+                        owners[side].insert(id);
+                    }
+                }
+            }
+        }
+        if seen.is_empty() {
+            initial_owners = owners
+                .iter()
+                .map(|(key, graphs)| {
+                    (
+                        (*key).to_owned(),
+                        graphs[2].iter().map(|id| (*id).to_owned()).collect(),
+                    )
+                })
+                .collect();
+        }
+        let mut workspaces = BTreeMap::new();
+        for id in owners.values().flat_map(|graphs| &graphs[2]) {
+            workspaces.entry(*id).or_insert_with(|| {
+                std::array::from_fn(|i| {
+                    crate::peer::importer_providers(&docs[i]["importers"], id, inherit_root[i])
+                })
+            });
+        }
+        let mut edits = Vec::new();
+        let no_owners = BTreeSet::new();
+        for edge in disputes {
+            if let Some((pin, provider)) = edge.resolve(
+                docs,
+                &owners[edge.key],
+                &workspaces,
+                initial_owners.get(edge.key).unwrap_or(&no_owners),
+            )? {
+                edits.push((
+                    edge.key.to_owned(),
+                    edge.group,
+                    edge.name.to_owned(),
+                    pin,
+                    provider,
+                ));
+            }
+        }
+        if edits.is_empty() {
+            break;
+        }
+        // Repeated states mean the consumer/provider constraints have not
+        // reached a fixed point. Report missing evidence instead of returning
+        // an order-dependent binding or looping indefinitely.
+        record_graph_state(&mut seen, &current)?;
+        let graph = current.to_mut();
+        for (key, group, name, reference, provider) in edits {
+            ensure_provider(graph, inputs, &name, &reference, &provider, &can_adopt)?;
+            graph["snapshots"][&key][group][&name] = reference.into();
+        }
+        // Recompute all disputed owners after the edits (and any new closure).
+        // Never infer owner sets solely from the original graph.
     }
-    let mut workspaces = BTreeMap::new();
-    for id in owners.values().flat_map(|graphs| &graphs[2]) {
-        workspaces.entry(*id).or_insert_with(|| {
-            std::array::from_fn(|i| {
-                crate::peer::importer_providers(&docs[i]["importers"], id, inherit_root[i])
-            })
-        });
+    Ok(match current {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(graph) => Some(graph),
+    })
+}
+
+fn record_graph_state(seen: &mut BTreeSet<[u8; 32]>, graph: &Value) -> Result<(), LockfileError> {
+    if seen.insert(crate::model::checksum::json_sha256(graph)) {
+        Ok(())
+    } else {
+        Err(missing(
+            &["snapshots"],
+            "shared peer provider choices did not reach a stable graph",
+        ))
     }
-    for edge in disputes {
-        if let Some(pin) = edge.resolve(docs, &owners[edge.key], &workspaces)? {
-            edits.insert((edge.key.into(), edge.group, edge.name.into()), pin);
+}
+
+fn missing_provider(provider: &str) -> LockfileError {
+    missing(
+        &["snapshots", provider],
+        "selected concrete peer provider lacks a compatible witnessed dependency closure",
+    )
+}
+
+/// Materialize a full, already witnessed dependency closure. Existing records
+/// retain their selected bodies; they must agree on the package artifact.
+/// New records all come from one input whose relevant configuration is valid.
+fn ensure_provider(
+    output: &mut Value,
+    inputs: [&Value; 2],
+    name: &str,
+    reference: &str,
+    provider: &str,
+    can_adopt: &impl Fn(usize, &str, &Value) -> bool,
+) -> Result<(), LockfileError> {
+    let key = graph::snapshot_key(name, reference, graph::section(output, "snapshots"));
+    if output["snapshots"].get(&key).is_some() {
+        return if key == provider {
+            Ok(())
+        } else {
+            Err(missing_provider(provider))
+        };
+    }
+    let (snapshots, packages) = inputs
+        .into_iter()
+        .enumerate()
+        .find_map(|(side, input)| {
+            let key = graph::snapshot_key(name, reference, graph::section(input, "snapshots"));
+            if key != provider {
+                return None;
+            }
+            witnessed_closure(output, input, side, provider, can_adopt)
+        })
+        .ok_or_else(|| missing_provider(provider))?;
+    for (key, body) in snapshots {
+        output["snapshots"][key] = body;
+    }
+    for (key, package) in packages {
+        output["packages"][key] = package;
+    }
+    Ok(())
+}
+
+type Records = BTreeMap<String, Value>;
+fn witnessed_closure(
+    output: &Value,
+    input: &Value,
+    side: usize,
+    root: &str,
+    can_adopt: &impl Fn(usize, &str, &Value) -> bool,
+) -> Option<(Records, Records)> {
+    let mut snapshots = Records::new();
+    let mut packages = Records::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(key) = pending.pop() {
+        let locator = pin::package_key(&key);
+        let package = input["packages"].get(locator)?;
+        if output["packages"]
+            .get(locator)
+            .is_some_and(|p| !graph::same_package(p, package))
+        {
+            return None;
+        }
+        if output["snapshots"].get(&key).is_some() || snapshots.contains_key(&key) {
+            continue;
+        }
+        if !can_adopt(side, &key, output) {
+            return None;
+        }
+        let body = input["snapshots"].get(&key)?;
+        for (_, name, value) in graph::dep_edges(body) {
+            let reference = value.as_str()?;
+            if !reference.starts_with("link:") {
+                pending.push(graph::snapshot_key(
+                    name,
+                    reference,
+                    graph::section(input, "snapshots"),
+                ));
+            }
+        }
+        if output["packages"].get(locator).is_none() {
+            packages.insert(locator.to_owned(), package.clone());
+        }
+        snapshots.insert(key, body.clone());
+    }
+    // A full alias key may resolve differently after the closure is added to
+    // the output. Check against the combined index, not only the source.
+    let contains =
+        |key: &str| snapshots.contains_key(key) || output["snapshots"].get(key).is_some();
+    for body in snapshots.values() {
+        for (_, name, edge) in graph::dep_edges(body) {
+            let reference = edge.as_str()?;
+            if reference.starts_with("link:") {
+                continue;
+            }
+            let named = graph::snapshot_key(name, reference, None);
+            let final_key = if contains(reference) && !contains(&named) {
+                reference
+            } else {
+                &named
+            };
+            if graph::snapshot_key(name, reference, graph::section(input, "snapshots")) != final_key
+            {
+                return None;
+            }
         }
     }
-    Ok(edits)
+    Some((snapshots, packages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(reference: &str, leaf: &str) -> Value {
+        let peer = format!("1.0.0(host@{leaf})");
+        let mut doc = json!({
+            "importers": {".":{"dependencies": {
+                "plugin":{"specifier":"1.0.0","version":"1.0.0(partner@1.0.0)"},
+                "host":{"specifier":"1.0.0","version":"1.0.0"}
+            }}},
+            "packages": {
+                "plugin@1.0.0":{"peerDependencies":{"partner":"*"}},
+                "partner@1.0.0":{"peerDependencies":{"host":"*"}},
+                "host@1.0.0": {},
+                "host@2.0.0": {}
+            },
+            "snapshots":{
+                "plugin@1.0.0(partner@1.0.0)":{"dependencies":{"partner":reference}},
+                "host@1.0.0": {},
+                "host@2.0.0": {},
+                (format!("partner@{peer}")):{"dependencies":{"host":leaf}}
+            }
+        });
+        // An ordinary dependency below the provider must materialize too.
+        doc["snapshots"][format!("partner@{peer}")]["dependencies"]["leaf"] = leaf.into();
+        doc["packages"][format!("leaf@{leaf}")] = json!({});
+        doc["snapshots"][format!("leaf@{leaf}")] = json!({});
+        doc
+    }
+
+    #[test]
+    fn closure_adoption_obeys_artifacts_alias_resolution_and_source_eligibility() {
+        let source = json!({
+            "packages":{
+                "pkg@1.0.0":{"resolution":{"integrity":"pkg"}},
+                "child@1.0.0":{"resolution":{"integrity":"child"}}
+            },
+            "snapshots":{
+                "pkg@1.0.0":{"dependencies":{"nested":"child@1.0.0","local":"link:../local"}},
+                "child@1.0.0":{"dependencies":{"pkg":"1.0.0"}}
+            }
+        });
+        let empty = json!({"packages":{},"snapshots":{}});
+        // Only the second source has the full alias and a compatible closure.
+        let mut output = empty.clone();
+        ensure_provider(
+            &mut output,
+            [&empty, &source],
+            "alias",
+            "pkg@1.0.0",
+            "pkg@1.0.0",
+            &|side, _, _| side == 1,
+        )
+        .unwrap();
+        assert_eq!(output, source);
+        ensure_provider(
+            &mut output,
+            [&empty, &source],
+            "alias",
+            "pkg@1.0.0",
+            "pkg@1.0.0",
+            &|_, _, _| false,
+        )
+        .unwrap();
+        for (snapshots, packages) in [
+            // An existing named alias could silently redirect the rewritten edge.
+            (json!({"alias@pkg@1.0.0":{}}), json!({})),
+            // The ordinary child is already present with a conflicting artifact.
+            (
+                json!({"child@1.0.0":{}}),
+                json!({"child@1.0.0":{"resolution":{"integrity":"different"}}}),
+            ),
+            // The declared alias child resolves to the wrong instance when combined.
+            (json!({"nested@child@1.0.0":{}}), json!({})),
+        ] {
+            let mut invalid = json!({"snapshots":snapshots,"packages":packages});
+            let unchanged = invalid.clone();
+            assert!(matches!(
+                ensure_provider(
+                    &mut invalid,
+                    [&source, &empty],
+                    "alias",
+                    "pkg@1.0.0",
+                    "pkg@1.0.0",
+                    &|_, _, _| true
+                ),
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+            assert_eq!(invalid, unchanged);
+        }
+    }
+
+    #[test]
+    fn provider_graph_state_must_make_progress() {
+        let first = json!({"snapshots":{"a":{}}});
+        let second = json!({"snapshots":{"b":{}}});
+        let mut visited = BTreeSet::new();
+        record_graph_state(&mut visited, &first).unwrap();
+        record_graph_state(&mut visited, &second).unwrap();
+        assert!(matches!(
+            record_graph_state(&mut visited, &first),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn selected_second_input_is_materialized_under_its_own_scope() {
+        let first = "1.0.0(host@1.0.0)";
+        let second = "1.0.0(host@2.0.0)";
+        let a = document(first, "1.0.0");
+        let mut b = document(second, "2.0.0");
+        b["importers"]["."]["dependencies"]["host"]["version"] = "2.0.0".into();
+        let mut out = a.clone();
+        out["importers"] = b["importers"].clone();
+        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], |side, _, _| side == 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            second
+        );
+        assert!(result["snapshots"].get("leaf@2.0.0").is_some());
+    }
+
+    #[test]
+    fn selected_provider_materializes_the_witnessed_closure_or_requires_resolution() {
+        let first = "1.0.0(host@1.0.0)";
+        let second = "1.0.0(host@2.0.0)";
+        let a = document(first, "1.0.0");
+        let b = document(second, "2.0.0");
+        let out = b.clone();
+        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            first
+        );
+        assert_eq!(
+            result["snapshots"][format!("partner@{first}")],
+            a["snapshots"][format!("partner@{first}")]
+        );
+        assert_eq!(result["snapshots"].get("leaf@1.0.0"), Some(&json!({})));
+        assert_eq!(result["packages"].get("leaf@1.0.0"), Some(&json!({})));
+        assert!(matches!(
+            reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| false),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+        assert!(
+            reconcile_workspace_peers(&result, [&a, &b], [false; 3], |_, _, _| true)
+                .unwrap()
+                .is_none()
+        );
+        // The input graph remains untouched even when the plan cannot be materialized.
+        assert!(out["snapshots"].get(format!("partner@{first}")).is_none());
+    }
+
+    #[test]
+    fn rewrites_recompute_owner_sets_before_committing_the_final_graph() {
+        let plugin = "plugin@1.0.0(partner@1.0.0)";
+        let first = "1.0.0(host@1.0.0)";
+        let second = "1.0.0(host@2.0.0)";
+        let inner = format!("partner@{first}");
+        let left = "1.0.0(leaf@1.0.0)";
+        let right = "1.0.0(leaf@2.0.0)";
+        let mut a = document(first, "1.0.0");
+        let mut b = document(second, "2.0.0");
+        for doc in [&mut a, &mut b] {
+            doc["packages"]["partner@1.0.0"]["peerDependencies"]["child"] = "*".into();
+            doc["packages"]["child@1.0.0"] = json!({"peerDependencies":{"leaf":"*"}});
+            for (reference, leaf) in [(left, "1.0.0"), (right, "2.0.0")] {
+                doc["packages"][format!("leaf@{leaf}")] = json!({});
+                doc["snapshots"][format!("leaf@{leaf}")] = json!({});
+                doc["snapshots"][format!("child@{reference}")] =
+                    json!({"dependencies":{"leaf":leaf}});
+            }
+            doc["importers"]["second"] = json!({"dependencies":{
+                "partner":{"specifier":"1.0.0","version":first},
+                "host":{"specifier":"1.0.0","version":"1.0.0"}
+            }});
+        }
+        b["snapshots"][&inner] = a["snapshots"][&inner].clone();
+        a["snapshots"][&inner]["dependencies"]["child"] = left.into();
+        b["snapshots"][&inner]["dependencies"]["child"] = right.into();
+        let result = reconcile_workspace_peers(&b, [&a, &b], [false; 3], |_, _, _| true)
+            .unwrap()
+            .unwrap();
+        // The first rewrite makes root reach the inner dispute. Initially
+        // only 'second' reaches it and the original output favors right.
+        // The final owner set matches the preferred witness instead.
+        assert_eq!(
+            result["snapshots"][plugin]["dependencies"]["partner"],
+            first
+        );
+        assert_eq!(result["snapshots"][&inner]["dependencies"]["child"], left);
+        assert!(
+            reconcile_workspace_peers(&result, [&a, &b], [false; 3], |_, _, _| true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_initial_consumer_without_a_native_vote_retains_its_assembled_binding() {
+        let key = "plugin@1.0.0(partner@1.0.0)";
+        let first = "1.0.0(host@1.0.0)";
+        let second = "1.0.0(host@2.0.0)";
+        let mut a = document(first, "1.0.0");
+        let mut b = document(second, "2.0.0");
+        for doc in [&mut a, &mut b] {
+            doc["importers"]["new"] = doc["importers"]["."].clone();
+        }
+        let mut out = b.clone();
+        out["importers"]["new"]["dependencies"]["host"]["version"] = "2.0.0".into();
+        let docs = [&a, &b, &out];
+        let edge = Dispute {
+            key,
+            group: "dependencies",
+            name: "partner",
+            refs: [first, second],
+        };
+        let workspaces = [".", "new"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    std::array::from_fn(|i| {
+                        crate::peer::importer_providers(&docs[i]["importers"], id, false)
+                    }),
+                )
+            })
+            .collect();
+        let initial = BTreeSet::from([".".to_owned(), "new".to_owned()]);
+        let owners = std::array::from_fn(|_| BTreeSet::from([".", "new"]));
+        // '.' accepts either witness, but 'new' has a different scope from
+        // both. Its already-assembled binding still constrains the choice.
+        assert!(
+            edge.resolve(docs, &owners, &workspaces, &initial)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn consumers_of_a_newly_reached_dispute_participate_in_its_final_choice() {
+        let key = "plugin@1.0.0(partner@1.0.0)";
+        let first = "1.0.0(host@1.0.0)";
+        let second = "1.0.0(host@2.0.0)";
+        let mut a = document(first, "1.0.0");
+        let mut b = document(second, "2.0.0");
+        // The new consumer's initial graph reaches another instance. A rewrite
+        // can route it to a disputed key; this witness cannot then be ignored.
+        // Verify the owner-sensitive resolution directly against both sets.
+        a["importers"]["new"] = a["importers"]["."].clone();
+        b["importers"]["new"] = b["importers"]["."].clone();
+        let out = b.clone();
+        let docs = [&a, &b, &out];
+        let edge = Dispute {
+            key,
+            group: "dependencies",
+            name: "partner",
+            refs: [first, second],
+        };
+        let workspaces = [".", "new"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    std::array::from_fn(|i| {
+                        crate::peer::importer_providers(&docs[i]["importers"], id, false)
+                    }),
+                )
+            })
+            .collect();
+        let initial = BTreeSet::from([".".to_owned()]);
+        let owners = [
+            BTreeSet::from(["."]),
+            BTreeSet::from(["."]),
+            BTreeSet::from([".", "new"]),
+        ];
+        assert!(matches!(
+            edge.resolve(docs, &owners, &workspaces, &initial),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+    }
 }

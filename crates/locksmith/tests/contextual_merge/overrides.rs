@@ -705,3 +705,114 @@ fn runner_evidence_restores_or_drops_an_unresolved_optional_edge() {
         None
     );
 }
+
+#[test]
+fn omitted_optional_edges_follow_parent_applicability_and_removal_transitions() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.2.0","existing-leaf":"npm:leaf@1.2.0","replacement":"npm:leaf@2.0.0"}}),
+    )]);
+    let publish = |specifier| {
+        let mut publications = RegistryMetadata::default();
+        publications.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()},json!({"name":"consumer","version":"1.2.0","optionalDependencies":{"leaf":specifier},"dist":{"integrity":integrity,"tarball":"https://example.org/consumer.tgz"}}),"https://example.org/",false).unwrap();
+        publications
+    };
+    // The first case restores an unresolved optional when the parent selector
+    // starts matching; the other two restore a previously removed declaration
+    // when either the child or parent selector stops matching.
+    for (selector, value, declaration, from, to, expected) in [
+        (
+            "consumer@> =1.0.0>leaf",
+            "2.0.0",
+            "1.0.900719925474100",
+            "12.21.0",
+            "10.34.9",
+            "2.0.0",
+        ),
+        (
+            "consumer>leaf@> =1.0.0",
+            "-",
+            "1.2.0",
+            "9.15.9",
+            "12.21.0",
+            "1.2.0",
+        ),
+        (
+            "consumer@> =1.0.0>leaf",
+            "-",
+            "1.2.0",
+            "10.34.9",
+            "12.21.0",
+            "1.2.0",
+        ),
+    ] {
+        let rules = json!({selector:value});
+        let config = |runner: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let baseline_cfg = config(from);
+        let final_cfg = config(to);
+        let doc = json!({
+            "lockfileVersion":"9.0", "overrides":rules,
+            "importers":{".":{"dependencies":{
+                "consumer":{"specifier":"1.2.0","version":"1.2.0"},
+                "existing-leaf":{"specifier":"npm:leaf@1.2.0","version":"leaf@1.2.0"},
+                "replacement":{"specifier":"npm:leaf@2.0.0","version":"leaf@2.0.0"}
+            }}},
+            "packages":{"consumer@1.2.0":{"resolution":{"integrity":integrity}},"leaf@1.2.0":{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"consumer@1.2.0":{},"leaf@1.2.0":{},"leaf@2.0.0":{}}
+        });
+        let original = Lockfile::parse(&doc.to_string()).unwrap();
+        let mut target_doc = doc;
+        target_doc["snapshots"]["consumer@1.2.0"]["optionalDependencies"] =
+            json!({"leaf":expected});
+        let target = Lockfile::parse(&target_doc.to_string()).unwrap();
+        let metadata = publish(declaration);
+        for (third, third_cfg, registry) in [
+            (&original, &baseline_cfg, Some(&metadata)),
+            (&target, &final_cfg, None),
+        ] {
+            let out = merge(
+                &original,
+                &original,
+                third,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&baseline_cfg, &baseline_cfg, third_cfg],
+                    configuration: &final_cfg,
+                    patches: &BTreeMap::new(),
+                    registry,
+                }),
+            )
+            .unwrap_or_else(|e| panic!("{selector} {from}->{to}: {e}"));
+            let body = &out.project().unwrap()["snapshots"]["consumer@1.2.0"];
+            assert_eq!(body["optionalDependencies"]["leaf"], expected, "{selector}");
+            assert!(body["dependencies"].get("leaf").is_none());
+        }
+        let error = merge(
+            &original,
+            &original,
+            &original,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&baseline_cfg; 3],
+                configuration: &final_cfg,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, LockfileError::ResolutionRequired{request:Some(req),..} if matches!(req.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer")),
+            "{selector}"
+        );
+    }
+}

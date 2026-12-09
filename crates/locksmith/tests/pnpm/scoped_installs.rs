@@ -130,6 +130,8 @@ impl Workspace<'_> {
                 );
             }
         }
+        self.graph
+            .assert_declaration_groups(native.project().unwrap(), &checks);
         scopes::assert_observations(native.project().unwrap(), checks.clone());
         (native, checks)
     }
@@ -143,6 +145,7 @@ impl Workspace<'_> {
         checks: &[Observation],
     ) {
         let doc = lock.project().unwrap();
+        self.graph.assert_declaration_groups(doc, checks);
         scopes::assert_observations(doc, checks.to_vec());
         assert_eq!(
             doc["importers"],
@@ -348,4 +351,138 @@ fn branch_edits_retain_the_installed_cycle_edge_of_each_importer() {
         };
         compare(&graph, 0, 0);
     }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN, Node and tar; uses a loopback npm registry"]
+fn ordinary_sibling_that_shared_the_importer_instance_retains_its_host_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let packages = vec![
+        json!({"name":"host","version":"1.0.0"}),
+        json!({"name":"host","version":"1.1.0"}),
+        json!({"name":"color","version":"1.0.0"}),
+        json!({"name":"color","version":"1.1.0"}),
+        json!({"name":"plugin","version":"1.0.0","peerDependencies":{"host":"*"}}),
+        json!({"name":"bridge","version":"1.0.0","peerDependencies":{"color":"*","plugin":"*"}}),
+        json!({"name":"observer","version":"1.0.0","peerDependencies":{"bridge":"*"}}),
+        json!({"name":"layer","version":"1.0.0","dependencies":{
+            "host":"^1.0.0","plugin":"1.0.0","bridge":"1.0.0","observer":"1.0.0"
+        }}),
+    ];
+    with_registry(packages, root, |registry| {
+        let manifest = |version: &str| {
+            json!({"name":"root","version":"1.0.0","private":true,"dependencies":{
+                "host":version,"color":version,"plugin":"1.0.0","layer":"1.0.0"
+            }})
+        };
+        let old = manifest("1.0.0");
+        let new = manifest("1.1.0");
+        let store = root.join("store");
+        let install = |directory: &Path, manifest: &serde_json::Value, pin_local: bool| {
+            fs::create_dir_all(directory).unwrap();
+            let mut manifest = manifest.clone();
+            let mut config = json!({"packages":[],"registry":registry,"minimumReleaseAge":0,
+                "autoInstallPeers":false,"dedupePeerDependents":false,"hoist":false});
+            // Build a native lock that originally saw just host 1.0.0. The
+            // temporary override selects it for the first install and is
+            // removed before obtaining the baseline so the dependency is
+            // again an ordinary compatible range lock.
+            if pin_local {
+                config["overrides"] = json!({"layer>host":"1.0.0"});
+                manifest["pnpm"]["overrides"] = config["overrides"].clone();
+            }
+            fs::write(directory.join("package.json"), manifest.to_string()).unwrap();
+            fs::write(
+                directory.join("pnpm-workspace.yaml"),
+                serde_saphyr::to_string(&config).unwrap(),
+            )
+            .unwrap();
+            if super::pnpm_version().major() == 9 {
+                fs::write(
+                    directory.join(".npmrc"),
+                    "hoist=false\ndedupe-peer-dependents=false\nauto-install-peers=false\n",
+                )
+                .unwrap();
+            }
+            native_install(directory, &store, registry, false)
+        };
+        let baseline = root.join("baseline");
+        install(&baseline, &old, true);
+        let base = install(&baseline, &old, false);
+        let fresh_dir = root.join("fresh");
+        let fresh = install(&fresh_dir, &new, false);
+        let paths: Vec<Observation> = [
+            vec!["plugin", "host"],
+            vec!["layer", "host"],
+            vec!["layer", "plugin", "host"],
+            vec!["layer", "bridge", "plugin", "host"],
+            vec!["layer", "observer", "bridge", "plugin", "host"],
+        ]
+        .into_iter()
+        .map(|path| {
+            (
+                ".".into(),
+                path.into_iter().map(str::to_owned).collect(),
+                None,
+            )
+        })
+        .collect();
+        assert_eq!(
+            observe_node(&baseline, &paths),
+            vec![Some("1.0.0".into()); paths.len()]
+        );
+        assert_eq!(
+            observe_node(&fresh_dir, &paths),
+            vec![Some("1.1.0".into()); paths.len()]
+        );
+        // Both independently installed graphs must actually share the
+        // root and local plugin reference for this provider-origin scenario.
+        for lock in [&base, &fresh] {
+            let doc = lock.project().unwrap();
+            let root_path = scopes::trace_path(doc, ".", &paths[0].1);
+            let local_path = scopes::trace_path(doc, ".", &paths[2].1);
+            assert_eq!(root_path[0], local_path[1]);
+        }
+        let out = converge(
+            &base,
+            &fresh,
+            &[ManifestChange {
+                importer: ".",
+                before: Some(&old),
+                after: Some(&new),
+            }],
+            Default::default(),
+        )
+        .unwrap();
+        let expected: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, (id, path, _))| {
+                (
+                    id.clone(),
+                    path.clone(),
+                    Some(if i == 0 { "1.1.0" } else { "1.0.0" }.into()),
+                )
+            })
+            .collect();
+        scopes::assert_observations(out.project().unwrap(), expected.clone());
+        let dir = root.join("converged");
+        install(&dir, &new, false);
+        let lock = out.to_yaml(FormatOptions::default()).unwrap();
+        fs::write(dir.join("pnpm-lock.yaml"), &lock).unwrap();
+        fs::remove_dir_all(dir.join("node_modules")).unwrap();
+        native_install(&dir, &store, registry, true);
+        assert_eq!(
+            fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap(),
+            lock
+        );
+        assert_eq!(
+            observe_node(&dir, &expected),
+            expected
+                .iter()
+                .map(|(_, _, v)| v.clone())
+                .collect::<Vec<_>>()
+        );
+    });
 }

@@ -100,6 +100,36 @@ impl ScopedGraph {
         packages
     }
 
+    /// Ordinary edge groups come from the generated package manifests,
+    /// independently of the lockfile metadata or the implementation's
+    /// provider selection. Peer-only edges can have runner-specific placement.
+    pub fn assert_declaration_groups(
+        &self,
+        doc: &Value,
+        observations: &[(String, Vec<String>, Option<String>)],
+    ) {
+        let registry = self.registry();
+        let declarations: BTreeMap<_, _> = registry
+            .iter()
+            .map(|manifest| (manifest["name"].as_str().unwrap(), manifest))
+            .collect();
+        for (id, path, _) in observations {
+            let trace = trace_path(doc, id, path);
+            for (i, child) in path.iter().enumerate().skip(1) {
+                let declaration = declarations[path[i - 1].as_str()];
+                for group in ["dependencies", "optionalDependencies"] {
+                    if declaration[group].get(child).is_some() {
+                        assert_eq!(
+                            trace[i].map(|(group, _)| group),
+                            Some(group),
+                            "{id} -> {path:?}: registry-declared edge group at {child}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Derive expected terminal releases from lexical provider scope and manifest edits.
     /// The same paths can be followed in a lockfile or in Node's installed module tree.
     pub fn observations(
@@ -149,33 +179,93 @@ impl ScopedGraph {
     }
 }
 
-pub fn assert_observations(doc: &Value, observations: Vec<(String, Vec<String>, Option<String>)>) {
-    for (id, path, expected) in observations {
-        let mut node = &doc["importers"][&id];
-        for (i, name) in path.iter().enumerate() {
-            let edge = ["dependencies", "optionalDependencies"]
-                .iter()
-                .find_map(|group| node[*group].get(name));
-            let reference =
-                edge.and_then(|edge| edge.as_str().or_else(|| edge["version"].as_str()));
-            if i + 1 == path.len() {
-                assert_eq!(
-                    reference.map(|r| r.split('(').next().unwrap()),
-                    expected.as_deref(),
-                    "{id} -> {path:?}"
-                );
-            }
-            if let Some(reference) = reference {
-                node = doc["snapshots"]
-                    .get(format!("{name}@{reference}"))
-                    .unwrap_or_else(|| panic!("missing {name}@{reference} on {id} -> {path:?}"));
+/// A path through the v9 fixtures carries both the snapshot edge group and
+/// its complete reference, including peer suffixes. No production graph
+/// traversal or suffix parser is needed to compare known installed witnesses.
+pub fn trace_path<'a>(
+    doc: &'a Value,
+    id: &str,
+    path: &[String],
+) -> Vec<Option<(&'static str, &'a str)>> {
+    let mut node = &doc["importers"][id];
+    let mut trace = Vec::new();
+    for (i, name) in path.iter().enumerate() {
+        let mut edges = ["dependencies", "optionalDependencies", "devDependencies"]
+            .into_iter()
+            .filter_map(|group| node[group].get(name).map(|edge| (group, edge)));
+        let edge = edges.next();
+        assert!(edges.next().is_none(), "ambiguous edge: {id} -> {path:?}");
+        let observed = edge.map(|(group, edge)| {
+            let reference = edge
+                .as_str()
+                .or_else(|| edge["version"].as_str())
+                .expect("expected a concrete snapshot reference");
+            (group, reference)
+        });
+        trace.push(observed);
+        if let Some((group, reference)) = observed {
+            // Generated importer manifests declare ordinary dependencies.
+            // Other edges can represent optional peers; registry declaration
+            // groups and witnessed identities are checked separately.
+            if i == 0 {
+                assert_eq!(group, "dependencies", "{id} -> {path:?}");
             } else {
-                assert_eq!(
-                    i + 1,
-                    path.len(),
-                    "missing intermediate edge {id} -> {path:?}"
-                );
+                assert_ne!(group, "devDependencies", "{id} -> {path:?}");
             }
+            node = doc["snapshots"]
+                .get(format!("{name}@{reference}"))
+                .unwrap_or_else(|| panic!("missing {name}@{reference} on {id} -> {path:?}"));
+        } else {
+            assert_eq!(
+                i + 1,
+                path.len(),
+                "missing intermediate edge {id} -> {path:?}"
+            );
         }
     }
+    trace
+}
+
+pub fn assert_observations(doc: &Value, observations: Vec<(String, Vec<String>, Option<String>)>) {
+    for (id, path, expected) in observations {
+        let trace = trace_path(doc, &id, &path);
+        assert_eq!(
+            trace
+                .last()
+                .expect("nonempty path")
+                .map(|(_, r)| r.split('(').next().unwrap()),
+            expected.as_deref(),
+            "{id} -> {path:?}"
+        );
+    }
+}
+
+#[test]
+fn trace_distinguishes_equal_terminal_releases_from_distinct_peer_instances() {
+    let doc = json!({
+        "importers": {
+            "one": {"dependencies": {"plugin": {"version": "1.0.0(host@1.0.0)"}}},
+            "two": {"dependencies": {"plugin": {"version": "1.0.0(host@1.0.0)(accent@1.0.0)"}}}
+        },
+        "snapshots": {
+            "plugin@1.0.0(host@1.0.0)": {"dependencies": {"host": "1.0.0"}},
+            "plugin@1.0.0(host@1.0.0)(accent@1.0.0)": {
+                "dependencies": {"host": "1.0.0"},
+                "optionalDependencies": {"accent": "1.0.0"}
+            },
+            "host@1.0.0": {},
+            "accent@1.0.0": {}
+        }
+    });
+    let path = ["plugin", "host"].map(str::to_owned).to_vec();
+    assert_observations(
+        &doc,
+        ["one", "two"]
+            .map(|id| (id.into(), path.clone(), Some("1.0.0".into())))
+            .into(),
+    );
+    assert_ne!(
+        trace_path(&doc, "one", &path),
+        trace_path(&doc, "two", &path)
+    );
 }

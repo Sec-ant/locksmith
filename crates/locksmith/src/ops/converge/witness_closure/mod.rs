@@ -39,7 +39,44 @@ struct Input {
     key: String,
     witness: Option<String>,
     inherited: Rc<BTreeSet<String>>,
-    siblings: Option<Rc<SiblingBindings>>,
+    siblings: Option<SiblingScopeId>,
+}
+
+/// Local provider evidence survives ordinary descent, even when the local and
+/// importer references happen to have the same spelling. Reassigned sibling
+/// edges are specific to the immediate enclosing parent.
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+struct SiblingScope {
+    coincident: [BTreeSet<String>; 2],
+    reassigned: SiblingBindings,
+}
+
+/// An interned scope identity, distinct from a projected snapshot's ID.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct SiblingScopeId(usize);
+
+#[derive(Default)]
+struct SiblingScopes {
+    scopes: Vec<Rc<SiblingScope>>,
+    ids: HashMap<Rc<SiblingScope>, SiblingScopeId>,
+}
+
+impl SiblingScopes {
+    fn intern(&mut self, scope: SiblingScope) -> Option<SiblingScopeId> {
+        if scope.coincident.iter().all(BTreeSet::is_empty) && scope.reassigned.is_empty() {
+            return None;
+        }
+        let scope = Rc::new(scope);
+        let next = SiblingScopeId(self.scopes.len());
+        Some(*self.ids.entry(scope.clone()).or_insert_with(|| {
+            self.scopes.push(scope);
+            next
+        }))
+    }
+
+    fn get(&self, id: Option<SiblingScopeId>) -> Option<&SiblingScope> {
+        id.map(|id| self.scopes[id.0].as_ref())
+    }
 }
 
 impl Projection<'_> {
@@ -68,6 +105,7 @@ impl Projection<'_> {
         key: &str,
         witness: Option<&str>,
         inherited: &Rc<BTreeSet<String>>,
+        scope: Option<&SiblingScope>,
     ) -> Option<Changes> {
         let side = self.side;
         let other_side = 1 - side;
@@ -96,12 +134,16 @@ impl Projection<'_> {
                 if before == Some(new) || installed != Some(new) {
                     continue;
                 }
-                // If both locked edges follow their own importer, the result
-                // follows its selected pin, including a retained range pin.
-                // To switch a local peer to the importer, the final pin must
-                // agree with the installed witness for the same artifact.
-                if before == Some(old)
-                    || selected == new
+                // Pin equality alone cannot identify the provider: a local
+                // sibling can share the importer's instance until either scope
+                // changes. A distinct importer reference in either input
+                // witnesses that role. If both inputs coincide locally, keep
+                // the local edge instead of creating an importer binding.
+                let old_local = scope.is_some_and(|scope| scope.coincident[0].contains(name));
+                let new_local = scope.is_some_and(|scope| scope.coincident[1].contains(name));
+                if before == Some(old) && (!old_local || !new_local)
+                    || !new_local
+                        && selected == new
                         && graph::matching_child_instances([doc, other], name, old, new)
                             .is_some_and(|(key, _)| {
                                 let locator = pin::package_key(&key);
@@ -200,6 +242,7 @@ impl Projection<'_> {
         let mut ids = HashMap::from([(root, 0)]);
         let mut nodes = Vec::new();
         let mut counterparts = None;
+        let mut scopes = SiblingScopes::default();
         while let Some(mut input) = pending.pop_front() {
             if let Some(names) = &relevant {
                 input.inherited = intersect_scope(&input.inherited, &names[&input.key]);
@@ -209,6 +252,7 @@ impl Projection<'_> {
                 &input.key,
                 input.witness.as_deref(),
                 &input.inherited,
+                scopes.get(input.siblings),
             )?;
             let mut edges = Vec::new();
             let package = &doc["packages"][pin::package_key(&input.key)];
@@ -232,20 +276,42 @@ impl Projection<'_> {
                     .collect();
                 relevant = Some(names);
             }
-            let sibling_scope = input
-                .witness
-                .as_ref()
-                .and_then(|w| self.sibling_bindings(&input.key, w).map(Rc::new));
-            let local_pins = input
-                .siblings
-                .as_ref()
-                .and_then(|bindings| bindings.get(&(input.key.clone(), input.witness.clone()?)));
+            let mut sibling_scope = SiblingScope {
+                coincident: scopes
+                    .get(input.siblings)
+                    .map_or_else(Default::default, |scope| scope.coincident.clone()),
+                reassigned: input
+                    .witness
+                    .as_deref()
+                    .and_then(|w| self.sibling_bindings(&input.key, w))
+                    .unwrap_or_default(),
+            };
+            for (index, parent) in [Some(input.key.as_str()), input.witness.as_deref()]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(parent) = parent {
+                    let side = if index == 0 { self.side } else { 1 - self.side };
+                    self.record_local_providers(side, parent, &mut sibling_scope.coincident[index]);
+                }
+            }
+            let sibling_scope = scopes.intern(sibling_scope);
+            let local_pins = scopes.get(input.siblings).and_then(|scope| {
+                scope
+                    .reassigned
+                    .get(&(input.key.clone(), input.witness.clone()?))
+            });
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(original, group).into_iter().flatten() {
                     if package["peerDependencies"].get(name).is_some() && changes.contains_key(name)
                     {
                         continue;
                     }
+                    let child_scope = if package["peerDependencies"].get(name).is_some() {
+                        input.siblings
+                    } else {
+                        sibling_scope
+                    };
                     let source_reference = value.as_str()?;
                     let sibling = local_pins.and_then(|pins| pins.get(name));
                     let reference = sibling.map_or(source_reference, String::as_str);
@@ -266,7 +332,13 @@ impl Projection<'_> {
                                     .map(|(_, k)| k)
                             });
                     if self
-                        .changes(peers, &old, new.as_deref(), &inherited)
+                        .changes(
+                            peers,
+                            &old,
+                            new.as_deref(),
+                            &inherited,
+                            scopes.get(child_scope),
+                        )
                         .is_none()
                     {
                         // Check other paired paths first, including cycle entries.
@@ -275,7 +347,14 @@ impl Projection<'_> {
                         });
                         let mut alternatives =
                             matches.get(&old).into_iter().flatten().filter(|k| {
-                                self.changes(peers, &old, Some(k), &inherited).is_some()
+                                self.changes(
+                                    peers,
+                                    &old,
+                                    Some(k),
+                                    &inherited,
+                                    scopes.get(child_scope),
+                                )
+                                .is_some()
                             });
                         new = match (alternatives.next(), alternatives.next()) {
                             (Some(k), None) => Some(k.clone()),
@@ -287,11 +366,7 @@ impl Projection<'_> {
                         key: old,
                         witness: new,
                         inherited,
-                        siblings: if package["peerDependencies"].get(name).is_some() {
-                            input.siblings.clone()
-                        } else {
-                            sibling_scope.clone()
-                        },
+                        siblings: child_scope,
                     };
                     let next_id = ids.len();
                     let target = *ids.entry(child.clone()).or_insert_with(|| {
@@ -329,6 +404,33 @@ impl Projection<'_> {
             config: self.config,
         }
         .assemble(peers, nodes)
+    }
+
+    /// Track local ordinary providers that alias the importer's concrete pin.
+    /// Other local pins distinguish themselves by their references; they also
+    /// shadow any earlier matching provider in this scope.
+    fn record_local_providers(&self, side: usize, parent: &str, local: &mut BTreeSet<String>) {
+        let doc = self.docs[side];
+        let package = &doc["packages"][pin::package_key(parent)];
+        let body = &doc["snapshots"][parent];
+        let providers: Bindings = graph::dep_edges(body)
+            .filter(|(_, name, _)| package["peerDependencies"].get(*name).is_none())
+            .filter_map(|(_, name, value)| {
+                let reference = value.as_str()?;
+                let (canonical, _) = peer::canonical_binding(name, reference);
+                (self.previous[side].contains_key(name)
+                    || self.previous[side].contains_key(canonical))
+                .then(|| (name.clone(), reference.to_owned()))
+            })
+            .collect();
+        let providers = peer::canonical_providers(&providers);
+        for (name, reference) in providers.iter() {
+            if self.previous[side].get(name) == Some(reference) {
+                local.insert(name.clone());
+            } else {
+                local.remove(name);
+            }
+        }
     }
 
     /// Bind peers to the ordinary siblings in this parent before projecting
@@ -537,3 +639,30 @@ fn corresponding_instances(
 }
 
 type SiblingBindings = BTreeMap<(String, String), Bindings>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_scope_ids_are_interned_by_value_and_keep_provider_provenance() {
+        let mut scopes = SiblingScopes::default();
+        assert_eq!(scopes.intern(SiblingScope::default()), None);
+        let local = SiblingScope {
+            coincident: [BTreeSet::from(["peer".into()]), BTreeSet::new()],
+            reassigned: SiblingBindings::from([(
+                ("consumer@1.0.0".into(), "consumer@1.0.0".into()),
+                Bindings::from([("peer".into(), "1.0.0".into())]),
+            )]),
+        };
+        let id = scopes.intern(local.clone());
+        assert_eq!(scopes.intern(local.clone()), id);
+        let mut different = local.clone();
+        different.coincident.swap(0, 1);
+        let different_id = scopes.intern(different);
+        assert_ne!(id, different_id);
+        assert!(scopes.get(id) == Some(&local));
+        assert!(scopes.get(None).is_none());
+        assert_eq!(scopes.scopes.len(), 2);
+    }
+}

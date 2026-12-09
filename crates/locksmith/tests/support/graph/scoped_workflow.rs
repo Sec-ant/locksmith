@@ -11,7 +11,9 @@ fn version(minor: u8) -> String {
 
 impl ScopedGraph {
     fn assert_bindings(&self, doc: &Value, scopes: &[Scope], leaf: &str) {
-        assert_observations(doc, self.observations(scopes, leaf));
+        let observations = self.observations(scopes, leaf);
+        self.assert_declaration_groups(doc, &observations);
+        assert_observations(doc, observations);
     }
 
     /// Construct witnessed snapshots bottom-up. The oracle follows edges in the
@@ -229,6 +231,45 @@ pub fn check_scopes(graph: &ScopedGraph, scopes: &[Scope], edited: usize, change
     assert!(
         matches!(conflicts,LockfileError::Conflicts(ref list) if list.iter().any(|c| c.path == ["importers", &id, "dependencies", "host"])),
         "independent claims for the same manifest declaration: {conflicts}"
+    );
+}
+
+#[test]
+fn scoped_oracle_observes_ordinary_edge_group_even_when_peer_paths_agree() {
+    let graph = ScopedGraph {
+        shadow: vec![None],
+        cycle: false,
+        auto_install: false,
+        reverse_overrides: false,
+        last_override_wins: false,
+    };
+    let scopes = [Scope {
+        host: 0,
+        accent: Some(0),
+    }];
+    let lock = graph.lock(&scopes, 0);
+    let expected = graph.observations(&scopes, "1.0.0");
+    let doc = lock.project().unwrap();
+    graph.assert_bindings(doc, &scopes, "1.0.0");
+
+    let mut changed = doc.clone();
+    let plugin = doc["importers"]["apps/w0"]["dependencies"]["plugin"]["version"]
+        .as_str()
+        .unwrap();
+    let record = &mut changed["snapshots"][format!("plugin@{plugin}")];
+    let tool = record["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool")
+        .unwrap();
+    record["optionalDependencies"]["tool"] = tool;
+
+    // A release-only observation accepts the wrong group. The graph oracle
+    // compares it with the published manifest, which still declares tool as
+    // an ordinary dependency.
+    assert_observations(&changed, expected.clone());
+    assert!(
+        std::panic::catch_unwind(|| graph.assert_declaration_groups(&changed, &expected)).is_err()
     );
 }
 

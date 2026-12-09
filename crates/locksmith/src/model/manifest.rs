@@ -1,12 +1,12 @@
 mod override_selector;
 
 pub(crate) use override_selector::OverrideParent;
-use override_selector::{ExactRelease, OverrideRange};
+use override_selector::{DeclarationRange, OverrideRange};
 
 use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 pub(crate) use crate::model::error::mismatch;
@@ -418,6 +418,15 @@ impl OverrideTarget<'_> {
     pub(crate) fn is_ranged(&self) -> bool {
         self.range.is_some()
     }
+
+    /// A nonempty set of applicable, unconditional target selectors has a
+    /// replacement independent of the package's authored dependency range.
+    pub(crate) fn all_unconditional(rules: &[&Self]) -> bool {
+        match rules {
+            [] => false,
+            rules => rules.iter().all(|rule| !rule.is_ranged()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -560,6 +569,32 @@ impl<'a> Overrides<'a> {
             .collect()
     }
 
+    /// Compare the complete ordered rule context, not only individual
+    /// selectors. A witness is transferable only if both contexts apply the
+    /// same competing rules under the same tie-breaking policy.
+    pub(crate) fn same_applicable_rules(
+        &self,
+        other: &Self,
+        name: &str,
+        parent: &str,
+        version: &str,
+    ) -> bool {
+        let rules = self.relevant(name, parent, version);
+        rules == other.relevant(name, parent, version)
+            && (rules.len() <= 1
+                || self.config.override_tie_break == other.config.override_tie_break)
+    }
+
+    /// Test whether an entire parent snapshot has the same rule context.
+    /// Inspect names in both configurations, including absent edges: a rule
+    /// change may restore a dependency omitted by the source installation.
+    pub(crate) fn same_parent_rules(&self, other: &Self, parent: &str, version: &str) -> bool {
+        self.by_name
+            .keys()
+            .chain(other.by_name.keys())
+            .all(|name| self.same_applicable_rules(other, name, parent, version))
+    }
+
     /// An optional registry dependency that failed to resolve is absent from
     /// the snapshot. When the runner changes how its override matches, the
     /// original declaration can make that edge appear again.
@@ -575,20 +610,18 @@ impl<'a> Overrides<'a> {
         {
             return Vec::new();
         }
+        // The change can affect the parent selector, the target selector, or
+        // the set/order of applicable rules. A previously omitted edge may
+        // need restoring even when one side has no applicable rules at all.
         self.by_name
             .keys()
+            .chain(previous.by_name.keys())
             .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .filter(|name| {
-                if crate::model::graph::dependency(body, name).is_some() {
-                    return false;
-                }
-                let before = previous.relevant(name, parent, version);
-                let after = self.relevant(name, parent, version);
-                before.iter().any(|old| {
-                    after
-                        .iter()
-                        .any(|new| old.selector == new.selector && old.range != new.range)
-                })
+                crate::model::graph::dependency(body, name).is_none()
+                    && !self.same_applicable_rules(previous, name, parent, version)
             })
             .collect()
     }
@@ -685,9 +718,9 @@ impl<'a> Overrides<'a> {
         } else {
             specifier
         };
-        let mut generic: Option<(Option<&str>, &str)> = None;
-        let mut qualified: Option<(Option<&str>, &str)> = None;
-        let stable_declaration = ExactRelease::new();
+        let mut generic: Option<(Option<&OverrideRange<'_>>, &str)> = None;
+        let mut qualified: Option<(Option<&OverrideRange<'_>>, &str)> = None;
+        let declaration = DeclarationRange::default();
         for rule in rules {
             if rule.parent.as_ref().is_some_and(|parent| {
                 !parent.matches(manifest["name"].as_str(), manifest["version"].as_str())
@@ -698,11 +731,11 @@ impl<'a> Overrides<'a> {
                 .target
                 .range
                 .as_ref()
-                .is_some_and(|range| !range.intersects(specifier, &stable_declaration))
+                .is_some_and(|range| !range.intersects(specifier, &declaration))
             {
                 continue;
             }
-            let range = rule.target.range.as_ref().map(|r| r.text);
+            let range = rule.target.range.as_ref();
             let value = rule.target.value.as_str().ok_or_else(|| {
                 LockfileError::InvalidDocument(format!(
                     "override {:?} must be a string",
@@ -715,9 +748,12 @@ impl<'a> Overrides<'a> {
                 &mut generic
             };
             if best.is_none_or(|(old, _)| {
-                intersects(old, range.unwrap_or(""))
+                let intersects = |left: Option<&OverrideRange<'_>>, right| {
+                    left.is_none_or(|left| left.intersects_selector(right))
+                };
+                intersects(old, range)
                     && (self.config.override_tie_break == OverrideTieBreak::Last
-                        || !intersects(range, old.unwrap_or("")))
+                        || !intersects(range, old))
             }) {
                 *best = Some((range, value));
             }
@@ -813,4 +849,217 @@ pub(crate) fn effective_overrides(
         rules.insert(selector.clone(), Value::from(value));
     }
     Ok((!rules.is_empty()).then_some(Value::Object(rules)))
+}
+
+#[cfg(test)]
+mod override_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ranked_override_selection_uses_the_same_runner_as_applicability() {
+        let parent = json!({"name":"consumer", "version":"1.2.0"});
+        for (runner, wanted) in [
+            ("9.15.9", "4.0.0"),
+            ("10.34.9", "4.0.0"),
+            ("11.28.12", "4.0.0"),
+            ("12.21.0", "3.0.0"),
+        ] {
+            for prefix in ["", "consumer>", "consumer@^1>"] {
+                let rules = json!({"overrides": {
+                    format!("{prefix}foo@^2"): "3.0.0",
+                    format!("{prefix}foo@> =1.0.0"): "4.0.0"
+                }});
+                let config =
+                    WorkspaceConfig::from_pnpm_version(&rules, &runner.parse().unwrap()).unwrap();
+                let overrides = Overrides::new(&rules, &config);
+                assert_eq!(
+                    overrides.select(&parent, "foo", "2.2.0").unwrap(),
+                    Some(wanted),
+                    "runner {runner}, {prefix}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn competing_generic_and_ranged_rules_respect_runner_tie_break() {
+        let parent = json!({"name":"consumer","version":"1.0.0"});
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            for ranged_first in [false, true] {
+                let rules = if ranged_first {
+                    json!({"overrides":{"leaf@^1":"2.0.0","leaf":"3.0.0"}})
+                } else {
+                    json!({"overrides":{"leaf":"3.0.0","leaf@^1":"2.0.0"}})
+                };
+                let config =
+                    WorkspaceConfig::from_pnpm_version(&rules, &runner.parse().unwrap()).unwrap();
+                let overrides = Overrides::new(&rules, &config);
+                assert_eq!(
+                    overrides.select(&parent, "leaf", "1.2.0").unwrap(),
+                    Some(if runner.starts_with("12.") == ranged_first {
+                        "2.0.0"
+                    } else {
+                        "3.0.0"
+                    }),
+                    "{runner}, ranged_first={ranged_first}"
+                );
+                assert_eq!(
+                    overrides.select(&parent, "leaf", "2.0.0").unwrap(),
+                    Some("3.0.0")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn applicable_rules_preserve_order_and_tie_break_only_for_competing_rules() {
+        let contexts = [
+            json!({}),
+            json!({"leaf":"1.0.0"}),
+            json!({"leaf":"1.0.0","leaf@^1":"2.0.0"}),
+        ];
+        for (index, rules) in contexts.iter().enumerate() {
+            let rules = json!({"overrides":rules});
+            for first in [OverrideTieBreak::First, OverrideTieBreak::Last] {
+                for second in [OverrideTieBreak::First, OverrideTieBreak::Last] {
+                    let a = WorkspaceConfig {
+                        override_tie_break: first,
+                        ..Default::default()
+                    };
+                    let b = WorkspaceConfig {
+                        override_tie_break: second,
+                        ..Default::default()
+                    };
+                    let old = Overrides::new(&rules, &a);
+                    let new = Overrides::new(&rules, &b);
+                    assert_eq!(
+                        old.same_applicable_rules(&new, "leaf", "consumer", "1.0.0"),
+                        index < 2 || first == second
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parent_context_includes_every_applicable_target_in_either_source() {
+        let config = WorkspaceConfig::default();
+        let source =
+            json!({"overrides":{"one":"1.0.0","consumer>two":"2.0.0","other>three":"3.0.0"}});
+        let source = Overrides::new(&source, &config);
+        for (document, same) in [
+            (
+                json!({"overrides":{"one":"1.0.0","consumer>two":"2.0.0","other>three":"4.0.0"}}),
+                true,
+            ),
+            (
+                json!({"overrides":{"one":"1.0.0","consumer>two":"2.0.0","other>four":"4.0.0"}}),
+                true,
+            ),
+            (
+                json!({"overrides":{"one":"1.0.0","consumer>two":"2.0.0","consumer>three":"3.0.0"}}),
+                false,
+            ),
+            (
+                json!({"overrides":{"one":"1.0.0","other>three":"3.0.0"}}),
+                false,
+            ),
+            (
+                json!({"overrides":{"one":"1.0.0","consumer>two":"4.0.0"}}),
+                false,
+            ),
+            (
+                json!({"overrides":{"one":"2.0.0","consumer>two":"2.0.0"}}),
+                false,
+            ),
+        ] {
+            let target = Overrides::new(&document, &config);
+            assert_eq!(
+                source.same_parent_rules(&target, "consumer", "1.0.0"),
+                same,
+                "{document}"
+            );
+            assert_eq!(
+                target.same_parent_rules(&source, "consumer", "1.0.0"),
+                same,
+                "{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_edges_transfer_only_when_applicable_rule_context_is_unchanged() {
+        // Orthogonal inputs cover entering and leaving parent matches, target
+        // grammar changes, changes to the replacement, and order/tie changes.
+        let choices = [
+            (json!({}), json!({}), false),
+            (
+                json!({"consumer@> =1.0.0>leaf":"2.0.0"}),
+                json!({"consumer@> =1.0.0>leaf":"2.0.0"}),
+                true,
+            ),
+            (
+                json!({"consumer>leaf@> =1.0.0":"2.0.0"}),
+                json!({"consumer>leaf@> =1.0.0":"2.0.0"}),
+                true,
+            ),
+            (
+                json!({"consumer>leaf@1.2.0":"2.0.0"}),
+                json!({"consumer>leaf@1.2.0":"2.0.0"}),
+                false,
+            ),
+            (json!({"consumer>leaf":"2.0.0"}), json!({}), true),
+            (
+                json!({"consumer>leaf":"2.0.0"}),
+                json!({"consumer>leaf":"3.0.0"}),
+                true,
+            ),
+            (
+                json!({"leaf":"2.0.0","consumer>leaf":"3.0.0"}),
+                json!({"leaf":"2.0.0","consumer>leaf":"3.0.0"}),
+                true,
+            ),
+            (
+                json!({"other>leaf":"2.0.0"}),
+                json!({"other>leaf":"3.0.0"}),
+                false,
+            ),
+        ];
+        let config = |runner: &str| {
+            WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap()
+        };
+        let legacy = config("10.34.9");
+        let native = config("12.21.0");
+        for (left, right, changed) in choices {
+            let [left, right] = [left, right].map(|rules| json!({"overrides":rules}));
+            for (source, target) in [(&legacy, &native), (&native, &legacy)] {
+                let before = Overrides::new(&left, source);
+                let after = Overrides::new(&right, target);
+                assert_eq!(
+                    after.same_applicable_rules(&before, "leaf", "consumer", "1.2.0"),
+                    !changed,
+                    "{left} -> {right}"
+                );
+                assert_eq!(
+                    after.same_parent_rules(&before, "consumer", "1.2.0"),
+                    !changed,
+                    "{left} -> {right}"
+                );
+                for group in [None, Some("dependencies"), Some("optionalDependencies")] {
+                    let body = group.map_or_else(|| json!({}), |g| json!({g:{"leaf":"1.0.0"}}));
+                    let expected = if changed && group.is_none() {
+                        vec!["leaf"]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(
+                        after.unrecorded_runner_overrides(&before, "consumer", "1.2.0", &body),
+                        expected,
+                        "{left} -> {right}: {group:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -339,3 +339,79 @@ fn an_importer_alias_can_witness_only_one_compatible_consumer_instance() {
         );
     }
 }
+
+#[test]
+fn a_sibling_that_initially_shares_an_importer_pin_keeps_its_own_instance() {
+    let install = |host: &str, local_host: &str, color: &str| {
+        let release = "1.0.0";
+        let plugin = |host: &str| format!("{release}(host@{host})");
+        let root = plugin(host);
+        let local = plugin(local_host);
+        let bridge = format!("{release}(color@{color})(plugin@{local})");
+        let observer = format!("{release}(bridge@{bridge})");
+        let layer = format!("{release}(color@{color})");
+        let deps = json!({"color":color,"host":host,"plugin":release,"layer":release});
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{}}},
+            "packages":{
+                "plugin@1.0.0":{"peerDependencies":{"host":"*"}},
+                "bridge@1.0.0":{"peerDependencies":{"color":"*","plugin":"*"}},
+                "observer@1.0.0":{"peerDependencies":{"bridge":"*"}},
+                "layer@1.0.0":{},
+                (format!("host@{host}")):{},
+                (format!("host@{local_host}")):{},
+                (format!("color@{color}")):{}
+            },
+            "snapshots":{
+                (format!("host@{host}")):{},
+                (format!("host@{local_host}")):{},
+                (format!("color@{color}")):{},
+                (format!("plugin@{root}")):{"dependencies":{"host":host}},
+                (format!("plugin@{local}")):{"dependencies":{"host":local_host}},
+                (format!("bridge@{bridge}")):{"dependencies":{"color":color,"plugin":local}},
+                (format!("observer@{observer}")):{"dependencies":{"bridge":bridge}},
+                (format!("layer@{layer}")):{"dependencies":{"host":local_host,"plugin":local,"bridge":bridge,"observer":observer},"transitivePeerDependencies":["color"]}
+            }
+        });
+        for (name, reference) in [
+            ("color", color),
+            ("host", host),
+            ("plugin", &root),
+            ("layer", &layer),
+        ] {
+            doc["importers"]["."]["dependencies"][name] =
+                json!({"specifier":deps[name],"version":reference});
+        }
+        for (key, package) in doc["packages"].as_object_mut().unwrap() {
+            package["resolution"] = json!({"integrity":format!("sha512-{key}")});
+        }
+        (parse(doc), json!({"dependencies":deps}))
+    };
+
+    // Fresh resolution can drift the ordinary local host, while convergence
+    // retains its 1.0.0 pin. Explicitly changing the workspace host separates
+    // the provider roles even when input graphs happen to share their pins.
+    for (old_root, fresh_local) in [
+        ("1.0.0", "1.1.0"), // Both native graphs happen to share the pin.
+        ("1.0.0", "1.2.0"), // Only the baseline shares it.
+        ("1.2.0", "1.1.0"), // Only the witness shares it.
+        ("1.0.0", "1.0.0"), // The installed local pin does not change.
+    ] {
+        let (base, before) = install(old_root, "1.0.0", "1.0.0");
+        let (fresh, after) = install("1.1.0", fresh_local, "1.1.0");
+        let (expected, _) = install("1.1.0", "1.0.0", "1.1.0");
+        let out = converge(
+            &base,
+            &fresh,
+            &[change(".", &before, &after)],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.project(),
+            expected.project(),
+            "{old_root}, {fresh_local}"
+        );
+    }
+}

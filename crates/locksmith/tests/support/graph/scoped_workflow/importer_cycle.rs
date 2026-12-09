@@ -1,3 +1,4 @@
+use super::super::scopes::trace_path;
 use super::*;
 
 // In these native locks the layer owns plugin and partner under its local
@@ -709,8 +710,9 @@ fn a_shared_cycle_uses_the_witnessed_provider_after_workspace_edits() {
         )
         .unwrap();
         for lock in [&installed, &out] {
+            let doc = lock.project().unwrap();
             assert_observations(
-                lock.project().unwrap(),
+                doc,
                 vec![
                     (
                         "apps/w0".into(),
@@ -720,6 +722,11 @@ fn a_shared_cycle_uses_the_witnessed_provider_after_workspace_edits() {
                     ("apps/w0".into(), cycle.clone().into(), Some(version(host))),
                     ("apps/w1".into(), cycle.clone().into(), Some(version(host))),
                 ],
+            );
+            assert_eq!(
+                trace_path(doc, "apps/w0", &cycle),
+                trace_path(doc, "apps/w1", &cycle),
+                "both workspaces must share the same concrete cycle"
             );
         }
     }
@@ -858,23 +865,120 @@ fn switching_to_an_existing_sibling_rewrites_the_consumer_and_its_parent() {
         after: Some(&after),
     };
     let out = converge(&base, &fresh, &[change], Default::default()).unwrap();
+    let paths = [
+        ["layer", "bridge", "plugin", "host"]
+            .map(str::to_owned)
+            .to_vec(),
+        ["layer", "observer", "bridge", "plugin", "host"]
+            .map(str::to_owned)
+            .to_vec(),
+    ];
     for (lock, host) in [(&base, "1.2.0"), (&fresh, "1.0.0"), (&out, "1.0.0")] {
-        let paths = [
-            vec!["layer", "bridge", "plugin", "host"],
-            vec!["layer", "observer", "bridge", "plugin", "host"],
-        ];
         assert_observations(
             lock.project().unwrap(),
             paths
-                .into_iter()
-                .map(|p| {
-                    (
-                        ".".into(),
-                        p.into_iter().map(str::to_owned).collect(),
-                        Some(host.into()),
-                    )
-                })
+                .iter()
+                .map(|p| (".".into(), p.clone(), Some(host.into())))
                 .collect(),
         );
     }
+    let installed = fresh.project().unwrap();
+    let output = out.project().unwrap();
+    for path in &paths {
+        assert_eq!(
+            trace_path(output, ".", path),
+            trace_path(installed, ".", path),
+            "a changed peer binding must rewrite every affected snapshot reference"
+        );
+    }
+    let direct = trace_path(output, ".", &paths[0]);
+    let via_observer = trace_path(output, ".", &paths[1]);
+    assert_eq!(
+        direct[1], via_observer[2],
+        "observer must use the rewritten bridge"
+    );
+}
+
+#[test]
+fn shared_peer_selection_materializes_the_preferred_witness_closure() {
+    let document = |host: &str, overrides: Value| {
+        let provider = format!("1.0.0(host@{host})");
+        Lockfile::parse(
+            &json!({
+                "lockfileVersion":"9.0",
+                "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                "overrides":overrides,
+                "importers":{".":{"dependencies":{
+                    "plugin":{"specifier":"1.0.0","version":"1.0.0(partner@1.0.0)"},
+                    "host":{"specifier":"1.0.0","version":"1.0.0"}
+                }}},
+                "packages":{
+                    "plugin@1.0.0":{"resolution":{"integrity":"sha512-dGVzdA=="},"peerDependencies":{"partner":"*"}},
+                    "partner@1.0.0":{"resolution":{"integrity":"sha512-dGVzdA=="},"peerDependencies":{"host":"*"}},
+                    "host@1.0.0":{"resolution":{"integrity":"sha512-dGVzdA=="}},
+                    (format!("host@{host}")):{"resolution":{"integrity":"sha512-dGVzdA=="}},
+                    (format!("leaf@{host}")):{"resolution":{"integrity":"sha512-dGVzdA=="}}
+                },
+                "snapshots":{
+                    "plugin@1.0.0(partner@1.0.0)":{"dependencies":{"partner":provider}},
+                    "host@1.0.0":{},
+                    (format!("host@{host}")):{},
+                    (format!("leaf@{host}")):{},
+                    (format!("partner@{provider}")):{"dependencies":{"host":host,"leaf":host}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let a = document("1.0.0", json!({}));
+    let b = document("2.0.0", json!({"unrelated>unused":"1.0.0"}));
+    // Different override headers cause assembly to select the installed source,
+    // while matching concrete provider scopes favor the target's witness.
+    // The override is scoped to an unrelated parent, so reuse is admissible.
+    let cfg =
+        WorkspaceConfig::from_pnpm(&json!({"overrides":{"unrelated>unused":"1.0.0"}})).unwrap();
+    let manifests = std::collections::BTreeMap::from([(
+        ".".to_owned(),
+        json!({"dependencies":{"plugin":"1.0.0","host":"1.0.0"}}),
+    )]);
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configuration: &cfg,
+        configurations: [&cfg; 3],
+        patches: &Default::default(),
+        registry: None,
+    };
+    let out = merge(&a, &a, &b, Some(&context)).unwrap();
+    assert_eq!(
+        out.project().unwrap()["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+        "1.0.0(host@1.0.0)"
+    );
+    assert!(
+        out.project().unwrap()["snapshots"]
+            .get("leaf@1.0.0")
+            .is_some()
+    );
+    assert!(
+        out.project().unwrap()["snapshots"]
+            .get("leaf@2.0.0")
+            .is_none()
+    );
+    out.validate(Default::default()).unwrap();
+
+    // A source closure with a changed parent rule cannot establish the
+    // final declaration, even if that dependency is absent in the source.
+    let incompatible = document("2.0.0", json!({"partner>unused":"1.0.0"}));
+    let incompatible_cfg =
+        WorkspaceConfig::from_pnpm(&json!({"overrides":{"partner>unused":"1.0.0"}})).unwrap();
+    let incompatible_context = MergeContext {
+        configuration: &incompatible_cfg,
+        configurations: [&incompatible_cfg; 3],
+        ..context
+    };
+    assert!(matches!(
+        merge(&a, &a, &incompatible, Some(&incompatible_context)),
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
 }

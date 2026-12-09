@@ -77,6 +77,19 @@ each distinct outcome and the native runs that exercise version-specific behavio
 Enumerate small sets of cases, such as the 16 YAML layouts tested by `repair`. Use property tests
 for larger input spaces and commit the minimized example or proptest regression seed. Ordinary
 Rust tests exercise the graph generator through the public API and compare the outputs with independent reachability, peer-binding and release-selection checks.
+For graph contracts, check the complete importer dependency groups, ordinary versus optional
+edges against the published declarations, and peer instance identities where sharing or separation
+is the property under test. A terminal release alone cannot identify a provider or distinguish two
+instances of the same release. Keep the oracle independent of the production peer-key encoder;
+compare native witness identities when their sharing is part of the fixture. Verify the oracle itself
+by perturbing a valid graph's edge group or peer identity without changing its terminal releases.
+
+For runner-dependent overrides, exercise both directions of a grammar change, the ordered applicable
+rules (including a parent selector entering or leaving applicability), and positive and negative
+evidence for an omitted optional edge. For coupled peer rewrites, check the actual final reachable
+owners and the full closure of any newly selected provider. An accepted candidate must remain
+stable when the same constraints are applied again.
+
 The fuzz workflow exercises YAML round trips and structured graphs for 15 seconds per target on pull requests and 15 minutes per target on weekly and manual runs. Install nightly and
 `cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300` or `just fuzz 300 graph_operations`. Minimize a saved failure with
 `cargo +nightly fuzz tmin --features fuzzing <target> <artifact>` and add the input to its seed corpus or a regression test.

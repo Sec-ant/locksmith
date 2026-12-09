@@ -2,12 +2,30 @@
 use super::{DependencyChanges, SnapshotProviders, peer_names};
 use crate::{
     LockfileError, Value,
-    model::{catalog, error::missing, graph, pin},
+    model::{catalog, error::missing, graph, manifest::OverrideTarget, pin},
     peer,
     resolve::{GraphSources, PeerRequirements, published},
 };
 use serde_json::json;
 use std::{borrow::Cow, collections::BTreeSet};
+
+/// A source with no applicable override retains the authored declaration;
+/// otherwise a replacement is evaluable offline only if the final applicable
+/// rules are nonempty and unconditional. This is shared by peer retirement
+/// and declaration replacement, so both transitions make the same decision.
+fn can_apply_without_original(
+    before: &[&OverrideTarget<'_>],
+    after: &[&OverrideTarget<'_>],
+) -> bool {
+    match before {
+        [] => true,
+        _ => OverrideTarget::all_unconditional(after),
+    }
+}
+
+fn retires_unbound_peer(effective: Option<&str>, bound: bool, known: bool) -> bool {
+    matches!((effective, bound, known), (None, false, true))
+}
 
 pub(super) fn repair_peer_declarations(
     key: &str,
@@ -35,21 +53,24 @@ pub(super) fn repair_peer_declarations(
         let after = sources
             .final_rules
             .relevant(name, parent_name, parent_version);
-        if before == after
-            && (after.len() <= 1 || sources.inputs[side].tie_break == sources.override_tie_break)
-        {
+        if sources.inputs[side].rules.same_applicable_rules(
+            &sources.final_rules,
+            name,
+            parent_name,
+            parent_version,
+        ) {
             continue;
         }
         let declaration = declaration.as_str().expect("peer declaration");
+        let known_declaration = can_apply_without_original(&before, &after);
         // A removed peer that was never installed has no edge or binding to
         // replace. Keep the instance and retire the manifest declaration.
-        if sources
-            .final_rules
-            .apply(&parent, ".", name, declaration)?
-            .is_none()
-            && graph::dependency(body, name).is_none()
-            && (before.is_empty() || after.iter().all(|rule| !rule.is_ranged()))
-        {
+        let effective = sources.final_rules.apply(&parent, ".", name, declaration)?;
+        if retires_unbound_peer(
+            effective.as_deref(),
+            graph::dependency(body, name).is_some(),
+            known_declaration,
+        ) {
             for field in ["peerDependencies", "peerDependenciesMeta"] {
                 graph::remove_from_section(&mut result, field, name);
             }
@@ -60,29 +81,24 @@ pub(super) fn repair_peer_declarations(
             let candidate = sources.inputs[*source].document.get("packages")?.get(key)?;
             (sources.inputs[*source].compatibility.accepts(key)
                 && candidate.get("resolution") == package.get("resolution")
-                && sources.inputs[*source]
-                    .rules
-                    .relevant(name, parent_name, parent_version)
-                    == after
-                && (after.len() <= 1
-                    || sources.inputs[*source].tie_break == sources.override_tie_break))
-                .then(|| candidate.get("peerDependencies")?.get(name)?.as_str())
-                .flatten()
+                && sources.inputs[*source].rules.same_applicable_rules(
+                    &sources.final_rules,
+                    name,
+                    parent_name,
+                    parent_version,
+                ))
+            .then(|| candidate.get("peerDependencies")?.get(name)?.as_str())
+            .flatten()
         });
         let expected = if let Some(witnessed) = witnessed {
             Cow::Borrowed(witnessed)
-        } else if before.is_empty()
-            || (!after.is_empty() && after.iter().all(|rule| !rule.is_ranged()))
-        {
-            sources
-                .final_rules
-                .apply(&parent, ".", name, declaration)?
-                .ok_or_else(|| {
-                    missing(
-                        &["packages", key, "peerDependencies", name],
-                        "removing a peer override requires the original dependency declarations",
-                    )
-                })?
+        } else if known_declaration {
+            effective.ok_or_else(|| {
+                missing(
+                    &["packages", key, "peerDependencies", name],
+                    "removing a peer override requires the original dependency declarations",
+                )
+            })?
         } else {
             let original = published::original(
                 sources,
@@ -165,6 +181,26 @@ pub(super) fn retirement_candidates(
     retired
 }
 
+/// An absent optional edge is witnessed only by the same artifact in a
+/// compatible installation under equivalent rules. An unrelated empty
+/// snapshot is not evidence that the current dependency fails to resolve.
+fn witnesses_optional_absence(
+    package: &Value,
+    candidate: Option<&Value>,
+    snapshot: Option<&Value>,
+    name: &str,
+    compatible: bool,
+    equivalent_rules: bool,
+) -> bool {
+    match (compatible, equivalent_rules, candidate, snapshot) {
+        (true, true, Some(candidate), Some(body)) => {
+            candidate.get("resolution") == package.get("resolution")
+                && graph::dependency(body, name).is_none()
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn extend_dependencies(
     key: &str,
     side: usize,
@@ -197,19 +233,21 @@ pub(super) fn extend_dependencies(
         if ignores_optional(name) {
             continue;
         }
-        let rules = sources
-            .final_rules
-            .relevant(name, parent_name, parent_version);
         let witnessed_absence = sources.order.iter().any(|&side| {
             let other = &sources.inputs[side];
-            other.compatibility.unchanged(key)
-                && other.document["packages"][package_key].get("resolution")
-                    == package.get("resolution")
-                && other.rules.relevant(name, parent_name, parent_version) == rules
-                && (rules.len() <= 1 || other.tie_break == sources.override_tie_break)
-                && other.document["snapshots"]
-                    .get(key)
-                    .is_some_and(|body| graph::dependency(body, name).is_none())
+            witnesses_optional_absence(
+                package,
+                other.document["packages"].get(package_key),
+                other.document["snapshots"].get(key),
+                name,
+                other.compatibility.unchanged(key),
+                other.rules.same_applicable_rules(
+                    &sources.final_rules,
+                    name,
+                    parent_name,
+                    parent_version,
+                ),
+            )
         });
         if witnessed_absence {
             continue;
@@ -258,11 +296,12 @@ pub(super) fn extend_dependencies(
             .get("peerDependencies")
             .and_then(|m| m.get(name))
             .is_some()
-            || sources.inputs[side]
-                .rules
-                .relevant(name, parent_name, parent_version)
-                .iter()
-                .any(|rule| rule.value.as_str() == Some("-"))
+            || (!restored_optional
+                && sources.inputs[side]
+                    .rules
+                    .relevant(name, parent_name, parent_version)
+                    .iter()
+                    .any(|rule| rule.value.as_str() == Some("-")))
         {
             return Err(missing(
                 &["snapshots", key, name],
@@ -350,4 +389,173 @@ pub(super) fn extend_dependencies(
         }
     }
     Ok((changed, requirements))
+}
+
+#[cfg(test)]
+mod transition_contracts {
+    use super::*;
+    use crate::{WorkspaceConfig, model::manifest::Overrides};
+
+    #[test]
+    fn peer_reconstruction_respects_witness_and_bound_removal() {
+        use crate::{
+            OverrideTieBreak, model::config::ResolutionCompatibility, resolve::GraphSource,
+        };
+        let key = "consumer@1.0.0";
+        let package =
+            json!({"resolution":{"integrity":"original"},"peerDependencies":{"leaf":"^1"}});
+        let config = WorkspaceConfig::default();
+        // A source peer was overridden; the target needs its original range
+        // to decide whether a new ranged rule applies. A target declaration
+        // witnesses that the original range lies outside the ranged rule.
+        // Unconditional deletion instead uses the known rule and accounts
+        // for whether the source still has a bound dependency.
+        for (old_rules, new_rules, witnessed, expected) in [
+            (
+                json!({"leaf":"^1"}),
+                json!({"leaf@^1":"2.0.0"}),
+                Some("^3"),
+                Some("^3"),
+            ),
+            (
+                json!({}),
+                json!({"leaf":"2.0.0"}),
+                Some("2.0.0"),
+                Some("2.0.0"),
+            ),
+            (json!({}), json!({"leaf":"2.0.0"}), None, Some("2.0.0")),
+            (json!({}), json!({"leaf":"-"}), None, None),
+        ] {
+            for bound in [false, true] {
+                let before = json!({"overrides":old_rules,"packages":{key:package}});
+                let body = if bound {
+                    json!({"dependencies":{"leaf":"1.0.0"}})
+                } else {
+                    json!({})
+                };
+                let target = json!({
+                    "overrides":new_rules,
+                    "packages":{key:{
+                        "resolution":{"integrity":"original"},
+                        "peerDependencies":witnessed.map_or_else(|| json!({}), |range| json!({"leaf":range})),
+                    }}
+                });
+                let documents = [&before, &target, &before, &before];
+                let sources = GraphSources {
+                    repair: false,
+                    prefer_baseline: false,
+                    registry: None,
+                    inputs: std::array::from_fn(|side| GraphSource {
+                        document: documents[side],
+                        previous_importers: &Value::Null,
+                        rules: Overrides::new(documents[side], &config),
+                        compatibility: ResolutionCompatibility::new(
+                            &config,
+                            &config,
+                            documents[side],
+                        ),
+                        same_overrides: side == 1,
+                        matches_configuration: true,
+                        unchanged_rules: side == 1,
+                        tie_break: OverrideTieBreak::Last,
+                    }),
+                    final_rules: Overrides::new(&target, &config),
+                    unqualified_rules: Overrides::new(&target, &config),
+                    configuration: &config,
+                    override_tie_break: OverrideTieBreak::Last,
+                    order: [0, 1, 2, 3],
+                    candidates: Default::default(),
+                };
+                let result = repair_peer_declarations(key, 0, &package, &body, &sources);
+                match (expected, bound) {
+                    (None, true) => assert!(result.unwrap_err().to_string().contains(
+                        "removing a peer override requires the original dependency declarations"
+                    )),
+                    (expected, _) => {
+                        let (repaired, changed) = result.unwrap();
+                        assert_eq!(repaired["peerDependencies"]["leaf"].as_str(), expected);
+                        assert!(changed.contains("leaf"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_absence_is_an_artifact_scope_and_rule_specific_witness() {
+        let package = json!({"resolution":{"integrity":"original"}});
+        let other = json!({"resolution":{"integrity":"other"}});
+        let empty = json!({});
+        let ordinary = json!({"dependencies":{"leaf":"1.0.0"}});
+        let optional = json!({"optionalDependencies":{"leaf":"1.0.0"}});
+        for (candidate, same) in [(Some(&package), true), (Some(&other), false), (None, false)] {
+            for (snapshot, omitted) in [
+                (Some(&empty), true),
+                (Some(&ordinary), false),
+                (Some(&optional), false),
+                (None, false),
+            ] {
+                for compatible in [false, true] {
+                    for equivalent in [false, true] {
+                        assert_eq!(
+                            witnesses_optional_absence(
+                                &package, candidate, snapshot, "leaf", compatible, equivalent
+                            ),
+                            same && omitted && compatible && equivalent
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_requires_removal_absence_and_a_known_declaration() {
+        for effective in [None, Some("1.0.0"), Some("^2")] {
+            for bound in [false, true] {
+                for known in [false, true] {
+                    assert_eq!(
+                        retires_unbound_peer(effective, bound, known),
+                        effective.is_none() && !bound && known
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peer_declaration_evidence_is_required_only_for_unknown_originals() {
+        // A complete cross-product of source/target rule shapes. The expected
+        // decision is based on provenance of the recorded declaration and
+        // whether final selection depends on the unknown authored range.
+        let contexts = [
+            (json!({}), true, false),
+            (json!({"leaf":"-"}), false, true),
+            (json!({"leaf@^1":"-"}), false, false),
+            (json!({"leaf":"2.0.0","leaf@^1":"-"}), false, false),
+            (
+                json!({"consumer>leaf":"2.0.0","consumer@^1>leaf":"-"}),
+                false,
+                true,
+            ),
+            (json!({"other>leaf":"-"}), true, false),
+        ];
+        let config = WorkspaceConfig::default();
+        for (left, authored, _) in &contexts {
+            let old_doc = json!({"overrides":left});
+            let old = Overrides::new(&old_doc, &config);
+            let before = old.relevant("leaf", "consumer", "1.2.0");
+            for (right, _, fixed) in &contexts {
+                let new_doc = json!({"overrides":right});
+                let new = Overrides::new(&new_doc, &config);
+                let after = new.relevant("leaf", "consumer", "1.2.0");
+                assert_eq!(OverrideTarget::all_unconditional(&after), *fixed, "{right}");
+                assert_eq!(
+                    can_apply_without_original(&before, &after),
+                    *authored || *fixed,
+                    "{left} -> {right}"
+                );
+            }
+        }
+    }
 }

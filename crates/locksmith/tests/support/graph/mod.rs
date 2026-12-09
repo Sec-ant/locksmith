@@ -271,7 +271,6 @@ impl GraphCase {
     fn check_pruned(&self, out: &Lockfile, roots: &[u8]) {
         let doc = out.project().unwrap();
         let source = self.document(roots);
-        assert_eq!(doc["importers"].as_object().unwrap().len(), roots.len());
         let expected = self.closure(roots.iter().fold(0, |mask, r| mask | r));
         for section in ["snapshots", "packages"] {
             let kept: BTreeSet<_> = doc[section]
@@ -291,26 +290,76 @@ impl GraphCase {
                 );
             }
         }
-        for (index, &mask) in roots.iter().enumerate() {
-            let importer = Self::importer(index);
-            let actual = &doc["importers"][&importer];
-            assert!(actual.is_object(), "missing importer {importer}");
-            let deps = actual["dependencies"].as_object();
-            assert_eq!(deps.map_or(0, |d| d.len()), self.members(mask).count());
-            for id in self.members(mask) {
-                let name = Self::name(id);
-                assert_eq!(
-                    actual["dependencies"][&name],
-                    source["importers"][&importer]["dependencies"][&name]
-                );
-            }
-        }
+        // Equality of reachable packages does not detect an unexpected edge
+        // to a package retained by another workspace, or a changed edge group.
+        assert_eq!(
+            doc["importers"], source["importers"],
+            "importer declarations"
+        );
         out.validate(ValidateOptions {
             no_orphans: true,
             ..Default::default()
         })
         .unwrap();
     }
+}
+
+#[test]
+fn graph_oracles_reject_group_drift_with_identical_releases_and_closure() {
+    let case = GraphCase {
+        versions: vec![0, 0],
+        roots: vec![1, 2],
+        edges: vec![0, 0],
+        left: 0,
+        right: 0,
+    };
+    let source = case.document(&case.roots);
+    let baseline = Lockfile::parse(&source.to_string()).unwrap();
+    case.check_pruned(&baseline, &case.roots);
+    // pkg-0 remains reachable from the root either way. An extra importer
+    // edge to that package is still an invalid graph transformation.
+    for group in ["devDependencies", "optionalDependencies"] {
+        let mut mutated = source.clone();
+        mutated["importers"]["apps/w1"][group]["pkg-0"] =
+            source["importers"]["."]["dependencies"]["pkg-0"].clone();
+        let altered = Lockfile::parse(&mutated.to_string()).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                case.check_pruned(&altered, &case.roots);
+            }))
+            .is_err(),
+            "oracle accepted an unexpected {group} edge"
+        );
+    }
+
+    let peer = PeerEdit {
+        workspaces: 1,
+        before: 0,
+        after: 0,
+        optional: false,
+        direct: false,
+        catalog: false,
+    };
+    let lock = peer.lock(&[0], 0, None);
+    let doc = lock.project().unwrap();
+    peer.assert_workspace(doc, ".", "1.0.0", "1.0.0");
+    let mut altered = doc.clone();
+    let consumer = doc["importers"]["."]["dependencies"]["consumer"]["version"]
+        .as_str()
+        .unwrap();
+    let record = &mut altered["snapshots"][format!("consumer@{consumer}")];
+    let adapter = record["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("adapter")
+        .unwrap();
+    record.as_object_mut().unwrap().remove("dependencies");
+    record["optionalDependencies"]["adapter"] = adapter;
+    assert!(
+        std::panic::catch_unwind(|| peer.assert_workspace(&altered, ".", "1.0.0", "1.0.0"))
+            .is_err(),
+        "oracle accepted an optional edge in place of an ordinary declaration"
+    );
 }
 
 pub fn check_graph(case: &GraphCase) {

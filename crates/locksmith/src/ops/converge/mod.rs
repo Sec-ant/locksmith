@@ -179,22 +179,41 @@ fn finish_converged_project(
     let project = result.project().expect("converged project");
     // An unchanged baseline already has the preferred edge for every consumer.
     // Non-migration convergence requires the same root peer resolution policy.
-    let edges = if std::ptr::eq(project, base) {
-        BTreeMap::new()
+    let reconciled = if std::ptr::eq(project, base) {
+        None
     } else {
         let inherit = configuration.map_or_else(
             || crate::ResolutionSettings::default().workspace_root_peers,
             |c| c.resolution.workspace_root_peers,
         );
-        crate::resolve::workspace_peer_edges(project, [base, installed], [inherit; 3])?
+        crate::resolve::reconcile_workspace_peers(
+            project,
+            [base, installed],
+            [inherit; 3],
+            |side, key, _| {
+                if side == 1 {
+                    return true;
+                }
+                let default = crate::WorkspaceConfig::default();
+                let final_config = configuration.unwrap_or(&default);
+                let base_config = options.baseline_configuration.unwrap_or(final_config);
+                let previous = manifest::Overrides::new(base, base_config);
+                let current = manifest::Overrides::new(installed, final_config);
+                base_config == final_config
+                    && base.get("patchedDependencies") == installed.get("patchedDependencies")
+                    && crate::model::pin::package_key(key)
+                        .rsplit_once('@')
+                        .is_some_and(|(parent, version)| {
+                            previous.same_parent_rules(&current, parent, version)
+                        })
+            },
+        )?
     };
-    if !edges.is_empty() {
+    if let Some(reconciled) = reconciled {
         let project = result
             .document_mut(crate::DocumentKind::Project)
             .expect("converged project");
-        for ((key, group, name), reference) in edges {
-            project["snapshots"][key][group][name] = reference.into();
-        }
+        *project = reconciled;
         graph::prune_scoped(project, crate::DocumentKind::Project, base, configuration)?;
     }
     if let Some(config) = configuration {
@@ -564,4 +583,113 @@ fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String
         .filter(|(_, visited)| *visited)
         .map(|((key, _), _)| key.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod finishing_contracts {
+    use super::*;
+    use serde_json::json;
+
+    fn peer_layout(importer_host: &str, provider_host: &str, overrides: Value) -> Lockfile {
+        let partner = format!("1.0.0(host@{provider_host})");
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":overrides,
+            "importers":{".":{"dependencies":{
+                "plugin":{"specifier":"1.0.0","version":"1.0.0(partner@1.0.0)"},
+                "host":{"specifier":"*","version":importer_host}
+            }}},
+            "packages":{
+                "plugin@1.0.0":{"resolution":{"integrity":"plugin"},"peerDependencies":{"partner":"*"}},
+                "partner@1.0.0":{"resolution":{"integrity":"partner"},"peerDependencies":{"host":"*"}},
+                (format!("leaf@{provider_host}")):{"resolution":{"integrity":"leaf"}}
+            },
+            "snapshots":{
+                "plugin@1.0.0(partner@1.0.0)":{"dependencies":{"partner":partner}},
+                (format!("leaf@{provider_host}")):{},
+                (format!("partner@{partner}")):{"dependencies":{"host":provider_host,"leaf":provider_host}}
+            }
+        });
+        for version in [importer_host, provider_host] {
+            doc["packages"][format!("host@{version}")] =
+                json!({"resolution":{"integrity":version}});
+            doc["snapshots"][format!("host@{version}")] = json!({});
+        }
+        let lock = Lockfile::parse(&doc.to_string()).unwrap();
+        lock.validate(Default::default()).unwrap();
+        lock
+    }
+
+    #[test]
+    fn finishing_materializes_only_compatible_witness_closures() {
+        let before = peer_layout("1.0.0", "1.0.0", json!({}));
+        let candidate = peer_layout("1.0.0", "2.0.0", json!({"unrelated>unused":"1.0.0"}));
+        let config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"overrides":{"unrelated>unused":"1.0.0"}}))
+                .unwrap();
+        let mut staged = candidate.clone();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &candidate,
+            ConvergeOptions {
+                configuration: Some(&config),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let project = staged.project().unwrap();
+        assert_eq!(
+            project["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            "1.0.0(host@1.0.0)"
+        );
+        assert!(project["snapshots"].get("leaf@1.0.0").is_some());
+        assert!(project["snapshots"].get("leaf@2.0.0").is_none());
+        staged.validate(Default::default()).unwrap();
+
+        // A changed rule on the adopted provider may alter a declaration that
+        // is absent from the snapshot. Reject reuse of that old closure.
+        let incompatible = peer_layout("1.0.0", "2.0.0", json!({"partner>unused":"1.0.0"}));
+        let mut staged = incompatible.clone();
+        let unchanged = staged.project().unwrap().clone();
+        assert!(matches!(
+            finish_converged_project(
+                &mut staged,
+                &before,
+                &incompatible,
+                ConvergeOptions::default(),
+                None
+            ),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+        assert_eq!(staged.project().unwrap(), &unchanged);
+
+        // Independent root pin changes may leave the prior provider in the
+        // staged graph. The installed source can supply its missing closure.
+        let candidate = peer_layout("2.0.0", "2.0.0", json!({}));
+        let mut assembled = before.project().unwrap().clone();
+        assembled["importers"] = candidate.project().unwrap()["importers"].clone();
+        assembled["packages"]["host@2.0.0"] =
+            candidate.project().unwrap()["packages"]["host@2.0.0"].clone();
+        assembled["snapshots"]["host@2.0.0"] = json!({});
+        let mut staged = Lockfile::parse(&assembled.to_string()).unwrap();
+        staged.validate(Default::default()).unwrap();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &candidate,
+            ConvergeOptions::default(),
+            None,
+        )
+        .unwrap();
+        let project = staged.project().unwrap();
+        assert_eq!(
+            project["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            "1.0.0(host@2.0.0)"
+        );
+        assert!(project["snapshots"].get("leaf@2.0.0").is_some());
+        staged.validate(Default::default()).unwrap();
+    }
 }

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha512};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     process::Command,
@@ -59,6 +59,120 @@ fn resources(manifests: Vec<serde_json::Value>, root: &Path, registry: &str) -> 
     resources
 }
 
+fn disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// Serve one complete HTTP request. A client closing an incomplete request is
+/// not a registry error; other I/O failures are propagated to the listener.
+fn serve_connection(
+    stream: &mut impl Read,
+    response: &mut impl Write,
+    resources: &Resources,
+) -> io::Result<()> {
+    let mut request = String::new();
+    let mut reader = BufReader::new(stream);
+    if reader.read_line(&mut request)? == 0 {
+        return Ok(());
+    }
+    let path = request.split_whitespace().nth(1).unwrap_or("");
+    let mut header = String::new();
+    loop {
+        header.clear();
+        if reader.read_line(&mut header)? == 0 {
+            return Ok(());
+        }
+        if header == "\r\n" || header == "\n" {
+            break;
+        }
+    }
+    let (status, mime, body) = match resources.get(path) {
+        Some((mime, body)) => (200, *mime, body.as_slice()),
+        None => (404, "text/plain", &b"unknown fixture"[..]),
+    };
+    write!(
+        response,
+        "HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    response.write_all(body)
+}
+
+fn handle_connection(
+    stream: &mut impl Read,
+    response: &mut impl Write,
+    resources: &Resources,
+) -> io::Result<()> {
+    match serve_connection(stream, response, resources) {
+        Err(error) if disconnected(&error) => Ok(()),
+        result => result,
+    }
+}
+
+#[test]
+fn cancelled_registry_connections_are_isolated() {
+    struct Failure(io::ErrorKind);
+    impl Read for Failure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+    impl Write for Failure {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let resources = Resources::from([("/fixture".into(), ("text/plain", b"ok".to_vec()))]);
+    let request = &b"GET /fixture HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+    ] {
+        handle_connection(&mut Failure(kind), &mut Vec::new(), &resources).unwrap();
+        let mut input = request;
+        handle_connection(&mut input, &mut Failure(kind), &resources).unwrap();
+    }
+    let unrelated = io::ErrorKind::PermissionDenied;
+    assert_eq!(
+        handle_connection(&mut Failure(unrelated), &mut Vec::new(), &resources)
+            .unwrap_err()
+            .kind(),
+        unrelated
+    );
+    let mut input = request;
+    assert_eq!(
+        handle_connection(&mut input, &mut Failure(unrelated), &resources)
+            .unwrap_err()
+            .kind(),
+        unrelated
+    );
+    let mut response = Vec::new();
+    handle_connection(
+        &mut &request[..request.len() - 2],
+        &mut response,
+        &resources,
+    )
+    .unwrap();
+    assert!(
+        response.is_empty(),
+        "incomplete request must not produce a response"
+    );
+    let mut input = request;
+    handle_connection(&mut input, &mut response, &resources).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert!(response.ends_with(b"ok"));
+}
+
 pub(super) fn with_registry(
     manifests: Vec<serde_json::Value>,
     root: &Path,
@@ -74,33 +188,17 @@ pub(super) fn with_registry(
     thread::scope(|scope| {
         scope.spawn(|| {
             for stream in listener.incoming() {
-                let mut stream = match stream {
+                let stream = match stream {
                     // The downloader can cancel a speculative connection before accept().
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                    Err(error) if disconnected(&error) => continue,
                     result => result.unwrap(),
                 };
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                let mut request = String::new();
-                let mut reader = BufReader::new(&stream);
-                reader.read_line(&mut request).unwrap();
-                let path = request.split_whitespace().nth(1).unwrap_or("");
-                for header in reader.lines() {
-                    if header.unwrap().is_empty() {
-                        break;
-                    }
-                }
-                let (status, mime, body) = match resources.get(path) {
-                    Some((mime, body)) => (200, *mime, body.as_slice()),
-                    None => (404, "text/plain", &b"unknown fixture"[..]),
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                ).unwrap();
-                stream.write_all(body).unwrap();
+                // The downloader can also cancel a connection during request
+                // reads or response writes. Keep serving subsequent requests.
+                handle_connection(&mut &stream, &mut &stream, &resources).unwrap();
             }
         });
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&registry)));

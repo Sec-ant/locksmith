@@ -381,6 +381,28 @@ pub(super) fn importer_choices(
     Ok(choices)
 }
 
+/// The installed edge has an independently checkable, fixed replacement
+/// only when a relevant override was changed and final selection is
+/// unconditional. An extension may mention an otherwise unaffected edge.
+fn changed_fixed_rule(
+    previous: &manifest::Overrides<'_>,
+    current: &manifest::Overrides<'_>,
+    name: &str,
+    parent: &str,
+    version: &str,
+    changed: bool,
+) -> bool {
+    match changed {
+        false => false,
+        true => {
+            !current.same_applicable_rules(previous, name, parent, version)
+                && manifest::OverrideTarget::all_unconditional(
+                    &current.relevant(name, parent, version),
+                )
+        }
+    }
+}
+
 /// Check the installed records used as a unit. A package extension fills
 /// missing published fields. An unconditional override can replace that value.
 pub(in crate::ops::converge) fn check_installed_rules(
@@ -447,11 +469,14 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 .get(name)
                 .or(required)
                 .and_then(|v| v.as_str());
-            let rules = current.relevant(name, parent, version);
-            let overridden = changed.contains(name)
-                && previous.relevant(name, parent, version) != rules
-                && !rules.is_empty()
-                && rules.iter().all(|rule| !rule.is_ranged());
+            let overridden = changed_fixed_rule(
+                &previous,
+                &current,
+                name,
+                parent,
+                version,
+                changed.contains(name),
+            );
             let Some(spec) = ext.or(overridden.then_some("*")) else {
                 continue;
             };
@@ -477,4 +502,39 @@ pub(in crate::ops::converge) fn check_installed_rules(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod override_transition_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fixed_rule_check_requires_a_changed_applicable_unconditional_replacement() {
+        let cfg = WorkspaceConfig::default();
+        let contexts = [
+            (json!({}), None),
+            (json!({"leaf":"1.0.0"}), Some("1.0.0")),
+            (json!({"leaf":"2.0.0"}), Some("2.0.0")),
+            (json!({"leaf@^1":"2.0.0"}), None),
+            (json!({"consumer>leaf":"2.0.0"}), Some("2.0.0")),
+            (json!({"other>leaf":"2.0.0"}), None),
+        ];
+        for (left, _) in &contexts {
+            let before = json!({"overrides":left});
+            let old = manifest::Overrides::new(&before, &cfg);
+            for (right, replacement) in &contexts {
+                let after = json!({"overrides":right});
+                let new = manifest::Overrides::new(&after, &cfg);
+                for changed in [false, true] {
+                    let expected = changed && left != right && replacement.is_some();
+                    assert_eq!(
+                        changed_fixed_rule(&old, &new, "leaf", "consumer", "1.2.0", changed),
+                        expected,
+                        "{left} -> {right} changed={changed}"
+                    );
+                }
+            }
+        }
+    }
 }

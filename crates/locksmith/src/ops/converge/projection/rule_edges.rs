@@ -547,3 +547,54 @@ fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCo
         OverrideCoverage::Fixed
     }
 }
+
+#[cfg(test)]
+mod coverage_contracts {
+    use super::*;
+    use crate::WorkspaceConfig;
+    use serde_json::json;
+
+    #[test]
+    fn override_coverage_distinguishes_fixed_and_declaration_dependent_choices() {
+        let config = WorkspaceConfig::default();
+        for (rules, expected) in [
+            (json!({}), OverrideCoverage::Conditional),
+            (
+                json!({"leaf@^1":"1.0.0","leaf@^2":"2.0.0"}),
+                OverrideCoverage::Conditional,
+            ),
+            (json!({"leaf":"2.0.0"}), OverrideCoverage::Fixed),
+            (
+                json!({"leaf":"2.0.0","leaf@^1":"2.0.0"}),
+                OverrideCoverage::Fixed,
+            ),
+            (
+                json!({"leaf":"2.0.0","leaf@^1":"3.0.0"}),
+                OverrideCoverage::Competing,
+            ),
+            (
+                json!({"consumer>leaf":"2.0.0","consumer@^1>leaf":"3.0.0"}),
+                OverrideCoverage::Fixed,
+            ),
+            (
+                json!({"consumer>leaf":"2.0.0","leaf@^1":"3.0.0"}),
+                OverrideCoverage::Fixed,
+            ),
+            (
+                json!({"leaf":"link:./lib","leaf@^1":"link:lib"}),
+                OverrideCoverage::Fixed,
+            ),
+            (
+                json!({"leaf":"link:./lib","leaf@^1":"link:./other"}),
+                OverrideCoverage::Competing,
+            ),
+        ] {
+            let doc = json!({"overrides":rules});
+            let overrides = manifest::Overrides::new(&doc, &config);
+            assert!(
+                override_coverage(overrides.relevant("leaf", "consumer", "1.2.0")) == expected,
+                "{doc}"
+            );
+        }
+    }
+}

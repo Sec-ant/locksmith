@@ -8,54 +8,262 @@ pub(super) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
         .is_some_and(|v| matches!(v.major(), 9..=11))
 }
 
-pub(super) type ExactRelease = OnceCell<Option<js_semver::Version>>;
+/// Parsed once for all selectors competing for the same declaration. npm's
+/// intersection with an exact stable release is equivalent to membership.
+#[derive(Default)]
+pub(super) struct DeclarationRange {
+    version: OnceCell<Option<js_semver::Version>>,
+    npm: OnceCell<Option<NpmRange>>,
+}
 
 pub(super) struct OverrideRange<'a> {
-    pub(super) text: &'a str,
-    npm: Option<js_semver::Range>,
+    text: &'a str,
+    npm_grammar: bool,
+    npm: Option<NpmRange>,
 }
 
 impl PartialEq for OverrideRange<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text && self.npm.is_some() == other.npm.is_some()
+        // Exact releases have the same meaning in both grammars when used as
+        // selectors. Retain the runner distinction for noncanonical ranges.
+        self.text == other.text
+            && (self.npm_grammar == other.npm_grammar
+                || self
+                    .text
+                    .parse::<node_semver::Version>()
+                    .is_ok_and(|v| v.to_string() == self.text))
     }
 }
 
 impl<'a> OverrideRange<'a> {
     pub(super) fn new(text: &'a str, config: &WorkspaceConfig) -> Self {
-        // Both grammars agree on canonical exact releases accepted by the
-        // native parser. A ranged selector depends on its runner even when
-        // its text and the resulting pin look identical.
-        let npm = if npm_range_grammar(config)
-            && !text
-                .parse::<node_semver::Version>()
-                .is_ok_and(|v| v.to_string() == text)
-        {
-            text.parse().ok()
+        let npm_grammar = npm_range_grammar(config);
+        let npm = if npm_grammar {
+            NpmRange::parse(text)
         } else {
             None
         };
-        Self { text, npm }
+        Self {
+            text,
+            npm_grammar,
+            npm,
+        }
     }
 
-    // pnpm's JavaScript resolver uses npm's range grammar. Intersection
-    // with an exact stable release is equivalent to membership.
-    fn exact(&self, declaration: &str, version: &ExactRelease) -> Option<bool> {
-        let range = self.npm.as_ref()?;
-        let version = version
-            .get_or_init(|| {
-                js_semver::Version::parse(declaration)
-                    .ok()
-                    .filter(|v| v.pre_release.is_empty())
+    pub(super) fn intersects(&self, declaration: &str, parsed: &DeclarationRange) -> bool {
+        if !self.npm_grammar {
+            return intersects(Some(self.text), declaration);
+        }
+        if self.text.is_empty() || self.text == declaration {
+            return true;
+        }
+        let Some(range) = &self.npm else {
+            return false;
+        };
+        if let Some(version) = parsed.version.get_or_init(|| {
+            js_semver::Version::parse(declaration)
+                .ok()
+                .filter(|v| v.pre_release.is_empty())
+        }) {
+            return range.range.satisfies(version);
+        }
+        parsed
+            .npm
+            .get_or_init(|| NpmRange::parse(declaration))
+            .as_ref()
+            .is_some_and(|other| npm_intersects(range, other))
+    }
+
+    /// Use the same grammar for applicability and ranking. Keep the
+    /// asymmetric treatment of an unconditional selector used by pnpm.
+    pub(super) fn intersects_selector(&self, other: Option<&Self>) -> bool {
+        if !self.npm_grammar {
+            return intersects(Some(self.text), other.map_or("", |r| r.text));
+        }
+        let Some(other) = other else {
+            return self.intersects("", &DeclarationRange::default());
+        };
+        self.text.is_empty()
+            || self.text == other.text
+            || self
+                .npm
+                .as_ref()
+                .zip(other.npm.as_ref())
+                .is_some_and(|(left, right)| npm_intersects(left, right))
+    }
+
+    fn matches_release(&self, version: &str) -> bool {
+        if self.npm_grammar {
+            self.npm
+                .as_ref()
+                .zip(js_semver::Version::parse(version).ok())
+                .is_some_and(|(range, version)| range.range.satisfies(&version))
+        } else {
+            pin::matches_version(self.text, Some(version))
+        }
+    }
+}
+
+// js-semver normalizes npm comparator sets but currently exposes no range
+// intersection operation. npm's Range.intersects checks satisfiability within
+// each set, then pairwise intersections across two sets. Compare normalized
+// comparators with js-semver versions (including the JS-safe integer domain),
+// not the native range parser. Unlike membership, a wildcard comparator is
+// unrestricted in npm's intersection test even for a prerelease comparator.
+#[derive(PartialEq, Eq)]
+enum Operator {
+    Equal,
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+}
+
+struct Comparator {
+    operator: Operator,
+    version: js_semver::Version,
+}
+
+impl Comparator {
+    fn parse(text: &str) -> Option<Self> {
+        let (operator, release) = if let Some(v) = text.strip_prefix(">=") {
+            (Operator::GreaterEqual, v)
+        } else if let Some(v) = text.strip_prefix("<=") {
+            (Operator::LessEqual, v)
+        } else if let Some(v) = text.strip_prefix('>') {
+            (Operator::Greater, v)
+        } else if let Some(v) = text.strip_prefix('<') {
+            (Operator::Less, v)
+        } else {
+            (Operator::Equal, text.trim_start_matches('='))
+        };
+        // The canonical string belongs to a successfully parsed js-semver
+        // range, but an expanded upper bound may exceed MAX_SAFE_INTEGER.
+        // Keep the operation fallible instead of assuming a second parse.
+        Some(Self {
+            operator,
+            version: js_semver::Version::parse(release).ok()?,
+        })
+    }
+
+    fn upper(&self) -> bool {
+        matches!(self.operator, Operator::Less | Operator::LessEqual)
+    }
+    fn inclusive(&self) -> bool {
+        matches!(self.operator, Operator::GreaterEqual | Operator::LessEqual)
+    }
+    fn accepts_exact(&self, version: &js_semver::Version) -> bool {
+        let v = &self.version;
+        if self.operator == Operator::Equal {
+            return version == v;
+        }
+        if !version.pre_release.is_empty()
+            && (v.pre_release.is_empty()
+                || (v.major, v.minor, v.patch) != (version.major, version.minor, version.patch))
+        {
+            return false;
+        }
+        if self.upper() {
+            version < v || (self.inclusive() && version == v)
+        } else {
+            version > v || (self.inclusive() && version == v)
+        }
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        if self.operator == Operator::Equal {
+            return other.accepts_exact(&self.version);
+        }
+        if other.operator == Operator::Equal {
+            return self.accepts_exact(&other.version);
+        }
+        // npm excludes bounds below 0.0.0 for default prerelease policy.
+        let empty = |c: &Self| {
+            c.upper()
+                && c.operator == Operator::Less
+                && (c.version.major, c.version.minor, c.version.patch) == (0, 0, 0)
+        };
+        if empty(self) || empty(other) {
+            return false;
+        }
+        if self.upper() == other.upper() {
+            return true;
+        }
+        let (lower, upper) = if self.upper() {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        lower.version < upper.version
+            || (lower.version == upper.version && lower.inclusive() && upper.inclusive())
+    }
+}
+
+// npm's wrapper passes the declaration as the first range to intersects.
+// A wildcard comparator on that side returns true. In the opposite
+// direction an exact prerelease tested against the wildcard is excluded.
+fn comparator_intersects(first: Option<&Comparator>, second: Option<&Comparator>) -> bool {
+    match (first, second) {
+        (None, _) => true,
+        (Some(a), None) => a.operator != Operator::Equal || a.version.pre_release.is_empty(),
+        (Some(a), Some(b)) => a.intersects(b),
+    }
+}
+
+type ComparatorSets = Vec<Vec<Option<Comparator>>>;
+
+struct NpmRange {
+    range: js_semver::Range,
+    // Normalization is needed only for intersections of two actual ranges;
+    // common exact-release checks stay on js-semver's fast membership path.
+    sets: OnceCell<ComparatorSets>,
+}
+
+impl NpmRange {
+    fn parse(text: &str) -> Option<Self> {
+        Some(Self {
+            range: text.parse().ok()?,
+            sets: OnceCell::new(),
+        })
+    }
+
+    fn sets(&self) -> &ComparatorSets {
+        self.sets.get_or_init(|| {
+            self.range
+                .to_string()
+                .split("||")
+                .filter_map(|set| {
+                    set.split_whitespace()
+                        .map(|token| {
+                            if token == "*" {
+                                Some(None)
+                            } else {
+                                Comparator::parse(token).map(Some)
+                            }
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|comparators| {
+                    comparators.iter().enumerate().all(|(i, c)| {
+                        comparators[..i]
+                            .iter()
+                            .all(|other| comparator_intersects(c.as_ref(), other.as_ref()))
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
+    declaration.sets().iter().any(|a| {
+        selector.sets().iter().any(|b| {
+            a.iter().all(|c| {
+                b.iter()
+                    .all(|other| comparator_intersects(c.as_ref(), other.as_ref()))
             })
-            .as_ref()?;
-        Some(range.satisfies(version))
-    }
-
-    pub(super) fn intersects(&self, declaration: &str, version: &ExactRelease) -> bool {
-        self.exact(declaration, version)
-            .unwrap_or_else(|| intersects(Some(self.text), declaration))
-    }
+        })
+    })
 }
 
 #[derive(PartialEq)]
@@ -75,12 +283,82 @@ impl<'a> OverrideParent<'a> {
 
     pub(crate) fn matches(&self, name: Option<&str>, version: Option<&str>) -> bool {
         name == Some(self.name)
-            && self.range.as_ref().is_none_or(|range| {
-                version.is_some_and(|v| {
-                    range
-                        .exact(v, &ExactRelease::new())
-                        .unwrap_or_else(|| pin::matches_version(range.text, Some(v)))
-                })
-            })
+            && self
+                .range
+                .as_ref()
+                .is_none_or(|range| version.is_some_and(|v| range.matches_release(v)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npm_intersection_agrees_with_runner_semantics() {
+        // Independent truth table obtained from npm semver 7.8.5 with pnpm's
+        // isIntersectingRange wrapper: !a || a === b || validRange(a) != null
+        // && validRange(b) != null && intersects(b, a). Test all ordered pairs,
+        // including invalid tags, unions, overlapping bounds, prereleases,
+        // empty sets, and versions above the native grammar's upper limit.
+        let cases = [
+            "",
+            "*",
+            "foo",
+            "1.2.0",
+            "2.2.0",
+            "1.2.0-beta.1",
+            "^2",
+            "> =1.0.0",
+            ">=1.0.0",
+            ">=1.0.0 <2.0.0",
+            "<1.0.0",
+            "<0.0.0",
+            "<=0.0.0",
+            ">2.0.0 <1.0.0",
+            "1.2.0 - 2.4.0",
+            "1.x",
+            "1.2.0 || 2.2.0",
+            ">=1.2.0-beta.1 <1.2.0",
+            ">=1.2.0-beta.1",
+            "1.0.900719925474100",
+            "^1",
+            ">=1.0.900719925474100",
+            "2.0.0+meta",
+            "^0.0.1",
+            ">1.2.0 <1.2.1",
+            ">=0.0.0",
+            "^1.2.0 || >=3.0.0 <4.0.0",
+            "~1.2.0",
+            ">=1.2.0-0",
+            "<0.0.0-0",
+        ];
+        let answers: [u32; 30] = [
+            0x3fffffff, 0x3fffdfdb, 0x4, 0x1e35c38b, 0x122541d3, 0x12040023, 0x126541d3,
+            0x1f7fc3db, 0x1f7fc3db, 0x1f3fc38b, 0x2801403, 0x2000803, 0x2001403, 0x2000,
+            0x1f75c3db, 0x1f3fc38b, 0x1e35c3db, 0x12368383, 0x1f77c3fb, 0x2388383, 0x1f3fc38b,
+            0x1f7fc3db, 0x126441c3, 0x2800403, 0x1f34c383, 0x3fffdfdb, 0x1f35c38b, 0x1f35c38b,
+            0x1f77c3fb, 0x22000003,
+        ];
+        let config =
+            WorkspaceConfig::from_pnpm_version(&serde_json::json!({}), &"10.34.9".parse().unwrap())
+                .unwrap();
+        for (i, left) in cases.iter().enumerate() {
+            let a = OverrideRange::new(left, &config);
+            for (j, right) in cases.iter().enumerate() {
+                let expected = answers[i] & (1 << j) != 0;
+                let b = OverrideRange::new(right, &config);
+                assert_eq!(
+                    a.intersects(right, &DeclarationRange::default()),
+                    expected,
+                    "declaration {left} vs {right}"
+                );
+                assert_eq!(
+                    a.intersects_selector(Some(&b)),
+                    expected,
+                    "ranking {left} vs {right}"
+                );
+            }
+        }
     }
 }

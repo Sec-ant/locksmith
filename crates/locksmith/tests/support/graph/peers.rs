@@ -97,7 +97,15 @@ impl PeerEdit {
         );
         let consumer = deps["consumer"]["version"].as_str().unwrap();
         let adapter = deps["adapter"]["version"].as_str().unwrap();
-        let nested = child(doc, "consumer", consumer, "adapter");
+        // A peer can appear in either snapshot group, but the ordinary
+        // dependency declared by the registry must remain in dependencies.
+        let nested = if self.direct {
+            child(doc, "consumer", consumer, "adapter")
+        } else {
+            doc["snapshots"][format!("consumer@{consumer}")]["dependencies"]["adapter"]
+                .as_str()
+                .expect("ordinary consumer -> adapter dependency")
+        };
         if self.direct {
             assert_eq!(
                 nested, adapter,
