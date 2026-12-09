@@ -118,6 +118,20 @@ pub(super) fn apply(
     let overrides = manifest::Overrides::new(donor, after);
     let override_edits = changed_override_edges(docs, &baseline_overrides, &names, &overrides);
     let policy = config::ResolutionCompatibility::new(before, after, base);
+    let override_rules = &overrides;
+    let competing: HashSet<_> = override_edits
+        .iter()
+        .flat_map(|(&pkg, names)| {
+            let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
+            names
+                .iter()
+                .copied()
+                .filter(move |name| {
+                    rule_edges::competing_override(override_rules, name, parent, version)
+                })
+                .map(move |name| (pkg, name))
+        })
+        .collect();
     let affected = if changes_extensions || !override_edits.is_empty() {
         super::affected_by(base, |key| {
             let pkg = pin::package_key(key);
@@ -127,7 +141,8 @@ pub(super) fn apply(
                         || names.iter().any(|n| {
                             let retained = dependency(&base["snapshots"][key], n);
                             retained != dependency(&donor["snapshots"][key], n)
-                                || (registry.is_some() && retained.is_some())
+                                || (retained.is_some()
+                                    && (registry.is_some() || competing.contains(&(pkg, *n))))
                                 || ["peerDependencies", "peerDependenciesMeta"]
                                     .iter()
                                     .any(|f| {

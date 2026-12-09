@@ -1,6 +1,7 @@
 //! Small registry graphs consumed by both property tests and the structured fuzzer.
 mod peer_workflow;
 pub mod peers;
+mod records;
 
 pub use peer_workflow::check_peer_edit;
 pub use peers::PeerEdit;
@@ -187,28 +188,19 @@ impl GraphCase {
             );
             expected_reachable.extend(expected);
         }
-        assert_eq!(doc["importers"], expected_importers, "complete importers");
         // The independent union covers every reachable record, even if no
         // importer path in isolation would expose a stray retained package.
-        for section in ["packages", "snapshots"] {
-            let actual: BTreeSet<_> = doc[section].as_object().unwrap().keys().cloned().collect();
-            assert_eq!(
-                actual, expected_reachable,
-                "{section}: exact reachable keys"
-            );
-        }
+        let mut expected = json!({"importers":expected_importers,"packages":{},"snapshots":{}});
         for key in expected_reachable {
             let source = [baseline.project().unwrap(), installed.project().unwrap()]
                 .into_iter()
                 .find(|source| source["snapshots"].get(&key).is_some())
                 .unwrap();
             for section in ["packages", "snapshots"] {
-                assert_eq!(
-                    doc[section][&key], source[section][&key],
-                    "{section}.{key}: selected input record"
-                );
+                expected[section][&key] = source[section][&key].clone();
             }
         }
+        records::assert_graph_records(doc, &expected);
     }
 
     fn check_peer_impact(&self, base: &Lockfile, reachable: usize) {
@@ -288,32 +280,15 @@ impl GraphCase {
 
     fn check_pruned(&self, out: &Lockfile, roots: &[u8]) {
         let doc = out.project().unwrap();
-        let source = self.document(roots);
-        let expected = self.closure(roots.iter().fold(0, |mask, r| mask | r));
+        let mut expected = self.document(roots);
+        let reachable = self.closure(roots.iter().fold(0, |mask, r| mask | r));
         for section in ["snapshots", "packages"] {
-            let kept: BTreeSet<_> = doc[section]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(k, _)| k.clone())
-                .collect();
-            assert_eq!(
-                kept, expected,
-                "{section} reachable from the final importers"
-            );
-            for key in &expected {
-                assert_eq!(
-                    doc[section][key], source[section][key],
-                    "changed {section}.{key}"
-                );
-            }
+            expected[section]
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| reachable.contains(key));
         }
-        // Equality of reachable packages does not detect an unexpected edge
-        // to a package retained by another workspace, or a changed edge group.
-        assert_eq!(
-            doc["importers"], source["importers"],
-            "importer declarations"
-        );
+        records::assert_graph_records(doc, &expected);
         out.validate(ValidateOptions {
             no_orphans: true,
             ..Default::default()
@@ -387,6 +362,32 @@ fn graph_oracles_reject_group_drift_with_identical_releases_and_closure() {
             .is_err(),
         "oracle accepted an optional edge in place of an ordinary declaration"
     );
+
+    let direct = PeerEdit {
+        direct: true,
+        ..peer
+    };
+    let lock = direct.lock(&[0], 0, None);
+    let doc = lock.project().unwrap();
+    direct.assert_workspace(doc, ".", "1.0.0", "1.0.0");
+    for (parent, dependency) in [("consumer", "adapter"), ("adapter", "host")] {
+        let reference = doc["importers"]["."]["dependencies"][parent]["version"]
+            .as_str()
+            .unwrap();
+        let key = format!("{parent}@{reference}");
+        for group in ["optionalDependencies", "devDependencies"] {
+            let mut duplicate = doc.clone();
+            duplicate["snapshots"][&key][group][dependency] =
+                doc["snapshots"][&key]["dependencies"][dependency].clone();
+            assert!(
+                std::panic::catch_unwind(
+                    || direct.assert_workspace(&duplicate, ".", "1.0.0", "1.0.0")
+                )
+                .is_err(),
+                "oracle accepted duplicate peer {parent} -> {dependency} in {group}"
+            );
+        }
+    }
 }
 
 pub fn check_graph(case: &GraphCase) {
@@ -444,10 +445,7 @@ pub fn check_graph(case: &GraphCase) {
         damaged["snapshots"].as_object_mut().unwrap().remove(key);
         let parents = [(&base, &config)];
         let restored = repair(&damaged.to_string(), &context.with_parents(&parents)).unwrap();
-        assert_eq!(
-            restored.project().unwrap()["snapshots"][key],
-            base.project().unwrap()["snapshots"][key]
-        );
+        records::assert_graph_records(restored.project().unwrap(), base.project().unwrap());
         restored.validate(Default::default()).unwrap();
     }
 

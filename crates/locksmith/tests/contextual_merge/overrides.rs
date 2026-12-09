@@ -1383,3 +1383,144 @@ fn fixed_override_omits_an_unresolvable_optional_without_publication() {
         assert_eq!(result.project().unwrap()["snapshots"]["consumer@1.2.0"]["optionalDependencies"]["leaf"].as_str(),expected);
     }
 }
+
+#[test]
+fn removing_a_direct_peer_preserves_the_same_enclosing_binding_for_ordinary_children() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let rules = json!({"consumer>leaf@> =1.0.0":"-"});
+    let old =
+        WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &"9.15.9".parse().unwrap())
+            .unwrap();
+    let modern = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules}),
+        &"12.21.0".parse().unwrap(),
+    )
+    .unwrap();
+    let consumer = "consumer@1.0.0(leaf@0.5.0)";
+    let child = "child@1.0.0(leaf@0.5.0)";
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.0.0","leaf":"0.5.0","holder":"1.0.0"}}),
+    )]);
+    for (selector, bundled) in [("1.2.0", true), ("1.0.900719925474100", false)] {
+        let mut publication = json!({"name":"consumer","version":"1.0.0",
+            "dependencies":{"child":"1.0.0"},"optionalDependencies":{"leaf":selector},
+            "peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+        let mut metadata = json!({"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}}});
+        if bundled {
+            publication["bundledDependencies"] = json!(["leaf"]);
+            metadata["bundledDependencies"] = json!(["leaf"]);
+        }
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "consumer".into(),
+                    version: "1.0.0".into(),
+                },
+                publication,
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let source = json!({
+            "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},"overrides":rules,
+            "importers":{".":{"dependencies":{
+                "consumer":{"specifier":"1.0.0","version":"1.0.0(leaf@0.5.0)"},
+                "leaf":{"specifier":"0.5.0","version":"0.5.0"},
+                "holder":{"specifier":"1.0.0","version":"1.0.0"}
+            }}},
+            "packages":{"consumer@1.0.0":metadata,
+                "child@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}}},
+                "holder@1.0.0":{"resolution":{"integrity":integrity}},
+                "leaf@0.5.0":{"resolution":{"integrity":integrity}},
+                "leaf@1.2.0":{"resolution":{"integrity":integrity}}
+            },
+            "snapshots":{
+                (consumer):{"dependencies":{"child":"1.0.0(leaf@0.5.0)"},"optionalDependencies":{"leaf":"0.5.0"}},
+                (child):{"optionalDependencies":{"leaf":"0.5.0"}},
+                "holder@1.0.0":{"dependencies":{"leaf":"1.2.0"}},
+                "leaf@0.5.0":{},"leaf@1.2.0":{}
+            }
+        });
+        let mut expected = source.clone();
+        expected["packages"]["consumer@1.0.0"]
+            .as_object_mut()
+            .unwrap()
+            .remove("peerDependencies");
+        expected["packages"]["consumer@1.0.0"]
+            .as_object_mut()
+            .unwrap()
+            .remove("peerDependenciesMeta");
+        expected["snapshots"][consumer] = json!({"dependencies":{"child":"1.0.0(leaf@0.5.0)"},"transitivePeerDependencies":["leaf"]});
+        let lock = Lockfile::parse(&source.to_string()).unwrap();
+        let result = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&old; 3],
+                configuration: &modern,
+                patches: &BTreeMap::new(),
+                registry: Some(&registry),
+            }),
+        )
+        .unwrap();
+        for section in ["importers", "packages", "snapshots"] {
+            assert_eq!(
+                result.project().unwrap()[section],
+                expected[section],
+                "{selector}, {section}"
+            );
+        }
+        result.validate(Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn removing_a_local_provider_without_an_enclosing_binding_requires_evidence() {
+    use locksmith::WorkspaceConfig;
+    let before = WorkspaceConfig::default();
+    let rules = json!({"consumer>leaf":"-"});
+    let after = WorkspaceConfig::from_pnpm(&json!({"overrides":rules})).unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let source = json!({
+        "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{
+            "consumer@1.0.0":{"resolution":{"integrity":integrity}},
+            "child@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}}},
+            "leaf@0.5.0":{"resolution":{"integrity":integrity}}
+        },
+        "snapshots":{
+            "consumer@1.0.0":{"dependencies":{"child":"1.0.0(leaf@0.5.0)","leaf":"0.5.0"}},
+            "child@1.0.0(leaf@0.5.0)":{"optionalDependencies":{"leaf":"0.5.0"}},
+            "leaf@0.5.0":{}
+        }
+    });
+    let lock = Lockfile::parse(&source.to_string()).unwrap();
+    lock.validate(Default::default()).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"consumer":"1.0.0"}}))]);
+    let result = merge(
+        &lock,
+        &lock,
+        &lock,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before; 3],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    );
+    assert!(
+        matches!(&result,Err(LockfileError::ResolutionRequired{path,..})
+        if path==&["snapshots","consumer@1.0.0","child"]),
+        "{result:?}"
+    );
+}

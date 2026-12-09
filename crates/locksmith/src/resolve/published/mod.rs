@@ -20,20 +20,6 @@ use crate::{
     model::pin::reference,
 };
 
-// These pnpm releases started recording a declared peer even when only its
-// ordinary dependency supplied it in the resolved graph (pnpm issue #17056).
-fn records_fallback_peers(config: &WorkspaceConfig) -> bool {
-    use node_semver::Version;
-    config
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| match v.major() {
-            11 => v >= &Version::from((11, 28, 7)),
-            12 => v >= &Version::from((12, 15, 0)),
-            major => major > 12,
-        })
-}
-
 /// The edges and peers pnpm resolves from a published manifest once the
 /// workspace overrides apply.
 #[derive(Default)]
@@ -71,10 +57,7 @@ fn published_declarations(
         .as_ref()
         .is_none_or(|v| v >= &node_semver::Version::from((9, 15, 1)));
     // pnpm 12 before 12.17 used the promoted selector for an existing optional edge.
-    let promotes_over_optional = config
-        .pnpm_version
-        .as_ref()
-        .is_some_and(|v| v.major() == 12 && v < &node_semver::Version::from((12, 17, 0)));
+    let promotes_over_optional = manifest::promotes_over_optional(config);
     let own_name = raw["name"].as_str();
     let ignores_optional = rules.optional_exclusion()?;
     let mut declarations = PublishedDeclarations::default();
@@ -149,7 +132,7 @@ fn published_declarations(
                 // Recent runners retain the authored peer metadata when a
                 // promoted dependency itself supplies that peer. It remains
                 // package metadata, not an external scope requirement.
-                if records_fallback_peers(config)
+                if manifest::records_fallback_peers(config)
                     && !effective_optional.contains(name.as_str())
                     && (!exclude_self || own_name != Some(name))
                 {
@@ -181,7 +164,7 @@ fn published_declarations(
         }
     }
     // Optional metadata alone can declare a peer without a selector.
-    let fallback = records_fallback_peers(config);
+    let fallback = manifest::records_fallback_peers(config);
     for (name, meta) in graph::section(raw, "peerDependenciesMeta")
         .into_iter()
         .flatten()

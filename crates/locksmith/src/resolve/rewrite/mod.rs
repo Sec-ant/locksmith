@@ -9,8 +9,8 @@ use crate::{
 };
 use declarations::{extend_dependencies, repair_peer_declarations};
 use serde_json::json;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::{borrow::Cow, cell::OnceCell};
 
 struct SnapshotProviders<'a> {
     source: Option<(usize, &'a str)>,
@@ -750,7 +750,9 @@ impl SnapshotRepair<'_, '_> {
         }
         let previous = previous.resolve(peers);
         let mut requirements = PeerRequirements::new();
-        let mut affected = self.affected_children(result, previous, &changed, &removed, peers)?;
+        let (mut affected, retained) =
+            self.affected_children(result, previous, &changed, &removed, peers)?;
+        requirements.entry(key.into()).or_default().extend(retained);
         requirements.entry(key.into()).or_default().extend(
             changed
                 .iter()
@@ -813,9 +815,11 @@ impl SnapshotRepair<'_, '_> {
         changed: &BTreeSet<String>,
         removed: &BTreeSet<String>,
         peers: &mut peer::Merger<'_>,
-    ) -> Result<PeerRequirements, LockfileError> {
+    ) -> Result<(PeerRequirements, BTreeSet<String>), LockfileError> {
         let Self { key, sources, .. } = *self;
         let mut affected = PeerRequirements::new();
+        let mut retained = BTreeSet::new();
+        let enclosing = OnceCell::new();
         for group in SNAPSHOT_DEPENDENCIES {
             let entries = graph::section(result, group).into_iter().flatten();
             for (name, value) in entries {
@@ -837,14 +841,43 @@ impl SnapshotRepair<'_, '_> {
                     })
                     .ok_or_else(|| missing(&["snapshots", &child], "missing instance"))?;
                 let mut names = peer_names(sources.inputs[child_side].document, &child);
-                if let Some(bindings) = peers.binding_context(child_side, &child, previous) {
-                    names.extend(bindings.into_keys().filter(|name| name != "patch_hash"));
+                let bindings = peers.binding_context(child_side, &child, previous);
+                if let Some(bindings) = &bindings {
+                    names.extend(
+                        bindings
+                            .keys()
+                            .filter(|name| name.as_str() != "patch_hash")
+                            .cloned(),
+                    );
                 }
-                if !names.is_disjoint(removed) {
-                    return Err(missing(
-                        &["snapshots", key, name],
-                        "removing a local peer provider requires its enclosing provider context",
-                    ));
+                for removed in names.intersection(removed) {
+                    // Removing a direct peer edge does not remove an enclosing
+                    // provider that the parent's verified identity already
+                    // records. A child using that same concrete binding may
+                    // retain it as a transitive requirement of the parent.
+                    let enclosing =
+                        enclosing.get_or_init(|| peers.binding_context(self.side, key, previous));
+                    let compatible = enclosing.as_ref().is_some_and(|scope| {
+                        bindings
+                            .as_ref()
+                            .and_then(|child| child.get(removed))
+                            .is_some_and(|reference| {
+                                peer::bound_reference(removed, reference, |name| {
+                                    scope.get(name).map(String::as_str)
+                                })
+                                .is_some_and(|enclosing| {
+                                    peer::canonical_binding(removed, &enclosing)
+                                        == peer::canonical_binding(removed, reference)
+                                })
+                            })
+                    });
+                    if !compatible {
+                        return Err(missing(
+                            &["snapshots", key, name],
+                            "removing a local peer provider requires its enclosing provider context",
+                        ));
+                    }
+                    retained.insert(removed.clone());
                 }
                 if names.is_disjoint(changed) {
                     continue;
@@ -855,7 +888,7 @@ impl SnapshotRepair<'_, '_> {
                     .extend(names.intersection(changed).cloned());
             }
         }
-        Ok(affected)
+        Ok((affected, retained))
     }
 }
 

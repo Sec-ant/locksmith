@@ -381,6 +381,7 @@ fn select(
                     before,
                     after,
                     options.no_orphans,
+                    options.registry,
                 );
             }
         }
@@ -413,6 +414,7 @@ fn select(
                 before.expect("verified baseline configuration"),
                 options.configuration.unwrap(),
                 options.no_orphans,
+                options.registry,
             );
         }
         result => result?,

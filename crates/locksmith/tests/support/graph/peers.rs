@@ -84,10 +84,21 @@ impl PeerEdit {
     pub fn assert_workspace(&self, doc: &Value, path: &str, expected_host: &str, leaf_pin: &str) {
         fn child<'a>(doc: &'a Value, name: &str, reference: &str, dependency: &str) -> &'a str {
             let record = &doc["snapshots"][format!("{name}@{reference}")];
-            record["dependencies"][dependency]
-                .as_str()
-                .or_else(|| record["optionalDependencies"][dependency].as_str())
-                .unwrap_or_else(|| panic!("missing {dependency} in {name}@{reference}"))
+            let mut groups = ["dependencies", "optionalDependencies", "devDependencies"]
+                .into_iter()
+                .filter_map(|group| record[group].get(dependency).map(|edge| (group, edge)));
+            let (group, edge) = groups
+                .next()
+                .unwrap_or_else(|| panic!("missing {dependency} in {name}@{reference}"));
+            assert!(
+                groups.next().is_none(),
+                "duplicate {dependency} in {name}@{reference}"
+            );
+            assert_ne!(
+                group, "devDependencies",
+                "invalid transitive dependency group"
+            );
+            edge.as_str().expect("concrete dependency reference")
         }
         let deps = &doc["importers"][path]["dependencies"];
         assert_eq!(deps["leaf"]["version"], leaf_pin, "{path}: unrelated pin");
@@ -99,22 +110,17 @@ impl PeerEdit {
         let adapter = deps["adapter"]["version"].as_str().unwrap();
         // A peer can appear in either snapshot group, but the ordinary
         // dependency declared by the registry must remain in dependencies.
-        let nested = if self.direct {
-            child(doc, "consumer", consumer, "adapter")
-        } else {
-            let record = &doc["snapshots"][format!("consumer@{consumer}")];
-            assert!(
-                record["optionalDependencies"].get("adapter").is_none(),
-                "{path}: ordinary adapter is duplicated in optionalDependencies"
-            );
-            record["dependencies"]["adapter"]
-                .as_str()
-                .expect("ordinary consumer -> adapter dependency")
-        };
+        let nested = child(doc, "consumer", consumer, "adapter");
         if self.direct {
             assert_eq!(
                 nested, adapter,
                 "{path}: peer must use the workspace adapter"
+            );
+        } else {
+            assert_eq!(
+                doc["snapshots"][format!("consumer@{consumer}")]["dependencies"]["adapter"],
+                nested,
+                "{path}: ordinary consumer -> adapter dependency"
             );
         }
         for reference in [adapter, nested] {

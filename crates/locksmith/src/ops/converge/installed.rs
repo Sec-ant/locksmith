@@ -15,6 +15,7 @@ pub(super) fn converge(
     before: &WorkspaceConfig,
     after: &WorkspaceConfig,
     no_orphans: bool,
+    registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Lockfile, LockfileError> {
     baseline.validate_with_config(Some(before))?;
     candidate.validate_with_config(Some(after))?;
@@ -23,7 +24,13 @@ pub(super) fn converge(
     check_manifests([base, donor], inputs, before, after)?;
     let policy = config::ResolutionCompatibility::new(before, after, base);
     let overrides = super::projection::override_names([base, donor]);
-    super::projection::check_installed_rules([base, donor], [before, after], &policy, &overrides)?;
+    super::projection::check_installed_rules(
+        [base, donor],
+        [before, after],
+        &policy,
+        &overrides,
+        registry,
+    )?;
 
     let mut output: Option<Value> = None;
     let mut seen = BTreeSet::new();

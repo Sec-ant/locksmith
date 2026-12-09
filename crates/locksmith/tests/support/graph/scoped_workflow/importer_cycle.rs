@@ -643,7 +643,14 @@ fn a_local_sibling_peer_keeps_its_host_when_workspace_edits_combine() {
                 Some(version(minor)),
             )
         });
-        assert_observations(merged.project().unwrap(), checks.into());
+        let doc = merged.project().unwrap();
+        assert_observations(doc, checks.into());
+        let expected = branch(both, false);
+        assert_eq!(
+            doc["importers"],
+            expected.project().unwrap()["importers"],
+            "complete surviving workspace map"
+        );
     }
 }
 
@@ -738,6 +745,7 @@ fn a_shared_cycle_uses_the_witnessed_provider_after_workspace_edits() {
             },
         )
         .unwrap();
+        let witness = trace_path(installed.project().unwrap(), "apps/w0", &cycle);
         for lock in [&installed, &out] {
             let doc = lock.project().unwrap();
             assert_observations(
@@ -752,11 +760,13 @@ fn a_shared_cycle_uses_the_witnessed_provider_after_workspace_edits() {
                     ("apps/w1".into(), cycle.clone().into(), Some(version(host))),
                 ],
             );
-            assert_eq!(
-                trace_path(doc, "apps/w0", &cycle),
-                trace_path(doc, "apps/w1", &cycle),
-                "both workspaces must share the same concrete cycle"
-            );
+            for id in ["apps/w0", "apps/w1"] {
+                assert_eq!(
+                    trace_path(doc, id, &cycle),
+                    witness,
+                    "{id}: exact witnessed shared cycle"
+                );
+            }
         }
     }
 }

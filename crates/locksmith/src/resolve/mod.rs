@@ -62,14 +62,7 @@ fn unresolvable_optional_release(
     specifier: &str,
     config: &crate::WorkspaceConfig,
 ) -> bool {
-    let release = pin::alias(specifier).map_or(specifier, |(_, v)| v);
-    group == "optionalDependencies"
-        && config
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v.major() == 12)
-        && release.parse::<node_semver::Range>().is_err()
-        && js_semver::Version::parse(release).is_ok()
+    group == "optionalDependencies" && manifest::unresolvable_optional_specifier(specifier, config)
 }
 
 impl MergeTarget {

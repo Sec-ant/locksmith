@@ -145,7 +145,10 @@ impl Comparator {
         matches!(self.operator, Operator::Less | Operator::LessEqual)
     }
     fn inclusive(&self) -> bool {
-        matches!(self.operator, Operator::GreaterEqual | Operator::LessEqual)
+        matches!(
+            self.operator,
+            Operator::Equal | Operator::GreaterEqual | Operator::LessEqual
+        )
     }
     fn admits_prerelease(&self, version: &js_semver::Version) -> bool {
         let v = &self.version;
@@ -260,11 +263,12 @@ impl IntersectionSet {
                 || self.common_prerelease == Some(core(version)))
     }
 
-    fn stable_exact(&self) -> Option<&js_semver::Version> {
-        self.exact
-            .as_ref()
-            .filter(|c| self.bounds_count == 0 && c.version.pre_release.is_empty())
-            .map(|c| &c.version)
+    fn lower_endpoint(&self) -> Option<&Comparator> {
+        self.exact.as_ref().or(self.lower.as_ref())
+    }
+
+    fn upper_endpoint(&self) -> Option<&Comparator> {
+        self.exact.as_ref().or(self.upper.as_ref())
     }
 
     fn is_any(&self) -> bool {
@@ -507,6 +511,63 @@ fn parse_arm(arm: &str) -> Option<ComparatorSet> {
     Some(comparators)
 }
 
+/// Index the interval enclosing each satisfiable alternative. Overlap is
+/// necessary, but not sufficient, for npm's comparator-pair intersection:
+/// exact prereleases, strict zero bounds and directional ANY behavior still
+/// need the original summary predicate.
+struct IntersectionIndex<'a> {
+    ordered: Vec<&'a IntersectionSet>,
+    prefix_upper: Vec<Option<&'a Comparator>>,
+}
+
+impl<'a> IntersectionIndex<'a> {
+    fn new(sets: &'a [IntersectionSet]) -> Self {
+        let mut ordered: Vec<_> = sets.iter().collect();
+        // Lower endpoints: absent means negative infinity, inclusive sorts
+        // before exclusive at the same version.
+        ordered.sort_unstable_by_key(|set| {
+            set.lower_endpoint()
+                .map(|bound| (&bound.version, !bound.inclusive()))
+        });
+        let mut prefix_upper: Vec<Option<&Comparator>> = Vec::with_capacity(ordered.len());
+        for set in &ordered {
+            let upper = set.upper_endpoint();
+            // Upper endpoints: absent means positive infinity, inclusive
+            // sorts after exclusive at the same version.
+            let previous = prefix_upper.last().copied().flatten();
+            let max = if prefix_upper.is_empty() {
+                upper
+            } else {
+                match (previous, upper) {
+                    (Some(a), Some(b)) => {
+                        if (&a.version, a.inclusive()) >= (&b.version, b.inclusive()) {
+                            Some(a)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            prefix_upper.push(max);
+        }
+        Self {
+            ordered,
+            prefix_upper,
+        }
+    }
+
+    fn candidates(&self, declaration: &IntersectionSet) -> &[&IntersectionSet] {
+        let end = self.ordered.partition_point(|set| {
+            Comparator::bounds_overlap(set.lower_endpoint(), declaration.upper_endpoint())
+        });
+        let start = self.prefix_upper[..end].partition_point(|upper| {
+            !Comparator::bounds_overlap(declaration.lower_endpoint(), *upper)
+        });
+        &self.ordered[start..end]
+    }
+}
+
 fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
     let selector = selector.sets();
     let declaration = declaration.sets();
@@ -515,23 +576,11 @@ fn npm_intersects(selector: &NpmRange, declaration: &NpmRange) -> bool {
             .iter()
             .any(|a| selector.iter().any(|b| a.intersects(b)));
     }
-    // Exact stable alternatives need only equality. Index them once, while
-    // retaining comparator intersection semantics for every other arm.
-    let mut exact = BTreeSet::new();
-    let mut other = Vec::new();
-    for set in selector {
-        if let Some(version) = set.stable_exact() {
-            exact.insert(version);
-        } else {
-            other.push(set);
-        }
-    }
+    let index = IntersectionIndex::new(selector);
     declaration.iter().any(|a| {
-        if let Some(version) = a.stable_exact() {
-            exact.contains(version) || other.iter().any(|b| a.intersects(b))
-        } else {
-            selector.iter().any(|b| a.intersects(b))
-        }
+        index.candidates(a).iter().any(|b| {
+            Comparator::bounds_overlap(a.lower_endpoint(), b.upper_endpoint()) && a.intersects(b)
+        })
     })
 }
 
@@ -636,6 +685,86 @@ mod tests {
             let range = NpmRange::parse(valid).unwrap();
             assert!(range.satisfies(&js_semver::Version::parse("2.0.0").unwrap()));
         }
+    }
+
+    #[test]
+    fn indexed_or_ranges_preserve_pairwise_intersection() {
+        // Include open and closed touching bounds, exact releases with
+        // additional comparators, prereleases and strict zero bounds.
+        let ranges = [
+            ">=1.0.0 <2.0.0 || >=3.0.0 <4.0.0",
+            ">=2.0.0 <3.0.0 || >=4.0.0 <5.0.0",
+            ">=2.0.0 <=3.0.0 || >=4.0.0 <5.0.0",
+            ">=1.0.0 <=2.0.0 || >=3.0.0 <4.0.0",
+            "<1.0.0 || >=5.0.0",
+            "1.0.0 || 2.0.0",
+            "1.0.0 >=0.5.0 || 2.0.0 >=1.0.0",
+            "0.5.0 || 2.0.0-beta",
+            "1.0.0 || >=2.0.0-alpha <2.0.0",
+            "1.0.0 || >=2.0.0-alpha <2.0.0-alpha.5",
+            "0.5.0 || 2.0.0-alpha.2",
+            "0.0.0-alpha || <0.0.0",
+            "<0.0.0-alpha || >5.0.0",
+            "*",
+            "<0.0.0-0",
+        ];
+        // Directional node-semver 7.8.5 intersects(declaration, selector)
+        // oracle, with each bit representing one declaration in order.
+        let truth = [
+            0x236d_u16, 0x206e, 0x206f, 0x236f, 0x3490, 0x236f, 0x236f, 0x2490, 0x2369, 0x2769,
+            0x2690, 0x2800, 0x3010, 0x7fff, 0x2000,
+        ];
+        for (i, left) in ranges.iter().enumerate() {
+            let selector = NpmRange::parse(left).unwrap();
+            for (j, right) in ranges.iter().enumerate() {
+                let declaration = NpmRange::parse(right).unwrap();
+                let expected = declaration
+                    .sets()
+                    .iter()
+                    .any(|a| selector.sets().iter().any(|b| a.intersects(b)));
+                assert_eq!(
+                    expected,
+                    truth[i] & (1 << j) != 0,
+                    "npm oracle {left} vs {right}"
+                );
+                assert_eq!(
+                    npm_intersects(&selector, &declaration),
+                    expected,
+                    "{left} vs {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interval_index_prunes_disjoint_alternatives() {
+        // Inspect candidate counts rather than a machine-specific runtime.
+        // Deliberately reverse selector order to exercise sorted indexing.
+        let selector =
+            NpmRange::parse(">=7.0.0 <8.0.0 || >=5.0.0 <6.0.0 || >=3.0.0 <4.0.0 || >=1.0.0 <2.0.0")
+                .unwrap();
+        let declaration =
+            NpmRange::parse(">=2.0.0 <3.0.0 || >=4.0.0 <5.0.0 || >=6.0.0 <7.0.0 || >=8.0.0 <9.0.0")
+                .unwrap();
+        let index = IntersectionIndex::new(selector.sets());
+        assert!(
+            declaration
+                .sets()
+                .iter()
+                .all(|set| index.candidates(set).is_empty())
+        );
+        assert!(!npm_intersects(&selector, &declaration));
+
+        let touching = NpmRange::parse(">2.0.0 <=3.0.0 || 5.0.0").unwrap();
+        assert_eq!(
+            touching
+                .sets()
+                .iter()
+                .map(|set| index.candidates(set).len())
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        assert!(npm_intersects(&selector, &touching));
     }
 
     #[test]

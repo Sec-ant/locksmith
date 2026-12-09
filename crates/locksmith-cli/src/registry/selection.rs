@@ -126,6 +126,15 @@ impl Registry {
         let pick = |age_filter: bool| -> Result<Option<&'p str>> {
             let eligible =
                 |v: &str| -> Result<bool> { Ok(!age_filter || self.old_enough(doc, v)?) };
+            // The library validates exact npm releases that the native
+            // parser cannot represent. Preserve an exact packument identity
+            // before attempting distribution-tag lookup.
+            if range.is_none()
+                && let Some((version, _)) = doc.versions.get_key_value(specifier)
+                && eligible(version)?
+            {
+                return Ok(Some(version));
+            }
             let tag = if range.is_some() { "latest" } else { specifier };
             if !lowest
                 && let Some(version) = doc.tags.get(tag)

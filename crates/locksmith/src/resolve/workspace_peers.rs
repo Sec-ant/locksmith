@@ -1,7 +1,7 @@
 //! Choose the concrete providers hidden by shared, flattened peer identities.
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 use crate::{
@@ -10,6 +10,14 @@ use crate::{
 };
 
 type WorkspaceScopes = [BTreeMap<String, String>; 3];
+
+fn workspace_scope(importers: &Value, id: &str, inherit_root: bool) -> BTreeMap<String, String> {
+    let scope = crate::peer::importer_providers(importers, id, inherit_root);
+    match crate::peer::canonical_providers(&scope) {
+        Cow::Borrowed(_) => scope,
+        Cow::Owned(canonical) => canonical,
+    }
+}
 
 struct Dispute<'a> {
     key: &'a str,
@@ -189,6 +197,7 @@ pub(crate) fn reconcile_workspace_peers(
     let mut eligible = BTreeSet::new();
     let mut initial_owners = BTreeMap::<String, BTreeSet<String>>::new();
     let mut source_owners = None;
+    let mut retained = None;
     loop {
         let mut disputes = Vec::new();
         let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
@@ -258,9 +267,7 @@ pub(crate) fn reconcile_workspace_peers(
         let mut workspaces = BTreeMap::new();
         for id in owners.values().flatten() {
             workspaces.entry(*id).or_insert_with(|| {
-                std::array::from_fn(|i| {
-                    crate::peer::importer_providers(&docs[i]["importers"], id, inherit_root[i])
-                })
+                std::array::from_fn(|i| workspace_scope(&docs[i]["importers"], id, inherit_root[i]))
             });
         }
         let mut plans = Vec::new();
@@ -310,10 +317,13 @@ pub(crate) fn reconcile_workspace_peers(
                 let Some((snapshots, packages)) = provider_closure(
                     &current,
                     inputs,
-                    &name,
-                    &reference,
-                    &provider,
-                    Some((&key, group, &name)),
+                    ClosureChoice {
+                        name: &name,
+                        reference: &reference,
+                        provider: &provider,
+                        edited: Some((&key, group, &name)),
+                    },
+                    &mut retained,
                     &can_adopt,
                 ) else {
                     continue;
@@ -323,6 +333,14 @@ pub(crate) fn reconcile_workspace_peers(
                     // not reached a fixed point.
                     record_graph_state(&mut seen, &current)?;
                     changed = true;
+                }
+                if let Some(index) = &mut retained {
+                    let previous = current["snapshots"][&key][group][&name]
+                        .as_str()
+                        .expect("disputed reference");
+                    index.remove(&name, previous);
+                    index.add(&name, &reference);
+                    index.add_snapshots(&snapshots);
                 }
                 let graph = current.to_mut();
                 install_closure(graph, snapshots, packages);
@@ -366,17 +384,160 @@ fn missing_provider(path: &[&str]) -> LockfileError {
 
 type EditedEdge<'a> = (&'a str, &'static str, &'a str);
 
+/// Group references by their two possible lookup keys, counting equal pairs
+/// across all importers and snapshots. Only one occurrence of the edited edge
+/// is exempt; another edge with the same pair must still keep its target.
+type ReferenceCounts = HashMap<String, HashMap<String, usize>>;
+
+#[derive(Default)]
+struct RetainedReferences {
+    by_raw: ReferenceCounts,
+    by_named: ReferenceCounts,
+}
+
+impl RetainedReferences {
+    fn from_graph(output: &Value) -> Self {
+        let mut index = Self::default();
+        let mut issues = Vec::new();
+        for section in ["importers", "snapshots"] {
+            for (key, body) in graph::section(output, section).into_iter().flatten() {
+                issues.clear();
+                graph::for_each_reference(
+                    body,
+                    crate::DocumentKind::Project,
+                    section,
+                    key,
+                    true,
+                    &mut issues,
+                    |_, name, reference, _| index.add(name, reference),
+                );
+            }
+        }
+        index
+    }
+
+    fn add(&mut self, name: &str, reference: &str) {
+        if reference.is_empty() || reference.starts_with("link:") {
+            return;
+        }
+        let named = graph::snapshot_key(name, reference, None);
+        *self
+            .by_raw
+            .entry(reference.to_owned())
+            .or_default()
+            .entry(named.clone())
+            .or_default() += 1;
+        *self
+            .by_named
+            .entry(named)
+            .or_default()
+            .entry(reference.to_owned())
+            .or_default() += 1;
+    }
+
+    fn remove(&mut self, name: &str, reference: &str) {
+        if reference.is_empty() || reference.starts_with("link:") {
+            return;
+        }
+        let named = graph::snapshot_key(name, reference, None);
+        let decrement = |index: &mut ReferenceCounts, key: &str, other: &str| {
+            let bucket = index.get_mut(key).expect("indexed reference key");
+            let count = bucket.get_mut(other).expect("indexed reference pair");
+            *count -= 1;
+            if *count == 0 {
+                bucket.remove(other);
+            }
+            if bucket.is_empty() {
+                index.remove(key);
+            }
+        };
+        decrement(&mut self.by_raw, reference, &named);
+        decrement(&mut self.by_named, &named, reference);
+    }
+
+    fn add_snapshots(&mut self, snapshots: &Records) {
+        for body in snapshots.values() {
+            for (_, name, value) in graph::dep_edges(body) {
+                self.add(name, value.as_str().expect("witnessed reference"));
+            }
+        }
+    }
+
+    // A lookup's interpretation can change only when one of its two keys is
+    // added. Disjoint additions therefore visit no unrelated retained pairs.
+    fn affected<'a>(
+        &'a self,
+        additions: &'a Records,
+    ) -> impl Iterator<Item = (&'a str, &'a str, usize)> + 'a {
+        additions.keys().flat_map(|key| {
+            self.by_raw
+                .get(key)
+                .into_iter()
+                .flatten()
+                .map(move |(named, count)| (key.as_str(), named.as_str(), *count))
+                .chain(
+                    self.by_named
+                        .get(key)
+                        .into_iter()
+                        .flatten()
+                        .map(move |(raw, count)| (raw.as_str(), key.as_str(), *count)),
+                )
+        })
+    }
+
+    fn preserves_targets(
+        &self,
+        output: &Value,
+        additions: &Records,
+        edited: Option<EditedEdge<'_>>,
+    ) -> bool {
+        let edited_pair = edited.and_then(|(key, group, name)| {
+            let raw = output["snapshots"][key][group][name].as_str()?;
+            Some((raw, graph::snapshot_key(name, raw, None)))
+        });
+        let existing = graph::section(output, "snapshots");
+        let contains = |key: &str| existing.is_some_and(|m| m.contains_key(key));
+        let combined = |key: &str| contains(key) || additions.contains_key(key);
+        self.affected(additions).all(|(raw, named, count)| {
+            // The exact edited snapshot edge is identified above from the
+            // current graph. Its pair can be ignored only if no other edge
+            // (including an importer) shares it.
+            if count == 1
+                && edited_pair
+                    .as_ref()
+                    .is_some_and(|(r, n)| *r == raw && n == named)
+            {
+                return true;
+            }
+            let original_fallback = contains(raw) && !contains(named);
+            let staged_fallback = combined(raw) && !combined(named);
+            original_fallback == staged_fallback
+        })
+    }
+}
+
+struct ClosureChoice<'a> {
+    name: &'a str,
+    reference: &'a str,
+    provider: &'a str,
+    edited: Option<EditedEdge<'a>>,
+}
+
 /// Plan a full, already witnessed dependency closure. Existing records retain
 /// their selected bodies; new records come from one compatible input.
 fn provider_closure(
     output: &Value,
     inputs: [&Value; 2],
-    name: &str,
-    reference: &str,
-    provider: &str,
-    edited: Option<EditedEdge<'_>>,
+    choice: ClosureChoice<'_>,
+    retained: &mut Option<RetainedReferences>,
     can_adopt: &impl Fn(usize, &str, &Value) -> bool,
 ) -> Option<(Records, Records)> {
+    let ClosureChoice {
+        name,
+        reference,
+        provider,
+        edited,
+    } = choice;
     let key = graph::snapshot_key(name, reference, graph::section(output, "snapshots"));
     if output["snapshots"].get(&key).is_some() {
         return (key == provider).then(|| (Records::new(), Records::new()));
@@ -386,12 +547,15 @@ fn provider_closure(
         if key != provider {
             return None;
         }
-        let (snapshots, packages) =
-            witnessed_closure(output, input, side, provider, edited, can_adopt)?;
+        let (snapshots, packages) = witnessed_closure(output, input, side, provider, can_adopt)?;
+        // Only missing providers need the retained-reference index. Build it
+        // once from the current graph and maintain it for all later edits.
+        let index = retained.get_or_insert_with(|| RetainedReferences::from_graph(output));
         // The rewritten edge must still resolve to its witnessed provider
         // when the additions and existing index are considered together.
-        (combined_snapshot_key(output, &snapshots, name, reference) == provider)
-            .then_some((snapshots, packages))
+        (combined_snapshot_key(output, &snapshots, name, reference) == provider
+            && index.preserves_targets(output, &snapshots, edited))
+        .then_some((snapshots, packages))
     })
 }
 
@@ -426,7 +590,6 @@ fn witnessed_closure(
     input: &Value,
     side: usize,
     root: &str,
-    edited: Option<EditedEdge<'_>>,
     can_adopt: &impl Fn(usize, &str, &Value) -> bool,
 ) -> Option<(Records, Records)> {
     let mut snapshots = Records::new();
@@ -464,7 +627,7 @@ fn witnessed_closure(
         snapshots.insert(key, body.clone());
     }
     // A full alias key may resolve differently after the closure is added.
-    // Check both the witnessed records and all edges retained in the output.
+    // Check the witnessed records here; the retained index checks old edges.
     let combined_key =
         |name: &str, reference: &str| combined_snapshot_key(output, &snapshots, name, reference);
     for body in snapshots.values() {
@@ -478,39 +641,6 @@ fn witnessed_closure(
             }
         }
     }
-    let existing = graph::section(output, "snapshots");
-    let contains = |key: &str| existing.is_some_and(|m| m.contains_key(key));
-    let combined = |key: &str| contains(key) || snapshots.contains_key(key);
-    let mut named = String::new();
-    let mut issues = Vec::new();
-    for section in ["importers", "snapshots"] {
-        for (key, body) in graph::section(output, section).into_iter().flatten() {
-            let mut unchanged = true;
-            issues.clear();
-            graph::for_each_reference(
-                body,
-                crate::DocumentKind::Project,
-                section,
-                key,
-                true,
-                &mut issues,
-                |group, name, reference, _| {
-                    if (section != "snapshots" || edited != Some((key, group, name)))
-                        && !reference.starts_with("link:")
-                    {
-                        crate::model::schema::write_snapshot_key(&mut named, name, reference);
-                        let original_fallback = contains(reference) && !contains(&named);
-                        let staged_fallback = combined(reference) && !combined(&named);
-                        unchanged &= original_fallback == staged_fallback;
-                    }
-                },
-            );
-            if !unchanged {
-                return None;
-            }
-        }
-    }
-
     Some((snapshots, packages))
 }
 
@@ -527,9 +657,19 @@ mod tests {
         provider: &str,
         can_adopt: &impl Fn(usize, &str, &Value) -> bool,
     ) -> Result<(), LockfileError> {
-        let (snapshots, packages) =
-            provider_closure(output, inputs, name, reference, provider, None, can_adopt)
-                .ok_or_else(|| missing_provider(&["snapshots", provider]))?;
+        let (snapshots, packages) = provider_closure(
+            output,
+            inputs,
+            ClosureChoice {
+                name,
+                reference,
+                provider,
+                edited: None,
+            },
+            &mut None,
+            can_adopt,
+        )
+        .ok_or_else(|| missing_provider(&["snapshots", provider]))?;
         install_closure(output, snapshots, packages);
         Ok(())
     }
@@ -559,6 +699,189 @@ mod tests {
         doc["packages"][format!("leaf@{leaf}")] = json!({});
         doc["snapshots"][format!("leaf@{leaf}")] = json!({});
         doc
+    }
+
+    #[test]
+    fn workspace_aliases_supply_canonical_providers_without_overriding_explicit_names() {
+        let consumer = "plugin@1.0.0(partner@1.0.0)";
+        let first = "1.0.0(host@1.0.0)";
+        let second = "1.0.0(host@2.0.0)";
+        let aliased = |reference: &str, leaf: &str, alias: &str| {
+            let mut doc = document(reference, leaf);
+            let deps = doc["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap();
+            deps.remove("host");
+            deps.insert(
+                "host-alias".into(),
+                json!({
+                    "specifier":format!("npm:host@{alias}"),
+                    "version":format!("host@{alias}")
+                }),
+            );
+            doc
+        };
+        let mut a = aliased(first, "1.0.0", "1.0.0");
+        let mut b = aliased(second, "2.0.0", "1.0.0");
+
+        let choose = |a: &Value, b: &Value| {
+            reconcile_workspace_peers(b, [a, b], [false; 3], |_, _, _| true).unwrap()
+        };
+        let scope = workspace_scope(&a["importers"], ".", false);
+        assert_eq!(scope["host-alias"], "host@1.0.0");
+        assert_eq!(scope["host"], "1.0.0");
+        // The alias-only workspace participates in the shared peer choice.
+        let preferred = choose(&a, &b).unwrap();
+        assert_eq!(
+            preferred["snapshots"][consumer]["dependencies"]["partner"],
+            first
+        );
+
+        // A changed canonical provider is visible through the alias name.
+        b["importers"]["."]["dependencies"]["host-alias"] =
+            json!({"specifier":"npm:host@2.0.0","version":"host@2.0.0"});
+        assert!(choose(&a, &b).is_none());
+
+        // Explicit host wins regardless of the distinct alias versions.
+        for doc in [&mut a, &mut b] {
+            doc["importers"]["."]["dependencies"]["host"] =
+                json!({"specifier":"1.0.0","version":"1.0.0"});
+        }
+        let scope = workspace_scope(&b["importers"], ".", false);
+        assert_eq!(scope["host-alias"], "host@2.0.0");
+        assert_eq!(scope["host"], "1.0.0");
+        let preferred = choose(&a, &b).unwrap();
+        assert_eq!(
+            preferred["snapshots"][consumer]["dependencies"]["partner"],
+            first
+        );
+    }
+
+    #[test]
+    fn retained_reference_index_visits_only_pairs_matching_added_keys() {
+        let mut index = RetainedReferences::default();
+        for i in 0..10_000 {
+            index.add(&format!("leaf-{i}"), "1.0.0");
+        }
+        index.add("nested", "child@1.0.0");
+        index.add("nested", "child@1.0.0");
+        let mut additions: Records = (0..1_000)
+            .map(|i| (format!("unrelated-{i}@2.0.0"), json!({})))
+            .collect();
+        // Increasing either retained graph size or disjoint adoptions does
+        // not increase the number of retained pairs actually inspected.
+        assert_eq!(index.affected(&additions).count(), 0);
+        additions.insert("child@1.0.0".into(), json!({}));
+        assert_eq!(
+            index.affected(&additions).collect::<Vec<_>>(),
+            [("child@1.0.0", "nested@child@1.0.0", 2)]
+        );
+        additions.remove("child@1.0.0");
+        additions.insert("nested@child@1.0.0".into(), json!({}));
+        assert_eq!(
+            index.affected(&additions).collect::<Vec<_>>(),
+            [("child@1.0.0", "nested@child@1.0.0", 2)]
+        );
+        index.remove("nested", "child@1.0.0");
+        assert_eq!(
+            index.affected(&additions).collect::<Vec<_>>(),
+            [("child@1.0.0", "nested@child@1.0.0", 1)]
+        );
+        index.remove("nested", "child@1.0.0");
+        assert_eq!(index.affected(&additions).count(), 0);
+        assert!(!index.by_raw.contains_key("child@1.0.0"));
+        assert!(!index.by_named.contains_key("nested@child@1.0.0"));
+        for reference in ["", "link:../local"] {
+            index.add("ignored", reference);
+            index.remove("ignored", reference);
+            assert!(!index.by_raw.contains_key(reference));
+        }
+    }
+
+    #[test]
+    fn retained_reference_index_matches_lookup_semantics_for_every_presence_case() {
+        let raw = "child@1.0.0";
+        let named = "nested@child@1.0.0";
+        // For each candidate lookup key: absent, already present, or newly
+        // added. Compare the indexed decision with actual before/after
+        // snapshot lookup, including duplicate uses of the edited pair.
+        for raw_state in 0..3 {
+            for named_state in 0..3 {
+                for duplicate in [false, true] {
+                    let mut staged = json!({"snapshots":{
+                        "consumer@1.0.0":{"dependencies":{"nested":raw}}
+                    }});
+                    if duplicate {
+                        staged["importers"]["."]["devDependencies"]["nested"] =
+                            json!({"specifier":"npm:child@1.0.0","version":raw});
+                    }
+                    let mut additions = Records::new();
+                    for (key, state) in [(raw, raw_state), (named, named_state)] {
+                        match state {
+                            1 => staged["snapshots"][key] = json!({}),
+                            2 => {
+                                additions.insert(key.to_owned(), json!({}));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let previous =
+                        graph::snapshot_key("nested", raw, graph::section(&staged, "snapshots"));
+                    let mut combined = staged.clone();
+                    install_closure(&mut combined, additions.clone(), Records::new());
+                    let final_key =
+                        graph::snapshot_key("nested", raw, graph::section(&combined, "snapshots"));
+                    let index = RetainedReferences::from_graph(&staged);
+                    for edit in [None, Some(("consumer@1.0.0", "dependencies", "nested"))] {
+                        let expected = previous == final_key || (!duplicate && edit.is_some());
+                        assert_eq!(
+                            index.preserves_targets(&staged, &additions, edit),
+                            expected,
+                            "raw={raw_state}, named={named_state}, duplicate={duplicate}, edit={edit:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adopted_records_and_edited_edges_participate_in_later_target_checks() {
+        let mut staged = json!({
+            "snapshots":{
+                "consumer@1.0.0":{"dependencies":{"nested":"child@1.0.0"}},
+                "child@1.0.0":{}
+            }
+        });
+        let edit = Some(("consumer@1.0.0", "dependencies", "nested"));
+        let mut index = RetainedReferences::from_graph(&staged);
+        let collision = Records::from([("nested@child@1.0.0".into(), json!({}))]);
+        assert!(index.preserves_targets(&staged, &collision, edit));
+        assert!(!index.preserves_targets(&staged, &collision, None));
+
+        // A prior edit removes the old reference and adds its new target.
+        index.remove("nested", "child@1.0.0");
+        index.add("nested", "2.0.0");
+        staged["snapshots"]["consumer@1.0.0"]["dependencies"]["nested"] = "2.0.0".into();
+        assert!(index.preserves_targets(&staged, &collision, None));
+        assert_eq!(
+            index
+                .affected(&Records::from([("nested@2.0.0".to_owned(), json!({}))]))
+                .collect::<Vec<_>>(),
+            [("2.0.0", "nested@2.0.0", 1)]
+        );
+
+        // Once a closure containing the former fallback pair is adopted, it
+        // must be protected against subsequent additions even though it was
+        // absent from the initial staged graph.
+        let closure = Records::from([(
+            "nested@2.0.0".to_owned(),
+            json!({"optionalDependencies":{"nested":"child@1.0.0","local":"link:../local"}}),
+        )]);
+        index.add_snapshots(&closure);
+        install_closure(&mut staged, closure, Records::new());
+        assert!(!index.preserves_targets(&staged, &collision, edit));
+        assert!(!index.by_raw.contains_key("link:../local"));
     }
 
     #[test]
@@ -684,10 +1007,13 @@ mod tests {
             provider_closure(
                 out,
                 [&source, &empty],
-                "nested",
-                "2.0.0",
-                "nested@2.0.0",
-                edit,
+                ClosureChoice {
+                    name: "nested",
+                    reference: "2.0.0",
+                    provider: "nested@2.0.0",
+                    edited: edit,
+                },
+                &mut None,
                 &|_, _, _| true,
             )
         };

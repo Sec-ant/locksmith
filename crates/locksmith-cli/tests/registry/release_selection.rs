@@ -451,3 +451,62 @@ fn duplicate_scope_routes_must_agree_in_either_declaration_order() {
     let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, ["/scoped/@org/lib"; 4]);
 }
+
+#[test]
+fn selects_exact_legacy_optional_override_before_distribution_tag() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let huge = "1.0.900719925474100";
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "consumer",
+            json!({"name":"consumer","dist-tags":{"latest":"1.0.0"},
+            "versions":{"1.0.0":{"optionalDependencies":{"leaf":"1.2.0"}}}}),
+        ),
+        (
+            "leaf",
+            json!({"name":"leaf","dist-tags":{"latest":"2.0.0","stable":"1.2.0",huge:"2.0.0"},
+            "versions":{"1.2.0":{},"2.0.0":{},huge:{}}}),
+        ),
+    ]));
+    let config = json!({"registry":registry.base,"minimumReleaseAge":0,
+        "overrides":{"consumer>leaf":huge}});
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours","manifests":{".":{"packageManager":"pnpm@11.28.12",
+        "dependencies":{"consumer":"1.0.0","exact":"npm:leaf@1.2.0","tag":"npm:leaf@stable"}}},
+        "configuration":config,"configurations":[config,config,config],"patches":{}}),
+    );
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let graph = output(run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    ));
+    assert_eq!(
+        graph["snapshots"]["consumer@1.0.0"]["optionalDependencies"]["leaf"],
+        huge
+    );
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["exact"]["version"],
+        "leaf@1.2.0"
+    );
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["tag"]["version"],
+        "leaf@1.2.0"
+    );
+    assert_eq!(registry.finish().len(), 2);
+}

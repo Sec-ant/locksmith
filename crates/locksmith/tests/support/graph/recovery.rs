@@ -3,6 +3,8 @@
 use locksmith::{Lockfile, LockfileError, RepairContext, RepairInput, WorkspaceConfig, repair};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+#[path = "records.rs"]
+mod records;
 
 pub fn check_repair(pins: [u8; 3], group: u8, reverse: bool) {
     let [left, right, current] = pins.map(|v| format!("1.{v}.0"));
@@ -38,13 +40,11 @@ pub fn check_repair(pins: [u8; 3], group: u8, reverse: bool) {
         [&parents[0], &parents[1]]
     };
     let evidence = parents.map(|parent| (parent, &config));
+    let baseline_records = doc.clone();
     let check = |lock: Lockfile, child: &str| {
-        let output = lock.project().unwrap();
-        assert_eq!(output["snapshots"][key], entry(child));
-        assert_eq!(
-            output["importers"]["."][group]["pkg"],
-            json!({"specifier":"^1.0.0","version":"1.0.0"})
-        );
+        let mut expected = baseline_records.clone();
+        expected["snapshots"][key] = entry(child);
+        records::assert_graph_records(lock.project().unwrap(), &expected);
         lock.validate_workspace(
             &manifests,
             &Default::default(),
@@ -91,12 +91,20 @@ pub fn check_repair(pins: [u8; 3], group: u8, reverse: bool) {
         },
     )
     .unwrap();
-    let repaired = repaired.project().unwrap();
-    assert_eq!(
-        repaired["importers"]["."][group]["child"],
-        json!({"specifier":right,"version":right})
-    );
-    assert_eq!(repaired["snapshots"][key], entry(&current));
+    let mut expected = baseline_records.clone();
+    expected["importers"]["."][group]["child"] = json!({"specifier":right,"version":right});
+    expected["snapshots"][key] = entry(&current);
+    records::assert_graph_records(repaired.project().unwrap(), &expected);
+    repaired
+        .validate_workspace(
+            &changed,
+            &Default::default(),
+            &config,
+            context.patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
 
     // Preserve duplicate occurrences in the wire input so the YAML parser
     // cannot silently select the first or last. The witness must match a copy.

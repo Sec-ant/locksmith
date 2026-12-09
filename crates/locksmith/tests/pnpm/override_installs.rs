@@ -691,20 +691,26 @@ fn bundled_optional_remains_absent_when_runner_changes_override_applicability() 
                 false,
             )
             .unwrap();
-        let out = merge(
-            &original,
-            &original,
-            &original,
-            Some(&MergeContext {
-                target: MergeTarget::Ours,
-                manifests: &BTreeMap::from([(".".into(), manifest)]),
-                configurations: [&source; 3],
-                configuration: &target,
-                patches: &BTreeMap::new(),
-                registry: Some(&metadata),
-            }),
-        )
-        .unwrap();
+        let run = |registry| {
+            merge(
+                &original,
+                &original,
+                &original,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &BTreeMap::from([(".".into(), manifest.clone())]),
+                    configurations: [&source; 3],
+                    configuration: &target,
+                    patches: &BTreeMap::new(),
+                    registry,
+                }),
+            )
+        };
+        assert!(
+            matches!(run(None), Err(locksmith::LockfileError::ResolutionRequired {request:Some(request),..})
+            if request.as_ref() == &RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()})
+        );
+        let out = run(Some(&metadata)).unwrap();
         assert_eq!(out.project().unwrap()["snapshots"], native_doc["snapshots"]);
     });
 }
@@ -1192,4 +1198,132 @@ fn fixed_optional_override_omission_matches_native_without_publication() {
             },
         );
     }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn unchanged_exact_optional_override_resolves_only_in_legacy_runner() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
+    };
+    use std::collections::BTreeMap;
+    if super::pnpm_version().major() != 11 && super::pnpm_version().major() != 12 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let release = "1.0.900719925474100";
+    let leaf_key = format!("leaf@{release}");
+    let key = "consumer@1.0.0";
+    let consumer =
+        json!({"name":"consumer","version":"1.0.0","optionalDependencies":{"leaf":"1.2.0"}});
+    let leaf = json!({"name":"leaf","version":release});
+    with_registry(
+        vec![consumer.clone(), leaf.clone()],
+        root.path(),
+        |registry| {
+            let dir = root.path().join("project");
+            fs::create_dir(&dir).unwrap();
+            let settings = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,
+            "overrides":{"consumer>leaf":release}});
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"consumer":"1.0.0"},"pnpm":settings});
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            fs::write(
+                dir.join("pnpm-workspace.yaml"),
+                serde_saphyr::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+            let native = native_install(&dir, &root.path().join("store"), registry, false);
+            let doc = native.project().unwrap();
+            let modern = super::pnpm_version().major() == 12;
+            assert_eq!(
+                doc["snapshots"][key]["optionalDependencies"]["leaf"].as_str(),
+                (!modern).then_some(release)
+            );
+            let before_runner = if modern { "11.28.12" } else { "12.21.0" };
+            let before =
+                WorkspaceConfig::from_pnpm_version(&settings, &before_runner.parse().unwrap())
+                    .unwrap();
+            let after = cfg(&settings);
+            let manifests = BTreeMap::from([(".".into(), manifest)]);
+            let mut publications = RegistryMetadata::default();
+            let mut published = consumer.clone();
+            published["dist"] = json!({"integrity":doc["packages"][key]["resolution"]["integrity"],
+            "tarball":format!("{registry}/consumer/-/consumer-1.0.0.tgz")});
+            publications
+                .insert(
+                    &RegistryRequest::Manifest {
+                        name: "consumer".into(),
+                        version: "1.0.0".into(),
+                    },
+                    published.clone(),
+                    registry,
+                    false,
+                )
+                .unwrap();
+            let mut before_doc = doc.clone();
+            if modern {
+                // An exact native-omitted release is old npm evidence; native
+                // repair removes it without retaining its unused package record.
+                before_doc["snapshots"][key] = json!({"optionalDependencies":{"leaf":release}});
+                before_doc["snapshots"][&leaf_key] = json!({});
+                before_doc["packages"][&leaf_key] = json!({});
+            } else {
+                before_doc["snapshots"][key] = json!({});
+                // Keep the large release as independent locked evidence, without
+                // the source consumer using it.
+            }
+            let source = Lockfile::parse(&before_doc.to_string()).unwrap();
+            let run =
+                |source: &Lockfile, config: &WorkspaceConfig, publications: &RegistryMetadata| {
+                    merge(
+                        source,
+                        source,
+                        source,
+                        Some(&MergeContext {
+                            target: MergeTarget::Ours,
+                            manifests: &manifests,
+                            configurations: [config; 3],
+                            configuration: &after,
+                            patches: &BTreeMap::new(),
+                            registry: Some(publications),
+                        }),
+                    )
+                };
+            let result = run(&source, &before, &publications).unwrap();
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(result.project().unwrap()[field], doc[field], "{field}");
+            }
+            if !modern {
+                // No locked candidate: registry selection must identify exactly
+                // the JS-only version and produce the same native snapshot.
+                let mut leaf = leaf.clone();
+                leaf["dist"] = json!({"integrity":doc["packages"][&leaf_key]["resolution"]["integrity"],
+                "tarball":format!("{registry}/leaf/-/leaf-{release}.tgz")});
+                publications
+                    .insert(
+                        &RegistryRequest::Version {
+                            name: "leaf".into(),
+                            selector: release.into(),
+                        },
+                        leaf,
+                        registry,
+                        false,
+                    )
+                    .unwrap();
+                for field in ["packages", "snapshots"] {
+                    before_doc[field].as_object_mut().unwrap().remove(&leaf_key);
+                }
+                let source = Lockfile::parse(&before_doc.to_string()).unwrap();
+                let result = run(&source, &before, &publications).unwrap();
+                for field in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        result.project().unwrap()[field],
+                        doc[field],
+                        "{field} publication"
+                    );
+                }
+            }
+        },
+    );
 }

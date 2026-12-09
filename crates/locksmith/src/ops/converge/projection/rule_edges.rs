@@ -554,6 +554,17 @@ fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCo
     }
 }
 
+/// Competing effective replacements require the authored declaration even
+/// when both installs happen to select exactly the same pin.
+pub(super) fn competing_override(
+    rules: &manifest::Overrides<'_>,
+    name: &str,
+    parent: &str,
+    version: &str,
+) -> bool {
+    override_coverage(rules.relevant(name, parent, version)) == OverrideCoverage::Competing
+}
+
 #[cfg(test)]
 mod coverage_contracts {
     use super::*;

@@ -659,9 +659,21 @@ fn equal_conditional_override_pins_are_independent_of_unrelated_registry_evidenc
         Some(json!({"host>extra":"1.0.0","host>extra@^2":"2.1.0"})),
         false,
     );
-    EdgeOutcome::Request(host_manifest()).check(
-        "competing rules",
-        converge_edge(&before, &competing, Some(&partial)),
+    for registry in [None, Some(&partial)] {
+        EdgeOutcome::Request(host_manifest()).check(
+            "competing rules",
+            converge_edge(&before, &competing, registry),
+            &competing.1,
+        );
+    }
+    EdgeOutcome::Installed.check(
+        "competing rules with verified declaration",
+        converge_edge(&before, &competing, Some(&matching)),
+        &competing.1,
+    );
+    EdgeOutcome::Reject.check(
+        "competing rules with contradictory declaration",
+        converge_edge(&before, &competing, Some(&contradictory)),
         &competing.1,
     );
 }

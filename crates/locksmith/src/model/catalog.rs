@@ -88,11 +88,9 @@ pub(crate) fn accepts_pin_from(
             .map(|s| pin::pinned_specifier(s, reference, configuration));
         return pin_matches(source, name, spec, version, reference);
     }
-    pin::range_accepts(
-        name,
-        pin::pinned_specifier(specifier, reference, configuration),
-        reference,
-    )
+    let specifier = pin::pinned_specifier(specifier, reference, configuration);
+    pin::range_accepts(name, specifier, reference)
+        || pin::exact_legacy_release_matches(name, specifier, reference, configuration)
 }
 
 pub(crate) fn is_tarball_url(spec: &str) -> bool {

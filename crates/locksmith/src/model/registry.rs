@@ -61,7 +61,9 @@ impl RegistryRequest {
     pub(crate) fn version(name: &str, specifier: &str) -> Option<Self> {
         let (name, selector) = pin::alias(specifier).unwrap_or((name, specifier));
         (valid_name(name)
-            && (selector.parse::<node_semver::Range>().is_ok() || pin::is_dist_tag(selector)))
+            && (selector.parse::<node_semver::Range>().is_ok()
+                || js_semver::Version::parse(selector).is_ok()
+                || pin::is_dist_tag(selector)))
         .then(|| Self::Version {
             name: name.into(),
             selector: selector.into(),
@@ -70,13 +72,16 @@ impl RegistryRequest {
 
     pub(crate) fn manifest(key: &str) -> Option<Self> {
         let (name, version) = pin::package_key(key).rsplit_once('@')?;
-        (valid_name(name) && version.parse::<node_semver::Version>().is_ok()).then(|| {
-            Self::Manifest {
-                name: name.into(),
-                version: version.into(),
-            }
+        (valid_name(name) && valid_release(version)).then(|| Self::Manifest {
+            name: name.into(),
+            version: version.into(),
         })
     }
+}
+
+// Registry evidence identifies a release independently of the final runner.
+fn valid_release(version: &str) -> bool {
+    version.parse::<node_semver::Version>().is_ok() || js_semver::Version::parse(version).is_ok()
 }
 
 fn valid_name(name: &str) -> bool {
@@ -250,10 +255,7 @@ impl RegistryMetadata {
         let version = manifest["version"]
             .as_str()
             .ok_or_else(|| invalid("missing version"))?;
-        if !valid_name(name)
-            || manifest["name"] != name
-            || version.parse::<node_semver::Version>().is_err()
-        {
+        if !valid_name(name) || manifest["name"] != name || !valid_release(version) {
             return Err(invalid("inconsistent package identity"));
         }
         let selector = request.selector();
@@ -261,7 +263,10 @@ impl RegistryMetadata {
             RegistryRequest::Manifest { .. } => version == selector,
             RegistryRequest::Version { .. } => match selector.parse::<node_semver::Range>() {
                 Ok(_) => selector == "*" || pin::matches_version(selector, Some(version)),
-                Err(_) => pin::is_dist_tag(selector),
+                Err(_) if js_semver::Version::parse(selector).is_ok() => version == selector,
+                Err(_) => {
+                    pin::is_dist_tag(selector) && version.parse::<node_semver::Version>().is_ok()
+                }
             },
         };
         if !valid {
@@ -349,4 +354,40 @@ pub(super) fn valid_digest(token: &str) -> bool {
     STANDARD
         .decode(digest.split('?').next().unwrap_or(digest))
         .is_ok_and(|bytes| bytes.len() == size)
+}
+
+#[cfg(test)]
+mod legacy_release_contract {
+    use super::*;
+
+    #[test]
+    fn npm_exact_release_evidence_requires_the_requested_identity() {
+        let huge = "1.0.900719925474100";
+        let release = format!("leaf@{huge}");
+        let request = RegistryRequest::version("leaf", huge).unwrap();
+        let exact = RegistryRequest::manifest(&release).unwrap();
+        let manifest = |version: &str| {
+            json!({"name":"leaf","version":version,"dist":{
+            "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "tarball":format!("https://example.org/leaf/-/leaf-{version}.tgz")}})
+        };
+        for request in [request, exact] {
+            let mut data = RegistryMetadata::default();
+            assert!(
+                data.insert(&request, manifest("1.2.0"), "https://example.org/", false)
+                    .is_err()
+            );
+            data.insert(&request, manifest(huge), "https://example.org/", false)
+                .unwrap();
+            assert!(data.releases.contains_key(&release));
+        }
+        let tag = RegistryRequest::version("leaf", "stable").unwrap();
+        let mut data = RegistryMetadata::default();
+        assert!(
+            data.insert(&tag, manifest(huge), "https://example.org/", false)
+                .is_err()
+        );
+        data.insert(&tag, manifest("1.2.0"), "https://example.org/", false)
+            .unwrap();
+    }
 }

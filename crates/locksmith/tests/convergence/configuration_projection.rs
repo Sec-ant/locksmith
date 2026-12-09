@@ -519,30 +519,50 @@ fn the_runner_controls_override_ranges_on_the_parent_and_the_declared_child() {
 }
 
 #[test]
-fn unchanged_installed_pins_under_overlapping_overrides_can_converge_offline() {
-    use locksmith::{ConvergeOptions, WorkspaceConfig};
+fn unchanged_installed_pins_under_competing_overrides_require_the_authored_declaration() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
     let base = lock(
         json!({".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}}}),
         json!({"parent@1.0.0":{"dependencies":{"child":"1.2.0"}},"child@1.2.0":{}}),
     );
+    let mut before_doc = base.project().unwrap().clone();
+    before_doc["packages"]["parent@1.0.0"]["resolution"]["integrity"] = integrity.into();
+    let base = parse(before_doc);
     let overrides = json!({"parent>child":"1.2.0","parent>child@^2":"1.5.0"});
     let before = WorkspaceConfig::default();
     let after = WorkspaceConfig::from_pnpm(&json!({"overrides":overrides})).unwrap();
     let mut installed = base.project().unwrap().clone();
     installed["overrides"] = overrides;
     let installed = parse(installed);
-    let result = converge(
-        &base,
-        &installed,
-        &[],
-        ConvergeOptions {
-            baseline_configuration: Some(&before),
-            configuration: Some(&after),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let request = RegistryRequest::Manifest {
+        name: "parent".into(),
+        version: "1.0.0".into(),
+    };
+    let run = |registry: Option<&RegistryMetadata>| {
+        converge(
+            &base,
+            &installed,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                registry,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(run(None),
+        Err(LockfileError::ResolutionRequired {request: Some(actual), ..})
+        if *actual == request));
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&request, json!({
+        "name":"parent","version":"1.0.0","dependencies":{"child":"^1"},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/parent/-/parent-1.0.0.tgz"}
+    }), "https://example.org/", false).unwrap();
+    let result = run(Some(&registry)).unwrap();
     assert_eq!(result.project(), installed.project());
+    result.validate(Default::default()).unwrap();
 }
 
 #[test]

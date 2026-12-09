@@ -1376,7 +1376,15 @@ mod tests {
         }
         let mut witness = source.clone();
         witness["snapshots"][format!("switch@{consumer}")]["dependencies"]["q"] = local.into();
-        let previous = [previous.clone(), previous];
+        let mut installed = previous.clone();
+        for i in 0..levels {
+            let name = format!("p{i}");
+            installed.insert(name.clone(), "2.0.0".into());
+            witness["packages"][format!("{name}@2.0.0")] = json!({});
+            witness["snapshots"][format!("{name}@2.0.0")] = json!({});
+            witness["snapshots"][format!("left-{i}@1.0.0")]["dependencies"][&name] = "2.0.0".into();
+        }
+        let previous = [previous, installed];
         let empty = Bindings::new();
         let config = crate::WorkspaceConfig::default();
         let projection = Projection {
@@ -1385,11 +1393,12 @@ mod tests {
             side: 0,
             config: &config,
             previous: &previous,
-            final_scope: &previous[0],
+            final_scope: &previous[1],
             original: &empty,
             observed: &empty,
             desired: &empty,
         };
+        assert_eq!(projection.provenance_pins().len(), levels);
         let root = "join-0@1.0.0";
         let mut peers = peer::Merger::new([Some(&source), Some(&witness), None]);
         let mut supplied = Vec::new();
@@ -1397,7 +1406,7 @@ mod tests {
             .collect(&mut peers, root, root, &mut supplied)
             .unwrap();
         assert!(
-            nodes.len() <= 4 * levels + 5,
+            nodes.len() <= 5 * levels + 5,
             "visited {} states",
             nodes.len()
         );

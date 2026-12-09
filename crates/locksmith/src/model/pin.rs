@@ -170,6 +170,25 @@ pub(crate) fn retains_declared_release(
     same
 }
 
+/// npm accepts exact release versions beyond the native parser's component
+/// range. Keep this fallback strictly identity-based, and only for JS runners.
+pub(crate) fn exact_legacy_release_matches(
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
+    if !configuration
+        .is_some_and(|config| config.pnpm_version.as_ref().is_some_and(|v| v.major() < 12))
+    {
+        return false;
+    }
+    let (target, release) = alias(specifier).unwrap_or((name, specifier));
+    release.parse::<node_semver::Range>().is_err()
+        && js_semver::Version::parse(release).is_ok()
+        && version_from_pin(name, target, package_key(reference)) == Some(release)
+}
+
 pub(crate) fn range_accepts(name: &str, specifier: &str, reference: &str) -> bool {
     let (target, range) = alias(specifier).unwrap_or((name, specifier));
     matches_version(

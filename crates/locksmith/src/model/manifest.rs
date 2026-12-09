@@ -162,6 +162,38 @@ pub(crate) fn declarations<'a>(
     Ok(result)
 }
 
+/// Runner policy for published optional release and promoted peer declarations.
+/// These boundaries also change the evidence that can be transferred between
+/// lockfiles, even when the override selection itself is identical.
+pub(crate) fn records_fallback_peers(config: &WorkspaceConfig) -> bool {
+    use node_semver::Version;
+    config
+        .pnpm_version
+        .as_ref()
+        .is_none_or(|v| match v.major() {
+            11 => v >= &Version::from((11, 28, 7)),
+            12 => v >= &Version::from((12, 15, 0)),
+            major => major > 12,
+        })
+}
+
+pub(crate) fn promotes_over_optional(config: &WorkspaceConfig) -> bool {
+    config
+        .pnpm_version
+        .as_ref()
+        .is_some_and(|v| v.major() == 12 && v < &node_semver::Version::from((12, 17, 0)))
+}
+
+pub(crate) fn unresolvable_optional_specifier(specifier: &str, config: &WorkspaceConfig) -> bool {
+    let release = crate::model::pin::alias(specifier).map_or(specifier, |(_, v)| v);
+    config
+        .pnpm_version
+        .as_ref()
+        .is_some_and(|v| v.major() == 12)
+        && release.parse::<node_semver::Range>().is_err()
+        && js_semver::Version::parse(release).is_ok()
+}
+
 pub(crate) fn valid_peer_range(specifier: &str) -> bool {
     specifier.contains("workspace:")
         || specifier.contains("catalog:")
@@ -594,6 +626,18 @@ impl<'a> Overrides<'a> {
         rules == other.relevant(name, parent, version)
             && (rules.len() <= 1
                 || self.config.override_tie_break == other.config.override_tie_break)
+            && rules.iter().all(|rule| {
+                rule.value.as_str().is_none_or(|value| {
+                    unresolvable_optional_specifier(value, self.config)
+                        == unresolvable_optional_specifier(value, other.config)
+                        && (value == "-"
+                            || valid_peer_range(value)
+                            || (promotes_over_optional(self.config)
+                                == promotes_over_optional(other.config)
+                                && records_fallback_peers(self.config)
+                                    == records_fallback_peers(other.config)))
+                })
+            })
     }
 
     /// Test whether an entire parent snapshot has the same rule context.
@@ -618,6 +662,8 @@ impl<'a> Overrides<'a> {
     ) -> Vec<&'a str> {
         if override_selector::npm_range_grammar(self.config)
             == override_selector::npm_range_grammar(previous.config)
+            && promotes_over_optional(self.config) == promotes_over_optional(previous.config)
+            && records_fallback_peers(self.config) == records_fallback_peers(previous.config)
         {
             return Vec::new();
         }
@@ -1086,6 +1132,35 @@ mod override_contracts {
                 same,
                 "{document}"
             );
+        }
+    }
+
+    #[test]
+    fn role_policy_is_part_of_the_applicable_rule_context() {
+        let huge = "1.0.900719925474100";
+        for (value, runners, equivalent) in [
+            (huge, ["11.28.12", "12.21.0"], false),
+            ("1.2.0", ["11.28.12", "12.21.0"], true),
+            ("npm:replacement@0.5.0", ["12.15.0", "12.18.0"], false),
+            ("npm:replacement@0.5.0", ["11.28.6", "11.28.12"], false),
+            ("npm:replacement@0.5.0", ["12.18.0", "12.21.0"], true),
+            ("-", ["12.15.0", "12.18.0"], true),
+        ] {
+            let doc = json!({"overrides":{"consumer>leaf":value}});
+            let configs = runners
+                .map(|v| WorkspaceConfig::from_pnpm_version(&doc, &v.parse().unwrap()).unwrap());
+            let [a, b] = configs.each_ref().map(|c| Overrides::new(&doc, c));
+            for (before, after) in [(&a, &b), (&b, &a)] {
+                assert_eq!(
+                    after.same_parent_rules(before, "consumer", "1.0.0"),
+                    equivalent
+                );
+                assert_eq!(
+                    after.unrecorded_runner_overrides(before, "consumer", "1.0.0", &json!({})),
+                    if equivalent { Vec::new() } else { vec!["leaf"] }
+                );
+                assert!(after.same_parent_rules(before, "unrelated", "1.0.0"));
+            }
         }
     }
 

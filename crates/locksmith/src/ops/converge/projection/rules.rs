@@ -410,6 +410,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
     [before, after]: [&WorkspaceConfig; 2],
     policy: &crate::model::config::ResolutionCompatibility<'_>,
     changed: &BTreeSet<&str>,
+    registry: Option<&crate::RegistryMetadata>,
 ) -> Result<(), LockfileError> {
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
@@ -477,17 +478,41 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 version,
                 changed.contains(name),
             );
-            let Some(spec) = ext.or(overridden.then_some("*")) else {
+            let pin = super::dependency(body, name);
+            let previous_edge = old.and_then(|r| super::dependency(r, name));
+            let competing = changed.contains(name)
+                && !current.same_applicable_rules(&previous, name, parent, version)
+                && super::rule_edges::competing_override(&current, name, parent, version)
+                && previous_edge.is_some();
+            let publication = if competing {
+                let group = pin.or(previous_edge).expect("retained dependency").0;
+                resolve::published::declaration(
+                    registry,
+                    after,
+                    new_pkg,
+                    pkg,
+                    group,
+                    name,
+                    "original dependency declaration is needed to verify the installed competing override",
+                )?
+            } else {
+                None
+            };
+            let published_required = publication.is_some()
+                && pin
+                    .or(previous_edge)
+                    .is_some_and(|(group, _)| group == "dependencies");
+            let Some(spec) = publication.as_deref().or(ext).or(overridden.then_some("*")) else {
                 continue;
             };
             let parent = serde_json::json!({"name":parent,"version":version});
             let spec = current.apply(&parent, ".", name, spec)?;
-            let pin = super::dependency(body, name);
-            let previous_edge = old.and_then(|r| super::dependency(r, name));
             let valid = match (spec.as_deref(), pin) {
                 (None, p) => p.is_none(),
-                (Some(_), None) => required.is_none() || expected[1][1].contains_key(name),
-                (Some(s), Some((_, p))) if overridden || previous_edge.is_none() => {
+                (Some(_), None) => {
+                    !published_required && (required.is_none() || expected[1][1].contains_key(name))
+                }
+                (Some(s), Some((_, p))) if competing || overridden || previous_edge.is_none() => {
                     s.parse::<node_semver::Range>().is_err() && pin::alias(s).is_none()
                         || catalog::accepts_pin(name, s, p, donor, Some(after))
                 }
@@ -508,6 +533,49 @@ pub(in crate::ops::converge) fn check_installed_rules(
 mod override_transition_contracts {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn installed_fallback_requires_the_same_competing_rule_evidence() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+        let rules = json!({"host>leaf":"1.0.0","host>leaf@^2":"2.0.0"});
+        let mut donor = base.clone();
+        donor["overrides"] = rules.clone();
+        let before = WorkspaceConfig::default();
+        let after = WorkspaceConfig::from_pnpm(&json!({"overrides":rules})).unwrap();
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let check = |installed: &Value, registry: Option<&RegistryMetadata>| {
+            check_installed_rules(
+                [&base, installed],
+                [&before, &after],
+                &policy,
+                &changed,
+                registry,
+            )
+        };
+        assert!(
+            matches!(check(&donor,None),Err(LockfileError::ResolutionRequired{request:Some(request),..})
+            if matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="host"))
+        );
+        for (selector, valid) in [("^1", true), ("^2", false)] {
+            let mut registry = RegistryMetadata::default();
+            registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+                json!({"name":"host","version":"1.0.0","dependencies":{"leaf":selector},
+                    "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+            assert_eq!(check(&donor, Some(&registry)).is_ok(), valid);
+            if valid {
+                let mut missing = donor.clone();
+                missing["snapshots"]["host@1.0.0"] = json!({});
+                assert!(
+                    matches!(check(&missing,Some(&registry)),Err(LockfileError::ResolutionRequired{path,..})
+                    if path==["snapshots","host@1.0.0","leaf"])
+                );
+            }
+        }
+    }
 
     #[test]
     fn fixed_rule_check_requires_a_changed_applicable_unconditional_replacement() {
