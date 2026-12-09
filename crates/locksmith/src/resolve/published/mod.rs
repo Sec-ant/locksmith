@@ -113,7 +113,9 @@ fn published_declarations(
                 spec = Cow::Borrowed(value);
             }
             if group == "peerDependencies" && (!promoted || restore_peer) {
-                if !exclude_self || own_name != Some(name) {
+                if (!exclude_self || own_name != Some(name))
+                    && !effective_optional.contains(name.as_str())
+                {
                     let optional = raw["peerDependenciesMeta"][name]["optional"] == true;
                     declarations
                         .peers
@@ -128,6 +130,9 @@ fn published_declarations(
                 }
                 // Bundling removes the snapshot edge, but the declaration still applies.
                 effective_optional.insert(name.as_str());
+                if super::unresolvable_optional_release(group, &spec, config) {
+                    continue;
+                }
             }
             if (group == "dependencies" && raw["optionalDependencies"].get(name).is_some())
                 || bundles(raw, name)
@@ -282,15 +287,15 @@ pub(crate) fn declaration(
     dependency_declaration(&raw, group, name, &path)
 }
 
-/// An omitted optional dependency can become a snapshot edge only when the
-/// release does not bundle it. A bundled declaration belongs to the tarball.
-pub(super) fn original_optional_edge(
+/// An omitted optional declaration may affect peer metadata even when it is
+/// bundled and therefore never materializes as a snapshot edge.
+pub(super) fn original_optional_declaration(
     sources: &super::GraphSources<'_>,
     package: &Value,
     key: &str,
     name: &str,
     reason: &str,
-) -> Result<Option<String>, LockfileError> {
+) -> Result<Option<(String, bool)>, LockfileError> {
     let key = pin::package_key(key);
     let path = ["snapshots", key, name];
     let raw = published_manifest(
@@ -301,10 +306,36 @@ pub(super) fn original_optional_edge(
         &path,
         reason,
     )?;
-    if bundles(&raw, name) {
-        return Ok(None);
-    }
-    dependency_declaration(&raw, "optionalDependencies", name, &path)
+    Ok(
+        dependency_declaration(&raw, "optionalDependencies", name, &path)?
+            .map(|specifier| (specifier, bundles(&raw, name))),
+    )
+}
+
+/// A removed ordinary optional declaration may expose a peer that the old
+/// package metadata suppressed. Reconstruct the final external requirement
+/// from the same publication and rules used for newly introduced releases.
+pub(super) fn exposed_peer(
+    sources: &super::GraphSources<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+) -> Result<Option<(String, bool)>, LockfileError> {
+    let key = pin::package_key(key);
+    let raw = published_manifest(
+        sources.registry,
+        sources.configuration,
+        package,
+        key,
+        &["packages", key, "peerDependencies", name],
+        "original peer declaration is required after removing an ordinary optional dependency",
+    )?;
+    let declarations =
+        published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
+    Ok(declarations
+        .external_peers()
+        .find(|(peer, _)| peer.as_str() == name)
+        .map(|(_, peer)| peer.clone()))
 }
 
 fn published_manifest<'a>(
@@ -345,7 +376,13 @@ fn dependency_declaration(
     name: &str,
     path: &[&str],
 ) -> Result<Option<String>, LockfileError> {
-    raw[group]
+    let Some(entries) = raw.get(group) else {
+        return Ok(None);
+    };
+    let entries = entries
+        .as_object()
+        .ok_or_else(|| missing(path, "invalid published dependency declaration"))?;
+    entries
         .get(name)
         .map(|v| {
             v.as_str()
@@ -801,4 +838,35 @@ fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDecla
         }
     }
     package
+}
+
+#[cfg(test)]
+mod declaration_contracts {
+    use super::*;
+
+    #[test]
+    fn published_dependency_group_distinguishes_absence_from_invalidity() {
+        let lookup = |raw: Value| {
+            dependency_declaration(&raw, "optionalDependencies", "leaf", &["consumer", "leaf"])
+        };
+        for raw in [
+            json!({}),
+            json!({"optionalDependencies": {"other":"1.0.0"}}),
+        ] {
+            assert_eq!(lookup(raw).unwrap(), None);
+        }
+        assert_eq!(
+            lookup(json!({"optionalDependencies":{"leaf":"1.2.0"}})).unwrap(),
+            Some("1.2.0".into())
+        );
+        for group in [
+            json!(null),
+            json!(["leaf"]),
+            json!(false),
+            json!("leaf"),
+            json!({"leaf":false}),
+        ] {
+            assert!(lookup(json!({"optionalDependencies":group})).is_err());
+        }
+    }
 }

@@ -781,3 +781,158 @@ fn competing_override_order_matches_local_pnpm_install() {
             .unwrap_or_else(|err| panic!("{ranges:?}: {err:?}"));
     }
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn restored_optional_dependency_transitions_between_ordinary_and_peer_roles() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
+    };
+    use std::collections::BTreeMap;
+    for (selector, bundled, materialized) in [
+        ("1.2.0", false, true),
+        ("1.2.0", true, false),
+        ("1.0.900719925474100", false, false),
+    ] {
+        for bound in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut consumer = json!({"name":"consumer","version":"1.0.0",
+        "optionalDependencies":{"leaf":selector},
+        "peerDependencies":{"leaf":"^0.5"},
+        "peerDependenciesMeta":{"leaf":{"optional":true}}});
+            if bundled {
+                consumer["bundledDependencies"] = json!(["leaf"]);
+            }
+            let holder = json!({"name":"holder","version":"1.0.0","dependencies":{"leaf":"1.2.0"}});
+            let leaf = json!({"name":"leaf","version":"1.2.0"});
+            let peer = json!({"name":"leaf","version":"0.5.0"});
+            with_registry(
+                vec![consumer.clone(), holder, peer, leaf],
+                root.path(),
+                |registry| {
+                    let dir = root.path().join("project");
+                    fs::create_dir(&dir).unwrap();
+                    let settings = json!({"packages":[],"overrides":{"consumer>leaf@> =1.0.0":"-"},"minimumReleaseAge":0});
+                    let mut manifest = json!({"name":"fixture","private":true,"dependencies":{"consumer":"1.0.0","holder":"1.0.0"},"pnpm":settings});
+                    if bound {
+                        manifest["dependencies"]["leaf"] = "0.5.0".into();
+                    }
+                    fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                    fs::write(
+                        dir.join("pnpm-workspace.yaml"),
+                        serde_saphyr::to_string(&settings).unwrap(),
+                    )
+                    .unwrap();
+                    let native = native_install(&dir, &root.path().join("store"), registry, false);
+                    let doc = native.project().unwrap();
+                    let modern = super::pnpm_version().major() >= 12;
+                    let bound_key = "consumer@1.0.0(leaf@0.5.0)";
+                    let legacy_ref = if bound { "1.0.0(leaf@0.5.0)" } else { "1.0.0" };
+                    let legacy_key = format!("consumer@{legacy_ref}");
+                    let current_key = if modern {
+                        "consumer@1.0.0"
+                    } else {
+                        legacy_key.as_str()
+                    };
+                    assert_eq!(
+                        doc["packages"]["consumer@1.0.0"]["peerDependencies"]["leaf"].as_str(),
+                        (!modern).then_some("^0.5")
+                    );
+                    assert_eq!(
+                        doc["snapshots"][current_key]["optionalDependencies"]["leaf"].as_str(),
+                        if modern {
+                            materialized.then_some("1.2.0")
+                        } else {
+                            bound.then_some("0.5.0")
+                        }
+                    );
+                    assert_eq!(doc["snapshots"].get(bound_key).is_some(), bound && !modern);
+                    let mut other = doc.clone();
+                    let package = other["packages"]["consumer@1.0.0"].as_object_mut().unwrap();
+                    if modern {
+                        package.insert("peerDependencies".into(), json!({"leaf":"^0.5"}));
+                        package.insert(
+                            "peerDependenciesMeta".into(),
+                            json!({"leaf":{"optional":true}}),
+                        );
+                        other["importers"]["."]["dependencies"]["consumer"]["version"] =
+                            legacy_ref.into();
+                        other["snapshots"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("consumer@1.0.0");
+                        other["snapshots"][&legacy_key] = if bound {
+                            json!({"optionalDependencies":{"leaf":"0.5.0"}})
+                        } else {
+                            json!({})
+                        };
+                    } else {
+                        package.remove("peerDependencies");
+                        package.remove("peerDependenciesMeta");
+                        other["importers"]["."]["dependencies"]["consumer"]["version"] =
+                            "1.0.0".into();
+                        other["snapshots"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove(&legacy_key);
+                        other["snapshots"]["consumer@1.0.0"] = if materialized {
+                            json!({"optionalDependencies":{"leaf":"1.2.0"}})
+                        } else {
+                            json!({})
+                        };
+                    }
+                    let source = Lockfile::parse(&other.to_string()).unwrap();
+                    let other_runner = if modern { "9.15.9" } else { "12.21.0" };
+                    let before = WorkspaceConfig::from_pnpm_version(
+                        &settings,
+                        &other_runner.parse().unwrap(),
+                    )
+                    .unwrap();
+                    let after = cfg(&settings);
+                    let manifests = BTreeMap::from([(".".into(), manifest)]);
+                    let mut publications = RegistryMetadata::default();
+                    let mut published = consumer.clone();
+                    published["dist"] = json!({"integrity":doc["packages"]["consumer@1.0.0"]["resolution"]["integrity"],"tarball":format!("{registry}/consumer/-/consumer-1.0.0.tgz")});
+                    publications
+                        .insert(
+                            &RegistryRequest::Manifest {
+                                name: "consumer".into(),
+                                version: "1.0.0".into(),
+                            },
+                            published,
+                            registry,
+                            false,
+                        )
+                        .unwrap();
+                    let context = MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [&before; 3],
+                        configuration: &after,
+                        patches: &BTreeMap::new(),
+                        registry: Some(&publications),
+                    };
+                    let output = merge(&source, &source, &source, Some(&context)).unwrap();
+                    for section in ["importers", "packages", "snapshots"] {
+                        assert_eq!(
+                            output.project().unwrap()[section],
+                            doc[section],
+                            "{section}, runner {}, bound={bound}",
+                            super::pnpm_version()
+                        );
+                    }
+                    fs::write(
+                        dir.join("pnpm-lock.yaml"),
+                        output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+                    )
+                    .unwrap();
+                    let frozen = native_install(&dir, &root.path().join("store"), registry, true);
+                    for section in ["importers", "packages", "snapshots"] {
+                        assert_eq!(frozen.project().unwrap()[section], doc[section]);
+                    }
+                },
+            );
+        }
+    }
+}

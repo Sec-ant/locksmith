@@ -55,6 +55,23 @@ struct RepairedSnapshot {
     extended: bool,
 }
 
+// pnpm's native resolver skips an optional registry dependency when its
+// original npm version cannot be parsed by the native range grammar.
+fn unresolvable_optional_release(
+    group: &str,
+    specifier: &str,
+    config: &crate::WorkspaceConfig,
+) -> bool {
+    let release = pin::alias(specifier).map_or(specifier, |(_, v)| v);
+    group == "optionalDependencies"
+        && config
+            .pnpm_version
+            .as_ref()
+            .is_some_and(|v| v.major() == 12)
+        && release.parse::<node_semver::Range>().is_err()
+        && js_semver::Version::parse(release).is_ok()
+}
+
 impl MergeTarget {
     fn other_index(self) -> usize {
         match self {

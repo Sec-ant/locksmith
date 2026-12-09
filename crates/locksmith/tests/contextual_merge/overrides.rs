@@ -713,9 +713,9 @@ fn omitted_optional_edges_follow_parent_applicability_and_removal_transitions() 
         ".".into(),
         json!({"dependencies":{"consumer":"1.2.0","existing-leaf":"npm:leaf@1.2.0","replacement":"npm:leaf@2.0.0"}}),
     )]);
-    let publish = |specifier| {
+    let publish = |optional_dependencies| {
         let mut publications = RegistryMetadata::default();
-        publications.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()},json!({"name":"consumer","version":"1.2.0","optionalDependencies":{"leaf":specifier},"dist":{"integrity":integrity,"tarball":"https://example.org/consumer.tgz"}}),"https://example.org/",false).unwrap();
+        publications.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.2.0".into()},json!({"name":"consumer","version":"1.2.0","optionalDependencies":optional_dependencies,"dist":{"integrity":integrity,"tarball":"https://example.org/consumer.tgz"}}),"https://example.org/",false).unwrap();
         publications
     };
     // The first case restores an unresolved optional when the parent selector
@@ -772,11 +772,19 @@ fn omitted_optional_edges_follow_parent_applicability_and_removal_transitions() 
         target_doc["snapshots"]["consumer@1.2.0"]["optionalDependencies"] =
             json!({"leaf":expected});
         let target = Lockfile::parse(&target_doc.to_string()).unwrap();
-        let metadata = publish(json!(declaration));
+        let metadata = publish(json!({"leaf":declaration}));
         // Distribution metadata may identify the release without validating
         // its dependency selectors. Refuse malformed evidence explicitly,
         // identifying the edge instead of silently treating it as absent.
-        for invalid in [json!(null), json!(1), json!({"range":"1.2.0"})] {
+        for invalid in [
+            json!({"leaf":null}),
+            json!({"leaf":1}),
+            json!({"leaf":{"range":"1.2.0"}}),
+            json!(null),
+            json!(["leaf"]),
+            json!(false),
+            json!("leaf"),
+        ] {
             let registry = publish(invalid.clone());
             let error = merge(
                 &original,
@@ -877,5 +885,200 @@ fn omitted_optional_edges_follow_parent_applicability_and_removal_transitions() 
             matches!(error, LockfileError::ResolutionRequired{request:Some(req),..} if matches!(req.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer")),
             "{selector}"
         );
+    }
+}
+
+#[test]
+fn runner_transition_restores_optional_and_peer_roles_from_publication() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let rules = json!({"consumer>leaf@> =1.0.0":"-"});
+    for (selector, bundled, materialized, optional_peer) in [
+        ("1.2.0", false, true, true),
+        ("1.2.0", true, false, true),
+        ("1.0.900719925474100", false, false, true),
+        ("1.2.0", false, true, false),
+    ] {
+        let mut publication = json!({"name":"consumer","version":"1.0.0",
+        "optionalDependencies":{"leaf":selector},
+        "peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+        if bundled {
+            publication["bundledDependencies"] = json!(["leaf"]);
+        }
+        if !optional_peer {
+            publication
+                .as_object_mut()
+                .unwrap()
+                .remove("peerDependenciesMeta");
+        }
+        let mut manifest_registry = RegistryMetadata::default();
+        manifest_registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "consumer".into(),
+                    version: "1.0.0".into(),
+                },
+                publication.clone(),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let mut registry = manifest_registry.clone();
+        registry
+            .insert(
+                &RegistryRequest::Version {
+                    name: "consumer".into(),
+                    selector: "1.0.0".into(),
+                },
+                publication.clone(),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let config = |runner: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let native = config("12.21.0");
+        for bound in [false, true] {
+            if !bound && !optional_peer {
+                continue;
+            }
+            let mut manifest = json!({"dependencies":{"consumer":"1.0.0","holder":"1.0.0"}});
+            let mut doc = json!({
+                "lockfileVersion":"9.0",
+                "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                "overrides":rules,
+                "importers":{".":{"dependencies":{
+                    "consumer":{"specifier":"1.0.0","version":"1.0.0"},
+                    "holder":{"specifier":"1.0.0","version":"1.0.0"}
+                }}},
+                "packages":{"consumer@1.0.0":{"resolution":{"integrity":integrity}},
+                    "holder@1.0.0":{"resolution":{"integrity":integrity}},
+                    "leaf@1.2.0":{"resolution":{"integrity":integrity}}},
+                "snapshots":{"consumer@1.0.0":{"optionalDependencies":{"leaf":"1.2.0"}},
+                    "holder@1.0.0":{"dependencies":{"leaf":"1.2.0"}},"leaf@1.2.0":{}}
+            });
+            if !materialized {
+                doc["snapshots"]["consumer@1.0.0"] = json!({});
+            }
+            if bundled {
+                doc["packages"]["consumer@1.0.0"]["bundledDependencies"] = json!(["leaf"]);
+            }
+            if bound {
+                manifest["dependencies"]["leaf"] = "0.5.0".into();
+                doc["importers"]["."]["dependencies"]["leaf"] =
+                    json!({"specifier":"0.5.0","version":"0.5.0"});
+                doc["packages"]["leaf@0.5.0"] = json!({"resolution":{"integrity":integrity}});
+                doc["snapshots"]["leaf@0.5.0"] = json!({});
+            }
+            let manifests = BTreeMap::from([(".".into(), manifest)]);
+            let modern = Lockfile::parse(&doc.to_string()).unwrap();
+            let mut legacy_doc = doc.clone();
+            legacy_doc["packages"]["consumer@1.0.0"]["peerDependencies"] = json!({"leaf":"^0.5"});
+            if optional_peer {
+                legacy_doc["packages"]["consumer@1.0.0"]["peerDependenciesMeta"] =
+                    json!({"leaf":{"optional":true}});
+            }
+            legacy_doc["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            let legacy_ref = if bound { "1.0.0(leaf@0.5.0)" } else { "1.0.0" };
+            legacy_doc["importers"]["."]["dependencies"]["consumer"]["version"] = legacy_ref.into();
+            legacy_doc["snapshots"][format!("consumer@{legacy_ref}")] = if bound {
+                let group = if optional_peer {
+                    "optionalDependencies"
+                } else {
+                    "dependencies"
+                };
+                json!({(group):{"leaf":"0.5.0"}})
+            } else {
+                json!({})
+            };
+            let legacy = Lockfile::parse(&legacy_doc.to_string()).unwrap();
+            let mut fresh = doc;
+            fresh["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+            fresh["packages"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            fresh["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer@1.0.0");
+            let fresh = Lockfile::parse(&fresh.to_string()).unwrap();
+            for runner in ["9.15.9", "10.34.9", "11.28.12"] {
+                let old = config(runner);
+                for (source, target, from, to) in [
+                    (&legacy, &modern, &old, &native),
+                    (&modern, &legacy, &native, &old),
+                ] {
+                    let run = |third, third_cfg, metadata| {
+                        merge(
+                            source,
+                            source,
+                            third,
+                            Some(&MergeContext {
+                                target: MergeTarget::Ours,
+                                manifests: &manifests,
+                                configurations: [from, from, third_cfg],
+                                configuration: to,
+                                patches: &BTreeMap::new(),
+                                registry: metadata,
+                            }),
+                        )
+                    };
+                    assert!(
+                        matches!(run(source,from,None),Err(LockfileError::ResolutionRequired {request:Some(request),..})
+                    if matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer"))
+                    );
+                    for output in [
+                        run(source, from, Some(&manifest_registry)).unwrap(),
+                        run(target, to, None).unwrap(),
+                    ] {
+                        for field in ["importers", "packages", "snapshots"] {
+                            assert_eq!(
+                                output.project().unwrap()[field],
+                                target.project().unwrap()[field],
+                                "{runner}, bound={bound}, {field}"
+                            );
+                        }
+                    }
+                }
+                // The same release introduced from registry evidence follows the
+                // same declaration precedence as a reconstructed locked release.
+                for (target, cfg) in [(&modern, &native), (&legacy, &old)] {
+                    let expanded = merge(
+                        &fresh,
+                        &fresh,
+                        &fresh,
+                        Some(&MergeContext {
+                            target: MergeTarget::Ours,
+                            manifests: &manifests,
+                            configurations: [cfg; 3],
+                            configuration: cfg,
+                            patches: &BTreeMap::new(),
+                            registry: Some(&registry),
+                        }),
+                    )
+                    .unwrap();
+                    for field in ["importers", "packages", "snapshots"] {
+                        assert_eq!(
+                            expanded.project().unwrap()[field],
+                            target.project().unwrap()[field],
+                            "registry expansion {runner}, bound={bound}, {field}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

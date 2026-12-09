@@ -1,6 +1,9 @@
 //! Apply final overrides, extensions and patches to a selected snapshot.
 mod declarations;
-use super::{GraphSources, PeerChanges, PeerRequirements, RepairedSnapshot, peer_names};
+use super::{
+    GraphSources, PeerChanges, PeerRequirements, RepairedSnapshot, peer_names,
+    unresolvable_optional_release,
+};
 use crate::{
     LockfileError, Value, model::catalog, model::error::missing, model::graph, model::pin, peer,
 };
@@ -40,7 +43,7 @@ pub(super) fn repair_snapshot(
     sources: &GraphSources<'_>,
     peers: &mut peer::Merger<'_>,
 ) -> Result<RepairedSnapshot, LockfileError> {
-    let (package, changed_peers) =
+    let (mut package, mut changed_peers) =
         repair_peer_declarations(pin::package_key(key), side, package, body, sources)?;
     let unchanged = |package| RepairedSnapshot {
         body: body.clone(),
@@ -55,6 +58,38 @@ pub(super) fn repair_snapshot(
     let Some((parent_name, parent_version)) = pin::package_key(key).rsplit_once('@') else {
         return Ok(unchanged(package));
     };
+    let mut result = body.clone();
+    let declarations::ExtendedDependencies {
+        changed: extended,
+        required: added_peers,
+        suppressed_peers,
+        removed_peers,
+        exposed_peers,
+    } = extend_dependencies(
+        key,
+        side,
+        &mut result,
+        &mut previous,
+        metadata,
+        sources,
+        peers,
+    )?;
+    for name in suppressed_peers {
+        for group in ["peerDependencies", "peerDependenciesMeta"] {
+            graph::remove_from_section(&mut package, group, &name);
+        }
+        changed_peers.insert(name);
+    }
+    let mut changes = DependencyChanges {
+        changed: extended.clone(),
+        added_peers,
+        changed_peers,
+        removed: removed_peers,
+        ..DependencyChanges::default()
+    };
+    for (name, (range, optional)) in exposed_peers {
+        declarations::expose_peer(&mut package, &mut changes, &name, range, optional);
+    }
     let repair = SnapshotRepair {
         key,
         side,
@@ -65,26 +100,10 @@ pub(super) fn repair_snapshot(
         parent_version,
         parent: json!({"name": parent_name, "version": parent_version}),
     };
-    let mut result = body.clone();
-    let (extended, added_peers) = extend_dependencies(
-        key,
-        side,
-        &mut result,
-        &mut previous,
-        metadata,
-        sources,
-        peers,
-    )?;
-    let mut changes = DependencyChanges {
-        changed: extended.clone(),
-        added_peers,
-        changed_peers,
-        ..DependencyChanges::default()
-    };
     let ignores_optional = sources.final_rules.optional_exclusion()?;
     for group in SNAPSHOT_DEPENDENCIES {
         for (name, value) in graph::section(body, group).into_iter().flatten() {
-            if extended.contains(name) {
+            if extended.contains(name) || changes.removed.contains(name) {
                 continue;
             }
             let reference = value.as_str().expect("checked reference");
@@ -102,6 +121,17 @@ pub(super) fn repair_snapshot(
             )?;
         }
     }
+    declarations::restore_exposed_peers(key, side, &mut package, body, &mut changes, sources)?;
+    let repair = SnapshotRepair {
+        key,
+        side,
+        package: &package,
+        metadata,
+        sources,
+        parent_name,
+        parent_version,
+        parent: json!({"name": parent_name, "version": parent_version}),
+    };
     let retired = declarations::retirement_candidates(
         &package,
         &changes,
@@ -120,23 +150,6 @@ pub(super) fn repair_snapshot(
 }
 
 const SNAPSHOT_DEPENDENCIES: [&str; 2] = ["dependencies", "optionalDependencies"];
-
-// pnpm's native resolver skips an optional registry dependency when its
-// original npm version cannot be parsed by the native range grammar.
-fn unresolvable_optional_release(
-    group: &str,
-    specifier: &str,
-    config: &crate::WorkspaceConfig,
-) -> bool {
-    let release = pin::alias(specifier).map_or(specifier, |(_, v)| v);
-    group == "optionalDependencies"
-        && config
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v.major() == 12)
-        && release.parse::<node_semver::Range>().is_err()
-        && js_semver::Version::parse(release).is_ok()
-}
 
 fn snapshot_materialized(
     side: usize,
