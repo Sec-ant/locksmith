@@ -1,21 +1,30 @@
 name: Mutation tests
 
 on:
-  pull_request:
-    paths:
-      - 'crates/locksmith/src/**'
-      - 'crates/locksmith-cli/src/**'
+  schedule:
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Optional base ref (e.g. origin/main) for PR diff; empty tests all code'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: mutations-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: mutations-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
 
 jobs:
-  changed-code:
+  mutation-shard:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -24,17 +33,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-        with:
-          just-version: "1.59.0"
       - run: cargo install --locked cargo-mutants --version '=27.1.0'
-      - name: Test changed code and report timed-out mutants
+      - name: Test mutations and report timed-out mutants
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          SHARD: ${{ matrix.shard }}
+        shell: bash
         run: |
-          status=0
-          just mutants "$BASE_COMMIT" || status=$?
+          mkdir -p target/test-quality
+          args=(--shard "$SHARD/16" -p es-locksmith -p locksmith-cli --output target/test-quality)
+          if [[ -n "$BASE_REF" ]]; then
+            base=$(git rev-parse --verify --end-of-options "$BASE_REF^{commit}")
+            git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$base"...HEAD -- crates/locksmith/src crates/locksmith-cli/src > target/test-quality/source.diff
+            args+=(--in-diff target/test-quality/source.diff)
+          fi
           report=target/test-quality/mutants.out
+          # Empty diffs and shards are successful audits with zero candidates.
+          if [[ -n "$BASE_REF" && ! -s target/test-quality/source.diff ]]; then
+            candidates=0
+          else
+            candidates=$(cargo mutants "${args[@]}" --list --json | jq -er 'length')
+          fi
+          if [[ "$candidates" == 0 ]]; then
+            mkdir -p "$report"
+            printf '%s\n' '{"caught":0,"missed":0,"timeout":0,"unviable":0,"outcomes":[]}' > "$report/outcomes.json"
+            exit 0
+          fi
+          status=0
+          cargo mutants "${args[@]}" || status=$?
           if [[ $status == 3 && -s "$report/timeout.txt" ]]; then
-            echo "::warning::Timed-out mutants require review. See timeout.txt in the mutation-results artifact."
+            echo "::warning::Timed-out mutants require review. See timeout.txt in the mutation-results shard artifact."
             cat "$report/timeout.txt" >> "$GITHUB_STEP_SUMMARY"
             if jq -e '.missed == 0 and .timeout > 0 and
               all(.outcomes[] | select(.summary == "Timeout"); .phase_results[-1].phase == "Test")' \
@@ -43,11 +71,46 @@ jobs:
             fi
           fi
           exit "$status"
-        env:
-          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: mutation-results
+          name: mutation-results-${{ matrix.shard }}
           path: target/test-quality/mutants.out/
-          if-no-files-found: ignore
+          if-no-files-found: error
+
+  summary:
+    runs-on: ubuntu-latest
+    needs: mutation-shard
+    if: always()
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-results-*
+          path: mutation-results
+      - name: Summarize all shards
+        run: |
+          mapfile -t reports < <(find mutation-results -name outcomes.json -type f | sort)
+          echo "Mutation reports: ${#reports[@]}/16" >> "$GITHUB_STEP_SUMMARY"
+          if (("${#reports[@]}" != 16)); then
+            echo "::error::Missing mutation shard reports"
+            exit 1
+          fi
+          jq -s '{
+            caught: (map(.caught) | add),
+            missed: (map(.missed) | add),
+            timeout: (map(.timeout) | add),
+            unviable: (map(.unviable) | add)
+          }' "${reports[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          for report in "${reports[@]}"; do
+            for name in missed.txt timeout.txt; do
+              detail="$(dirname "$report")/$name"
+              if [[ -s "$detail" ]]; then
+                printf '\n### %s (%s)\n\n' "$(basename "$(dirname "$report")")" "$name" >> "$GITHUB_STEP_SUMMARY"
+                head -n 50 "$detail" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+                echo "Full list in $(basename "$(dirname "$report")") artifact." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          done
+          [[ "$SHARD_RESULT" == success ]]
+        env:
+          SHARD_RESULT: ${{ needs.mutation-shard.result }}

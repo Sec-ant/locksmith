@@ -69,7 +69,10 @@ For a regression, run the same public test against the faulty and fixed implemen
 the failing assertion and the passing result in the PR. Include the neighboring case that must
 keep working. To look for weak assertions when core or CLI logic changes, install
 `cargo install --locked cargo-mutants --version '=27.1.0'` and run `just mutants` on the committed
-diff. Pull requests that change core or CLI code run the same check. Review the uploaded
+diff. The shared Mutation tests workflow runs a full audit on the default branch nightly
+(18:23 UTC) in 16 shards. To audit a pull request before merging, manually dispatch Mutation
+tests on its branch with the base ref (for example, `origin/main`); leave it empty for a full audit.
+Review the uploaded shard reports and aggregate summary,
 `missed.txt` and `timeout.txt` separately. Surviving mutants and build timeouts fail the check.
 Mutants that time out during tests appear in the job summary for inspection. When consolidating tests, keep
 each distinct outcome and the native runs that exercise version-specific behavior.
