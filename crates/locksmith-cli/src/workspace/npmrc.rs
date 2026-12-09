@@ -13,6 +13,7 @@ pub(super) fn legacy_settings(
         ("ignore-pnpmfile", "ignorePnpmfile"),
         ("dedupe-peers", "dedupePeers"),
         ("dedupe-peer-dependents", "dedupePeerDependents"),
+        ("dedupe-injected-deps", "dedupeInjectedDeps"),
         ("exclude-links-from-lockfile", "excludeLinksFromLockfile"),
         (
             "project-scoped-optional-peers",
@@ -34,7 +35,12 @@ pub(super) fn legacy_settings(
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if let Some((_, field)) = FLAGS.iter().find(|(flag, _)| key.trim() == *flag) {
+        if let Some((flag, field)) = FLAGS.iter().find(|(flag, _)| key.trim() == *flag) {
+            let semantics = locksmith::RunnerSemantics::for_version(version);
+            let supported = semantics.legacy_npmrc_flag(flag);
+            if !supported {
+                continue;
+            }
             let flag = ini_value(value)
                 .parse()
                 .map_err(|_| format!("{key} expects true or false"))?;
@@ -49,7 +55,8 @@ pub(super) fn legacy_settings(
                     }
                 }
                 "peers-suffix-max-length"
-                    if version.is_none_or(|v| v >= &node_semver::Version::from((9, 3, 0))) =>
+                    if locksmith::RunnerSemantics::for_version(version)
+                        .npmrc_peer_suffix_limit() =>
                 {
                     config["peersSuffixMaxLength"] = json!(unquoted.parse::<usize>()?)
                 }
@@ -81,4 +88,19 @@ fn ini_value(value: &str) -> &str {
     value
         .split_once(['#', ';'])
         .map_or(value, |(flag, _)| flag.trim_end())
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_npmrc_keeps_dedupe_injected_deps_in_effective_settings() {
+    for runner in ["9.0.0", "9.15.9", "10.0.0", "10.34.9"] {
+        let mut config = json!({});
+        legacy_settings(
+            "dedupe-injected-deps=false",
+            &mut config,
+            Some(&runner.parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(config["dedupeInjectedDeps"], false);
+    }
 }

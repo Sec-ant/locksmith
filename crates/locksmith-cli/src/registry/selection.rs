@@ -1,7 +1,7 @@
 use super::{Packument, Registry};
 use crate::status::Result;
 use jiff::Timestamp;
-use node_semver::{Range, Version};
+use locksmith::{DependencyRange, DependencyVersion};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -121,7 +121,8 @@ impl Registry {
             )
             .into());
         }
-        let range = specifier.parse::<Range>().ok();
+        let runner = self.runner_semantics();
+        let range = DependencyRange::parse(specifier, runner);
         let lowest = direct && mode == "lowest-direct" && range.is_some();
         let pick = |age_filter: bool| -> Result<Option<&'p str>> {
             let eligible =
@@ -139,9 +140,8 @@ impl Registry {
                 && let Some(version) = doc.tags.get(tag)
                 && let Some(manifest) = doc.versions.get(version)
                 && range.as_ref().is_none_or(|r| {
-                    version
-                        .parse::<Version>()
-                        .is_ok_and(|v| specifier == "*" || v.satisfies(r))
+                    DependencyVersion::parse(version, runner)
+                        .is_some_and(|v| specifier == "*" || r.matches(&v))
                 })
                 && (range.is_none() || !deprecated(manifest)?)
                 && eligible(version)?
@@ -152,12 +152,12 @@ impl Registry {
             // The common path only inspects version keys. Decode the deprecated
             // field if the best available release carries a deprecation notice.
             let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
-                let mut result: Option<(Version, &str)> = None;
+                let mut result: Option<(DependencyVersion, &str)> = None;
                 for (version, manifest) in &doc.versions {
-                    let Ok(parsed) = version.parse::<Version>() else {
+                    let Some(parsed) = DependencyVersion::parse(version, runner) else {
                         continue;
                     };
-                    if !(parsed.satisfies(range) || lowest && specifier == "*")
+                    if !(range.matches(&parsed) || lowest && specifier == "*")
                         || result.as_ref().is_some_and(|(old, _)| {
                             if lowest {
                                 parsed >= *old

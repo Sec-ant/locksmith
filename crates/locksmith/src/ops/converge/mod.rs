@@ -490,9 +490,8 @@ fn check_baseline_manifest(
         if field == "pnpm"
             && overrides
                 .configuration()
-                .pnpm_version
-                .as_ref()
-                .is_some_and(|v| v.major() >= 11)
+                .runner_semantics()
+                .bootstrap_environment()
         {
             continue;
         }

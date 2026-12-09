@@ -1,11 +1,20 @@
 use super::{WorkspaceConfig, intersects, pin};
 use std::{borrow::Cow, cell::OnceCell, collections::BTreeSet};
 
-pub(super) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
-    config
-        .pnpm_version
-        .as_ref()
-        .is_some_and(|v| matches!(v.major(), 9..=11))
+pub(crate) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
+    config.runner_semantics().range_grammar() == crate::RangeGrammar::Npm
+}
+
+pub(crate) fn npm_range_valid(range: &str) -> bool {
+    NpmRange::parse(range).is_some()
+}
+
+pub(crate) fn npm_range_membership(range: &str, version: &str) -> Option<bool> {
+    Some(NpmRange::parse(range)?.satisfies(&parse_npm_version(version)?))
+}
+
+pub(crate) fn npm_version_valid(version: &str) -> bool {
+    parse_npm_version(version).is_some()
 }
 
 /// Parsed once for all selectors competing for the same declaration. npm's
@@ -303,13 +312,13 @@ impl IntersectionSet {
     }
 }
 
-struct NpmRange {
+pub(crate) struct NpmRange {
     parsed: ComparatorSets,
     intersections: OnceCell<Vec<IntersectionSet>>,
 }
 
 impl NpmRange {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         // Use one npm-compatible grammar regardless of aggregate input
         // length. Each complete comparator expression is normalized by
         // js-semver; only the individual version has a length limit.
@@ -319,7 +328,7 @@ impl NpmRange {
         })
     }
 
-    fn satisfies(&self, version: &js_semver::Version) -> bool {
+    pub(crate) fn satisfies(&self, version: &js_semver::Version) -> bool {
         self.parsed.iter().any(|set| {
             // Membership's prerelease admission is existential across
             // comparators, unlike the pairwise intersection rule.
@@ -379,7 +388,7 @@ fn parse_extended(text: &str) -> Option<ComparatorSets> {
     Some(sets)
 }
 
-fn parse_npm_version(text: &str) -> Option<js_semver::Version> {
+pub(crate) fn parse_npm_version(text: &str) -> Option<js_semver::Version> {
     if text.contains('\u{0085}') {
         return None;
     }

@@ -462,3 +462,38 @@ fn allowed_exceptions_update_unknown_reasons_and_check_all_scoped_rules() {
         Disposition::Accepted
     );
 }
+
+#[test]
+fn pnpm12_peer_reports_respect_prerelease_comparator_lower_bounds() {
+    let input = lock(&binding("^1", "1.0.0-rc.1", json!({"resolution":{}})));
+    for (policy, expected) in [
+        (PeerVersionMatching::Pnpm9, None),
+        (PeerVersionMatching::Pnpm10, None),
+        (PeerVersionMatching::Pnpm11, None),
+        (
+            PeerVersionMatching::Pnpm12,
+            Some((PeerStatus::OutOfRange, Disposition::Rejected)),
+        ),
+        (
+            PeerVersionMatching::Unspecified,
+            Some((PeerStatus::Unknown, Disposition::Unknown)),
+        ),
+    ] {
+        let rules = PeerRules {
+            version_matching: policy,
+            ..Default::default()
+        };
+        let report = inspect(&input, &rules, None).unwrap();
+        assert_eq!(
+            report
+                .peers
+                .first()
+                .map(|p| (p.requirement.status, p.requirement.disposition)),
+            expected,
+            "{policy:?}"
+        );
+        if let Some(peer) = report.peers.first() {
+            assert!(peer.matching_versions_in_lock.is_empty(), "{policy:?}");
+        }
+    }
+}

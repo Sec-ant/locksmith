@@ -14,7 +14,7 @@ impl LockSettings {
         let settings = settings
             .as_object()
             .ok_or_else(|| LockfileError::InvalidDocument("settings must be a mapping".into()))?;
-        let quoted = version.is_none_or(|v| v.major() >= 12);
+        let quoted = super::RunnerSemantics::for_version(version).accepts_quoted_lock_booleans();
         let boolean = |name: &str, default| match settings.get(name) {
             None => Ok(default),
             Some(Value::Bool(value)) => Ok(*value),
@@ -54,7 +54,10 @@ pub(crate) fn locked_config_resolution<'a>(
 impl WorkspaceConfig {
     pub(crate) fn matches_config_dependencies(&self, environment: Option<&Value>) -> bool {
         // pnpm 9/10 keep configuration packages outside the project lock.
-        if environment.is_none() && self.pnpm_version.as_ref().is_some_and(|v| v.major() < 11) {
+        if environment.is_none()
+            && self.pnpm_version.is_some()
+            && self.runner_semantics().legacy_settings()
+        {
             return true;
         }
         let recorded = environment.and_then(|env| env["importers"]["."].get("configDependencies"));
@@ -120,10 +123,9 @@ impl WorkspaceConfig {
     }
 
     fn supported_lock_settings(&self, mut settings: LockSettings) -> LockSettings {
-        if self
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v < &node_semver::Version::from((12, 19, 0)))
+        if !self
+            .runner_semantics()
+            .records_project_scoped_optional_peers()
         {
             settings.project_scoped_optional_peers = false;
         }
@@ -203,13 +205,13 @@ impl WorkspaceConfig {
     pub(crate) fn check_recorded_settings(&self, doc: &Value) -> Result<(), LockfileError> {
         self.check_recorded_peer_suffix(doc)?;
         let settings = &doc["settings"];
-        let major = self.pnpm_version.as_ref().map(|v| v.major());
+        let semantics = self.runner_semantics();
         let disabled = Value::Bool(false);
         for (key, expected, supported) in [
             (
                 "injectWorkspacePackages",
                 &Value::Bool(self.resolution.inject_workspace_packages),
-                major.is_none_or(|m| m >= 10),
+                semantics.records_injected_workspace_packages(),
             ),
             (
                 "addMissingPeerTypes",
@@ -217,7 +219,7 @@ impl WorkspaceConfig {
                     .parameters
                     .get("addMissingPeerTypes")
                     .unwrap_or(&disabled),
-                major.is_none_or(|m| m >= 12),
+                semantics.records_missing_peer_types(),
             ),
         ] {
             if supported {
@@ -245,9 +247,9 @@ impl WorkspaceConfig {
     pub(crate) fn frozen_settings_mismatch(&self, document: &Value) -> Option<&'static str> {
         let settings = &document["settings"];
         let parameters = &self.resolution.parameters;
-        let version = self.pnpm_version.as_ref();
+        let semantics = self.runner_semantics();
         if parameters.get(INCLUDE_RESOLUTION_SETTINGS) == Some(&Value::Bool(true))
-            && version.is_none_or(|version| version >= &node_semver::Version::from((12, 10, 0)))
+            && semantics.checks_resolution_settings()
         {
             let enabled = Value::Bool(true);
             let disabled = Value::Bool(false);
@@ -278,9 +280,7 @@ impl WorkspaceConfig {
         let configured_integrity = parameters
             .get(INTEGRITY_TARGET)
             .map_or(Some("resource"), Value::as_str);
-        if version.is_none_or(|version| version >= &node_semver::Version::from((12, 15, 0)))
-            && recorded_integrity != configured_integrity
-        {
+        if semantics.checks_integrity_target() && recorded_integrity != configured_integrity {
             return Some("integrityTarget");
         }
         None

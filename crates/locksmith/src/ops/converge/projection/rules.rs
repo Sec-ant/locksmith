@@ -50,11 +50,7 @@ fn catalog_link_destination<'a>(
         .filter(|path| path.starts_with('.'))
     {
         // pnpm 12.18 rebases relative workspace catalog paths to the catalog's root.
-        let from = if config
-            .pnpm_version
-            .as_ref()
-            .is_none_or(|version| version >= &(12, 18, 0).into())
-        {
+        let from = if config.runner_semantics().workspace_root_catalog_links() {
             "."
         } else {
             importer

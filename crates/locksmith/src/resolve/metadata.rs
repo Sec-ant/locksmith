@@ -14,11 +14,10 @@ pub(super) fn check_merge_settings(
     if doc.get("settings").is_some_and(|value| !value.is_object()) {
         return Err(missing(&["settings"], "expected mapping"));
     }
-    match config.pnpm_version.as_ref() {
-        Some(version) if version >= &node_semver::Version::from((12, 15, 0)) => {
-            config.check_recorded_settings(doc)?;
-        }
-        _ => config.check_recorded_peer_suffix(doc)?,
+    if config.runner_semantics().checks_all_merge_settings() {
+        config.check_recorded_settings(doc)?;
+    } else {
+        config.check_recorded_peer_suffix(doc)?;
     }
     if let Some(field) = config.frozen_settings_mismatch(doc) {
         return Err(missing(

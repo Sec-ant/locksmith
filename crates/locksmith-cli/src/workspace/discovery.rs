@@ -190,10 +190,11 @@ impl Members {
     }
 
     pub fn new_with_depth(project: &Project, max_parent_depth: usize, root: &Path) -> Result<Self> {
-        let walker = match project.pnpm_version.as_ref() {
-            Some(v) if v < &node_semver::Version::from((10, 6, 0)) => Walker::FastGlob,
-            Some(v) if v.major() < 12 => Walker::TinyGlobby,
-            _ => Walker::Native,
+        let semantics = locksmith::RunnerSemantics::for_version(project.pnpm_version.as_ref());
+        let walker = match semantics.workspace_glob() {
+            locksmith::WorkspaceGlobPolicy::FastGlob => Walker::FastGlob,
+            locksmith::WorkspaceGlobPolicy::TinyGlobby => Walker::TinyGlobby,
+            locksmith::WorkspaceGlobPolicy::Native => Walker::Native,
         };
         let mut this = Self {
             include: vec![],
@@ -210,11 +211,7 @@ impl Members {
             return Ok(this);
         }
         let patterns: Vec<String> = match project.config.get("packages") {
-            None if project
-                .pnpm_version
-                .as_ref()
-                .is_some_and(|v| v < &node_semver::Version::from((10, 5, 0))) =>
-            {
+            None if semantics.requires_workspace_packages_key() => {
                 vec!["**".into()]
             }
             None => Vec::new(),

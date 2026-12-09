@@ -169,6 +169,7 @@ impl PinSelector<'_, '_> {
         let request = RegistryRequest::version(
             dependency.name,
             pin::pinned_specifier(range, reference, Some(config)),
+            config.runner_semantics(),
         )?;
         (RegistryRequest::manifest(release)?.name() == request.name()
             && pin::retains_declared_release(

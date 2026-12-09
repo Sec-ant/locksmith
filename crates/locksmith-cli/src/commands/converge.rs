@@ -196,7 +196,7 @@ pub(super) fn run(
         &work_hooks,
         allow_network.then_some(crate::registry::ProjectRc::Working),
         &working.config,
-        working.pnpm_version.as_ref().map(|v| v.major()),
+        working.pnpm_version.as_ref(),
         ui,
         |registry| {
             let result = locksmith::converge(

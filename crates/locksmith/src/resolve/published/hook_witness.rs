@@ -281,17 +281,18 @@ fn verify_hook_edges(
             continue;
         }
         let (target, selector) = config.registry_request(name, spec);
-        if selector != "*"
-            && (!pin::is_dist_tag(selector) || selector.parse::<node_semver::Range>().is_ok())
-        {
+        if selector != "*" && (!pin::is_dist_tag(selector) || config.valid_range(selector)) {
             return Err(unresolved());
         }
         let version = pin::version_from_pin(name, target, pin::package_key(locked))
-            .filter(|v| v.parse::<node_semver::Version>().is_ok())
+            .filter(|v| config.valid_version(v))
             .ok_or_else(unresolved)?;
-        let selected = registry
-            .selected(target, selector)
-            .ok_or_else(|| request(unresolved(), RegistryRequest::version(target, selector)))?;
+        let selected = registry.selected(target, selector).ok_or_else(|| {
+            request(
+                unresolved(),
+                RegistryRequest::version(target, selector, config.runner_semantics()),
+            )
+        })?;
         if selected.rsplit_once('@') != Some((target, version)) {
             return Err(unresolved());
         }

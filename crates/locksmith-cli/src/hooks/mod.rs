@@ -43,10 +43,9 @@ pub(crate) fn working_source(
 const BUDGET: Duration = Duration::from_secs(5);
 
 fn combined_checksum(project: &Project) -> bool {
-    project
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| v >= &node_semver::Version::from((10, 13, 0)))
+    locksmith::RunnerSemantics::for_version(project.pnpm_version.as_ref())
+        .combined_hook_checksum()
+        .unwrap_or(true)
 }
 
 /// pnpm registers the global entry first and excludes it from the local digest.

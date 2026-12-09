@@ -122,9 +122,9 @@ impl Lockfile {
                 return false;
             };
             // pnpm 6.17.1–11.x require the separate executable pin. pnpm 12 can retain it.
-            let release = (resolved.major(), resolved.minor(), resolved.patch());
             if manager.requires_pin
-                && ((6, 17, 1)..(12, 0, 0)).contains(&release)
+                && crate::RunnerSemantics::for_version(Some(&resolved))
+                    .requires_separate_executable()
                 && !pins.contains_key("@pnpm/exe")
             {
                 return false;

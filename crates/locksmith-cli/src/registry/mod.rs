@@ -20,7 +20,6 @@ enum FetchError {
     },
 }
 
-use jiff::Timestamp;
 use locksmith::{RegistryMetadata, RegistryRequest};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
@@ -51,6 +50,7 @@ struct Registry {
     full_metadata: bool,
     min_age: u64,
     now: i64,
+    pnpm_version: Option<node_semver::Version>,
 }
 
 /// Resolve only the registry routes needed to verify explicitly declared bootstrap tarballs.
@@ -100,7 +100,7 @@ pub fn resolve(
     hooks: &crate::hooks::Hooks,
     network: Option<ProjectRc<'_>>,
     config: &Value,
-    pnpm_major: Option<u64>,
+    pnpm_version: Option<&node_semver::Version>,
     ui: &Ui,
     mut solve: impl FnMut(
         Option<&RegistryMetadata>,
@@ -152,7 +152,7 @@ pub fn resolve(
                             Some(client) => client,
                             None => registry.insert(Registry::new(
                                 config,
-                                pnpm_major,
+                                pnpm_version,
                                 project,
                                 hooks.reads_packages(),
                             )?),
@@ -211,17 +211,26 @@ pub fn resolve(
 }
 
 impl Registry {
+    fn runner_semantics(&self) -> locksmith::RunnerSemantics<'_> {
+        locksmith::RunnerSemantics::for_version(self.pnpm_version.as_ref())
+    }
+
     fn new(
         workspace: &Value,
-        pnpm_major: Option<u64>,
+        pnpm_version: Option<&node_semver::Version>,
         project: ProjectRc<'_>,
         reads_packages: bool,
     ) -> Result<Self> {
         let mut settings = RegistrySettings::load(workspace, project)?;
         let min_age =
-            apply_registry_config(&mut settings.config, &settings.rc, pnpm_major, |key| {
+            apply_registry_config(&mut settings.config, &settings.rc, pnpm_version, |key| {
                 env_config("pnpm", key).or_else(|| env_config("npm", key))
             })?;
+        let now = settings::reference_timestamp(
+            &settings.config,
+            pnpm_version,
+            env_config("pnpm", "reference_time").as_deref(),
+        )?;
         let rc = &settings.rc;
         let mut builder = Agent::config_builder()
             .max_redirects(0)
@@ -262,7 +271,8 @@ impl Registry {
             packages: BTreeMap::new(),
             full_metadata: reads_packages || min_age > 0,
             min_age,
-            now: Timestamp::now().as_second(),
+            now: now.as_second(),
+            pnpm_version: pnpm_version.cloned(),
         })
     }
 
@@ -543,11 +553,15 @@ impl Registry {
         let include_tarball = self.settings.config["lockfileIncludeTarballUrl"]
             .as_bool()
             .unwrap_or(false);
-        if self.settings.config["resolutionMode"] == "lowest-direct" {
-            data.insert_for_dependency(req, manifest, base, include_tarball, direct)?;
-        } else {
-            data.insert(req, manifest, base, include_tarball)?;
-        }
+        let direct = (self.settings.config["resolutionMode"] == "lowest-direct").then_some(direct);
+        data.insert_with_runner(
+            req,
+            manifest,
+            base,
+            include_tarball,
+            direct,
+            self.runner_semantics(),
+        )?;
         Ok(())
     }
 }

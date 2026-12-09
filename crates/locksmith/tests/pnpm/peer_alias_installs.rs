@@ -247,7 +247,11 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
         .unwrap();
     if !legacy {
         let output = output.unwrap();
-        assert!(!inspect_peers(&output, &PeerRules::default(), None).is_empty());
+        let rules = PeerRules {
+            version_matching: PeerVersionMatching::Pnpm12,
+            ..PeerRules::default()
+        };
+        assert!(!inspect_peers(&output, &rules, None).is_empty());
         assert!(!strict_install.status.success());
         let log = format!(
             "{}\n{}",

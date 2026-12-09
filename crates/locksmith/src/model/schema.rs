@@ -265,7 +265,7 @@ impl<'a> PnpmManager<'a> {
             }
             None => (Some(engines), None),
         };
-        if runner.is_none_or(|v| v.major() >= 11)
+        if crate::RunnerSemantics::for_version(runner).reads_dev_engines()
             && let Some(engine) =
                 engine.filter(|e| e["name"].as_str().is_some_and(|s| !s.is_empty()))
         {
@@ -282,7 +282,7 @@ impl<'a> PnpmManager<'a> {
         let (specifier, version) = legacy?;
         Some(Self {
             specifier,
-            requires_pin: version.major() >= 12,
+            requires_pin: crate::RunnerSemantics::for_version(Some(&version)).native_resolver(),
             on_fail: None,
         })
     }

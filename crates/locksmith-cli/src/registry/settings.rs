@@ -152,6 +152,7 @@ fn copy_settings(settings: &mut Value, from: &Value) {
         "registry",
         "registries",
         "minimumReleaseAge",
+        "referenceTime",
         "minimumReleaseAgeStrict",
         "minimumReleaseAgeExclude",
         "minimumReleaseAgeIgnoreMissingTime",
@@ -464,10 +465,34 @@ impl RegistrySettings {
         Ok(None)
     }
 }
+/// pnpm 12.23 made release-age checks reproducible by accepting an
+/// explicit RFC 3339 reference time in workspace settings or the environment.
+pub(super) fn reference_timestamp(
+    config: &Value,
+    version: Option<&node_semver::Version>,
+    environment: Option<&str>,
+) -> Result<jiff::Timestamp> {
+    if !locksmith::RunnerSemantics::for_version(version).reference_time() {
+        return Ok(jiff::Timestamp::now());
+    }
+    let configured = config.get("referenceTime");
+    match environment {
+        Some(value) => value.parse().map_err(Into::into),
+        None => match configured {
+            Some(value) => value
+                .as_str()
+                .ok_or("referenceTime must be an RFC 3339 timestamp")?
+                .parse()
+                .map_err(Into::into),
+            None => Ok(jiff::Timestamp::now()),
+        },
+    }
+}
+
 pub(super) fn apply_registry_config(
     config: &mut Value,
     rc: &BTreeMap<String, String>,
-    pnpm_major: Option<u64>,
+    pnpm_version: Option<&node_semver::Version>,
     environment: impl Fn(&str) -> Option<String>,
 ) -> Result<u64> {
     for (key, field) in [
@@ -512,11 +537,9 @@ pub(super) fn apply_registry_config(
         Some(v) => Ok(v
             .as_u64()
             .ok_or("minimumReleaseAge must be a nonnegative number of minutes")?),
-        None => Ok(if pnpm_major.is_some_and(|v| v >= 11) {
-            1440
-        } else {
-            0
-        }),
+        None => {
+            Ok(locksmith::RunnerSemantics::for_version(pnpm_version).default_minimum_release_age())
+        }
     }
 }
 
@@ -524,6 +547,30 @@ pub(super) fn apply_registry_config(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reference_timestamp_uses_only_supported_runner_configuration() {
+        let old = "12.22.0".parse().unwrap();
+        let new = "12.23.0".parse().unwrap();
+        let valid = "2024-01-15T12:00:00Z";
+        let config = json!({"referenceTime":valid});
+        let expected: jiff::Timestamp = valid.parse().unwrap();
+        assert_eq!(
+            reference_timestamp(&config, Some(&new), None).unwrap(),
+            expected
+        );
+        assert_eq!(reference_timestamp(&config, None, None).unwrap(), expected);
+        assert!(reference_timestamp(&config, Some(&old), None).unwrap() > expected);
+        assert!(reference_timestamp(&json!({}), Some(&new), None).unwrap() > expected);
+        for config in [
+            json!({"referenceTime":"not-a-time"}),
+            json!({"referenceTime":{} }),
+        ] {
+            assert!(reference_timestamp(&config, Some(&new), None).is_err());
+            assert!(reference_timestamp(&config, Some(&new), Some(valid)).is_ok());
+        }
+        assert!(reference_timestamp(&config, Some(&new), Some("invalid")).is_err());
+    }
 
     #[test]
     fn project_rc_accepts_exclusion_and_missing_time_keys_and_parses_plain_lists() {
@@ -542,7 +589,11 @@ trust-policy-exclude=123
         assert_eq!(rc["trust-policy-exclude"], "123");
 
         let mut config = serde_json::json!({});
-        let min_age = apply_registry_config(&mut config, &rc, Some(12), |_| None).unwrap();
+        let min_age =
+            apply_registry_config(&mut config, &rc, Some(&"12.21.0".parse().unwrap()), |_| {
+                None
+            })
+            .unwrap();
         assert_eq!(min_age, 60);
         assert_eq!(
             config["minimumReleaseAgeExclude"],
@@ -551,7 +602,7 @@ trust-policy-exclude=123
         assert_eq!(config["minimumReleaseAgeIgnoreMissingTime"], json!(true));
         assert_eq!(config["trustPolicyExclude"], json!(["123"]));
         let mut config = json!({});
-        apply_registry_config(&mut config, &rc, Some(12), |key| {
+        apply_registry_config(&mut config, &rc, Some(&"12.21.0".parse().unwrap()), |key| {
             (key == "trust_policy_exclude").then(|| r#"["123"]"#.into())
         })
         .unwrap();

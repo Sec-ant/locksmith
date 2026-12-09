@@ -52,10 +52,7 @@ fn published_declarations(
     config: &WorkspaceConfig,
 ) -> Result<PublishedDeclarations, LockfileError> {
     // pnpm 9.15.1 removed a package's own name from its peer requirements.
-    let exclude_self = config
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| v >= &node_semver::Version::from((9, 15, 1)));
+    let exclude_self = config.runner_semantics().excludes_self_peer();
     // pnpm 12 before 12.17 used the promoted selector for an existing optional edge.
     let promotes_over_optional = manifest::promotes_over_optional(config);
     let own_name = raw["name"].as_str();
@@ -181,6 +178,8 @@ fn published_declarations(
             && (!exclude_self || own_name != Some(name))
             && !effective_optional.contains(name.as_str())
             && !suppress_fallback
+            && !(manifest::removes_metadata_only_peers(config)
+                && rules.select(raw, name, "*")? == Some("-"))
         {
             declarations.peers.insert(name.clone(), ("*".into(), true));
         }
@@ -203,7 +202,11 @@ fn request(error: LockfileError, lookup: Option<RegistryRequest>) -> LockfileErr
 
 fn lookup(name: &str, spec: &str, config: &WorkspaceConfig) -> Option<RegistryRequest> {
     let spec = config.catalog_specifier(name, spec)?;
-    RegistryRequest::version(name, config.registry_specifier(spec))
+    RegistryRequest::version(
+        name,
+        config.registry_specifier(spec),
+        config.runner_semantics(),
+    )
 }
 
 pub(crate) fn need_version(
@@ -381,7 +384,7 @@ impl PublishedRoleTransitions {
         let source = &sources.inputs[side].rules;
         let before = published_declarations(&raw, key, source, source.configuration())?;
         let after = published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
-        let declared_names = |group| {
+        let declared_names = |group| -> BTreeSet<String> {
             graph::section(&raw, group)
                 .into_iter()
                 .flatten()
@@ -392,7 +395,16 @@ impl PublishedRoleTransitions {
             before,
             after,
             optional: declared_names("optionalDependencies"),
-            peers: declared_names("peerDependencies"),
+            peers: declared_names("peerDependencies")
+                .into_iter()
+                .chain(
+                    graph::section(&raw, "peerDependenciesMeta")
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, meta)| meta["optional"] == true)
+                        .map(|(name, _)| name.clone()),
+                )
+                .collect(),
         })
     }
 

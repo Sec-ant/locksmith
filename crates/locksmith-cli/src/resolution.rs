@@ -29,11 +29,7 @@ pub(super) fn merge_with_context(
         hooks,
         network,
         raw,
-        context
-            .configuration
-            .pnpm_version
-            .as_ref()
-            .map(|v| v.major()),
+        context.configuration.pnpm_version.as_ref(),
         ui,
         |registry| {
             let context = MergeContext {

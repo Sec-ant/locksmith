@@ -1723,3 +1723,196 @@ fn tie_break_only_changes_recover_all_omitted_optional_roles() {
         }
     }
 }
+
+#[test]
+fn metadata_only_optional_peer_removal_respects_runner_and_authored_wildcard() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"consumer":"1.0.0","leaf":"1.0.0","other":"2.0.0"}}),
+    )]);
+    let key = "consumer@1.0.0";
+    let bound = "consumer@1.0.0(leaf@1.0.0)";
+    for authored in [false, true] {
+        for rules in [
+            json!({"consumer>leaf":"-"}),
+            json!({"consumer>leaf@^1":"-"}),
+            json!({"consumer>leaf":"^1"}),
+        ] {
+            let mut publication = json!({"name":"consumer","version":"1.0.0",
+            "peerDependenciesMeta":{"leaf":{"optional":true}},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+            if authored {
+                publication["peerDependencies"] = json!({"leaf":"*"});
+            }
+            let mut registry = RegistryMetadata::default();
+            registry
+                .insert(
+                    &RegistryRequest::Manifest {
+                        name: "consumer".into(),
+                        version: "1.0.0".into(),
+                    },
+                    publication.clone(),
+                    "https://example.org/",
+                    false,
+                )
+                .unwrap();
+            let manifest_registry = registry.clone();
+            registry
+                .insert(
+                    &RegistryRequest::Version {
+                        name: "consumer".into(),
+                        selector: "1.0.0".into(),
+                    },
+                    publication,
+                    "https://example.org/",
+                    false,
+                )
+                .unwrap();
+            let config = |runner: &str, rules: &Value| {
+                WorkspaceConfig::from_pnpm_version(
+                    &json!({"overrides":rules,"autoInstallPeers":false}),
+                    &runner.parse().unwrap(),
+                )
+                .unwrap()
+            };
+            let make = |runner: &str, rules: &Value, range: Option<&str>| {
+                let mut raw = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+                "overrides":rules,
+                "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"},
+                    "leaf":{"specifier":"1.0.0","version":"1.0.0"},"other":{"specifier":"2.0.0","version":"2.0.0"}}}},
+                "packages":{key:{"resolution":{"integrity":integrity}},
+                    "leaf@1.0.0":{"resolution":{"integrity":integrity}},
+                    "other@2.0.0":{"resolution":{"integrity":integrity}}},
+                "snapshots":{key:{},"leaf@1.0.0":{},"other@2.0.0":{}}});
+                if let Some(range) = range {
+                    raw["packages"][key]["peerDependencies"] = json!({"leaf":range});
+                    raw["packages"][key]["peerDependenciesMeta"] =
+                        json!({"leaf":{"optional":true}});
+                    if range == "*" || range == "^1" {
+                        raw["snapshots"].as_object_mut().unwrap().remove(key);
+                        raw["snapshots"][bound] = json!({"optionalDependencies":{"leaf":"1.0.0"}});
+                        raw["importers"]["."]["dependencies"]["consumer"]["version"] =
+                            "1.0.0(leaf@1.0.0)".into();
+                    }
+                }
+                (
+                    config(runner, rules),
+                    Lockfile::parse(&raw.to_string()).unwrap(),
+                )
+            };
+            let old_rules = json!({});
+            let remove = rules.as_object().unwrap().values().next().unwrap() == "-";
+            let expected = |runner: &str| {
+                if remove
+                    && (authored
+                        || runner == "11.28.6"
+                        || runner == "12.11.0"
+                        || runner == "12.21.0")
+                {
+                    None
+                } else if authored && !remove {
+                    Some("^1")
+                } else {
+                    Some("*")
+                }
+            };
+            for runner in ["10.34.9", "11.28.6", "12.11.0", "12.21.0"] {
+                let (before, source) = make(runner, &old_rules, Some("*"));
+                let (after, target) = make(runner, &rules, expected(runner));
+                let run = |source: &Lockfile, from: &WorkspaceConfig, registry| {
+                    merge(
+                        source,
+                        source,
+                        source,
+                        Some(&MergeContext {
+                            target: MergeTarget::Ours,
+                            manifests: &manifests,
+                            configurations: [from; 3],
+                            configuration: &after,
+                            patches: &BTreeMap::new(),
+                            registry,
+                        }),
+                    )
+                };
+                let repaired = run(&source, &before, Some(&manifest_registry)).unwrap();
+                if rules["consumer>leaf"] == "-" {
+                    if matches!(runner, "11.28.6" | "12.11.0" | "12.21.0") {
+                        let offline = run(&source, &before, None).unwrap();
+                        assert_eq!(offline.project().unwrap(), repaired.project().unwrap());
+                    } else {
+                        assert!(matches!(run(&source, &before, None),
+                            Err(LockfileError::ResolutionRequired { request: Some(request), .. })
+                                if matches!(request.as_ref(),RegistryRequest::Manifest {name,..} if name=="consumer")
+                        ));
+                    }
+                }
+                for field in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        repaired.project().unwrap()[field],
+                        target.project().unwrap()[field],
+                        "{runner}, authored={authored}, {rules} {field}"
+                    );
+                }
+                let mut fresh = source.project().unwrap().clone();
+                fresh["importers"]["."]["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("consumer");
+                fresh["packages"].as_object_mut().unwrap().remove(key);
+                fresh["snapshots"].as_object_mut().unwrap().remove(bound);
+                let fresh = Lockfile::parse(&fresh.to_string()).unwrap();
+                let expanded = run(&fresh, &after, Some(&registry)).unwrap();
+                for field in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        expanded.project().unwrap()[field],
+                        target.project().unwrap()[field],
+                        "{runner}, expanded {authored}, {rules} {field}"
+                    );
+                }
+            }
+            // Same rule map, different runner: the metadata-only removal
+            // policy is itself a semantic change, not just a selector change.
+            for (from, to) in [
+                ("10.34.9", "11.28.6"),
+                ("11.28.6", "10.34.9"),
+                ("12.10.0", "12.11.0"),
+                ("12.11.0", "12.10.0"),
+            ] {
+                let (before, source) = make(from, &rules, expected(from));
+                let (after, target) = make(to, &rules, expected(to));
+                // A selected publication can coexist with the original
+                // manifest evidence. Its provisional plain snapshot is not
+                // a native witness of locally supplied peer roles.
+                for (evidence, publications) in [
+                    ("manifest", &manifest_registry),
+                    ("selected release and manifest", &registry),
+                ] {
+                    let repaired = merge(
+                        &source,
+                        &source,
+                        &source,
+                        Some(&MergeContext {
+                            target: MergeTarget::Ours,
+                            manifests: &manifests,
+                            configurations: [&before; 3],
+                            configuration: &after,
+                            patches: &BTreeMap::new(),
+                            registry: Some(publications),
+                        }),
+                    )
+                    .unwrap();
+                    for field in ["importers", "packages", "snapshots"] {
+                        assert_eq!(
+                            repaired.project().unwrap()[field],
+                            target.project().unwrap()[field],
+                            "{from}->{to}, authored={authored}, {rules} {evidence} {field}: {}",
+                            repaired.project().unwrap()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,8 +1,11 @@
 mod legacy_order;
 mod override_selector;
 
-pub(crate) use override_selector::OverrideParent;
 use override_selector::{DeclarationRange, OverrideRange};
+pub(crate) use override_selector::{
+    NpmRange, OverrideParent, npm_range_grammar, npm_range_membership, npm_range_valid,
+    npm_version_valid, parse_npm_version,
+};
 
 use std::{
     borrow::Cow,
@@ -31,9 +34,10 @@ impl<'a> ManagerPolicy<'a> {
         config: Option<&WorkspaceConfig>,
         recorded: Option<&node_semver::Version>,
     ) -> Self {
-        let runner = config
-            .and_then(|c| c.pnpm_version.as_ref())
-            .or_else(|| recorded.filter(|v| v.major() >= 11));
+        let runner = config.and_then(|c| c.pnpm_version.as_ref()).or_else(|| {
+            recorded
+                .filter(|v| crate::RunnerSemantics::for_version(Some(v)).bootstrap_environment())
+        });
         let manager = manifest.and_then(|root| PnpmManager::declared(root, runner));
         let policy = config
             .and_then(|c| c.pm_on_fail.as_deref())
@@ -60,11 +64,7 @@ pub(crate) fn declarations<'a>(
 ) -> Result<Declarations<'a>, LockfileError> {
     let ignores_optional = overrides.optional_exclusion()?;
     // pnpm 12 checks optional exclusions after peers have entered the production group.
-    let exclude_peer = overrides
-        .config
-        .pnpm_version
-        .as_ref()
-        .is_some_and(|v| v.major() >= 12);
+    let exclude_peer = overrides.config.runner_semantics().native_resolver();
     let mut result = BTreeMap::new();
     let settings = overrides.lock_settings()?;
     for (field, group) in [
@@ -147,12 +147,8 @@ pub(crate) fn declarations<'a>(
                 let replaces_dev = promoted
                     && overrides
                         .config
-                        .pnpm_version
-                        .as_ref()
-                        .is_none_or(|version| {
-                            version.major() >= 10
-                                && version < &node_semver::Version::from((12, 17, 0))
-                        });
+                        .runner_semantics()
+                        .promoted_peer_replaces_dev();
                 if (!promoted && !settings.auto_install_peers)
                     || (!replaces_dev && result.contains_key(name.as_str()))
                 {
@@ -172,39 +168,24 @@ pub(crate) fn declarations<'a>(
 /// These boundaries also change the evidence that can be transferred between
 /// lockfiles, even when the override selection itself is identical.
 pub(crate) fn records_fallback_peers(config: &WorkspaceConfig) -> bool {
-    use node_semver::Version;
-    config
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| match v.major() {
-            11 => v >= &Version::from((11, 28, 7)),
-            12 => v >= &Version::from((12, 15, 0)),
-            major => major > 12,
-        })
+    config.runner_semantics().peer_override() != crate::PeerOverridePolicy::Promote
 }
 
-/// pnpm 12.17 stopped adding non-range peer overrides to dependencies
-/// (pnpm #5391, v12.17 release notes).
 pub(crate) fn promotes_nonrange_peers(config: &WorkspaceConfig) -> bool {
-    config
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| v < &node_semver::Version::from((12, 17, 0)))
+    config.runner_semantics().peer_override() != crate::PeerOverridePolicy::KeepOriginalPeer
+}
+
+pub(crate) fn removes_metadata_only_peers(config: &WorkspaceConfig) -> bool {
+    config.runner_semantics().removes_metadata_only_peers()
 }
 
 pub(crate) fn promotes_over_optional(config: &WorkspaceConfig) -> bool {
-    config
-        .pnpm_version
-        .as_ref()
-        .is_some_and(|v| v.major() == 12 && v < &node_semver::Version::from((12, 17, 0)))
+    config.runner_semantics().promotes_over_optional()
 }
 
 pub(crate) fn unresolvable_optional_specifier(specifier: &str, config: &WorkspaceConfig) -> bool {
     let release = crate::model::pin::alias(specifier).map_or(specifier, |(_, v)| v);
-    config
-        .pnpm_version
-        .as_ref()
-        .is_some_and(|v| v.major() == 12)
+    config.runner_semantics().native_optional_release_grammar()
         && release.parse::<node_semver::Range>().is_err()
         && js_semver::Version::parse(release).is_ok()
 }
@@ -520,6 +501,17 @@ impl<'a> Overrides<'a> {
                 return true;
             }
         }
+        if npm_range_grammar(self.config) {
+            // A non-registry selector or pin has no range-membership check.
+            let ok = npm_range_membership(range, version).unwrap_or(true);
+            if ok {
+                let mut pairs = self.verified_pairs.borrow_mut();
+                if pairs.len() < 128 {
+                    pairs.insert((range.to_owned(), version.to_owned()));
+                }
+            }
+            return ok;
+        }
         let parsed_range = {
             let mut ranges = self.range_cache.borrow_mut();
             if let Some(cached) = ranges.get(range) {
@@ -584,10 +576,7 @@ impl<'a> Overrides<'a> {
     pub(crate) fn for_frozen_workspace(document: &'a Value, config: &'a WorkspaceConfig) -> Self {
         // pnpm 11.21+ on the 11.x line sorts mixed rules during the frozen check.
         // Fresh resolution uses the configured order, including for snapshot edges.
-        let sorted = config
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v.major() == 11 && v >= &node_semver::Version::from((11, 21, 0)));
+        let sorted = config.runner_semantics().sorted_frozen_optional_patterns();
         Self {
             optional_rules: if sorted {
                 OptionalRules::Sorted
@@ -639,12 +628,14 @@ impl<'a> Overrides<'a> {
     ) -> bool {
         let rules = self.relevant(name, parent, version);
         rules == other.relevant(name, parent, version)
-            && (rules.len() <= 1
-                || self.config.override_tie_break == other.config.override_tie_break)
+            && (rules.len() <= 1 || self.same_ranking_policy(other))
             && rules.iter().all(|rule| {
                 rule.value.as_str().is_none_or(|value| {
                     unresolvable_optional_specifier(value, self.config)
                         == unresolvable_optional_specifier(value, other.config)
+                        && (value != "-"
+                            || removes_metadata_only_peers(self.config)
+                                == removes_metadata_only_peers(other.config))
                         && (value == "-"
                             || valid_peer_range(value)
                             || (promotes_over_optional(self.config)
@@ -681,8 +672,10 @@ impl<'a> Overrides<'a> {
             == override_selector::npm_range_grammar(previous.config)
             && promotes_over_optional(self.config) == promotes_over_optional(previous.config)
             && records_fallback_peers(self.config) == records_fallback_peers(previous.config)
-            && self.config.override_tie_break == previous.config.override_tie_break
+            && self.same_ranking_policy(previous)
             && promotes_nonrange_peers(self.config) == promotes_nonrange_peers(previous.config)
+            && removes_metadata_only_peers(self.config)
+                == removes_metadata_only_peers(previous.config)
         {
             return Vec::new();
         }
@@ -726,11 +719,7 @@ impl<'a> Overrides<'a> {
             // pnpm's native resolver began applying optional exclusions to fresh
             // importer and package manifests in 12.4.1. Earlier 12.x frozen
             // checks already used the configured patterns.
-            optional_rules: if config
-                .pnpm_version
-                .as_ref()
-                .is_some_and(|v| v.major() == 12 && v < &node_semver::Version::from((12, 4, 1)))
-            {
+            optional_rules: if !config.runner_semantics().fresh_optional_exclusions() {
                 OptionalRules::Disabled
             } else {
                 OptionalRules::Configured
@@ -739,10 +728,14 @@ impl<'a> Overrides<'a> {
         }
     }
 
+    fn same_ranking_policy(&self, other: &Self) -> bool {
+        self.config.override_tie_break == other.config.override_tie_break
+            && self.config.runner_semantics().subset_override_precedence()
+                == other.config.runner_semantics().subset_override_precedence()
+    }
+
     pub(crate) fn same_rules(&self, other: &Self) -> bool {
-        if self.config.override_tie_break != other.config.override_tie_break
-            && self.by_name.values().any(|rules| rules.len() > 1)
-        {
+        if !self.same_ranking_policy(other) && self.by_name.values().any(|rules| rules.len() > 1) {
             return false;
         }
         self.by_name.len() == other.by_name.len()
@@ -830,6 +823,19 @@ impl<'a> Overrides<'a> {
         } else {
             qualified
         };
+        // pnpm 11.28.13/12.22 switched to Cartesian strict subset ranking.
+        // The old intersection policy is safe when there is only one applicable
+        // result. Refuse ambiguous competing results rather than choosing with
+        // the previous runner's ordering.
+        if self.config.runner_semantics().subset_override_precedence()
+            && matches
+                .first()
+                .is_some_and(|first| matches.iter().any(|candidate| first.1 != candidate.1))
+        {
+            return Err(LockfileError::InvalidDocument(format!(
+                "competing overrides for {name:?} require pnpm subset precedence"
+            )));
+        }
         let intersects = |left: Option<&OverrideRange<'_>>, right| {
             left.is_none_or(|left| left.intersects_selector(right))
         };
@@ -926,6 +932,25 @@ pub(crate) fn effective_overrides(
     };
     let mut rules = serde_json::Map::new();
     for (selector, replacement) in overrides {
+        let rule = selector.trim();
+        let semantics = config.runner_semantics();
+        let group_selector = [":prod", ":optional", ":peer"]
+            .into_iter()
+            .any(|suffix| rule.ends_with(suffix));
+        let (parent, target, range) = override_selector(rule);
+        let wildcard = target.contains('*')
+            || parent.is_some_and(|parent| pin::selector(parent).0.contains('*'));
+        // Fail explicitly on newer selector families whose graph-wide
+        // applicability/reconstruction is not represented by this model.
+        // A wildcard version range is not a wildcard package name.
+        if group_selector
+            || (wildcard && semantics.extended_override_selectors())
+            || (range == Some("") && semantics.convergence_overrides())
+        {
+            return Err(LockfileError::InvalidDocument(format!(
+                "unsupported pnpm override selector {selector:?}"
+            )));
+        }
         let mut value = replacement.as_str();
         if let Some(name) = value.strip_prefix('$') {
             value = root_override(root, selector, name)?;
@@ -948,6 +973,67 @@ pub(crate) fn effective_overrides(
 mod override_contracts {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_membership_cache_remains_bounded_without_skipping_validation() {
+        let document = json!({});
+        let config =
+            WorkspaceConfig::from_pnpm_version(&document, &"11.28.12".parse().unwrap()).unwrap();
+        let overrides = Overrides::new(&document, &config);
+        for patch in 0..128 {
+            assert!(overrides.version_satisfies_range("^1", &format!("1.2.{patch}")));
+        }
+        assert_eq!(overrides.verified_pairs.borrow().len(), 128);
+        // A new valid pair may still be verified when the bounded cache is
+        // full, but it must not grow the cache or accept a mismatching pin.
+        assert!(overrides.version_satisfies_range("^1", "1.2.128"));
+        assert!(!overrides.version_satisfies_range("^1", "2.0.0"));
+        assert!(overrides.version_satisfies_range("^1", "1.2.0"));
+        assert_eq!(overrides.verified_pairs.borrow().len(), 128);
+    }
+
+    #[test]
+    fn unsupported_new_selector_families_are_reported_before_graph_rewrite() {
+        for (runner, selector, supported) in [
+            ("12.21.0", "leaf@*", true),
+            ("12.21.0", "@org/leaf@*", true),
+            ("12.21.0", "@org/consumer@*>@org/leaf@*", true),
+            ("12.21.0", "leaf:prod", false),
+            ("12.21.0", "@org/*", false),
+            ("12.21.0", "consumer*>leaf", false),
+            ("12.21.0", "leaf@", false),
+            ("10.34.9", "leaf@", true),
+            ("10.34.9", "@org/*", true),
+        ] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":{selector:"1.0.0"}}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                effective_overrides(&config, None).is_ok(),
+                supported,
+                "{runner}: {selector}"
+            );
+        }
+        let doc = json!({"overrides":{"leaf@^1":"1.0.0","leaf@>=1.1 <2":"1.2.0"}});
+        let parent = json!({"name":"consumer","version":"1.0.0"});
+        for (runner, supported) in [
+            ("12.21.0", true),
+            ("12.22.0", false),
+            ("11.28.12", true),
+            ("11.28.13", false),
+        ] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
+            let rules = Overrides::new(&doc, &config);
+            assert_eq!(
+                rules.select(&parent, "leaf", "1.2.0").is_ok(),
+                supported,
+                "{runner}"
+            );
+        }
+    }
 
     #[test]
     fn ranked_override_selection_uses_the_same_runner_as_applicability() {
@@ -1135,11 +1221,13 @@ mod override_contracts {
             assert_eq!(rules.select(&parent, "leaf", "1.0.0").unwrap(), Some("-"));
             assert_eq!(rules.relevant("leaf", "consumer", "1.0.0").len(), 1);
         }
-        assert!(old.same_applicable_rules(&new, "leaf", "consumer", "1.0.0"));
-        assert!(old.same_parent_rules(&new, "consumer", "1.0.0"));
-        assert!(
-            new.unrecorded_runner_overrides(&old, "consumer", "1.0.0", &json!({}))
-                .is_empty()
+        // Ordinary declarations still choose the same removal override, but
+        // metadata-only optional peers have a different effective role.
+        assert!(!old.same_applicable_rules(&new, "leaf", "consumer", "1.0.0"));
+        assert!(!old.same_parent_rules(&new, "consumer", "1.0.0"));
+        assert_eq!(
+            new.unrecorded_runner_overrides(&old, "consumer", "1.0.0", &json!({})),
+            vec!["leaf"]
         );
         assert!(!old.same_applicable_rules(&new, "leaf", "other", "1.0.0"));
 

@@ -1382,3 +1382,105 @@ fn unchanged_exact_optional_override_resolves_only_in_legacy_runner() {
         },
     );
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn metadata_only_peer_overrides_follow_native_runner() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, merge};
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    let consumer = json!({"name":"consumer","version":"1.0.0","peerDependenciesMeta":{"leaf":{"optional":true}}});
+    let leaf = json!({"name":"leaf","version":"1.0.0"});
+    with_registry(vec![consumer.clone(), leaf], root.path(), |registry| {
+        for (i, rules) in [
+            json!({"consumer>leaf":"-"}),
+            json!({"consumer>leaf@^1":"-"}),
+            json!({"consumer>leaf":"^2"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = root.path().join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            let settings = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,"overrides":rules});
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"consumer":"1.0.0","leaf":"1.0.0"},"pnpm":{"overrides":rules}});
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            fs::write(
+                dir.join("pnpm-workspace.yaml"),
+                serde_saphyr::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join(".npmrc"), "auto-install-peers=false\n").unwrap();
+            let native = native_install(
+                &dir,
+                &root.path().join(format!("store-{i}")),
+                registry,
+                false,
+            );
+            let doc = native.project().unwrap();
+            let runner = super::pnpm_version();
+            let removable = match runner.major() {
+                11 => runner >= &node_semver::Version::from((11, 28, 6)),
+                12 => runner >= &node_semver::Version::from((12, 11, 0)),
+                major => major > 12,
+            };
+            let removed = removable && i < 2;
+            let key = "consumer@1.0.0";
+            assert_eq!(
+                doc["packages"][key]["peerDependencies"]["leaf"].as_str(),
+                (!removed).then_some("*")
+            );
+            let bound = "consumer@1.0.0(leaf@1.0.0)";
+            assert_eq!(doc["snapshots"].get(bound).is_some(), !removed);
+            let mut fresh = doc.clone();
+            fresh["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+            fresh["packages"].as_object_mut().unwrap().remove(key);
+            fresh["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove(if removed { key } else { bound });
+            let fresh = Lockfile::parse(&fresh.to_string()).unwrap();
+            let mut raw = consumer.clone();
+            raw["dist"] = json!({"integrity":doc["packages"][key]["resolution"]["integrity"],
+                "tarball":format!("{registry}/consumer/-/consumer-1.0.0.tgz")});
+            let mut publications = RegistryMetadata::default();
+            publications
+                .insert(
+                    &RegistryRequest::Version {
+                        name: "consumer".into(),
+                        selector: "1.0.0".into(),
+                    },
+                    raw,
+                    registry,
+                    false,
+                )
+                .unwrap();
+            let config = cfg(&settings);
+            let output = merge(
+                &fresh,
+                &fresh,
+                &fresh,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &BTreeMap::from([(".".into(), manifest)]),
+                    configurations: [&config; 3],
+                    configuration: &config,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&publications),
+                }),
+            )
+            .unwrap();
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(
+                    output.project().unwrap()[field],
+                    doc[field],
+                    "{runner}, {rules} {field}"
+                );
+            }
+        }
+    });
+}

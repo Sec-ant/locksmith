@@ -308,6 +308,14 @@ locksmith supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. It read
 
 locksmith does not install packages, does not support older lockfile formats, and does not replace pnpm's resolver. It changes the lockfile; `pnpm install` still installs from it.
 
+### Runner semantics and version boundaries
+
+The [runner semantics model](../crates/locksmith/src/model/config/runner.rs) translates a selected pnpm release into independent policies (range grammar, peer override behavior, workspace settings sources, glob matching, lock settings and checksum conventions). Both the CLI and core consult this model. A version boundary belongs here; an operation implements a behavior using a named policy rather than comparing release numbers. Explicit API settings such as `override_tie_break` remain caller-controlled. The model derives policies from the current version, so it does not introduce a second mutable source of truth.
+
+When two releases can produce different graphs, compare the relevant source and destination policies before reusing source evidence. A change in one policy should affect only the graph contracts it governs. Add a boundary test on each side of the release and, when possible, a native installation or frozen-lockfile witness.
+
+Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. New configuration includes, dependency-group or wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
+
 ### Failure contract
 
 On success, `merge`, `converge`, and `repair` write YAML to stdout by default. All three accept `-o`/`--output`. The `converge` and `repair` commands also accept `-w`/`--write`, `--diff`, and `--check`. `inspect` writes a text or JSON report (`--json` / `--format json`), including when it finds unmet peers. `validate` is silent on success in text mode, supports `--json` / `--format json`, and returns `1` for an invalid lock or workspace mismatch. For the other standalone commands, `1` indicates a conflict, unresolved selection, unmet peer requirement, or a `--check` mismatch. Errors that prevent a command from completing use `2`. Diagnostics and TTY progress updates go to stderr (controlled via `-q`/`--quiet`, `-v`/`--verbose`, `--color`, `NO_COLOR`, and `FORCE_COLOR`). Git invokes `driver run` through the configuration printed by `driver setup`. After a semantic failure, the driver returns `1` once it writes Git’s text merge to the lockfile. An invalid lockfile path or a failure to run Git or write the output returns `2`.

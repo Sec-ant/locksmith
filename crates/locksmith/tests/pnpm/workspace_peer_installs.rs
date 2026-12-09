@@ -250,6 +250,7 @@ fn inspection_agrees_with_fresh_strict_installs_of_local_tarballs() {
         (">=0.26 <=0.34", "0.34.33"),
         ("19.0.0-rc.7", "19.0.0-rc.4"),
         ("^1", "1.4.0-rc.1"),
+        ("^1", "1.0.0-rc.1"),
         ("^1", "2.0.0"),
         (">1.0.0-rc.1", "1.0.0-rc.2"),
         ("<1", "1.0.0-rc.1"),
@@ -284,7 +285,7 @@ fn inspection_agrees_with_fresh_strict_installs_of_local_tarballs() {
                     .expect("tar is required to create local package archives"),
             );
         }
-        fs::write(project.join("package.json"), json!({"private":true,"packageManager":format!("pnpm@{}",pnpm_version()),"dependencies":{"host":"file:host.tgz","plugin":"file:plugin.tgz"}}).to_string()).unwrap();
+        fs::write(project.join("package.json"), json!({"private":true,"dependencies":{"host":"file:host.tgz","plugin":"file:plugin.tgz"}}).to_string()).unwrap();
         fs::write(
             project.join("pnpm-workspace.yaml"),
             "packages: []\nautoInstallPeers: false\nminimumReleaseAge: 0\n",
@@ -338,9 +339,34 @@ fn inspection_agrees_with_fresh_strict_installs_of_local_tarballs() {
             );
             assert!(logs.contains("ERR_PNPM_PEER_DEP_ISSUES"), "{logs}");
         }
+        // The native resolver tolerates a prerelease via its stable core,
+        // but the explicit peer report compares the actual bounds. A
+        // registry/tarball-only fresh install may thus succeed where the
+        // report correctly identifies an unmet peer requirement.
+        let report_failed =
+            if pnpm_version().major() >= 12 && (range, version) == ("^1", "1.0.0-rc.1") {
+                let check = Command::new(&pnpm)
+                    .current_dir(&project)
+                    .args(["peers", "check"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    !check.status.success(),
+                    "peer check must report the lower-bound prerelease"
+                );
+                let log = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&check.stdout),
+                    String::from_utf8_lossy(&check.stderr)
+                );
+                assert!(log.contains("unmet peer host"), "{log}");
+                !check.status.success()
+            } else {
+                !oracle.status.success()
+            };
         assert_eq!(
             rejected,
-            !oracle.status.success(),
+            report_failed,
             "pnpm {}: {range} with {version}",
             pnpm_version()
         );

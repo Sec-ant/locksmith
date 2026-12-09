@@ -85,7 +85,7 @@ impl PeerRange {
     pub(crate) fn new(wanted: &str, mode: PeerVersionMatching) -> Self {
         use PeerVersionMatching::*;
         let policies: &[_] = match mode {
-            Unspecified => &[Pnpm10, Pnpm11],
+            Unspecified => &[Pnpm10, Pnpm11, Pnpm12],
             _ => std::slice::from_ref(&mode),
         };
         Self(
@@ -97,7 +97,13 @@ impl PeerRange {
     }
 
     pub(crate) fn accepts(&self, version: &Version) -> bool {
-        self.0.iter().all(|r| r.accepts(version))
+        self.0.iter().all(|r| r.accepts(version, false))
+    }
+
+    /// Installed-lock inspection follows pnpm's own peer-report comparison,
+    /// which differs from the resolver's prerequisite check on pnpm 12.
+    pub(crate) fn accepts_for_inspection(&self, version: &Version) -> bool {
+        self.0.iter().all(|r| r.accepts(version, true))
     }
 
     pub(crate) fn check(
@@ -169,7 +175,7 @@ impl ParsedRange {
         result
     }
 
-    fn accepts(&self, version: &Version) -> bool {
+    fn accepts(&self, version: &Version, inspection: bool) -> bool {
         if !version.is_prerelease() || self.mode == PeerVersionMatching::Semver {
             return self
                 .arms
@@ -185,12 +191,14 @@ impl ParsedRange {
                 .as_ref()
                 .is_none_or(|upper| core < *upper)
                 && range.satisfies_with_prerelease(version, true)
-                || !arm.explicit_prerelease && range.satisfies(&core)
+                || !(inspection && self.mode == PeerVersionMatching::Pnpm12)
+                    && !arm.explicit_prerelease
+                    && range.satisfies(&core)
         })
     }
 
     fn check(&self, version: &Version) -> Option<(PeerStatus, Disposition, Option<UnknownReason>)> {
-        if self.accepts(version) {
+        if self.accepts(version, true) {
             return None;
         }
         if self.opaque {
@@ -282,5 +290,21 @@ impl Alternative {
             partial_ceiling,
             explicit_prerelease,
         })
+    }
+}
+
+#[cfg(test)]
+mod prerelease_policies {
+    use super::*;
+
+    #[test]
+    fn native_resolution_and_installed_peer_reporting_use_distinct_comparisons() {
+        let range = PeerRange::new("^1", PeerVersionMatching::Pnpm12);
+        let lower_bound = Version::parse("1.0.0-rc.1").unwrap();
+        let inside = Version::parse("1.4.0-rc.1").unwrap();
+        assert!(range.accepts(&lower_bound));
+        assert!(!range.accepts_for_inspection(&lower_bound));
+        assert!(range.accepts(&inside));
+        assert!(range.accepts_for_inspection(&inside));
     }
 }

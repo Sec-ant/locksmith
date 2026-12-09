@@ -27,20 +27,43 @@ pub(crate) struct WorkspaceLinks<'a> {
     by_name: HashMap<&'a str, Vec<&'a str>>,
 }
 
-fn local_version_matches(selector: &str, version: Option<&str>) -> bool {
+fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Option<&str>) -> bool {
     if matches!(selector, "" | "*") {
         return true;
     }
-    match selector.parse::<node_semver::Range>() {
-        Ok(range) => version
-            .unwrap_or("0.0.0")
-            .parse::<node_semver::Version>()
-            .is_ok_and(|version| version.satisfies(&range)),
+    if config.valid_range(selector) {
+        config.version_matches(selector, version.or(Some("0.0.0")))
+    } else {
         // pnpm accepts a tag when encodeURIComponent leaves the selector unchanged.
-        Err(_) => selector
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&c)),
+        pin::is_dist_tag(selector)
     }
+}
+
+/// pnpm #4567 introduced explicit workspace links to non-semver
+/// versions (an exact textual match or wildcard workspace request).
+/// Frozen validation caught up separately in pnpm 11.28.12 / 12.19.0.
+fn nonsemver_workspace_match(
+    config: &WorkspaceConfig,
+    range: &str,
+    version: Option<&str>,
+    frozen: bool,
+) -> Option<bool> {
+    let version = version?;
+    if config.valid_version(version) {
+        return None;
+    }
+    let supported = config.runner_semantics().nonsemver_workspace_links(frozen);
+    let tag = !config.valid_range(range) && pin::is_dist_tag(range);
+    let matches = range == version || matches!(range, "" | "*" | "^" | "~") || tag;
+    // The 11.x fresh resolver also links an invalid-version workspace
+    // member for a nonmatching valid range. Frozen 11.28.12 checks it and
+    // rejects that pin, as does fresh native 12.x.
+    let legacy_fresh = !frozen
+        && config
+            .runner_semantics()
+            .nonmatching_nonsemver_workspace_range_in_fresh_resolution()
+        && config.valid_range(range);
+    Some(supported && (matches || legacy_fresh))
 }
 
 fn link_directory(id: &str, package: &Value) -> String {
@@ -99,10 +122,14 @@ impl<'a> FrozenWorkspace<'a> {
         let Some(request) = effective.strip_prefix("workspace:").map(str::trim) else {
             if let Some(path) = version.strip_prefix("link:")
                 && self.links.links_workspace_packages()
-                && self.links.config.since((11, 28, 0), (12, 19, 0))
+                && self
+                    .links
+                    .config
+                    .runner_semantics()
+                    .checks_implicit_workspace_link_range()
             {
                 let (package, range) = self.links.config.registry_request(name, effective);
-                if range.parse::<node_semver::Range>().is_ok() {
+                if self.links.config.valid_range(range) {
                     let target = self.projects.resolve(importer, path);
                     if !self.range_link_matches(&target, package, range)? {
                         return Err(mismatch());
@@ -149,24 +176,30 @@ impl<'a> FrozenWorkspace<'a> {
                             && self
                                 .links
                                 .config
-                                .pnpm_version
-                                .as_ref()
-                                .is_some_and(|v| v >= &node_semver::Version::from((12, 15, 0))))
+                                .runner_semantics()
+                                .excludes_external_workspace_members())
                             && link_directory(id, member) == target
-                            && (matches!(range, "^" | "~")
-                                || local_version_matches(range, member["version"].as_str()))
+                            && nonsemver_workspace_match(
+                                self.links.config,
+                                range,
+                                member["version"].as_str(),
+                                true,
+                            )
+                            .unwrap_or_else(|| {
+                                matches!(range, "^" | "~")
+                                    || local_version_matches(
+                                        self.links.config,
+                                        range,
+                                        member["version"].as_str(),
+                                    )
+                            })
                     })
         };
         if fits { Ok(()) } else { Err(mismatch()) }
     }
 
     fn range_link_matches(&self, id: &str, name: &str, range: &str) -> Result<bool, LockfileError> {
-        let modern = self
-            .links
-            .config
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v.major() >= 12);
+        let modern = self.links.config.runner_semantics().native_resolver();
         if modern && self.external_members.contains(id) {
             return Ok(false);
         }
@@ -182,7 +215,7 @@ impl<'a> FrozenWorkspace<'a> {
             member
         };
         Ok((!modern || member["name"] == name)
-            && local_version_matches(range, member["version"].as_str()))
+            && local_version_matches(self.links.config, range, member["version"].as_str()))
     }
 
     pub(crate) fn can_omit_empty_importer(&self, id: &str) -> bool {
@@ -190,9 +223,8 @@ impl<'a> FrozenWorkspace<'a> {
             && self
                 .links
                 .config
-                .pnpm_version
-                .as_ref()
-                .is_none_or(|v| v.major() < 12 || v >= &node_semver::Version::from((12, 8, 0)))
+                .runner_semantics()
+                .omits_empty_external_importer()
     }
 }
 
@@ -253,11 +285,13 @@ impl<'a> WorkspaceLinks<'a> {
             return false;
         }
         let (package, selector) = self.config.registry_request(name, specifier);
-        self.by_name
-            .get(package)
-            .into_iter()
-            .flatten()
-            .any(|&id| local_version_matches(selector, self.manifests[id]["version"].as_str()))
+        self.by_name.get(package).into_iter().flatten().any(|&id| {
+            local_version_matches(
+                self.config,
+                selector,
+                self.manifests[id]["version"].as_str(),
+            )
+        })
     }
 
     pub(crate) fn resolve(
@@ -286,7 +320,7 @@ impl<'a> WorkspaceLinks<'a> {
                 workspace_request(name, request)
             } else {
                 let (name, range) = self.config.registry_request(name, specifier);
-                if range.parse::<node_semver::Range>().is_err() {
+                if !self.config.valid_range(range) {
                     return Ok(None);
                 }
                 (name, range)
@@ -314,8 +348,17 @@ impl<'a> WorkspaceLinks<'a> {
             let Some(package) = package else {
                 return Ok(None);
             };
-            let accepts_any = workspace.is_some() && matches!(range, "" | "*" | "^" | "~");
-            if !(accepts_any || pin::matches_version(range, package["version"].as_str())) {
+            let version = package["version"].as_str();
+            let fits = if workspace.is_some() {
+                nonsemver_workspace_match(self.config, range, version, false).unwrap_or_else(|| {
+                    matches!(range, "" | "*" | "^" | "~")
+                        || self.config.version_matches(range, version)
+                        || (!self.config.valid_range(range) && pin::is_dist_tag(range))
+                })
+            } else {
+                self.config.version_matches(range, version)
+            };
+            if !fits {
                 return Ok(None);
             }
             link_directory(&target, package)
@@ -327,5 +370,93 @@ impl<'a> WorkspaceLinks<'a> {
             )
         })?;
         Ok(Some((format!("link:{path}"), package)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nonsemver_workspace_versions_follow_fresh_and_frozen_boundaries() {
+        for (runner, fresh, frozen) in [
+            ("9.15.9", false, false),
+            ("10.34.9", false, false),
+            ("11.27.0", false, false),
+            ("11.28.0", true, false),
+            ("11.28.11", true, false),
+            ("11.28.12", true, true),
+            ("12.6.0", false, false),
+            ("12.7.0", true, false),
+            ("12.18.0", true, false),
+            ("12.19.0", true, true),
+        ] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            for selector in ["1", "*", "^", "~"] {
+                assert_eq!(
+                    nonsemver_workspace_match(&config, selector, Some("1"), false),
+                    Some(fresh),
+                    "{runner}"
+                );
+                assert_eq!(
+                    nonsemver_workspace_match(&config, selector, Some("1"), true),
+                    Some(frozen),
+                    "{runner}"
+                );
+            }
+            assert_eq!(
+                nonsemver_workspace_match(&config, "2", Some("1"), false),
+                Some(fresh && runner.starts_with("11."))
+            );
+            assert_eq!(
+                nonsemver_workspace_match(&config, "2", Some("1"), true),
+                Some(false)
+            );
+            assert_eq!(
+                nonsemver_workspace_match(&config, "next", Some("1"), false),
+                Some(fresh)
+            );
+            assert_eq!(
+                nonsemver_workspace_match(&config, "^1", Some("1.2.0"), true),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn local_resolution_uses_the_runner_range_grammar() {
+        let manifests = BTreeMap::from([
+            (".".into(), json!({"name":"root","version":"1.0.0"})),
+            (
+                "packages/leaf".into(),
+                json!({"name":"leaf","version":"1.2.0"}),
+            ),
+        ]);
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"linkWorkspacePackages":true}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            let links = WorkspaceLinks::new(&manifests, &config);
+            for (specifier, expected) in [
+                ("workspace:> =1.0.0", !runner.starts_with("12.")),
+                ("> =1.0.0", !runner.starts_with("12.")),
+                ("npm:> =1.0.0", runner.starts_with("11.")),
+                ("workspace:^1", true),
+                ("workspace:> =2.0.0", false),
+            ] {
+                assert_eq!(
+                    links
+                        .resolve("leaf", specifier, ".", &manifests["."])
+                        .unwrap()
+                        .map(|(pin, _)| pin),
+                    expected.then(|| "link:packages/leaf".to_owned()),
+                    "{runner}: {specifier}"
+                );
+            }
+        }
     }
 }

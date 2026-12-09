@@ -378,6 +378,13 @@ fn final_dependency_role(
 ) -> Option<Option<ExposedDependency>> {
     let package_key = pin::package_key(key);
     sources.order.iter().find_map(|&side| {
+        // Publication records are provisional: a plain instance may already
+        // contain a candidate provider for an external peer. An absent suffix
+        // on such a record cannot establish that the edge is an ordinary
+        // local fallback. Use the publication's declaration projection instead.
+        if side == super::super::PUBLISHED {
+            return None;
+        }
         let other = &sources.inputs[side];
         let candidate = other.document["packages"].get(package_key);
         let snapshot = other.document["snapshots"].get(key);
@@ -514,7 +521,7 @@ pub(super) fn extend_dependencies(
     let precedence_changed =
         crate::model::manifest::promotes_over_optional(source.rules.configuration())
             != crate::model::manifest::promotes_over_optional(sources.configuration);
-    let omitted: Vec<_> = sources
+    let mut omitted: BTreeSet<_> = sources
         .final_rules
         .unrecorded_runner_overrides(&source.rules, parent_name, parent_version, &Value::Null)
         .into_iter()
@@ -534,6 +541,26 @@ pub(super) fn extend_dependencies(
                         }))
         })
         .collect();
+    // A locked optional wildcard peer might have been authored solely in
+    // peerDependenciesMeta. Non-removal overrides leave that declaration
+    // intact, and older runners ignored removal overrides on it as well.
+    // Recover the authoritative role rather than treating "*" as authored.
+    omitted.extend(
+        graph::section(package, "peerDependencies")
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, range)| {
+                (range == "*"
+                    && package["peerDependenciesMeta"][name]["optional"] == true
+                    && !source.rules.same_applicable_rules(
+                        &sources.final_rules,
+                        name,
+                        parent_name,
+                        parent_version,
+                    ))
+                .then_some(name.as_str())
+            }),
+    );
     if additions.is_empty() && omitted.is_empty() {
         return Ok(ExtendedDependencies::default());
     }
@@ -583,12 +610,41 @@ pub(super) fn extend_dependencies(
         {
             continue;
         }
+        // A final unconditional removal applies to every authored dependency
+        // of this alias, including an implicit metadata-only peer on runners
+        // that implement #16681. No publication is necessary for that role.
+        if crate::model::manifest::removes_metadata_only_peers(sources.configuration)
+            && OverrideTarget::all_unconditional(&after)
+            && after.iter().all(|rule| rule.value.as_str() == Some("-"))
+        {
+            if package["peerDependencies"][name] == "*"
+                && package["peerDependenciesMeta"][name]["optional"] == true
+            {
+                reconciled_peers.insert(name.to_owned());
+                suppressed_peers.insert(name.to_owned());
+                if graph::dependency(result, name).is_some() {
+                    for group in ["dependencies", "optionalDependencies"] {
+                        graph::remove_from_section(result, group, name);
+                    }
+                    removed_peers.insert(name.to_owned());
+                }
+                continue;
+            }
+            if graph::dependency(result, name).is_none()
+                && package["peerDependencies"].get(name).is_none()
+            {
+                continue;
+            }
+        }
         // Unconditional removal applies to every authored declaration for
         // this alias. The normal peer/edge retirement path can handle it
         // without acquiring a publication.
         if graph::dependency(result, name).is_none()
             && let Some(declaration) = package["peerDependencies"][name].as_str()
             && OverrideTarget::all_unconditional(&after)
+            && (declaration != "*"
+                || package["peerDependenciesMeta"][name]["optional"] != true
+                || crate::model::manifest::removes_metadata_only_peers(sources.configuration))
             && sources
                 .final_rules
                 .apply(&parent, ".", name, declaration)?
@@ -1639,6 +1695,103 @@ mod transition_contracts {
         .unwrap();
         assert_eq!(repaired.package, json!({}));
         assert_eq!(repaired.body, json!({}));
+    }
+
+    #[test]
+    fn unconditional_wildcard_peer_retirement_distinguishes_authored_and_implicit_peers() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "consumer@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let before =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &"9.15.9".parse().unwrap()).unwrap();
+        // A wildcard range with no optional metadata is an authored peer.
+        // Two matching unconditional target rules can compete, with removal
+        // selected under the final runner even though not every rule removes.
+        for optional in [false, true] {
+            let mut package =
+                json!({"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"*"}});
+            if optional {
+                package["peerDependenciesMeta"] = json!({"leaf":{"optional":true}});
+            }
+            let source = json!({"packages":{key:package},"snapshots":{key:{}}});
+            for (runner, final_doc) in [
+                (
+                    "10.34.9",
+                    json!({"overrides":{"consumer@^1>leaf":"^2","consumer@1.x>leaf":"-"}}),
+                ),
+                (
+                    "12.21.0",
+                    json!({"overrides":{"consumer@^1>leaf":"-","consumer@1.x>leaf":"^2"}}),
+                ),
+            ] {
+                let after =
+                    WorkspaceConfig::from_pnpm_version(&final_doc, &runner.parse().unwrap())
+                        .unwrap();
+                let rules = Overrides::new(&final_doc, &after);
+                assert_eq!(
+                    rules
+                        .select(&json!({"name":"consumer","version":"1.0.0"}), "leaf", "*")
+                        .unwrap(),
+                    Some("-")
+                );
+                let run = |registry: Option<&RegistryMetadata>| {
+                    let sources =
+                        stage_sources([&source; 4], [&before; 4], &final_doc, &after, registry);
+                    let mut peers = peer::Merger::new([Some(&source); 3]);
+                    super::super::repair_snapshot(
+                        key,
+                        0,
+                        &json!({}),
+                        &package,
+                        &final_doc,
+                        &sources,
+                        &mut peers,
+                    )
+                };
+                if optional && runner == "10.34.9" {
+                    // A metadata-only optional wildcard peer has a different
+                    // meaning on this older runner; the lock alone cannot say
+                    // which declaration was authored.
+                    assert!(
+                        matches!(run(None),Err(LockfileError::ResolutionRequired {request:Some(request),..})
+                        if matches!(request.as_ref(),RegistryRequest::Manifest{name,..} if name=="consumer"))
+                    );
+                    for authored in [false, true] {
+                        let mut raw = json!({"name":"consumer","version":"1.0.0",
+                            "peerDependenciesMeta":{"leaf":{"optional":true}},
+                            "dist":{"integrity":integrity,"tarball":"https://example.org/consumer/-/consumer-1.0.0.tgz"}});
+                        if authored {
+                            raw["peerDependencies"] = json!({"leaf":"*"});
+                        }
+                        let mut registry = RegistryMetadata::default();
+                        registry
+                            .insert(
+                                &RegistryRequest::Manifest {
+                                    name: "consumer".into(),
+                                    version: "1.0.0".into(),
+                                },
+                                raw,
+                                "https://example.org/",
+                                false,
+                            )
+                            .unwrap();
+                        let repaired = run(Some(&registry)).unwrap();
+                        assert_eq!(repaired.body, json!({}));
+                        assert_eq!(
+                            repaired.package["peerDependencies"]["leaf"].as_str(),
+                            (!authored).then_some("*")
+                        );
+                    }
+                } else {
+                    let repaired = run(None).unwrap();
+                    assert_eq!(repaired.body, json!({}));
+                    assert_eq!(
+                        repaired.package,
+                        json!({"resolution":{"integrity":integrity}})
+                    );
+                }
+            }
+        }
     }
 
     #[test]

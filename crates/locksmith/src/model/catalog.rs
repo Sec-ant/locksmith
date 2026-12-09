@@ -43,7 +43,7 @@ pub(crate) fn consumer_fits(
             return true;
         }
     }
-    pin::range_accepts(name, effective, reference)
+    pin::range_accepts(name, effective, reference, configuration)
 }
 
 pub(crate) fn accepts_pin(
@@ -89,7 +89,7 @@ pub(crate) fn accepts_pin_from(
         return pin_matches(source, name, spec, version, reference);
     }
     let specifier = pin::pinned_specifier(specifier, reference, configuration);
-    pin::range_accepts(name, specifier, reference)
+    pin::range_accepts(name, specifier, reference, configuration)
         || pin::exact_legacy_release_matches(name, specifier, reference, configuration)
 }
 

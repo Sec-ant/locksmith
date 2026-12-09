@@ -292,7 +292,7 @@ impl EffectiveWorkspace {
             hooks,
             Some(rc),
             &self.settings,
-            self.config.pnpm_version.as_ref().map(|v| v.major()),
+            self.config.pnpm_version.as_ref(),
             ui,
             |registry| {
                 input
