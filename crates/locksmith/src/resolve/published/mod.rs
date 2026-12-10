@@ -1296,8 +1296,7 @@ mod declaration_contracts {
         let config =
             WorkspaceConfig::from_pnpm_version(&document, &"12.25.1".parse().unwrap()).unwrap();
         let rules = manifest::Overrides::new(&document, &config);
-        let declarations =
-            published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
+        let declarations = published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
         assert!(
             matches!(declarations.role("leaf"), Some(ExposedDependency::Ordinary{group:"optionalDependencies",specifier,..}) if specifier=="2.0.0")
         );
