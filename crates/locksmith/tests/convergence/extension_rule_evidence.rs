@@ -812,3 +812,20 @@ fn a_published_ordinary_declaration_can_supply_a_recorded_peer() {
     let result = converge_edge(&before, &after, Some(&publication)).unwrap();
     assert_eq!(result.project(), after.1.project());
 }
+
+#[test]
+fn removing_a_shadowed_extension_does_not_remove_the_published_edge() {
+    let before = extension_edge("^2", "3.0.0", None);
+    let after = extension_edge("^1", "3.0.0", Some(("host>extra@^1", "-")));
+    for (publication, expected) in [
+        (Publication::Unknown, EdgeOutcome::Request(host_manifest())),
+        (Publication::Declares("^3"), EdgeOutcome::Pin("3.0.0")),
+        (Publication::OmitsExtra, EdgeOutcome::Reject),
+    ] {
+        expected.check(
+            &format!("{publication:?}"),
+            converge_edge(&before, &after, publication.evidence().as_ref()),
+            &after.1,
+        );
+    }
+}

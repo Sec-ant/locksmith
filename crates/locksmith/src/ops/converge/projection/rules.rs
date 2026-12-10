@@ -591,7 +591,15 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 && !current.same_applicable_rules(&previous, name, parent, version)
                 && super::rule_edges::competing_override(&current, name, parent, version)
                 && previous_edge.is_some();
-            let (spec, published_group) = if competing {
+            let identity = serde_json::json!({"name":parent,"version":version});
+            let extension_removed = if !competing && let Some((spec, group)) = ext {
+                current.apply(&identity, ".", name, spec, group)?.is_none()
+            } else {
+                false
+            };
+            let verify_removal = extension_removed
+                && (pin.is_some() || registry.is_some_and(|r| r.releases.contains_key(pkg)));
+            let (spec, published_group) = if competing || verify_removal {
                 let role = resolve::published::effective_ordinary_declaration(
                     registry,
                     after,
@@ -618,7 +626,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 }),
                 (None, Some(_)) => false,
                 (Some(s), Some((group, p)))
-                    if competing || overridden || previous_edge.is_none() =>
+                    if competing || verify_removal || overridden || previous_edge.is_none() =>
                 {
                     published_group
                         .group()
@@ -643,6 +651,58 @@ pub(in crate::ops::converge) fn check_installed_rules(
 mod override_transition_contracts {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn installed_fallback_verifies_a_removed_shadowed_extension() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"3.0.0"}}}});
+        let mut donor = base.clone();
+        donor["overrides"] = json!({"host>leaf@^1":"-"});
+        let before = WorkspaceConfig::from_pnpm(
+            &json!({"packageExtensions":{"host":{"dependencies":{"leaf":"^2"}}}}),
+        )
+        .unwrap();
+        let after = WorkspaceConfig::from_pnpm(&json!({"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}},"overrides":donor["overrides"]})).unwrap();
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let check = |installed: &Value, registry: Option<&RegistryMetadata>| {
+            check_installed_rules(
+                [&base, installed],
+                [&before, &after],
+                &policy,
+                &changed,
+                registry,
+            )
+        };
+        assert!(matches!(
+            check(&donor, None),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+        for (dependencies, survives) in [(json!({"leaf":"^3"}), true), (json!({}), false)] {
+            let mut registry = RegistryMetadata::default();
+            registry
+                .insert(
+                    &RegistryRequest::Manifest {
+                        name: "host".into(),
+                        version: "1.0.0".into(),
+                    },
+                    json!({"name":"host","version":"1.0.0","dependencies":dependencies,
+                  "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                    "https://example.org/",
+                    false,
+                )
+                .unwrap();
+            assert_eq!(check(&donor, Some(&registry)).is_ok(), survives);
+            let mut removed = donor.clone();
+            removed["snapshots"]["host@1.0.0"] = json!({});
+            assert_eq!(check(&removed, Some(&registry)).is_ok(), !survives);
+        }
+    }
 
     #[test]
     fn installed_fallback_requires_the_same_competing_rule_evidence() {

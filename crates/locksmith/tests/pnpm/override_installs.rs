@@ -1854,3 +1854,55 @@ fn changing_group_overrides_matches_native_publication_and_extension_roles() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn optional_removal_does_not_revive_duplicate_production_declarations() {
+    use super::generated_installs::{native_install, with_registry};
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![json!({"name":"leaf","version":"1.0.0"})],
+        root.path(),
+        |registry| {
+            for (i, additional) in [None, Some("devDependencies"), Some("peerDependencies")]
+                .into_iter()
+                .enumerate()
+            {
+                let dir = root.path().join(format!("duplicate-{i}"));
+                fs::create_dir(&dir).unwrap();
+                let settings = json!({"packages":[],"registry":registry,"minimumReleaseAge":0,
+                    "overrides":{"leaf:optional":"-"}});
+                let mut manifest = json!({"name":"consumer","version":"1.0.0","private":true,
+                    "dependencies":{"leaf":"1.0.0"},"optionalDependencies":{"leaf":"1.0.0"}});
+                if let Some(field) = additional {
+                    manifest[field] = json!({"leaf":"1.0.0"});
+                }
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(
+                    dir.join("pnpm-workspace.yaml"),
+                    serde_saphyr::to_string(&settings).unwrap(),
+                )
+                .unwrap();
+                let lock = native_install(&dir, &root.path().join("store"), registry, false);
+                assert!(
+                    lock.project().unwrap()["importers"]["."]["optionalDependencies"]
+                        .get("leaf")
+                        .is_none()
+                );
+                lock.validate_workspace(
+                    &BTreeMap::from([(".".into(), manifest)]),
+                    &Default::default(),
+                    &cfg(&settings),
+                    &BTreeMap::new(),
+                    Default::default(),
+                    |_| Ok(None),
+                )
+                .unwrap_or_else(|e| panic!("{additional:?}: {e}; {:?}", lock.project()));
+            }
+        },
+    );
+}

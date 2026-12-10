@@ -304,6 +304,14 @@ impl Projector<'_> {
                 {
                     old_pin != pin || previously_admitted(old_pin)?
                 }
+                // A declaration supplied by an extension may be shadowed
+                // by the publication. A surviving installed edge therefore
+                // requires publication evidence even if the extension is removed.
+                (_, Some(_), None)
+                    if declaration.is_some() && coverage != OverrideCoverage::Fixed =>
+                {
+                    true
+                }
                 _ => false,
             };
             let verify_group = if declaration.is_some()

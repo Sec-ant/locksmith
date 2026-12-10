@@ -134,6 +134,11 @@ pub(crate) fn declarations<'a>(
             {
                 continue;
             }
+            // The optional declaration shadows production before overrides
+            // are applied; removing it must not resurrect the production edge.
+            if field == "dependencies" && manifest["optionalDependencies"].get(name).is_some() {
+                continue;
+            }
             let replacement = overrides.select(manifest, name, specifier, Some(field))?;
             let effective = match replacement {
                 Some(value) => overrides.resolve(importer, name, value)?,
@@ -1155,6 +1160,26 @@ mod override_contracts {
             &rules.relevant("leaf", "consumer", "1.0.0")
         ));
         assert!(schema::unconditional_overrides(&doc).is_empty());
+    }
+
+    #[test]
+    fn removed_optional_declaration_does_not_resurrect_production_duplicate() {
+        let doc = json!({"overrides":{"leaf:optional":"-"}});
+        let config = WorkspaceConfig::from_pnpm_version(&doc, &"12.25.1".parse().unwrap()).unwrap();
+        let rules = Overrides::new(&doc, &config);
+        for (independent, expected) in [
+            (None, None),
+            (Some("devDependencies"), Some("devDependencies")),
+            (Some("peerDependencies"), Some("dependencies")),
+        ] {
+            let mut manifest =
+                json!({"dependencies":{"leaf":"1.0.0"},"optionalDependencies":{"leaf":"1.0.0"}});
+            if let Some(group) = independent {
+                manifest[group] = json!({"leaf":"1.0.0"});
+            }
+            let projected = declarations(&manifest, &rules, ".").unwrap();
+            assert_eq!(projected.get("leaf").map(|(group, _)| *group), expected);
+        }
     }
 
     #[test]

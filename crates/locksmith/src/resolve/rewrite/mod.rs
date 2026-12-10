@@ -334,13 +334,17 @@ impl SnapshotRepair<'_, '_> {
             name,
             reference,
         } = edge;
+        let after = sources
+            .final_rules
+            .relevant(name, parent_name, parent_version);
+        let needs_group = after.iter().any(|rule| rule.requires_authored_group());
         let expected = if peer_changed {
             Some(Cow::Borrowed(
                 package["peerDependencies"][name]
                     .as_str()
                     .expect("peer declaration"),
             ))
-        } else if own_peer {
+        } else if own_peer || needs_group {
             Some(Cow::Borrowed(pin::package_key(reference)))
         } else {
             sources.unqualified_rules.apply(
@@ -356,9 +360,6 @@ impl SnapshotRepair<'_, '_> {
         }
         let before = sources.inputs[side]
             .rules
-            .relevant(name, parent_name, parent_version);
-        let after = sources
-            .final_rules
             .relevant(name, parent_name, parent_version);
         if sources.inputs[side].rules.same_applicable_rules(
             &sources.final_rules,
@@ -988,6 +989,77 @@ mod optional_resolution_contracts {
                         expected,
                         "{runner} {group} {specifier}"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pin_only_override_contracts {
+    use super::super::GraphSource;
+    use super::*;
+    use crate::{
+        OverrideTieBreak, WorkspaceConfig,
+        model::{config::ResolutionCompatibility, manifest::Overrides},
+    };
+
+    #[test]
+    fn a_generic_override_cannot_replace_a_pin_witnessed_by_a_group_rule() {
+        let version = "12.21.0".parse().unwrap();
+        let config = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+        let target = json!({"overrides":{"leaf":"2.0.0","host>leaf:optional":"1.0.0"}});
+        let provisional = json!({"overrides":{"leaf":"2.0.0"}});
+        let previous = json!({"overrides":{"leaf":"2.0.0","host>leaf:optional":"3.0.0"}});
+        let metadata = json!({});
+        let package = json!({});
+        for (old, unchanged) in [(&target, true), (&previous, false)] {
+            let sources = GraphSources {
+                repair: true,
+                prefer_baseline: false,
+                registry: None,
+                inputs: std::array::from_fn(|_| GraphSource {
+                    document: old,
+                    previous_importers: &Value::Null,
+                    rules: Overrides::new(old, &config),
+                    compatibility: ResolutionCompatibility::new(&config, &config, old),
+                    same_overrides: unchanged,
+                    matches_configuration: true,
+                    unchanged_rules: unchanged,
+                    tie_break: OverrideTieBreak::Last,
+                }),
+                final_rules: Overrides::new(&target, &config),
+                unqualified_rules: Overrides::new(&provisional, &config),
+                configuration: &config,
+                override_tie_break: OverrideTieBreak::Last,
+                order: [0, 1, 2, 3],
+                candidates: Default::default(),
+                catalogs: Default::default(),
+            };
+            let repair = SnapshotRepair {
+                key: "host@1.0.0",
+                side: 0,
+                package: &package,
+                metadata: &metadata,
+                sources: &sources,
+                parent_name: "host",
+                parent_version: "1.0.0",
+                parent: json!({"name":"host","version":"1.0.0"}),
+            };
+            for group in ["dependencies", "optionalDependencies"] {
+                let edge = SnapshotEdge {
+                    group,
+                    name: "leaf",
+                    reference: "1.0.0",
+                };
+                let result = repair.expected(edge, false, false, &|_| false);
+                if unchanged {
+                    assert_eq!(result.unwrap().as_deref(), Some("1.0.0"));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(LockfileError::ResolutionRequired { .. })
+                    ));
                 }
             }
         }
