@@ -64,6 +64,10 @@ function run(root, locksmith, runners, env) {
     const [repo, sha, version] = NEXT;
     const path = checkout(root, repo, sha, env);
     const native = JSON.parse(pnpm(version, path, ['peers', 'check', '--json'], [0, 1]));
+    assert.ok(native && typeof native === 'object' && !Array.isArray(native) && !Object.hasOwn(native, 'error'), 'invalid native peer report');
+    for (const member of Object.values(native)) {
+      assert.ok(member && typeof member === 'object' && !Array.isArray(member) && ['bad', 'missing', 'conflicts', 'intersections'].every(key => Object.hasOwn(member, key)), 'invalid native peer issue shape');
+    }
     const report = JSON.parse(command([locksmith, 'inspect', '--json'], path, env));
     assert.ok(!JSON.stringify(native).includes('babel-plugin-react-compiler'));
     assert.ok(!report.peers.some(group => group.peer === 'babel-plugin-react-compiler' && group.wanted === '*'));

@@ -342,6 +342,8 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         "x",
         "X",
         "*.*",
+        "*.0",
+        "x.1.2",
         "workspace:*",
         "^2 || *",
         "* <1.0.0",

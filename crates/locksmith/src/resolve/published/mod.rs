@@ -81,6 +81,11 @@ fn published_declarations(
             let value = value
                 .as_str()
                 .ok_or_else(|| missing(&[key, group, name], "expected a dependency selector"))?;
+            // Optional declarations shadow production before rule selection.
+            if group == "dependencies" && raw["optionalDependencies"].get(name).is_some() {
+                removed_dependencies.insert(name.as_str());
+                continue;
+            }
             let replacement = rules.select(raw, name, value, Some(group))?;
             let spec = match replacement {
                 Some(value) => rules.resolve(".", name, value)?,
@@ -125,9 +130,7 @@ fn published_declarations(
                     continue;
                 }
             }
-            if (group == "dependencies" && raw["optionalDependencies"].get(name).is_some())
-                || bundles(raw, name)
-            {
+            if bundles(raw, name) {
                 continue;
             }
             let group = if promoted {
@@ -1281,6 +1284,24 @@ mod declaration_contracts {
             }
             assert!(declarations.peers.is_empty());
         }
+    }
+
+    #[test]
+    fn publication_skips_shadowed_production_overrides_before_resolution() {
+        let raw = json!({"name":"consumer","version":"1.0.0",
+            "dependencies":{"leaf":"1.0.0"},
+            "optionalDependencies":{"leaf":"2.0.0"},
+            "peerDependenciesMeta":{"leaf":{"optional":true}}});
+        let document = json!({"overrides":{"consumer>leaf:prod":"catalog:missing"}});
+        let config =
+            WorkspaceConfig::from_pnpm_version(&document, &"12.25.1".parse().unwrap()).unwrap();
+        let rules = manifest::Overrides::new(&document, &config);
+        let declarations =
+            published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
+        assert!(
+            matches!(declarations.role("leaf"), Some(ExposedDependency::Ordinary{group:"optionalDependencies",specifier,..}) if specifier=="2.0.0")
+        );
+        assert!(declarations.peers.is_empty());
     }
 
     #[test]

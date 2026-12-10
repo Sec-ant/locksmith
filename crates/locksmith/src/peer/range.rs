@@ -245,7 +245,12 @@ fn neutral_wildcard(text: &str) -> bool {
         .strip_prefix(">=")
         .or_else(|| body.strip_prefix("<="))
         .unwrap_or(body);
-    !body.is_empty() && body.split('.').all(|part| matches!(part, "*" | "x" | "X"))
+    let mut parts = body.split('.');
+    matches!(parts.next(), Some("*" | "x" | "X"))
+        && parts.all(|part| {
+            matches!(part, "*" | "x" | "X")
+                || (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 struct Alternative {
@@ -339,6 +344,8 @@ mod prerelease_policies {
             "x",
             "X",
             "*.*",
+            "*.0",
+            "x.1.2",
             "x.X.*",
             "workspace:*",
             "workspace:../local",
