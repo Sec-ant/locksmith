@@ -483,11 +483,14 @@ impl PublishedRoleTransitions {
         name: &str,
         recorded_group: Option<&str>,
     ) -> Option<KnownDependencyRole> {
-        if !self.optional.contains(name) && !self.peers.contains(name) {
-            return None;
-        }
         let before = self.before.role(name);
         let after = self.after.role(name);
+        if !self.optional.contains(name) && !self.peers.contains(name) {
+            // A removed production override can make an authored required edge
+            // disappear entirely. Restore that edge when its final role reappears.
+            return (recorded_group.is_none() && before.is_none() && after.is_some())
+                .then(|| after.into());
+        }
         // Only a recorded promoted edge needs role recovery when its role
         // is otherwise unchanged: ordinary repair cannot find its authored
         // declaration. An authored ordinary optional must retain its locked
@@ -1258,6 +1261,40 @@ mod declaration_contracts {
                 .is_none()
         );
         assert!(late.transition("optional", None).is_none());
+    }
+
+    #[test]
+    fn removed_production_override_restores_absent_authored_role() {
+        let raw = json!({"name":"consumer","version":"1.0.0","dependencies":{"leaf":"^1"}});
+        let before_doc = json!({"overrides":{"consumer>leaf:prod":"-"}});
+        let after_doc = json!({});
+        let runner = "12.25.1".parse().unwrap();
+        let before_cfg = WorkspaceConfig::from_pnpm_version(&before_doc, &runner).unwrap();
+        let after_cfg = WorkspaceConfig::from_pnpm_version(&after_doc, &runner).unwrap();
+        let before = published_declarations(
+            &raw,
+            "consumer@1.0.0",
+            &manifest::Overrides::new(&before_doc, &before_cfg),
+            &before_cfg,
+        )
+        .unwrap();
+        let after = published_declarations(
+            &raw,
+            "consumer@1.0.0",
+            &manifest::Overrides::new(&after_doc, &after_cfg),
+            &after_cfg,
+        )
+        .unwrap();
+        let roles = PublishedRoleTransitions {
+            before,
+            after,
+            optional: Default::default(),
+            peers: Default::default(),
+        };
+        assert!(
+            matches!(roles.transition("leaf",None),Some(KnownDependencyRole::Present(ExposedDependency::Ordinary{group:"dependencies",specifier,..})) if specifier=="^1")
+        );
+        assert!(roles.transition("leaf", Some("dependencies")).is_none());
     }
 
     #[test]

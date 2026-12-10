@@ -570,6 +570,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
             .filter(|n| changed.contains(*n))
             .chain(expected[1][0].keys().chain(expected[1][1].keys()).copied())
             .collect::<BTreeSet<_>>();
+        let changed_groups = current.changed_group_overrides(&previous, parent, version);
         for name in changed_edges {
             if new_pkg["peerDependencies"].get(name).is_some() {
                 continue;
@@ -591,6 +592,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 && !current.same_applicable_rules(&previous, name, parent, version)
                 && super::rule_edges::competing_override(&current, name, parent, version)
                 && previous_edge.is_some();
+            let group_changed = changed_groups.contains(&name);
             let identity = serde_json::json!({"name":parent,"version":version});
             let extension_removed = if !competing && let Some((spec, group)) = ext {
                 current.apply(&identity, ".", name, spec, group)?.is_none()
@@ -598,8 +600,10 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 false
             };
             let verify_removal = extension_removed
-                && (pin.is_some() || registry.is_some_and(|r| r.releases.contains_key(pkg)));
-            let (spec, published_group) = if competing || verify_removal {
+                && (pin.is_some()
+                    || previous_edge.is_some()
+                    || registry.is_some_and(|r| r.releases.contains_key(pkg)));
+            let (spec, published_group) = if competing || verify_removal || group_changed {
                 let role = resolve::published::effective_ordinary_declaration(
                     registry,
                     after,
@@ -626,7 +630,11 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 }),
                 (None, Some(_)) => false,
                 (Some(s), Some((group, p)))
-                    if competing || verify_removal || overridden || previous_edge.is_none() =>
+                    if competing
+                        || verify_removal
+                        || group_changed
+                        || overridden
+                        || previous_edge.is_none() =>
                 {
                     published_group
                         .group()
@@ -683,6 +691,15 @@ mod override_transition_contracts {
                 ..
             })
         ));
+        let mut removed_without_metadata = donor.clone();
+        removed_without_metadata["snapshots"]["host@1.0.0"] = json!({});
+        assert!(matches!(
+            check(&removed_without_metadata, None),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
         for (dependencies, survives) in [(json!({"leaf":"^3"}), true), (json!({}), false)] {
             let mut registry = RegistryMetadata::default();
             registry
@@ -702,6 +719,46 @@ mod override_transition_contracts {
             removed["snapshots"]["host@1.0.0"] = json!({});
             assert_eq!(check(&removed, Some(&registry)).is_ok(), !survives);
         }
+    }
+
+    #[test]
+    fn installed_fallback_checks_changed_group_only_overrides() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+        let mut donor = base.clone();
+        donor["overrides"] = json!({"host>leaf:prod":"2.0.0"});
+        let runner = "12.25.1".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        let after =
+            WorkspaceConfig::from_pnpm_version(&json!({"overrides":donor["overrides"]}), &runner)
+                .unwrap();
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let check = |installed: &Value, registry: Option<&RegistryMetadata>| {
+            check_installed_rules(
+                [&base, installed],
+                [&before, &after],
+                &policy,
+                &changed,
+                registry,
+            )
+        };
+        assert!(matches!(
+            check(&donor, None),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+        assert!(check(&donor, Some(&registry)).is_err());
+        donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
+        check(&donor, Some(&registry)).unwrap();
     }
 
     #[test]

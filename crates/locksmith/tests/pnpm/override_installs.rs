@@ -1851,6 +1851,29 @@ fn changing_group_overrides_matches_native_publication_and_extension_roles() {
                     );
                 }
             }
+            if suffix == "prod" && !extension {
+                let restored = merge(
+                    &native,
+                    &native,
+                    &native,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [&final_config; 3],
+                        configuration: &old_config,
+                        patches: &BTreeMap::new(),
+                        registry: Some(&publications),
+                    }),
+                )
+                .unwrap_or_else(|e| panic!("{name} reverse merge: {e}"));
+                for section in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        restored.project().unwrap()[section],
+                        old.project().unwrap()[section],
+                        "{name}: reverse {section}"
+                    );
+                }
+            }
         }
     });
 }

@@ -290,6 +290,11 @@ impl Alternative {
                     terms.push(">=0.0.0-0".to_owned());
                 } else {
                     terms.push(normalized.to_owned());
+                    // The native comparator retains an explicit stable lower bound
+                    // for an abbreviated zero-major caret.
+                    if matches!(normalized, "^0" | "^0.0") {
+                        terms.push(">=0.0.0".to_owned());
+                    }
                 }
             }
             if normalized != whole
@@ -359,7 +364,15 @@ mod prerelease_policies {
             let range = PeerRange::new(wanted, PeerVersionMatching::Pnpm12);
             assert!(range.accepts_for_inspection(&version), "{wanted}");
         }
-        for wanted in [">*", "0.x", "^0.0.0", ">=0.0.0", "* >=0.0.0"] {
+        for wanted in [
+            ">*",
+            "0.x",
+            "^0.0.0",
+            ">=0.0.0",
+            "* >=0.0.0",
+            "* ^0",
+            "* ^0.0",
+        ] {
             let range = PeerRange::new(wanted, PeerVersionMatching::Pnpm12);
             assert!(!range.accepts_for_inspection(&version), "{wanted}");
         }
