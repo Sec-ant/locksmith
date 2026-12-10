@@ -801,6 +801,15 @@ pub(super) fn extend_dependencies(
         if group == "optionalDependencies" && ignores_optional(name) {
             continue;
         }
+        if result.get(group).and_then(|m| m.get(name)).is_some()
+            || (group == "dependencies"
+                && result
+                    .get("optionalDependencies")
+                    .and_then(|m| m.get(name))
+                    .is_some())
+        {
+            continue;
+        }
         let Some(desired) =
             sources
                 .final_rules
@@ -819,15 +828,6 @@ pub(super) fn extend_dependencies(
                 &["snapshots", key, name],
                 "adding an extension to a peer or previously removed dependency requires its original declaration",
             ));
-        }
-        if result.get(group).and_then(|m| m.get(name)).is_some()
-            || (group == "dependencies"
-                && result
-                    .get("optionalDependencies")
-                    .and_then(|m| m.get(name))
-                    .is_some())
-        {
-            continue;
         }
         let (reference, required) =
             resolve_locked_declaration(name, &desired, previous, metadata, sources, peers, None)

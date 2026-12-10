@@ -179,18 +179,28 @@ impl Projector<'_> {
             // if that parent has no publication; unrelated cached manifests
             // must not force a lookup. Check actual publication evidence and
             // competing outcomes even when the two pins agree.
-            let needs_declaration = declaration.is_none()
-                && coverage != OverrideCoverage::Fixed
-                && old_edge.is_some()
-                && (coverage == OverrideCoverage::Competing
-                    || (overridden.contains(name)
-                        && (has_publication
-                            || (old_edge != installed_edge
-                                && registry
-                                    .is_some_and(|r| !r.unavailable_manifests.contains(pkg))))));
+            let group_changed = self.overrides.changed_group_rule(
+                &self.baseline_overrides,
+                name,
+                parent_name,
+                version,
+            );
+            let needs_declaration = group_changed
+                || (declaration.is_none()
+                    && coverage != OverrideCoverage::Fixed
+                    && old_edge.is_some()
+                    && (coverage == OverrideCoverage::Competing
+                        || (overridden.contains(name)
+                            && (has_publication
+                                || (old_edge != installed_edge
+                                    && registry.is_some_and(|r| {
+                                        !r.unavailable_manifests.contains(pkg)
+                                    }))))));
             let ordinary = !peer_names.contains(name);
             let published = if needs_declaration && !ordinary {
-                let group = installed_edge.or(old_edge).unwrap().0;
+                let group = installed_edge
+                    .or(old_edge)
+                    .map_or("peerDependencies", |edge| edge.0);
                 resolve::published::declaration(
                     self.registry,
                     self.config,

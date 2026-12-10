@@ -150,7 +150,8 @@ pub(super) fn apply(
     let override_edits = changed_override_edges(docs, &baseline_overrides, &names, &overrides);
     let policy = config::ResolutionCompatibility::new(before, after, base);
     let override_rules = &overrides;
-    let competing: HashSet<_> = override_edits
+    let before_rules = &baseline_overrides;
+    let declaration_sensitive: HashSet<_> = override_edits
         .iter()
         .flat_map(|(&pkg, names)| {
             let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
@@ -159,6 +160,7 @@ pub(super) fn apply(
                 .copied()
                 .filter(move |name| {
                     rule_edges::competing_override(override_rules, name, parent, version)
+                        || override_rules.changed_group_rule(before_rules, name, parent, version)
                 })
                 .map(move |name| (pkg, name))
         })
@@ -172,8 +174,8 @@ pub(super) fn apply(
                         || names.iter().any(|n| {
                             let retained = dependency(&base["snapshots"][key], n);
                             retained != dependency(&donor["snapshots"][key], n)
-                                || (retained.is_some()
-                                    && (registry.is_some() || competing.contains(&(pkg, *n))))
+                                || declaration_sensitive.contains(&(pkg, *n))
+                                || (retained.is_some() && registry.is_some())
                                 || ["peerDependencies", "peerDependenciesMeta"]
                                     .iter()
                                     .any(|f| {
@@ -309,24 +311,35 @@ fn override_header(
 
 fn changed_override_edges<'a>(
     docs: [&'a Value; 2],
-    previous: &manifest::Overrides<'_>,
+    previous: &manifest::Overrides<'a>,
     names: &BTreeSet<&str>,
-    overrides: &manifest::Overrides<'_>,
+    overrides: &manifest::Overrides<'a>,
 ) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     let mut override_edits = BTreeMap::<&str, BTreeSet<&str>>::new();
     if !names.is_empty() {
+        let mut group_releases = HashSet::new();
         for doc in docs {
             for (key, body) in graph::section(doc, "snapshots").into_iter().flatten() {
                 let pkg = pin::package_key(key);
                 if !pkg.contains('@') {
                     continue;
                 }
-                for name in edges(body).map(|(_, n, _)| n.as_str()).chain(
-                    graph::section(&doc["packages"][pkg], "peerDependencies")
-                        .into_iter()
-                        .flatten()
-                        .map(|(n, _)| n.as_str()),
-                ) {
+                let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
+                let group_names = group_releases
+                    .insert(pkg)
+                    .then(|| overrides.changed_group_overrides(previous, parent, version))
+                    .into_iter()
+                    .flatten();
+                for name in edges(body)
+                    .map(|(_, n, _)| n.as_str())
+                    .chain(
+                        graph::section(&doc["packages"][pkg], "peerDependencies")
+                            .into_iter()
+                            .flatten()
+                            .map(|(n, _)| n.as_str()),
+                    )
+                    .chain(group_names)
+                {
                     if names.contains(name) {
                         override_edits.entry(pkg).or_default().insert(name);
                     }
@@ -337,10 +350,8 @@ fn changed_override_edges<'a>(
         // parent/child selector once, independent of the number of instances.
         override_edits.retain(|pkg, children| {
             let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
-            children.retain(|name| {
-                previous.relevant(name, parent, version)
-                    != overrides.relevant(name, parent, version)
-            });
+            children
+                .retain(|name| !previous.same_applicable_rules(overrides, name, parent, version));
             !children.is_empty()
         });
     }

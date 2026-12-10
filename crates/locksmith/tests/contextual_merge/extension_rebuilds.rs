@@ -645,3 +645,46 @@ fn removed_overrides_recover_extension_declarations_from_unmodified_sources() {
         }
     }
 }
+
+#[test]
+fn shadowed_production_extension_preserves_optional_edge() {
+    let parse = |v: serde_json::Value| Lockfile::parse(&v.to_string()).unwrap();
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+    let before = WorkspaceConfig::default();
+    let settings = json!({"packageExtensions":{"parent":{"dependencies":{"existing":"^2"}}},
+        "overrides":{"parent>existing:prod":"2.0.0"}});
+    let after = cfg(&settings);
+    let source = parse(
+        json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},"existing@1.0.0":{"resolution":{"integrity":"sha512-existing"}}},
+            "snapshots":{"parent@1.0.0":{"optionalDependencies":{"existing":"1.0.0"}},"existing@1.0.0":{}}
+        }),
+    );
+    let donor = parse(
+        json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "packageExtensionsChecksum":"sha256-extension","overrides":settings["overrides"],
+        "importers":{".":{}}, "packages":{}, "snapshots":{}}),
+    );
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"parent":"1.0.0"}}))]);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&RegistryRequest::Manifest{name:"parent".into(),version:"1.0.0".into()},json!({"name":"parent","version":"1.0.0","optionalDependencies":{"existing":"1.0.0"},"dist":{"integrity":integrity,"tarball":"https://example.org/parent/-/parent-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+    let merged = merge(
+        &source,
+        &source,
+        &donor,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &before, &after],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: Some(&registry),
+        }),
+    )
+    .unwrap();
+    let snapshot = &merged.project().unwrap()["snapshots"]["parent@1.0.0"];
+    assert_eq!(snapshot["optionalDependencies"]["existing"], "1.0.0");
+    assert!(snapshot["dependencies"].get("existing").is_none());
+}

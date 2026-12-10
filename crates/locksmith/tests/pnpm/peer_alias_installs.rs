@@ -356,6 +356,10 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         "* >=0.0.0",
         "* ^0",
         "* ^0.0",
+        "* ^0.x",
+        "* ^0.X.0",
+        "* 0.x",
+        "* ~0",
     ] {
         let snapshot = format!("consumer@1.0.0(host@{version})");
         let host = format!("host@{version}");

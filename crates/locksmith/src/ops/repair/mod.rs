@@ -313,7 +313,11 @@ impl RepairInput {
                         graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
                     }
                 };
-            let plan = crate::resolve::extensions::plan_scoped(&scope, context.configuration)?;
+            let plan = crate::resolve::extensions::plan_scoped(
+                &scope,
+                context.configuration,
+                context.registry,
+            )?;
             if !plan.is_empty() {
                 plan.apply(result.to_mut());
                 if !seen.insert(crate::model::checksum::json_sha256(&result)) {

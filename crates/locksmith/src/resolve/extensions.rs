@@ -37,8 +37,9 @@ pub(crate) fn plan(
     graph: graph::RawGraph<'_>,
     cfg: &WorkspaceConfig,
     installed: Option<&Value>,
+    registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
-    plan_inner(graph.document(), cfg, installed, None)
+    plan_inner(graph.document(), cfg, installed, None, registry)
 }
 
 /// Repair may preserve unrelated stale records. Its verified reachable scope
@@ -46,8 +47,9 @@ pub(crate) fn plan(
 pub(crate) fn plan_scoped(
     graph: &graph::ScopedGraph<'_>,
     cfg: &WorkspaceConfig,
+    registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
-    plan_inner(graph.document(), cfg, None, Some(graph.closure()))
+    plan_inner(graph.document(), cfg, None, Some(graph.closure()), registry)
 }
 
 fn plan_inner(
@@ -55,6 +57,7 @@ fn plan_inner(
     cfg: &WorkspaceConfig,
     installed: Option<&Value>,
     reachable: Option<&graph::DependencyClosure>,
+    registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
     let mut plan = Plan::default();
     let Some(extensions) = cfg
@@ -107,14 +110,29 @@ fn plan_inner(
                 continue;
             }
             let relevant = overrides.relevant(name, parent, version);
-            if !manifest::OverrideTarget::all_unconditional(&relevant) {
-                continue;
-            }
-            let Some(declaration) = value.as_str() else {
+            let spec = if relevant.iter().any(|rule| rule.requires_authored_group()) {
+                // A real publication can shadow an extension or promote a
+                // peer. A snapshot group cannot establish the authored role.
+                super::published::effective_ordinary_declaration(
+                    registry,
+                    cfg,
+                    &overrides,
+                    pkg,
+                    release,
+                    name,
+                    "original declaration is needed to repair a group-qualified extension",
+                )?
+                .filter(|role| role.group == "dependencies" && role.overridden)
+                .map(|role| std::borrow::Cow::Owned(role.specifier))
+            } else if manifest::OverrideTarget::all_unconditional(&relevant) {
+                let Some(declaration) = value.as_str() else {
+                    continue;
+                };
+                overrides.apply(&identity, ".", name, declaration, Some("dependencies"))?
+            } else {
                 continue;
             };
-            if let Some(spec) =
-                overrides.apply(&identity, ".", name, declaration, Some("dependencies"))?
+            if let Some(spec) = spec
                 && pin::alias(&spec)
                     .map_or(spec.as_ref(), |(_, v)| v)
                     .parse::<node_semver::Version>()
@@ -288,4 +306,67 @@ fn verify_provider(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod authored_group_contract {
+    use super::*;
+    use crate::{DocumentKind, RegistryMetadata, RegistryRequest};
+    use serde_json::json;
+
+    #[test]
+    fn group_qualified_extension_repair_uses_published_role() {
+        let settings = json!({"overrides":{"host>leaf:prod":"2.0.0"},
+            "packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.25.1".parse().unwrap()).unwrap();
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let mut doc = json!({"overrides":settings["overrides"],"packages":{
+            "host@1.0.0":{"resolution":{"integrity":integrity}},
+            "leaf@1.0.0":{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}}
+        },"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+        let plan_for = |doc: &Value, registry| {
+            plan(
+                graph::RawGraph::new(doc, DocumentKind::Project),
+                &cfg,
+                None,
+                registry,
+            )
+        };
+        assert!(matches!(
+            plan_for(&doc, None),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
+        let plan = plan_for(&doc, Some(&registry)).unwrap();
+        assert!(!plan.is_empty());
+        plan.apply(&mut doc);
+        assert_eq!(
+            doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+            "2.0.0"
+        );
+        assert!(plan_for(&doc, Some(&registry)).unwrap().is_empty());
+        // The planner must not invent an authored selector from a malformed
+        // extension value, even when an unconditional override is present.
+        let malformed = json!({"overrides":{"host>leaf":"2.0.0"},
+            "packageExtensions":{"host":{"dependencies":{"leaf":null}}}});
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&malformed, &"12.25.1".parse().unwrap()).unwrap();
+        doc["overrides"] = malformed["overrides"].clone();
+        assert!(
+            super::plan(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                None,
+                None
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
 }

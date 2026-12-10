@@ -698,6 +698,22 @@ impl<'a> Overrides<'a> {
             .all(|name| self.same_applicable_rules(other, name, parent, version))
     }
 
+    /// Group-qualified rule changes require the authored dependency role
+    /// regardless of the installed edge or whether its selected pin changed.
+    pub(crate) fn changed_group_rule(
+        &self,
+        previous: &Self,
+        name: &str,
+        parent: &str,
+        version: &str,
+    ) -> bool {
+        self.relevant(name, parent, version)
+            .iter()
+            .chain(&previous.relevant(name, parent, version))
+            .any(|rule| rule.requires_authored_group())
+            && !self.same_applicable_rules(previous, name, parent, version)
+    }
+
     /// Group-qualified changes can alter a recorded peer's role even when
     /// the package manager version did not change.
     pub(crate) fn changed_group_overrides(
@@ -709,13 +725,7 @@ impl<'a> Overrides<'a> {
         self.group_names
             .union(&previous.group_names)
             .copied()
-            .filter(|name| {
-                self.relevant(name, parent, version)
-                    .iter()
-                    .chain(&previous.relevant(name, parent, version))
-                    .any(|rule| rule.requires_authored_group())
-                    && !self.same_applicable_rules(previous, name, parent, version)
-            })
+            .filter(|name| self.changed_group_rule(previous, name, parent, version))
             .collect()
     }
 

@@ -524,6 +524,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
     let mut samples = std::collections::HashMap::new();
+    let mut group_edits = std::collections::HashMap::new();
     for (key, body) in graph::section(base, "snapshots").into_iter().flatten() {
         samples.entry(pin::package_key(key)).or_insert(body);
     }
@@ -560,6 +561,9 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 }
             }
         }
+        let changed_groups = group_edits
+            .entry(pkg)
+            .or_insert_with(|| current.changed_group_overrides(&previous, parent, version));
         let changed_edges = super::edges(body)
             .map(|(_, n, _)| n.as_str())
             .chain(
@@ -569,8 +573,8 @@ pub(in crate::ops::converge) fn check_installed_rules(
             )
             .filter(|n| changed.contains(*n))
             .chain(expected[1][0].keys().chain(expected[1][1].keys()).copied())
+            .chain(changed_groups.iter().copied())
             .collect::<BTreeSet<_>>();
-        let changed_groups = current.changed_group_overrides(&previous, parent, version);
         for name in changed_edges {
             if new_pkg["peerDependencies"].get(name).is_some() {
                 continue;
@@ -594,16 +598,15 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 && previous_edge.is_some();
             let group_changed = changed_groups.contains(&name);
             let identity = serde_json::json!({"name":parent,"version":version});
-            let extension_removed = if !competing && let Some((spec, group)) = ext {
+            let extension_removed = if !competing
+                && !group_changed
+                && let Some((spec, group)) = ext
+            {
                 current.apply(&identity, ".", name, spec, group)?.is_none()
             } else {
                 false
             };
-            let verify_removal = extension_removed
-                && (pin.is_some()
-                    || previous_edge.is_some()
-                    || registry.is_some_and(|r| r.releases.contains_key(pkg)));
-            let (spec, published_group) = if competing || verify_removal || group_changed {
+            let (spec, published_group) = if competing || extension_removed || group_changed {
                 let role = resolve::published::effective_ordinary_declaration(
                     registry,
                     after,
@@ -631,7 +634,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 (None, Some(_)) => false,
                 (Some(s), Some((group, p)))
                     if competing
-                        || verify_removal
+                        || extension_removed
                         || group_changed
                         || overridden
                         || previous_edge.is_none() =>
@@ -759,6 +762,35 @@ mod override_transition_contracts {
         assert!(check(&donor, Some(&registry)).is_err());
         donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
         check(&donor, Some(&registry)).unwrap();
+        // Both installed graphs can omit an edge removed by the old rule.
+        // A changed role must still be checked with the publication.
+        let mut removed = base.clone();
+        removed["overrides"] = json!({"host>leaf:prod":"-"});
+        removed["snapshots"]["host@1.0.0"] = json!({});
+        let removed_config =
+            WorkspaceConfig::from_pnpm_version(&json!({"overrides":removed["overrides"]}), &runner)
+                .unwrap();
+        let missing_policy =
+            crate::model::config::ResolutionCompatibility::new(&removed_config, &after, &removed);
+        let mut missing_edge = donor.clone();
+        missing_edge["snapshots"]["host@1.0.0"] = json!({});
+        let check_missing = |registry| {
+            check_installed_rules(
+                [&removed, &missing_edge],
+                [&removed_config, &after],
+                &missing_policy,
+                &changed,
+                registry,
+            )
+        };
+        assert!(matches!(
+            check_missing(None),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+        assert!(check_missing(Some(&registry)).is_err());
     }
 
     #[test]

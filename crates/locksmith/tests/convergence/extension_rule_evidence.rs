@@ -829,3 +829,64 @@ fn removing_a_shadowed_extension_does_not_remove_the_published_edge() {
         );
     }
 }
+
+#[test]
+fn changed_group_rules_verify_equal_and_absent_installed_pins() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let runner = "12.25.1".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let rules = json!({"host>extra:prod":"2.0.0"});
+    let after = WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner).unwrap();
+    let (_, baseline) = configured_edge("dependencies", None, "1.0.0", None, false);
+    let mut donor = baseline.project().unwrap().clone();
+    donor["overrides"] = rules;
+    let stale = parse(donor.clone());
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &host_manifest(),
+            json!({"name":"host","version":"1.0.0","dependencies":{"extra":"^1"},
+        "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let check = |base: &Lockfile, installed: &Lockfile, from: &WorkspaceConfig, evidence| {
+        converge(
+            base,
+            installed,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(from),
+                configuration: Some(&after),
+                registry: evidence,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(
+        check(&baseline, &stale, &before, None),
+        Err(LockfileError::ResolutionRequired {
+            request: Some(_),
+            ..
+        })
+    ));
+    assert!(check(&baseline, &stale, &before, Some(&registry)).is_err());
+    let mut removed = baseline.project().unwrap().clone();
+    removed["overrides"] = json!({"host>extra:prod":"-"});
+    removed["snapshots"]["host@1.0.0"] = json!({});
+    let removed_config =
+        WorkspaceConfig::from_pnpm_version(&json!({"overrides":removed["overrides"]}), &runner)
+            .unwrap();
+    donor["snapshots"]["host@1.0.0"] = json!({});
+    let removed = parse(removed);
+    let missing = parse(donor);
+    assert!(matches!(
+        check(&removed, &missing, &removed_config, None),
+        Err(LockfileError::ResolutionRequired {
+            request: Some(_),
+            ..
+        })
+    ));
+    assert!(check(&removed, &missing, &removed_config, Some(&registry)).is_err());
+}

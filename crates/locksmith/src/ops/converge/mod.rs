@@ -269,6 +269,7 @@ fn finish_converged_project(
             graph::RawGraph::new(project, DocumentKind::Project),
             config,
             candidate.project(),
+            options.registry,
         )?;
         if !plan.is_empty() {
             let project = result
@@ -289,6 +290,7 @@ fn finish_converged_project(
                     graph::RawGraph::new(project, DocumentKind::Project),
                     config,
                     candidate.project(),
+                    options.registry,
                 )?;
             }
             if no_orphans {
