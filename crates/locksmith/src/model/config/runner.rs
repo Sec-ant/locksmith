@@ -134,6 +134,12 @@ impl<'a> RunnerSemantics<'a> {
         })
     }
 
+    /// Native peer-range normalization began validating npm's strict grammar
+    /// in 12.22, before handing a valid range to the native comparator.
+    pub(crate) fn strict_native_peer_ranges(self) -> bool {
+        self.major_at_least(12) && self.at_least((12, 22, 0))
+    }
+
     /// Default override tie-breaking rule; explicit API overrides may replace it.
     pub fn override_tie_break(self) -> OverrideTieBreak {
         if self.major_at_least(12) {

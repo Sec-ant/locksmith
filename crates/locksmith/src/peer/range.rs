@@ -20,6 +20,9 @@ pub enum PeerVersionMatching {
     Pnpm11,
     /// Native resolver and install-time peer check.
     Pnpm12,
+    /// Native resolver after the strict peer-range validation boundary.
+    #[serde(rename = "pnpm12")]
+    Pnpm12Strict,
     /// Report a definite result when all supported resolvers agree.
     Unspecified,
 }
@@ -31,9 +34,32 @@ impl PeerVersionMatching {
             Some(9) => Self::Pnpm9,
             Some(10) => Self::Pnpm10,
             Some(11) => Self::Pnpm11,
+            Some(12)
+                if crate::model::config::RunnerSemantics::for_version(version)
+                    .strict_native_peer_ranges() =>
+            {
+                Self::Pnpm12Strict
+            }
             Some(12) => Self::Pnpm12,
             _ => Self::Unspecified,
         }
+    }
+
+    fn native(self) -> bool {
+        matches!(self, Self::Pnpm12 | Self::Pnpm12Strict)
+    }
+
+    fn parse_range(self, text: &str) -> Option<Alternative> {
+        if self == Self::Pnpm12Strict
+            && crate::model::manifest::NpmRange::parse_with_syntax(
+                text,
+                crate::model::config::NpmRangeSyntax::OrderedWildcards,
+            )
+            .is_none()
+        {
+            return None;
+        }
+        Alternative::parse(text, self.native())
     }
 }
 
@@ -85,7 +111,7 @@ impl PeerRange {
     pub(crate) fn new(wanted: &str, mode: PeerVersionMatching) -> Self {
         use PeerVersionMatching::*;
         let policies: &[_] = match mode {
-            Unspecified => &[Pnpm10, Pnpm11, Pnpm12],
+            Unspecified => &[Pnpm10, Pnpm11, Pnpm12, Pnpm12Strict],
             _ => std::slice::from_ref(&mode),
         };
         Self(
@@ -135,7 +161,9 @@ impl ParsedRange {
     fn new(wanted: &str, mode: PeerVersionMatching) -> Self {
         let schemes = matches!(
             mode,
-            PeerVersionMatching::Pnpm11 | PeerVersionMatching::Pnpm12
+            PeerVersionMatching::Pnpm11
+                | PeerVersionMatching::Pnpm12
+                | PeerVersionMatching::Pnpm12Strict
         );
         // The older JS resolver strips exactly one leading workspace: prefix.
         let wanted = if schemes {
@@ -152,20 +180,19 @@ impl ParsedRange {
         for arm in wanted.split("||").map(str::trim) {
             let workspace = schemes.then(|| arm.strip_prefix("workspace:")).flatten();
             let spec = workspace.unwrap_or(arm);
-            let native = mode == PeerVersionMatching::Pnpm12;
-            let parsed = Alternative::parse(spec, native).or_else(|| {
+            let parsed = mode.parse_range(spec).or_else(|| {
                 if !schemes {
                     return None;
                 }
                 if workspace.is_some() {
-                    return Alternative::parse("*", native);
+                    return mode.parse_range("*");
                 }
                 let (scheme, body) = spec.split_once(':')?;
                 if scheme.is_empty() || scheme == "catalog" {
                     return None;
                 }
-                Alternative::parse(body, native)
-                    .or_else(|| Alternative::parse(body.rsplit_once('@')?.1, native))
+                mode.parse_range(body)
+                    .or_else(|| mode.parse_range(body.rsplit_once('@')?.1))
             });
             if let Some(range) = parsed {
                 result.arms.push(range);
@@ -178,6 +205,25 @@ impl ParsedRange {
     }
 
     fn accepts(&self, version: &Version, inspection: bool) -> bool {
+        if self.mode.native() && inspection {
+            return self.arms.iter().any(|arm| {
+                let primary = arm
+                    .native_primary
+                    .as_ref()
+                    .map_or(arm.range.as_ref(), Option::as_ref);
+                primary.is_some_and(|range| range.satisfies(version))
+                    || version.is_prerelease()
+                        && arm
+                            .pnpm12_range
+                            .as_ref()
+                            .and_then(|(text, cached)| {
+                                cached
+                                    .get_or_init(|| native_inspection_range(text))
+                                    .as_ref()
+                            })
+                            .is_some_and(|range| range.satisfies_with_prerelease(version, true))
+            });
+        }
         if !version.is_prerelease() || self.mode == PeerVersionMatching::Semver {
             return self
                 .arms
@@ -186,21 +232,6 @@ impl ParsedRange {
         }
         let core = Version::from((version.major(), version.minor(), version.patch()));
         self.arms.iter().any(|arm| {
-            if self.mode == PeerVersionMatching::Pnpm12 && inspection {
-                return arm
-                    .range
-                    .as_ref()
-                    .is_some_and(|range| range.satisfies(version))
-                    || arm
-                        .pnpm12_range
-                        .as_ref()
-                        .and_then(|(text, cached)| {
-                            cached
-                                .get_or_init(|| native_inspection_range(text))
-                                .as_ref()
-                        })
-                        .is_some_and(|range| range.satisfies_with_prerelease(version, true));
-            }
             let Some(range) = arm.range.as_ref() else {
                 return false;
             };
@@ -208,7 +239,7 @@ impl ParsedRange {
                 .as_ref()
                 .is_none_or(|upper| core < *upper)
                 && range.satisfies_with_prerelease(version, true)
-                || !(inspection && self.mode == PeerVersionMatching::Pnpm12)
+                || !(inspection && self.mode.native())
                     && !arm.explicit_prerelease
                     && range.satisfies(&core)
         })
@@ -253,29 +284,78 @@ fn comparator(text: &str) -> &str {
 // The npm parser still governs ordinary semver matching. Native inspection
 // first tries that parser and only compares these explicit bounds for a
 // prerelease. Keep the specificity separately from the padded numeric version.
-fn native_comparator(term: &str) -> Option<Range> {
-    #[derive(Clone, Copy)]
-    enum Operator {
-        Bare,
-        Gte,
-        Lte,
-        Gt,
-        Lt,
-        Caret,
-        Tilde,
+#[derive(Clone, Copy)]
+enum Operator {
+    Bare,
+    Gte,
+    Lte,
+    Gt,
+    Lt,
+    Caret,
+    Tilde,
+}
+
+impl Operator {
+    fn split(term: &str) -> (Self, &str) {
+        use Operator::*;
+        [
+            (">=", Gte),
+            ("<=", Lte),
+            (">", Gt),
+            ("<", Lt),
+            ("^", Caret),
+            ("~", Tilde),
+        ]
+        .into_iter()
+        .find_map(|(prefix, operator)| term.strip_prefix(prefix).map(|body| (operator, body)))
+        .unwrap_or((Bare, term))
     }
+
+    // pnpm uses a fork of node-semver. Its primary comparator maps a
+    // wildcard major to an unbounded inclusive lower bound for <=,
+    // and to an exclusive zero lower bound for >. Its prerelease fallback
+    // instead treats an unspecified major as wholly unbounded.
+    fn primary_wildcard(self, body: &str) -> Option<&'static str> {
+        let entirely_wildcard =
+            !body.is_empty() && body.split('.').all(|part| matches!(part, "*" | "x" | "X"));
+        match (self, entirely_wildcard) {
+            (Self::Gt, true) => Some(">0.0.0"),
+            (Self::Lte, true) => Some(">=0.0.0"),
+            _ => None,
+        }
+    }
+}
+
+fn native_primary(text: &str) -> Option<Option<Range>> {
+    // The common parser is already equivalent for ordinary comparators.
+    // Reparse only when one of the native fork's wildcard operators occurs.
+    // A separate primary range preserves npm semantics for selecting new pins.
+    if !text.contains(['x', 'X', '*']) || !(text.contains('>') || text.contains("<=")) {
+        return None;
+    }
+    let mut tokens = text.split_whitespace().peekable();
+    let mut changed = false;
+    let mut normalized = String::new();
+    while let Some(token) = tokens.next() {
+        let term: Cow<'_, str> = if matches!(token, ">" | "<=") && tokens.peek().is_some() {
+            format!("{token}{}", tokens.next().unwrap()).into()
+        } else {
+            token.into()
+        };
+        let (operator, body) = Operator::split(&term);
+        let value = operator.primary_wildcard(body);
+        changed |= value.is_some();
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(value.unwrap_or(&term));
+    }
+    changed.then(|| Alternative::parse(&normalized, false).and_then(|a| a.range))
+}
+
+fn native_comparator(term: &str) -> Option<Range> {
     use Operator::*;
-    let (operator, body) = [
-        (">=", Gte),
-        ("<=", Lte),
-        (">", Gt),
-        ("<", Lt),
-        ("^", Caret),
-        ("~", Tilde),
-    ]
-    .into_iter()
-    .find_map(|(prefix, operator)| term.strip_prefix(prefix).map(|body| (operator, body)))
-    .unwrap_or((Bare, term));
+    let (operator, body) = Operator::split(term);
     let specificity = body
         .split('.')
         .take(3)
@@ -355,6 +435,7 @@ struct Alternative {
     range: Option<Range>,
     partial_ceiling: Option<Version>,
     explicit_prerelease: bool,
+    native_primary: Option<Option<Range>>,
     pnpm12_range: Option<(Box<str>, std::sync::OnceLock<Option<Range>>)>,
 }
 
@@ -408,6 +489,7 @@ impl Alternative {
             range,
             partial_ceiling,
             explicit_prerelease,
+            native_primary: if native { native_primary(text) } else { None },
             pnpm12_range: native.then(|| (text.into(), std::sync::OnceLock::new())),
         })
     }
@@ -416,6 +498,55 @@ impl Alternative {
 #[cfg(test)]
 mod prerelease_policies {
     use super::*;
+
+    #[test]
+    fn native_primary_and_prerelease_fallback_preserve_the_runner_dialect() {
+        let old = PeerVersionMatching::for_pnpm(Some(&Version::parse("12.21.0").unwrap()));
+        let strict = PeerVersionMatching::for_pnpm(Some(&Version::parse("12.22.0").unwrap()));
+        assert_eq!(old, PeerVersionMatching::Pnpm12);
+        assert_eq!(strict, PeerVersionMatching::Pnpm12Strict);
+        for mode in [old, strict] {
+            for wildcard in ["*", "x", "X", "*.*"] {
+                for (operator, stable_zero, stable_later) in [
+                    (">", false, true),
+                    ("<=", true, true),
+                    ("<", false, false),
+                    (">=", true, true),
+                ] {
+                    for separator in ["", " "] {
+                        let wanted = format!("{operator}{separator}{wildcard}");
+                        let range = PeerRange::new(&wanted, mode);
+                        assert_eq!(
+                            range.accepts_for_inspection(&Version::parse("0.0.0").unwrap()),
+                            stable_zero,
+                            "{wanted}"
+                        );
+                        assert_eq!(
+                            range.accepts_for_inspection(&Version::parse("2.0.0").unwrap()),
+                            stable_later,
+                            "{wanted}"
+                        );
+                    }
+                }
+            }
+        }
+        // Native 12.22 applies strict npm grammar before native matching;
+        // a rejected mixed hyphen arm is reported as opaque/accepted,
+        // not a definite mismatch. Earlier runners interpret it loosely.
+        let version = Version::parse("2.0.0").unwrap();
+        assert_eq!(
+            PeerRange::new("* 0 - 1", old).check(&version),
+            Some((PeerStatus::OutOfRange, Disposition::Rejected, None))
+        );
+        assert_eq!(
+            PeerRange::new("* 0 - 1", strict).check(&version),
+            Some((
+                PeerStatus::Unknown,
+                Disposition::Accepted,
+                Some(UnknownReason::OpaqueSpecifier)
+            ))
+        );
+    }
 
     #[test]
     fn pnpm12_unbounded_ranges_accept_zero_prereleases() {

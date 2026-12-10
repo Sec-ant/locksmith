@@ -293,6 +293,7 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
         PeerVersionMatching::Pnpm10,
         PeerVersionMatching::Pnpm11,
         PeerVersionMatching::Pnpm12,
+        PeerVersionMatching::Pnpm12Strict,
         PeerVersionMatching::Unspecified,
     ] {
         let rules = PeerRules {
@@ -315,6 +316,14 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
             (">1", "2.1.0", true),
             ("1.0.0 - 3.0.0", "2.1.0", true),
         ] {
+            let satisfies = if wanted == ">*" {
+                matches!(
+                    policy,
+                    PeerVersionMatching::Pnpm12 | PeerVersionMatching::Pnpm12Strict
+                )
+            } else {
+                satisfies
+            };
             let report = inspect(
                 &lock(&binding(wanted, version, json!({"resolution":{}}))),
                 &rules,
@@ -328,8 +337,23 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
             );
             if !satisfies {
                 let g = &report.peers[0];
-                assert_eq!(g.requirement.status, PeerStatus::OutOfRange);
-                assert_eq!(g.requirement.disposition, Disposition::Rejected);
+                let ambiguous = wanted == ">*" && policy == PeerVersionMatching::Unspecified;
+                assert_eq!(
+                    g.requirement.status,
+                    if ambiguous {
+                        PeerStatus::Unknown
+                    } else {
+                        PeerStatus::OutOfRange
+                    }
+                );
+                assert_eq!(
+                    g.requirement.disposition,
+                    if ambiguous {
+                        Disposition::Unknown
+                    } else {
+                        Disposition::Rejected
+                    }
+                );
                 assert!(g.matching_versions_in_lock.is_empty());
             }
         }

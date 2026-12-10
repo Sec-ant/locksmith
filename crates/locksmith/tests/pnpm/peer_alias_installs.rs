@@ -333,86 +333,107 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let version = "0.0.0-alpha.1";
-    let manifest = json!({"private":true,"name":"fixture",
-        "dependencies":{"consumer":"1.0.0","host":version}});
-    fs::write(root.path().join("package.json"), manifest.to_string()).unwrap();
-    for wanted in [
-        "*",
-        "x",
-        "X",
-        "*.*",
-        "*.0",
-        "x.1.2",
-        "workspace:*",
-        "^2 || *",
-        "* <1.0.0",
-        "* *",
-        ">=*",
-        ">*",
-        ">=0.0.0-0",
-        "0.x",
-        "^0.0.0",
-        ">=0.0.0",
-        "* >=0.0.0",
-        "* ^0",
-        "* ^0.0",
-        "* ^0.x",
-        "* ^0.X.0",
-        "* 0.x",
-        "* ~0",
+    for version in [
+        "0.0.0-alpha.1",
+        "0.0.0",
+        "0.1.0-beta.1",
+        "0.1.0",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "2.0.0-beta.1",
+        "2.0.0",
     ] {
-        let snapshot = format!("consumer@1.0.0(host@{version})");
-        let host = format!("host@{version}");
-        let doc = json!({
-            "lockfileVersion":"9.0",
-            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
-            "importers":{".":{"dependencies":{
-                "consumer":{"specifier":"1.0.0","version":format!("1.0.0(host@{version})")},
-                "host":{"specifier":version,"version":version}
-            }}},
-            "packages":{
-                "consumer@1.0.0":{"resolution":{"integrity":"sha512-x"},"peerDependencies":{"host":wanted}},
-                (&host):{"resolution":{"integrity":"sha512-x"}}
-            },
-            "snapshots":{(&snapshot):{"dependencies":{"host":version}},(&host):{}}
-        });
-        let lock = Lockfile::parse(&doc.to_string()).unwrap();
-        fs::write(
-            root.path().join("pnpm-lock.yaml"),
-            lock.to_yaml(Default::default()).unwrap(),
-        )
-        .unwrap();
-        let output = Command::new(env::var_os("PNPM_BIN").unwrap())
-            .current_dir(root.path())
-            .env("CI", "true")
-            .args(["peers", "check", "--json"])
-            .output()
-            .unwrap();
-        let native: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-            panic!(
-                "invalid native peer report for {wanted}: {err}, {}",
-                String::from_utf8_lossy(&output.stderr)
+        let manifest = json!({"private":true,"name":"fixture",
+        "dependencies":{"consumer":"1.0.0","host":version}});
+        fs::write(root.path().join("package.json"), manifest.to_string()).unwrap();
+        for wanted in [
+            "*",
+            "x",
+            "X",
+            "*.*",
+            "*.0",
+            "x.1.2",
+            "workspace:*",
+            "^2 || *",
+            "* <1.0.0",
+            "* *",
+            ">=*",
+            ">*",
+            "<=*",
+            "<*",
+            "* 0 - 1",
+            ">=0.0.0-0",
+            "0.x",
+            "^0.0.0",
+            ">=0.0.0",
+            "* >=0.0.0",
+            "* ^0",
+            "* ^0.0",
+            "* ^0.x",
+            "* ^0.X.0",
+            "* 0.x",
+            "* ~0",
+        ] {
+            let snapshot = format!("consumer@1.0.0(host@{version})");
+            let host = format!("host@{version}");
+            let doc = json!({
+                "lockfileVersion":"9.0",
+                "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                "importers":{".":{"dependencies":{
+                    "consumer":{"specifier":"1.0.0","version":format!("1.0.0(host@{version})")},
+                    "host":{"specifier":version,"version":version}
+                }}},
+                "packages":{
+                    "consumer@1.0.0":{"resolution":{"integrity":"sha512-x"},"peerDependencies":{"host":wanted}},
+                    (&host):{"resolution":{"integrity":"sha512-x"}}
+                },
+                "snapshots":{(&snapshot):{"dependencies":{"host":version}},(&host):{}}
+            });
+            let lock = Lockfile::parse(&doc.to_string()).unwrap();
+            fs::write(
+                root.path().join("pnpm-lock.yaml"),
+                lock.to_yaml(Default::default()).unwrap(),
             )
-        });
-        let native_bad = native.as_object().unwrap().values().any(|member| {
-            member["bad"]
-                .get("host")
-                .is_some_and(|findings| findings.as_array().is_some_and(|items| !items.is_empty()))
-        });
-        let report = locksmith::inspect(
-            &lock,
-            &PeerRules {
-                version_matching: PeerVersionMatching::Pnpm12,
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-        let actual = report
-            .peers
-            .iter()
-            .any(|group| group.requirement.status == locksmith::PeerStatus::OutOfRange);
-        assert_eq!(actual, native_bad, "{wanted}: {native}");
+            .unwrap();
+            let output = Command::new(env::var_os("PNPM_BIN").unwrap())
+                .current_dir(root.path())
+                .env("CI", "true")
+                .args(["peers", "check", "--json"])
+                .output()
+                .unwrap();
+            let native: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+                panic!(
+                    "invalid native peer report for {wanted}: {err}, {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            assert!(
+                matches!(output.status.code(), Some(0 | 1)),
+                "{version} {wanted}: {native}"
+            );
+            assert!(
+                native.get("error").is_none(),
+                "{version} {wanted}: {native}"
+            );
+            let native_bad = native.as_object().unwrap().values().any(|member| {
+                member["bad"].get("host").is_some_and(|findings| {
+                    findings.as_array().is_some_and(|items| !items.is_empty())
+                })
+            });
+            let report = locksmith::inspect(
+                &lock,
+                &PeerRules {
+                    version_matching: PeerVersionMatching::for_pnpm(Some(super::pnpm_version())),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let actual = report
+                .peers
+                .iter()
+                .any(|group| group.requirement.status == locksmith::PeerStatus::OutOfRange);
+            assert_eq!(actual, native_bad, "{wanted}: {native}");
+        }
     }
 }
