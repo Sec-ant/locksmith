@@ -13,6 +13,8 @@ benchmarks:
     exec: benchmarks/cli validate-workspace
   - name: Converge optional peer drift after an install
     exec: benchmarks/cli converge
+  - name: Converge a runner migration with independent source retries
+    exec: benchmarks/cli converge-migration-retries
   - name: Repair a missing snapshot from Git history
     exec: benchmarks/cli repair
   - name: Inspect peer bindings and workspace reachability

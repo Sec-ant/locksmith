@@ -114,6 +114,7 @@ fn main() -> io::Result<ExitCode> {
         "registry-64",
         "registry-512",
         "converge",
+        "converge-migration-retries",
         "repair",
     ] {
         regressed |= compare(command, [base, head])?;

@@ -105,8 +105,46 @@ function inspection(path) {
   writeYaml(path, doc);
 }
 
+// Eight independent baseline-only releases require publication evidence after
+// a runner and override change. The remaining shared chain has exact records
+// in both installs; retries must preserve it without rebuilding its evidence.
+function migration(directory) {
+  mkdirSync(directory);
+  for (const [side, runner, version, override] of [
+    ['before', '11.25.0', '1.0.0', '^5.0.0'],
+    ['after', '12.16.1', '1.1.0', '^6.0.0'],
+  ]) {
+    const path = join(directory, side);
+    mkdirSync(path);
+    const doc = graph();
+    doc.settings = {autoInstallPeers: true, excludeLinksFromLockfile: false};
+    doc.overrides = {chokidar: override};
+    const dependencies = {};
+    const manifest = {name: 'migration', private: true, packageManager: `pnpm@${runner}`, dependencies};
+    const root = doc.importers['.'] = {dependencies: {}};
+    for (let index = 0; index < 8; index++) {
+      const name = `root-${index}`;
+      dependencies[name] = '^1';
+      root.dependencies[name] = {specifier: '^1', version};
+      pkg(doc, name, version);
+      snapshot(doc, name, version);
+    }
+    dependencies['z-shared'] = '1.0.0';
+    root.dependencies['z-shared'] = {specifier: '1.0.0', version: '1.0.0'};
+    for (let index = 0; index < 700; index++) {
+      const name = index === 0 ? 'z-shared' : `shared-${index}`;
+      pkg(doc, name);
+      snapshot(doc, name, '1.0.0', index < 699 ? {[`shared-${index + 1}`]: '1.0.0'} : undefined);
+    }
+    writeFileSync(join(path, 'package.json'), JSON.stringify(manifest));
+    writeFileSync(join(path, 'pnpm-workspace.yaml'), JSON.stringify({packages: [], pmOnFail: 'ignore', overrides: doc.overrides}));
+    writeYaml(join(path, 'pnpm-lock.yaml'), doc);
+  }
+}
+
 const root = process.argv[2];
 ownership(join(root, 'peer-shared'), 512, 384, 1, 512);
 ownership(join(root, 'peer-disjoint'), 256, 32, 256, 1);
 ownership(join(root, 'peer-many'), 408, 768, 10, 408, 128);
 inspection(join(root, 'inspect-deep.yaml'));
+migration(join(root, 'migration'));

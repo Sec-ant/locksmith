@@ -458,6 +458,7 @@ fn resolve_sources(
         Ok(result)
     };
     let mut preferences = preference::Preferences::default();
+    let retry_indices = std::cell::OnceCell::new();
     let branches = docs;
     loop {
         if let Some(errors) = additional.as_deref_mut() {
@@ -467,7 +468,7 @@ fn resolve_sources(
             Ok(lock) => return Ok(lock),
             Err(AttemptError::ConflictingAliases(error)) => return Err(error.into()),
             Err(AttemptError::MayRetry(error)) => {
-                if !preferences.extend(&error, branches, context) {
+                if !preferences.extend(&error, branches, context, &retry_indices) {
                     return Err(error);
                 }
             }

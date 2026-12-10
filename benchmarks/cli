@@ -15,6 +15,7 @@ case "$1" in
     set -- merge "$graph/base.yaml" "$graph/base.yaml" "$graph/theirs.yaml" --context "$graph/context.json" ;;
   validate-workspace) set -- validate --workspace ;;
   converge) set -- converge HEAD ;;
+  converge-migration-retries) cd "$LOCKSMITH_BENCH_DIR/migration/repository"; set -- converge HEAD ;;
   repair) set -- repair missing-snapshot ;;
   inspect) set -- inspect --json ../inspect.yaml ;;
   inspect-deep) set -- inspect --json ../inspect-deep.yaml ;;

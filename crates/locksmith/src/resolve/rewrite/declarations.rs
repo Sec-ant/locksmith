@@ -901,6 +901,59 @@ mod transition_contracts {
     }
 
     #[test]
+    fn migration_witness_requires_exact_final_snapshot_and_package_records() {
+        let key = "consumer@1.0.0";
+        let package = json!({"resolution":{"integrity":"test"}});
+        let body = json!({"dependencies":{"leaf":"1.0.0"}});
+        let source = json!({"packages":{key:package,"leaf@1.0.0":{}},
+            "snapshots":{key:body,"leaf@1.0.0":{}}});
+        let before =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &"11.28.12".parse().unwrap()).unwrap();
+        let after =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap()).unwrap();
+        for (changed, expected) in [
+            ("none", true),
+            ("body", false),
+            ("package", false),
+            ("child", false),
+            ("hook", false),
+        ] {
+            let mut installed = source.clone();
+            match changed {
+                "body" => installed["snapshots"][key]["dependencies"]["leaf"] = json!("2.0.0"),
+                "package" => installed["packages"][key]["peerDependencies"] = json!({"leaf":"*"}),
+                "hook" => installed["pnpmfileChecksum"] = json!("unexpected"),
+                "child" => {
+                    installed["snapshots"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("leaf@1.0.0");
+                }
+                _ => {}
+            }
+            let docs = [&source, &source, &installed, &source];
+            let mut sources = stage_sources(
+                docs,
+                [&before, &before, &after, &before],
+                &installed,
+                &after,
+                None,
+            );
+            let peers = peer::Merger::new([Some(&source), Some(&source), Some(&installed)]);
+            for migration in [false, true] {
+                sources.prefer_baseline = migration;
+                assert_eq!(
+                    super::super::materialized_migration_witness(
+                        key, 0, &body, &package, &sources, &peers
+                    ),
+                    expected && migration,
+                    "{changed}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recovered_original_peer_range_keeps_its_authored_role() {
         use crate::{RegistryMetadata, RegistryRequest};
         let key = "consumer@1.0.0";

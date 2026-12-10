@@ -47,7 +47,9 @@ pub(super) fn repair_snapshot(
         peers: PeerChanges::default(),
         extended: false,
     };
-    if snapshot_materialized(side, body, sources, peers) {
+    if snapshot_materialized(side, body, sources, peers)
+        || materialized_migration_witness(key, side, body, package, sources, peers)
+    {
         return Ok(unchanged(package.clone()));
     }
     let mut previous = snapshot_providers(key, side, body)?;
@@ -171,6 +173,30 @@ pub(super) fn repair_snapshot(
 }
 
 const SNAPSHOT_DEPENDENCIES: [&str; 2] = ["dependencies", "optionalDependencies"];
+
+// During migration, the preferred baseline can contain the exact snapshot
+// and package already installed under the final configuration. Reuse that
+// independent witness without reinterpreting an unchanged pair of records.
+fn materialized_migration_witness(
+    key: &str,
+    side: usize,
+    body: &Value,
+    package: &Value,
+    sources: &GraphSources<'_>,
+    peers: &peer::Merger<'_>,
+) -> bool {
+    sources.prefer_baseline
+        && sources.order.into_iter().any(|candidate| {
+            let input = &sources.inputs[candidate];
+            candidate != side
+                && input.matches_configuration
+                && input.unchanged_rules
+                && input.compatibility.unchanged(key)
+                && input.document["snapshots"].get(key) == Some(body)
+                && input.document["packages"].get(pin::package_key(key)) == Some(package)
+                && snapshot_materialized(candidate, body, sources, peers)
+        })
+}
 
 fn snapshot_materialized(
     side: usize,

@@ -97,6 +97,18 @@ export LOCKSMITH_BENCH_DIR
 LOCKSMITH_BENCH_DIR=$(cd .. && pwd)
 export LOCKSMITH_OUTPUT="$LOCKSMITH_BENCH_DIR/actual.yaml"
 node "$bench/graph-cases.mjs" "$LOCKSMITH_BENCH_DIR"
+(cd "$LOCKSMITH_BENCH_DIR/migration"
+  mv before repository
+  cd repository
+  git init -q
+  git config user.name Benchmark
+  git config user.email benchmark@example.org
+  git config commit.gpgsign false
+  git config core.hooksPath /dev/null
+  git add .
+  git commit -qm baseline
+  cp -R ../after/. .
+)
 "$bench/cli" merge
 cmp ../merged.yaml ../actual.yaml
 "$bench/cli" merge-context
@@ -104,6 +116,16 @@ cmp ../merged.yaml ../actual.yaml
 "$bench/cli" validate-workspace
 "$bench/cli" converge
 cmp ../ours.yaml ../actual.yaml
+"$bench/cli" converge-migration-retries
+(cd "$LOCKSMITH_BENCH_DIR/migration/repository"
+  cp "$LOCKSMITH_OUTPUT" pnpm-lock.yaml
+  "${LOCKSMITH_BIN:-locksmith}" validate --workspace --no-orphans
+  "${LOCKSMITH_BIN:-locksmith}" converge HEAD > ../repeated.yaml
+  cmp "$LOCKSMITH_OUTPUT" ../repeated.yaml
+  cp ../after/pnpm-lock.yaml pnpm-lock.yaml
+)
+test "$(grep -Ec '^[[:space:]]+"version": "1\.1\.0"$' "$LOCKSMITH_OUTPUT")" -eq 8
+test "$(grep -Ec '^  "(shared-[0-9]+|z-shared)@1\.0\.0":' "$LOCKSMITH_OUTPUT")" -eq 1400
 "$bench/cli" repair
 cmp ../base.yaml ../actual.yaml
 "$bench/cli" inspect
