@@ -1,3 +1,17 @@
+## 0.6.1 (2026-12-10)
+
+### Fixes
+
+- Accept a pnpm 12 bootstrap lock with a matching `@pnpm/exe` pin during workspace validation and lockfile updates.
+- Preserve each workspace’s concrete peer providers when merging or converging locks with shared snapshot identities, including peer cycles beneath a locally shadowed dependency.
+- Show Git's diagnostic when a partial clone cannot fetch a lockfile or workspace manifest.
+- Reduce `inspect` memory and version-parsing work by constructing release reports and peer recommendations on demand.
+- Merge independent edits to the same importer dependency group and omit the group when both branches' deletions leave it empty.
+- Update consumers of nested peer instances when `converge` applies an override to a provider.
+- Apply conditional overrides using the selected pnpm version’s range rules in merge and converge, and use a matching installation or the parent’s published declaration when a runner change can alter an optional dependency.
+- Preserve pnpm's installed peer binding when multiple projects share a snapshot whose key records only the peer's release.
+- Speed up contextual merges with sparse shared peer disputes by querying snapshot ownership without repeatedly traversing overlapping workspace dependency graphs.
+
 ## 0.6.0 (2026-12-08)
 
 ### Breaking Changes
