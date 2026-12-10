@@ -875,8 +875,8 @@ mod override_transition_contracts {
                 ("dependencies", None),
             ] {
                 donor["snapshots"] = json!({});
-                let key = if remove_ordinary && pin.is_some() {
-                    format!("host@1.0.0(leaf@{})", pin.unwrap())
+                let key = if let (true, Some(pin)) = (remove_ordinary, pin) {
+                    format!("host@1.0.0(leaf@{pin})")
                 } else {
                     "host@1.0.0".into()
                 };
