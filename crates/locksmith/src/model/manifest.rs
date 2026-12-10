@@ -105,7 +105,7 @@ pub(crate) fn declarations<'a>(
                     && let Some(version) = runtime["version"].as_str().filter(|v| !v.is_empty())
                 {
                     let specifier = format!("runtime:{version}");
-                    match overrides.select_for_group(manifest, name, &specifier, Some(field))? {
+                    match overrides.select(manifest, name, &specifier, Some(field))? {
                         Some(value) => {
                             if let Some(value) = overrides.resolve(importer, name, value)? {
                                 result.insert(name, (group, value));
@@ -134,7 +134,7 @@ pub(crate) fn declarations<'a>(
             {
                 continue;
             }
-            let replacement = overrides.select_for_group(manifest, name, specifier, Some(field))?;
+            let replacement = overrides.select(manifest, name, specifier, Some(field))?;
             let effective = match replacement {
                 Some(value) => overrides.resolve(importer, name, value)?,
                 None => Some(Cow::Borrowed(specifier)),
@@ -471,6 +471,10 @@ pub(crate) struct OverrideTarget<'a> {
 }
 
 impl OverrideTarget<'_> {
+    pub(crate) fn requires_authored_group(&self) -> bool {
+        self.group.is_some()
+    }
+
     pub(crate) fn is_conditional(&self) -> bool {
         self.range.is_some() || self.group.is_some()
     }
@@ -497,6 +501,7 @@ enum OptionalRules {
 pub(crate) struct Overrides<'a> {
     document: &'a Value,
     by_name: BTreeMap<&'a str, Vec<OverrideRule<'a>>>,
+    group_names: BTreeSet<&'a str>,
     ignored_optional: OnceCell<Vec<String>>,
     lock_settings: OnceCell<crate::LockSettings>,
     range_cache: RefCell<HashMap<String, Option<node_semver::Range>>>,
@@ -688,6 +693,27 @@ impl<'a> Overrides<'a> {
             .all(|name| self.same_applicable_rules(other, name, parent, version))
     }
 
+    /// Group-qualified changes can alter a recorded peer's role even when
+    /// the package manager version did not change.
+    pub(crate) fn changed_group_overrides(
+        &self,
+        previous: &Self,
+        parent: &str,
+        version: &str,
+    ) -> Vec<&'a str> {
+        self.group_names
+            .union(&previous.group_names)
+            .copied()
+            .filter(|name| {
+                self.relevant(name, parent, version)
+                    .iter()
+                    .chain(&previous.relevant(name, parent, version))
+                    .any(|rule| rule.requires_authored_group())
+                    && !self.same_applicable_rules(previous, name, parent, version)
+            })
+            .collect()
+    }
+
     /// An optional registry dependency that failed to resolve is absent from
     /// the snapshot. When the runner changes how its override matches, the
     /// original declaration can make that edge appear again.
@@ -727,13 +753,18 @@ impl<'a> Overrides<'a> {
 
     pub(crate) fn new(document: &'a Value, config: &'a WorkspaceConfig) -> Self {
         let mut by_name: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut group_names = BTreeSet::new();
         for (rule, value) in schema::section(document, "overrides").into_iter().flatten() {
             let (parent, name, range) = override_selector(rule);
+            let group = schema::OverrideGroup::split(rule).1;
+            if group.is_some() {
+                group_names.insert(name);
+            }
             by_name.entry(name).or_default().push(OverrideRule {
                 parent: parent.map(|p| OverrideParent::new(p, config)),
                 target: OverrideTarget {
                     selector: rule,
-                    group: schema::OverrideGroup::split(rule).1,
+                    group,
                     range: range.map(|r| OverrideRange::new(r, config)),
                     value,
                 },
@@ -742,6 +773,7 @@ impl<'a> Overrides<'a> {
         Self {
             document,
             by_name,
+            group_names,
             ignored_optional: OnceCell::new(),
             lock_settings: OnceCell::new(),
             range_cache: RefCell::new(HashMap::new()),
@@ -795,34 +827,15 @@ impl<'a> Overrides<'a> {
         importer: &str,
         name: &str,
         specifier: &'a str,
-    ) -> Result<Option<Cow<'a, str>>, LockfileError> {
-        self.apply_for_group(manifest, importer, name, specifier, None)
-    }
-
-    pub(crate) fn apply_for_group(
-        &self,
-        manifest: &Value,
-        importer: &str,
-        name: &str,
-        specifier: &'a str,
         group: Option<&str>,
     ) -> Result<Option<Cow<'a, str>>, LockfileError> {
-        match self.select_for_group(manifest, name, specifier, group)? {
+        match self.select(manifest, name, specifier, group)? {
             Some(value) => self.resolve(importer, name, value),
             None => Ok(Some(Cow::Borrowed(specifier))),
         }
     }
 
     pub(crate) fn select(
-        &self,
-        manifest: &Value,
-        name: &str,
-        specifier: &str,
-    ) -> Result<Option<&'a str>, LockfileError> {
-        self.select_for_group(manifest, name, specifier, None)
-    }
-
-    pub(crate) fn select_for_group(
         &self,
         manifest: &Value,
         name: &str,
@@ -841,6 +854,8 @@ impl<'a> Overrides<'a> {
         };
         let mut generic = Vec::new();
         let mut qualified = Vec::new();
+        let mut unknown_generic_group = None;
+        let mut unknown_parent_group = None;
         let declaration = DeclarationRange::default();
         for rule in rules {
             if rule.parent.as_ref().is_some_and(|parent| {
@@ -857,12 +872,15 @@ impl<'a> Overrides<'a> {
                 continue;
             }
             if let Some(required) = rule.target.group {
-                let group = group.ok_or_else(|| {
-                    missing(
-                        &["overrides", rule.target.selector],
-                        "group-qualified override requires the authored dependency group",
-                    )
-                })?;
+                let Some(group) = group else {
+                    let unknown = if rule.parent.is_some() {
+                        &mut unknown_parent_group
+                    } else {
+                        &mut unknown_generic_group
+                    };
+                    *unknown = Some(rule.target.selector);
+                    continue;
+                };
                 if !required.matches(group) {
                     continue;
                 }
@@ -880,6 +898,18 @@ impl<'a> Overrides<'a> {
                 &mut generic
             };
             best.push((range, value));
+        }
+        if let Some(selector) = unknown_parent_group.or({
+            if qualified.is_empty() {
+                unknown_generic_group
+            } else {
+                None
+            }
+        }) {
+            return Err(missing(
+                &["overrides", selector],
+                "group-qualified override requires the authored dependency group",
+            ));
         }
         let mut matches = if qualified.is_empty() {
             generic
@@ -1090,7 +1120,7 @@ mod override_contracts {
                 WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
             let rules = Overrides::new(&doc, &config);
             assert_eq!(
-                rules.select(&parent, "leaf", "1.2.0").is_ok(),
+                rules.select(&parent, "leaf", "1.2.0", None).is_ok(),
                 supported,
                 "{runner}"
             );
@@ -1116,17 +1146,74 @@ mod override_contracts {
             ("devDependencies", None),
         ] {
             assert_eq!(
-                rules
-                    .select_for_group(&parent, "leaf", "1.0.0", Some(field))
-                    .unwrap(),
+                rules.select(&parent, "leaf", "1.0.0", Some(field)).unwrap(),
                 expected
             );
         }
-        assert!(rules.select(&parent, "leaf", "1.0.0").is_err());
+        assert!(rules.select(&parent, "leaf", "1.0.0", None).is_err());
         assert!(!OverrideTarget::all_unconditional(
             &rules.relevant("leaf", "consumer", "1.0.0")
         ));
         assert!(schema::unconditional_overrides(&doc).is_empty());
+    }
+
+    #[test]
+    fn changed_group_rules_only_name_affected_authored_roles() {
+        let config = WorkspaceConfig::default();
+        let old = json!({"overrides":{
+            "consumer>removed:peer":"-",
+            "consumer>unchanged:prod":"1.0.0",
+            "other>unrelated:optional":"1.0.0",
+            "consumer>ordinary":"1.0.0"
+        }});
+        let new = json!({"overrides":{
+            "consumer>added:optional":"-",
+            "consumer>unchanged:prod":"1.0.0",
+            "other>unrelated:optional":"2.0.0",
+            "consumer>ordinary":"2.0.0"
+        }});
+        let before = Overrides::new(&old, &config);
+        let after = Overrides::new(&new, &config);
+        assert_eq!(
+            after.changed_group_overrides(&before, "consumer", "1.0.0"),
+            ["added", "removed"]
+        );
+        assert_eq!(
+            after.changed_group_overrides(&before, "other", "1.0.0"),
+            ["unrelated"]
+        );
+        assert!(
+            after
+                .changed_group_overrides(&before, "unrelated", "1.0.0")
+                .is_empty()
+        );
+        assert!(
+            after
+                .changed_group_overrides(&after, "consumer", "1.0.0")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pin_only_selection_respects_parent_precedence_without_guessing_roles() {
+        let parent = json!({"name":"consumer","version":"1.0.0"});
+        let config = WorkspaceConfig::default();
+        for (rules, expected) in [
+            (json!({"leaf:prod":"1.0.0"}), None),
+            (
+                json!({"leaf:prod":"1.0.0","consumer>leaf":"2.0.0"}),
+                Some("2.0.0"),
+            ),
+            (json!({"leaf":"1.0.0","consumer>leaf:prod":"2.0.0"}), None),
+        ] {
+            let doc = json!({"overrides":rules});
+            let rules = Overrides::new(&doc, &config);
+            let result = rules.select(&parent, "leaf", "*", None);
+            match expected {
+                Some(value) => assert_eq!(result.unwrap(), Some(value)),
+                None => assert!(result.is_err()),
+            }
+        }
     }
 
     #[test]
@@ -1147,7 +1234,7 @@ mod override_contracts {
                     WorkspaceConfig::from_pnpm_version(&rules, &runner.parse().unwrap()).unwrap();
                 let overrides = Overrides::new(&rules, &config);
                 assert_eq!(
-                    overrides.select(&parent, "foo", "2.2.0").unwrap(),
+                    overrides.select(&parent, "foo", "2.2.0", None).unwrap(),
                     Some(wanted),
                     "runner {runner}, {prefix}"
                 );
@@ -1169,7 +1256,7 @@ mod override_contracts {
                     WorkspaceConfig::from_pnpm_version(&rules, &runner.parse().unwrap()).unwrap();
                 let overrides = Overrides::new(&rules, &config);
                 assert_eq!(
-                    overrides.select(&parent, "leaf", "1.2.0").unwrap(),
+                    overrides.select(&parent, "leaf", "1.2.0", None).unwrap(),
                     Some(if runner.starts_with("12.") == ranged_first {
                         "2.0.0"
                     } else {
@@ -1178,7 +1265,7 @@ mod override_contracts {
                     "{runner}, ranged_first={ranged_first}"
                 );
                 assert_eq!(
-                    overrides.select(&parent, "leaf", "2.0.0").unwrap(),
+                    overrides.select(&parent, "leaf", "2.0.0", None).unwrap(),
                     Some("3.0.0")
                 );
             }
@@ -1199,7 +1286,7 @@ mod override_contracts {
                 config.override_tie_break = tie_break;
                 assert_eq!(
                     Overrides::new(&rules, &config)
-                        .select(&parent, "leaf", "1.2.0")
+                        .select(&parent, "leaf", "1.2.0", None)
                         .unwrap(),
                     Some(expected),
                     "{runner}, {tie_break:?}"
@@ -1255,7 +1342,9 @@ mod override_contracts {
                     let overrides = Overrides::new(&rules, &config);
                     let parent = json!({"name":"consumer","version":"1.0.0"});
                     assert_eq!(
-                        overrides.select(&parent, "leaf", ">=1.0.0 <3.0.0").unwrap(),
+                        overrides
+                            .select(&parent, "leaf", ">=1.0.0 <3.0.0", None)
+                            .unwrap(),
                         Some(if runner.starts_with("12.") {
                             "0"
                         } else {
@@ -1312,7 +1401,10 @@ mod override_contracts {
         let new = Overrides::new(&new_doc, &native);
         let parent = json!({"name":"consumer","version":"1.0.0"});
         for rules in [&old, &new] {
-            assert_eq!(rules.select(&parent, "leaf", "1.0.0").unwrap(), Some("-"));
+            assert_eq!(
+                rules.select(&parent, "leaf", "1.0.0", None).unwrap(),
+                Some("-")
+            );
             assert_eq!(rules.relevant("leaf", "consumer", "1.0.0").len(), 1);
         }
         // Ordinary declarations still choose the same removal override, but
@@ -1329,7 +1421,7 @@ mod override_contracts {
         let ranged = Overrides::new(&ranged_doc, &legacy);
         assert_eq!(ranged.relevant("leaf", "consumer", "1.0.0").len(), 2);
         assert_eq!(
-            ranged.select(&parent, "leaf", "2.0.0").unwrap(),
+            ranged.select(&parent, "leaf", "2.0.0", None).unwrap(),
             Some("2.0.0")
         );
     }

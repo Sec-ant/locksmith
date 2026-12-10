@@ -237,9 +237,9 @@ fn finish_converged_project(
     // No change to merge's strict reconciliation or to final validation.
     let reconciled = match reconciled {
         Ok(reconciled) => reconciled,
-        Err(error @ LockfileError::ResolutionRequired { .. }) => {
+        Err(error) => {
             let Some(after) = configuration else {
-                return Err(error);
+                return Err(error.into());
             };
             let checked = baseline.checked_project_with_config(Some(
                 options.baseline_configuration.unwrap_or(after),
@@ -254,7 +254,6 @@ fn finish_converged_project(
             )?;
             None
         }
-        Err(error) => return Err(error),
     };
     if let Some(reconciled) = reconciled {
         let project = result

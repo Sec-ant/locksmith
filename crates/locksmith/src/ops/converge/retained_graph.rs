@@ -315,7 +315,9 @@ fn retain_children(
                     else {
                         continue;
                     };
-                    let Some(range) = overrides.apply(&parent_manifest, ".", name, &decl)? else {
+                    let Some(range) =
+                        overrides.apply(&parent_manifest, ".", name, &decl, Some(group))?
+                    else {
                         continue;
                     };
                     let valid = |k: &str| {

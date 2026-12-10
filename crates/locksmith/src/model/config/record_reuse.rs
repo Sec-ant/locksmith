@@ -119,6 +119,15 @@ pub(crate) const EXTENSION_GROUPS: [&str; 4] = [
     "peerDependenciesMeta",
 ];
 pub(crate) type ExtensionFields<'a> = [BTreeMap<&'a str, &'a Value>; 4];
+pub(crate) fn ordinary_extension<'a>(
+    fields: &ExtensionFields<'a>,
+    name: &str,
+) -> Option<(&'static str, &'a Value)> {
+    [1, 0]
+        .into_iter()
+        .find_map(|i| fields[i].get(name).map(|v| (EXTENSION_GROUPS[i], *v)))
+}
+
 type EffectiveExtensions<'a> = [ExtensionFields<'a>; 2];
 type ExtensionRules<'a> = Vec<(&'a str, &'a Value)>;
 

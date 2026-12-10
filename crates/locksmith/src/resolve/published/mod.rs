@@ -36,6 +36,7 @@ struct OrdinaryDeclaration {
     /// The effective edge was synthesized from a non-range peer override,
     /// not from an authored ordinary dependency.
     promoted_peer: bool,
+    overridden: bool,
 }
 
 impl PublishedDeclarations {
@@ -80,7 +81,7 @@ fn published_declarations(
             let value = value
                 .as_str()
                 .ok_or_else(|| missing(&[key, group, name], "expected a dependency selector"))?;
-            let replacement = rules.select_for_group(raw, name, value, Some(group))?;
+            let replacement = rules.select(raw, name, value, Some(group))?;
             let spec = match replacement {
                 Some(value) => rules.resolve(".", name, value)?,
                 None => Some(Cow::Borrowed(value)),
@@ -171,6 +172,7 @@ fn published_declarations(
                     group,
                     specifier: spec.into_owned(),
                     promoted_peer: promoted,
+                    overridden: replacement.is_some(),
                 },
             );
         }
@@ -192,7 +194,7 @@ fn published_declarations(
             && !effective_optional.contains(name.as_str())
             && !suppress_fallback
             && !(manifest::removes_metadata_only_peers(config)
-                && rules.select_for_group(raw, name, "*", Some("peerDependencies"))? == Some("-"))
+                && rules.select(raw, name, "*", Some("peerDependencies"))? == Some("-"))
         {
             declarations.peers.insert(name.clone(), ("*".into(), true));
         }
@@ -338,22 +340,10 @@ pub(crate) fn effective_ordinary_declaration(
     let Some(decl) = projected.ordinary.shift_remove(name) else {
         return Ok(None);
     };
-    // A promoted peer has a selected override by construction. Ordinary
-    // declarations may instead be the immutable authored selector.
-    let overridden = decl.promoted_peer
-        || rules
-            .select(
-                &raw,
-                name,
-                raw[decl.group][name]
-                    .as_str()
-                    .expect("projected ordinary declaration originates in publication"),
-            )?
-            .is_some();
     Ok(Some(EffectiveOrdinaryDeclaration {
         group: decl.group,
         specifier: decl.specifier,
-        overridden,
+        overridden: decl.overridden,
     }))
 }
 
@@ -1061,6 +1051,51 @@ fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDecla
 #[cfg(test)]
 mod declaration_contracts {
     use super::*;
+
+    #[test]
+    fn published_ordinary_evidence_retains_override_selection_and_authored_role() {
+        let key = "consumer@1.0.0";
+        let doc = json!({"overrides":{"consumer>leaf:prod":"2.0.0",
+            "consumer>optional:optional":"3.0.0", "consumer>other:peer":"4.0.0"}});
+        let config = WorkspaceConfig::from_pnpm_version(&doc, &"12.25.1".parse().unwrap()).unwrap();
+        let rules = manifest::Overrides::new(&doc, &config);
+        let package = json!({"resolution":{"integrity":"sha512-test"}});
+        let mut registry = RegistryMetadata::default();
+        registry.releases.insert(
+            key.into(),
+            crate::model::registry::Publication {
+                manifest: json!({"name":"consumer","version":"1.0.0",
+                "dependencies":{"leaf":"1.0.0","other":"1.0.0"},
+                "optionalDependencies":{"optional":"1.0.0"}}),
+                resolution: package["resolution"].clone(),
+            },
+        );
+        for (name, group, spec, overridden) in [
+            ("leaf", "dependencies", "2.0.0", true),
+            ("optional", "optionalDependencies", "3.0.0", true),
+            ("other", "dependencies", "1.0.0", false),
+        ] {
+            let declared = effective_ordinary_declaration(
+                Some(&registry),
+                &config,
+                &rules,
+                &package,
+                key,
+                name,
+                "test original role",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                (
+                    declared.group,
+                    declared.specifier.as_str(),
+                    declared.overridden
+                ),
+                (group, spec, overridden)
+            );
+        }
+    }
 
     #[test]
     fn a_catalog_tag_header_can_witness_a_reachable_missing_release() {

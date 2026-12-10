@@ -797,3 +797,18 @@ fn competing_override_removal_requires_the_proven_absent_ordinary_edge() {
     );
     output.validate(Default::default()).unwrap();
 }
+
+#[test]
+fn a_published_ordinary_declaration_can_supply_a_recorded_peer() {
+    let before = configured_edge("dependencies", None, "1.0.0", None, true);
+    let after = configured_edge(
+        "dependencies",
+        None,
+        "2.0.0",
+        Some(json!({"host>extra@^1":"2.0.0"})),
+        true,
+    );
+    let publication = host_declaration(json!({"extra":"^1"}));
+    let result = converge_edge(&before, &after, Some(&publication)).unwrap();
+    assert_eq!(result.project(), after.1.project());
+}

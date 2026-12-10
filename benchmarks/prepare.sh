@@ -63,18 +63,23 @@ add_root_react ../base.yaml > ../theirs.yaml
 add_root_react ../ours.yaml > ../merged.yaml
 
 # The merge combines the installed editor manifest with the other branch's root dependency.
-python3 - <<'PYTHON'
-from pathlib import Path
-import json
-
-manifests = {str(path.parent): json.loads(path.read_text()) for path in Path("apps").glob("*/package.json")}
-root = json.loads(Path("package.json").read_text())
-root.setdefault("dependencies", {})["react"] = "18.2.0"
-manifests["."] = root
-Path("../context.json").write_text(json.dumps({
-    "target": "ours", "manifests": manifests, "configurations": [{}, {}, {}], "configuration": {}, "patches": {}
-}))
-PYTHON
+node --input-type=module - <<'NODE'
+import {readFileSync, readdirSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
+const manifests = Object.fromEntries(readdirSync('apps', {withFileTypes: true})
+  .filter(entry => entry.isDirectory())
+  .map(entry => {
+    const path = join('apps', entry.name);
+    return [path, readJson(join(path, 'package.json'))];
+  }));
+const root = readJson('package.json');
+(root.dependencies ??= {}).react = '18.2.0';
+manifests['.'] = root;
+writeFileSync('../context.json', JSON.stringify({
+  target: 'ours', manifests, configurations: [{}, {}, {}], configuration: {}, patches: {},
+}));
+NODE
 
 # Give the installed graph a real peer mismatch across the replicated sites.
 sed "s/immer: '>=9\.0[^']*'/immer: '^11.0.0'/" pnpm-lock.yaml > ../inspect.yaml
@@ -91,7 +96,7 @@ done
 export LOCKSMITH_BENCH_DIR
 LOCKSMITH_BENCH_DIR=$(cd .. && pwd)
 export LOCKSMITH_OUTPUT="$LOCKSMITH_BENCH_DIR/actual.yaml"
-python3 "$bench/graph-cases.py" "$LOCKSMITH_BENCH_DIR"
+node "$bench/graph-cases.mjs" "$LOCKSMITH_BENCH_DIR"
 "$bench/cli" merge
 cmp ../merged.yaml ../actual.yaml
 "$bench/cli" merge-context
@@ -116,15 +121,13 @@ for case in merge-peer-shared merge-peer-disjoint merge-peer-many; do
   test "$actual" -eq "$expected"
 done
 "$bench/cli" inspect-deep
-python3 - "$LOCKSMITH_OUTPUT" <<'PYREPORT'
-import json
-import sys
-
-with open(sys.argv[1]) as stream:
-    report = json.load(stream)
-assert report["summary"]["workspaces"] == 513
-assert report["summary"]["packages"] == 4113
-assert report["summary"]["snapshots"] == 4128
-assert report["summary"]["reachableSnapshots"] == 4128
-assert len(report["peers"]) == 15
-PYREPORT
+node --input-type=module - "$LOCKSMITH_OUTPUT" <<'NODE'
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+assert.equal(report.summary.workspaces, 513);
+assert.equal(report.summary.packages, 4113);
+assert.equal(report.summary.snapshots, 4128);
+assert.equal(report.summary.reachableSnapshots, 4128);
+assert.equal(report.peers.length, 15);
+NODE

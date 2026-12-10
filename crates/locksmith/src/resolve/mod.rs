@@ -243,6 +243,8 @@ fn resolve_sources(
     prefer_baseline: bool,
     mut additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Lockfile, LockfileError> {
+    #[cfg(feature = "bench-profile")]
+    let _span = crate::profile::span("resolve_sources");
     if matches!(bootstrap, Bootstrap::Select(_)) && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
@@ -314,6 +316,8 @@ fn resolve_sources(
         .and_then(environment_selection::EnvironmentChoice::into_complete)?,
         Bootstrap::ProjectOnly(_) => None,
     };
+    #[cfg(feature = "bench-profile")]
+    let evidence_span = crate::profile::span("resolve_published_records");
     let evidence = published::records(
         context,
         &metadata,
@@ -323,6 +327,8 @@ fn resolve_sources(
         matches!(bootstrap, Bootstrap::ProjectOnly(_)).then_some(docs[target]),
         additional.as_deref_mut(),
     )?;
+    #[cfg(feature = "bench-profile")]
+    drop(evidence_span);
     let branch_order = order;
     // Migration convergence keeps admissible baseline pins. Headers and the
     // bootstrap graph still come from the final package manager.
@@ -372,7 +378,10 @@ fn resolve_sources(
     let unqualified: Map<_, _> = graph::section(&metadata, "overrides")
         .into_iter()
         .flatten()
-        .filter(|(rule, _)| manifest::override_selector(rule).2.is_none())
+        .filter(|(rule, _)| {
+            manifest::override_selector(rule).2.is_none()
+                && crate::model::schema::OverrideGroup::split(rule).1.is_none()
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let unqualified = json!({"overrides": unqualified});
@@ -405,6 +414,8 @@ fn resolve_sources(
             context.configuration.resolution.lock.dedupe_peers,
             context.configuration.linked_peer_encoding,
         );
+        #[cfg(feature = "bench-profile")]
+        let importer_span = crate::profile::span("resolve_importers");
         let selected = importers::select(
             context,
             &output,
@@ -413,7 +424,11 @@ fn resolve_sources(
             preferences,
             additional,
         )?;
+        #[cfg(feature = "bench-profile")]
+        drop(importer_span);
         output["importers"] = Value::Object(selected.records);
+        #[cfg(feature = "bench-profile")]
+        let assembly_span = crate::profile::span("resolve_assembly");
         let extended = assembly::assemble(
             &mut output,
             &sources,
@@ -423,6 +438,8 @@ fn resolve_sources(
             preferences,
             context.target.other_index(),
         )?;
+        #[cfg(feature = "bench-profile")]
+        drop(assembly_span);
         drop(peers);
         finalize_project(&mut output, context, &sources, docs, branch_order, extended)?;
         let mut documents = BTreeMap::new();

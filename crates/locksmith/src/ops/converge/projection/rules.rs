@@ -575,10 +575,8 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 continue;
             }
             let required = expected[1][0].get(name);
-            let ext = expected[1][1]
-                .get(name)
-                .or(required)
-                .and_then(|v| v.as_str());
+            let ext = crate::model::config::ordinary_extension(&expected[1], name)
+                .and_then(|(group, value)| value.as_str().map(|spec| (spec, Some(group))));
             let overridden = changed_fixed_rule(
                 &previous,
                 &current,
@@ -605,12 +603,12 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 )?;
                 PublicationRole::constraint(role)
             } else {
-                let Some(spec) = ext.or(overridden.then_some("*")) else {
+                let Some((spec, group)) = ext.or(overridden.then_some(("*", None))) else {
                     continue;
                 };
                 let parent = serde_json::json!({"name":parent,"version":version});
                 (
-                    current.apply(&parent, ".", name, spec)?,
+                    current.apply(&parent, ".", name, spec, group)?,
                     PublicationRole::NotChecked,
                 )
             };

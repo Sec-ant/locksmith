@@ -1739,3 +1739,118 @@ fn dependency_group_override_matches_native_install() {
         },
     );
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn changing_group_overrides_matches_native_publication_and_extension_roles() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        ConvergeOptions, MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, converge,
+        merge,
+    };
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cases = [
+        ("prod", "dependencies", false),
+        ("optional", "optionalDependencies", false),
+        ("peer", "peerDependencies", false),
+        ("prod", "dependencies", true),
+        ("optional", "optionalDependencies", true),
+    ];
+    let mut releases = vec![json!({"name":"leaf","version":"1.0.0"})];
+    for (i, (_, field, extension)) in cases.iter().enumerate() {
+        let mut consumer = json!({"name":format!("consumer-{i}"),"version":"1.0.0"});
+        if !extension {
+            consumer[*field] = json!({"leaf":"^1"});
+        }
+        releases.push(consumer);
+    }
+    with_registry(releases.clone(), root.path(), |registry| {
+        for (i, (suffix, field, extension)) in cases.into_iter().enumerate() {
+            let name = format!("consumer-{i}");
+            let key = format!("{name}@1.0.0");
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{(&name):"1.0.0","leaf":"1.0.0"}});
+            let dir = root.path().join(&name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            let mut before = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,"overrides":{(format!("{name}>leaf")):"^1"}});
+            if extension {
+                before["packageExtensions"] = json!({(&name):{(field):{"leaf":"^1"}}});
+            }
+            let mut after = before.clone();
+            after["overrides"] = json!({(format!("{name}>leaf:{suffix}")):"-"});
+            let install = |settings: &Value| {
+                fs::write(
+                    dir.join("pnpm-workspace.yaml"),
+                    serde_saphyr::to_string(settings).unwrap(),
+                )
+                .unwrap();
+                native_install(&dir, &root.path().join("store"), registry, false)
+            };
+            let old = install(&before);
+            let native = install(&after);
+            let native_doc = native.project().unwrap();
+            assert_ne!(
+                old.project().unwrap()["snapshots"],
+                native_doc["snapshots"],
+                "{name}"
+            );
+            let old_config = cfg(&before);
+            let final_config = cfg(&after);
+            let manifests = BTreeMap::from([(".".into(), manifest)]);
+            let mut publications = RegistryMetadata::default();
+            let mut published = releases[i + 1].clone();
+            published["dist"] = json!({"integrity":native_doc["packages"][&key]["resolution"]["integrity"],
+                "tarball":format!("{registry}/{name}/-/{name}-1.0.0.tgz")});
+            publications
+                .insert(
+                    &RegistryRequest::Manifest {
+                        name: name.clone(),
+                        version: "1.0.0".into(),
+                    },
+                    published,
+                    registry,
+                    false,
+                )
+                .unwrap();
+            let resolved = merge(
+                &old,
+                &old,
+                &old,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&old_config; 3],
+                    configuration: &final_config,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&publications),
+                }),
+            )
+            .unwrap_or_else(|e| panic!("{name} merge: {e}"));
+            let converged = converge(
+                &old,
+                &native,
+                &[],
+                ConvergeOptions {
+                    configuration: Some(&final_config),
+                    baseline_configuration: Some(&old_config),
+                    registry: Some(&publications),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name} converge: {e}"));
+            for result in [resolved, converged] {
+                for section in ["importers", "packages", "snapshots"] {
+                    assert_eq!(
+                        result.project().unwrap()[section],
+                        native_doc[section],
+                        "{name}: {section}"
+                    );
+                }
+            }
+        }
+    });
+}

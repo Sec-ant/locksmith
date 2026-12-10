@@ -317,9 +317,13 @@ impl SnapshotRepair<'_, '_> {
         } else if own_peer {
             Some(Cow::Borrowed(pin::package_key(reference)))
         } else {
-            sources
-                .unqualified_rules
-                .apply(&self.parent, ".", name, pin::package_key(reference))?
+            sources.unqualified_rules.apply(
+                &self.parent,
+                ".",
+                name,
+                pin::package_key(reference),
+                None,
+            )?
         };
         if own_peer {
             return Ok(expected);
@@ -406,7 +410,7 @@ impl SnapshotRepair<'_, '_> {
             // this dependency itself. Existing locked edges win.
             return sources
                 .final_rules
-                .apply(&self.parent, ".", name, declaration);
+                .apply(&self.parent, ".", name, declaration, Some(group));
         }
         let reason = if before
             .iter()
@@ -420,18 +424,23 @@ impl SnapshotRepair<'_, '_> {
             // Every relevant target selector is unconditional here. Use
             // the complete final rule context, including parent-qualified
             // rules, rather than the provisional unqualified replacement.
-            return sources
-                .final_rules
-                .apply(&self.parent, ".", name, pin::package_key(reference));
+            return sources.final_rules.apply(
+                &self.parent,
+                ".",
+                name,
+                pin::package_key(reference),
+                None,
+            );
         };
         let Some(declared) =
             super::published::original(sources, package, key, group, name, reason)?
         else {
             return Ok(None);
         };
-        let effective = sources
-            .final_rules
-            .apply(&self.parent, ".", name, &declared)?;
+        let effective =
+            sources
+                .final_rules
+                .apply(&self.parent, ".", name, &declared, Some(group))?;
         Ok(effective.map(|value| Cow::Owned(value.into_owned())))
     }
 

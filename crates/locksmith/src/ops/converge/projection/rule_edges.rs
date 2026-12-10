@@ -161,11 +161,9 @@ impl Projector<'_> {
         });
         let has_publication = registry.is_some_and(|r| r.releases.contains_key(pkg));
         for name in changed {
-            let declaration = rules[1]
-                .get(name)
-                .or_else(|| rules[0].get(name))
-                .map(|value| {
-                    value.as_str().ok_or_else(|| {
+            let declaration = config::ordinary_extension(rules, name)
+                .map(|(group, value)| {
+                    value.as_str().map(|spec| (group, spec)).ok_or_else(|| {
                         missing(
                             &["packageExtensions", pkg, name],
                             "expected a dependency specifier",
@@ -206,8 +204,11 @@ impl Projector<'_> {
                 None
             };
             let known = declaration
-                .or(published.as_deref())
-                .or((coverage == OverrideCoverage::Fixed).then_some("*"));
+                .map(|(group, spec)| (spec, Some(group)))
+                .or(published
+                    .as_deref()
+                    .map(|spec| (spec, installed_edge.or(old_edge).map(|(group, _)| group))))
+                .or((coverage == OverrideCoverage::Fixed).then_some(("*", None)));
             let (mut constraint, mut published_role) = if needs_declaration && ordinary {
                 let role = resolve::published::effective_ordinary_declaration(
                     self.registry,
@@ -222,7 +223,9 @@ impl Projector<'_> {
             } else {
                 (
                     match known {
-                        Some(spec) => self.overrides.apply(&parent, ".", name, spec)?,
+                        Some((spec, group)) => {
+                            self.overrides.apply(&parent, ".", name, spec, group)?
+                        }
                         None => None,
                     },
                     PublicationRole::NotChecked,
@@ -251,7 +254,7 @@ impl Projector<'_> {
             let previous_replacements = || before.relevant(name, parent_name, version);
             let fixed_before = || {
                 if override_coverage(previous_replacements()) == OverrideCoverage::Fixed {
-                    before.apply(&parent, ".", name, "*")
+                    before.apply(&parent, ".", name, "*", None)
                 } else {
                     Ok(None)
                 }
@@ -261,12 +264,10 @@ impl Projector<'_> {
                     fits(spec, old_pin, base, before.configuration())
                         || pin::recorded_tag_alias(name, spec, old_pin)
                 };
-                if let Some(spec) = previous_rules[1]
-                    .get(name)
-                    .or_else(|| previous_rules[0].get(name))
-                    .and_then(|value| value.as_str())
+                if let Some((group, spec)) = config::ordinary_extension(previous_rules, name)
+                    .and_then(|(group, value)| value.as_str().map(|spec| (group, spec)))
                     && before
-                        .apply(&parent, ".", name, spec)?
+                        .apply(&parent, ".", name, spec, Some(group))?
                         .as_deref()
                         .is_some_and(admitted)
                 {
@@ -345,7 +346,9 @@ impl Projector<'_> {
                     reason,
                 )?;
                 constraint = if let Some(spec) = verified.as_deref() {
-                    if let Some(replacement) = self.overrides.select(&parent, name, spec)? {
+                    if let Some(replacement) =
+                        self.overrides.select(&parent, name, spec, Some(group))?
+                    {
                         check_pin = true;
                         self.overrides.resolve(".", name, replacement)?
                     } else {
@@ -444,7 +447,7 @@ impl Projector<'_> {
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
                         && unpatched
-                        && declaration.is_some_and(|d| d != spec)
+                        && declaration.is_some_and(|(_, d)| d != spec)
                         && rules[0].contains_key(name)
                         && !rules[1].contains_key(name)
                         && new_pkg["peerDependencies"].get(name).is_none()
@@ -577,6 +580,7 @@ enum OverrideCoverage {
 // A ranged rule only makes the result depend on the declaration if it can
 // choose a different replacement.
 fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCoverage {
+    let requires_group = relevant.iter().any(|rule| rule.requires_authored_group());
     let parent_fallback = relevant.iter().any(|rule| {
         !rule.is_conditional() && manifest::override_selector(rule.selector).0.is_some()
     });
@@ -587,15 +591,16 @@ fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCo
     if !has_fallback {
         return OverrideCoverage::Conditional;
     }
-    let competing = relevant.iter().any(|rule| rule.is_conditional())
-        && relevant.windows(2).any(|pair| {
-            let (left, right) = (pair[0].value, pair[1].value);
-            left != right
-                && !left
-                    .as_str()
-                    .zip(right.as_str())
-                    .is_some_and(|(a, b)| same_link_target(a, b))
-        });
+    let competing = requires_group
+        || relevant.iter().any(|rule| rule.is_conditional())
+            && relevant.windows(2).any(|pair| {
+                let (left, right) = (pair[0].value, pair[1].value);
+                left != right
+                    && !left
+                        .as_str()
+                        .zip(right.as_str())
+                        .is_some_and(|(a, b)| same_link_target(a, b))
+            });
     if competing {
         OverrideCoverage::Competing
     } else {
@@ -630,6 +635,15 @@ mod coverage_contracts {
                 OverrideCoverage::Conditional,
             ),
             (json!({"leaf":"2.0.0"}), OverrideCoverage::Fixed),
+            (json!({"leaf:prod":"2.0.0"}), OverrideCoverage::Conditional),
+            (
+                json!({"leaf":"2.0.0","leaf:prod":"2.0.0"}),
+                OverrideCoverage::Competing,
+            ),
+            (
+                json!({"consumer>leaf":"2.0.0","leaf:peer":"2.0.0"}),
+                OverrideCoverage::Fixed,
+            ),
             (
                 json!({"leaf":"2.0.0","leaf@^1":"2.0.0"}),
                 OverrideCoverage::Fixed,

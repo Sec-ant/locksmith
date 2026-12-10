@@ -177,9 +177,10 @@ fn allows(
         return Ok(false);
     };
     let parent_manifest = json!({"name":name,"version":version});
-    let Some(range) = sources
-        .final_rules
-        .apply(&parent_manifest, ".", edge.name, &range)?
+    let Some(range) =
+        sources
+            .final_rules
+            .apply(&parent_manifest, ".", edge.name, &range, Some(edge.group))?
     else {
         return Ok(false);
     };

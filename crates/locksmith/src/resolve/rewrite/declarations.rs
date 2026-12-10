@@ -80,13 +80,10 @@ pub(super) fn repair_peer_declarations(
         let known_declaration = can_apply_without_original(&before, &after);
         // A removed peer that was never installed has no edge or binding to
         // replace. Keep the instance and retire the manifest declaration.
-        let effective = sources.final_rules.apply_for_group(
-            &parent,
-            ".",
-            name,
-            declaration,
-            Some("peerDependencies"),
-        )?;
+        let effective =
+            sources
+                .final_rules
+                .apply(&parent, ".", name, declaration, Some("peerDependencies"))?;
         if retires_unbound_peer(
             effective.as_deref(),
             graph::dependency(body, name).is_some(),
@@ -138,7 +135,7 @@ pub(super) fn repair_peer_declarations(
             Cow::Owned(
                 sources
                     .final_rules
-                    .apply(&parent, ".", name, &original)?
+                    .apply(&parent, ".", name, &original, Some("peerDependencies"))?
                     .ok_or_else(|| {
                         missing(
                             &["packages", key, "peerDependencies", name],
@@ -566,6 +563,11 @@ pub(super) fn extend_dependencies(
         .final_rules
         .unrecorded_runner_overrides(&source.rules, parent_name, parent_version, &Value::Null)
         .into_iter()
+        .chain(sources.final_rules.changed_group_overrides(
+            &source.rules,
+            parent_name,
+            parent_version,
+        ))
         .filter(|name| {
             graph::dependency(result, name).is_none()
                 || package["peerDependencies"].get(*name).is_some()
@@ -698,7 +700,7 @@ pub(super) fn extend_dependencies(
                 || crate::model::manifest::removes_metadata_only_peers(sources.configuration))
             && sources
                 .final_rules
-                .apply(&parent, ".", name, declaration)?
+                .apply(&parent, ".", name, declaration, Some("peerDependencies"))?
                 .is_none()
         {
             continue;
@@ -802,7 +804,7 @@ pub(super) fn extend_dependencies(
         let Some(desired) =
             sources
                 .final_rules
-                .apply_for_group(&parent, ".", name, specifier, Some(group))?
+                .apply(&parent, ".", name, specifier, Some(group))?
         else {
             continue;
         };
@@ -896,6 +898,54 @@ mod transition_contracts {
         expected["peerDependencies"]["leaf"] = json!(release);
         assert_eq!(repaired, expected);
         assert_eq!(changed, BTreeSet::from(["leaf".into()]));
+    }
+
+    #[test]
+    fn recovered_original_peer_range_keeps_its_authored_role() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "consumer@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let old = json!({"overrides":{"consumer>leaf":"^1"}});
+        let final_doc = json!({"overrides":{"consumer>leaf:peer":"^3"}});
+        let version = "12.25.1".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&old, &version).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&final_doc, &version).unwrap();
+        let package =
+            json!({"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^1"}});
+        let mut source = old;
+        source["packages"][key] = package.clone();
+        source["snapshots"][key] = json!({});
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "consumer".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^2"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/consumer.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let sources = stage_sources(
+            [&source; 4],
+            [&before; 4],
+            &final_doc,
+            &after,
+            Some(&registry),
+        );
+        let (repaired, changed) = repair_peer_declarations(
+            key,
+            0,
+            &package,
+            &source["snapshots"][key],
+            &BTreeSet::new(),
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(repaired["peerDependencies"]["leaf"], "^3");
+        assert_eq!(changed, BTreeSet::from(["leaf".to_owned()]));
     }
 
     #[test]
@@ -1839,7 +1889,12 @@ mod transition_contracts {
                 let rules = Overrides::new(&final_doc, &after);
                 assert_eq!(
                     rules
-                        .select(&json!({"name":"consumer","version":"1.0.0"}), "leaf", "*")
+                        .select(
+                            &json!({"name":"consumer","version":"1.0.0"}),
+                            "leaf",
+                            "*",
+                            None
+                        )
                         .unwrap(),
                     Some("-")
                 );

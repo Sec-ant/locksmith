@@ -113,7 +113,8 @@ fn plan_inner(
             let Some(declaration) = value.as_str() else {
                 continue;
             };
-            if let Some(spec) = overrides.apply(&identity, ".", name, declaration)?
+            if let Some(spec) =
+                overrides.apply(&identity, ".", name, declaration, Some("dependencies"))?
                 && pin::alias(&spec)
                     .map_or(spec.as_ref(), |(_, v)| v)
                     .parse::<node_semver::Version>()

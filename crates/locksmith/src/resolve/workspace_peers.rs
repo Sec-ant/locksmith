@@ -6,11 +6,40 @@ use std::{
 
 use crate::{
     LockfileError, Value,
-    model::{error::missing, graph, pin},
+    model::{graph, pin},
 };
+
+/// Reconciliation only fails when a shared installed peer assignment lacks a
+/// compatible witness. Keep that reason distinct from invalid input or I/O,
+/// so convergence can safely choose its independently checked installed path.
+#[derive(Debug)]
+pub(crate) struct PeerReconcileFailure {
+    path: Vec<String>,
+    reason: &'static str,
+}
+
+impl PeerReconcileFailure {
+    fn new(path: &[&str], reason: &'static str) -> Self {
+        Self {
+            path: path.iter().map(|part| (*part).to_owned()).collect(),
+            reason,
+        }
+    }
+}
+
+impl From<PeerReconcileFailure> for LockfileError {
+    fn from(failure: PeerReconcileFailure) -> Self {
+        Self::ResolutionRequired {
+            path: failure.path,
+            message: failure.reason.into(),
+            request: None,
+        }
+    }
+}
 
 type WorkspaceScopes = [BTreeMap<String, String>; 3];
 
+#[cfg(test)]
 fn workspace_scope(importers: &Value, id: &str, inherit_root: bool) -> BTreeMap<String, String> {
     let scope = crate::peer::importer_providers(importers, id, inherit_root);
     match crate::peer::canonical_providers(&scope) {
@@ -54,13 +83,24 @@ impl ProviderChoice {
 }
 
 impl Dispute<'_> {
+    fn scope_names(&self, docs: [&Value; 3]) -> BTreeSet<String> {
+        let provider = graph::snapshot_key(
+            self.name,
+            self.refs[0],
+            graph::section(docs[0], "snapshots"),
+        );
+        let mut names = super::peer_names(docs[2], self.key);
+        names.extend(super::peer_names(docs[0], &provider));
+        names
+    }
+
     fn choices(
         &self,
         docs: [&Value; 3],
         owners: [&BTreeSet<&str>; 3],
         workspaces: &BTreeMap<&str, WorkspaceScopes>,
         original_owners: &BTreeSet<String>,
-    ) -> Result<Vec<ProviderChoice>, LockfileError> {
+    ) -> Result<Vec<ProviderChoice>, PeerReconcileFailure> {
         let Self {
             key,
             group,
@@ -69,9 +109,7 @@ impl Dispute<'_> {
         } = *self;
         let output = docs[2];
         let path = ["snapshots", key, group, name];
-        let provider = graph::snapshot_key(name, refs[0], graph::section(docs[0], "snapshots"));
-        let mut names = super::peer_names(output, key);
-        names.extend(super::peer_names(docs[0], &provider));
+        let names = self.scope_names(docs);
         let mut common: Option<Vec<ProviderChoice>> = None;
         let matching_owners = [owners[0] == owners[2], owners[1] == owners[2]];
         for &id in owners[2] {
@@ -121,7 +159,7 @@ impl Dispute<'_> {
                 // intersection. A consumer reached for the first time by our
                 // rewrite needs its own evidence.
                 if !original_owners.contains(id) {
-                    return Err(missing(
+                    return Err(PeerReconcileFailure::new(
                         &path,
                         "a newly reached consumer has no compatible concrete provider witness",
                     ));
@@ -136,7 +174,7 @@ impl Dispute<'_> {
             if let Some(allowed) = &mut common {
                 allowed.retain_mut(|pin| choices.iter().any(|choice| pin.intersect(choice)));
                 if allowed.is_empty() {
-                    return Err(missing(
+                    return Err(PeerReconcileFailure::new(
                         &path,
                         "workspaces require different concrete providers for a shared peer instance",
                     ));
@@ -229,7 +267,7 @@ pub(crate) fn reconcile_workspace_peers(
     inputs: [&Value; 2],
     inherit_root: [bool; 3],
     can_adopt: impl Fn(usize, &str, &Value) -> bool,
-) -> Result<Option<Value>, LockfileError> {
+) -> Result<Option<Value>, PeerReconcileFailure> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("workspace_peer_reconcile");
     let mut current = Cow::Borrowed(output);
@@ -302,10 +340,25 @@ pub(crate) fn reconcile_workspace_peers(
                 })
                 .collect();
         }
+        let relevant = disputes
+            .iter()
+            .flat_map(|edge| {
+                let mut names = edge.scope_names(docs);
+                names.insert(edge.name.to_owned());
+                names
+            })
+            .collect();
         let mut workspaces = BTreeMap::new();
         for id in owners.values().flatten() {
             workspaces.entry(*id).or_insert_with(|| {
-                std::array::from_fn(|i| workspace_scope(&docs[i]["importers"], id, inherit_root[i]))
+                std::array::from_fn(|i| {
+                    crate::peer::peer_provider_subset(
+                        &docs[i]["importers"],
+                        id,
+                        inherit_root[i],
+                        &relevant,
+                    )
+                })
             });
         }
         let mut plans = Vec::new();
@@ -414,19 +467,22 @@ pub(crate) fn reconcile_workspace_peers(
     })
 }
 
-fn record_graph_state(seen: &mut BTreeSet<[u8; 32]>, graph: &Value) -> Result<(), LockfileError> {
+fn record_graph_state(
+    seen: &mut BTreeSet<[u8; 32]>,
+    graph: &Value,
+) -> Result<(), PeerReconcileFailure> {
     if seen.insert(crate::model::checksum::json_sha256(graph)) {
         Ok(())
     } else {
-        Err(missing(
+        Err(PeerReconcileFailure::new(
             &["snapshots"],
             "shared peer provider choices did not reach a stable graph",
         ))
     }
 }
 
-fn missing_provider(path: &[&str]) -> LockfileError {
-    missing(
+fn missing_provider(path: &[&str]) -> PeerReconcileFailure {
+    PeerReconcileFailure::new(
         path,
         "selected concrete peer provider lacks a compatible witnessed dependency closure",
     )
@@ -860,7 +916,7 @@ mod tests {
         reference: &str,
         provider: &str,
         can_adopt: &impl Fn(usize, &str, &Value) -> bool,
-    ) -> Result<(), LockfileError> {
+    ) -> Result<(), PeerReconcileFailure> {
         let (snapshots, packages) = provider_closure(
             output,
             inputs,
@@ -1186,7 +1242,7 @@ mod tests {
                     "pkg@1.0.0",
                     &|_, _, _| true
                 ),
-                Err(LockfileError::ResolutionRequired { .. })
+                Err(PeerReconcileFailure { .. })
             ));
             assert_eq!(invalid, unchanged);
         }
@@ -1275,7 +1331,7 @@ mod tests {
         let unchanged = staged.clone();
         assert!(matches!(
             reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(staged, unchanged);
     }
@@ -1337,7 +1393,7 @@ mod tests {
         record_graph_state(&mut visited, &second).unwrap();
         assert!(matches!(
             record_graph_state(&mut visited, &first),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
     }
 
@@ -1360,7 +1416,7 @@ mod tests {
         assert!(result["snapshots"].get("leaf@2.0.0").is_some());
         assert!(matches!(
             reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| false),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
     }
 
@@ -1385,7 +1441,7 @@ mod tests {
         let original = staged.clone();
         assert!(matches!(
             reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
-            Err(LockfileError::ResolutionRequired { path, .. }) if path == ["snapshots", "plugin@1.0.0(partner@1.0.0)", "dependencies", "partner"]
+            Err(PeerReconcileFailure { path, .. }) if path == ["snapshots", "plugin@1.0.0(partner@1.0.0)", "dependencies", "partner"]
         ));
         assert_eq!(staged, original);
     }
@@ -1422,7 +1478,7 @@ mod tests {
         let original = staged.clone();
         assert!(matches!(
             reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(staged, original);
 
@@ -1431,7 +1487,7 @@ mod tests {
         let original = staged.clone();
         assert!(matches!(
             reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(staged, original);
         staged["snapshots"][&key] = b["snapshots"][&key].clone();
@@ -1580,7 +1636,7 @@ mod tests {
                 "provider@1.0.0",
                 &|_, _, _| true
             ),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(out, retained);
         ensure_provider(
@@ -1874,7 +1930,7 @@ mod tests {
         ];
         assert!(matches!(
             edge.choices(docs, owners.each_ref(), &workspaces, &initial),
-            Err(LockfileError::ResolutionRequired { .. })
+            Err(PeerReconcileFailure { .. })
         ));
     }
 }

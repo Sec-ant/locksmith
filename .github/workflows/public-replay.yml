@@ -38,4 +38,4 @@ jobs:
             test "$("$dir/pnpm" --version)" = "$version"
           done
       - name: Replay public lockfiles and compare with native pnpm
-        run: python3 scripts/replay-public.py target/release/locksmith "$RUNNER_TEMP/pnpm-runners" --workspace "$RUNNER_TEMP"
+        run: node scripts/replay-public.mjs target/release/locksmith "$RUNNER_TEMP/pnpm-runners" --workspace "$RUNNER_TEMP"
