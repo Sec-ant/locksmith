@@ -497,3 +497,53 @@ fn pnpm12_peer_reports_respect_prerelease_comparator_lower_bounds() {
         }
     }
 }
+
+#[test]
+fn inventory_distinguishes_releases_from_installed_instances_and_deduplicates_versions() {
+    let doc = json!({
+        "lockfileVersion":"9.0",
+        "importers":{
+            ".":{"dependencies":{"plugin":{"specifier":"1.0.0","version":"1.0.0(host@1.0.0)"}}},
+            "other":{"dependencies":{"plugin":{"specifier":"1.0.0","version":"1.0.0(host@2.0.0)"}}}
+        },
+        "packages":{
+            "plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1.0.0"}},
+            "host@2.0.0":{"resolution":{}},
+            "host@file:../local":{"resolution":{},"name":"host","version":"1.0.0"},
+            "host@1.0.0":{"resolution":{}},
+            "singleton@1.0.0":{"resolution":{}}
+        },
+        "snapshots":{
+            "plugin@1.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0"}},
+            "plugin@1.0.0(host@2.0.0)":{"dependencies":{"host":"2.0.0"}},
+            "host@1.0.0":{}, "host@2.0.0":{}, "host@file:../local":{}, "singleton@1.0.0":{}
+        }
+    });
+    let result = inspect(&lock(&doc), &PeerRules::default(), None).unwrap();
+    assert_eq!(
+        result
+            .multiplicity
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["host", "plugin"]
+    );
+    let host = &result.multiplicity[0];
+    assert_eq!(
+        host.releases
+            .iter()
+            .map(|r| (r.id.as_str(), r.version.as_deref(), r.snapshots))
+            .collect::<Vec<_>>(),
+        [
+            ("host@1.0.0", Some("1.0.0"), 1),
+            ("host@2.0.0", Some("2.0.0"), 1),
+            ("host@file:../local", Some("1.0.0"), 1),
+        ]
+    );
+    let plugin = &result.multiplicity[1];
+    assert_eq!(plugin.releases.len(), 1);
+    assert_eq!(plugin.releases[0].snapshots, 2);
+    assert_eq!(result.peers.len(), 1);
+    assert_eq!(result.peers[0].requirement.status, PeerStatus::OutOfRange);
+    assert_eq!(result.peers[0].matching_versions_in_lock, ["1.0.0"]);
+}

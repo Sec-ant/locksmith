@@ -395,4 +395,18 @@ The design matrix records which design parameters an FR relies on, including pre
 
 `model/merge_context.rs` holds the inputs shared by resolution and workflows. The lockfile module joins the data model to the YAML codec. Within `ops/merge/`, `workspace_selection.rs` chooses the bootstrap graph and `alternatives.rs` compares interpretations of duplicate snapshots. Rebuilding and selecting records belongs to `resolve/`. The [Rust facade](../crates/locksmith/src/lib.rs) exports these capabilities under the public API names.
 
+Ownership queries and provider-selection policy are distinct. The graph model determines
+which importer has a path to a requested installed snapshot. This query follows concrete
+snapshot edges (not local workspace links), and shares the same named/full-reference
+resolution as ordinary traversal. For sparse disputes in overlapping workspaces, a
+reverse edge index avoids visiting common dependency closures once per importer. Small
+or disjoint graphs keep forward traversal instead; both strategies have the same
+ownership semantics. The resolution engine uses that query for immutable source graphs
+and for the staged graph after edits, then decides which provider witness is admissible.
+
+Inspection consumes the checked project graph rather than rechecking reference shapes
+when constructing its reachability index. Its inventory borrows release identities and
+version spellings from the document, parsing versions and allocating report records only
+for reported multiplicity or peer recommendations.
+
 Ordinary YAML reads and duplicate-snapshot recovery share document boundaries, parsing budgets, and directive and tag rules. Recovery passes duplicate keys through to its visitor to collect alternatives and rejects YAML merge keys. The graph model keeps per-importer traversal separate from whole-workspace orphan detection. Every importer is already a root for the latter, so local links cannot add another root. Inside the resolution engine, `rebuild/importer_scopes.rs` prepares importer scopes. Convergence applies rule-driven edge changes in `projection/rule_edges.rs`.

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use crate::{DocumentKind, LockfileError, ValidationIssue, Value, WorkspaceConfig};
 
 use super::{
-    DependencyClosure, closure, orphan_issues, orphan_issues_checked,
+    DependencyClosure, closure, for_each_checked_reference, orphan_issues, orphan_issues_checked,
     validate_with_unresolved_snapshots,
 };
 
@@ -161,6 +161,21 @@ impl<'doc, 'cfg> CheckedGraph<'doc, 'cfg> {
 
     pub(crate) fn orphan_issues(self) -> Vec<ValidationIssue> {
         orphan_issues_checked(self.document(), self.kind())
+    }
+
+    /// Visit references of a record in this immutable checked graph. Callers
+    /// cannot provide arbitrary raw records under a checked proof.
+    pub(crate) fn for_each_reference(
+        self,
+        section: &str,
+        key: &str,
+        include_dev: bool,
+        visit: impl FnMut(&'static str, &'doc str, &'doc str),
+    ) {
+        let record = self.document()[section]
+            .get(key)
+            .expect("checked graph record");
+        for_each_checked_reference(record, section, include_dev, visit);
     }
 }
 

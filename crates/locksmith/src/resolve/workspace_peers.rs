@@ -203,14 +203,11 @@ fn source_ownership(inputs: [&Value; 2]) -> BTreeMap<&str, [BTreeSet<&str>; 2]> 
         })
         .map(|(key, _)| (key.as_str(), Default::default()))
         .collect();
+    let targets = owners.keys().copied().collect();
     for (side, doc) in inputs.into_iter().enumerate() {
-        for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
-            for key in graph::reachable_snapshots_from(doc, [(id, record)]) {
-                if let Some(owners) = owners.get_mut(key.into_str()) {
-                    owners[side].insert(id);
-                }
-            }
-        }
+        graph::for_each_snapshot_owner(doc, &targets, |key, id| {
+            owners.get_mut(key).expect("requested target")[side].insert(id);
+        });
     }
     owners
 }
@@ -284,13 +281,10 @@ pub(crate) fn reconcile_workspace_peers(
         }
         let docs = [inputs[0], inputs[1], &*current];
         let source_owners = source_owners.get_or_insert_with(|| source_ownership(inputs));
-        for (id, record) in graph::section(&current, "importers").into_iter().flatten() {
-            for key in graph::reachable_snapshots_from(&current, [(id, record)]) {
-                if let Some(owners) = owners.get_mut(key.into_str()) {
-                    owners.insert(id);
-                }
-            }
-        }
+        let targets = owners.keys().copied().collect();
+        graph::for_each_snapshot_owner(&current, &targets, |key, id| {
+            owners.get_mut(key).expect("requested target").insert(id);
+        });
         if seen.is_empty() {
             initial_owners = owners
                 .iter()

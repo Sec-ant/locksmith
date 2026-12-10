@@ -1,5 +1,7 @@
 //! Validate and traverse the package graph of a pnpm lockfile.
+mod ownership;
 mod phases;
+pub(crate) use ownership::for_each_snapshot_owner;
 mod pruning;
 pub(crate) use phases::{CheckedGraph, RawGraph, RepairableGraph, ScopedGraph};
 pub(crate) use pruning::{
