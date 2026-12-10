@@ -3,10 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::{ExternalLink, LinkSource, PeerGroup};
-use crate::{
-    DocumentKind, Value,
-    model::{graph, schema},
-};
+use crate::model::{graph, schema};
 use indexmap::IndexMap;
 use petgraph::{
     algo::kosaraju_scc,
@@ -23,40 +20,31 @@ pub(super) struct Impact<'a> {
 
 impl<'a> Impact<'a> {
     /// Construct the impact index from the graph already validated by inspect.
-    pub(super) fn build(doc: &'a Value) -> Self {
+    pub(super) fn build(checked: graph::CheckedGraph<'a, '_>) -> Self {
         #[cfg(feature = "bench-profile")]
         let _span = crate::profile::span("inspect_graph");
+        let doc = checked.document();
         let snapshot_map = graph::section(doc, "snapshots");
         if snapshot_map.is_none_or(serde_json::Map::is_empty) {
             let importers = graph::section(doc, "importers");
             let links = graph::LinkedProjects::new(doc.get("importers"));
             let mut external_links = BTreeSet::new();
-            let mut issues = Vec::new();
-            for (key, record) in importers.into_iter().flatten() {
-                graph::for_each_reference(
-                    record,
-                    DocumentKind::Project,
-                    "importers",
-                    key,
-                    true,
-                    &mut issues,
-                    |_, name, pin, _| {
-                        let relative = pin
-                            .strip_prefix("link:")
-                            .expect("a validated snapshot-free graph contains only links");
-                        let id = links.resolve(key, relative);
-                        if !importers.is_some_and(|m| m.contains_key(&id)) {
-                            external_links.insert(ExternalLink {
-                                source_kind: LinkSource::Importer,
-                                from: key.clone(),
-                                dependency: name.to_string(),
-                                target: id,
-                            });
-                        }
-                    },
-                );
+            for key in importers.into_iter().flat_map(|records| records.keys()) {
+                checked.for_each_reference("importers", key, true, |_, name, pin| {
+                    let relative = pin
+                        .strip_prefix("link:")
+                        .expect("a validated snapshot-free graph contains only links");
+                    let id = links.resolve(key, relative);
+                    if !importers.is_some_and(|m| m.contains_key(&id)) {
+                        external_links.insert(ExternalLink {
+                            source_kind: LinkSource::Importer,
+                            from: key.clone(),
+                            dependency: name.to_string(),
+                            target: id,
+                        });
+                    }
+                });
             }
-            assert!(issues.is_empty(), "inspection graph was validated");
             return Self {
                 graph: DiGraph::new(),
                 roots: Vec::new(),
@@ -83,7 +71,6 @@ impl<'a> Impact<'a> {
         let roots: Vec<_> = workspaces.values().copied().collect();
         let mut direct = vec![Vec::new(); roots.len()];
         let mut external_links = BTreeSet::new();
-        let mut issues = Vec::new();
         let mut edges = Vec::new();
         let mut named = String::new();
         for (section, kind, nodes) in [
@@ -91,47 +78,38 @@ impl<'a> Impact<'a> {
             ("snapshots", LinkSource::Snapshot, &snapshots),
         ] {
             for (&key, &from) in nodes {
-                let record = &doc[section][key];
                 let is_workspace = kind == LinkSource::Importer;
-                graph::for_each_reference(
-                    record,
-                    DocumentKind::Project,
-                    section,
-                    key,
-                    true,
-                    &mut issues,
-                    |group, name, pin, _| {
-                        let target = if let Some(relative) = pin.strip_prefix("link:") {
-                            let base = if is_workspace { key } else { "." };
-                            let id = links.resolve(base, relative);
-                            let Some(target) = workspaces.get(id.as_str()) else {
-                                external_links.insert(ExternalLink {
-                                    source_kind: kind,
-                                    from: key.to_string(),
-                                    dependency: name.to_string(),
-                                    target: id,
-                                });
-                                return;
-                            };
-                            *target
-                        } else {
-                            schema::write_snapshot_key(&mut named, name, pin);
-                            *snapshots
-                                .get(named.as_str())
-                                .or_else(|| snapshots.get(pin))
-                                .expect("inspect validated each snapshot reference")
+                checked.for_each_reference(section, key, true, |group, name, pin| {
+                    let target = if let Some(relative) = pin.strip_prefix("link:") {
+                        let base = if is_workspace { key } else { "." };
+                        let id = links.resolve(base, relative);
+                        let Some(target) = workspaces.get(id.as_str()) else {
+                            external_links.insert(ExternalLink {
+                                source_kind: kind,
+                                from: key.to_string(),
+                                dependency: name.to_string(),
+                                target: id,
+                            });
+                            return;
                         };
-                        if is_workspace {
-                            direct[from.index()].push(target);
-                            // A workspace's devDependencies are entry points only
-                            // when that workspace itself is the root of the walk.
-                            if group == "devDependencies" {
-                                return;
-                            }
+                        *target
+                    } else {
+                        schema::write_snapshot_key(&mut named, name, pin);
+                        *snapshots
+                            .get(named.as_str())
+                            .or_else(|| snapshots.get(pin))
+                            .expect("inspect validated each snapshot reference")
+                    };
+                    if is_workspace {
+                        direct[from.index()].push(target);
+                        // A workspace's devDependencies are entry points only
+                        // when that workspace itself is the root of the walk.
+                        if group == "devDependencies" {
+                            return;
                         }
-                        edges.push(target);
-                    },
-                );
+                    }
+                    edges.push(target);
+                });
                 edges.sort_unstable();
                 edges.dedup();
                 for to in edges.drain(..).rev() {
@@ -143,7 +121,6 @@ impl<'a> Impact<'a> {
             edges.sort_unstable();
             edges.dedup();
         }
-        assert!(issues.is_empty(), "inspection graph was validated");
         Self {
             graph,
             roots,

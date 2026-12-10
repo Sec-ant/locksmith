@@ -91,6 +91,7 @@ done
 export LOCKSMITH_BENCH_DIR
 LOCKSMITH_BENCH_DIR=$(cd .. && pwd)
 export LOCKSMITH_OUTPUT="$LOCKSMITH_BENCH_DIR/actual.yaml"
+python3 "$bench/graph-cases.py" "$LOCKSMITH_BENCH_DIR"
 "$bench/cli" merge
 cmp ../merged.yaml ../actual.yaml
 "$bench/cli" merge-context
@@ -104,3 +105,23 @@ cmp ../base.yaml ../actual.yaml
 for size in 1000 4000; do
   "$bench/cli" "inspect-external-$size"
 done
+
+# Shared concrete peer disputes exercise ownership beyond repeated clean merges.
+for case in merge-peer-shared merge-peer-disjoint; do
+  "$bench/cli" "$case"
+  "${LOCKSMITH_BIN:-locksmith}" validate "$LOCKSMITH_OUTPUT" --no-orphans
+  grep -F '"partner": "1.0.0(host@1.0.0)"' "$LOCKSMITH_OUTPUT" > /dev/null
+done
+"$bench/cli" inspect-deep
+python3 - "$LOCKSMITH_OUTPUT" <<'PYREPORT'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    report = json.load(stream)
+assert report["summary"]["workspaces"] == 513
+assert report["summary"]["packages"] == 4113
+assert report["summary"]["snapshots"] == 4128
+assert report["summary"]["reachableSnapshots"] == 4128
+assert len(report["peers"]) == 15
+PYREPORT

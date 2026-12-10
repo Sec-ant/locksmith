@@ -107,6 +107,8 @@ fn main() -> io::Result<ExitCode> {
     for command in [
         "merge",
         "merge-context",
+        "merge-peer-shared",
+        "merge-peer-disjoint",
         "validate-workspace",
         "registry-64",
         "registry-512",
@@ -121,7 +123,12 @@ fn main() -> io::Result<ExitCode> {
         .status
         .success()
     {
-        for command in ["inspect", "inspect-external-1000", "inspect-external-4000"] {
+        for command in [
+            "inspect",
+            "inspect-deep",
+            "inspect-external-1000",
+            "inspect-external-4000",
+        ] {
             regressed |= compare(command, [base, head])?;
         }
     }

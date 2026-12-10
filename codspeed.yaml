@@ -3,6 +3,10 @@ benchmarks:
     exec: benchmarks/cli merge
   - name: Merge using final workspace manifests
     exec: benchmarks/cli merge-context
+  - name: Merge sparse shared peer disputes across deep dependencies
+    exec: benchmarks/cli merge-peer-shared
+  - name: Merge peer dispute with disjoint deep dependencies
+    exec: benchmarks/cli merge-peer-disjoint
   - name: Validate workspace settings and member declarations
     exec: benchmarks/cli validate-workspace
   - name: Converge optional peer drift after an install
@@ -11,6 +15,8 @@ benchmarks:
     exec: benchmarks/cli repair
   - name: Inspect peer bindings and workspace reachability
     exec: benchmarks/cli inspect
+  - name: Inspect deep heterogeneous package inventory
+    exec: benchmarks/cli inspect-deep
   - name: Inspect external links across 1000 projects
     exec: benchmarks/cli inspect-external-1000
   - name: Inspect external links across 4000 projects

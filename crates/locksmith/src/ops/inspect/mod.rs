@@ -163,40 +163,24 @@ pub fn inspect(
     rules: &PeerRules,
     manifests: Option<&BTreeMap<String, Value>>,
 ) -> Result<Inspection, LockfileError> {
-    lock.validate(crate::ValidateOptions::default())?;
-    let doc = lock
-        .project()
-        .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
+    let checked = lock.checked_project_with_config(None)?.project();
+    let doc = checked.document();
     let mut counts = BTreeMap::new();
     for (id, _) in graph::section(doc, "snapshots").into_iter().flatten() {
         *counts.entry(pin::package_key(id)).or_insert(0usize) += 1;
     }
-    let mut versions = BTreeMap::<&str, BTreeSet<Version>>::new();
-    let mut releases = BTreeMap::<&str, Vec<LockedRelease>>::new();
+    // Keep one borrowed inventory of releases. Materialize output records and
+    // parse semver only where a multiplicity or peer finding needs them.
+    let mut releases = BTreeMap::<&str, Vec<(&str, Option<&str>, usize)>>::new();
     for (id, package) in graph::section(doc, "packages").into_iter().flatten() {
-        let (name, v) = peer_diagnostics::package_identity(id, package);
-        let version = v.and_then(|s| Version::parse(s).ok());
-        let text = version.as_ref().map(ToString::to_string);
-        if let Some(v) = version {
-            versions.entry(name).or_default().insert(v);
-        }
-        releases.entry(name).or_default().push(LockedRelease {
-            id: id.clone(),
-            version: text,
-            snapshots: counts.get(id.as_str()).copied().unwrap_or(0),
-        });
+        let (name, version) = peer_diagnostics::package_identity(id, package);
+        releases.entry(name).or_default().push((
+            id.as_str(),
+            version,
+            counts.get(id.as_str()).copied().unwrap_or(0),
+        ));
     }
-    let multiplicity = releases
-        .into_iter()
-        .filter(|(_, v)| v.len() > 1 || v[0].snapshots > 1)
-        .map(|(name, mut releases)| {
-            releases.sort_by(|a, b| a.id.cmp(&b.id));
-            PackageInstances {
-                name: name.to_owned(),
-                releases,
-            }
-        })
-        .collect();
+    drop(counts);
     let mut groups = BTreeMap::<PeerRequirement, Vec<PeerBinding>>::new();
     for record in peer_diagnostics::scan(lock, rules, manifests) {
         let issue = record.issue;
@@ -216,19 +200,30 @@ pub fn inspect(
             reference: issue.resolved,
         });
     }
+    let mut versions = BTreeMap::<&str, BTreeSet<Version>>::new();
     let mut peers: Vec<_> = groups
         .into_iter()
         .map(|(requirement, mut bindings)| {
             bindings.sort_by(|a, b| a.snapshot.cmp(&b.snapshot));
             let range =
                 peer_diagnostics::PeerRange::new(&requirement.wanted, rules.version_matching);
-            let matching_versions_in_lock = versions
-                .get(requirement.provider.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|v| range.accepts_for_inspection(v))
-                .map(ToString::to_string)
-                .collect();
+            let matching_versions_in_lock = releases
+                .get_key_value(requirement.provider.as_str())
+                .map(|(&name, records)| {
+                    versions
+                        .entry(name)
+                        .or_insert_with(|| {
+                            records
+                                .iter()
+                                .filter_map(|(_, version, _)| Version::parse((*version)?).ok())
+                                .collect()
+                        })
+                        .iter()
+                        .filter(|v| range.accepts_for_inspection(v))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             PeerGroup {
                 requirement,
                 bindings,
@@ -239,7 +234,29 @@ pub fn inspect(
             }
         })
         .collect();
-    let impact = impact::Impact::build(doc);
+    drop(versions);
+    let multiplicity = releases
+        .into_iter()
+        .filter(|(_, records)| records.len() > 1 || records[0].2 > 1)
+        .map(|(name, mut records)| {
+            records.sort_by_key(|record| record.0);
+            PackageInstances {
+                name: name.to_owned(),
+                releases: records
+                    .into_iter()
+                    .map(|(id, version, snapshots)| LockedRelease {
+                        id: id.to_owned(),
+                        version: version
+                            .and_then(|v| Version::parse(v).ok())
+                            .as_ref()
+                            .map(ToString::to_string),
+                        snapshots,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    let impact = impact::Impact::build(checked);
     let reachable_snapshots = impact.attribute(&mut peers);
     peers.sort_by(|a, b| {
         a.requirement
