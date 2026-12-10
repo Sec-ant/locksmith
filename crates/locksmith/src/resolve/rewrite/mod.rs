@@ -408,7 +408,11 @@ impl SnapshotRepair<'_, '_> {
                 .final_rules
                 .apply(&self.parent, ".", name, declaration);
         }
-        let reason = if before.iter().chain(&after).any(|rule| rule.is_ranged()) {
+        let reason = if before
+            .iter()
+            .chain(&after)
+            .any(|rule| rule.is_conditional())
+        {
             "original dependency declaration is required to evaluate a changed qualified override"
         } else if !before.is_empty() && after.is_empty() {
             "original dependency declaration is required after removing an override"

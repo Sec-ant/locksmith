@@ -41,27 +41,35 @@ def importer(dependencies):
     return {"dependencies": {name: {"specifier": "1.0.0", "version": reference} for name, reference in dependencies.items()}}
 
 
-def ownership(directory, width, depth, branches, participants):
+def ownership(directory, width, depth, branches, participants, disputes=1):
     directory.mkdir()
     overrides = {"unrelated>unused": "1.0.0"}
     for filename, host, header in [("base", "1.0.0", {}), ("theirs", "2.0.0", overrides)]:
         doc = graph()
         doc["settings"] = {"autoInstallPeers": True, "excludeLinksFromLockfile": False}
         doc["overrides"] = header
-        package(doc, "plugin", peerDependencies={"partner": "*"})
-        package(doc, "partner", peerDependencies={"host": "*"})
         for name, version in [("host", "1.0.0"), ("host", host), ("leaf", host)]:
             package(doc, name, version)
             snapshot(doc, name, version)
         provider = f"1.0.0(host@{host})"
-        snapshot(doc, "plugin", "1.0.0(partner@1.0.0)", {"partner": provider})
-        snapshot(doc, "partner", provider, {"host": host, "leaf": host})
+        for index in range(disputes):
+            plugin = "plugin" if index == 0 else f"plugin-{index}"
+            partner = "partner" if index == 0 else f"partner-{index}"
+            package(doc, plugin, peerDependencies={partner: "*"})
+            package(doc, partner, peerDependencies={"host": "*"})
+            snapshot(doc, plugin, f"1.0.0({partner}@1.0.0)", {partner: provider})
+            snapshot(doc, partner, provider, {"host": host, "leaf": host})
         for branch in range(branches):
             chain(doc, f"common-{branch}", depth)
         for index in range(width):
             dependencies = {"host": "1.0.0", f"common-{index % branches}-0": "1.0.0"}
             if index < participants:
-                dependencies["plugin"] = "1.0.0(partner@1.0.0)"
+                for dispute in range(disputes):
+                    # Mixed owner sets ranging from ubiquitous to a fraction of roots.
+                    if dispute % 5 == 0 or (index + dispute) % 5 == 0:
+                        plugin = "plugin" if dispute == 0 else f"plugin-{dispute}"
+                        partner = "partner" if dispute == 0 else f"partner-{dispute}"
+                        dependencies[plugin] = f"1.0.0({partner}@1.0.0)"
             doc["importers"]["." if index == 0 else f"apps/site-{index:04d}"] = importer(dependencies)
         write_yaml(directory / f"{filename}.yaml", doc)
     # The other source has an unrelated parent override; the preferred peer
@@ -102,4 +110,5 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     ownership(root / "peer-shared", 512, 384, 1, 512)
     ownership(root / "peer-disjoint", 256, 32, 256, 1)
+    ownership(root / "peer-many", 408, 768, 10, 408, 128)
     inspection(root / "inspect-deep.yaml")

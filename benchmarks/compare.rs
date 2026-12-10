@@ -109,6 +109,7 @@ fn main() -> io::Result<ExitCode> {
         "merge-context",
         "merge-peer-shared",
         "merge-peer-disjoint",
+        "merge-peer-many",
         "validate-workspace",
         "registry-64",
         "registry-512",

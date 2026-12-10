@@ -1,4 +1,6 @@
 //! Validate and traverse the package graph of a pnpm lockfile.
+mod condensed;
+pub(crate) use condensed::CondensedReachability;
 mod ownership;
 mod phases;
 pub(crate) use ownership::for_each_snapshot_owner;

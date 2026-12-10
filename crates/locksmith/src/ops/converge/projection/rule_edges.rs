@@ -577,17 +577,17 @@ enum OverrideCoverage {
 // A ranged rule only makes the result depend on the declaration if it can
 // choose a different replacement.
 fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCoverage {
-    let parent_fallback = relevant
-        .iter()
-        .any(|rule| !rule.is_ranged() && manifest::override_selector(rule.selector).0.is_some());
+    let parent_fallback = relevant.iter().any(|rule| {
+        !rule.is_conditional() && manifest::override_selector(rule.selector).0.is_some()
+    });
     if parent_fallback {
         relevant.retain(|rule| manifest::override_selector(rule.selector).0.is_some());
     }
-    let has_fallback = relevant.iter().any(|rule| !rule.is_ranged());
+    let has_fallback = relevant.iter().any(|rule| !rule.is_conditional());
     if !has_fallback {
         return OverrideCoverage::Conditional;
     }
-    let competing = relevant.iter().any(|rule| rule.is_ranged())
+    let competing = relevant.iter().any(|rule| rule.is_conditional())
         && relevant.windows(2).any(|pair| {
             let (left, right) = (pair[0].value, pair[1].value);
             left != right

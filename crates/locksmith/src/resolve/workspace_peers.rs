@@ -188,28 +188,32 @@ impl Dispute<'_> {
     }
 }
 
-/// Every dispute, including one revealed by adopting a closure, requires
-/// distinct records for the same key in both immutable source graphs.
-/// Index only these possible disputes, once, rather than retaining ownership
-/// for unrelated snapshots or repeatedly traversing the fixed inputs.
-fn source_ownership(inputs: [&Value; 2]) -> BTreeMap<&str, [BTreeSet<&str>; 2]> {
-    let mut owners: BTreeMap<&str, [BTreeSet<&str>; 2]> = graph::section(inputs[0], "snapshots")
-        .into_iter()
-        .flatten()
-        .filter(|(key, body)| {
-            inputs[1]["snapshots"]
-                .get(*key)
-                .is_some_and(|other| other != *body)
-        })
-        .map(|(key, _)| (key.as_str(), Default::default()))
+/// Fixed source ownership is queried only for concrete disputes discovered in
+/// the staged graph. Closures may reveal further disputes; cache each new
+/// batch without speculating about unrelated differences in source records.
+fn source_ownership<'a>(
+    inputs: [&'a Value; 2],
+    targets: &BTreeSet<&str>,
+    owners: &mut BTreeMap<String, [BTreeSet<&'a str>; 2]>,
+) {
+    #[cfg(feature = "bench-profile")]
+    let _span = crate::profile::span("workspace_peer_source_ownership");
+    let missing: BTreeSet<_> = targets
+        .iter()
+        .copied()
+        .filter(|key| !owners.contains_key(*key))
         .collect();
-    let targets = owners.keys().copied().collect();
+    if missing.is_empty() {
+        return;
+    }
+    for &key in &missing {
+        owners.insert(key.to_owned(), Default::default());
+    }
     for (side, doc) in inputs.into_iter().enumerate() {
-        graph::for_each_snapshot_owner(doc, &targets, |key, id| {
+        graph::for_each_snapshot_owner(doc, &missing, |key, id| {
             owners.get_mut(key).expect("requested target")[side].insert(id);
         });
     }
-    owners
 }
 
 /// A key such as plugin@1(partner@1) can point at partner@1(host@1) in one
@@ -226,11 +230,13 @@ pub(crate) fn reconcile_workspace_peers(
     inherit_root: [bool; 3],
     can_adopt: impl Fn(usize, &str, &Value) -> bool,
 ) -> Result<Option<Value>, LockfileError> {
+    #[cfg(feature = "bench-profile")]
+    let _span = crate::profile::span("workspace_peer_reconcile");
     let mut current = Cow::Borrowed(output);
     let mut seen = BTreeSet::new();
     let mut eligible = BTreeSet::new();
     let mut initial_owners = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut source_owners = None;
+    let mut source_owners = BTreeMap::new();
     let mut retained = None;
     let mut cache = NativeClosureCache::default();
     loop {
@@ -280,8 +286,8 @@ pub(crate) fn reconcile_workspace_peers(
             break;
         }
         let docs = [inputs[0], inputs[1], &*current];
-        let source_owners = source_owners.get_or_insert_with(|| source_ownership(inputs));
         let targets = owners.keys().copied().collect();
+        source_ownership(inputs, &targets, &mut source_owners);
         graph::for_each_snapshot_owner(&current, &targets, |key, id| {
             owners.get_mut(key).expect("requested target").insert(id);
         });
@@ -631,6 +637,9 @@ fn provider_closure(
     cache: &mut NativeClosureCache,
     can_adopt: &impl Fn(usize, &str, &Value) -> bool,
 ) -> Option<(Records, Records)> {
+    #[cfg(feature = "bench-profile")]
+    let _span = crate::profile::span("workspace_peer_provider_closure");
+
     let ClosureChoice {
         name,
         reference,
@@ -1105,7 +1114,10 @@ mod tests {
                 "leaf@2.0.0":{}
             }
         });
-        let owners = source_ownership([&a, &b]);
+        let mut owners = BTreeMap::new();
+        source_ownership([&a, &b], &BTreeSet::from([first]), &mut owners);
+        assert_eq!(owners.len(), 1);
+        source_ownership([&a, &b], &BTreeSet::from([first, late]), &mut owners);
         assert_eq!(
             owners[first],
             [BTreeSet::from(["."]), BTreeSet::from(["."])]

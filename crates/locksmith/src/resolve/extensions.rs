@@ -74,7 +74,7 @@ fn plan_inner(
 
     let mut rules: HashMap<_, Vec<_>> = HashMap::new();
     for (selector, body) in extensions {
-        let (_, name, _) = manifest::override_selector(selector);
+        let (_, name, _) = crate::model::schema::override_selector(selector);
         rules
             .entry(name)
             .or_default()

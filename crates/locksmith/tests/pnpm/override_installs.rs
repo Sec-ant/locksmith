@@ -1676,3 +1676,66 @@ fn peer_override_range_classification_uses_runner_grammar() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn dependency_group_override_matches_native_install() {
+    use super::generated_installs::{native_install, with_registry};
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![json!({"name":"leaf","version":"1.0.0"})],
+        root.path(),
+        |registry| {
+            for field in [
+                "dependencies",
+                "optionalDependencies",
+                "peerDependencies",
+                "devDependencies",
+            ] {
+                for (suffix, matching) in [
+                    ("prod", "dependencies"),
+                    ("optional", "optionalDependencies"),
+                    ("peer", "peerDependencies"),
+                ] {
+                    let dir = root.path().join(format!("{field}-{suffix}"));
+                    fs::create_dir(&dir).unwrap();
+                    let settings = json!({"packages":[],"registry":registry,"minimumReleaseAge":0,
+                    "overrides":{(format!("leaf:{suffix}")):"-"}});
+                    let manifest = json!({"name":"consumer","version":"1.0.0","private":true,
+                    (field):{"leaf":"1.0.0"}});
+                    fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                    fs::write(
+                        dir.join("pnpm-workspace.yaml"),
+                        serde_saphyr::to_string(&settings).unwrap(),
+                    )
+                    .unwrap();
+                    let lock = native_install(&dir, &root.path().join("store"), registry, false);
+                    let effective_group = if field == "peerDependencies" {
+                        "dependencies"
+                    } else {
+                        field
+                    };
+                    assert_eq!(
+                        lock.project().unwrap()["importers"]["."][effective_group]
+                            .get("leaf")
+                            .is_none(),
+                        field == matching
+                    );
+                    lock.validate_workspace(
+                        &BTreeMap::from([(".".into(), manifest)]),
+                        &Default::default(),
+                        &cfg(&settings),
+                        &BTreeMap::new(),
+                        Default::default(),
+                        |_| Ok(None),
+                    )
+                    .unwrap();
+                }
+            }
+        },
+    );
+}

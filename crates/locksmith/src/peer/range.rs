@@ -152,18 +152,20 @@ impl ParsedRange {
         for arm in wanted.split("||").map(str::trim) {
             let workspace = schemes.then(|| arm.strip_prefix("workspace:")).flatten();
             let spec = workspace.unwrap_or(arm);
-            let parsed = Alternative::parse(spec).or_else(|| {
+            let native = mode == PeerVersionMatching::Pnpm12;
+            let parsed = Alternative::parse(spec, native).or_else(|| {
                 if !schemes {
                     return None;
                 }
                 if workspace.is_some() {
-                    return Alternative::parse("*");
+                    return Alternative::parse("*", native);
                 }
                 let (scheme, body) = spec.split_once(':')?;
                 if scheme.is_empty() || scheme == "catalog" {
                     return None;
                 }
-                Alternative::parse(body).or_else(|| Alternative::parse(body.rsplit_once('@')?.1))
+                Alternative::parse(body, native)
+                    .or_else(|| Alternative::parse(body.rsplit_once('@')?.1, native))
             });
             if let Some(range) = parsed {
                 result.arms.push(range);
@@ -184,7 +186,12 @@ impl ParsedRange {
         }
         let core = Version::from((version.major(), version.minor(), version.patch()));
         self.arms.iter().any(|arm| {
-            let Some(range) = &arm.range else {
+            let native = (self.mode == PeerVersionMatching::Pnpm12 && inspection)
+                .then_some(arm.pnpm12_range.as_ref())
+                .flatten();
+            // pnpm 12 treats neutral wildcard comparators as true even for
+            // prereleases of zero. Keep the other exact bounds in the arm.
+            let Some(range) = native.or(arm.range.as_ref()) else {
                 return false;
             };
             arm.partial_ceiling
@@ -223,7 +230,7 @@ pub(crate) fn satisfies_semver(version: &Version, wanted: &str) -> bool {
     wanted
         .split("||")
         .map(str::trim)
-        .filter_map(Alternative::parse)
+        .filter_map(|arm| Alternative::parse(arm, false))
         .filter_map(|arm| arm.range)
         .any(|range| range.satisfies(version))
 }
@@ -232,19 +239,31 @@ fn comparator(text: &str) -> &str {
     if text == ">*" { "<0.0.0-0" } else { text }
 }
 
+fn neutral_wildcard(text: &str) -> bool {
+    let body = text.trim_start_matches(['=', '~', '^']);
+    let body = body
+        .strip_prefix(">=")
+        .or_else(|| body.strip_prefix("<="))
+        .unwrap_or(body);
+    !body.is_empty() && body.split('.').all(|part| matches!(part, "*" | "x" | "X"))
+}
+
 struct Alternative {
     // None denotes a valid arm with an empty intersection.
     range: Option<Range>,
     partial_ceiling: Option<Version>,
     explicit_prerelease: bool,
+    pnpm12_range: Option<Range>,
 }
 
 impl Alternative {
-    fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str, native: bool) -> Option<Self> {
         let whole = comparator(text);
         let mut range = Some(Range::parse(whole).ok()?);
         let mut partial_ceiling: Option<Version> = None;
         let mut explicit_prerelease = false;
+        let mut pnpm12_terms = (native && text.contains(['*', 'x', 'X'])).then(Vec::new);
+        let mut has_neutral_wildcard = false;
         let mut tokens = text.split_whitespace().peekable();
         while let Some(token) = tokens.next() {
             // Whitespace is legal between an operator and its operand. A
@@ -260,6 +279,14 @@ impl Alternative {
                     token.into()
                 };
             let normalized = comparator(&term);
+            if let Some(terms) = &mut pnpm12_terms {
+                if neutral_wildcard(normalized) {
+                    has_neutral_wildcard = true;
+                    terms.push(">=0.0.0-0".to_owned());
+                } else {
+                    terms.push(normalized.to_owned());
+                }
+            }
             if normalized != whole
                 && let Ok(part) = Range::parse(normalized)
             {
@@ -289,6 +316,13 @@ impl Alternative {
             range,
             partial_ceiling,
             explicit_prerelease,
+            pnpm12_range: pnpm12_terms
+                .filter(|_| has_neutral_wildcard)
+                .and_then(|terms| {
+                    let mut terms = terms.iter().map(Range::parse);
+                    let first = terms.next().and_then(Result::ok)?;
+                    terms.try_fold(first, |range, next| range.intersect(&next.ok()?))
+                }),
         })
     }
 }
@@ -296,6 +330,30 @@ impl Alternative {
 #[cfg(test)]
 mod prerelease_policies {
     use super::*;
+
+    #[test]
+    fn pnpm12_unbounded_ranges_accept_zero_prereleases() {
+        let version = Version::parse("0.0.0-experimental.1").unwrap();
+        for wanted in [
+            "*",
+            "x",
+            "X",
+            "*.*",
+            "x.X.*",
+            "workspace:*",
+            "^2 || *",
+            "* <1.0.0",
+            "* *",
+            ">=*",
+        ] {
+            let range = PeerRange::new(wanted, PeerVersionMatching::Pnpm12);
+            assert!(range.accepts_for_inspection(&version), "{wanted}");
+        }
+        for wanted in [">*", "0.x", "^0.0.0", ">=0.0.0", "* >=0.0.0"] {
+            let range = PeerRange::new(wanted, PeerVersionMatching::Pnpm12);
+            assert!(!range.accepts_for_inspection(&version), "{wanted}");
+        }
+    }
 
     #[test]
     fn native_resolution_and_installed_peer_reporting_use_distinct_comparisons() {

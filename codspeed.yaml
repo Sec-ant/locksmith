@@ -7,6 +7,8 @@ benchmarks:
     exec: benchmarks/cli merge-peer-shared
   - name: Merge peer dispute with disjoint deep dependencies
     exec: benchmarks/cli merge-peer-disjoint
+  - name: Merge many peer disputes across overlapping workspaces
+    exec: benchmarks/cli merge-peer-many
   - name: Validate workspace settings and member declarations
     exec: benchmarks/cli validate-workspace
   - name: Converge optional peer drift after an install

@@ -80,7 +80,13 @@ pub(super) fn repair_peer_declarations(
         let known_declaration = can_apply_without_original(&before, &after);
         // A removed peer that was never installed has no edge or binding to
         // replace. Keep the instance and retire the manifest declaration.
-        let effective = sources.final_rules.apply(&parent, ".", name, declaration)?;
+        let effective = sources.final_rules.apply_for_group(
+            &parent,
+            ".",
+            name,
+            declaration,
+            Some("peerDependencies"),
+        )?;
         if retires_unbound_peer(
             effective.as_deref(),
             graph::dependency(body, name).is_some(),
@@ -793,7 +799,11 @@ pub(super) fn extend_dependencies(
         if group == "optionalDependencies" && ignores_optional(name) {
             continue;
         }
-        let Some(desired) = sources.final_rules.apply(&parent, ".", name, specifier)? else {
+        let Some(desired) =
+            sources
+                .final_rules
+                .apply_for_group(&parent, ".", name, specifier, Some(group))?
+        else {
             continue;
         };
         if package["peerDependencies"].get(name).is_some()

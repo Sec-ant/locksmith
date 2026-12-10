@@ -5,10 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 use super::{ExternalLink, LinkSource, PeerGroup};
 use crate::model::{graph, schema};
 use indexmap::IndexMap;
-use petgraph::{
-    algo::kosaraju_scc,
-    graph::{DiGraph, NodeIndex},
-};
+use petgraph::graph::{DiGraph, NodeIndex};
 
 pub(super) struct Impact<'a> {
     graph: DiGraph<&'a str, ()>,
@@ -189,54 +186,27 @@ impl<'a> Impact<'a> {
                 group.example_path = Some(path);
             }
         }
-        let components = kosaraju_scc(&self.graph);
-        let mut component = vec![0; self.graph.node_count()];
-        for (id, nodes) in components.iter().enumerate() {
-            for n in nodes {
-                component[n.index()] = id;
-            }
-        }
+        let reachability = graph::CondensedReachability::new(&self.graph);
         let mut group_components = vec![Vec::new(); groups.len()];
         for (node, memberships) in by_node.iter().enumerate() {
             for &group in memberships {
-                group_components[group].push(component[node]);
+                group_components[group].push(reachability.component(NodeIndex::new(node)));
             }
-        }
-        let mut dag = vec![Vec::new(); components.len()];
-        for (id, nodes) in components.iter().enumerate() {
-            for &n in nodes {
-                dag[id].extend(
-                    self.graph
-                        .neighbors(n)
-                        .map(|to| component[to.index()])
-                        .filter(|&to| to != id),
-                );
-            }
-            dag[id].sort_unstable();
-            dag[id].dedup();
         }
         for chunk in self.roots.chunks(u64::BITS as usize) {
-            let mut masks = vec![0u64; components.len()];
+            let mut masks = reachability.masks();
             let mut direct = vec![0u64; groups.len()];
             for (bit, &root) in chunk.iter().enumerate() {
                 let flag = 1u64 << bit;
-                masks[component[root.index()]] |= flag;
+                masks[reachability.component(root)] |= flag;
                 for &to in &self.direct[root.index()] {
-                    masks[component[to.index()]] |= flag;
+                    masks[reachability.component(to)] |= flag;
                     for &group in &by_node[to.index()] {
                         direct[group] |= flag;
                     }
                 }
             }
-            // kosaraju_scc returns components in reverse topological order.
-            for id in (0..dag.len()).rev() {
-                let m = masks[id];
-                if m != 0 {
-                    for &to in &dag[id] {
-                        masks[to] |= m;
-                    }
-                }
-            }
+            reachability.propagate(&mut masks);
             for (index, group) in groups.iter_mut().enumerate() {
                 let affected = group_components[index]
                     .iter()

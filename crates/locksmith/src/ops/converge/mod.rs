@@ -164,8 +164,12 @@ pub fn converge(
     } else {
         baseline
     };
+    #[cfg(feature = "bench-profile")]
+    let selection_span = crate::profile::span("converge_selection");
     let mut result = select(baseline, candidate, inputs, options)?;
-    finish_converged_project(&mut result, baseline, candidate, options, root)?;
+    #[cfg(feature = "bench-profile")]
+    drop(selection_span);
+    finish_converged_project(&mut result, baseline, candidate, options, inputs)?;
     Ok(result)
 }
 
@@ -174,8 +178,13 @@ fn finish_converged_project(
     baseline: &Lockfile,
     candidate: &Lockfile,
     options: ConvergeOptions<'_>,
-    root: Option<&Value>,
+    inputs: ChangeSet<'_>,
 ) -> Result<(), LockfileError> {
+    let root = inputs
+        .manifests
+        .iter()
+        .find(|change| change.importer == ".")
+        .and_then(|change| change.after);
     let configuration = options.configuration;
     let no_orphans = options.no_orphans;
     let base = baseline.project().expect("baseline project");
@@ -184,7 +193,7 @@ fn finish_converged_project(
     // An unchanged baseline already has the preferred edge for every consumer.
     // Read each input under its own root peer resolution policy.
     let reconciled = if std::ptr::eq(project, base) {
-        None
+        Ok(None)
     } else {
         let default = crate::WorkspaceConfig::default();
         let final_config = configuration.unwrap_or(&default);
@@ -220,7 +229,32 @@ fn finish_converged_project(
                         previous.same_parent_rules(current, parent, version)
                     })
             },
-        )?
+        )
+    };
+    // The mixed graph may be impossible even though the installed graph has
+    // a complete assignment. Use the existing checked installed convergence
+    // path, which retains only independently portable baseline closures.
+    // No change to merge's strict reconciliation or to final validation.
+    let reconciled = match reconciled {
+        Ok(reconciled) => reconciled,
+        Err(error @ LockfileError::ResolutionRequired { .. }) => {
+            let Some(after) = configuration else {
+                return Err(error);
+            };
+            let checked = baseline.checked_project_with_config(Some(
+                options.baseline_configuration.unwrap_or(after),
+            ))?;
+            *result = installed::converge(
+                &checked,
+                candidate,
+                inputs,
+                after,
+                no_orphans,
+                options.registry,
+            )?;
+            None
+        }
+        Err(error) => return Err(error),
     };
     if let Some(reconciled) = reconciled {
         let project = result
@@ -677,10 +711,71 @@ mod finishing_contracts {
                 configuration: Some(&final_config),
                 ..Default::default()
             },
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+            },
         )
         .unwrap();
         assert_eq!(staged.project(), candidate.project());
+    }
+
+    #[test]
+    fn mixed_peer_failure_restarts_from_checked_install_and_keeps_portable_pins() {
+        let graph = |host: &str, ordinary: &str| {
+            let mut doc = peer_layout(host, host, json!({}))
+                .project()
+                .unwrap()
+                .clone();
+            doc["importers"]["app"] = doc["importers"]["."].clone();
+            doc["importers"]["."]["dependencies"]["ordinary"] =
+                json!({"specifier":"*", "version":ordinary});
+            doc["packages"][format!("ordinary@{ordinary}")] =
+                json!({"resolution":{"integrity":format!("ordinary-{ordinary}")}});
+            doc["snapshots"][format!("ordinary@{ordinary}")] = json!({});
+            Lockfile::parse(&doc.to_string()).unwrap()
+        };
+        let base = graph("1.0.0", "1.0.0");
+        let candidate = graph("2.0.0", "2.0.0");
+        let mut mixed = candidate.project().unwrap().clone();
+        mixed["importers"]["app"] = base.project().unwrap()["importers"]["app"].clone();
+        mixed["packages"]["host@1.0.0"] = base.project().unwrap()["packages"]["host@1.0.0"].clone();
+        mixed["snapshots"]["host@1.0.0"] = json!({});
+        let mut staged = Lockfile::parse(&mixed.to_string()).unwrap();
+        let config = crate::WorkspaceConfig::default();
+        let options = ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        };
+        let inputs = ChangeSet {
+            manifests: &[],
+            recorded: &BTreeSet::new(),
+        };
+        // Independently prove the original mixed assignment has no common witness.
+        assert!(
+            crate::resolve::reconcile_workspace_peers(
+                &mixed,
+                [base.project().unwrap(), candidate.project().unwrap()],
+                [true; 3],
+                |_, _, _| true
+            )
+            .is_err()
+        );
+        finish_converged_project(&mut staged, &base, &candidate, options, inputs).unwrap();
+        let doc = staged.project().unwrap();
+        assert_eq!(
+            doc["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            "1.0.0(host@2.0.0)"
+        );
+        assert_eq!(
+            doc["importers"]["app"]["dependencies"]["host"]["version"],
+            "2.0.0"
+        );
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["ordinary"]["version"],
+            "1.0.0"
+        );
+        staged.validate(Default::default()).unwrap();
     }
 
     #[test]
@@ -699,7 +794,10 @@ mod finishing_contracts {
                 configuration: Some(&config),
                 ..Default::default()
             },
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+            },
         )
         .unwrap();
         let project = staged.project().unwrap();
@@ -728,7 +826,10 @@ mod finishing_contracts {
                 &before,
                 &incompatible,
                 ConvergeOptions::default(),
-                None,
+                ChangeSet {
+                    manifests: &[],
+                    recorded: &BTreeSet::new(),
+                },
             )
             .unwrap();
             assert_eq!(staged.project(), incompatible.project());
@@ -751,7 +852,10 @@ mod finishing_contracts {
                 configuration: Some(&final_config),
                 ..Default::default()
             },
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+            },
         )
         .unwrap();
         assert_eq!(staged.project(), installed.project());
@@ -772,7 +876,10 @@ mod finishing_contracts {
             &before,
             &incompatible,
             ConvergeOptions::default(),
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+            },
         )
         .unwrap_err();
         assert!(matches!(
@@ -797,7 +904,10 @@ mod finishing_contracts {
             &before,
             &candidate,
             ConvergeOptions::default(),
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+            },
         )
         .unwrap();
         let project = staged.project().unwrap();

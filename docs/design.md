@@ -355,7 +355,7 @@ The [runner semantics model](../crates/locksmith/src/model/config/runner.rs) tra
 
 When two releases can produce different graphs, compare the relevant source and destination policies before reusing source evidence. A change in one policy should affect only the graph contracts it governs. Add a boundary test on each side of the release and, when possible, a native installation or frozen-lockfile witness.
 
-Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. The CLI rejects unresolved configuration includes; Rust and Node callers supply effective configuration with includes already resolved. Dependency-group or wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
+Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. The CLI rejects unresolved configuration includes; Rust and Node callers supply effective configuration with includes already resolved. Dependency-group overrides are interpreted against the authored dependency group on pnpm 12.17 and later. Where only a post-resolution edge is available, reconstruction requires the original declaration or an applicable installed witness. Wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
 
 ### Failure contract
 
@@ -410,3 +410,7 @@ version spellings from the document, parsing versions and allocating report reco
 for reported multiplicity or peer recommendations.
 
 Ordinary YAML reads and duplicate-snapshot recovery share document boundaries, parsing budgets, and directive and tag rules. Recovery passes duplicate keys through to its visitor to collect alternatives and rejects YAML merge keys. The graph model keeps per-importer traversal separate from whole-workspace orphan detection. Every importer is already a root for the latter, so local links cannot add another root. Inside the resolution engine, `rebuild/importer_scopes.rs` prepares importer scopes. Convergence applies rule-driven edge changes in `projection/rule_edges.rs`.
+
+### Public repository replay
+
+For a network-backed release check, run `python3 scripts/replay-public.py <locksmith-binary> <pnpm-runners>`. The runner directory holds native binaries at `<version>/pnpm` for the exact versions declared in the script. It uses disposable shallow checkouts at the pinned commits, checks frozen install byte stability and convergence idempotence, and never writes to an existing checkout. The nightly public replay runs on main; ordinary PR CI uses the smaller deterministic contracts and native fixture matrix.

@@ -80,7 +80,7 @@ fn published_declarations(
             let value = value
                 .as_str()
                 .ok_or_else(|| missing(&[key, group, name], "expected a dependency selector"))?;
-            let replacement = rules.select(raw, name, value)?;
+            let replacement = rules.select_for_group(raw, name, value, Some(group))?;
             let spec = match replacement {
                 Some(value) => rules.resolve(".", name, value)?,
                 None => Some(Cow::Borrowed(value)),
@@ -192,7 +192,7 @@ fn published_declarations(
             && !effective_optional.contains(name.as_str())
             && !suppress_fallback
             && !(manifest::removes_metadata_only_peers(config)
-                && rules.select(raw, name, "*")? == Some("-"))
+                && rules.select_for_group(raw, name, "*", Some("peerDependencies"))? == Some("-"))
         {
             declarations.peers.insert(name.clone(), ("*".into(), true));
         }
