@@ -9,8 +9,11 @@ mod preference;
 pub(crate) mod published;
 mod rebuild;
 mod rewrite;
+mod workspace_peers;
 
 pub(crate) use preference::{WitnessUse, importer_witness};
+
+pub(crate) use workspace_peers::reconcile_workspace_peers;
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::error::missing, model::graph,
@@ -50,6 +53,16 @@ struct RepairedSnapshot {
     package: Value,
     peers: PeerChanges,
     extended: bool,
+}
+
+// pnpm's native resolver skips an optional registry dependency when its
+// original npm version cannot be parsed by the native range grammar.
+fn unresolvable_optional_release(
+    group: &str,
+    specifier: &str,
+    config: &crate::WorkspaceConfig,
+) -> bool {
+    group == "optionalDependencies" && manifest::unresolvable_optional_specifier(specifier, config)
 }
 
 impl MergeTarget {
@@ -280,12 +293,14 @@ fn resolve_sources(
                 .ok_or(error)?,
         }
     };
-    let metadata = metadata::resolve(docs, order, settings_source, context)?;
+    let resolved_metadata = metadata::resolve(docs, order, settings_source, context)?;
+    let metadata = resolved_metadata.document;
+    let catalogs = resolved_metadata.catalogs;
     if prefer_baseline {
         metadata::check_repair_configuration(docs[2], &metadata, context.configuration)?;
     }
     let environment = match bootstrap {
-        Bootstrap::Select(selected) => Some(environment_selection::environment_source(
+        Bootstrap::Select(selected) => environment_selection::environment_source(
             locks.map(Some),
             context.target,
             context.manifests.get("."),
@@ -295,12 +310,14 @@ fn resolve_sources(
                     .then_some(context.configuration)
             },
             [&[]; 3],
-        )?),
+        )
+        .and_then(environment_selection::EnvironmentChoice::into_complete)?,
         Bootstrap::ProjectOnly(_) => None,
     };
     let evidence = published::records(
         context,
         &metadata,
+        &catalogs,
         docs,
         order,
         matches!(bootstrap, Bootstrap::ProjectOnly(_)).then_some(docs[target]),
@@ -367,6 +384,7 @@ fn resolve_sources(
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
         order,
         candidates: std::cell::OnceCell::new(),
+        catalogs,
         registry: context.registry,
         configuration: context.configuration,
         override_tie_break: context.configuration.override_tie_break,
@@ -408,9 +426,7 @@ fn resolve_sources(
         drop(peers);
         finalize_project(&mut output, context, &sources, docs, branch_order, extended)?;
         let mut documents = BTreeMap::new();
-        if let Some(env) =
-            environment.and_then(|side| locks[side].document_arc(DocumentKind::Environment))
-        {
+        if let Some(env) = environment.clone() {
             documents.insert(DocumentKind::Environment, env);
         }
         documents.insert(DocumentKind::Project, Arc::new(output));
@@ -419,7 +435,9 @@ fn resolve_sources(
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
         result.set_preserve_baseline(prefer_baseline);
-        result.validate_with_config(Some(context.configuration))?;
+        // The immutable bootstrap document was fully checked by the selection.
+        // Only the newly assembled project needs to pass the graph boundary.
+        result.checked_graph(DocumentKind::Project, Some(context.configuration))?;
         Ok(result)
     };
     let mut preferences = preference::Preferences::default();
@@ -451,6 +469,37 @@ fn finalize_project(
 ) -> Result<(), LockfileError> {
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
+    if !sources.repair {
+        let mut branches = [Source::Ours as usize, Source::Theirs as usize];
+        branches.sort_by_key(|side| branch_order.iter().position(|ordered| ordered == side));
+        let [preferred, other] = branches;
+        let inherit = [
+            context.configurations[preferred],
+            context.configurations[other],
+            context.configuration,
+        ]
+        .map(|config| config.resolution.workspace_root_peers);
+        if let Some(reconciled) = reconcile_workspace_peers(
+            output,
+            [docs[preferred], docs[other]],
+            inherit,
+            |side, key, metadata| {
+                let source = [preferred, other][side];
+                let input = &sources.inputs[source];
+                input.compatibility.unchanged(key)
+                    && sources.authorized_patch(key, metadata)
+                    && pin::package_key(key)
+                        .rsplit_once('@')
+                        .is_some_and(|(parent, version)| {
+                            input
+                                .rules
+                                .same_parent_rules(&sources.final_rules, parent, version)
+                        })
+            },
+        )? {
+            *output = reconciled;
+        }
+    }
     // pnpm omits empty graph sections, including when a frozen install writes
     // an empty workspace lockfile. Keep that representation byte-stable.
     for section in ["snapshots", "packages"] {
@@ -484,28 +533,16 @@ fn opaque(specifier: &str) -> bool {
         && (specifier.contains(':') || specifier.parse::<node_semver::Range>().is_err())
 }
 pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
-    let mut names: BTreeSet<_> = doc
-        .get("packages")
-        .and_then(|v| v.get(pin::package_key(key)))
-        .and_then(|v| v.get("peerDependencies"))
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, _)| n.clone())
-        .collect();
-    names.extend(
-        doc.get("snapshots")
-            .and_then(|v| v.get(key))
-            .and_then(|v| v.get("transitivePeerDependencies"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned),
-    );
-    names
+    peer::peer_names(
+        &doc["packages"][pin::package_key(key)],
+        &doc["snapshots"][key],
+    )
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
-type PackageCandidates<'a> = HashMap<&'a str, Vec<(usize, &'a str)>>;
+
+type PackageCandidates<'a> = HashMap<&'a str, Vec<(usize, pin::SnapshotKey<&'a str>)>>;
 
 struct GraphSource<'a> {
     document: &'a Value,
@@ -528,11 +565,43 @@ struct GraphSources<'a> {
     unqualified_rules: manifest::Overrides<'a>,
     order: [usize; 4],
     candidates: std::cell::OnceCell<PackageCandidates<'a>>,
+    catalogs: metadata::CatalogInterpretations<'a>,
     configuration: &'a crate::WorkspaceConfig,
     override_tie_break: crate::OverrideTieBreak,
 }
 
 impl<'a> GraphSources<'a> {
+    fn accepts_pin_from(
+        &self,
+        name: &str,
+        specifier: &str,
+        reference: &str,
+        metadata: &Value,
+        source: &Value,
+    ) -> bool {
+        self.catalogs.accepts_pin_from(
+            name,
+            specifier,
+            reference,
+            metadata,
+            source,
+            self.configuration,
+        )
+    }
+
+    fn registry_target<'b>(
+        &'b self,
+        name: &'b str,
+        specifier: &'b str,
+    ) -> Option<(&'b str, &'b str)> {
+        self.catalogs
+            .target_range(name, specifier, self.configuration)
+    }
+    fn registry_request(&self, name: &str, specifier: &str) -> Option<crate::RegistryRequest> {
+        self.catalogs
+            .registry_request(name, specifier, self.configuration)
+    }
+
     fn authorized_patch(&self, key: &str, metadata: &Value) -> bool {
         self.desired_patch(key, metadata) == Ok(patch::hash_in_key(key))
     }
@@ -551,7 +620,7 @@ impl<'a> GraphSources<'a> {
 
     fn candidates(&self) -> &PackageCandidates<'a> {
         self.candidates.get_or_init(|| {
-            let mut candidates: HashMap<&str, Vec<(usize, &str)>> = HashMap::new();
+            let mut candidates = PackageCandidates::new();
             for side in self.order {
                 for key in graph::section(self.inputs[side].document, "snapshots")
                     .into_iter()
@@ -561,7 +630,8 @@ impl<'a> GraphSources<'a> {
                     if !self.inputs[side].compatibility.accepts(key) {
                         continue;
                     }
-                    if let Some((name, _)) = pin::package_key(key).rsplit_once('@') {
+                    let key = pin::SnapshotKey::from_record(key);
+                    if let Some((name, _)) = key.package().into_str().rsplit_once('@') {
                         candidates.entry(name).or_default().push((side, key));
                     }
                 }
@@ -570,7 +640,7 @@ impl<'a> GraphSources<'a> {
                 records.sort_by_key(|(side, key)| {
                     (
                         *side == PUBLISHED,
-                        !self.inputs[*side].compatibility.unchanged(key),
+                        !self.inputs[*side].compatibility.unchanged(key.as_str()),
                     )
                 });
             }

@@ -242,6 +242,87 @@ fn specifier_and_resolution_are_atomic_even_when_fields_change_independently() {
 }
 
 #[test]
+fn merging_deletions_omits_the_empty_importer_dependency_group() {
+    for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let pins = |names: &[&str]| {
+            let mut importer = json!({});
+            for name in names {
+                importer[group][*name] = dep("1.0.0");
+            }
+            lock(graph(
+                json!({"app":importer}),
+                json!({"a@1.0.0":{}, "b@1.0.0":{}}),
+            ))
+        };
+        let base = pins(&["a", "b"]);
+        for left in [pins(&[]), pins(&["b"])] {
+            let right = pins(&["a"]);
+            for (ours, theirs) in [(&left, &right), (&right, &left)] {
+                let out = merge(&base, ours, theirs, None).unwrap();
+                assert!(
+                    out.project().unwrap()["importers"]["app"]
+                        .get(group)
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_empty_importer_groups_are_omitted_after_whole_record_shortcuts() {
+    for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let doc = |importer| {
+            lock(graph(
+                json!({"app":importer,"other":{"dependencies":{"b":dep("1.0.0")}}}),
+                json!({"a@1.0.0":{},"b@1.0.0":{}}),
+            ))
+        };
+        let base = doc(json!({group:{"a":dep("1.0.0")}}));
+        let empty = doc(json!({group:{}}));
+        for (ours, theirs) in [(&empty, &empty), (&empty, &base), (&base, &empty)] {
+            let merged = merge(&base, ours, theirs, None).unwrap();
+            let result = merged.project().unwrap();
+            assert_eq!(result["importers"]["app"], json!({}));
+            assert_eq!(
+                result["importers"]["other"]["dependencies"],
+                json!({"b":dep("1.0.0")})
+            );
+            assert!(result["snapshots"].get("a@1.0.0").is_none());
+            assert!(result["packages"].get("a@1.0.0").is_none());
+        }
+    }
+}
+
+#[test]
+fn removing_the_last_pin_merges_with_a_sibling_edit_and_conflicts_with_an_edit_to_that_pin() {
+    let doc = |importer| {
+        lock(graph(
+            json!({"app":importer}),
+            json!({"a@1.0.0":{}, "a@2.0.0":{}, "b@1.0.0":{}}),
+        ))
+    };
+    for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let base = doc(json!({group:{"a":dep("1.0.0")}}));
+        let deleted = doc(json!({}));
+        let added = doc(json!({group:{"a":dep("1.0.0"),"b":dep("1.0.0")}}));
+        let changed = doc(json!({group:{"a":dep("2.0.0")}}));
+        for (ours, theirs) in [(&deleted, &added), (&added, &deleted)] {
+            let result = merge(&base, ours, theirs, None).unwrap();
+            assert_eq!(
+                result.project().unwrap()["importers"]["app"][group],
+                json!({"b":dep("1.0.0")})
+            );
+        }
+        for (ours, theirs) in [(&deleted, &changed), (&changed, &deleted)] {
+            let found = conflicts(merge(&base, ours, theirs, None).unwrap_err());
+            assert_eq!(found[0].path, ["importers", "app", group, "a"]);
+            assert_eq!(found[0].kind, ConflictKind::DeleteModify);
+        }
+    }
+}
+
+#[test]
 fn delete_modify_conflicts_and_identical_deletions_are_distinguished() {
     let value = graph(
         json!({"app":{"dependencies":{"pkg":dep("1.0.0")}}}),

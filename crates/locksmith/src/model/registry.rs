@@ -1,5 +1,6 @@
 //! Published manifests supplied by the caller. Resolution itself performs no I/O.
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
@@ -7,7 +8,94 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 
-use crate::{LockfileError, Value, model::pin};
+use crate::{
+    LockfileError, RangeGrammar, RunnerSemantics, Value,
+    model::{
+        manifest::{NpmRange, parse_npm_version},
+        pin,
+    },
+};
+
+/// A dependency range parsed according to a specific pnpm runner.
+pub struct DependencyRange(RangeKind);
+
+enum RangeKind {
+    Npm(NpmRange),
+    Native(node_semver::Range),
+}
+
+/// A release version parsed with the same grammar as DependencyRange.
+#[derive(Debug)]
+pub struct DependencyVersion(VersionKind);
+
+#[derive(Debug)]
+enum VersionKind {
+    Npm(js_semver::Version),
+    Native(node_semver::Version),
+}
+
+impl fmt::Debug for DependencyRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let grammar = match &self.0 {
+            RangeKind::Npm(_) => RangeGrammar::Npm,
+            RangeKind::Native(_) => RangeGrammar::Native,
+        };
+        f.debug_struct("DependencyRange")
+            .field("grammar", &grammar)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DependencyRange {
+    /// Parse a range once for repeated membership checks.
+    #[must_use]
+    pub fn parse(text: &str, runner: RunnerSemantics<'_>) -> Option<Self> {
+        Some(Self(match runner.range_grammar() {
+            RangeGrammar::Npm => RangeKind::Npm(NpmRange::parse_with_syntax(
+                text,
+                runner.npm_range_syntax()?,
+            )?),
+            RangeGrammar::Native => RangeKind::Native(text.parse().ok()?),
+        }))
+    }
+
+    /// Test a release parsed with the same runner grammar.
+    #[must_use]
+    pub fn matches(&self, version: &DependencyVersion) -> bool {
+        match (&self.0, &version.0) {
+            (RangeKind::Npm(range), VersionKind::Npm(version)) => range.satisfies(version),
+            (RangeKind::Native(range), VersionKind::Native(version)) => version.satisfies(range),
+            _ => false,
+        }
+    }
+}
+
+impl DependencyVersion {
+    /// Parse a release version in the selected runner's supported domain.
+    #[must_use]
+    pub fn parse(text: &str, runner: RunnerSemantics<'_>) -> Option<Self> {
+        Some(Self(match runner.range_grammar() {
+            RangeGrammar::Npm => VersionKind::Npm(parse_npm_version(text)?),
+            RangeGrammar::Native => VersionKind::Native(text.parse().ok()?),
+        }))
+    }
+}
+
+impl PartialEq for DependencyVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for DependencyVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (&self.0, &other.0) {
+            (VersionKind::Npm(left), VersionKind::Npm(right)) => left.partial_cmp(right),
+            (VersionKind::Native(left), VersionKind::Native(right)) => left.partial_cmp(right),
+            _ => None,
+        }
+    }
+}
 
 /// An input missing from a merge or convergence. A declaration lookup is for a release
 /// already identified by an input lock, even when it is no longer a candidate.
@@ -58,10 +146,16 @@ impl RegistryRequest {
         }
     }
 
-    pub(crate) fn version(name: &str, specifier: &str) -> Option<Self> {
+    pub(crate) fn version(
+        name: &str,
+        specifier: &str,
+        runner: RunnerSemantics<'_>,
+    ) -> Option<Self> {
         let (name, selector) = pin::alias(specifier).unwrap_or((name, specifier));
         (valid_name(name)
-            && (selector.parse::<node_semver::Range>().is_ok() || pin::is_dist_tag(selector)))
+            && (DependencyRange::parse(selector, runner).is_some()
+                || js_semver::Version::parse(selector).is_ok()
+                || pin::is_dist_tag(selector)))
         .then(|| Self::Version {
             name: name.into(),
             selector: selector.into(),
@@ -70,13 +164,16 @@ impl RegistryRequest {
 
     pub(crate) fn manifest(key: &str) -> Option<Self> {
         let (name, version) = pin::package_key(key).rsplit_once('@')?;
-        (valid_name(name) && version.parse::<node_semver::Version>().is_ok()).then(|| {
-            Self::Manifest {
-                name: name.into(),
-                version: version.into(),
-            }
+        (valid_name(name) && valid_release(version)).then(|| Self::Manifest {
+            name: name.into(),
+            version: version.into(),
         })
     }
+}
+
+// Registry evidence identifies a release independently of the final runner.
+fn valid_release(version: &str) -> bool {
+    version.parse::<node_semver::Version>().is_ok() || js_semver::Version::parse(version).is_ok()
 }
 
 fn valid_name(name: &str) -> bool {
@@ -216,7 +313,14 @@ impl RegistryMetadata {
         registry: &str,
         include_tarball: bool,
     ) -> Result<(), LockfileError> {
-        self.insert_release(request, manifest, registry, include_tarball, None)
+        self.insert_with_runner(
+            request,
+            manifest,
+            registry,
+            include_tarball,
+            None,
+            RunnerSemantics::for_version(None),
+        )
     }
 
     /// Supply a selection when direct and transitive dependencies follow different
@@ -232,16 +336,31 @@ impl RegistryMetadata {
         include_tarball: bool,
         direct: bool,
     ) -> Result<(), LockfileError> {
-        self.insert_release(request, manifest, registry, include_tarball, Some(direct))
+        self.insert_with_runner(
+            request,
+            manifest,
+            registry,
+            include_tarball,
+            Some(direct),
+            RunnerSemantics::for_version(None),
+        )
     }
 
-    fn insert_release(
+    /// Supply a registry selection under an exact runner's grammar.
+    /// Use None for shared direct/transitive selection, or Some(direct) for
+    /// separate policies, consistently for every lookup in a resolution.
+    ///
+    /// # Errors
+    /// Returns an error if the supplied release does not match the request or
+    /// lacks usable distribution metadata.
+    pub fn insert_with_runner(
         &mut self,
         request: &RegistryRequest,
         manifest: Value,
         registry: &str,
         include_tarball: bool,
         direct: Option<bool>,
+        runner: RunnerSemantics<'_>,
     ) -> Result<(), LockfileError> {
         let name = request.name();
         let invalid = |reason: &str| {
@@ -250,18 +369,20 @@ impl RegistryMetadata {
         let version = manifest["version"]
             .as_str()
             .ok_or_else(|| invalid("missing version"))?;
-        if !valid_name(name)
-            || manifest["name"] != name
-            || version.parse::<node_semver::Version>().is_err()
-        {
+        if !valid_name(name) || manifest["name"] != name || !valid_release(version) {
             return Err(invalid("inconsistent package identity"));
         }
         let selector = request.selector();
         let valid = match request {
             RegistryRequest::Manifest { .. } => version == selector,
-            RegistryRequest::Version { .. } => match selector.parse::<node_semver::Range>() {
-                Ok(_) => selector == "*" || pin::matches_version(selector, Some(version)),
-                Err(_) => pin::is_dist_tag(selector),
+            RegistryRequest::Version { .. } => match DependencyRange::parse(selector, runner) {
+                Some(range) => DependencyVersion::parse(version, runner)
+                    .is_some_and(|v| selector == "*" || range.matches(&v)),
+                None if js_semver::Version::parse(selector).is_ok() => version == selector,
+                None => {
+                    pin::is_dist_tag(selector)
+                        && DependencyVersion::parse(version, runner).is_some()
+                }
             },
         };
         if !valid {
@@ -349,4 +470,200 @@ pub(super) fn valid_digest(token: &str) -> bool {
     STANDARD
         .decode(digest.split('?').next().unwrap_or(digest))
         .is_ok_and(|bytes| bytes.len() == size)
+}
+
+#[cfg(test)]
+mod legacy_release_contract {
+    use super::*;
+
+    #[test]
+    fn parsed_dependencies_do_not_mix_runner_grammars() {
+        let legacy = "11.28.12".parse().unwrap();
+        let native = "12.21.0".parse().unwrap();
+        let npm = RunnerSemantics::for_version(Some(&legacy));
+        let native = RunnerSemantics::for_version(Some(&native));
+        let npm_range = DependencyRange::parse("^1", npm).unwrap();
+        let native_range = DependencyRange::parse("^1", native).unwrap();
+        // Debug output identifies the grammar even for equivalent range text.
+        assert!(format!("{npm_range:?}").contains("Npm"));
+        assert!(format!("{native_range:?}").contains("Native"));
+
+        let npm_one = DependencyVersion::parse("1.2.0", npm).unwrap();
+        let native_one = DependencyVersion::parse("1.2.0", native).unwrap();
+        assert!(npm_range.matches(&npm_one));
+        assert!(native_range.matches(&native_one));
+        assert!(!npm_range.matches(&native_one));
+        assert!(!native_range.matches(&npm_one));
+        assert_eq!(npm_one, DependencyVersion::parse("1.2.0", npm).unwrap());
+        assert_eq!(
+            native_one,
+            DependencyVersion::parse("1.2.0", native).unwrap()
+        );
+        assert_ne!(npm_one, native_one);
+        assert_eq!(npm_one.partial_cmp(&native_one), None);
+        assert_eq!(native_one.partial_cmp(&npm_one), None);
+        assert!(npm_one < DependencyVersion::parse("1.3.0", npm).unwrap());
+        assert!(native_one < DependencyVersion::parse("1.3.0", native).unwrap());
+    }
+
+    #[test]
+    fn unversioned_dependency_insert_preserves_direct_and_transitive_choices() {
+        let request =
+            RegistryRequest::version("leaf", "^1", RunnerSemantics::for_version(None)).unwrap();
+        let publication = |version: &str| {
+            json!({"name":"leaf","version":version,"dist":{
+                "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+                "tarball":format!("https://example.org/leaf/-/leaf-{version}.tgz")}})
+        };
+        let mut metadata = RegistryMetadata::default();
+        metadata
+            .insert_for_dependency(
+                &request,
+                publication("1.1.0"),
+                "https://example.org/",
+                false,
+                true,
+            )
+            .unwrap();
+        metadata
+            .insert_for_dependency(
+                &request,
+                publication("1.2.0"),
+                "https://example.org/",
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            metadata.selected_direct("leaf", "^1").map(String::as_str),
+            Some("leaf@1.1.0")
+        );
+        assert_eq!(
+            metadata.selected("leaf", "^1").map(String::as_str),
+            Some("leaf@1.2.0")
+        );
+        assert_eq!(metadata.releases.len(), 2);
+        assert!(
+            metadata
+                .insert_for_dependency(
+                    &request,
+                    publication("2.0.0"),
+                    "https://example.org/",
+                    false,
+                    true
+                )
+                .is_err()
+        );
+        assert_eq!(
+            metadata.selected_direct("leaf", "^1").map(String::as_str),
+            Some("leaf@1.1.0")
+        );
+    }
+
+    #[test]
+    fn registry_selection_uses_the_same_grammar_as_the_runner() {
+        let publication = |version: &str| {
+            json!({"name":"leaf","version":version,"dist":{
+                "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+                "tarball":format!("https://example.org/leaf/-/leaf-{version}.tgz")}})
+        };
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            let version = runner.parse().unwrap();
+            let profile = RunnerSemantics::for_version(Some(&version));
+            let request = RegistryRequest::version("leaf", "> =1.0.0", profile).unwrap();
+            let mut data = RegistryMetadata::default();
+            let legacy = !runner.starts_with("12.");
+            assert!(
+                data.insert_with_runner(
+                    &request,
+                    publication("0.9.0"),
+                    "https://example.org/",
+                    false,
+                    None,
+                    profile
+                )
+                .is_err()
+            );
+            assert_eq!(
+                data.insert_with_runner(
+                    &request,
+                    publication("1.2.0"),
+                    "https://example.org/",
+                    false,
+                    None,
+                    profile
+                )
+                .is_ok(),
+                legacy,
+                "{runner}"
+            );
+            let range = DependencyRange::parse("> =1.0.0", profile).unwrap();
+            let a = DependencyVersion::parse("1.2.0", profile).unwrap();
+            let b = DependencyVersion::parse("2.1.0", profile).unwrap();
+            assert!(a < b);
+            assert_eq!(range.matches(&a), legacy);
+            assert!(
+                data.insert(
+                    &request,
+                    publication("1.2.0"),
+                    "https://example.org/",
+                    false
+                )
+                .is_err()
+            );
+            let wildcard = RegistryRequest::version("leaf", "*", profile).unwrap();
+            for (release, accepted) in [
+                ("1.2.0", true),
+                ("1.2.0-beta.1", true),
+                ("1.0.900719925474100", legacy),
+            ] {
+                assert_eq!(
+                    data.insert_with_runner(
+                        &wildcard,
+                        publication(release),
+                        "https://example.org/",
+                        false,
+                        None,
+                        profile,
+                    )
+                    .is_ok(),
+                    accepted,
+                    "{runner}: wildcard {release}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn npm_exact_release_evidence_requires_the_requested_identity() {
+        let huge = "1.0.900719925474100";
+        let release = format!("leaf@{huge}");
+        let request =
+            RegistryRequest::version("leaf", huge, RunnerSemantics::for_version(None)).unwrap();
+        let exact = RegistryRequest::manifest(&release).unwrap();
+        let manifest = |version: &str| {
+            json!({"name":"leaf","version":version,"dist":{
+            "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "tarball":format!("https://example.org/leaf/-/leaf-{version}.tgz")}})
+        };
+        for request in [request, exact] {
+            let mut data = RegistryMetadata::default();
+            assert!(
+                data.insert(&request, manifest("1.2.0"), "https://example.org/", false)
+                    .is_err()
+            );
+            data.insert(&request, manifest(huge), "https://example.org/", false)
+                .unwrap();
+            assert!(data.releases.contains_key(&release));
+        }
+        let tag =
+            RegistryRequest::version("leaf", "stable", RunnerSemantics::for_version(None)).unwrap();
+        let mut data = RegistryMetadata::default();
+        assert!(
+            data.insert(&tag, manifest(huge), "https://example.org/", false)
+                .is_err()
+        );
+        data.insert(&tag, manifest("1.2.0"), "https://example.org/", false)
+            .unwrap();
+    }
 }

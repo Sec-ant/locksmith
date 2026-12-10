@@ -792,3 +792,34 @@ fn coalescing_projected_instances_derives_optionality_from_all_final_paths() {
         );
     }
 }
+
+#[test]
+fn a_configured_shared_snapshot_conflict_can_use_the_installed_graph() {
+    let widget = "widget@1.0.0(host@2.0.0)";
+    let baseline = graph("1.0.0", Some(("host", "1.0.0")), "1.0.0");
+    let mut candidate = graph("2.0.0", Some(("host", "2.0.0")), "leaf@1.0.0");
+    add_widget_alias(&mut candidate, "2.0.0");
+    make_leaf_optional(&mut candidate["snapshots"][widget]);
+    let overrides = json!({"unrelated":"1.0.0"});
+    candidate["overrides"] = overrides.clone();
+    let before = WorkspaceConfig::default();
+    let after = WorkspaceConfig::from_pnpm(&json!({"overrides":overrides})).unwrap();
+    let base_manifest = json!({"dependencies":{"widget":"1.0.0","host":"1.0.0"}});
+    let candidate_manifest =
+        json!({"dependencies":{"widget":"1.0.0","host":"2.0.0","also-widget":"npm:widget@1.0.0"}});
+    let candidate = parse(candidate);
+    let result = converge(
+        &parse(baseline),
+        &candidate,
+        &[change(".", &base_manifest, &candidate_manifest)],
+        ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            ..Default::default()
+        },
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let result = result.unwrap();
+    assert_eq!(result.project(), candidate.project());
+    result.validate(Default::default()).unwrap();
+}

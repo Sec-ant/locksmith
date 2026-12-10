@@ -72,10 +72,7 @@ _test-doc:
 test: _test-doc
     cargo test --workspace --all-targets --locked
 
-# Run the behavioral tests, symbolic proofs and bounded public-API contracts.
-verify: test
-    node tools/verify-invariants.mjs
-    cargo test --locked -p es-locksmith --test contextual_merge --test convergence bounded_contract -- --ignored --nocapture
+alias verify := test
 
 # Check production dependencies and the Rust/Node source contracts.
 check-sources:
@@ -85,7 +82,7 @@ check-sources:
 _check-workspace: check-changesets fmt-check check-sources lint doc-check
 
 # Run the repository checks and verification suite on the current toolchain.
-check: _check-workspace verify
+check: _check-workspace test
 
 [private]
 _committed:
@@ -111,14 +108,26 @@ mutants base="origin/main": _committed
     git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$1"...HEAD -- crates/locksmith/src crates/locksmith-cli/src > target/test-quality/source.diff
     cargo mutants --in-diff target/test-quality/source.diff -p es-locksmith -p locksmith-cli --output target/test-quality
 
-# Exercise canonical YAML with real pnpm seeds and save failing inputs for replay.
+# Exercise YAML and graph operations with libFuzzer. The time budget is per target.
 [positional-arguments]
-fuzz seconds="300":
+fuzz seconds="300" target="all":
     #!/bin/sh
     set -eu
     cargo metadata --locked --format-version 1 >/dev/null
-    mkdir -p fuzz/corpus/yaml_roundtrip
-    cargo +nightly fuzz run --features fuzzing yaml_roundtrip fuzz/corpus/yaml_roundtrip fuzz/seeds crates/locksmith/tests/fixtures/concurrent-additions -- -max_total_time="$1" -max_len=8192
+    case "$2" in
+        all) targets="yaml_roundtrip graph_operations" ;;
+        yaml_roundtrip|graph_operations) targets=$2 ;;
+        *) echo "unknown fuzz target: $2" >&2; exit 2 ;;
+    esac
+    for target in $targets; do
+        corpus="fuzz/corpus/$target"
+        mkdir -p "$corpus"
+        if [ "$target" = yaml_roundtrip ]; then
+            cargo +nightly fuzz run --features fuzzing "$target" "$corpus" fuzz/seeds crates/locksmith/tests/fixtures/concurrent-additions -- -max_total_time="$1" -max_len=8192
+        else
+            cargo +nightly fuzz run --features fuzzing "$target" "$corpus" fuzz/graph-seeds -- -max_total_time="$1"
+        fi
+    done
 
 # Run integration tests with an exact pnpm release, or a supplied PNPM_BIN.
 [positional-arguments]

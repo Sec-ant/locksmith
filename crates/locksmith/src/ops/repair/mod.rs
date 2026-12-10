@@ -203,14 +203,9 @@ impl RepairInput {
             } else {
                 env
             };
-            let issues = graph::validate_with_config(
-                checked,
-                DocumentKind::Environment,
-                Some(context.configuration),
-            );
-            if !issues.is_empty() {
-                return Err(LockfileError::InvalidGraph(issues));
-            }
+            graph::RawGraph::new(checked, DocumentKind::Environment)
+                .check(Some(context.configuration))
+                .map_err(LockfileError::InvalidGraph)?;
         }
         if let Some(root) = context.manifests.get(".") {
             lock.check_package_manager(root, Some(context.configuration))?;
@@ -294,7 +289,11 @@ impl RepairInput {
             0,
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
         )?;
-        resolve::metadata::check_repair_configuration(doc, &metadata, context.configuration)?;
+        resolve::metadata::check_repair_configuration(
+            doc,
+            &metadata.document,
+            context.configuration,
+        )?;
         let mut tarball_pins = importer_pins::TarballPins::new();
         let mut result = importer_pins::repair(
             doc,
@@ -306,19 +305,15 @@ impl RepairInput {
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         loop {
-            let closure = match graph::closure(&result, DocumentKind::Project, &roots) {
-                Ok(closure) => closure,
-                Err(_) => {
-                    fill_missing(&mut result, &evidence)?;
-                    graph::closure(&result, DocumentKind::Project, &roots)?
-                }
-            };
-            let plan = crate::resolve::extensions::plan(
-                &result,
-                context.configuration,
-                None,
-                Some(&closure),
-            )?;
+            let scope =
+                match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
+                    Ok(scope) => scope,
+                    Err(_) => {
+                        fill_missing(&mut result, &evidence)?;
+                        graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
+                    }
+                };
+            let plan = crate::resolve::extensions::plan_scoped(&scope, context.configuration)?;
             if !plan.is_empty() {
                 plan.apply(result.to_mut());
                 if !seen.insert(crate::model::checksum::json_sha256(&result)) {
@@ -348,7 +343,8 @@ impl RepairInput {
         }
         importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
         if context.no_orphans {
-            let closure = graph::closure(&result, DocumentKind::Project, &roots)?;
+            let scope = graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?;
+            let closure = scope.into_closure();
             let has_project_orphans = graph::section(&result, "snapshots")
                 .is_some_and(|map| map.keys().any(|k| !closure.snapshots.contains(k)))
                 || graph::section(&result, "packages")

@@ -595,3 +595,205 @@ fn an_unchanged_fixed_alias_override_witnesses_its_locked_tag() {
         );
     }
 }
+
+#[test]
+fn equal_conditional_override_pins_are_independent_of_unrelated_registry_evidence() {
+    // The authored range ^1 matches neither rule. Both installed graphs
+    // witness the same pin, regardless of unrelated registry publications.
+    let before = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra@^2":"2.0.0"})),
+        false,
+    );
+    let after = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra@^2":"2.1.0"})),
+        false,
+    );
+    let mut partial = RegistryMetadata::default();
+    partial.insert(
+        &RegistryRequest::Manifest {name:"unrelated".into(),version:"1.0.0".into()},
+        json!({"name":"unrelated","version":"1.0.0","dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/unrelated.tgz"}}),
+        "https://example.org/", false,
+    ).unwrap();
+    let mut unavailable = partial.clone();
+    unavailable.skip_manifest("host", "1.0.0");
+    let matching = host_declaration(json!({"extra":"^1"}));
+    for registry in [None, Some(&partial), Some(&unavailable), Some(&matching)] {
+        EdgeOutcome::Installed.check(
+            "equal noncompeting pins",
+            converge_edge(&before, &after, registry),
+            &after.1,
+        );
+    }
+    // Actual evidence must still be checked; equal pins alone cannot replace
+    // the known declaration when the rule requires a different release.
+    let contradictory = host_declaration(json!({"extra":"^2"}));
+    EdgeOutcome::Reject.check(
+        "contradictory publication",
+        converge_edge(&before, &after, Some(&contradictory)),
+        &after.1,
+    );
+    // The installed pin changed, so missing publication remains a request
+    // rather than silently retaining or accepting it.
+    let changed = configured_edge(
+        "dependencies",
+        None,
+        "1.1.0",
+        Some(json!({"host>extra@^2":"2.1.0"})),
+        false,
+    );
+    EdgeOutcome::Request(host_manifest()).check(
+        "changed conditional pin",
+        converge_edge(&before, &changed, Some(&partial)),
+        &changed.1,
+    );
+    let competing = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra":"1.0.0","host>extra@^2":"2.1.0"})),
+        false,
+    );
+    for registry in [None, Some(&partial)] {
+        EdgeOutcome::Request(host_manifest()).check(
+            "competing rules",
+            converge_edge(&before, &competing, registry),
+            &competing.1,
+        );
+    }
+    EdgeOutcome::Installed.check(
+        "competing rules with verified declaration",
+        converge_edge(&before, &competing, Some(&matching)),
+        &competing.1,
+    );
+    EdgeOutcome::Reject.check(
+        "competing rules with contradictory declaration",
+        converge_edge(&before, &competing, Some(&contradictory)),
+        &competing.1,
+    );
+}
+
+#[test]
+fn competing_overrides_verify_the_published_role_without_trusting_the_installed_group() {
+    let before = configured_edge("dependencies", None, "1.0.0", None, false);
+    let rules = json!({"host>extra":"1.0.0","host>extra@^2":"2.0.0"});
+    for extension in [None, Some("^1")] {
+        for (authored_group, selector) in [
+            ("dependencies", "^1"),
+            ("dependencies", "^2"),
+            ("optionalDependencies", "^1"),
+        ] {
+            let mut publication = RegistryMetadata::default();
+            publication
+                .insert(
+                    &host_manifest(),
+                    json!({"name":"host","version":"1.0.0",(authored_group):{"extra":selector},
+                        "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),
+                    "https://example.org/",
+                    false,
+                )
+                .unwrap();
+            for candidate_group in ["dependencies", "optionalDependencies"] {
+                // The extension, when present, is a dependency declaration.
+                // A changed installed group cannot decide which published
+                // selector actually received the competing override.
+                let (cfg, candidate) = configured_edge(
+                    "dependencies",
+                    extension,
+                    "1.0.0",
+                    Some(rules.clone()),
+                    false,
+                );
+                let mut doc = candidate.project().unwrap().clone();
+                doc["snapshots"]["host@1.0.0"] = json!({(candidate_group):{"extra":"1.0.0"}});
+                if candidate_group == "optionalDependencies" {
+                    doc["snapshots"]["extra@1.0.0"]["optional"] = json!(true);
+                }
+                let candidate = (cfg, parse(doc));
+                let expected = if authored_group == candidate_group && selector == "^1" {
+                    EdgeOutcome::Installed
+                } else {
+                    EdgeOutcome::Reject
+                };
+                expected.check(
+                    &format!("{extension:?}, {authored_group}, {selector}, {candidate_group}"),
+                    converge_edge(&before, &candidate, Some(&publication)),
+                    &candidate.1,
+                );
+            }
+        }
+    }
+    // The same publication is insufficient after a patch: the patch may
+    // have changed the package's authored selector. An unchanged recorded
+    // hash does not establish which competing final rule is applicable.
+    let patch = |(mut config, lock): (locksmith::WorkspaceConfig, Lockfile)| {
+        let mut doc = lock.project().unwrap().clone();
+        let snapshot = doc["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove("host@1.0.0")
+            .unwrap();
+        doc["snapshots"]["host@1.0.0(patch_hash=abc)"] = snapshot;
+        doc["importers"]["."]["dependencies"]["host"]["version"] = "1.0.0(patch_hash=abc)".into();
+        doc["patchedDependencies"] = json!({"host@1.0.0":{"hash":"abc","path":"host.patch"}});
+        config.patches = Some(std::collections::BTreeMap::from([(
+            "host@1.0.0".into(),
+            "host.patch".into(),
+        )]));
+        (config, parse(doc))
+    };
+    let patched_before = patch(before);
+    let patched_candidate = patch(configured_edge(
+        "dependencies",
+        Some("^1"),
+        "1.0.0",
+        Some(rules),
+        false,
+    ));
+    let raw = host_declaration(json!({"extra":"^1"}));
+    let error = converge_edge(&patched_before, &patched_candidate, Some(&raw)).unwrap_err();
+    assert!(
+        matches!(&error,
+            LockfileError::ResolutionRequired { request: None, path, message }
+            if path == &["snapshots","host@1.0.0(patch_hash=abc)","extra"]
+                && message == "package declaration is needed to verify a pin outside the extension constraint"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn competing_override_removal_requires_the_proven_absent_ordinary_edge() {
+    let before = configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra":"1.0.0"})),
+        false,
+    );
+    let rules = json!({"host>extra":"1.0.0","host>extra@^2":"-"});
+    let retained = configured_edge("dependencies", None, "1.0.0", Some(rules), false);
+    let publication = host_declaration(json!({"extra":"^2"}));
+    EdgeOutcome::Reject.check(
+        "retained edge contradicts the publication-proven removal",
+        converge_edge(&before, &retained, Some(&publication)),
+        &retained.1,
+    );
+    let mut doc = retained.1.project().unwrap().clone();
+    doc["snapshots"]["host@1.0.0"] = json!({});
+    for section in ["packages", "snapshots"] {
+        doc[section].as_object_mut().unwrap().remove("extra@1.0.0");
+    }
+    let removed = (retained.0, parse(doc));
+    let output = converge_edge(&before, &removed, Some(&publication)).unwrap();
+    assert_eq!(
+        output.project().unwrap()["snapshots"]["host@1.0.0"],
+        json!({})
+    );
+    output.validate(Default::default()).unwrap();
+}

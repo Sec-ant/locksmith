@@ -6,8 +6,8 @@ use serde_json::Map;
 
 use super::super::{PeerChanges, PeerRequirements};
 use crate::{
-    LockfileError, Value, model::error::missing, model::graph, model::patch::hash_in_key,
-    model::pin::package_key, peer,
+    LockfileError, PeerVersionMatching, Value, model::error::missing, model::graph,
+    model::patch::hash_in_key, model::pin::package_key, peer,
 };
 
 pub(super) const EDGES: [&str; 2] = ["dependencies", "optionalDependencies"];
@@ -143,6 +143,7 @@ pub(super) fn select_provider(
     snapshots: &Map<String, Value>,
     packages: &Map<String, Value>,
     required: &Requirements,
+    mode: PeerVersionMatching,
 ) -> Option<ProviderBinding> {
     let mut pending = vec![key.to_owned()];
     let mut seen = HashSet::new();
@@ -192,13 +193,12 @@ pub(super) fn select_provider(
     }
     let ranges: Vec<_> = ranges
         .into_iter()
-        .map(str::parse::<node_semver::Range>)
-        .collect::<Result<_, _>>()
-        .ok()?;
+        .map(|range| peer::range::PeerRange::new(range, mode))
+        .collect();
     let mut compatible = candidates.iter().filter(|binding| {
         package_key(peer::canonical_binding(name, binding.reference()).1)
             .parse::<node_semver::Version>()
-            .is_ok_and(|version| ranges.iter().all(|range| version.satisfies(range)))
+            .is_ok_and(|version| ranges.iter().all(|range| range.accepts(&version)))
     });
     let first = compatible.next()?;
     compatible.next().is_none().then(|| first.clone())

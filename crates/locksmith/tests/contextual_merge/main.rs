@@ -1,5 +1,3 @@
-#[path = "../support/bounded.rs"]
-mod bounded;
 use locksmith::{Lockfile, Value, WorkspaceConfig};
 use serde_json::json;
 
@@ -16,6 +14,7 @@ mod patches;
 mod provider_scopes;
 mod provider_selection;
 mod runner_selection;
+mod small_graph_oracle;
 mod workspace_selection_rules;
 
 fn lock(a: u8, b: u8, cycle: bool) -> Lockfile {

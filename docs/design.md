@@ -77,6 +77,47 @@ Several top-level fields change which pins (locked versions) are valid:
 
 Package extensions and workspace settings live in the workspace configuration; the lockfile stores their effects or checksums.
 
+### Semantic types and evidence boundaries
+
+Keep raw YAML as the lossless serialization/editing form. At the model boundary, interpret
+a declaration with its runner policy and the applicable recorded evidence. Downstream
+operations should consume the typed result rather than normalize the original string again.
+
+- **Runner policy:** `RunnerSemantics` centralizes version boundaries independently of
+  explicit workspace settings; it borrows the actual selected version.
+- **Catalog identity:** `CatalogSpecifier` carries the authored spelling, effective
+  registry interpretation and runner together. Importer evidence settles ambiguous
+  shorthand only for unknown runners; conflicting evidence needs an explicit policy.
+  Validation, repair, merge and convergence share the interpretation.
+- **Publication role:** a recorded ordinary declaration carries its actual origin
+  (authored versus promoted peer). `KnownDependencyRole` distinguishes established
+  absence from present roles; absence of a decision still means evidence is unavailable,
+  not that an edge should be deleted.
+
+- **Graph identity:** `PackageKey` identifies a metadata record; `SnapshotKey` identifies
+  the complete installed instance, including peer and patch suffixes. Only an instance
+  projects to its release metadata key. Importer and snapshot references are parsed from
+  their distinct record shapes, and named versus full-key lookup has one implementation.
+  The peer/release indexes, reachable sets and selected pins use these distinct types.
+  Local links do not carry a snapshot key.
+- **Graph phases:** `RawGraph` borrows the lossless document. `ScopedGraph` binds a
+  verified reachable closure to that document; repair can preserve unrelated stale records.
+  `RepairableGraph` additionally records the explicit deferred snapshot bodies, and
+  `CheckedGraph` attests the complete graph under a borrowed configuration. A deferred
+  graph can be reused as complete only after its deferred set is empty. Convergence uses
+  the checked baseline through projection and fallback; extension repair consumes its
+  exact scoped proof. Borrowed proofs cannot outlive a mutation of their document or policy.
+
+Prefer typed, borrowed projections when a raw record has several possible interpretations.
+None of these views replaces the serialized YAML or copies the dependency graph. Repair
+must accept partial and inconsistent inputs; a fully checked graph is a separate stage.
+A merge carries its effective catalog interpretations through pin selection and registry
+requests instead of reconstructing them from the serialized raw header.
+
+The compiler can enforce these distinctions once the types exist. Native pnpm comparisons
+remain the oracle for release-specific grammar and semantics; a shared cross-operation
+contract belongs in the ordinary test suite rather than separate copies for each operation.
+
 ### A minimal example
 
 ```yaml
@@ -307,6 +348,14 @@ By default, unchanged records are reused rather than re-rendered and matching so
 locksmith supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. It reads the separate environment document that pnpm 11 and 12 write for package-manager dependencies. Experimental lockfile formats are rejected by their format version, independently of the pnpm version.
 
 locksmith does not install packages, does not support older lockfile formats, and does not replace pnpm's resolver. It changes the lockfile; `pnpm install` still installs from it.
+
+### Runner semantics and version boundaries
+
+The [runner semantics model](../crates/locksmith/src/model/config/runner.rs) translates a selected pnpm release into independent policies (range grammar, peer override behavior, workspace settings sources, glob matching, lock settings and checksum conventions). Both the CLI and core consult this model. A version boundary belongs here; an operation implements a behavior using a named policy rather than comparing release numbers. Explicit API settings such as `override_tie_break` remain caller-controlled. The model derives policies from the current version, so it does not introduce a second mutable source of truth.
+
+When two releases can produce different graphs, compare the relevant source and destination policies before reusing source evidence. A change in one policy should affect only the graph contracts it governs. Add a boundary test on each side of the release and, when possible, a native installation or frozen-lockfile witness.
+
+Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. The CLI rejects unresolved configuration includes; Rust and Node callers supply effective configuration with includes already resolved. Dependency-group or wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
 
 ### Failure contract
 

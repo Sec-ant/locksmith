@@ -579,3 +579,86 @@ fn cyclic_peers_keep_their_back_edges_short_and_their_shared_provider_qualified(
         .validate(locksmith::ValidateOptions::default())
         .unwrap();
 }
+
+#[test]
+fn merged_workspaces_share_a_peer_cycle_after_selecting_the_same_provider() {
+    let input = |adapter: &str, engines: [&str; 2]| {
+        let mut doc = json!({
+            "lockfileVersion": "9.0", "importers": {}, "snapshots": {},
+            "packages": {
+                format!("adapter@{adapter}"): {
+                    "resolution": {"integrity": format!("sha512-adapter-{adapter}")},
+                    "peerDependencies": {"engine": "*", "runner": "*"}
+                },
+                "runner@1.0.0": {
+                    "resolution": {"integrity": "sha512-runner"},
+                    "peerDependencies": {"adapter": "*", "engine": "*"}
+                },
+                "bundle@1.0.0": {"resolution": {"integrity": "sha512-bundle"}}
+            }
+        });
+        for (workspace, engine) in [".", "app"].into_iter().zip(engines) {
+            let adapter_ref = format!("{adapter}(engine@{engine})(runner@1.0.0)");
+            let runner = format!("1.0.0(adapter@{adapter})(engine@{engine})");
+            let bundle = format!("1.0.0(engine@{engine})");
+            doc["importers"][workspace] = json!({"dependencies": {
+                "adapter": {"specifier": adapter, "version": adapter_ref},
+                "bundle": {"specifier": "1.0.0", "version": bundle},
+                "engine": {"specifier": engine, "version": engine},
+                "runner": {"specifier": "1.0.0", "version": runner}
+            }});
+            doc["packages"][format!("engine@{engine}")] =
+                json!({"resolution": {"integrity": format!("sha512-engine-{engine}")}});
+            let snapshots = &mut doc["snapshots"];
+            snapshots[format!("engine@{engine}")] = json!({});
+            snapshots[format!("bundle@{bundle}")] = json!({
+                "dependencies": {"adapter": adapter_ref, "runner": runner},
+                "transitivePeerDependencies": ["engine"]
+            });
+            snapshots[format!("adapter@{adapter_ref}")] =
+                json!({"dependencies": {"engine": engine, "runner": runner}});
+            snapshots[format!("runner@{runner}")] =
+                json!({"dependencies": {"adapter": adapter_ref, "engine": engine}});
+        }
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    // One branch upgrades the adapter. The other selects the same engine in
+    // both workspaces. The bundle still needs both sides of their peer cycle.
+    let base = input("1.0.0", ["1.0.0", "3.0.0"]);
+    let new_adapter = input("2.0.0", ["1.0.0", "3.0.0"]);
+    let shared_engine = input("1.0.0", ["2.0.0"; 2]);
+    let manifest = json!({"dependencies": {
+        "adapter": "2.0.0", "bundle": "1.0.0", "engine": "2.0.0", "runner": "1.0.0"
+    }});
+    let manifests = [".", "app"]
+        .map(|id| (id.to_owned(), manifest.clone()))
+        .into();
+    let config = WorkspaceConfig::default();
+    let merged = merge(
+        &base,
+        &new_adapter,
+        &shared_engine,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &config,
+            configurations: [&config; 3],
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+
+    let doc = merged.project().unwrap();
+    let witness = input("2.0.0", ["2.0.0"; 2]);
+    let witness = witness.project().unwrap();
+    // Both workspaces must choose the same complete references and actual
+    // reciprocal edges as the combined provider witness, not just releases.
+    assert_eq!(doc["importers"], witness["importers"]);
+    for section in ["snapshots", "packages"] {
+        for (key, record) in witness[section].as_object().unwrap() {
+            assert_eq!(&doc[section][key], record, "{section}.{key}");
+        }
+    }
+    merged.validate(Default::default()).unwrap();
+}

@@ -17,8 +17,8 @@ use serde_json::Map;
 
 use super::{PeerChanges, PeerRequirements};
 use crate::{
-    LockfileError, Value, WorkspaceConfig, model::error::missing, model::graph,
-    model::patch::hash_in_key, model::pin::package_key, peer,
+    LockfileError, PeerVersionMatching, Value, WorkspaceConfig, model::error::missing,
+    model::graph, model::patch::hash_in_key, model::pin::package_key, peer,
 };
 
 pub(super) fn rebuild(
@@ -50,6 +50,10 @@ pub(super) fn rebuild(
         &snapshots,
         packages,
     );
+    // Explicitly unresolved requirements may expose a formerly suppressed
+    // peer declaration; unlike existing borrowed peers, that edge is not
+    // already present in the input snapshot.
+    let unresolved = changes.unresolved.clone();
     let Propagation {
         required,
         affected,
@@ -117,11 +121,19 @@ pub(super) fn rebuild(
         instances,
         packages,
         required: &required,
+        unresolved: &unresolved,
         affected: &affected,
         retired: &retired,
         peers,
         source,
         policy: &config.resolution,
+        peer_matching: match PeerVersionMatching::for_pnpm(config.pnpm_version.as_ref()) {
+            // Selecting a new competing provider is a stronger claim than
+            // inspecting a recorded one. Retain conservative semver when
+            // no specific runner was selected.
+            PeerVersionMatching::Unspecified => PeerVersionMatching::Semver,
+            selected => selected,
+        },
         global: &global,
         project: BTreeSet::new(),
         scope_id: 0,
@@ -255,11 +267,13 @@ struct Resolver<'a, 'm, 'd, F> {
     instances: HashMap<&'a str, Vec<&'a str>>,
     packages: &'a Map<String, Value>,
     required: &'a Requirements,
+    unresolved: &'a PeerRequirements,
     affected: &'a PeerRequirements,
     retired: &'a PeerRequirements,
     peers: &'m mut peer::Merger<'d>,
     source: F,
     policy: &'a crate::ResolutionSettings,
+    peer_matching: PeerVersionMatching,
     global: &'a BTreeSet<String>,
     project: BTreeSet<String>,
     scope_id: usize,
@@ -616,25 +630,28 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
             }
         }
         let mut added_edges = Vec::new();
-        if published {
-            for (name, requirement) in self.required.get(key).into_iter().flatten() {
-                if input.own.is_some_and(|peers| peers.contains_key(name))
-                    && let Some(binding) = bindings.get(name)
-                    && EDGES.iter().all(|group| body[*group].get(name).is_none())
-                {
-                    let group = if requirement.optional {
-                        "optionalDependencies"
-                    } else {
-                        "dependencies"
-                    };
-                    body.to_mut()[group][name] = binding.clone().into();
-                    added_edges.push((
-                        group,
-                        name.as_str(),
-                        binding.clone(),
-                        self.peers.has_release(package_key(binding)),
-                    ));
-                }
+        for (name, requirement) in self.required.get(key).into_iter().flatten() {
+            if (published
+                || self
+                    .unresolved
+                    .get(key)
+                    .is_some_and(|names| names.contains(name)))
+                && input.own.is_some_and(|peers| peers.contains_key(name))
+                && let Some(binding) = bindings.get(name)
+                && EDGES.iter().all(|group| body[*group].get(name).is_none())
+            {
+                let group = if requirement.optional {
+                    "optionalDependencies"
+                } else {
+                    "dependencies"
+                };
+                body.to_mut()[group][name] = binding.clone().into();
+                added_edges.push((
+                    group,
+                    name.as_str(),
+                    binding.clone(),
+                    self.peers.has_release(package_key(binding)),
+                ));
             }
         }
         Ok((body, added_edges))

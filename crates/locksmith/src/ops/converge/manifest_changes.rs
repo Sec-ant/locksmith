@@ -178,7 +178,7 @@ fn manifest_edits<'a>(
                     declaration,
                     pin,
                     base,
-                    Some(candidate_rules.configuration()),
+                    candidate_rules.configuration(),
                 )
                 && !is_local_reference(base, name, pin)
                 && !is_local_reference(
@@ -640,6 +640,7 @@ pub(super) fn converge_manifests(
     inputs: ChangeSet<'_>,
     options: ConvergeOptions<'_>,
     configured: Option<&projection::Projection>,
+    checked_baseline: Option<&crate::lockfile::CheckedProjectLockfile<'_, '_>>,
 ) -> Result<Lockfile, LockfileError> {
     let default_config = crate::WorkspaceConfig::default();
     let config = options.configuration.unwrap_or(&default_config);
@@ -663,7 +664,16 @@ pub(super) fn converge_manifests(
             options.baseline_configuration,
         )?;
         if configured.is_none() {
-            baseline.validate_with_config(options.configuration)?;
+            // A no-op rule projection has already checked the original
+            // baseline under the same policy. Reuse the borrowed proof rather
+            // than scanning every record again.
+            if !checked_baseline.is_some_and(|checked| {
+                std::ptr::eq(checked.lockfile(), original)
+                    && std::ptr::eq(checked.project().document(), base)
+                    && checked.project().configuration() == options.configuration
+            }) {
+                baseline.validate_with_config(options.configuration)?;
+            }
             if edits.changed.is_empty() {
                 return Ok(baseline);
             }

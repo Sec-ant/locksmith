@@ -83,10 +83,7 @@ impl WorkspaceConfig {
             && self.resolution.parameters.contains_key("globalPnpmfile")
         {
             // pnpm 10.13 introduced hashing the (possibly empty) list of local hooks.
-            let many = self
-                .pnpm_version
-                .as_ref()
-                .map(|v| v >= &node_semver::Version::from((10, 13, 0)));
+            let many = self.runner_semantics().combined_hook_checksum();
             return match recorded {
                 None => many != Some(true),
                 Some(hash) => {

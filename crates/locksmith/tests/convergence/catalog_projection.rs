@@ -319,3 +319,111 @@ fn catalog_projection_rejects_links_to_the_wrong_existing_destination() {
         ));
     }
 }
+
+#[test]
+fn ambiguous_catalog_consumers_follow_the_final_registry_identity_even_for_equal_headers() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+
+    let spec = "npm:1";
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"leaf":spec}})).unwrap();
+    let manifest = json!({"dependencies":{"leaf":"catalog:"}});
+    let changes = [change("app", &manifest, &manifest)];
+    let make = |alias: bool, version: &str| {
+        let name = if alias { "1" } else { "leaf" };
+        let reference = if alias {
+            format!("{name}@{version}")
+        } else {
+            version.to_owned()
+        };
+        let source = lock(
+            json!({"app":{"dependencies":{"leaf":{"specifier":"catalog:","version":reference}}}}),
+            json!({format!("{name}@{version}"): {}}),
+        );
+        let mut doc = source.project().unwrap().clone();
+        doc["catalogs"] = json!({"default":{"leaf":{"specifier":spec,"version":version}}});
+        parse(doc)
+    };
+    for donor_alias in [false, true] {
+        for source_version in ["1.1.0", "1.2.0"] {
+            let base = make(!donor_alias, source_version);
+            let installed = make(donor_alias, "1.2.0");
+            for explicit_baseline in [false, true] {
+                let result = converge(
+                    &base,
+                    &installed,
+                    &changes,
+                    ConvergeOptions {
+                        baseline_configuration: explicit_baseline.then_some(&config),
+                        configuration: Some(&config),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let doc = result.project().unwrap();
+                let donor = installed.project().unwrap();
+                assert_eq!(doc["importers"], donor["importers"]);
+                assert_eq!(doc["catalogs"], donor["catalogs"]);
+                assert_eq!(doc["snapshots"], donor["snapshots"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn convergence_rejects_inconsistent_installed_catalog_identities() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"leaf":"npm:1"}})).unwrap();
+    let manifest = json!({"dependencies":{"leaf":"catalog:"}});
+    let changes = [
+        change("app", &manifest, &manifest),
+        change("other", &manifest, &manifest),
+    ];
+    let make = |other: &str| {
+        let source = lock(
+            json!({
+                "app":{"dependencies":{"leaf":{"specifier":"catalog:","version":"1.2.0"}}},
+                "other":{"dependencies":{"leaf":{"specifier":"catalog:","version":other}}}
+            }),
+            json!({"leaf@1.2.0":{},"1@1.2.0":{}}),
+        );
+        let mut doc = source.project().unwrap().clone();
+        doc["catalogs"] = json!({"default":{"leaf":{"specifier":"npm:1","version":"1.2.0"}}});
+        parse(doc)
+    };
+    let baseline = make("1.2.0");
+    let inconsistent = make("1@1.2.0");
+    assert!(matches!(
+        converge(&baseline, &inconsistent, &changes, ConvergeOptions {
+            baseline_configuration: Some(&config),
+            configuration: Some(&config),
+            ..Default::default()
+        }),
+        Err(LockfileError::ResolutionRequired { path, .. }) if path == ["catalogs", "default", "leaf"]
+    ));
+}
+
+#[test]
+fn convergence_requires_a_declaration_for_an_installed_catalog_consumer() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+
+    let before = WorkspaceConfig::from_pnpm(&json!({"catalog":{"leaf":"^1.0.0"}})).unwrap();
+    let after = WorkspaceConfig::from_pnpm(&json!({})).unwrap();
+    let manifest = json!({"dependencies":{"leaf":"catalog:"}});
+    let changes = [change("app", &manifest, &manifest)];
+    let source = lock(
+        json!({"app":{"dependencies":{"leaf":{"specifier":"catalog:","version":"1.2.0"}}}}),
+        json!({"leaf@1.2.0":{}}),
+    );
+    let mut doc = source.project().unwrap().clone();
+    doc["catalogs"] = json!({"default":{"leaf":{"specifier":"^1.0.0","version":"1.2.0"}}});
+    let baseline = parse(doc);
+    assert!(matches!(
+        converge(&baseline, &source, &changes, ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            ..Default::default()
+        }),
+        Err(LockfileError::ResolutionRequired { path, .. }) if path == ["catalogs", "default", "leaf"]
+    ));
+}

@@ -331,3 +331,114 @@ fn merged_bootstrap_config_dependencies_pass_a_clean_frozen_install() {
     .unwrap();
     install(&final_dir, &store, true);
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN, local workspace only"]
+fn workspace_range_grammar_matches_native_runner() {
+    use std::{collections::BTreeMap, env, process::Command};
+    let runner = super::pnpm_version();
+    let legacy = runner.major() < 12;
+    let shorthand = runner.major() == 11 && runner >= &(11, 1, 0).into();
+    let nonsemver_fresh = match runner.major() {
+        11 => runner >= &(11, 28, 0).into(),
+        12 => runner >= &(12, 7, 0).into(),
+        _ => false,
+    };
+    let nonsemver_frozen = match runner.major() {
+        11 => runner >= &(11, 28, 12).into(),
+        12 => runner >= &(12, 19, 0).into(),
+        _ => false,
+    };
+    for (leaf_version, specifier, expected, frozen_expected) in [
+        ("1.2.0", "workspace:> =1.0.0", legacy, legacy),
+        ("1.2.0", "> =1.0.0", legacy, legacy),
+        ("1.2.0", "npm:> =1.0.0", shorthand, shorthand),
+        ("1.2.0", "workspace:^1", true, true),
+        ("1.2.0", "workspace:next", true, true),
+        ("1", "workspace:1", nonsemver_fresh, nonsemver_frozen),
+        ("1", "workspace:*", nonsemver_fresh, nonsemver_frozen),
+        (
+            "1",
+            "workspace:2",
+            nonsemver_fresh && runner.major() == 11,
+            false,
+        ),
+        ("1", "workspace:next", nonsemver_fresh, nonsemver_frozen),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let leaf = json!({"name":"leaf","version":leaf_version});
+        let manifest = json!({"name":"fixture","version":"1.0.0","private":true,
+            "dependencies":{"leaf":specifier}});
+        let raw = json!({"packages":["packages/*"],"linkWorkspacePackages":true});
+        fs::create_dir_all(dir.join("packages/leaf")).unwrap();
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("packages/leaf/package.json"), leaf.to_string()).unwrap();
+        fs::write(dir.join("pnpm-workspace.yaml"), raw.to_string()).unwrap();
+        if runner.major() == 9 {
+            // pnpm 9 reads this setting from .npmrc rather than workspace YAML.
+            fs::write(dir.join(".npmrc"), "link-workspace-packages=true\n").unwrap();
+        }
+        let run = |frozen| {
+            let mut command = Command::new(env::var_os("PNPM_BIN").unwrap());
+            command
+                .current_dir(dir)
+                .env("CI", "true")
+                .env("NO_UPDATE_NOTIFIER", "1")
+                .env("XDG_RUNTIME_DIR", dir)
+                .env("TMPDIR", dir)
+                .env("XDG_CACHE_HOME", dir.join("cache"))
+                .args([
+                    "install",
+                    "--offline",
+                    "--lockfile-only",
+                    "--ignore-scripts",
+                    "--config.manage-package-manager-versions=false",
+                    "--store-dir",
+                ])
+                .arg(dir.join("store"));
+            if frozen {
+                command.arg("--frozen-lockfile");
+            }
+            command.output().unwrap()
+        };
+        let fresh = run(false);
+        assert_eq!(
+            fresh.status.success(),
+            expected,
+            "{runner}, {specifier}: {}\n{}",
+            String::from_utf8_lossy(&fresh.stdout),
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        if !expected {
+            continue;
+        }
+        let frozen = run(true);
+        assert_eq!(
+            frozen.status.success(),
+            frozen_expected,
+            "{runner}, {specifier}: {}\n{}",
+            String::from_utf8_lossy(&frozen.stdout),
+            String::from_utf8_lossy(&frozen.stderr)
+        );
+        let text = fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
+        let lock = Lockfile::parse(&text).unwrap();
+        assert_eq!(
+            lock.project().unwrap()["importers"]["."]["dependencies"]["leaf"]["version"],
+            "link:packages/leaf"
+        );
+        let validation = lock.validate_workspace(
+            &BTreeMap::from([(".".into(), manifest), ("packages/leaf".into(), leaf)]),
+            &Default::default(),
+            &cfg(&raw),
+            &Default::default(),
+            locksmith::ValidateOptions::default(),
+            |_| Ok(None),
+        );
+        assert_eq!(
+            validation.is_ok(),
+            frozen_expected,
+            "{runner}, {specifier}: {validation:?}"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use super::{change, parse};
+use super::{change, lock, parse};
 use locksmith::{LockfileError, converge};
 use serde_json::json;
 
@@ -22,6 +22,55 @@ fn file_alias_lock(widget: &str, alias: Option<&str>, peer: &str) -> locksmith::
         doc["snapshots"][&key] = json!({});
     }
     parse(doc)
+}
+
+#[test]
+fn a_retained_child_can_follow_its_inherited_peer_while_a_local_scope_keeps_its_own() {
+    let workspace = |host: &str, child: &str| {
+        let runner = format!("1.0.0(host@{host})");
+        let parent = format!("1.0.0(host@{host})(runner@{runner})");
+        let child_pin = format!("{child}(runner@{runner})");
+        let local_runner = "1.0.0(host@3.0.0)";
+        let local_child = format!("1.0.0(runner@{local_runner})");
+        let pin = |specifier: &str, version: &str| json!({"specifier":specifier,"version":version});
+        let mut doc = lock(
+            json!({".":{"dependencies":{
+                "host":pin(host, host), "runner":pin("1.0.0", &runner), "parent":pin("1.0.0", &parent)
+            }}}),
+            json!({
+                format!("host@{host}"): {},
+                format!("runner@{runner}"): {"dependencies":{"host":host}},
+                format!("parent@{parent}"): {"dependencies":{"host":host,"runner":runner,"child":child_pin,"sandbox":"1.0.0"}},
+                format!("child@{child_pin}"): {"dependencies":{"runner":runner}},
+                "sandbox@1.0.0": {"dependencies":{"host":"3.0.0","runner":local_runner,"child":local_child}},
+                "host@3.0.0": {},
+                format!("runner@{local_runner}"): {"dependencies":{"host":"3.0.0"}},
+                format!("child@{local_child}"): {"dependencies":{"runner":local_runner}}
+            }),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["packages"]["parent@1.0.0"]["peerDependencies"] = json!({"host":"*","runner":"*"});
+        doc["packages"]["runner@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+        for release in ["1.0.0", child] {
+            doc["packages"][format!("child@{release}")]["peerDependencies"] = json!({"runner":"*"});
+        }
+        parse(doc)
+    };
+    let manifest =
+        |host: &str| json!({"dependencies":{"host":host,"parent":"1.0.0","runner":"1.0.0"}});
+    // The fresh install upgraded the ordinary child incidentally. Its retained
+    // release can use the same runner as its parent after the host edit. The
+    // sandbox owns a separate host and keeps both of its original instances.
+    let output = converge(
+        &workspace("1.0.0", "1.0.0"),
+        &workspace("2.0.0", "1.1.0"),
+        &[change(".", &manifest("1.0.0"), &manifest("2.0.0"))],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(output.project(), workspace("2.0.0", "1.0.0").project());
 }
 
 #[test]
@@ -287,6 +336,82 @@ fn an_importer_alias_can_witness_only_one_compatible_consumer_instance() {
         different["snapshots"][expected_key]["dependencies"]["extra"] = "1.0.0".into();
         assert!(
             matches!(install(different, &after), Err(LockfileError::ResolutionRequired { path, .. }) if path.last().is_some_and(|n| n == name))
+        );
+    }
+}
+
+#[test]
+fn a_sibling_that_initially_shares_an_importer_pin_keeps_its_own_instance() {
+    let install = |host: &str, local_host: &str, color: &str| {
+        let release = "1.0.0";
+        let plugin = |host: &str| format!("{release}(host@{host})");
+        let root = plugin(host);
+        let local = plugin(local_host);
+        let bridge = format!("{release}(color@{color})(plugin@{local})");
+        let observer = format!("{release}(bridge@{bridge})");
+        let layer = format!("{release}(color@{color})");
+        let deps = json!({"color":color,"host":host,"plugin":release,"layer":release});
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{}}},
+            "packages":{
+                "plugin@1.0.0":{"peerDependencies":{"host":"*"}},
+                "bridge@1.0.0":{"peerDependencies":{"color":"*","plugin":"*"}},
+                "observer@1.0.0":{"peerDependencies":{"bridge":"*"}},
+                "layer@1.0.0":{},
+                (format!("host@{host}")):{},
+                (format!("host@{local_host}")):{},
+                (format!("color@{color}")):{}
+            },
+            "snapshots":{
+                (format!("host@{host}")):{},
+                (format!("host@{local_host}")):{},
+                (format!("color@{color}")):{},
+                (format!("plugin@{root}")):{"dependencies":{"host":host}},
+                (format!("plugin@{local}")):{"dependencies":{"host":local_host}},
+                (format!("bridge@{bridge}")):{"dependencies":{"color":color,"plugin":local}},
+                (format!("observer@{observer}")):{"dependencies":{"bridge":bridge}},
+                (format!("layer@{layer}")):{"dependencies":{"host":local_host,"plugin":local,"bridge":bridge,"observer":observer},"transitivePeerDependencies":["color"]}
+            }
+        });
+        for (name, reference) in [
+            ("color", color),
+            ("host", host),
+            ("plugin", &root),
+            ("layer", &layer),
+        ] {
+            doc["importers"]["."]["dependencies"][name] =
+                json!({"specifier":deps[name],"version":reference});
+        }
+        for (key, package) in doc["packages"].as_object_mut().unwrap() {
+            package["resolution"] = json!({"integrity":format!("sha512-{key}")});
+        }
+        (parse(doc), json!({"dependencies":deps}))
+    };
+
+    // Fresh resolution can drift the ordinary local host, while convergence
+    // retains its 1.0.0 pin. Explicitly changing the workspace host separates
+    // the provider roles even when input graphs happen to share their pins.
+    for (old_root, fresh_local) in [
+        ("1.0.0", "1.1.0"), // Both native graphs happen to share the pin.
+        ("1.0.0", "1.2.0"), // Only the baseline shares it.
+        ("1.2.0", "1.1.0"), // Only the witness shares it.
+        ("1.0.0", "1.0.0"), // The installed local pin does not change.
+    ] {
+        let (base, before) = install(old_root, "1.0.0", "1.0.0");
+        let (fresh, after) = install("1.1.0", fresh_local, "1.1.0");
+        let (expected, _) = install("1.1.0", "1.0.0", "1.1.0");
+        let out = converge(
+            &base,
+            &fresh,
+            &[change(".", &before, &after)],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.project(),
+            expected.project(),
+            "{old_root}, {fresh_local}"
         );
     }
 }

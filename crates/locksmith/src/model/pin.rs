@@ -1,29 +1,26 @@
 //! Interpret dependency specifiers and the package locators recorded in a lockfile.
-use crate::WorkspaceConfig;
+mod identity;
+mod selectors;
+mod suffix;
+
+pub(crate) use identity::{
+    ImporterReference, PackageKey, SnapshotKey, SnapshotLocator, SnapshotReference,
+};
+pub(crate) use identity::{find_snapshot, write_named as write_snapshot_key};
+pub(crate) use selectors::{selector, split_override};
+
+use crate::{
+    WorkspaceConfig,
+    model::manifest::{
+        npm_range_grammar, npm_range_membership, npm_range_valid, npm_version_valid,
+    },
+};
+use suffix::trailing_group;
 
 fn is_suffix_token(token: &str) -> bool {
     token.starts_with("patch_hash=")
         || token.contains('@')
         || crate::model::checksum::HashStyle::recognize(token).is_some()
-}
-
-/// Split the last balanced parenthesized group, including nested peer contexts.
-fn trailing_group(reference: &str) -> Option<(&str, &str)> {
-    let before_close = reference.strip_suffix(')')?;
-    let mut depth = 1;
-    for (i, byte) in before_close.bytes().enumerate().rev() {
-        match byte {
-            b')' => depth += 1,
-            b'(' => {
-                depth -= 1;
-                if depth == 0 {
-                    return (i > 0).then(|| (&reference[..i], &before_close[i + 1..]));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// pnpm removes all trailing groups when deriving a packages key from a snapshot.
@@ -82,11 +79,27 @@ pub(crate) fn is_dist_tag(selector: &str) -> bool {
 
 /// A recorded tag can witness its own importer pin, including a self-alias with a bare version.
 pub(crate) fn recorded_tag_alias(name: &str, specifier: &str, reference: &str) -> bool {
+    recorded_tag_alias_for(name, specifier, reference, None)
+}
+
+fn recorded_tag_alias_for(
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
     alias(specifier).is_some_and(|(target, selector)| {
         is_dist_tag(selector)
-            && selector.parse::<node_semver::Range>().is_err()
-            && version_from_pin(name, target, package_key(reference))
-                .is_some_and(|v| v.parse::<node_semver::Version>().is_ok())
+            && !configuration.map_or_else(
+                || selector.parse::<node_semver::Range>().is_ok(),
+                |config| config.valid_range(selector),
+            )
+            && version_from_pin(name, target, package_key(reference)).is_some_and(|v| {
+                configuration.map_or_else(
+                    || v.parse::<node_semver::Version>().is_ok(),
+                    |config| config.valid_version(v),
+                )
+            })
     })
 }
 
@@ -114,15 +127,36 @@ impl WorkspaceConfig {
     /// pnpm 11.1 added npm:<range> as shorthand for a range on the dependency's own name.
     pub(crate) fn registry_specifier<'a>(&self, specifier: &'a str) -> &'a str {
         if let Some(range) = specifier.strip_prefix("npm:")
-            && self
-                .pnpm_version
-                .as_ref()
-                .is_none_or(|v| v >= &node_semver::Version::from((11, 1, 0)))
-            && range.parse::<node_semver::Range>().is_ok()
+            && self.runner_semantics().npm_range_shorthand()
+            && self.valid_range(range)
         {
             range
         } else {
             specifier
+        }
+    }
+
+    pub(crate) fn valid_range(&self, range: &str) -> bool {
+        if npm_range_grammar(self) {
+            npm_range_valid(range, self)
+        } else {
+            range.parse::<node_semver::Range>().is_ok()
+        }
+    }
+
+    pub(crate) fn version_matches(&self, range: &str, version: Option<&str>) -> bool {
+        if npm_range_grammar(self) {
+            version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
+        } else {
+            matches_version(range, version)
+        }
+    }
+
+    pub(crate) fn valid_version(&self, version: &str) -> bool {
+        if npm_range_grammar(self) {
+            npm_version_valid(version)
+        } else {
+            version.parse::<node_semver::Version>().is_ok()
         }
     }
 
@@ -153,17 +187,23 @@ pub(crate) fn matches_version(range: &str, version: Option<&str>) -> bool {
     matches!((range, version), (Ok(range), Some(version)) if version.satisfies(&range))
 }
 
-pub(crate) fn selector(value: &str) -> (&str, Option<&str>) {
-    value
-        .char_indices()
-        .skip(1)
-        .find(|(_, c)| *c == '@')
-        .map_or((value, None), |(i, _)| (&value[..i], Some(&value[i + 1..])))
-}
-
 // A recorded tag witnesses its own selection. A retained wildcard also
 // accepts a locked prerelease that would not be selected by a new range lookup.
 pub(crate) fn retains_declared_release(
+    name: &str,
+    specifier: &str,
+    range: &str,
+    reference: &str,
+    recorded: Option<&str>,
+    config: &WorkspaceConfig,
+) -> bool {
+    let range = pinned_specifier(range, reference, Some(config));
+    retains_interpreted_release(name, specifier, range, reference, recorded, config)
+}
+
+/// Test an already resolved registry selector without allowing a candidate
+/// reference to reinterpret its identity.
+pub(crate) fn retains_interpreted_release(
     name: &str,
     specifier: &str,
     range: &str,
@@ -175,32 +215,96 @@ pub(crate) fn retains_declared_release(
     if reference.starts_with("link:") {
         return same;
     }
-    if same && recorded_tag_alias(name, specifier, reference) {
+    if same && recorded_tag_alias_for(name, specifier, reference, Some(config)) {
         return true;
     }
-    let range = pinned_specifier(range, reference, Some(config));
     if range == "*"
         && version_from_pin(name, name, package_key(reference))
-            .is_some_and(|v| v.parse::<node_semver::Version>().is_ok())
+            .is_some_and(|v| config.valid_version(v))
     {
         return true;
     }
-    if range.starts_with("npm:") || range.parse::<node_semver::Range>().is_ok() {
-        return range_accepts(name, range, reference);
+    if range.starts_with("npm:") || config.valid_range(range) {
+        return range_accepts(name, range, reference, config);
     }
     same
 }
 
-pub(crate) fn range_accepts(name: &str, specifier: &str, reference: &str) -> bool {
+/// npm accepts exact release versions beyond the native parser's component
+/// range. Keep this fallback strictly identity-based, and only for JS runners.
+pub(crate) fn exact_legacy_release_matches(
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    configuration: &WorkspaceConfig,
+) -> bool {
+    if !configuration.runner_semantics().javascript_resolver() {
+        return false;
+    }
+    let (target, release) = alias(specifier).unwrap_or((name, specifier));
+    release.parse::<node_semver::Range>().is_err()
+        && js_semver::Version::parse(release).is_ok()
+        && version_from_pin(name, target, package_key(reference)) == Some(release)
+}
+
+pub(crate) fn range_accepts(
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    configuration: &WorkspaceConfig,
+) -> bool {
     let (target, range) = alias(specifier).unwrap_or((name, specifier));
-    matches_version(
-        range,
-        version_from_pin(name, target, package_key(reference)),
-    )
+    let version = version_from_pin(name, target, package_key(reference));
+    configuration.version_matches(range, version)
 }
 
 pub(crate) fn version_from_pin<'a>(name: &str, target: &str, pin: &'a str) -> Option<&'a str> {
     pin.strip_prefix(target)
         .and_then(|suffix| suffix.strip_prefix('@'))
         .or_else(|| (name == target).then_some(pin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn range_membership_and_self_alias_use_the_runner_grammar() {
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            let legacy = !runner.starts_with("12.");
+            let shorthand = runner.starts_with("11.");
+            let range = "> =1.0.0";
+            // The native parser can produce a (nonmatching) range for
+            // this text, while npm recognizes the spaced comparator.
+            if legacy {
+                assert!(config.valid_range(range), "{runner}");
+            }
+            assert_eq!(config.version_matches(range, Some("1.2.0")), legacy);
+            assert!(!config.version_matches(range, Some("0.9.0")));
+            assert_eq!(range_accepts("leaf", range, "1.2.0", &config), legacy);
+            assert!(!range_accepts("leaf", range, "0.9.0", &config));
+            if legacy {
+                assert_eq!(
+                    config.registry_request("leaf", "npm:> =1.0.0"),
+                    if shorthand {
+                        ("leaf", range)
+                    } else {
+                        (range, "*")
+                    }
+                );
+            }
+            assert_eq!(
+                config.registry_request("leaf", "npm:^1"),
+                if runner.starts_with("11.") || runner.starts_with("12.") {
+                    ("leaf", "^1")
+                } else {
+                    ("^1", "*")
+                }
+            );
+            assert!(config.version_matches("^1", Some("1.2.0")));
+        }
+    }
 }

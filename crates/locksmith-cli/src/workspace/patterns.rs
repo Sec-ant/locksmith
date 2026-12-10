@@ -47,15 +47,16 @@ pub(super) fn expand(
     root: &Path,
 ) -> Result<Vec<String>> {
     let overflow = || format!("too many alternatives in workspace glob {pattern:?}");
-    let javascript = runner.is_some_and(|v| v.major() < 12);
-    let tinyglobby = javascript && runner.is_some_and(|v| v >= &Version::from((10, 6, 0)));
+    let semantics = locksmith::RunnerSemantics::for_version(runner);
+    let javascript = semantics.workspace_glob() != locksmith::WorkspaceGlobPolicy::Native;
+    let tinyglobby = semantics.workspace_glob() == locksmith::WorkspaceGlobPolicy::TinyGlobby;
     let normalized;
     let source = if tinyglobby {
         // tinyglobby normalizes paths before expanding braces or parsing classes.
         let path = normalize(pattern, pattern.split('/'), max_parent_depth)?;
         // tinyglobby 0.2.14 also folds literal components that retrace the
         // ascent. Brace expansion and wildcard matching happen afterwards.
-        normalized = if runner.is_some_and(|v| v >= &Version::from((10, 11, 1))) {
+        normalized = if semantics.glob_retraces_paths() {
             retrace(root, &path, true)
         } else {
             path
@@ -107,11 +108,7 @@ pub(super) fn expand(
         let recursive = components(&alt).contains(&"**");
         // Since 12.15 the bounded walker counts separators even inside classes.
         // Its recursive walk and exclusion filter still match the complete glob.
-        if !negative
-            && !recursive
-            && !slash_in_group
-            && runner.is_some_and(|v| v >= &Version::from((12, 15, 0)))
-        {
+        if !negative && !recursive && !slash_in_group && semantics.glob_counts_class_separators() {
             continue;
         }
         if !javascript {

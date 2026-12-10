@@ -136,6 +136,151 @@ fn validate_reads_peer_suffix_limit_from_supported_sources() {
 }
 
 #[test]
+fn legacy_manifest_and_workspace_settings_follow_the_runner_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings = "packages: []\nautoInstallPeers: false\noverrides: {yaml-rule: 2.0.0}\n";
+    write_input(root, "pnpm-workspace.yaml", settings);
+    // Source boundaries are significant even within pnpm 10. Native
+    // 9.15.9 and 10.34.9 were also checked with offline lockfile-only installs.
+    for (runner, yaml_flags, yaml_rules) in [
+        ("9.15.9", false, false),
+        ("10.4.0", false, false),
+        ("10.5.0", false, false),
+        ("10.5.1", false, true),
+        ("10.6.0", true, true),
+        ("10.34.9", true, true),
+    ] {
+        for (root_override, root_wins) in [
+            (None, false),
+            (Some(json!({})), false),
+            (Some(json!({"root-rule":"1.0.0"})), true),
+        ] {
+            let mut manifest = json!({
+                "packageManager":format!("pnpm@{runner}"),
+                "pnpm":{"autoInstallPeers":false}
+            });
+            if let Some(rules) = &root_override {
+                manifest["pnpm"]["overrides"] = rules.clone();
+            }
+            write_input(root, "package.json", &manifest);
+            let mut locked = json!({
+                "lockfileVersion":"9.0",
+                "settings":{"autoInstallPeers":!yaml_flags,"excludeLinksFromLockfile":false},
+                "importers":{".":{}}
+            });
+            if root_wins {
+                locked["overrides"] = root_override.clone().unwrap();
+            } else if yaml_rules {
+                locked["overrides"] = json!({"yaml-rule":"2.0.0"});
+            }
+            write_input(root, "pnpm-lock.yaml", &locked);
+            check_workspace(root, 0, (runner, root_override));
+        }
+    }
+}
+
+#[test]
+fn legacy_npmrc_only_applies_flags_the_runner_supports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, "pnpm-workspace.yaml", "packages: []\n");
+    write_input(
+        root,
+        ".npmrc",
+        "auto-install-peers=false\ndedupe-peers=true\ninject-workspace-packages=true\ndedupe-injected-deps=false\nproject-scoped-optional-peers=true\n",
+    );
+    for (runner, dedupe, injected) in [
+        ("9.15.9", false, false),
+        ("10.0.0", false, true),
+        ("10.32.0", false, true),
+        ("10.33.0", true, true),
+        ("10.34.9", true, true),
+    ] {
+        write_input(
+            root,
+            "package.json",
+            json!({"packageManager":format!("pnpm@{runner}")}),
+        );
+        let mut locked = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+            "importers":{".":{}}
+        });
+        if dedupe {
+            locked["settings"]["dedupePeers"] = true.into();
+        }
+        if injected {
+            locked["settings"]["injectWorkspacePackages"] = true.into();
+        }
+        write_input(root, "pnpm-lock.yaml", &locked);
+        check_workspace(root, 0, runner);
+    }
+}
+
+#[test]
+fn grouped_overrides_resolve_root_references_without_reclassifying_a_flat_selector() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({"packageManager":"pnpm@12.24.0","dependencies":{"target":"2.0.0"}}),
+    );
+    let mut locked = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{"target":{"specifier":"2.0.0","version":"2.0.0"}}}},
+        "packages":{"target@2.0.0":{"resolution":{"integrity":"sha512-dGVzdA=="}}},
+        "snapshots":{"target@2.0.0":{}}
+    });
+    for (declaration, package) in [
+        (
+            "overrides: {rules: {leaf: '$target'}, unused: ignore}",
+            "leaf",
+        ),
+        ("overrides: {rules: '$target'}", "rules"),
+    ] {
+        write_input(
+            root,
+            "pnpm-workspace.yaml",
+            format!("packages: []\npmOnFail: ignore\n{declaration}\n"),
+        );
+        locked["overrides"] = json!({package:"2.0.0"});
+        write_input(root, "pnpm-lock.yaml", &locked);
+        check_workspace(root, 0, declaration);
+    }
+}
+
+#[test]
+fn grouped_specifier_yaml_preserves_numeric_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({"packageManager":"pnpm@12.24.0"}),
+    );
+    let mut lock = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{}},
+        "overrides":{"z":"1.20", "a":"1.20"}
+    });
+    for spec in ["1.20", "'1.20'"] {
+        let workspace = format!(
+            "packages: []\npmOnFail: ignore\ncatalog: {{entries: {{leaf: {spec}}}}}\ncatalogs: {{tools: {{leaf: {spec}}}}}\noverrides: {{rules: {{z: {spec}, a: '1.20'}}}}\n"
+        );
+        write_input(root, "pnpm-workspace.yaml", workspace);
+        write_input(root, "pnpm-lock.yaml", &lock);
+        check_workspace(root, 0, spec);
+        lock["overrides"]["z"] = "1.2".into();
+        write_input(root, "pnpm-lock.yaml", &lock);
+        let result = check_workspace(root, 1, spec);
+        assert!(String::from_utf8_lossy(&result.stderr).contains("overrides"));
+        lock["overrides"]["z"] = "1.20".into();
+    }
+}
+
+#[test]
 fn validate_rejects_mismatched_recorded_resolution_settings() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -749,4 +894,28 @@ fn workspace_validation_distinguishes_invalid_and_quoted_lock_settings() {
             report(&out)
         );
     }
+}
+
+#[test]
+fn validate_reports_delegated_workspace_configuration_instead_of_ignoring_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "package.json",
+        json!({"packageManager":"pnpm@12.21.0"}),
+    );
+    write_input(
+        root,
+        "pnpm-workspace.yaml",
+        "packages: []\npmOnFail: ignore\ninclude: {./delegated.yaml: [overrides]}\n",
+    );
+    write_input(root, "delegated.yaml", "overrides: {leaf: '1.0.0'}");
+    write_input(
+        root,
+        "pnpm-lock.yaml",
+        json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let output = check_workspace(root, 2, ());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("delegated settings"));
 }

@@ -1,33 +1,49 @@
 use super::{change, lock, parse};
 use locksmith::{Lockfile, LockfileError, converge};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn an_override_rebinds_nested_peer_instances_without_exposing_their_private_peers() {
-    for (roles, expected_consumer, expected_adapter) in [
-        (
-            [true, true],
-            "1.0.0(adapter@1.0.0(host@2.0.0))",
-            "1.0.0(host@2.0.0)",
-        ),
-        ([false, true], "1.0.0(host@2.0.0)", "1.0.0(host@2.0.0)"),
-        ([true, false], "1.0.0(adapter@1.0.0)", "1.0.0"),
-        ([false, false], "1.0.0", "1.0.0"),
-    ] {
-        let result = super::nested_peer_contract::project(roles, "1.0.0", "2.0.0").unwrap();
-        let doc = result.project().unwrap();
-        let consumer = &doc["importers"]["app"]["dependencies"]["consumer"]["version"];
-        assert_eq!(consumer, expected_consumer);
-        let body = &doc["snapshots"][format!("consumer@{expected_consumer}")];
-        assert_eq!(body["dependencies"]["adapter"], expected_adapter);
-        assert_eq!(
-            body.get("transitivePeerDependencies"),
-            (roles == [false, true]).then(|| json!(["host"])).as_ref()
-        );
-        assert_eq!(
-            doc["snapshots"][format!("adapter@{expected_adapter}")]["dependencies"]["host"],
-            "2.0.0"
-        );
+    for old in ["1.0.0", "2.0.0"] {
+        for new in ["1.0.0", "2.0.0"] {
+            let bound_adapter = format!("1.0.0(host@{new})");
+            for (roles, expected_consumer, expected_adapter) in [
+                (
+                    [true, true],
+                    format!("1.0.0(adapter@{bound_adapter})"),
+                    bound_adapter.as_str(),
+                ),
+                ([false, true], bound_adapter.clone(), bound_adapter.as_str()),
+                ([true, false], "1.0.0(adapter@1.0.0)".into(), "1.0.0"),
+                ([false, false], "1.0.0".into(), "1.0.0"),
+            ] {
+                let output = super::nested_peer_contract::project(roles, old, new).unwrap();
+                let doc = output.project().unwrap();
+                assert_eq!(
+                    doc["importers"],
+                    json!({
+                        ".":{"dependencies":{"host":{"specifier":new,"version":new}}},
+                        "app":{"dependencies":{
+                            "consumer":{"specifier":"1.0.0","version":expected_consumer},
+                            "adapter":{"specifier":"1.0.0","version":expected_adapter}
+                        }}
+                    })
+                );
+                let mut expected_body = json!({"dependencies":{"adapter":expected_adapter}});
+                if roles == [false, true] {
+                    expected_body["transitivePeerDependencies"] = json!(["host"]);
+                }
+                assert_eq!(
+                    doc["snapshots"][format!("consumer@{expected_consumer}")],
+                    expected_body
+                );
+                assert_eq!(
+                    doc["snapshots"][format!("adapter@{expected_adapter}")],
+                    json!({"dependencies":{"host":new}})
+                );
+                assert_eq!(doc["snapshots"][format!("host@{new}")], json!({}));
+            }
+        }
     }
 }
 
@@ -47,17 +63,46 @@ fn overrides_apply_before_manifest_comparison_including_removal_and_parent_rules
         p["overrides"] = json!({"foo":"2.0.0","app@^1>foo@^1":"3.0.0","gone":"-"});
         parse(p)
     };
-    assert_eq!(
-        converge(
-            &make(false),
-            &make(true),
-            &[change("app", &before, &after)],
-            locksmith::ConvergeOptions::default()
-        )
-        .unwrap()
-        .project(),
-        make(true).project()
-    );
+    let base = make(false);
+    let candidate = make(true);
+    let configuration = locksmith::WorkspaceConfig::from_pnpm_context(
+        &json!({"packageManager":"pnpm@9.15.9","overrides":base.project().unwrap()["overrides"]}),
+        None,
+        None,
+    )
+    .unwrap();
+    for config in [None, Some(&configuration)] {
+        assert_eq!(
+            converge(
+                &base,
+                &candidate,
+                &[change("app", &before, &after)],
+                locksmith::ConvergeOptions {
+                    baseline_configuration: config,
+                    configuration: config,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .project(),
+            candidate.project()
+        );
+    }
+
+    let invalid = |lock: &Lockfile| {
+        let mut value = lock.project().unwrap().clone();
+        value["overrides"]["app@^1>foo@^1"] = json!(3);
+        parse(value)
+    };
+    let error = converge(
+        &invalid(&base),
+        &invalid(&candidate),
+        &[change("app", &before, &after)],
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, LockfileError::InvalidDocument(reason)
+        if reason.contains("app@^1>foo@^1") && reason.contains("string")));
 }
 
 #[test]
@@ -392,6 +437,142 @@ fn an_unchanged_override_keeps_the_installed_correction_and_its_required_subtree
             .unwrap(),
         result.to_yaml(locksmith::FormatOptions::default()).unwrap()
     );
+}
+
+#[test]
+fn the_runner_controls_override_ranges_on_the_parent_and_the_declared_child() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, WorkspaceConfig};
+
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "parent".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"parent","version":"1.0.0","dependencies":{"child":"1.2.0"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/parent.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let make = |child: &str, overrides: &Value| {
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{
+                "parent":{"specifier":"1.0.0","version":"1.0.0"},
+                "other":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},
+                "other@1.0.0":{"resolution":{"integrity":integrity}},
+                "child@1.2.0":{"resolution":{"integrity":integrity}},
+                format!("child@{child}"):{"resolution":{"integrity":integrity}}},
+            "snapshots":{"parent@1.0.0":{"dependencies":{"child":child}},
+                "other@1.0.0":{"dependencies":{"child":"1.2.0"}},"child@1.2.0":{},format!("child@{child}"):{}}
+        });
+        if !overrides.is_null() {
+            doc["overrides"] = overrides.clone();
+        }
+        parse(doc)
+    };
+    let base = make("1.2.0", &Value::Null);
+    for (runner, pin) in [
+        (Some("9.15.9"), "1.5.0"),
+        (Some("10.34.9"), "1.5.0"),
+        (Some("11.28.12"), "1.5.0"),
+        (Some("12.21.0"), "1.2.0"),
+        (None, "1.2.0"),
+    ] {
+        let root = runner.map(|v| json!({"packageManager":format!("pnpm@{v}")}));
+        let config =
+            |value| WorkspaceConfig::from_pnpm_context(&value, root.as_ref(), None).unwrap();
+        let before = config(json!({}));
+        for selector in ["parent@1>child@> =1.0.0", "parent@> =0.9.0>child"] {
+            let overrides = json!({selector:"1.5.0"});
+            let after = config(json!({"overrides":overrides}));
+            let project = |candidate: &str, publications| {
+                let installed = make(candidate, &overrides);
+                converge(
+                    &base,
+                    &installed,
+                    &[],
+                    ConvergeOptions {
+                        baseline_configuration: Some(&before),
+                        configuration: Some(&after),
+                        registry: publications,
+                        ..Default::default()
+                    },
+                )
+                .map(|result| {
+                    let snapshots = &result.project().unwrap()["snapshots"];
+                    assert_eq!(snapshots["other@1.0.0"]["dependencies"]["child"], "1.2.0");
+                    snapshots["parent@1.0.0"]["dependencies"]["child"].clone()
+                })
+            };
+            for publications in [None, Some(&registry)] {
+                assert_eq!(
+                    project(pin, publications)
+                        .unwrap_or_else(|error| panic!("{runner:?} {selector}: {error}")),
+                    pin,
+                    "{runner:?} {selector}",
+                );
+            }
+            let opposite = if pin == "1.2.0" { "1.5.0" } else { "1.2.0" };
+            if let Ok(corrected) = project(opposite, Some(&registry)) {
+                assert_eq!(
+                    corrected, pin,
+                    "{runner:?} {selector} kept the wrong installed witness"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unchanged_installed_pins_under_competing_overrides_require_the_authored_declaration() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let base = lock(
+        json!({".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}}}),
+        json!({"parent@1.0.0":{"dependencies":{"child":"1.2.0"}},"child@1.2.0":{}}),
+    );
+    let mut before_doc = base.project().unwrap().clone();
+    before_doc["packages"]["parent@1.0.0"]["resolution"]["integrity"] = integrity.into();
+    let base = parse(before_doc);
+    let overrides = json!({"parent>child":"1.2.0","parent>child@^2":"1.5.0"});
+    let before = WorkspaceConfig::default();
+    let after = WorkspaceConfig::from_pnpm(&json!({"overrides":overrides})).unwrap();
+    let mut installed = base.project().unwrap().clone();
+    installed["overrides"] = overrides;
+    let installed = parse(installed);
+    let request = RegistryRequest::Manifest {
+        name: "parent".into(),
+        version: "1.0.0".into(),
+    };
+    let run = |registry: Option<&RegistryMetadata>| {
+        converge(
+            &base,
+            &installed,
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                registry,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(run(None),
+        Err(LockfileError::ResolutionRequired {request: Some(actual), ..})
+        if *actual == request));
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&request, json!({
+        "name":"parent","version":"1.0.0","dependencies":{"child":"^1"},
+        "dist":{"integrity":integrity,"tarball":"https://example.org/parent/-/parent-1.0.0.tgz"}
+    }), "https://example.org/", false).unwrap();
+    let result = run(Some(&registry)).unwrap();
+    assert_eq!(result.project(), installed.project());
+    result.validate(Default::default()).unwrap();
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Keep every compatible importer pin and update only stale declarations.
 use super::Evidence;
 use crate::{
-    LockfileError, Value, model::catalog, model::error::missing, model::graph, model::manifest,
-    model::pin, model::schema, resolve,
+    LockfileError, Value, WorkspaceConfig, model::catalog, model::error::missing, model::graph,
+    model::manifest, model::pin, model::schema, resolve,
 };
 use serde_json::{Map, json};
 use std::{
@@ -14,12 +14,13 @@ pub(super) type TarballPins = BTreeMap<(String, String), Vec<(String, &'static s
 
 pub(super) fn repair<'a>(
     doc: &'a Value,
-    metadata: &Value,
+    resolved_metadata: &resolve::metadata::ResolvedMetadata<'_>,
     evidence: &Evidence<'_>,
     effective_manifests: bool,
     tarball_pins: &mut TarballPins,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
+    let metadata = &resolved_metadata.document;
     let mut result = Cow::Borrowed(doc);
     let mut donor = None;
     let mut used_catalogs = BTreeSet::new();
@@ -105,43 +106,57 @@ pub(super) fn repair<'a>(
                 None
             };
             let tarball = catalog.is_some() && catalog::is_tarball_url(range);
-            let retained = prior.and_then(|dep| dep["version"].as_str()).filter(|v| {
+            // Carry the validated catalog header version with the retained
+            // reference. Link and tarball headers have separate semantics.
+            let retained = prior.and_then(|dep| dep["version"].as_str()).and_then(|v| {
                 if let Some((link, _)) = &workspace_link {
-                    return crate::model::workspace_links::same_link_pin(link, v);
+                    return crate::model::workspace_links::same_link_pin(link, v).then_some((v, v));
                 }
                 if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
-                    return false;
+                    return None;
                 }
                 if let Some(catalog) = catalog.filter(|_| tarball) {
                     return metadata["catalogs"][catalog][name]["version"]
                         .as_str()
-                        .is_some_and(|version| {
+                        .filter(|version| {
                             catalog::tarball_record_matches(doc, name, range, v, version)
                                 != Some(false)
-                        });
+                        })
+                        .map(|version| (v, version));
                 }
-                pin::retains_declared_release(
-                    name,
-                    &spec,
-                    range,
-                    v,
-                    prior.and_then(|d| d["specifier"].as_str()),
-                    context.configuration,
-                )
+                let recorded = prior.and_then(|d| d["specifier"].as_str());
+                if let Some(catalog) = catalog {
+                    resolved_metadata
+                        .catalog(catalog, name)
+                        .expect("configured catalog")
+                        .retained_version(name, &spec, v, recorded, context.configuration)
+                        .map(|version| (v, version))
+                } else {
+                    pin::retains_declared_release(
+                        name,
+                        &spec,
+                        range,
+                        v,
+                        recorded,
+                        context.configuration,
+                    )
+                    .then_some((v, v))
+                }
             });
             if let Some(catalog) = catalog {
                 used_catalogs.insert((catalog.to_owned(), name.to_owned()));
                 update_catalog(
                     &mut result,
-                    metadata,
+                    resolved_metadata,
                     context,
                     catalog,
                     name,
                     range,
-                    retained,
+                    retained.map(|(_, version)| version),
                     workspace_link.as_ref(),
                 )?;
             }
+            let retained = retained.map(|(reference, _)| reference);
             let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
                 let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
                 doc["packages"].get(pin::package_key(&key)).is_some()
@@ -238,7 +253,7 @@ pub(super) fn check_tarballs(
     for ((catalog, name), consumers) in pins {
         let url = &context.configuration.catalogs[&catalog][&name];
         let matches = |entry: &Value| {
-            catalog::entry_version(url, entry).is_some_and(|version| {
+            catalog::entry_version(url, entry, Some(context.configuration)).is_some_and(|version| {
                 consumers.iter().all(|(id, group)| {
                     result["importers"][id][*group][&name]["version"]
                         .as_str()
@@ -272,7 +287,7 @@ pub(super) fn check_tarballs(
 #[allow(clippy::too_many_arguments)]
 fn update_catalog(
     result: &mut Cow<'_, Value>,
-    metadata: &Value,
+    resolved_metadata: &resolve::metadata::ResolvedMetadata<'_>,
     context: &super::ParentSlots<'_>,
     catalog: &str,
     name: &str,
@@ -283,12 +298,16 @@ fn update_catalog(
     // pnpm accepts a satisfied importer even when the lock contains
     // no snapshot for this catalog entry.
     let config = context.configuration;
+    let metadata = &resolved_metadata.document;
+    let interpreted = resolved_metadata
+        .catalog(catalog, name)
+        .expect("configured catalog");
     let current = result["catalogs"][catalog].get(name);
     let entry_fits = |entry: &Value| {
         if workspace_link.is_some() {
-            catalog::link_entry_fits(range, entry)
+            interpreted.link_entry_fits(entry)
         } else {
-            catalog_fits(range, entry)
+            interpreted.entry_version(entry).is_some()
         }
     };
     let tarball = catalog::is_tarball_url(range);
@@ -309,26 +328,19 @@ fn update_catalog(
         let proposed = metadata["catalogs"][catalog].get(name);
         let entry = if let Some(entry) = proposed.filter(|e| entry_fits(e)) {
             entry.clone()
-        } else if let Some(pin) = retained.filter(|_| !tarball) {
+        } else if let Some(version) = retained.filter(|_| !tarball) {
             let version = if let Some((_, pkg)) = workspace_link {
                 pkg.and_then(|p| p["version"].as_str())
-                    .filter(|v| catalog::version_fits(range, v, Some(range)))
+                    .filter(|v| interpreted.version_fits(v, true))
                     .unwrap_or(range)
-                    .to_owned()
             } else {
-                let base = pin::package_key(pin);
-                let effective = pin::pinned_specifier(range, pin, Some(config));
-                let target = pin::alias(effective).map_or(name, |(target, _)| target);
-                pin::version_from_pin(name, target, base)
-                    .unwrap_or(base)
-                    .to_owned()
+                version
             };
             json!({"specifier":range,"version":version})
         } else {
-            return Err(resolve::published::need_version(
+            return Err(resolve::published::need_publication(
                 &["catalogs", catalog, name],
-                name,
-                range,
+                interpreted.registry_request(name),
                 config,
                 context.registry,
                 "missing catalog resolution".into(),
@@ -362,8 +374,8 @@ fn prune_catalogs(
                     .and_then(|m| m.get(name))
                     .is_none_or(|r| {
                         let (target, _) = context.configuration.registry_request(name, r);
-                        !(catalog_fits(r, entry)
-                            || catalog::link_entry_fits(r, entry)
+                        !(catalog_fits(r, entry, context.configuration)
+                            || catalog::link_entry_fits(r, entry, Some(context.configuration))
                                 && context
                                     .manifests
                                     .values()
@@ -383,6 +395,6 @@ fn prune_catalogs(
     Ok(())
 }
 
-fn catalog_fits(spec: &str, entry: &Value) -> bool {
-    catalog::entry_version(spec, entry).is_some()
+fn catalog_fits(spec: &str, entry: &Value, config: &WorkspaceConfig) -> bool {
+    catalog::entry_version(spec, entry, Some(config)).is_some()
 }

@@ -17,11 +17,7 @@ impl WorkspaceConfig {
             return Ok(true);
         }
         // pnpm 9–11 also write sorted headers for mixed positive and negative rules.
-        if self
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| (9..=11).contains(&v.major()))
-        {
+        if self.runner_semantics().writes_sorted_optional_header() {
             configured.sort_unstable();
             return Ok(recorded == configured);
         }

@@ -1,25 +1,260 @@
 //! Match catalog declarations and resolved pins against dependency references.
 use crate::{Value, WorkspaceConfig, model::pin};
 
-pub(crate) fn version_fits(specifier: &str, version: &str, recorded: Option<&str>) -> bool {
-    let range = pin::alias(specifier).map_or(specifier, |(_, range)| range);
-    match range.parse::<node_semver::Range>() {
-        Ok(wanted) => version
-            .parse::<node_semver::Version>()
-            .is_ok_and(|pin| range == "*" || pin.satisfies(&wanted)),
-        Err(_) => recorded == Some(specifier),
+/// A catalog declaration paired with the effective registry interpretation.
+/// Construct once from the runner or observed importer evidence; downstream
+/// code must not re-normalize an already interpreted npm: selector.
+#[derive(Clone, Copy)]
+pub(crate) struct CatalogSpecifier<'a, 'c> {
+    declared: &'a str,
+    effective: &'a str,
+    runner: crate::RunnerSemantics<'c>,
+}
+
+/// Identity of an ambiguous npm: declaration, independent of its release pin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogIdentity {
+    Declared,
+    OwnNameRange,
+}
+
+impl<'a, 'c> CatalogSpecifier<'a, 'c> {
+    fn configured(declared: &'a str, config: Option<&'c WorkspaceConfig>) -> Self {
+        let effective = config.map_or(declared, |config| config.registry_specifier(declared));
+        Self::interpreted(declared, effective, config)
+    }
+
+    fn with_pin(declared: &'a str, reference: &str, config: Option<&'c WorkspaceConfig>) -> Self {
+        Self::interpreted(
+            declared,
+            pin::pinned_specifier(declared, reference, config),
+            config,
+        )
+    }
+
+    fn interpreted(
+        declared: &'a str,
+        effective: &'a str,
+        config: Option<&'c WorkspaceConfig>,
+    ) -> Self {
+        Self {
+            declared,
+            effective,
+            runner: config.map_or_else(
+                || crate::RunnerSemantics::for_version(None),
+                WorkspaceConfig::runner_semantics,
+            ),
+        }
+    }
+
+    /// A shared catalog must have one interpretation. When no registry
+    /// importer has recorded evidence, use the configured default.
+    pub(crate) fn from_pins<'b>(
+        declared: &'a str,
+        pins: impl Iterator<Item = &'b str>,
+        config: &'c WorkspaceConfig,
+    ) -> Option<Self> {
+        Self::from_identities(
+            declared,
+            pins.filter(|pin| !pin.starts_with("link:"))
+                .map(|reference| Self::with_pin(declared, reference, Some(config)).identity()),
+            config,
+        )
+    }
+
+    pub(crate) fn from_identities(
+        declared: &'a str,
+        mut identities: impl Iterator<Item = CatalogIdentity>,
+        config: &'c WorkspaceConfig,
+    ) -> Option<Self> {
+        let configured = Self::configured(declared, Some(config));
+        if config.pnpm_version.is_some() || configured.effective == declared {
+            return Some(configured);
+        }
+        let identity = identities.next().unwrap_or(configured.identity());
+        identities
+            .all(|other| other == identity)
+            .then(|| match identity {
+                CatalogIdentity::Declared => Self::interpreted(declared, declared, Some(config)),
+                CatalogIdentity::OwnNameRange => configured,
+            })
+    }
+
+    fn identity(self) -> CatalogIdentity {
+        if self.effective == self.declared {
+            CatalogIdentity::Declared
+        } else {
+            CatalogIdentity::OwnNameRange
+        }
+    }
+
+    /// A malformed importer record is not a registry identity witness. A
+    /// stale but well-formed release still attests its package identity.
+    pub(crate) fn evidence_identity(
+        name: &str,
+        declared: &str,
+        record: &Value,
+        config: &WorkspaceConfig,
+    ) -> Option<CatalogIdentity> {
+        let reference = pin::ImporterReference::from_record(record)?
+            .snapshot()?
+            .as_str();
+        let interpreted = CatalogSpecifier::with_pin(declared, reference, Some(config));
+        let (target, _) = interpreted.target_range(name);
+        let version = pin::version_from_pin(name, target, pin::package_key(reference))?;
+        config
+            .valid_version(version)
+            .then(|| interpreted.identity())
+    }
+
+    pub(crate) fn declared(self) -> &'a str {
+        self.declared
+    }
+
+    /// Test a release against this already interpreted declaration, without
+    /// inferring a new registry identity from the candidate pin.
+    pub(crate) fn range_accepts(self, name: &str, reference: &str) -> bool {
+        let (target, range) = pin::alias(self.effective).unwrap_or((name, self.effective));
+        let Some(version) = pin::version_from_pin(name, target, pin::package_key(reference)) else {
+            return false;
+        };
+        crate::DependencyRange::parse(range, self.runner)
+            .zip(crate::DependencyVersion::parse(version, self.runner))
+            .is_some_and(|(range, version)| range.matches(&version))
+    }
+
+    /// Return the header version together with retention evidence, so
+    /// callers never need to reinterpret the alias-qualified reference.
+    pub(crate) fn retained_version<'pin>(
+        self,
+        name: &str,
+        specifier: &str,
+        reference: &'pin str,
+        recorded: Option<&str>,
+        config: &WorkspaceConfig,
+    ) -> Option<&'pin str> {
+        let (target, _) = pin::alias(self.effective).unwrap_or((name, self.effective));
+        let version = pin::version_from_pin(name, target, pin::package_key(reference))?;
+        pin::retains_interpreted_release(
+            name,
+            specifier,
+            self.effective,
+            reference,
+            recorded,
+            config,
+        )
+        .then_some(version)
+    }
+
+    pub(crate) fn consumer_fits(
+        self,
+        document: &Value,
+        name: &str,
+        reference: &str,
+        entry: Option<&Value>,
+    ) -> bool {
+        if let Some(entry) = entry {
+            let Some(version) = self.entry_version(entry) else {
+                return false;
+            };
+            if pin_matches(document, name, Some(self.effective), version, reference) {
+                return true;
+            }
+        }
+        self.range_accepts(name, reference)
+    }
+
+    pub(crate) fn target_range(self, name: &'a str) -> (&'a str, &'a str) {
+        pin::alias(self.effective).unwrap_or((name, self.effective))
+    }
+
+    pub(crate) fn registry_request(self, name: &str) -> Option<crate::RegistryRequest> {
+        crate::RegistryRequest::version(name, self.effective, self.runner)
+    }
+
+    pub(crate) fn matches_header_pin(
+        self,
+        document: &Value,
+        name: &str,
+        entry: &Value,
+        reference: &str,
+    ) -> bool {
+        entry["specifier"] == self.declared
+            && entry["version"].as_str().is_some_and(|version| {
+                pin_matches(document, name, Some(self.effective), version, reference)
+            })
+    }
+
+    pub(crate) fn tarball_url(self) -> Option<&'a str> {
+        is_tarball_url(self.effective).then_some(self.effective)
+    }
+
+    pub(crate) fn same_effective(self, other: CatalogSpecifier<'_, '_>) -> bool {
+        self.effective == other.effective
+    }
+
+    pub(crate) fn version_fits(self, version: &str, recorded_matches: bool) -> bool {
+        let range = pin::alias(self.effective).map_or(self.effective, |(_, range)| range);
+        match crate::DependencyRange::parse(range, self.runner) {
+            Some(wanted) => crate::DependencyVersion::parse(version, self.runner)
+                .is_some_and(|pin| range == "*" || wanted.matches(&pin)),
+            None => recorded_matches,
+        }
+    }
+
+    pub(crate) fn entry_version(self, entry: &Value) -> Option<&str> {
+        let version = entry["version"].as_str()?;
+        (entry["specifier"] == self.declared
+            && self.version_fits(version, self.effective == self.declared))
+        .then_some(version)
+    }
+
+    pub(crate) fn link_entry_fits(self, entry: &Value) -> bool {
+        self.entry_version(entry).is_some()
+            || (entry["specifier"] == self.declared && entry["version"] == self.declared)
     }
 }
 
-pub(crate) fn entry_version<'a>(specifier: &str, entry: &'a Value) -> Option<&'a str> {
-    let version = entry["version"].as_str()?;
-    (entry["specifier"] == specifier && version_fits(specifier, version, Some(specifier)))
-        .then_some(version)
+pub(crate) fn entry_version<'a>(
+    specifier: &str,
+    entry: &'a Value,
+    configuration: Option<&WorkspaceConfig>,
+) -> Option<&'a str> {
+    CatalogSpecifier::configured(specifier, configuration).entry_version(entry)
 }
 
-pub(crate) fn link_entry_fits(specifier: &str, entry: &Value) -> bool {
-    entry_version(specifier, entry).is_some()
-        || (entry["specifier"] == specifier && entry["version"] == specifier)
+pub(crate) type Consumers<'a> =
+    std::collections::BTreeMap<(&'a str, &'a str), Vec<(&'a String, &'static str, &'a Value)>>;
+
+pub(crate) fn consumers(document: &Value) -> Consumers<'_> {
+    let mut consumers = Consumers::new();
+    for (id, root) in super::schema::section(document, "importers")
+        .into_iter()
+        .flatten()
+    {
+        for group in super::schema::DEPENDENCY_GROUPS {
+            for (name, dep) in super::schema::section(root, group).into_iter().flatten() {
+                if let Some(catalog) = dep["specifier"]
+                    .as_str()
+                    .and_then(super::schema::catalog_name)
+                {
+                    consumers
+                        .entry((catalog, name.as_str()))
+                        .or_default()
+                        .push((id, group, dep));
+                }
+            }
+        }
+    }
+    consumers
+}
+
+pub(crate) fn link_entry_fits(
+    specifier: &str,
+    entry: &Value,
+    configuration: Option<&WorkspaceConfig>,
+) -> bool {
+    CatalogSpecifier::configured(specifier, configuration).link_entry_fits(entry)
 }
 
 /// pnpm can retain distinct catalog and importer pins within the declared range.
@@ -31,19 +266,8 @@ pub(crate) fn consumer_fits(
     entry: Option<&Value>,
     configuration: Option<&WorkspaceConfig>,
 ) -> bool {
-    let effective = pin::pinned_specifier(spec, reference, configuration);
-    if let Some(entry) = entry {
-        let Some(version) = entry_version(spec, entry) else {
-            return false;
-        };
-        if effective != spec && !version_fits(effective, version, None) {
-            return false;
-        }
-        if pin_matches(document, name, Some(effective), version, reference) {
-            return true;
-        }
-    }
-    pin::range_accepts(name, effective, reference)
+    CatalogSpecifier::with_pin(spec, reference, configuration)
+        .consumer_fits(document, name, reference, entry)
 }
 
 pub(crate) fn accepts_pin(
@@ -51,7 +275,7 @@ pub(crate) fn accepts_pin(
     specifier: &str,
     reference: &str,
     metadata: &Value,
-    configuration: Option<&WorkspaceConfig>,
+    configuration: &WorkspaceConfig,
 ) -> bool {
     accepts_pin_from(
         name,
@@ -70,7 +294,7 @@ pub(crate) fn accepts_pin_from(
     reference: &str,
     metadata: &Value,
     source: &Value,
-    configuration: Option<&WorkspaceConfig>,
+    configuration: &WorkspaceConfig,
 ) -> bool {
     if let Some(catalog) = super::schema::catalog_name(specifier) {
         let Some(entry) = metadata
@@ -85,14 +309,12 @@ pub(crate) fn accepts_pin_from(
         };
         let spec = entry["specifier"]
             .as_str()
-            .map(|s| pin::pinned_specifier(s, reference, configuration));
+            .map(|s| pin::pinned_specifier(s, reference, Some(configuration)));
         return pin_matches(source, name, spec, version, reference);
     }
-    pin::range_accepts(
-        name,
-        pin::pinned_specifier(specifier, reference, configuration),
-        reference,
-    )
+    let specifier = pin::pinned_specifier(specifier, reference, Some(configuration));
+    pin::range_accepts(name, specifier, reference, configuration)
+        || pin::exact_legacy_release_matches(name, specifier, reference, configuration)
 }
 
 pub(crate) fn is_tarball_url(spec: &str) -> bool {
@@ -229,4 +451,88 @@ pub(crate) fn tarball_record_matches(
         .get(pin::package_key(&snapshot_key))
         .or_else(|| packages.get(&snapshot_key))
         .map(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_catalog_interpretation_requires_consistent_evidence() {
+        let unknown = WorkspaceConfig::default();
+        // Workspace links never identify the underlying registry package,
+        // even when their authored declaration is an ambiguous npm shorthand.
+        assert!(
+            CatalogSpecifier::evidence_identity(
+                "tool",
+                "npm:1",
+                &json!({"specifier":"catalog:", "version":"link:../tool"}),
+                &unknown,
+            )
+            .is_none()
+        );
+        for (pins, expected) in [
+            (vec![], Some(("tool", "1"))),
+            (vec!["link:../tool"], Some(("tool", "1"))),
+            (vec!["1@2.0.0", "1@2.1.0"], Some(("1", "*"))),
+            (vec!["1.2.0", "1.3.0"], Some(("tool", "1"))),
+            (vec!["1@2.0.0", "1.2.0"], None),
+        ] {
+            let actual = CatalogSpecifier::from_pins("npm:1", pins.into_iter(), &unknown)
+                .map(|spec| spec.target_range("tool"));
+            assert_eq!(actual, expected);
+        }
+        for (runner, expected) in [("10.34.9", ("1", "*")), ("12.21.0", ("tool", "1"))] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            let actual =
+                CatalogSpecifier::from_pins("npm:1", ["1@2.0.0", "1.2.0"].into_iter(), &config)
+                    .unwrap();
+            assert_eq!(actual.target_range("tool"), expected);
+        }
+    }
+
+    #[test]
+    fn recorded_catalog_entries_use_runner_membership() {
+        // Native pnpm 10.34.9 and 11.28.12 preserve this catalog range
+        // and local release pin; the native 12 resolver rejects the range.
+        let spec = "> =1.0.0";
+        let entry = json!({"specifier":spec,"version":"1.2.0"});
+        let invalid = json!({"specifier":spec,"version":"0.9.0"});
+        for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            let legacy = !runner.starts_with("12.");
+            assert_eq!(
+                entry_version(spec, &entry, Some(&config)),
+                legacy.then_some("1.2.0")
+            );
+            assert!(entry_version(spec, &invalid, Some(&config)).is_none());
+            assert_eq!(link_entry_fits(spec, &entry, Some(&config)), legacy);
+            assert_eq!(
+                consumer_fits(
+                    &json!({}),
+                    "leaf",
+                    spec,
+                    "1.2.0",
+                    Some(&entry),
+                    Some(&config)
+                ),
+                legacy
+            );
+            assert!(!consumer_fits(
+                &json!({}),
+                "leaf",
+                spec,
+                "0.9.0",
+                Some(&invalid),
+                Some(&config)
+            ));
+            assert!(
+                CatalogSpecifier::configured("stable", Some(&config)).version_fits("1.2.0", true)
+            );
+        }
+        assert!(entry_version(spec, &entry, None).is_none());
+    }
 }

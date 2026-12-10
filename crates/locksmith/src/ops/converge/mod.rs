@@ -1,6 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 
-use crate::{Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema};
+use crate::{
+    DocumentKind, Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema,
+};
 
 mod installed;
 mod manifest_changes;
@@ -147,10 +152,9 @@ pub fn converge(
                 ..Default::default()
             };
             let config = options.configuration.unwrap_or(&inferred);
-            let issues = graph::validate_with_config(&environment, kind, Some(config));
-            if !issues.is_empty() {
-                return Err(LockfileError::InvalidGraph(issues));
-            }
+            graph::RawGraph::new(&environment, kind)
+                .check(Some(config))
+                .map_err(LockfileError::InvalidGraph)?;
             Some(environment)
         } else {
             None
@@ -161,14 +165,7 @@ pub fn converge(
         baseline
     };
     let mut result = select(baseline, candidate, inputs, options)?;
-    finish_converged_project(
-        &mut result,
-        baseline,
-        candidate,
-        options.configuration,
-        root,
-        options.no_orphans,
-    )?;
+    finish_converged_project(&mut result, baseline, candidate, options, root)?;
     Ok(result)
 }
 
@@ -176,15 +173,70 @@ fn finish_converged_project(
     result: &mut Lockfile,
     baseline: &Lockfile,
     candidate: &Lockfile,
-    configuration: Option<&crate::WorkspaceConfig>,
+    options: ConvergeOptions<'_>,
     root: Option<&Value>,
-    no_orphans: bool,
 ) -> Result<(), LockfileError> {
+    let configuration = options.configuration;
+    let no_orphans = options.no_orphans;
+    let base = baseline.project().expect("baseline project");
+    let installed = candidate.project().expect("candidate project");
+    let project = result.project().expect("converged project");
+    // An unchanged baseline already has the preferred edge for every consumer.
+    // Read each input under its own root peer resolution policy.
+    let reconciled = if std::ptr::eq(project, base) {
+        None
+    } else {
+        let default = crate::WorkspaceConfig::default();
+        let final_config = configuration.unwrap_or(&default);
+        let base_config = options.baseline_configuration.unwrap_or(final_config);
+        let inherit = [base_config, final_config, final_config]
+            .map(|config| config.resolution.workspace_root_peers);
+        // Only baseline closure adoption needs these indexes. Reuse them for
+        // every parent considered, including their parsed rule caches.
+        let compatible_rules = OnceCell::new();
+        crate::resolve::reconcile_workspace_peers(
+            project,
+            [base, installed],
+            inherit,
+            |side, key, _| {
+                if side == 1 {
+                    return true;
+                }
+                let Some([previous, current]) = compatible_rules.get_or_init(|| {
+                    (base_config == final_config
+                        && base.get("patchedDependencies") == installed.get("patchedDependencies"))
+                    .then(|| {
+                        [
+                            manifest::Overrides::new(base, base_config),
+                            manifest::Overrides::new(installed, final_config),
+                        ]
+                    })
+                }) else {
+                    return false;
+                };
+                crate::model::pin::package_key(key)
+                    .rsplit_once('@')
+                    .is_some_and(|(parent, version)| {
+                        previous.same_parent_rules(current, parent, version)
+                    })
+            },
+        )?
+    };
+    if let Some(reconciled) = reconciled {
+        let project = result
+            .document_mut(crate::DocumentKind::Project)
+            .expect("converged project");
+        *project = reconciled;
+        graph::prune_scoped(project, crate::DocumentKind::Project, base, configuration)?;
+    }
     if let Some(config) = configuration {
         let project = result.project().expect("converged project");
         config.check_recorded_settings(project)?;
-        let mut plan =
-            crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
+        let mut plan = crate::resolve::extensions::plan(
+            graph::RawGraph::new(project, DocumentKind::Project),
+            config,
+            candidate.project(),
+        )?;
         if !plan.is_empty() {
             let project = result
                 .document_mut(crate::DocumentKind::Project)
@@ -200,8 +252,11 @@ fn finish_converged_project(
                         "package extension application did not reach a stable graph",
                     ));
                 }
-                plan =
-                    crate::resolve::extensions::plan(project, config, candidate.project(), None)?;
+                plan = crate::resolve::extensions::plan(
+                    graph::RawGraph::new(project, DocumentKind::Project),
+                    config,
+                    candidate.project(),
+                )?;
             }
             if no_orphans {
                 graph::prune_orphans(project, crate::DocumentKind::Project, Some(config))?;
@@ -218,8 +273,6 @@ fn finish_converged_project(
     if no_orphans {
         prune_lockfile_orphans(result, configuration)?;
     }
-    let base = baseline.project().expect("baseline project");
-    let installed = candidate.project().expect("candidate project");
     let project = result.project().expect("converged project");
     // A reinstall can record timestamps even when every importer stays at its baseline pin.
     let donor =
@@ -249,7 +302,7 @@ fn prune_lockfile_orphans(
     ] {
         let needs_prune = result
             .document(kind)
-            .is_some_and(|doc| !graph::orphan_issues(doc, kind).is_empty());
+            .is_some_and(|doc| !graph::RawGraph::new(doc, kind).orphan_issues().is_empty());
         if needs_prune {
             let doc = result.document_mut(kind).expect("checked document");
             graph::prune_orphans(doc, kind, configuration)?;
@@ -318,11 +371,12 @@ fn select(
     let before = options.baseline_configuration.or_else(|| {
         options.configuration.filter(|config| {
             !config.catalogs.is_empty()
-                && baseline.project().and_then(|v| v.get("catalogs"))
+                && (baseline.project().and_then(|v| v.get("catalogs"))
                     != candidate.project().and_then(|v| v.get("catalogs"))
+                    || projection::ambiguous_catalog_identity(config))
         })
     });
-    let configured = if let Some(before) = before {
+    let (configured, checked_baseline) = if let Some(before) = before {
         let after = options.configuration.ok_or_else(|| {
             crate::model::error::missing(
                 &["configuration"],
@@ -330,30 +384,30 @@ fn select(
             )
         })?;
         let inferred = options.baseline_configuration.is_none();
-        baseline.validate_with_config(Some(before))?;
+        let checked = baseline.checked_project_with_config(Some(before))?;
         match projection::apply(
-            baseline,
+            &checked,
             candidate,
-            [before, after],
+            after,
             inputs,
             options.registry,
             inferred,
         ) {
-            Ok(plan) => plan,
+            Ok(plan) => (plan, Some(checked)),
             Err(projection::ProjectionError::Input(error)) => return Err(error),
             Err(projection::ProjectionError::MixedPeers) => {
                 return installed::converge(
-                    baseline,
+                    &checked,
                     candidate,
                     inputs,
-                    before,
                     after,
                     options.no_orphans,
+                    options.registry,
                 );
             }
         }
     } else {
-        None
+        (None, None)
     };
     let (projected, configured) = match configured {
         Some((lock, rules)) => (lock, Some(rules)),
@@ -366,6 +420,7 @@ fn select(
         inputs,
         options,
         configured.as_ref(),
+        checked_baseline.as_ref(),
     ) {
         Err(LockfileError::Conflicts(conflicts))
             if configured.is_some()
@@ -375,12 +430,14 @@ fn select(
                 }) =>
         {
             return installed::converge(
-                baseline,
+                checked_baseline
+                    .as_ref()
+                    .expect("verified baseline configuration"),
                 candidate,
                 inputs,
-                before.expect("verified baseline configuration"),
                 options.configuration.unwrap(),
                 options.no_orphans,
+                options.registry,
             );
         }
         result => result?,
@@ -442,9 +499,8 @@ fn check_baseline_manifest(
         if field == "pnpm"
             && overrides
                 .configuration()
-                .pnpm_version
-                .as_ref()
-                .is_some_and(|v| v.major() >= 11)
+                .runner_semantics()
+                .bootstrap_environment()
         {
             continue;
         }
@@ -549,4 +605,207 @@ fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String
         .filter(|(_, visited)| *visited)
         .map(|((key, _), _)| key.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod finishing_contracts {
+    use super::*;
+    use serde_json::json;
+
+    fn peer_layout(importer_host: &str, provider_host: &str, overrides: Value) -> Lockfile {
+        let partner = format!("1.0.0(host@{provider_host})");
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":overrides,
+            "importers":{".":{"dependencies":{
+                "plugin":{"specifier":"1.0.0","version":"1.0.0(partner@1.0.0)"},
+                "host":{"specifier":"*","version":importer_host}
+            }}},
+            "packages":{
+                "plugin@1.0.0":{"resolution":{"integrity":"plugin"},"peerDependencies":{"partner":"*"}},
+                "partner@1.0.0":{"resolution":{"integrity":"partner"},"peerDependencies":{"host":"*"}},
+                (format!("leaf@{provider_host}")):{"resolution":{"integrity":"leaf"}}
+            },
+            "snapshots":{
+                "plugin@1.0.0(partner@1.0.0)":{"dependencies":{"partner":partner}},
+                (format!("leaf@{provider_host}")):{},
+                (format!("partner@{partner}")):{"dependencies":{"host":provider_host,"leaf":provider_host}}
+            }
+        });
+        for version in [importer_host, provider_host] {
+            doc["packages"][format!("host@{version}")] =
+                json!({"resolution":{"integrity":version}});
+            doc["snapshots"][format!("host@{version}")] = json!({});
+        }
+        let lock = Lockfile::parse(&doc.to_string()).unwrap();
+        lock.validate(Default::default()).unwrap();
+        lock
+    }
+
+    #[test]
+    fn finishing_interprets_each_peer_witness_under_its_own_root_policy() {
+        let workspace = |lock: Lockfile| {
+            let mut doc = lock.project().unwrap().clone();
+            let plugin = doc["importers"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("plugin")
+                .unwrap();
+            doc["importers"]["app"] = json!({"dependencies":{"plugin":plugin}});
+            let lock = Lockfile::parse(&doc.to_string()).unwrap();
+            lock.validate(Default::default()).unwrap();
+            lock
+        };
+        let before = workspace(peer_layout("1.0.0", "2.0.0", json!({})));
+        let candidate = workspace(peer_layout("1.0.0", "1.0.0", json!({})));
+        let old =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":false}))
+                .unwrap();
+        let final_config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":true}))
+                .unwrap();
+        // The baseline app never inherited the root pin. Only the installed
+        // witness observes the same scope as this final staged graph.
+        let mut staged = candidate.clone();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &candidate,
+            ConvergeOptions {
+                baseline_configuration: Some(&old),
+                configuration: Some(&final_config),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(staged.project(), candidate.project());
+    }
+
+    #[test]
+    fn finishing_materializes_only_compatible_witness_closures() {
+        let before = peer_layout("1.0.0", "1.0.0", json!({}));
+        let candidate = peer_layout("1.0.0", "2.0.0", json!({"unrelated>unused":"1.0.0"}));
+        let config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"overrides":{"unrelated>unused":"1.0.0"}}))
+                .unwrap();
+        let mut staged = candidate.clone();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &candidate,
+            ConvergeOptions {
+                configuration: Some(&config),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let project = staged.project().unwrap();
+        assert_eq!(
+            project["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            "1.0.0(host@1.0.0)"
+        );
+        assert!(project["snapshots"].get("leaf@1.0.0").is_some());
+        assert!(project["snapshots"].get("leaf@2.0.0").is_none());
+        staged.validate(Default::default()).unwrap();
+
+        // A changed rule on the baseline provider disqualifies that closure,
+        // even when the declaration is absent from the snapshot. The installed
+        // provider remains a compatible witness for the same final scope.
+        // Check both the provider itself and another parent deeper in its
+        // closure: reusing the indexes must not reuse one parent's verdict.
+        for parent in ["partner", "leaf"] {
+            let incompatible = peer_layout(
+                "1.0.0",
+                "2.0.0",
+                json!({(format!("{parent}>unused")):"1.0.0"}),
+            );
+            let mut staged = incompatible.clone();
+            finish_converged_project(
+                &mut staged,
+                &before,
+                &incompatible,
+                ConvergeOptions::default(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(staged.project(), incompatible.project());
+        }
+
+        let installed = peer_layout("1.0.0", "2.0.0", json!({}));
+        let before_config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":false}))
+                .unwrap();
+        let final_config =
+            crate::WorkspaceConfig::from_pnpm(&json!({"resolvePeersFromWorkspaceRoot":true}))
+                .unwrap();
+        let mut staged = installed.clone();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &installed,
+            ConvergeOptions {
+                baseline_configuration: Some(&before_config),
+                configuration: Some(&final_config),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(staged.project(), installed.project());
+
+        // If the installed source observes a different workspace scope, its
+        // already-present provider is not an admissible fallback. The final
+        // configuration rules still disqualify the only matching old closure.
+        let incompatible = peer_layout("2.0.0", "2.0.0", json!({"partner>unused":"1.0.0"}));
+        let mut assembled = incompatible.project().unwrap().clone();
+        assembled["importers"] = before.project().unwrap()["importers"].clone();
+        assembled["packages"]["host@1.0.0"] =
+            before.project().unwrap()["packages"]["host@1.0.0"].clone();
+        assembled["snapshots"]["host@1.0.0"] = json!({});
+        let mut staged = Lockfile::parse(&assembled.to_string()).unwrap();
+        staged.validate(Default::default()).unwrap();
+        let error = finish_converged_project(
+            &mut staged,
+            &before,
+            &incompatible,
+            ConvergeOptions::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LockfileError::ResolutionRequired { path, .. }
+                if path == ["snapshots", "plugin@1.0.0(partner@1.0.0)", "dependencies", "partner"]
+        ));
+        assert_eq!(staged.project().unwrap(), &assembled);
+
+        // Independent root pin changes may leave the prior provider in the
+        // staged graph. The installed source can supply its missing closure.
+        let candidate = peer_layout("2.0.0", "2.0.0", json!({}));
+        let mut assembled = before.project().unwrap().clone();
+        assembled["importers"] = candidate.project().unwrap()["importers"].clone();
+        assembled["packages"]["host@2.0.0"] =
+            candidate.project().unwrap()["packages"]["host@2.0.0"].clone();
+        assembled["snapshots"]["host@2.0.0"] = json!({});
+        let mut staged = Lockfile::parse(&assembled.to_string()).unwrap();
+        staged.validate(Default::default()).unwrap();
+        finish_converged_project(
+            &mut staged,
+            &before,
+            &candidate,
+            ConvergeOptions::default(),
+            None,
+        )
+        .unwrap();
+        let project = staged.project().unwrap();
+        assert_eq!(
+            project["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            "1.0.0(host@2.0.0)"
+        );
+        assert!(project["snapshots"].get("leaf@2.0.0").is_some());
+        staged.validate(Default::default()).unwrap();
+    }
 }

@@ -121,6 +121,157 @@ fn repair_keeps_a_qualified_numeric_alias_without_a_recorded_runner() {
 }
 
 #[test]
+fn repair_and_validation_use_importer_evidence_for_numeric_catalog_aliases() {
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
+    let raw = json!({"catalog":{"tool":"npm:1"}});
+    for (runner, pin, package, header, repaired_header) in [
+        // Without a runner, the qualified pin witnesses the alias target.
+        (None, "1@2.0.0", "1@2.0.0", "2.0.0", Some("2.0.0")),
+        (None, "1@2.1.0", "1@2.1.0", "2.0.0", Some("2.0.0")),
+        // A bare pin witnesses shorthand; its header is still constrained to major 1.
+        (None, "1.2.0", "tool@1.2.0", "1.2.0", Some("1.2.0")),
+        (None, "1.2.0", "tool@1.2.0", "2.0.0", Some("1.2.0")),
+        (None, "2.0.0", "tool@2.0.0", "2.0.0", None),
+        (None, "other@2.0.0", "other@2.0.0", "2.0.0", None),
+        // Known runner semantics take precedence over pin-shape inference.
+        (
+            Some("10.34.9"),
+            "1@2.0.0",
+            "1@2.0.0",
+            "2.0.0",
+            Some("2.0.0"),
+        ),
+        (Some("10.34.9"), "1.2.0", "tool@1.2.0", "1.2.0", None),
+        (
+            Some("11.1.0"),
+            "1.2.0",
+            "tool@1.2.0",
+            "1.2.0",
+            Some("1.2.0"),
+        ),
+        (Some("11.1.0"), "1@2.0.0", "1@2.0.0", "2.0.0", None),
+        (
+            Some("12.21.0"),
+            "tool@1.2.0",
+            "tool@1.2.0",
+            "1.2.0",
+            Some("1.2.0"),
+        ),
+    ] {
+        let config = match runner {
+            Some(runner) => {
+                WorkspaceConfig::from_pnpm_version(&raw, &runner.parse().unwrap()).unwrap()
+            }
+            None => WorkspaceConfig::from_pnpm(&raw).unwrap(),
+        };
+        let doc = json!({"lockfileVersion":"9.0",
+            "catalogs":{"default":{"tool":{"specifier":"npm:1","version":header}}},
+            "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":pin}}}},
+            "packages":{package:{"resolution":{}}},"snapshots":{package:{}}
+        });
+        let text = format!("{doc}\n");
+        let validate = |lock: &Lockfile| {
+            lock.validate_workspace(
+                &manifests,
+                &Default::default(),
+                &config,
+                &BTreeMap::new(),
+                locksmith::ValidateOptions::default(),
+                |_| Ok(None),
+            )
+        };
+        let original = Lockfile::parse(&text).unwrap();
+        let label = format!("{runner:?}, {pin}, {header}");
+        assert_eq!(
+            validate(&original).is_ok(),
+            repaired_header == Some(header),
+            "{label}"
+        );
+        if runner.is_none() {
+            assert_eq!(
+                original.validate(Default::default()).is_ok(),
+                repaired_header == Some(header),
+                "{label}"
+            );
+        }
+        let result = repair(
+            &text,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        if let Some(expected) = repaired_header {
+            let result = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            validate(&result).unwrap_or_else(|error| panic!("{label}: {error}"));
+            if runner.is_none() {
+                result.validate(Default::default()).unwrap();
+            }
+            let project = result.project().unwrap();
+            assert_eq!(
+                project["catalogs"]["default"]["tool"]["version"], expected,
+                "{label}"
+            );
+            assert_eq!(
+                project["importers"]["."]["dependencies"]["tool"]["version"], pin,
+                "{label}"
+            );
+            if header == expected {
+                assert_eq!(result.to_yaml(Default::default()).unwrap(), text, "{label}");
+            }
+        } else {
+            assert!(result.is_err(), "{label}");
+        }
+    }
+}
+
+#[test]
+fn repair_rebuilds_numeric_alias_catalog_from_the_retained_package() {
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
+    let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"tool":"npm:1"}})).unwrap();
+    let doc = json!({"lockfileVersion":"9.0",
+        "catalogs":{"default":{"tool":{"specifier":"^1","version":"1.0.0"}}},
+        "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":"1@2.0.0"}}}},
+        "packages":{"1@2.0.0":{"resolution":{}},"tool@1.0.0":{"resolution":{}}},
+        "snapshots":{"1@2.0.0":{},"tool@1.0.0":{}}
+    });
+    let result = repair(
+        &doc.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    let project = result.project().unwrap();
+    assert_eq!(
+        project["catalogs"]["default"]["tool"],
+        json!({"specifier":"npm:1","version":"2.0.0"})
+    );
+    assert_eq!(project["importers"], doc["importers"]);
+    assert_eq!(project["packages"], doc["packages"]);
+    assert_eq!(project["snapshots"], doc["snapshots"]);
+    result
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+}
+
+#[test]
 fn a_valid_catalog_range_can_have_two_different_locked_versions() {
     let source = LOCK
         .replace(
@@ -181,6 +332,34 @@ fn repair_rebuilds_a_wildcard_catalog_from_a_retained_prerelease_pin() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn repair_recovers_a_nested_members_link_to_the_workspace_root() {
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"name": "root-lib", "version": "1.0.0"})),
+        (
+            "packages/app".into(),
+            json!({"dependencies": {"root-lib": "workspace:*"}}),
+        ),
+    ]);
+    let input = json!({"lockfileVersion": "9.0", "importers": {".": {}, "packages/app": {}}});
+    let repaired = repair(
+        &input.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &WorkspaceConfig::default(),
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["importers"]["packages/app"]["dependencies"]["root-lib"],
+        json!({"specifier": "workspace:*", "version": "link:../.."})
+    );
 }
 
 #[test]
@@ -284,6 +463,28 @@ fn repair_preserves_legacy_catalog_self_link_without_registry_evidence() {
     )
     .unwrap();
     assert_eq!(result.project().unwrap(), &lock);
+
+    // A stale catalog header must be reconstructed from the known linked
+    // workspace version, without consulting the registry.
+    let mut stale = lock.clone();
+    stale["catalogs"]["default"]["app"] = json!({"specifier":"^0", "version":"0.1.0"});
+    let repaired = repair(
+        &stale.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["catalogs"]["default"]["app"],
+        json!({"specifier":"^1","version":"1.2.0"})
+    );
+    assert_eq!(repaired.project().unwrap()["importers"], lock["importers"]);
 }
 
 #[test]
@@ -511,4 +712,52 @@ fn repair_preserves_and_recovers_parenthesized_catalog_tarballs() {
             );
         }
     }
+}
+
+#[test]
+fn a_removed_local_catalog_provider_is_replaced_by_the_locked_registry_release() {
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"catalog":{"sdk":"^1"},"linkWorkspacePackages":true}))
+            .unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"sdk":"catalog:"}}))]);
+    let stale = json!({
+        "lockfileVersion":"9.0",
+        "catalogs":{"default":{"sdk":{"specifier":"^1","version":"^1"}}},
+        "importers":{
+            ".":{"dependencies":{"sdk":{"specifier":"catalog:","version":"link:sdk"}}},
+            "sdk":{}
+        }
+    });
+    let installed = json!({
+        "lockfileVersion":"9.0",
+        "catalogs":{"default":{"sdk":{"specifier":"^1","version":"1.2.0"}}},
+        "importers":{".":{"dependencies":{"sdk":{"specifier":"catalog:","version":"1.2.0"}}}},
+        "packages":{"sdk@1.2.0":{"resolution":{}}},
+        "snapshots":{"sdk@1.2.0":{}}
+    });
+    let parent = Lockfile::parse(&installed.to_string()).unwrap();
+    let patches = BTreeMap::new();
+    let repaired = repair(
+        &stale.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(repaired.project().unwrap(), &installed);
+    repaired
+        .validate_workspace(
+            &manifests,
+            &Default::default(),
+            &config,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
 }

@@ -31,6 +31,10 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
         "lockfileVersion: '9.0'\nimporters: null",
         "lockfileVersion: '9.0'\n...\nlockfileVersion: '9.0'\n",
         "lockfileVersion: '9.0'\nextra: a\u{1}b\n",
+        "lockfileVersion: '9.0'\nextra: \"a\u{1}b\"\n",
+        "lockfileVersion: '9.0'\npackages:\n  @scope/pkg@1.0.0: {}\n",
+        "lockfileVersion: '9.0'\nmetadata #comment: value\n",
+        "lockfileVersion: '9.0'\nplatforms: [linux #comment]\n",
     ] {
         assert!(Lockfile::parse(text).is_err(), "accepted {text:?}");
     }
@@ -41,6 +45,26 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
         ));
     }
     Lockfile::parse("lockfileVersion: 9.0\nimporters: {}").unwrap();
+}
+
+#[test]
+fn yaml_preserves_literal_backslashes_and_unseparated_hashes() {
+    let yaml = r#"lockfileVersion: '9.0'
+importers:
+  app:
+    publishDirectory: 'dist\new'
+metadata:
+  escaped: "dist\\new"
+  revisions: [pkg#release, pkg#main]
+"#;
+    let lock = Lockfile::parse(yaml).unwrap();
+    let project = lock.project().unwrap();
+    assert_eq!(project["importers"]["app"]["publishDirectory"], r"dist\new");
+    assert_eq!(project["metadata"]["escaped"], r"dist\new");
+    assert_eq!(
+        project["metadata"]["revisions"],
+        json!(["pkg#release", "pkg#main"])
+    );
 }
 
 #[test]

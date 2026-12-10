@@ -616,19 +616,17 @@ fn a_changed_local_provider_rebinds_its_sibling_and_keeps_the_siblings_other_dep
     );
 }
 
-#[test]
-fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independent_pins() {
-    use locksmith::{ConvergeOptions, WorkspaceConfig};
+fn shared_peer_installs() -> (
+    locksmith::Lockfile,
+    locksmith::Lockfile,
+    locksmith::Lockfile,
+    locksmith::WorkspaceConfig,
+) {
+    use locksmith::WorkspaceConfig;
     use md5::{Digest, Md5};
 
     let rules = json!({"adapter@1":{"dependencies":{"bridge":"1.0.0"}}});
-    let before = WorkspaceConfig::default();
     let after = WorkspaceConfig::from_pnpm(&json!({"packageExtensions":rules})).unwrap();
-    let options = ConvergeOptions {
-        baseline_configuration: Some(&before),
-        configuration: Some(&after),
-        ..Default::default()
-    };
     let make = |installed: bool, leaf: &str, palette: &str| {
         let mut roots = json!({});
         let mut states = json!({});
@@ -682,8 +680,21 @@ fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independe
     };
     let base = make(false, "1.0.0", "1.0.0");
     let installed = make(true, "1.1.0", "1.1.0");
+    (base, installed, make(true, "1.0.0", "1.0.0"), after)
+}
+
+#[test]
+fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independent_pins() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let (base, installed, expected, after) = shared_peer_installs();
+    let before = WorkspaceConfig::default();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        ..Default::default()
+    };
     let result = converge(&base, &installed, &[], options).unwrap();
-    assert_eq!(result.project(), make(true, "1.0.0", "1.0.0").project());
+    assert_eq!(result.project(), expected.project());
     assert_eq!(
         converge(&base, &result, &[], options)
             .unwrap()
@@ -698,7 +709,54 @@ fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independe
     assert!(converge(&base, &parse(invalid), &[], options).is_err());
 }
 
-pub(super) const FLAT_PLUGIN: &str = "plugin@1.0.0(runner@1.0.0)";
+#[test]
+fn restoring_a_deleted_dependency_keeps_the_installed_subtree() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let (baseline, candidate, _, after) = shared_peer_installs();
+    for (selector, rule, expected) in [
+        ("nested@^1>restored", "-", "1.1.0"),
+        ("nested@^2>restored", "-", "1.0.0"),
+        ("nested@^1>restored", "1.0.0", "1.0.0"),
+    ] {
+        let overrides = json!({selector:rule});
+        let before = WorkspaceConfig::from_pnpm(&json!({"overrides":overrides})).unwrap();
+        let mut base = baseline.project().unwrap().clone();
+        base["overrides"] = overrides;
+        let mut installed = candidate.project().unwrap().clone();
+        installed["snapshots"]["nested@1.1.0"]["dependencies"] = json!({"restored":"1.0.0"});
+        installed["snapshots"]["restored@1.0.0"] = json!({});
+        installed["packages"]["restored@1.0.0"] =
+            json!({"resolution":{"integrity":"sha512-restored"}});
+        let result = converge(
+            &parse(base),
+            &parse(installed),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let doc = result.project().unwrap();
+        assert_eq!(
+            doc["importers"]["a"]["dependencies"]["stable"]["version"], expected,
+            "{selector}: {rule}"
+        );
+        assert_eq!(
+            doc["snapshots"][format!("stable@{expected}")]["dependencies"]["nested"],
+            expected
+        );
+        if expected == "1.1.0" {
+            assert_eq!(
+                doc["snapshots"]["nested@1.1.0"]["dependencies"]["restored"],
+                "1.0.0"
+            );
+        }
+    }
+}
+
+const FLAT_PLUGIN: &str = "plugin@1.0.0(runner@1.0.0)";
 
 fn flat_peer_workspace(host: &str, group: &str) -> serde_json::Value {
     let runner = format!("1.0.0(host@{host})");
@@ -730,7 +788,7 @@ fn flat_peer_workspace(host: &str, group: &str) -> serde_json::Value {
     doc
 }
 
-pub(super) fn upgrade_flat_peer(
+fn upgrade_flat_peer(
     group: &str,
     changed_artifacts: &[&str],
     refresh_leaf: bool,
@@ -764,32 +822,34 @@ fn upgrade_host(
 }
 
 #[test]
-fn shared_flat_peer_uses_the_installed_provider_context() {
+fn shared_flat_peer_rebinds_only_when_the_consumer_and_provider_keep_their_artifacts() {
     for group in ["dependencies", "optionalDependencies"] {
-        let out = upgrade_flat_peer(group, &[], true).unwrap();
-        let project = out.project().unwrap();
-        assert_eq!(
-            project["snapshots"][FLAT_PLUGIN][group]["runner"],
-            "1.0.0(host@2.0.0)"
-        );
-        assert_eq!(
-            project["snapshots"][FLAT_PLUGIN]["dependencies"]["leaf"],
-            "1.0.0"
-        );
-        out.validate(Default::default()).unwrap();
-    }
-}
-
-#[test]
-fn shared_flat_peer_rejects_a_changed_artifact() {
-    for changed in ["plugin", "runner"] {
-        assert!(
-            matches!(
-                upgrade_flat_peer("dependencies", &[changed], false),
-                Err(LockfileError::Conflicts(_))
-            ),
-            "{changed}"
-        );
+        for replaced in [&[][..], &["plugin"], &["runner"], &["plugin", "runner"]] {
+            for refresh_leaf in [false, true] {
+                let result = upgrade_flat_peer(group, replaced, refresh_leaf);
+                if !replaced.is_empty() {
+                    assert!(
+                        matches!(result, Err(LockfileError::Conflicts(_))),
+                        "group={group}, replaced={replaced:?}, fresh leaf={refresh_leaf}: {result:?}"
+                    );
+                    continue;
+                }
+                let output = result.unwrap();
+                output.validate(Default::default()).unwrap();
+                let doc = output.project().unwrap();
+                // The selected peer has the fresh host while the ordinary
+                // child keeps its baseline pin. Compare complete records so
+                // a duplicate or moved dependency group cannot pass.
+                let expected = flat_peer_workspace("2.0.0", group);
+                assert_eq!(doc["importers"], expected["importers"]);
+                for (key, record) in expected["snapshots"].as_object().unwrap() {
+                    assert_eq!(&doc["snapshots"][key], record, "snapshot {key}");
+                }
+                for (key, record) in expected["packages"].as_object().unwrap() {
+                    assert_eq!(&doc["packages"][key], record, "package {key}");
+                }
+            }
+        }
     }
 }
 

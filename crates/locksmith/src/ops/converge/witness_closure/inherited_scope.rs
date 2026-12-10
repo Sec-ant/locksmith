@@ -6,7 +6,7 @@ use crate::{
     resolve::peer_names,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -51,31 +51,95 @@ pub(super) fn observable_names(
     root: &str,
     changed: &BTreeSet<String>,
 ) -> Option<HashMap<String, Rc<BTreeSet<String>>>> {
-    #[derive(Default)]
-    struct Node {
+    // Inherited requests have no provenance predicate. Carry it only in
+    // the variant that actually observes concrete provider roles.
+    type NoProvenance = fn(&str, &str, &str, &str) -> [bool; 1];
+    observable_names_for(doc, root, Observable::<NoProvenance>::Inherited(changed))
+        .map(|[index]| index)
+}
+
+/// Coincident local-provider provenance can change a projection only when a
+/// source direct peer edge differs from the witness importer's concrete pin.
+/// A witness-only name is irrelevant to provenance: the role decision iterates
+/// source peer declarations. Do not stop at ordinary providers, since paired
+/// fallback and sibling peer edges can reach a different scope.
+pub(super) fn peer_observability(
+    doc: &Value,
+    root: &str,
+    pins: &BTreeMap<String, String>,
+    supported: impl FnMut(&str, &str, &str, &str) -> [bool; 2],
+) -> Option<[HashMap<String, Rc<BTreeSet<String>>>; 2]> {
+    observable_names_for(doc, root, Observable::Provenance(pins, supported))
+}
+
+enum Observable<'a, F> {
+    Inherited(&'a BTreeSet<String>),
+    Provenance(&'a BTreeMap<String, String>, F),
+}
+
+fn observable_names_for<const N: usize, F: FnMut(&str, &str, &str, &str) -> [bool; N]>(
+    doc: &Value,
+    root: &str,
+    mut observable: Observable<'_, F>,
+) -> Option<[HashMap<String, Rc<BTreeSet<String>>>; N]> {
+    struct Node<const N: usize> {
         parents: Vec<usize>,
         local: BTreeSet<String>,
-        needed: BTreeSet<String>,
+        needed: [BTreeSet<String>; N],
+    }
+
+    impl<const N: usize> Default for Node<N> {
+        fn default() -> Self {
+            Self {
+                parents: Vec::new(),
+                local: BTreeSet::new(),
+                needed: std::array::from_fn(|_| BTreeSet::new()),
+            }
+        }
     }
 
     let snapshots = graph::section(doc, "snapshots")?;
     let mut indices = HashMap::from([(root.to_owned(), 0)]);
-    let mut nodes = vec![Node::default()];
+    let mut nodes = vec![Node::<N>::default()];
     let mut pending = vec![(root.to_owned(), 0)];
     let mut requests = Vec::new();
     while let Some((key, id)) = pending.pop() {
         let package = &doc["packages"][pin::package_key(&key)];
         let body = snapshots.get(&key)?;
-        for name in binding_names(doc, &key) {
-            if changed.contains(&name) {
-                requests.push((id, name));
+        match &mut observable {
+            Observable::Provenance(pins, supported) => {
+                for (name, _) in graph::section(package, "peerDependencies")
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(installed) = pins.get(name)
+                        && let Some((_, old)) = graph::dependency(body, name)
+                        && old != installed
+                    {
+                        for (slot, observed) in supported(&key, name, old, installed)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if observed {
+                                requests.push((id, name.clone(), slot));
+                            }
+                        }
+                    }
+                }
+            }
+            Observable::Inherited(changed) => {
+                for name in binding_names(doc, &key) {
+                    if changed.contains(&name) {
+                        requests.push((id, name, 0));
+                    }
+                }
+                nodes[id].local.extend(
+                    local_names(body, package)
+                        .filter(|name| changed.contains(*name))
+                        .map(str::to_owned),
+                );
             }
         }
-        nodes[id].local.extend(
-            local_names(body, package)
-                .filter(|name| changed.contains(*name))
-                .map(str::to_owned),
-        );
         for group in ["dependencies", "optionalDependencies"] {
             for (name, edge) in graph::section(body, group).into_iter().flatten() {
                 let reference = edge.as_str()?;
@@ -93,30 +157,29 @@ pub(super) fn observable_names(
             }
         }
     }
-    while let Some((id, name)) = requests.pop() {
-        if nodes[id].needed.insert(name.clone()) {
+    while let Some((id, name, slot)) = requests.pop() {
+        if nodes[id].needed[slot].insert(name.clone()) {
             for &parent in &nodes[id].parents {
                 if !nodes[parent].local.contains(&name) {
-                    requests.push((parent, name.clone()));
+                    requests.push((parent, name.clone(), slot));
                 }
             }
         }
     }
     let empty = Rc::new(BTreeSet::new());
-    Some(
-        indices
-            .into_iter()
-            .map(|(key, id)| {
-                let names = std::mem::take(&mut nodes[id].needed);
-                (
-                    key,
-                    if names.is_empty() {
-                        empty.clone()
-                    } else {
-                        Rc::new(names)
-                    },
-                )
-            })
-            .collect(),
-    )
+    let mut indexes = std::array::from_fn(|_| HashMap::new());
+    for (key, id) in indices {
+        for (slot, index) in indexes.iter_mut().enumerate() {
+            let names = std::mem::take(&mut nodes[id].needed[slot]);
+            index.insert(
+                key.clone(),
+                if names.is_empty() {
+                    empty.clone()
+                } else {
+                    Rc::new(names)
+                },
+            );
+        }
+    }
+    Some(indexes)
 }

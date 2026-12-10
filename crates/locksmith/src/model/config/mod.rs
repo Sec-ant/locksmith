@@ -9,13 +9,18 @@ mod bootstrap;
 mod hooks;
 mod manifest_extensions;
 mod record_reuse;
+mod runner;
 pub use hooks::{pnpmfile_paths, workspace_file_path};
+pub use runner::{
+    PeerOverridePolicy, RangeGrammar, RunnerSemantics, WorkspaceGlobPolicy, WorkspaceSettingsPolicy,
+};
 
 pub(crate) use bootstrap::locked_config_resolution;
 pub(crate) use record_reuse::{
     EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
     extension_fields, matches_patterns, optional_patterns,
 };
+pub(crate) use runner::NpmRangeSyntax;
 
 /// Which declaration wins when matching override ranges have equal priority.
 /// pnpm 9–11 prefer the last matching declaration; pnpm 12 prefers the first.
@@ -232,13 +237,21 @@ impl WorkspaceConfig {
         manifest: &Value,
         recorded: Option<node_semver::Version>,
     ) -> Option<node_semver::Version> {
-        let modern_runner = recorded.as_ref().filter(|v| v.major() >= 11);
+        let modern_runner = recorded
+            .as_ref()
+            .filter(|v| RunnerSemantics::for_version(Some(v)).bootstrap_environment());
         let Some(manager) = crate::model::schema::PnpmManager::declared(manifest, modern_runner)
         else {
             return recorded;
         };
         // A range describes the desired runner. The lock records which runner produced these settings.
         manager.specifier.parse().ok().or(recorded)
+    }
+
+    /// Derive behavior from the selected pnpm release without storing duplicate state.
+    #[must_use]
+    pub fn runner_semantics(&self) -> RunnerSemantics<'_> {
+        RunnerSemantics::for_version(self.pnpm_version.as_ref())
     }
 
     /// Decode workspace settings using the lockfile conventions of this pnpm release.
@@ -249,53 +262,40 @@ impl WorkspaceConfig {
         value: &Value,
         v: &node_semver::Version,
     ) -> Result<Self, LockfileError> {
+        // The structured workspace forms were introduced in pnpm 12.24.
+        let semantics = RunnerSemantics::for_version(Some(v));
+        if !semantics.grouped_package_maps()
+            && [("catalog", "entries"), ("overrides", "rules")]
+                .into_iter()
+                .any(|(field, key)| value[field][key].is_object())
+        {
+            return Err(LockfileError::InvalidDocument(
+                "grouped catalog and override settings require pnpm 12.24 or newer".into(),
+            ));
+        }
         let mut config = Self::from_pnpm(value)?;
         config.pnpm_version = Some(v.clone());
-        config.extension_checksum = Some(if v.major() < 10 {
-            ExtensionChecksum::Md5
-        } else {
-            ExtensionChecksum::Sha256
-        });
-        config.override_tie_break = if v.major() >= 12 {
-            OverrideTieBreak::First
-        } else {
-            OverrideTieBreak::Last
-        };
-        config.patch_encoding = match v.major() {
-            0..=9 => PatchEncoding::Md5Base32WithPath,
-            10 => PatchEncoding::Sha256WithPath,
-            _ => PatchEncoding::Sha256,
-        };
-        config.linked_peer_encoding = if v.major() >= 11 {
-            LinkedPeerEncoding::Path
-        } else {
-            LinkedPeerEncoding::Filename
-        };
-        if !config.since((11, 28, 12), (12, 19, 0)) {
+        config.extension_checksum = Some(semantics.extension_checksum());
+        config.override_tie_break = semantics.override_tie_break();
+        config.patch_encoding = semantics.patch_encoding();
+        config.linked_peer_encoding = semantics.linked_peer_encoding();
+        if !semantics.project_scoped_optional_peers() {
             config.resolution.optional_peer_scope = OptionalPeerScope::Workspace;
         }
         Ok(config)
     }
 
-    /// Some frozen-lockfile checks shipped separately on the pnpm 11 and 12 lines.
-    pub(crate) fn since(&self, pnpm11: (u64, u64, u64), pnpm12: (u64, u64, u64)) -> bool {
-        self.pnpm_version.as_ref().is_some_and(|v| match v.major() {
-            11 => v >= &pnpm11.into(),
-            12 => v >= &pnpm12.into(),
-            major => major > 12,
-        })
-    }
-
     pub(crate) fn matches_catalog_ranges(&self) -> bool {
-        self.since((11, 28, 12), (12, 20, 0))
+        self.runner_semantics().matches_catalog_ranges()
     }
 
     pub(crate) fn supports_omitted_workspace_link(&self, catalog: bool) -> bool {
-        self.since((11, 28, 11), (12, if catalog { 18 } else { 6 }, 0))
+        self.runner_semantics()
+            .supports_omitted_workspace_link(catalog)
     }
 
     pub(crate) fn records_link_directory(&self) -> bool {
-        self.since((11, 26, 0), (12, 3, 2))
+        self.runner_semantics().records_link_directory()
     }
 
     /// Whether convergence must reconcile a changed, newly specified, or removed runner version.
@@ -321,8 +321,14 @@ impl WorkspaceConfig {
         }
         let mut catalogs: BTreeMap<String, BTreeMap<String, String>> =
             decode(value, "catalogs")?.unwrap_or_default();
-        if let Some(default) = decode(value, "catalog")? {
-            catalogs.insert("default".into(), default);
+        let catalog = package_specifiers(value, "catalog", "entries")?
+            .map(|entries| entries.into_iter().collect());
+        if let Some(default) = catalog
+            && catalogs.insert("default".into(), default).is_some()
+        {
+            return Err(LockfileError::InvalidDocument(
+                "the default catalog was defined multiple times".into(),
+            ));
         }
         let mut config_registries = BTreeMap::new();
         if let Some(url) = value["registry"].as_str() {
@@ -438,7 +444,7 @@ impl WorkspaceConfig {
             catalogs,
             config_registries,
             config_dependencies: decode(value, "configDependencies")?.unwrap_or_default(),
-            overrides: string_rules(value, "overrides")?,
+            overrides: package_specifiers(value, "overrides", "rules")?,
             override_tie_break: OverrideTieBreak::default(),
             pnpm_version: None,
             pm_on_fail: decode(value, "pmOnFail")?,
@@ -462,6 +468,41 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+/// pnpm 12.24 accepts an embedded package map and optional policy fields.
+/// A literal package named "entries" or "rules" remains a flat selector
+/// when the corresponding value is a string.
+fn package_specifiers(
+    value: &Value,
+    field: &str,
+    key: &str,
+) -> Result<Option<Vec<(String, String)>>, LockfileError> {
+    let group = &value[field];
+    if group.get(key).is_some_and(Value::is_object) {
+        for (option, value) in group.as_object().expect("grouped setting") {
+            if option == key {
+                continue;
+            }
+            let valid = matches!(
+                (field, option.as_str(), value.as_str()),
+                ("overrides", "unused", Some("warn" | "ignore"))
+                    | ("catalog", "unused", Some("ignore" | "prune"))
+                    | ("catalog", "mode", Some("manual" | "strict" | "prefer"))
+                    | ("catalog", "defaultSaveTarget", Some(_))
+            );
+            if !valid {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "invalid pnpm configuration {field}.{option} in grouped form"
+                )));
+            }
+        }
+        // Read the nested map in declaration order, using the same strict
+        // string validation as the original flat form.
+        string_rules(group, key)
+    } else {
+        string_rules(value, field)
+    }
 }
 
 pub(crate) fn string_rules(
@@ -491,4 +532,58 @@ pub(crate) fn string_rules(
                 .collect()
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod grouped_settings_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn grouped_catalog_and_overrides_preserve_flat_maps_and_order() {
+        let base = json!({
+            "catalog": {"entries":"^1", "mode":"^2"},
+            "catalogs": {"tools":{"tool":"^3"}},
+            "overrides": {"rules":"4.0.0", "consumer>leaf":"catalog:"}
+        });
+        let grouped = json!({
+            "catalog": {
+                "entries": base["catalog"], "unused": "prune",
+                "mode": "strict", "defaultSaveTarget":"tools"
+            },
+            "catalogs": base["catalogs"],
+            "overrides": {"unused":"ignore", "rules":base["overrides"]}
+        });
+        let version = "12.24.0".parse().unwrap();
+        let flat = WorkspaceConfig::from_pnpm_version(&base, &version).unwrap();
+        assert_eq!(
+            flat,
+            WorkspaceConfig::from_pnpm_version(&grouped, &version).unwrap()
+        );
+        assert_eq!(
+            flat.overrides.as_ref().unwrap()[0],
+            ("rules".into(), "4.0.0".into())
+        );
+        assert_eq!(flat.catalogs["default"]["entries"], "^1");
+        assert_eq!(
+            WorkspaceConfig::from_pnpm(&base).unwrap(),
+            WorkspaceConfig::from_pnpm(&grouped).unwrap()
+        );
+        assert!(WorkspaceConfig::from_pnpm_version(&grouped, &"12.23.0".parse().unwrap()).is_err());
+        assert!(WorkspaceConfig::from_pnpm_version(&base, &"12.23.0".parse().unwrap()).is_ok());
+        for bad in [
+            json!({"catalog":{"entries":{},"foo":"^1"}}),
+            json!({"overrides":{"rules":{},"unused":"prune"}}),
+            json!({"catalog":{"entries":{},"mode":"invalid"}}),
+            json!({"catalog":{"entries":{"foo":[]}}}),
+            json!({"catalog":{"entries":{}},"catalogs":{"default":{}}}),
+            json!({"catalog":{"foo":"^1"},"catalogs":{"default":{"bar":"^2"}}}),
+        ] {
+            assert!(
+                WorkspaceConfig::from_pnpm_version(&bad, &version).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(WorkspaceConfig::from_pnpm_version(&json!({"catalog":{"entries":{},"unused":"ignore","mode":"manual"},"overrides":{"rules":{},"unused":"warn"}}), &version).is_ok());
+    }
 }

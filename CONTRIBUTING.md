@@ -36,7 +36,7 @@ Use the Node.js 24 version in `.node-version` for development and builds. The pu
 
 GNU/Linux builds also require cargo-zigbuild, Zig and GNU binutils. The pack step targets glibc 2.28 and checks the symbol requirements of both binaries. Prereleases of all npm packages use the `next` dist-tag.
 
-Run `just test-pnpm` for the native pnpm integration tests. Pass an exact release, such as `just test-pnpm 9.15.9`, to test another version. Set `PNPM_BIN` to test an existing executable.
+Run `just test-pnpm` for the native pnpm integration tests. Pass an exact release, such as `just test-pnpm 9.15.9`, to test another version. Set `PNPM_BIN` to test an existing executable. The generated workspaces install from a loopback registry. The tests check merge, convergence and repair against native pnpm, then use Node to resolve dependencies from each workspace after a frozen install.
 
 ## Change a tested behavior
 
@@ -47,8 +47,8 @@ pin, graph edge, exact metadata request, or rejection for each applicable source
 Derive these expectations from the manifest and the published package. CLI tests exercise exit
 status, diagnostics and the resulting files. The installed Node tests exercise the exported API.
 
-Install Z3 and run `just check` while editing. It runs `just verify`, which checks the
-Rust behavior, Git commands, symbolic proofs and bounded contracts against the public API.
+Run `just check` while editing. It runs the Rust behavior and contract tests through the public APIs,
+along with CLI and Git integration tests.
 After committing, run `just test-quality` on stable before pushing.
 Install its tools once:
 
@@ -69,18 +69,52 @@ For a regression, run the same public test against the faulty and fixed implemen
 the failing assertion and the passing result in the PR. Include the neighboring case that must
 keep working. To look for weak assertions when core or CLI logic changes, install
 `cargo install --locked cargo-mutants --version '=27.1.0'` and run `just mutants` on the committed
-diff. Inspect surviving mutations against the public contract. When consolidating tests, keep
+diff. The shared Mutation tests workflow runs a full audit on the default branch nightly
+(18:23 UTC) in 16 shards. To audit a pull request before merging, manually dispatch Mutation
+tests on its branch with the base ref (for example, `origin/main`); leave it empty for a full audit.
+Review the uploaded shard reports and aggregate summary,
+`missed.txt` and `timeout.txt` separately. Surviving mutants and build timeouts fail the check.
+Mutants that time out during tests appear in the job summary for inspection. When consolidating tests, keep
 each distinct outcome and the native runs that exercise version-specific behavior.
 
 Enumerate small sets of cases, such as the 16 YAML layouts tested by `repair`. Use property tests
 for larger input spaces and commit the minimized example or proptest regression seed. Ordinary
-Rust tests replay the fixed YAML seeds and pnpm fixtures on every PR. The fuzz workflow samples
-new inputs for 15 seconds on changes to its harness, build configuration or dependencies, and for
-15 minutes on weekly and manual runs. To run locally, install nightly and
-`cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300`.
-CI saves failures as artifacts. Minimize an input with
-`cargo +nightly fuzz tmin --features fuzzing yaml_roundtrip <artifact>` and add a regression
-that checks the expected behavior.
+Rust tests exercise the graph generator through the public API and compare the outputs with independent reachability, peer-binding and release-selection checks.
+For graph contracts, check the complete importer dependency groups, ordinary versus optional
+edges against the published declarations, and peer instance identities where sharing or separation
+is the property under test. A terminal release alone cannot identify a provider or distinguish two
+instances of the same release. Keep the oracle independent of the production peer-key encoder;
+compare native witness identities when their sharing is part of the fixture. Verify the oracle itself
+by perturbing a valid graph's edge group or peer identity without changing its terminal releases.
+
+For runner-dependent overrides, exercise both directions of a grammar change, the ordered applicable
+rules (including a parent selector entering or leaving applicability), and positive and negative
+evidence for an omitted optional edge. For coupled peer rewrites, check the actual final reachable
+owners and the full closure of any newly selected provider. An accepted candidate must remain
+stable when the same constraints are applied again.
+
+For a shared dependency semantic, review every read and write of that decision across public
+operations. Encode the common interpretation once in the model, preferably as a value that
+carries its runner semantics and evidence, rather than passing the same string through repeated
+normalization. Extend `crates/locksmith/tests/semantic_contracts.rs` with a shared fixture and an
+independent expected identity, pin-retention and validation contract for all affected public operations
+(validate, repair, merge, converge). Test both runner boundaries and missing or conflicting
+evidence. An operation-specific regression is appropriate only for behavior unique to that
+operation. The existing workspace test suite runs these shared contracts on every PR.
+Before proposing a semantic change, audit sibling call sites and challenge its assumptions
+with a separate reverse review: which inputs should remain unchanged, which may be reconstructed,
+and which require new evidence? A coverage percentage alone cannot answer those questions.
+
+The fuzz workflow exercises YAML round trips and structured graphs for 15 seconds per target on pull requests and 15 minutes per target on weekly and manual runs. Install nightly and
+`cargo +stable install --locked cargo-fuzz --version '=0.13.1'`, then run `just fuzz 300` or `just fuzz 300 graph_operations`. Minimize a saved failure with
+`cargo +nightly fuzz tmin --features fuzzing <target> <artifact>` and add the input to its seed corpus or a regression test.
+
+With Kani 0.68.0 and jq installed, run `tools/proofs/check` for the Rust checks on YAML tokens,
+peer suffixes and package-name/range splitting. The six harnesses use arbitrary valid UTF-8
+inputs within their documented bounds (four bytes for YAML and selectors, eight for peer
+suffixes). The command requires every reachability witness to pass. Use ordinary Rust tests
+for finite semantic examples, including implicit YAML scalar spellings, workspace relative
+links and override comparator disambiguation.
 
 ## Test the agent skill locally
 

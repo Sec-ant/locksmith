@@ -156,7 +156,15 @@ fn exhaustive_single_dependency_three_way_contract() {
                 };
                 match expected {
                     Some(expected) => {
-                        assert_eq!(result.unwrap().project(), input(expected).project())
+                        let expected_lock = input(expected);
+                        let mut expected_doc = expected_lock.project().unwrap().clone();
+                        // An existing last pin deleted by both/either branch
+                        // leaves an omitted group; unchanged empty groups retain
+                        // their source shape.
+                        if base != 0 && expected == 0 {
+                            expected_doc["importers"]["."] = json!({});
+                        }
+                        assert_eq!(result.unwrap().project(), Some(&expected_doc));
                     }
                     None => assert!(
                         matches!(result, Err(LockfileError::Conflicts(_))),

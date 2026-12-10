@@ -9,21 +9,32 @@ use crate::{
 };
 
 pub(super) fn converge(
-    baseline: &Lockfile,
+    baseline: &crate::lockfile::CheckedProjectLockfile<'_, '_>,
     candidate: &Lockfile,
     inputs: ChangeSet<'_>,
-    before: &WorkspaceConfig,
     after: &WorkspaceConfig,
     no_orphans: bool,
+    registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Lockfile, LockfileError> {
-    baseline.validate_with_config(Some(before))?;
-    candidate.validate_with_config(Some(after))?;
-    let base = baseline.project().expect("workspace project checked");
-    let donor = candidate.project().expect("workspace project checked");
+    let checked_candidate = candidate.checked_project_with_config(Some(after))?;
+    let checked_base = baseline.project();
+    let checked_donor = checked_candidate.project();
+    let base = checked_base.document();
+    let donor = checked_donor.document();
+    let before = checked_base
+        .configuration()
+        .expect("baseline checked against workspace configuration");
+    let baseline = baseline.lockfile();
     check_manifests([base, donor], inputs, before, after)?;
     let policy = config::ResolutionCompatibility::new(before, after, base);
     let overrides = super::projection::override_names([base, donor]);
-    super::projection::check_installed_rules([base, donor], [before, after], &policy, &overrides)?;
+    super::projection::check_installed_rules(
+        [base, donor],
+        [before, after],
+        &policy,
+        &overrides,
+        registry,
+    )?;
 
     let mut output: Option<Value> = None;
     let mut seen = BTreeSet::new();
@@ -31,7 +42,14 @@ pub(super) fn converge(
     // make a previously overlapping subtree portable on the next pass.
     loop {
         let current = output.as_ref().unwrap_or(donor);
-        let plan = restorations(base, current, inputs.manifests, after, &policy, &overrides);
+        let plan = restorations(
+            base,
+            current,
+            inputs.manifests,
+            [before, after],
+            &policy,
+            &overrides,
+        );
         if plan.edges.is_empty() {
             break;
         }
@@ -67,7 +85,7 @@ fn restorations<'a>(
     base: &'a Value,
     donor: &Value,
     changes: &[ManifestChange<'_>],
-    after: &WorkspaceConfig,
+    [before, after]: [&WorkspaceConfig; 2],
     policy: &config::ResolutionCompatibility<'_>,
     overrides: &BTreeSet<&str>,
 ) -> Restorations<'a> {
@@ -110,9 +128,9 @@ fn restorations<'a>(
                     if peers.contains(name.as_str())
                         || overrides.contains(name.as_str())
                         || root
-                            && !entry["specifier"].as_str().is_some_and(|s| {
-                                catalog::accepts_pin(name, s, prior, donor, Some(after))
-                            })
+                            && !entry["specifier"]
+                                .as_str()
+                                .is_some_and(|s| catalog::accepts_pin(name, s, prior, donor, after))
                     {
                         continue;
                     }
@@ -169,7 +187,7 @@ fn restorations<'a>(
                     if absent || !ordinary {
                         if blocked
                             .get_or_insert_with(|| {
-                                incompatible_subgraphs(base, donor, policy, overrides)
+                                incompatible_subgraphs(base, donor, before, policy, overrides)
                             })
                             .contains(old_key)
                         {
@@ -315,6 +333,7 @@ fn peer_names<'a>(docs: [&'a Value; 2], changes: &[ManifestChange<'a>]) -> HashS
 fn incompatible_subgraphs(
     base: &Value,
     donor: &Value,
+    before: &WorkspaceConfig,
     policy: &config::ResolutionCompatibility<'_>,
     changed: &BTreeSet<&str>,
 ) -> BTreeSet<String> {
@@ -323,7 +342,8 @@ fn incompatible_subgraphs(
         .flatten()
         .filter_map(|(s, v)| {
             let (parent, child, _) = manifest::override_selector(s);
-            (v == "-" && changed.contains(child)).then_some(parent)
+            (v == "-" && changed.contains(child))
+                .then(|| parent.map(|p| manifest::OverrideParent::new(p, before)))
         })
         .collect();
     super::affected_by(base, |key| {
@@ -348,7 +368,7 @@ fn incompatible_subgraphs(
             || release.rsplit_once('@').is_some_and(|(n, v)| {
                 removed
                     .iter()
-                    .any(|parent| parent.is_none_or(|p| manifest::parent_matches(p, n, v)))
+                    .any(|parent| parent.as_ref().is_none_or(|p| p.matches(Some(n), Some(v))))
             })
     })
 }

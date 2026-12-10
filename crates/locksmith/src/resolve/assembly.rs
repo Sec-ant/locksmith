@@ -8,6 +8,30 @@ use serde_json::json;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+// A newly rebound snapshot can converge to an already installed identity.
+// If the exact, preferred record attests the same direct peer context, its
+// ordinary child pins should win instead of inheriting the donor's graph.
+// A flattened edge with different concrete providers, or a transitive scope,
+// still needs the rebound witness rather than this direct shortcut.
+fn same_direct_peer_context(
+    preferred_package: &Value,
+    donor_package: &Value,
+    preferred: &Value,
+    rebound: &Value,
+) -> bool {
+    preferred_package == donor_package
+        && graph::transitive(preferred).next().is_none()
+        && graph::transitive(rebound).next().is_none()
+        && graph::section(preferred_package, "peerDependencies").is_some_and(|peers| {
+            !peers.is_empty()
+                && peers.keys().all(|name| {
+                    ["dependencies", "optionalDependencies"]
+                        .into_iter()
+                        .all(|group| preferred[group].get(name) == rebound[group].get(name))
+                })
+        })
+}
+
 pub(super) fn assemble(
     output: &mut Value,
     sources: &GraphSources<'_>,
@@ -21,13 +45,14 @@ pub(super) fn assemble(
     output["snapshots"] = json!({});
     output["packages"] = json!({});
     let mut pending = Vec::new();
-    let mut catalog_sources = BTreeMap::<String, [bool; 4]>::new();
+    let mut catalog_sources = BTreeMap::<pin::PackageKey<String>, [bool; 4]>::new();
     for (_, record) in graph::section(output, "importers").into_iter().flatten() {
         for group in schema::DEPENDENCY_GROUPS {
             for (name, dep) in graph::section(record, group).into_iter().flatten() {
-                let value = dep["version"].as_str().expect("selected version");
-                if !value.starts_with("link:") {
-                    let key = peers.snapshot_key(name, value);
+                let reference = pin::ImporterReference::from_record(dep).expect("selected version");
+                let value = reference.as_str();
+                if let Some(locator) = reference.snapshot() {
+                    let key = peers.typed_snapshot_key(name, locator);
                     if let Some(spec) = dep["specifier"]
                         .as_str()
                         .filter(|s| s.starts_with("catalog:"))
@@ -35,20 +60,13 @@ pub(super) fn assemble(
                     {
                         // A URL-keyed package can have a different version on each side.
                         // Every instance shares the package record written for this key.
-                        let package = pin::package_key(&key);
+                        let package = key.package();
                         let allowed = catalog_sources
                             .entry(package.to_owned())
                             .or_insert([true; 4]);
                         for (side, doc) in docs.iter().enumerate() {
-                            allowed[side] &= doc["packages"].get(package).is_some()
-                                && crate::model::catalog::accepts_pin_from(
-                                    name,
-                                    spec,
-                                    value,
-                                    output,
-                                    doc,
-                                    Some(sources.configuration),
-                                );
+                            allowed[side] &= doc["packages"].get(package.as_str()).is_some()
+                                && sources.accepts_pin_from(name, spec, value, output, doc);
                         }
                     }
                     pending.push(key);
@@ -59,24 +77,28 @@ pub(super) fn assemble(
     let catalog_fits = |key: &str, side: usize| {
         catalog_sources.is_empty()
             || catalog_sources
-                .get(pin::package_key(key))
+                .get(pin::SnapshotKey::from_record(key).package().as_str())
                 .is_none_or(|allowed| allowed[side])
     };
     let mut seen = BTreeSet::new();
     let mut extended = false;
     loop {
         let mut new_peers = PeerChanges::default();
-        while let Some(key) = pending.pop() {
-            if !seen.insert(key.clone()) || output["snapshots"].get(&key).is_some() {
+        while let Some(instance) = pending.pop() {
+            if !seen.insert(instance.clone())
+                || output["snapshots"].get(instance.as_str()).is_some()
+            {
                 continue;
             }
+            let key = instance.into_string();
             if !sources.authorized_patch(&key, output) {
                 return Err(missing(
                     &["snapshots", &key],
                     "instance does not use the final patch",
                 ));
             }
-            let package_key = pin::package_key(&key);
+            let package = pin::SnapshotKey::from_record(&key).package();
+            let package_key = package.as_str();
             let mut selected = None;
             let mut reconstructed = None;
             let mut order = source_order;
@@ -117,11 +139,37 @@ pub(super) fn assemble(
                 }
             }
             let selected = selected.or(reconstructed);
-            if let Some((side, _)) = &selected
-                && peers.origin_side(&key) == Some(*side)
-                && peers.origin_key(&key) != key
-            {
-                peers.discard_generated(&key);
+            if let Some((side, body)) = &selected {
+                let prefer_exact =
+                    peers
+                        .rebound_snapshot(&key)
+                        .is_some_and(|(origin, generated)| {
+                            let rank = |source| {
+                                configured_sources
+                                    .get(&key)
+                                    .copied()
+                                    .into_iter()
+                                    .chain(order)
+                                    .position(|candidate| candidate == source)
+                                    .unwrap()
+                            };
+                            rank(*side) < rank(origin)
+                                && [*side, origin].into_iter().all(|source| {
+                                    sources.inputs[source].unchanged_rules
+                                        && sources.inputs[source].compatibility.unchanged(&key)
+                                })
+                                && same_direct_peer_context(
+                                    &docs[*side]["packages"][package_key],
+                                    &docs[origin]["packages"][package_key],
+                                    body,
+                                    generated,
+                                )
+                        });
+                if prefer_exact
+                    || (peers.origin_side(&key) == Some(*side) && peers.origin_key(&key) != key)
+                {
+                    peers.discard_generated(&key);
+                }
             }
             let (side, body) = if let Some((side, body)) = peers.rebound_snapshot(&key) {
                 (side, Cow::Owned(body.clone()))
@@ -174,7 +222,12 @@ pub(super) fn assemble(
                 .ok_or_else(|| missing(&["packages", package_key], "missing package metadata"))?;
             let mut repaired = repair_snapshot(&key, side, &body, package, output, sources, peers)?;
             if side == super::PUBLISHED {
-                let names = peer_names(docs[side], &key);
+                let names = super::published::external_requirements(
+                    sources,
+                    docs[side],
+                    &key,
+                    peer_names(docs[side], &key),
+                )?;
                 if !names.is_empty() {
                     repaired
                         .peers
@@ -206,11 +259,12 @@ pub(super) fn assemble(
             }
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(&body, group).into_iter().flatten() {
-                    let value = value.as_str().ok_or_else(|| {
+                    let reference = pin::SnapshotReference::from_record(value);
+                    let reference = reference.ok_or_else(|| {
                         missing(&["snapshots", &key, name], "expected dependency reference")
                     })?;
-                    if !value.starts_with("link:") {
-                        pending.push(peers.snapshot_key(name, value));
+                    if let Some(locator) = reference.snapshot() {
+                        pending.push(peers.typed_snapshot_key(name, locator));
                     }
                 }
             }
@@ -254,10 +308,81 @@ pub(super) fn assemble(
                                 .is_some()
                     })
                 })
-        })?;
+        })?
+        .into_iter()
+        .map(pin::SnapshotKey::from_record_owned)
+        .collect();
         if pending.is_empty() {
             break;
         }
     }
     Ok(extended)
+}
+
+#[cfg(test)]
+mod exact_context_contracts {
+    use super::*;
+
+    #[test]
+    fn an_exact_snapshot_can_replace_only_an_equivalent_direct_peer_context() {
+        let package = json!({
+            "resolution":{"integrity":"artifact"},
+            "peerDependencies":{"host":"*","optional":"*"},
+            "peerDependenciesMeta":{"optional":{"optional":true}}
+        });
+        let preferred = json!({
+            "dependencies":{"host":"1.0.0(peer@1.0.0)","leaf":"1.0.0"},
+            "optionalDependencies":{"optional":"1.0.0"}
+        });
+        let mut donor = preferred.clone();
+        donor["dependencies"]["leaf"] = "2.0.0".into();
+        assert!(same_direct_peer_context(
+            &package, &package, &preferred, &donor
+        ));
+        for (field, replacement) in [
+            (
+                "dependencies",
+                json!({"host":"1.0.0(peer@2.0.0)","leaf":"2.0.0"}),
+            ),
+            ("optionalDependencies", json!({"optional":"2.0.0"})),
+            (
+                "optionalDependencies",
+                json!({"optional":"1.0.0","host":"1.0.0(peer@1.0.0)"}),
+            ),
+            ("transitivePeerDependencies", json!(["inherited"])),
+        ] {
+            let mut changed = donor.clone();
+            changed[field] = replacement;
+            assert!(
+                !same_direct_peer_context(&package, &package, &preferred, &changed),
+                "{field}"
+            );
+            assert!(
+                !same_direct_peer_context(&package, &package, &changed, &preferred),
+                "{field}"
+            );
+        }
+        let mut moved = donor.clone();
+        moved["dependencies"]["optional"] = "1.0.0".into();
+        moved
+            .as_object_mut()
+            .unwrap()
+            .remove("optionalDependencies");
+        assert!(!same_direct_peer_context(
+            &package, &package, &preferred, &moved
+        ));
+        let mut changed_package = package.clone();
+        changed_package["resolution"]["integrity"] = "other-artifact".into();
+        assert!(!same_direct_peer_context(
+            &package,
+            &changed_package,
+            &preferred,
+            &donor
+        ));
+        for non_peer in [json!({}), json!({"peerDependencies":{}})] {
+            assert!(!same_direct_peer_context(
+                &non_peer, &non_peer, &preferred, &donor
+            ));
+        }
+    }
 }

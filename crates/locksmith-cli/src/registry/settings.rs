@@ -278,6 +278,10 @@ impl RegistrySettings {
             }
         }
         copy_settings(&mut config, workspace);
+        // A fixed reference time belongs to the project, not global config.yaml.
+        if let Some(time) = workspace.get("referenceTime") {
+            config["referenceTime"] = time.clone();
+        }
         let local;
         let revision;
         let (settings, credentials) = match project {
@@ -464,10 +468,84 @@ impl RegistrySettings {
         Ok(None)
     }
 }
+/// pnpm 12.23 made release-age checks reproducible by accepting an
+/// explicit RFC 3339 reference time in workspace settings or the environment.
+pub(super) fn reference_timestamp(
+    config: &Value,
+    version: Option<&node_semver::Version>,
+    environment: Option<&str>,
+    warn: impl FnOnce(String),
+) -> Result<jiff::Timestamp> {
+    let now = jiff::Timestamp::now();
+    if !locksmith::RunnerSemantics::for_version(version).reference_time() {
+        return Ok(now);
+    }
+    // Workspace values are validated before an environment override is applied.
+    let configured = match config.get("referenceTime") {
+        None | Some(Value::Null) => now,
+        Some(value) => parse_reference_time(
+            value
+                .as_str()
+                .ok_or("referenceTime must be an RFC 3339 timestamp")?,
+            now,
+        )
+        .map_err(|reason| format!("referenceTime {reason}"))?,
+    };
+    if let Some(value) = environment {
+        match parse_reference_time(value, now) {
+            Ok(time) => return Ok(time),
+            Err(reason) => warn(format!("ignoring PNPM_CONFIG_REFERENCE_TIME: {reason}")),
+        }
+    }
+    Ok(configured)
+}
+
+fn parse_reference_time(
+    value: &str,
+    now: jiff::Timestamp,
+) -> std::result::Result<jiff::Timestamp, &'static str> {
+    // Unlike a general ISO-8601 parser, RFC 3339 requires seconds and an
+    // explicit UTC or numeric offset. Accept fractional seconds as well.
+    const INVALID: &str = "must be an RFC 3339 timestamp";
+    let suffix = value
+        .get(19..)
+        .filter(|_| value.as_bytes().get(16) == Some(&b':'))
+        .ok_or(INVALID)?;
+    let offset = suffix.strip_prefix('.').map_or(suffix, |fraction| {
+        fraction.trim_start_matches(|c: char| c.is_ascii_digit())
+    });
+    if !matches!(offset, "Z" | "z")
+        && !matches!(offset.as_bytes(), [b'+' | b'-', h1, h2, b':', _, _] if [*h1, *h2] <= *b"23")
+    {
+        return Err(INVALID);
+    }
+    // pnpm uses nanosecond precision and rounds a leap second forward.
+    let normalized;
+    let input = if suffix.len() - offset.len() > 10 {
+        normalized = format!("{}{offset}", value.get(..29).ok_or(INVALID)?);
+        normalized.as_str()
+    } else {
+        value
+    };
+    let mut time: jiff::Timestamp = input.parse().map_err(|_| INVALID)?;
+    if value.get(17..19) == Some("60") {
+        // An out-of-representation positive leap second is necessarily
+        // beyond the current clock-skew allowance checked below.
+        time = time
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .unwrap_or(jiff::Timestamp::MAX);
+    }
+    // pnpm tolerates up to ten minutes of clock skew between hosts.
+    if time > now + jiff::SignedDuration::from_mins(10) {
+        return Err("is more than ten minutes later than the current time");
+    }
+    Ok(time)
+}
+
 pub(super) fn apply_registry_config(
     config: &mut Value,
     rc: &BTreeMap<String, String>,
-    pnpm_major: Option<u64>,
+    pnpm_version: Option<&node_semver::Version>,
     environment: impl Fn(&str) -> Option<String>,
 ) -> Result<u64> {
     for (key, field) in [
@@ -512,11 +590,9 @@ pub(super) fn apply_registry_config(
         Some(v) => Ok(v
             .as_u64()
             .ok_or("minimumReleaseAge must be a nonnegative number of minutes")?),
-        None => Ok(if pnpm_major.is_some_and(|v| v >= 11) {
-            1440
-        } else {
-            0
-        }),
+        None => {
+            Ok(locksmith::RunnerSemantics::for_version(pnpm_version).default_minimum_release_age())
+        }
     }
 }
 
@@ -524,6 +600,89 @@ pub(super) fn apply_registry_config(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reference_timestamp_uses_only_supported_runner_configuration() {
+        let old = "12.22.0".parse().unwrap();
+        let new = "12.23.0".parse().unwrap();
+        let valid = "2024-01-15T12:00:00Z";
+        let config = json!({"referenceTime":valid});
+        let expected: jiff::Timestamp = valid.parse().unwrap();
+        let no_warning = std::mem::drop;
+        assert_eq!(
+            reference_timestamp(&config, Some(&new), None, no_warning).unwrap(),
+            expected
+        );
+        assert_eq!(
+            reference_timestamp(&config, None, None, no_warning).unwrap(),
+            expected
+        );
+        assert!(reference_timestamp(&config, Some(&old), None, no_warning).unwrap() > expected);
+        let before = jiff::Timestamp::now();
+        for unset in [json!({}), json!({"referenceTime":null})] {
+            let time = reference_timestamp(&unset, Some(&new), None, no_warning).unwrap();
+            assert!(before <= time && time <= jiff::Timestamp::now());
+        }
+        let override_time = "2024-01-17T00:00:00Z";
+        assert_eq!(
+            reference_timestamp(&config, Some(&new), Some(override_time), no_warning).unwrap(),
+            override_time.parse().unwrap()
+        );
+        for config in [
+            json!({"referenceTime":"not-a-time"}),
+            json!({"referenceTime":{} }),
+        ] {
+            assert!(reference_timestamp(&config, Some(&new), None, no_warning).is_err());
+            assert!(reference_timestamp(&config, Some(&new), Some(valid), no_warning).is_err());
+        }
+        let mut warning = None;
+        let time = reference_timestamp(&config, Some(&new), Some("invalid"), |message| {
+            warning = Some(message)
+        })
+        .unwrap();
+        assert_eq!(time, expected);
+        assert!(warning.unwrap().contains("PNPM_CONFIG_REFERENCE_TIME"));
+        let before = jiff::Timestamp::now();
+        let mut warning = None;
+        let time = reference_timestamp(&json!({}), Some(&new), Some("invalid"), |message| {
+            warning = Some(message)
+        })
+        .unwrap();
+        assert!(before <= time && time <= jiff::Timestamp::now());
+        assert!(warning.unwrap().contains("PNPM_CONFIG_REFERENCE_TIME"));
+    }
+
+    #[test]
+    fn reference_time_has_rfc3339_format_and_bounded_clock_skew() {
+        let now: jiff::Timestamp = "2024-05-01T00:00:00Z".parse().unwrap();
+        for (input, expected) in [
+            ("2024-04-30T22:30:00-01:00", "2024-04-30T23:30:00Z"),
+            ("2024-05-01T00:10:00Z", "2024-05-01T00:10:00Z"),
+            (
+                "2024-04-30T23:59:59.1234567899Z",
+                "2024-04-30T23:59:59.123456789Z",
+            ),
+            ("2016-12-31T23:59:60Z", "2017-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(
+                parse_reference_time(input, now).unwrap(),
+                expected.parse().unwrap()
+            );
+        }
+        for input in [
+            "2024-05-01",
+            "2024-05-01T00:00Z",
+            "2024-05-01T00:00:00",
+            "2024-05-01T00:00:00+0000",
+            "2024-05-01T00:é:00Z",
+        ] {
+            assert!(parse_reference_time(input, now).is_err(), "{input}");
+        }
+        assert_eq!(
+            parse_reference_time("2024-05-01T00:10:01Z", now),
+            Err("is more than ten minutes later than the current time")
+        );
+    }
 
     #[test]
     fn project_rc_accepts_exclusion_and_missing_time_keys_and_parses_plain_lists() {
@@ -542,7 +701,11 @@ trust-policy-exclude=123
         assert_eq!(rc["trust-policy-exclude"], "123");
 
         let mut config = serde_json::json!({});
-        let min_age = apply_registry_config(&mut config, &rc, Some(12), |_| None).unwrap();
+        let min_age =
+            apply_registry_config(&mut config, &rc, Some(&"12.21.0".parse().unwrap()), |_| {
+                None
+            })
+            .unwrap();
         assert_eq!(min_age, 60);
         assert_eq!(
             config["minimumReleaseAgeExclude"],
@@ -551,7 +714,7 @@ trust-policy-exclude=123
         assert_eq!(config["minimumReleaseAgeIgnoreMissingTime"], json!(true));
         assert_eq!(config["trustPolicyExclude"], json!(["123"]));
         let mut config = json!({});
-        apply_registry_config(&mut config, &rc, Some(12), |key| {
+        apply_registry_config(&mut config, &rc, Some(&"12.21.0".parse().unwrap()), |key| {
             (key == "trust_policy_exclude").then(|| r#"["123"]"#.into())
         })
         .unwrap();

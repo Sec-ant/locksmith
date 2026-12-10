@@ -1,7 +1,7 @@
 use super::{Packument, Registry};
 use crate::status::Result;
 use jiff::Timestamp;
-use node_semver::{Range, Version};
+use locksmith::{DependencyRange, DependencyVersion};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -83,16 +83,16 @@ impl Registry {
         if self.min_age == 0 || self.age_exclusions.matches(&doc.name, version)? {
             return Ok(true);
         }
-        let published_secs = match doc.time.get(version) {
-            Some(Value::String(date)) => date.parse::<Timestamp>()?.as_second(),
+        let published = match doc.time.get(version) {
+            Some(Value::String(date)) => date.parse::<Timestamp>()?,
             Some(Value::Number(num)) => {
                 let raw = num
                     .as_i64()
                     .ok_or_else(|| format!("invalid publish time for {}@{version}", doc.name))?;
                 if !(-999_999_999_999..=999_999_999_999).contains(&raw) {
-                    raw / 1000
+                    Timestamp::from_millisecond(raw)?
                 } else {
-                    raw
+                    Timestamp::from_second(raw)?
                 }
             }
             _ => {
@@ -103,7 +103,10 @@ impl Registry {
             }
         };
         let seconds = i64::try_from(self.min_age.saturating_mul(60)).unwrap_or(i64::MAX);
-        Ok(published_secs <= self.now.saturating_sub(seconds))
+        Ok(self
+            .now
+            .checked_sub(jiff::SignedDuration::from_secs(seconds))
+            .is_ok_and(|cutoff| published <= cutoff))
     }
 
     pub(super) fn select<'p>(
@@ -121,19 +124,27 @@ impl Registry {
             )
             .into());
         }
-        let range = specifier.parse::<Range>().ok();
+        let runner = self.runner_semantics();
+        let range = DependencyRange::parse(specifier, runner);
         let lowest = direct && mode == "lowest-direct" && range.is_some();
         let pick = |age_filter: bool| -> Result<Option<&'p str>> {
             let eligible =
                 |v: &str| -> Result<bool> { Ok(!age_filter || self.old_enough(doc, v)?) };
+            // The library validates exact npm releases that the native
+            // parser cannot represent. Preserve an exact packument identity
+            // before attempting distribution-tag lookup.
+            if range.is_none()
+                && let Some((version, _)) = doc.versions.get_key_value(specifier)
+            {
+                return Ok(eligible(version)?.then_some(version));
+            }
             let tag = if range.is_some() { "latest" } else { specifier };
             if !lowest
                 && let Some(version) = doc.tags.get(tag)
                 && let Some(manifest) = doc.versions.get(version)
                 && range.as_ref().is_none_or(|r| {
-                    version
-                        .parse::<Version>()
-                        .is_ok_and(|v| specifier == "*" || v.satisfies(r))
+                    DependencyVersion::parse(version, runner)
+                        .is_some_and(|v| specifier == "*" || r.matches(&v))
                 })
                 && (range.is_none() || !deprecated(manifest)?)
                 && eligible(version)?
@@ -144,12 +155,12 @@ impl Registry {
             // The common path only inspects version keys. Decode the deprecated
             // field if the best available release carries a deprecation notice.
             let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
-                let mut result: Option<(Version, &str)> = None;
+                let mut result: Option<(DependencyVersion, &str)> = None;
                 for (version, manifest) in &doc.versions {
-                    let Ok(parsed) = version.parse::<Version>() else {
+                    let Some(parsed) = DependencyVersion::parse(version, runner) else {
                         continue;
                     };
-                    if !(parsed.satisfies(range) || lowest && specifier == "*")
+                    if !(range.matches(&parsed) || lowest && specifier == "*")
                         || result.as_ref().is_some_and(|(old, _)| {
                             if lowest {
                                 parsed >= *old

@@ -95,6 +95,61 @@ fn merge_resolves_partial_upper_bounds_with_boolean_deprecation_metadata() {
 }
 
 #[test]
+fn registry_release_ranges_follow_the_active_runner_grammar() {
+    // Native pnpm 10.34.9 and 11.28.12 resolve this npm-spaced range
+    // to leaf@1.2.0 on a local registry; native pnpm 12.21.0 rejects it.
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({"name":"leaf","dist-tags":{"latest":"1.2.0"},
+            "versions":{"0.9.0":{},"1.2.0":{}}}),
+    )]));
+    let config = json!({"registry":registry.base,"minimumReleaseAge":0,"pmOnFail":"ignore"});
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for runner in ["9.15.9", "10.34.9", "11.28.12", "12.21.0"] {
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours",
+            "manifests":{".":{"packageManager":format!("pnpm@{runner}"),"dependencies":{"leaf":"> =1.0.0"}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+        );
+        let result = run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        );
+        if runner.starts_with("12.") {
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+        } else {
+            let graph = output(result);
+            assert_eq!(
+                graph["importers"]["."]["dependencies"]["leaf"],
+                json!({"specifier":"> =1.0.0","version":"1.2.0"}),
+                "{runner}"
+            );
+        }
+    }
+    let requests = registry.finish();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|request| request.path == "/leaf"));
+}
+
+#[test]
 fn existing_catalog_entries_follow_the_active_runners_npm_range_semantics() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -450,4 +505,288 @@ fn duplicate_scope_routes_must_agree_in_either_declaration_order() {
     }
     let paths: Vec<_> = registry.finish().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, ["/scoped/@org/lib"; 4]);
+}
+
+#[test]
+fn unversioned_registry_lookup_preserves_exact_npm_release_identity() {
+    // Without a specified runner, the native grammar remains the default,
+    // while exact npm release evidence can exceed its component domain.
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let exact = "1.0.900719925474100";
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({"name":"leaf","dist-tags":{"latest":"1.2.0",exact:"1.2.0"},
+            "versions":{"1.2.0":{},exact:{}}}),
+    )]));
+    let config = json!({"registry":registry.base,"minimumReleaseAge":0});
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours",
+        "manifests":{".":{"dependencies":{"leaf":exact}}},
+        "configuration":config,"configurations":[config,config,config],"patches":{}}),
+    );
+    let graph = output(run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    ));
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["leaf"],
+        json!({"specifier":exact,"version":exact})
+    );
+    assert!(graph["packages"].get(format!("leaf@{exact}")).is_some());
+    assert_eq!(registry.finish().len(), 1);
+}
+
+#[test]
+fn selects_exact_legacy_optional_override_before_distribution_tag() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let huge = "1.0.900719925474100";
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "consumer",
+            json!({"name":"consumer","dist-tags":{"latest":"1.0.0"},
+            "time":{"1.0.0":"2020-01-01T00:00:00Z"},
+            "versions":{"1.0.0":{"optionalDependencies":{"leaf":"1.2.0"}}}}),
+        ),
+        (
+            "leaf",
+            json!({"name":"leaf","dist-tags":{"latest":"2.0.0","stable":"1.2.0",huge:"2.0.0"},
+            "time":{"1.2.0":"2020-01-01T00:00:00Z","2.0.0":"2020-01-01T00:00:00Z",huge:"2099-01-01T00:00:00Z"},
+            "versions":{"1.2.0":{},"2.0.0":{},huge:{}}}),
+        ),
+    ]));
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for (age, strict) in [(0, false), (1440, false), (1440, true)] {
+        let config = json!({"registry":registry.base,"minimumReleaseAge":age,
+            "minimumReleaseAgeStrict":strict,"overrides":{"consumer>leaf":huge}});
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{"packageManager":"pnpm@11.28.12",
+            "dependencies":{"consumer":"1.0.0","exact":"npm:leaf@1.2.0","tag":"npm:leaf@stable"}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+        );
+        let result = run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        );
+        if strict {
+            assert_eq!(result.status.code(), Some(1));
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains("no eligible registry version"), "{stderr}");
+            continue;
+        }
+        let graph = output(result);
+        assert_eq!(
+            graph["snapshots"]["consumer@1.0.0"]["optionalDependencies"]["leaf"],
+            huge
+        );
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["exact"]["version"],
+            "leaf@1.2.0"
+        );
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["tag"]["version"],
+            "leaf@1.2.0"
+        );
+    }
+    assert_eq!(registry.finish().len(), 6);
+}
+
+#[test]
+fn reference_time_preserves_historical_release_selection() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    // Global config does not define a project's reference time.
+    fs::create_dir_all(root.join("config/pnpm")).unwrap();
+    write(
+        root,
+        "config/pnpm/config.yaml",
+        &json!({"referenceTime":"not-a-time"}),
+    );
+    let registry = Registry::serve(BTreeMap::from([(
+        "lib",
+        json!({"name":"lib","dist-tags":{"latest":"1.1.0"},
+           "time":{"1.0.0":"2024-01-01T00:00:00Z","1.1.0":"2024-01-15T00:00:00Z"},
+           "versions":{"1.0.0":{},"1.1.0":{}}}),
+    )]));
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for (version, reference, env_time, expected) in [
+        ("12.23.0", Some("2024-01-15T12:00:00Z"), None, "1.0.0"),
+        (
+            "12.23.0",
+            Some("2024-01-15T12:00:00Z"),
+            Some("2024-01-17T00:00:00Z"),
+            "1.1.0",
+        ),
+        (
+            "12.24.0",
+            Some("2024-01-15T12:00:00Z"),
+            Some("not-a-time"),
+            "1.0.0",
+        ),
+        ("12.24.0", None, None, "1.1.0"),
+        ("12.21.0", Some("2024-01-15T12:00:00Z"), None, "1.1.0"),
+    ] {
+        let mut config =
+            json!({"registry":registry.base,"minimumReleaseAge":1440,"pmOnFail":"ignore"});
+        if let Some(reference) = reference {
+            config["referenceTime"] = reference.into();
+        }
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{
+            "packageManager":format!("pnpm@{version}"),"dependencies":{"lib":"^1"}}},
+            "configuration":config,"configurations":[config,config,config]}),
+        );
+        let mut process = command(root, CLI);
+        process.args([
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ]);
+        if let Some(time) = env_time {
+            process.env("PNPM_CONFIG_REFERENCE_TIME", time);
+        } else {
+            process.env_remove("PNPM_CONFIG_REFERENCE_TIME");
+            process.env_remove("pnpm_config_reference_time");
+        }
+        let result = process.output().unwrap();
+        if env_time == Some("not-a-time") {
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("ignoring PNPM_CONFIG_REFERENCE_TIME")
+            );
+        }
+        let graph = output(result);
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["lib"]["version"],
+            expected
+        );
+    }
+    let config = json!({"registry":registry.base,"minimumReleaseAge":1440,"pmOnFail":"ignore","referenceTime":"not-a-time"});
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours","manifests":{".":{
+        "packageManager":"pnpm@12.24.0","dependencies":{"lib":"^1"}}},
+        "configuration":config,"configurations":[config,config,config]}),
+    );
+    let invalid = run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    );
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("referenceTime must be an RFC 3339 timestamp")
+    );
+    assert_eq!(registry.finish().len(), 5);
+}
+
+#[test]
+fn minimum_release_age_preserves_fractional_publication_cutoffs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([
+        (
+            "lib",
+            json!({"name":"lib","dist-tags":{"latest":"1.1.0"},
+            "time":{"1.0.0":"2024-01-14T23:59:00.100Z","1.1.0":"2024-01-14T23:59:00.900Z"},
+            "versions":{"1.0.0":{},"1.1.0":{}}}),
+        ),
+        (
+            "numeric",
+            json!({"name":"numeric","dist-tags":{"latest":"1.1.0"},
+            "time":{"1.0.0":1705276740_i64,"1.1.0":1705276740900_i64},
+            "versions":{"1.0.0":{},"1.1.0":{}}}),
+        ),
+    ]));
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for (reference, expected) in [
+        ("2024-01-15T00:00:00.100Z", "1.0.0"),
+        ("2024-01-15T00:00:00.900Z", "1.1.0"),
+    ] {
+        let config = json!({"registry":registry.base,"minimumReleaseAge":1,
+            "minimumReleaseAgeStrict":true,"pmOnFail":"ignore","referenceTime":reference});
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{
+            "packageManager":"pnpm@12.23.0","dependencies":{"lib":"^1","numeric":"^1"}}},
+            "configuration":config,"configurations":[config,config,config]}),
+        );
+        let mut process = command(root, CLI);
+        process.args([
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ]);
+        process.env_remove("PNPM_CONFIG_REFERENCE_TIME");
+        process.env_remove("pnpm_config_reference_time");
+        let graph = output(process.output().unwrap());
+        for name in ["lib", "numeric"] {
+            assert_eq!(
+                graph["importers"]["."]["dependencies"][name]["version"],
+                expected
+            );
+        }
+    }
+    assert_eq!(registry.finish().len(), 4);
 }

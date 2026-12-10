@@ -12,19 +12,6 @@ fn check_manager_pin(
     recorded: &[(&str, &str, &str)],
     valid: bool,
 ) {
-    assert_eq!(
-        accepts_manager_pins(manifest.clone(), version, settings, recorded),
-        valid,
-        "{manifest} {recorded:?}"
-    );
-}
-
-fn accepts_manager_pins(
-    manifest: serde_json::Value,
-    version: &str,
-    settings: serde_json::Value,
-    recorded: &[(&str, &str, &str)],
-) -> bool {
     let config = WorkspaceConfig::from_pnpm_version(&settings, &version.parse().unwrap()).unwrap();
     let manifests = BTreeMap::from([(".".into(), manifest)]);
     let patches = BTreeMap::new();
@@ -70,8 +57,8 @@ fn accepts_manager_pins(
         format!("---\n{env}\n---\n{project}")
     };
     let lock = Lockfile::parse(&yaml).unwrap();
-    let valid = lock
-        .validate_workspace(
+    assert_eq!(
+        lock.validate_workspace(
             &manifests,
             &Default::default(),
             &config,
@@ -79,10 +66,16 @@ fn accepts_manager_pins(
             locksmith::ValidateOptions::default(),
             |_| Ok(None),
         )
-        .is_ok();
-    assert_eq!(
-        locksmith::repair(&yaml, &repair).is_ok(),
+        .is_ok(),
         valid,
+        "validate {root} {recorded:?}"
+    );
+    assert_eq!(
+        locksmith::repair(&yaml, &repair)
+            .map(|lock| lock.to_yaml(locksmith::FormatOptions::default()).unwrap())
+            .ok()
+            .as_deref(),
+        valid.then_some(yaml.as_str()),
         "repair {root} {settings}"
     );
     assert_eq!(
@@ -95,7 +88,6 @@ fn accepts_manager_pins(
         valid,
         "converge {root} {settings}"
     );
-    valid
 }
 
 #[test]
@@ -508,54 +500,37 @@ fn pnpm_12_bootstrap_can_include_a_matching_executable() {
 }
 
 #[test]
-#[ignore = "requires Z3; run just verify"]
-fn bounded_contract_for_bootstrap_pins() {
-    let mut rows = Vec::new();
-    for (major, version, other) in [(11, "11.28.12", "11.28.11"), (12, "12.21.0", "12.20.0")] {
+fn bootstrap_companions_match_the_selected_pnpm_release() {
+    for (version, other, exe_required) in [
+        ("11.28.12", "11.28.11", true),
+        ("12.21.0", "12.20.0", false),
+    ] {
         let manifest = json!({"devEngines":{"packageManager":{"name":"pnpm","version":version,"onFail":"download"}}});
         for runner in [version, other] {
-            let mut variants = vec![None];
+            let pnpm = ("pnpm", runner, runner);
+            check_manager_pin(
+                manifest.clone(),
+                version,
+                json!({}),
+                &[pnpm],
+                runner == version && !exe_required,
+            );
             for name in ["@pnpm/exe", "other"] {
                 for spec in ["*", "^0"] {
                     for resolved in [runner, "1.0.0"] {
-                        variants.push(Some((name, spec, resolved)));
+                        let compatible = name == "@pnpm/exe" && spec == "*" && resolved == runner;
+                        check_manager_pin(
+                            manifest.clone(),
+                            version,
+                            json!({}),
+                            &[pnpm, (name, spec, resolved)],
+                            runner == version && compatible,
+                        );
                     }
                 }
             }
-            for extra in variants {
-                let mut pins = vec![("pnpm", runner, runner)];
-                pins.extend(extra);
-                let accepted = accepts_manager_pins(manifest.clone(), version, json!({}), &pins);
-                rows.push([
-                    major,
-                    i32::from(runner == version),
-                    i32::from(extra.is_some()),
-                    i32::from(extra.is_some_and(|(name, _, _)| name == "@pnpm/exe")),
-                    i32::from(extra.is_some_and(|(_, spec, _)| spec == "*")),
-                    i32::from(extra.is_some_and(|(_, _, resolved)| resolved == runner)),
-                    i32::from(accepted),
-                ]);
-            }
         }
     }
-    super::bounded::prove(
-        [
-            "major",
-            "runner_matches",
-            "has_extra",
-            "is_exe",
-            "range_matches",
-            "same_release",
-            "accepted",
-        ],
-        6,
-        "(and (or (= major 11) (= major 12)) (bit runner_matches)
-              (bit has_extra) (bit is_exe) (bit range_matches) (bit same_release)
-              (=> (= has_extra 0) (and (= is_exe 0) (= range_matches 0) (= same_release 0))))",
-        &rows,
-        "(= (= accepted 1) (and (= runner_matches 1)
-            (or (and (= major 12) (= has_extra 0)) (and (= is_exe 1) (= range_matches 1) (= same_release 1)))))",
-    );
 }
 
 #[test]

@@ -19,7 +19,8 @@ fn external_links_respect_exact_members_ancestors_and_unique_publish_directories
             "ambiguous":{"specifier":"link:out/two","version":"link:out/two"},
             "disabled":{"specifier":"link:out/unused","version":"link:out/unused"}
         }},
-        "member":{}, "also-member":{"publishDirectory":"../member"},
+        "member":{"dependencies":{"root":{"specifier":"workspace:*","version":"link:.."}}},
+        "also-member":{"publishDirectory":"../member"},
         "owner":{"publishDirectory":"dist"}, "other":{"publishDirectory":"../owner/dist"},
         "one":{"publishDirectory":"../out/one"},
         "two":{"publishDirectory":"../out/two"}, "three":{"publishDirectory":"../out/two"},
@@ -30,6 +31,10 @@ fn external_links_respect_exact_members_ancestors_and_unique_publish_directories
     assert_eq!(
         closure.importers,
         [".", "member", "owner", "one"].map(String::from).into()
+    );
+    assert_eq!(
+        lock.dependency_closure("member").unwrap().importers,
+        closure.importers
     );
     let report = inspect(&lock, &PeerRules::default(), None).unwrap();
     let outside: Vec<_> = report
@@ -456,4 +461,39 @@ fn allowed_exceptions_update_unknown_reasons_and_check_all_scoped_rules() {
         matched.peers[0].requirement.disposition,
         Disposition::Accepted
     );
+}
+
+#[test]
+fn pnpm12_peer_reports_respect_prerelease_comparator_lower_bounds() {
+    let input = lock(&binding("^1", "1.0.0-rc.1", json!({"resolution":{}})));
+    for (policy, expected) in [
+        (PeerVersionMatching::Pnpm9, None),
+        (PeerVersionMatching::Pnpm10, None),
+        (PeerVersionMatching::Pnpm11, None),
+        (
+            PeerVersionMatching::Pnpm12,
+            Some((PeerStatus::OutOfRange, Disposition::Rejected)),
+        ),
+        (
+            PeerVersionMatching::Unspecified,
+            Some((PeerStatus::Unknown, Disposition::Unknown)),
+        ),
+    ] {
+        let rules = PeerRules {
+            version_matching: policy,
+            ..Default::default()
+        };
+        let report = inspect(&input, &rules, None).unwrap();
+        assert_eq!(
+            report
+                .peers
+                .first()
+                .map(|p| (p.requirement.status, p.requirement.disposition)),
+            expected,
+            "{policy:?}"
+        );
+        if let Some(peer) = report.peers.first() {
+            assert!(peer.matching_versions_in_lock.is_empty(), "{policy:?}");
+        }
+    }
 }

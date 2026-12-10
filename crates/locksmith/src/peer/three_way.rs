@@ -245,9 +245,7 @@ impl<'a> Merger<'a> {
             // Opaque peer hashes are identities, not strings to splice. Reuse
             // an existing identity only when its entire instance matches.
             let matches: BTreeSet<_> = self
-                .index
-                .candidates()
-                .get(package)?
+                .release_candidates(pin::PackageKey::from_record(package))?
                 .iter()
                 .filter(|(_, v)| **v == merged)
                 .map(|(k, _)| *k)
@@ -255,7 +253,7 @@ impl<'a> Merger<'a> {
             if matches.len() != 1 {
                 return None;
             }
-            Some((*matches.first()?).to_owned())
+            Some(matches.first()?.as_str().to_owned())
         }
     }
 
@@ -331,5 +329,45 @@ impl<'a> Merger<'a> {
             return Some(Some(Value::Object(result)));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn opaque_peer_identity_reuses_only_a_unique_witness_for_the_merged_instance() {
+        // These legacy suffixes are syntactically valid hashes but their peer
+        // bindings are unavailable. Independent ordinary changes can still
+        // share an already recorded exact instance; guessing a hash is unsafe.
+        let key = |c: &str| format!("1.0.0({})", c.repeat(32));
+        let [base, ours, theirs, witness, alternate] = ["a", "b", "c", "d", "e"].map(key);
+        let document = |reference: &str, x: &str, y: &str| {
+            json!({
+                "packages":{"plugin@1.0.0":{}},
+                "snapshots":{
+                    (format!("plugin@{reference}")):{"dependencies":{"x":x,"y":y}},
+                    "x@1.0.0":{},"x@2.0.0":{},"y@1.0.0":{},"y@2.0.0":{}
+                }
+            })
+        };
+        let b = document(&base, "1.0.0", "1.0.0");
+        let o = document(&ours, "2.0.0", "1.0.0");
+        let mut t = document(&theirs, "1.0.0", "2.0.0");
+        let expected = json!({"dependencies":{"x":"2.0.0","y":"2.0.0"}});
+        let merge = |t: &Value| {
+            Merger::new([Some(&b), Some(&o), Some(t)]).reference("plugin", &base, &ours, &theirs)
+        };
+        assert_eq!(merge(&t), None);
+        t["snapshots"][format!("plugin@{witness}")] = expected.clone();
+        assert_eq!(merge(&t).as_deref(), Some(witness.as_str()));
+        t["snapshots"][format!("plugin@{alternate}")] = expected;
+        assert_eq!(
+            merge(&t),
+            None,
+            "identical bodies do not disambiguate two opaque identities"
+        );
     }
 }

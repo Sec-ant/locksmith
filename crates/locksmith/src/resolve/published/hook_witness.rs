@@ -158,11 +158,9 @@ pub(crate) fn hook_requires_dependency(
         return Ok(false);
     }
     let declarations = published_declarations(&publication.manifest, parent, rules, config)?;
-    Ok(declarations
-        .ordinary
-        .get(name)
-        .is_some_and(|(group, range)| *group == "dependencies" && range == spec)
-        && !declarations.peers.contains_key(name))
+    Ok(declarations.ordinary.get(name).is_some_and(|declaration| {
+        declaration.group == "dependencies" && declaration.specifier == spec
+    }) && !declarations.peers.contains_key(name))
 }
 
 fn unwitnessed_record(section: &str, key: &str) -> LockfileError {
@@ -252,8 +250,8 @@ fn verify_hook_edges(
     for group in ["dependencies", "optionalDependencies"] {
         if let Some(edges) = record.get(group) {
             for name in edges.as_object().ok_or_else(unresolved)?.keys() {
-                if let Some((expected, _)) = declarations.ordinary.get(name) {
-                    if group != *expected {
+                if let Some(declaration) = declarations.ordinary.get(name) {
+                    if group != declaration.group {
                         return Err(unresolved());
                     }
                 } else if !declarations.peers.contains_key(name) {
@@ -262,14 +260,16 @@ fn verify_hook_edges(
             }
         }
     }
-    for (name, (group, spec)) in &declarations.ordinary {
-        let locked = doc["snapshots"][key][*group][name]
+    for (name, declaration) in &declarations.ordinary {
+        let group = declaration.group;
+        let spec = &declaration.specifier;
+        let locked = doc["snapshots"][key][group][name]
             .as_str()
             .ok_or_else(unresolved)?;
         if crate::model::catalog::is_tarball_url(spec) {
             if !pin::version_from_pin(name, name, locked)
                 .is_some_and(|url| crate::model::catalog::same_url(url, spec))
-                || installed["snapshots"][key][*group][name] != locked
+                || installed["snapshots"][key][group][name] != locked
                 || installed["packages"][release]["resolution"]
                     != doc["packages"][release]["resolution"]
             {
@@ -277,21 +277,22 @@ fn verify_hook_edges(
             }
             continue;
         }
-        if accepts_pin(name, spec, locked, doc, Some(config)) {
+        if accepts_pin(name, spec, locked, doc, config) {
             continue;
         }
         let (target, selector) = config.registry_request(name, spec);
-        if selector != "*"
-            && (!pin::is_dist_tag(selector) || selector.parse::<node_semver::Range>().is_ok())
-        {
+        if selector != "*" && (!pin::is_dist_tag(selector) || config.valid_range(selector)) {
             return Err(unresolved());
         }
         let version = pin::version_from_pin(name, target, pin::package_key(locked))
-            .filter(|v| v.parse::<node_semver::Version>().is_ok())
+            .filter(|v| config.valid_version(v))
             .ok_or_else(unresolved)?;
-        let selected = registry
-            .selected(target, selector)
-            .ok_or_else(|| request(unresolved(), RegistryRequest::version(target, selector)))?;
+        let selected = registry.selected(target, selector).ok_or_else(|| {
+            request(
+                unresolved(),
+                RegistryRequest::version(target, selector, config.runner_semantics()),
+            )
+        })?;
         if selected.rsplit_once('@') != Some((target, version)) {
             return Err(unresolved());
         }

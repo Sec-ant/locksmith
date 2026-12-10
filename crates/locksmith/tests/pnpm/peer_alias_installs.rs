@@ -142,28 +142,32 @@ fn aliases_of_the_same_peer_install_their_independently_selected_versions() {
 }
 
 #[test]
-#[ignore = "requires PNPM_BIN, Node.js and registry access"]
+#[ignore = "requires PNPM_BIN, Node.js and tar; uses a loopback npm registry"]
 fn contextual_peer_prereleases_follow_the_package_manager_policy() {
+    let root = tempfile::tempdir().unwrap();
+    super::generated_installs::with_registry(
+        vec![
+            json!({"name":"react","version":"19.0.0-rc.1"}),
+            json!({"name":"react","version":"19.0.0"}),
+        ],
+        root.path(),
+        |registry| check_contextual_peer_prereleases(root.path(), registry),
+    );
+}
+
+fn check_contextual_peer_prereleases(root: &std::path::Path, registry: &str) {
+    use super::generated_installs::native_install;
     use locksmith::{MergeContext, MergeTarget, merge};
     use std::collections::BTreeMap;
-    let version = Command::new(env::var_os("PNPM_BIN").unwrap())
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert!(version.status.success());
-    let version = String::from_utf8(version.stdout).unwrap().trim().to_owned();
-    let legacy = version.split('.').next().unwrap().parse::<u32>().unwrap() < 12;
-    let root_manifest = json!({"private":true,"packageManager":format!("pnpm@{version}")});
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("workspace");
+    let legacy = super::pnpm_version().major() < 12;
+    let root_manifest = json!({"private":true});
+    let dir = root.join("workspace");
     fs::create_dir_all(dir.join("app")).unwrap();
     fs::create_dir_all(dir.join("lib")).unwrap();
     let app = json!({"name":"app","private":true,"dependencies":{"lib":"workspace:*","react":"19.0.0-rc.1"},"dependenciesMeta":{"lib":{"injected":true}}});
     let lib = json!({"name":"lib","version":"1.0.0","peerDependencies":{"react":"^19"}});
-    let before =
-        json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"strictPeerDependencies":false});
-    let config =
-        json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"strictPeerDependencies":true});
+    let before = json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"strictPeerDependencies":false,"minimumReleaseAge":0});
+    let config = json!({"packages":["app","lib"],"dedupeInjectedDeps":false,"strictPeerDependencies":true,"minimumReleaseAge":0});
     fs::write(dir.join("package.json"), root_manifest.to_string()).unwrap();
     fs::write(
         dir.join("pnpm-workspace.yaml"),
@@ -177,9 +181,8 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
     .unwrap();
     fs::write(dir.join("app/package.json"), app.to_string()).unwrap();
     fs::write(dir.join("lib/package.json"), lib.to_string()).unwrap();
-    let store = root.path().join("store");
-    install(&dir, &store, false);
-    let input = Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap();
+    let store = root.join("store");
+    let input = native_install(&dir, &store, registry, false);
     let manifests = BTreeMap::from([
         (".".into(), root_manifest),
         ("app".into(), app),
@@ -211,7 +214,7 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
     .unwrap();
     // A fresh install exercises peer resolution. Reusing a lock can skip
     // peer checks even when strict mode has changed.
-    let strict_dir = root.path().join("strict");
+    let strict_dir = root.join("strict");
     for (id, manifest) in &manifests {
         let folder = if id == "." {
             strict_dir.clone()
@@ -234,11 +237,13 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
     let strict_install = Command::new(env::var_os("PNPM_BIN").unwrap())
         .current_dir(&strict_dir)
         .env("CI", "true")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("XDG_CACHE_HOME", store.join("cache"))
+        .arg(format!("--registry={registry}"))
         .args([
             "install",
             "--no-frozen-lockfile",
             "--ignore-scripts",
-            "--registry=https://registry.npmjs.org",
             "--config.manage-package-manager-versions=false",
             "--store-dir",
         ])
@@ -247,7 +252,37 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
         .unwrap();
     if !legacy {
         let output = output.unwrap();
-        assert!(!inspect_peers(&output, &PeerRules::default(), None).is_empty());
+        let rules = PeerRules {
+            version_matching: PeerVersionMatching::Pnpm12,
+            ..PeerRules::default()
+        };
+        let project = output.project().unwrap();
+        let reference = project["importers"]["app"]["dependencies"]["lib"]["version"]
+            .as_str()
+            .unwrap();
+        let snapshot = format!("lib@{reference}");
+        assert_eq!(
+            project["snapshots"][&snapshot]["dependencies"]["react"],
+            "19.0.0-rc.1"
+        );
+        let report = locksmith::inspect(&output, &rules, None).unwrap();
+        assert!(
+            report.peers.iter().any(|group| {
+                let p = &group.requirement;
+                p.requester == "lib@file:lib"
+                    && p.peer == "react"
+                    && p.provider == "react"
+                    && p.wanted == "^19"
+                    && p.resolved_version.as_deref() == Some("19.0.0-rc.1")
+                    && p.status == locksmith::PeerStatus::OutOfRange
+                    && p.disposition == locksmith::Disposition::Rejected
+                    && group.bindings.iter().any(|binding| {
+                        binding.snapshot == snapshot
+                            && binding.reference.as_deref() == Some("19.0.0-rc.1")
+                    })
+            }),
+            "{report:?}"
+        );
         assert!(!strict_install.status.success());
         let log = format!(
             "{}\n{}",
@@ -269,7 +304,12 @@ fn contextual_peer_prereleases_follow_the_package_manager_policy() {
         output.to_yaml(locksmith::FormatOptions::default()).unwrap(),
     )
     .unwrap();
-    install(&dir, &store, true);
+    let lock_before = fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
+    native_install(&dir, &store, registry, true);
+    assert_eq!(
+        fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap(),
+        lock_before
+    );
     let resolved=Command::new("node").args(["-e",r#"
         const fs=require('node:fs');const {createRequire}=require('node:module');
         const req=createRequire(fs.realpathSync(process.argv[1]+'/app/node_modules/lib/package.json'));

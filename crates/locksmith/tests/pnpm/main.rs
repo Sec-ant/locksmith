@@ -15,9 +15,11 @@ const THEIRS: &str = include_str!("../fixtures/concurrent-additions/theirs.yaml"
 mod conflict_installs;
 mod converged_installs;
 mod extension_installs;
+mod generated_installs;
 mod override_installs;
 mod peer_alias_installs;
 mod peer_upgrades;
+mod scoped_installs;
 mod workspace_installs;
 mod workspace_peer_installs;
 

@@ -705,3 +705,44 @@ fn hook_headers_and_package_edges_need_a_source_witnessing_the_configured_hook()
         assert!(merge(&stale, &stale, &stale, Some(&context)).is_err());
     }
 }
+
+#[test]
+fn unknown_runner_numeric_catalog_merge_preserves_observed_alias_target() {
+    let make = |specifier: &str, target: &str, version: &str, reference: &str| {
+        let key = format!("{target}@{version}");
+        let project = json!({"lockfileVersion":"9.0",
+            "catalogs":{"default":{"tool":{"specifier":specifier,"version":version}}},
+            "importers":{".":{"dependencies":{"tool":{"specifier":"catalog:","version":reference}}}},
+            "packages":{&key:{"resolution":{}}},"snapshots":{&key:{}}});
+        (
+            Lockfile::parse(&project.to_string()).unwrap(),
+            cfg(&json!({"catalog":{"tool":specifier}})),
+        )
+    };
+    let (base, before) = make("^1", "tool", "1.2.0", "1.2.0");
+    let (installed, after) = make("npm:1", "1", "2.0.0", "1@2.0.0");
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
+    installed.validate(Default::default()).unwrap();
+    let merged = merge(
+        &base,
+        &base,
+        &installed,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &before, &after],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        merged.project().unwrap()["catalogs"],
+        installed.project().unwrap()["catalogs"]
+    );
+    assert_eq!(
+        merged.project().unwrap()["importers"],
+        installed.project().unwrap()["importers"]
+    );
+}

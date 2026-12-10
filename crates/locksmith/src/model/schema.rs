@@ -1,4 +1,8 @@
 //! Structural checks for lockfile records shared by parsing and graph validation.
+mod workspace_paths;
+
+pub(crate) use workspace_paths::{linked_importer, relative_path};
+
 use std::{collections::BTreeMap, fmt};
 
 use serde_json::Map;
@@ -218,41 +222,42 @@ pub(crate) fn snapshot_key(
     reference: &str,
     snapshots: Option<&Map<String, Value>>,
 ) -> String {
-    let mut named = String::new();
-    write_snapshot_key(&mut named, name, reference);
-    if snapshots.is_some_and(|map| map.contains_key(reference) && !map.contains_key(&named)) {
-        reference.into()
-    } else {
-        named
-    }
+    // The historical helper accepts arbitrary raw text. New graph callers
+    // should resolve a typed non-link locator instead.
+    pin::SnapshotKey::resolve(name, reference, |key| {
+        snapshots.is_some_and(|map| map.contains_key(key))
+    })
+    .into_string()
+}
+
+pub(crate) fn typed_snapshot_key(
+    name: &str,
+    reference: pin::SnapshotLocator<'_>,
+    snapshots: Option<&Map<String, Value>>,
+) -> pin::SnapshotKey<String> {
+    pin::SnapshotKey::resolve(name, reference.as_str(), |key| {
+        snapshots.is_some_and(|map| map.contains_key(key))
+    })
+}
+
+/// Resolve an existing snapshot without allocating a new key. The scratch
+/// buffer retains the expected named spelling on a miss for diagnostics.
+pub(crate) fn resolve_snapshot_record<'doc>(
+    name: &str,
+    reference: pin::SnapshotLocator<'_>,
+    snapshots: Option<&'doc Map<String, Value>>,
+    scratch: &mut String,
+) -> Option<(pin::SnapshotKey<&'doc str>, &'doc Value)> {
+    let raw = reference.as_str();
+    write_snapshot_key(scratch, name, raw);
+    let entries = snapshots?;
+    let (_, (key, record)) =
+        pin::find_snapshot(scratch.as_str(), raw, |key| entries.get_key_value(key))?;
+    Some((pin::SnapshotKey::from_record(key), record))
 }
 
 /// Write the ordinary snapshot key into a reusable lookup buffer.
-pub(crate) fn write_snapshot_key(buffer: &mut String, name: &str, reference: &str) {
-    buffer.clear();
-    buffer.reserve(name.len() + 1 + reference.len());
-    buffer.push_str(name);
-    buffer.push('@');
-    buffer.push_str(reference);
-}
-
-pub(crate) fn linked_importer(from: &str, target: &str) -> String {
-    let mut segments = Vec::new();
-    for segment in from.split('/').chain(target.split('/')) {
-        match segment {
-            "" | "." => {}
-            ".." if segments.last().is_some_and(|last| *last != "..") => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    if segments.is_empty() {
-        ".".into()
-    } else {
-        segments.join("/")
-    }
-}
+pub(crate) use pin::write_snapshot_key;
 
 pub(crate) struct PnpmManager<'a> {
     pub specifier: &'a str,
@@ -279,7 +284,7 @@ impl<'a> PnpmManager<'a> {
             }
             None => (Some(engines), None),
         };
-        if runner.is_none_or(|v| v.major() >= 11)
+        if crate::RunnerSemantics::for_version(runner).reads_dev_engines()
             && let Some(engine) =
                 engine.filter(|e| e["name"].as_str().is_some_and(|s| !s.is_empty()))
         {
@@ -296,7 +301,7 @@ impl<'a> PnpmManager<'a> {
         let (specifier, version) = legacy?;
         Some(Self {
             specifier,
-            requires_pin: version.major() >= 12,
+            requires_pin: crate::RunnerSemantics::for_version(Some(&version)).native_resolver(),
             on_fail: None,
         })
     }
@@ -310,57 +315,12 @@ fn legacy_pnpm(manifest: &Value) -> Option<(&str, node_semver::Version)> {
 }
 
 pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>) {
-    let bytes = rule.as_bytes();
-    // nodejs-semver uses JavaScript's whitespace definition.
-    let whitespace = |c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}';
-    let mut delimiter = None;
-    for (i, c) in rule.char_indices() {
-        if c != '>' || i == 0 || bytes.get(i + 1) == Some(&b'=') {
-            continue;
-        }
-        let prev = rule[..i].chars().next_back().expect("nonempty prefix");
-        let segment_start = delimiter.map_or(0, |d| d + 1);
-        if !whitespace(prev) {
-            let tilde_range = prev == '~'
-                && pin::selector(rule[segment_start..i].trim_matches(whitespace))
-                    .1
-                    .is_some();
-            if !matches!(prev, '|' | '@' | ',') && !tilde_range {
-                delimiter = Some(i);
-            }
-            continue;
-        }
-        let before = rule[..i].trim_end_matches(whitespace);
-        let after = rule[i + 1..].trim_start_matches(whitespace);
-        if before.is_empty()
-            || after.is_empty()
-            || before.ends_with(['|', '@', ','])
-            || after.starts_with('=')
-        {
-            continue;
-        }
-        // Only treat `> <after>` as a semver comparator when the active package
-        // segment since the previous parent delimiter has an `@<range>` and
-        // `><after>` parses as a semver range.
-        let segment = rule[segment_start..i].trim_matches(whitespace);
-        if pin::selector(segment).1.is_some() {
-            let mut probe = String::with_capacity(after.len() + 1);
-            probe.push('>');
-            probe.push_str(after);
-            if probe.parse::<node_semver::Range>().is_ok() {
-                continue;
-            }
-        }
-        delimiter = Some(i);
-    }
-    let (parent, target) = delimiter.map_or((None, rule), |i| {
-        (
-            Some(rule[..i].trim_end_matches(whitespace)),
-            rule[i + 1..].trim_start_matches(whitespace),
-        )
-    });
-    let (name, range) = pin::selector(target);
-    (parent, name, range)
+    pin::split_override(rule, |after| {
+        let mut probe = String::with_capacity(after.len() + 1);
+        probe.push('>');
+        probe.push_str(after);
+        probe.parse::<node_semver::Range>().is_ok()
+    })
 }
 
 pub(crate) fn override_scope(rule: &str) -> (&str, Option<&str>) {
@@ -413,29 +373,43 @@ pub(crate) fn catalog_name(specifier: &str) -> Option<&str> {
         .map(|name| if name.is_empty() { "default" } else { name })
 }
 
-/// Relative POSIX path from workspace importer `from` to `to` (`.` when equal).
-/// Returns `None` if stepping out of `from` would have to descend back through
-/// an unnamed ancestor above `.` (i.e., `from` has more leading `..` than `to`).
-pub(crate) fn relative_path(from: &str, to: &str) -> Option<String> {
-    let from: Vec<_> = from
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let to: Vec<_> = to
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    if from[common..].contains(&"..") {
-        return None;
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn named_and_full_snapshot_forms_use_the_same_precedence() {
+        let reference = "real@file:vendor/pkg(host@2.0.0)";
+        let named = format!("alias@{reference}");
+        let mut entries = json!({(&named):{"named":true},(reference):{"full":true}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let locator = pin::SnapshotLocator::from_raw(reference).unwrap();
+        let mut scratch = String::new();
+        for (expected, present) in [
+            (named.as_str(), true),
+            (reference, true),
+            (named.as_str(), false),
+        ] {
+            let key = typed_snapshot_key("alias", locator, Some(&entries));
+            assert_eq!(key.as_str(), expected);
+            assert_eq!(snapshot_key("alias", reference, Some(&entries)), expected);
+            let found = resolve_snapshot_record("alias", locator, Some(&entries), &mut scratch);
+            assert_eq!(
+                found.map(|(k, _)| k.into_str()),
+                present.then_some(expected)
+            );
+            assert_eq!(scratch, named);
+            if present {
+                assert!(entries.remove(expected).is_some());
+            }
+        }
+        assert_eq!(
+            typed_snapshot_key("alias", locator, None).into_string(),
+            named
+        );
+        assert!(resolve_snapshot_record("alias", locator, None, &mut scratch).is_none());
     }
-    let relative = std::iter::repeat_n("..", from.len() - common)
-        .chain(to[common..].iter().copied())
-        .collect::<Vec<_>>()
-        .join("/");
-    Some(if relative.is_empty() {
-        ".".into()
-    } else {
-        relative
-    })
 }

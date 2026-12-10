@@ -1,6 +1,7 @@
 mod discovery;
 mod npmrc;
 mod patterns;
+mod specifiers;
 
 use locksmith::workspace_file_path;
 use std::{
@@ -187,7 +188,8 @@ impl Project {
         let root = manifest.unwrap_or_else(|| json!({}));
         let recorded_version = if recorded_version.is_none()
             && pnpm_version(&root).is_none_or(|v| {
-                v.major() < 11 && root["devEngines"].get("packageManager").is_some()
+                locksmith::RunnerSemantics::for_version(Some(&v)).legacy_settings()
+                    && root["devEngines"].get("packageManager").is_some()
             }) {
             read("pnpm-lock.yaml", false)?
                 .as_deref()
@@ -281,8 +283,8 @@ pub fn settings(
     version: Option<&node_semver::Version>,
     mut read: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<(Value, bool)> {
-    let legacy = version.is_none_or(|v| v.major() < 11);
-    let pnpm9 = version.is_some_and(|v| v.major() == 9);
+    let semantics = locksmith::RunnerSemantics::for_version(version);
+    let legacy = semantics.legacy_settings();
     let mut config = match root.get("pnpm").filter(|_| legacy) {
         Some(v) if v.is_object() => v.clone(),
         Some(_) => {
@@ -291,13 +293,13 @@ pub fn settings(
         None => json!({}),
     };
     let manifest_settings = config.as_object_mut().expect("manifest settings");
-    // Membership is declared in pnpm-workspace.yaml, including the omitted-key default.
-    manifest_settings.remove("packages");
-    // Read this hook setting only from the configuration files supported by pnpm.
-    manifest_settings.remove("ignorePnpmfile");
     if version.is_some() {
-        // The peer suffix limit is a config file setting.
-        manifest_settings.remove("peersSuffixMaxLength");
+        manifest_settings.retain(|name, _| semantics.legacy_manifest_setting(name));
+    } else {
+        // Without a runner version we retain legacy settings, but membership
+        // and the hook disable flag still come from workspace configuration.
+        manifest_settings.remove("packages");
+        manifest_settings.remove("ignorePnpmfile");
     }
     if legacy && let Some(resolutions) = root.get("resolutions") {
         let mut overrides = resolutions
@@ -314,40 +316,83 @@ pub fn settings(
         }
         config["overrides"] = overrides.into();
     }
+    // pnpm's legacy install command reapplies the root-manifest options after
+    // loading workspace YAML. Keep the authored manifest mapping separately
+    // so that an actual root declaration has precedence. From 10.5.1 an empty
+    // override object is omitted by getOptionsFromRootManifest.
+    let manifest_options = if legacy && version.is_some() {
+        let settings = config.as_object_mut().expect("manifest settings");
+        if settings
+            .get("overrides")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.is_empty())
+        {
+            settings.remove("overrides");
+        }
+        std::mem::take(settings)
+    } else {
+        Default::default()
+    };
     if legacy && let Some(text) = read(".npmrc")? {
         npmrc::legacy_settings(&text, &mut config, version).map_err(|e| format!(".npmrc: {e}"))?;
     }
     let workspace = read("pnpm-workspace.yaml")?;
     if let Some(text) = &workspace {
         let settings: Option<serde_json::Map<String, Value>> =
-            serde_saphyr::from_str(text).map_err(|e| format!("pnpm-workspace.yaml: {e}"))?;
+            if semantics.grouped_package_maps() {
+                serde_saphyr::from_str::<Option<specifiers::WorkspaceSpecifiers>>(text)
+                    .map(|settings| settings.map(|settings| settings.0))
+            } else {
+                serde_saphyr::from_str(text)
+            }
+            .map_err(|e| format!("pnpm-workspace.yaml: {e}"))?;
         if let Some(mut settings) = settings {
-            if version.is_some_and(|v| v < &node_semver::Version::from((10, 5, 0)))
+            if semantics.requires_workspace_packages_key()
                 && !settings.is_empty()
                 && !settings.contains_key("packages")
             {
                 return Err("pnpm-workspace.yaml: this pnpm version requires packages in a nonempty workspace configuration".into());
             }
-            // pnpm 10.6 added .npmrc options to pnpm-workspace.yaml.
-            if version.is_some_and(|v| v < &node_semver::Version::from((10, 6, 0))) {
-                settings.remove("ignorePnpmfile");
-                settings.remove("peersSuffixMaxLength");
+            use locksmith::WorkspaceSettingsPolicy;
+            let source = semantics.workspace_settings();
+            if source != WorkspaceSettingsPolicy::GeneralSettings {
+                settings.retain(|name, _| {
+                    matches!(name.as_str(), "packages" | "catalog" | "catalogs")
+                        || (source == WorkspaceSettingsPolicy::LegacySettings
+                            && semantics.legacy_manifest_setting(name))
+                });
             }
-            if pnpm9 {
-                // pnpm 9 takes these resolver settings from .npmrc.
-                for key in [
-                    "injectWorkspacePackages",
-                    "autoInstallPeers",
-                    "addMissingPeerTypes",
-                    "ignoredOptionalDependencies",
-                ] {
-                    settings.remove(key);
-                }
+            if semantics.masks_yaml_overrides() {
+                settings.remove("overrides");
             }
             config.as_object_mut().unwrap().extend(settings);
         }
     }
-    if let Some(rules) = config.get_mut("overrides").and_then(Value::as_object_mut) {
+    config.as_object_mut().unwrap().extend(manifest_options);
+    if semantics.workspace_config_includes()
+        && config.get("include").is_some_and(|include| {
+            !include.is_null()
+                && !include.as_object().is_some_and(|map| map.is_empty())
+                && !include.as_array().is_some_and(|list| list.is_empty())
+        })
+    {
+        return Err(
+            "pnpm workspace configuration includes require resolving delegated settings".into(),
+        );
+    }
+    if let Some(overrides) = config.get_mut("overrides").and_then(Value::as_object_mut) {
+        // pnpm 12.24 added grouped settings. A flat selector named "rules"
+        // remains valid when its replacement is a string.
+        let grouped = semantics.grouped_package_maps()
+            && overrides.get("rules").is_some_and(Value::is_object);
+        let rules = if grouped {
+            overrides
+                .get_mut("rules")
+                .and_then(Value::as_object_mut)
+                .expect("grouped override rules")
+        } else {
+            overrides
+        };
         for (selector, spec) in rules {
             if let Some(name) = spec.as_str().and_then(|s| s.strip_prefix('$')) {
                 *spec = Value::from(locksmith::root_override(Some(root), selector, name)?);
@@ -473,4 +518,73 @@ pub fn file_inputs_with_depth(config: &Value, max_parent_depth: usize) -> Result
         }
     }
     Ok(paths)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_patch_settings_account_for_the_10_6_0_manifest_regression() {
+    let root = json!({"pnpm":{"patchedDependencies":{"pkg@1":"root.patch"}}});
+    for (version, expected) in [
+        ("10.5.0", "root.patch"),
+        ("10.6.0", "workspace.patch"),
+        ("10.6.1", "root.patch"),
+    ] {
+        let (config, _) = settings(&root, Some(&version.parse().unwrap()), |path| {
+            Ok((path == "pnpm-workspace.yaml")
+                .then(|| "packages: []\npatchedDependencies: {pkg@1: workspace.patch}\n".into()))
+        })
+        .unwrap();
+        assert_eq!(config["patchedDependencies"]["pkg@1"], expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_root_manifest_settings_preserve_release_specific_allowlist() {
+    // Cover the settings extractors' minor release boundaries through the
+    // actual source reader, rather than only checking the version profile.
+    for (name, value, before, introduced) in [
+        (
+            "configDependencies",
+            json!({"workspace-config":"1.0.0"}),
+            "10.4.0",
+            "10.5.0",
+        ),
+        (
+            "ignoredBuiltDependencies",
+            json!(["builder"]),
+            "10.4.0",
+            "10.5.0",
+        ),
+        ("allowUnusedPatches", json!(true), "10.6.1", "10.7.0"),
+        ("ignorePatchFailures", json!(true), "10.6.1", "10.7.0"),
+        ("auditConfig", json!({"ignoreCves":[]}), "10.7.0", "10.8.0"),
+        (
+            "executionEnv",
+            json!({"nodeVersion":"22.0.0"}),
+            "10.10.0",
+            "10.11.0",
+        ),
+        (
+            "updateConfig",
+            json!({"ignoreDependencies":["leaf"]}),
+            "10.10.0",
+            "10.11.0",
+        ),
+        ("allowBuilds", json!({"builder":true}), "10.25.0", "10.26.0"),
+        ("requiredScripts", json!(["build"]), "10.27.0", "10.28.0"),
+    ] {
+        let root = json!({"pnpm":{(name):value}});
+        for (runner, expected) in [
+            (Some(before), None),
+            (Some(introduced), Some(&value)),
+            (Some("10.34.9"), Some(&value)),
+            (Some("11.0.0"), None),
+            (None, Some(&value)),
+        ] {
+            let version = runner.map(|runner| runner.parse().unwrap());
+            let (effective, _) = settings(&root, version.as_ref(), |_| Ok(None)).unwrap();
+            assert_eq!(effective.get(name), expected, "{name}: {runner:?}");
+        }
+    }
 }

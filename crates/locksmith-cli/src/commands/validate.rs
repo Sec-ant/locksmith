@@ -202,12 +202,7 @@ fn check(
                 io(e)
             }
         })?;
-        if config
-            .pnpm_version
-            .as_ref()
-            .is_some_and(|v| v.major() >= 12)
-            && !file.starts_with(boundary)
-        {
+        if config.runner_semantics().native_resolver() && !file.starts_with(boundary) {
             return Err(invalid());
         }
         let contents = workspace::read_regular_file(&file)

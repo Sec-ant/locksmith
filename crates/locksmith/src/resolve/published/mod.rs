@@ -20,28 +20,22 @@ use crate::{
     model::pin::reference,
 };
 
-// These pnpm releases started recording a declared peer even when only its
-// ordinary dependency supplied it in the resolved graph (pnpm issue #17056).
-fn records_fallback_peers(config: &WorkspaceConfig) -> bool {
-    use node_semver::Version;
-    config
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| match v.major() {
-            11 => v >= &Version::from((11, 28, 7)),
-            12 => v >= &Version::from((12, 15, 0)),
-            major => major > 12,
-        })
-}
-
 /// The edges and peers pnpm resolves from a published manifest once the
 /// workspace overrides apply.
 #[derive(Default)]
 struct PublishedDeclarations {
-    /// Group and selector by alias, in manifest order.
-    ordinary: IndexMap<String, (&'static str, String)>,
+    /// Ordinary declarations by alias, in manifest order.
+    ordinary: IndexMap<String, OrdinaryDeclaration>,
     /// Range and optionality by peer name.
     peers: BTreeMap<String, (String, bool)>,
+}
+
+struct OrdinaryDeclaration {
+    group: &'static str,
+    specifier: String,
+    /// The effective edge was synthesized from a non-range peer override,
+    /// not from an authored ordinary dependency.
+    promoted_peer: bool,
 }
 
 impl PublishedDeclarations {
@@ -53,25 +47,22 @@ impl PublishedDeclarations {
     }
 }
 
+fn bundles(raw: &Value, name: &str) -> bool {
+    raw.get("bundledDependencies")
+        .or_else(|| raw.get("bundleDependencies"))
+        .is_some_and(|v| v == true || v.as_array().is_some_and(|a| a.iter().any(|v| v == name)))
+}
+
 fn published_declarations(
     raw: &Value,
     key: &str,
     rules: &manifest::Overrides<'_>,
     config: &WorkspaceConfig,
 ) -> Result<PublishedDeclarations, LockfileError> {
-    let bundle = raw
-        .get("bundledDependencies")
-        .or_else(|| raw.get("bundleDependencies"));
     // pnpm 9.15.1 removed a package's own name from its peer requirements.
-    let exclude_self = config
-        .pnpm_version
-        .as_ref()
-        .is_none_or(|v| v >= &node_semver::Version::from((9, 15, 1)));
+    let exclude_self = config.runner_semantics().excludes_self_peer();
     // pnpm 12 before 12.17 used the promoted selector for an existing optional edge.
-    let promotes_over_optional = config
-        .pnpm_version
-        .as_ref()
-        .is_some_and(|v| v.major() == 12 && v < &node_semver::Version::from((12, 17, 0)));
+    let promotes_over_optional = manifest::promotes_over_optional(config);
     let own_name = raw["name"].as_str();
     let ignores_optional = rules.optional_exclusion()?;
     let mut declarations = PublishedDeclarations::default();
@@ -102,15 +93,19 @@ fn published_declarations(
             };
             let promoted = group == "peerDependencies"
                 && replacement.is_some()
-                && !manifest::valid_peer_range(&spec);
+                && !manifest::valid_peer_range(&spec, config);
             // pnpm drops a same-name ordinary edge when ignoring an optional
             // dependency. The peer's original range then applies again.
-            let restore_peer = promoted && removed_optional.contains(name.as_str());
+            let restore_peer = promoted
+                && (removed_optional.contains(name.as_str())
+                    || !manifest::promotes_nonrange_peers(config));
             if restore_peer {
                 spec = Cow::Borrowed(value);
             }
             if group == "peerDependencies" && (!promoted || restore_peer) {
-                if !exclude_self || own_name != Some(name) {
+                if (!exclude_self || own_name != Some(name))
+                    && !effective_optional.contains(name.as_str())
+                {
                     let optional = raw["peerDependenciesMeta"][name]["optional"] == true;
                     declarations
                         .peers
@@ -125,32 +120,63 @@ fn published_declarations(
                 }
                 // Bundling removes the snapshot edge, but the declaration still applies.
                 effective_optional.insert(name.as_str());
+                if super::unresolvable_optional_release(group, &spec, config) {
+                    continue;
+                }
             }
             if (group == "dependencies" && raw["optionalDependencies"].get(name).is_some())
-                || bundle.is_some_and(|v| {
-                    v == true || v.as_array().is_some_and(|a| a.iter().any(|v| v == name))
-                })
+                || bundles(raw, name)
             {
                 continue;
             }
             let group = if promoted {
-                match declarations.ordinary.get(name) {
-                    Some(("optionalDependencies", _)) if promotes_over_optional => {
-                        "optionalDependencies"
+                // Modern pnpm resolves optional declaration precedence
+                // before attempting the release. A bundled or unresolvable
+                // optional still suppresses a same-name promoted peer.
+                if effective_optional.contains(name.as_str()) && !promotes_over_optional {
+                    continue;
+                }
+                // Recent runners retain the authored peer metadata when a
+                // promoted dependency itself supplies that peer. It remains
+                // package metadata, not an external scope requirement.
+                if manifest::records_fallback_peers(config)
+                    && !effective_optional.contains(name.as_str())
+                    && (!exclude_self || own_name != Some(name))
+                {
+                    declarations.peers.insert(
+                        name.clone(),
+                        (
+                            value.to_owned(),
+                            raw["peerDependenciesMeta"][name]["optional"] == true,
+                        ),
+                    );
+                }
+                if effective_optional.contains(name.as_str()) {
+                    // Earlier native runners promote into the optional
+                    // group rather than turning it into a required edge.
+                    if super::unresolvable_optional_release("optionalDependencies", &spec, config) {
+                        declarations.ordinary.shift_remove(name);
+                        continue;
                     }
-                    Some(("optionalDependencies", _)) => continue,
-                    _ => "dependencies",
+                    "optionalDependencies"
+                } else {
+                    "dependencies"
                 }
             } else {
                 group
             };
-            declarations
-                .ordinary
-                .insert(name.clone(), (group, spec.into_owned()));
+            declarations.ordinary.insert(
+                name.clone(),
+                OrdinaryDeclaration {
+                    group,
+                    specifier: spec.into_owned(),
+                    promoted_peer: promoted,
+                },
+            );
         }
     }
     // Optional metadata alone can declare a peer without a selector.
-    let fallback = records_fallback_peers(config);
+    let fallback = manifest::records_fallback_peers(config);
     for (name, meta) in graph::section(raw, "peerDependenciesMeta")
         .into_iter()
         .flatten()
@@ -165,6 +191,8 @@ fn published_declarations(
             && (!exclude_self || own_name != Some(name))
             && !effective_optional.contains(name.as_str())
             && !suppress_fallback
+            && !(manifest::removes_metadata_only_peers(config)
+                && rules.select(raw, name, "*")? == Some("-"))
         {
             declarations.peers.insert(name.clone(), ("*".into(), true));
         }
@@ -187,7 +215,11 @@ fn request(error: LockfileError, lookup: Option<RegistryRequest>) -> LockfileErr
 
 fn lookup(name: &str, spec: &str, config: &WorkspaceConfig) -> Option<RegistryRequest> {
     let spec = config.catalog_specifier(name, spec)?;
-    RegistryRequest::version(name, config.registry_specifier(spec))
+    RegistryRequest::version(
+        name,
+        config.registry_specifier(spec),
+        config.runner_semantics(),
+    )
 }
 
 pub(crate) fn need_version(
@@ -222,7 +254,7 @@ pub(crate) fn missing_locked(
     ))
 }
 
-fn need_publication(
+pub(crate) fn need_publication(
     path: &[&str],
     lookup: Option<RegistryRequest>,
     config: &WorkspaceConfig,
@@ -277,6 +309,256 @@ pub(crate) fn declaration(
     } else {
         vec!["snapshots", key, name]
     };
+    let raw = published_manifest(registry, config, package, key, &path, reason)?;
+    dependency_declaration(&raw, group, name, &path)
+}
+
+pub(crate) struct EffectiveOrdinaryDeclaration {
+    pub(crate) group: &'static str,
+    pub(crate) specifier: String,
+    pub(crate) overridden: bool,
+}
+
+/// Verify a publication and project its ordinary edge independently of the
+/// dependency group a candidate happened to record. A confirmed absent edge
+/// is distinct from missing publication evidence.
+pub(crate) fn effective_ordinary_declaration(
+    registry: Option<&RegistryMetadata>,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+    reason: &str,
+) -> Result<Option<EffectiveOrdinaryDeclaration>, LockfileError> {
+    let key = pin::package_key(key);
+    let path = ["snapshots", key, name];
+    let raw = published_manifest(registry, config, package, key, &path, reason)?;
+    let mut projected = published_declarations(&raw, key, rules, config)?;
+    let Some(decl) = projected.ordinary.shift_remove(name) else {
+        return Ok(None);
+    };
+    // A promoted peer has a selected override by construction. Ordinary
+    // declarations may instead be the immutable authored selector.
+    let overridden = decl.promoted_peer
+        || rules
+            .select(
+                &raw,
+                name,
+                raw[decl.group][name]
+                    .as_str()
+                    .expect("projected ordinary declaration originates in publication"),
+            )?
+            .is_some();
+    Ok(Some(EffectiveOrdinaryDeclaration {
+        group: decl.group,
+        specifier: decl.specifier,
+        overridden,
+    }))
+}
+
+/// Effective role of a declaration, as computed by the same publication
+/// projection used for newly introduced releases.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ExposedDependency {
+    Peer(String, bool),
+    Ordinary {
+        group: &'static str,
+        specifier: String,
+        peer_metadata: Option<(String, bool)>,
+    },
+}
+
+/// A role established by publication or installed evidence. Confirmed
+/// absence is distinct from the caller having no decision/evidence.
+pub(super) enum KnownDependencyRole {
+    Absent,
+    Present(ExposedDependency),
+}
+
+impl From<Option<ExposedDependency>> for KnownDependencyRole {
+    fn from(role: Option<ExposedDependency>) -> Self {
+        match role {
+            Some(role) => Self::Present(role),
+            None => Self::Absent,
+        }
+    }
+}
+
+impl PublishedDeclarations {
+    fn role(&self, name: &str) -> Option<ExposedDependency> {
+        if let Some(declaration) = self.ordinary.get(name) {
+            Some(ExposedDependency::Ordinary {
+                group: declaration.group,
+                specifier: declaration.specifier.clone(),
+                peer_metadata: self.peers.get(name).cloned(),
+            })
+        } else {
+            self.peers
+                .get(name)
+                .map(|(range, optional)| ExposedDependency::Peer(range.clone(), *optional))
+        }
+    }
+}
+
+/// Reconstruct the final declaration role from the same publication used
+/// for registry expansion.
+pub(super) fn exposed_peer(
+    sources: &super::GraphSources<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+) -> Result<KnownDependencyRole, LockfileError> {
+    let key = pin::package_key(key);
+    let raw = published_manifest(
+        sources.registry,
+        sources.configuration,
+        package,
+        key,
+        &["packages", key, "peerDependencies", name],
+        "original peer declaration is required after removing an ordinary optional dependency",
+    )?;
+    Ok(
+        published_declarations(&raw, key, &sources.final_rules, sources.configuration)?
+            .role(name)
+            .into(),
+    )
+}
+
+/// Compare publication roles under both rule/runner contexts once per
+/// affected release. Each locked edge must still select its own witness and
+/// resolve its pin in its own provider scope.
+pub(super) struct PublishedRoleTransitions {
+    before: PublishedDeclarations,
+    after: PublishedDeclarations,
+    optional: BTreeSet<String>,
+    peers: BTreeSet<String>,
+}
+
+impl PublishedRoleTransitions {
+    pub(super) fn load(
+        sources: &super::GraphSources<'_>,
+        side: usize,
+        package: &Value,
+        key: &str,
+        name: &str,
+    ) -> Result<Self, LockfileError> {
+        let key = pin::package_key(key);
+        let path = ["snapshots", key, name];
+        let raw = published_manifest(
+            sources.registry,
+            sources.configuration,
+            package,
+            key,
+            &path,
+            "original dependency declaration is required after changing the override runner policy",
+        )?;
+        // Preserve the precise edge diagnostic for malformed input before
+        // computing release-wide projections.
+        for group in ["optionalDependencies", "peerDependencies"] {
+            dependency_declaration(&raw, group, name, &path)?;
+        }
+        let source = &sources.inputs[side].rules;
+        let before = published_declarations(&raw, key, source, source.configuration())?;
+        let after = published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
+        let declared_names = |group| -> BTreeSet<String> {
+            graph::section(&raw, group)
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        Ok(Self {
+            before,
+            after,
+            optional: declared_names("optionalDependencies"),
+            peers: declared_names("peerDependencies")
+                .into_iter()
+                .chain(
+                    graph::section(&raw, "peerDependenciesMeta")
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, meta)| meta["optional"] == true)
+                        .map(|(name, _)| name.clone()),
+                )
+                .collect(),
+        })
+    }
+
+    pub(super) fn transition(
+        &self,
+        name: &str,
+        recorded_group: Option<&str>,
+    ) -> Option<KnownDependencyRole> {
+        if !self.optional.contains(name) && !self.peers.contains(name) {
+            return None;
+        }
+        let before = self.before.role(name);
+        let after = self.after.role(name);
+        // Only a recorded promoted edge needs role recovery when its role
+        // is otherwise unchanged: ordinary repair cannot find its authored
+        // declaration. An authored ordinary optional must retain its locked
+        // compatible pin, even when the manifest also declared a peer.
+        let ordinary_peer_role = self.after.ordinary.get(name).is_some_and(|declaration| {
+            declaration.promoted_peer && recorded_group == Some(declaration.group)
+        });
+        let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
+        (before != after || ordinary_peer_role || external_peer_role).then(|| after.into())
+    }
+
+    /// A promoted ordinary edge with the same authored group and selector
+    /// retains its prior pin preference, even if its fallback peer metadata
+    /// changes. The resolver still verifies that pin in the final policy.
+    pub(super) fn retains_promoted_pin(&self, name: &str, recorded_group: Option<&str>) -> bool {
+        self.before
+            .ordinary
+            .get(name)
+            .zip(self.after.ordinary.get(name))
+            .is_some_and(|(before, after)| {
+                before.promoted_peer
+                    && after.promoted_peer
+                    && before.group == after.group
+                    && before.specifier == after.specifier
+                    && recorded_group == Some(after.group)
+            })
+    }
+}
+
+/// Metadata can record a local peer fallback even though the ordinary edge
+/// supplies that dependency. Export only external peer requirements when
+/// installing a newly materialized publication.
+pub(super) fn external_requirements(
+    sources: &super::GraphSources<'_>,
+    doc: &Value,
+    key: &str,
+    mut names: BTreeSet<String>,
+) -> Result<BTreeSet<String>, LockfileError> {
+    if names.is_empty() {
+        return Ok(names);
+    }
+    let release = pin::package_key(key);
+    let raw = published_manifest(
+        sources.registry,
+        sources.configuration,
+        &doc["packages"][release],
+        release,
+        &["packages", release, "peerDependencies"],
+        "published declarations are required to identify external peer requirements",
+    )?;
+    let declarations =
+        published_declarations(&raw, release, &sources.final_rules, sources.configuration)?;
+    names.retain(|name| !declarations.ordinary.contains_key(name));
+    Ok(names)
+}
+
+fn published_manifest<'a>(
+    registry: Option<&'a RegistryMetadata>,
+    config: &WorkspaceConfig,
+    package: &Value,
+    key: &str,
+    path: &[&str],
+    reason: &str,
+) -> Result<Cow<'a, Value>, LockfileError> {
     let lookup = if !config.resolution.has_pnpmfile() || registry.is_some_and(|r| r.hook_processed)
     {
         RegistryRequest::manifest(key)
@@ -286,10 +568,10 @@ pub(crate) fn declaration(
     let publication = lookup
         .as_ref()
         .and_then(|_| registry?.releases.get(key))
-        .ok_or_else(|| request(missing(&path, reason), lookup))?;
+        .ok_or_else(|| request(missing(path, reason), lookup))?;
     if package["resolution"].get("integrity") != publication.resolution.get("integrity") {
         return Err(missing(
-            &path,
+            path,
             "published distribution integrity differs from the locked release",
         ));
     }
@@ -298,23 +580,35 @@ pub(crate) fn declaration(
     } else {
         config.extend_manifest(&publication.manifest)?
     };
-    raw[group]
+    Ok(raw)
+}
+
+fn dependency_declaration(
+    raw: &Value,
+    group: &str,
+    name: &str,
+    path: &[&str],
+) -> Result<Option<String>, LockfileError> {
+    let Some(entries) = raw.get(group) else {
+        return Ok(None);
+    };
+    let entries = entries
+        .as_object()
+        .ok_or_else(|| missing(path, "invalid published dependency declaration"))?;
+    entries
         .get(name)
         .map(|v| {
             v.as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| missing(&path, "invalid published dependency declaration"))
+                .ok_or_else(|| missing(path, "invalid published dependency declaration"))
         })
         .transpose()
 }
 
 pub(super) fn catalog_version<'a>(
-    config: &WorkspaceConfig,
     registry: Option<&'a RegistryMetadata>,
-    name: &str,
-    specifier: &str,
+    (actual, range): (&str, &str),
 ) -> Option<&'a str> {
-    let (actual, range) = config.registry_request(name, specifier);
     registry?
         .selected_direct(actual, range)?
         .rsplit_once('@')
@@ -472,7 +766,7 @@ fn required_releases<'r>(
                                     )
                                 })
                                 || spec.starts_with("catalog:")
-                                    && accepts_pin(name, spec, reference, metadata, Some(config))
+                                    && accepts_pin(name, spec, reference, metadata, config)
                         })
                 }),
             );
@@ -511,6 +805,7 @@ fn required_releases<'r>(
 pub(super) fn records(
     context: &MergeContext<'_>,
     metadata: &Value,
+    catalogs: &super::metadata::CatalogInterpretations<'_>,
     docs: [&Value; 3],
     order: [usize; 3],
     repair: Option<&Value>,
@@ -570,10 +865,10 @@ pub(super) fn records(
             for (name, spec) in declarations
                 .ordinary
                 .iter()
-                .map(|(n, (_, s))| (n, s))
+                .map(|(n, declaration)| (n, &declaration.specifier))
                 .chain(declarations.external_peers().map(|(n, (s, _))| (n, s)))
             {
-                if let Some(request) = lookup(name, spec, config) {
+                if let Some(request) = catalogs.registry_request(name, spec, config) {
                     needed.insert(request.name().to_owned());
                 }
             }
@@ -604,7 +899,7 @@ pub(super) fn records(
     let locked = |name: &str, spec: &str, request: &RegistryRequest| -> Option<String> {
         index.get(request.name())?.iter().find_map(|key| {
             let value = reference(name, key);
-            (accepts_pin(name, spec, &value, metadata, Some(config))
+            (catalogs.accepts_pin_from(name, spec, &value, metadata, metadata, config)
                 && desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
                     == Ok(patch::hash_in_key(key)))
             .then_some(value)
@@ -622,7 +917,7 @@ pub(super) fn records(
         for (name, field, spec, peer) in declarations
             .ordinary
             .iter()
-            .map(|(name, (group, spec))| (name, *group, spec, None))
+            .map(|(name, declaration)| (name, declaration.group, &declaration.specifier, None))
             .chain(
                 declarations
                     .external_peers()
@@ -643,7 +938,14 @@ pub(super) fn records(
                     // Another importer may supply this peer under a different
                     // selector. The workspace resolver applies its actual scope.
                     registry.peer_selections(req.name()).find(|key| {
-                        accepts_pin(name, spec, &reference(name, key), metadata, Some(config))
+                        catalogs.accepts_pin_from(
+                            name,
+                            spec,
+                            &reference(name, key),
+                            metadata,
+                            metadata,
+                            config,
+                        )
                     })
                 })?;
                 let hash =
@@ -653,7 +955,8 @@ pub(super) fn records(
                     hash.map_or_else(|| locator.clone(), |h| format!("{locator}(patch_hash={h})"));
                 Some(reference(name, &locator))
             };
-            let value = lookup(name, spec, config)
+            let value = catalogs
+                .registry_request(name, spec, config)
                 .and_then(|request| locked(name, spec, &request).or_else(|| published(&request)));
             if let Some(optional) = peer
                 && value.is_none()
@@ -668,10 +971,9 @@ pub(super) fn records(
                 continue;
             }
             let Some(value) = value else {
-                let error = need_version(
+                let error = need_publication(
                     &["snapshots", key, name],
-                    name,
-                    spec,
+                    catalogs.registry_request(name, spec, config),
                     config,
                     Some(registry),
                     format!("no locked resolution satisfies {spec}"),
@@ -754,4 +1056,221 @@ fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDecla
         }
     }
     package
+}
+
+#[cfg(test)]
+mod declaration_contracts {
+    use super::*;
+
+    #[test]
+    fn a_catalog_tag_header_can_witness_a_reachable_missing_release() {
+        let config = WorkspaceConfig::from_pnpm(&json!({"catalog":{"leaf":"latest"}})).unwrap();
+        let manifests =
+            BTreeMap::from([("app".into(), json!({"dependencies":{"leaf":"catalog:"}}))]);
+        let patches = BTreeMap::new();
+        let mut registry = RegistryMetadata::default();
+        registry.releases.insert(
+            "leaf@1.2.0".into(),
+            crate::model::registry::Publication {
+                manifest: json!({"name":"leaf","version":"1.2.0"}),
+                resolution: json!({"integrity":"sha512-test"}),
+            },
+        );
+        let context = MergeContext {
+            target: crate::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &patches,
+            registry: Some(&registry),
+        };
+        let doc = json!({"importers":{"app":{"dependencies":{
+            "leaf":{"specifier":"^1.0.0","version":"1.2.0"}
+        }}}});
+        let rules = manifest::Overrides::new(&doc, &config);
+        for (version, expected) in [("1.2.0", true), ("1.3.0", false)] {
+            let metadata =
+                json!({"catalogs":{"default":{"leaf":{"specifier":"latest","version":version}}}});
+            let required =
+                required_releases(&registry, Some(&doc), &context, &rules, &metadata).unwrap();
+            assert_eq!(
+                required.get(&"leaf@1.2.0".to_owned()).copied(),
+                expected.then_some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn peer_override_range_classification_uses_the_runner_grammar() {
+        let legacy_only = "1.0.900719925474100";
+        let raw = json!({"name":"consumer","version":"1.0.0","peerDependencies":{"leaf":"^1"}});
+        let document = json!({"settings":{"autoInstallPeers":false},"overrides":{"consumer>leaf":legacy_only}});
+        for (runner, expected_peer, ordinary) in [
+            ("10.34.9", Some(legacy_only), false),
+            ("11.28.12", Some(legacy_only), false),
+            ("12.14.0", None, true),
+            ("12.21.0", Some("^1"), false),
+        ] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&document, &runner.parse().unwrap()).unwrap();
+            let rules = manifest::Overrides::new(&document, &config);
+            let declarations =
+                published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
+            assert_eq!(
+                declarations.ordinary.contains_key("leaf"),
+                ordinary,
+                "{runner}"
+            );
+            assert_eq!(
+                manifest::declarations(&raw, &rules, ".")
+                    .unwrap()
+                    .contains_key("leaf"),
+                ordinary,
+                "{runner} importer"
+            );
+            assert_eq!(
+                declarations.peers.get("leaf").map(|(s, _)| s.as_str()),
+                expected_peer,
+                "{runner}"
+            );
+        }
+        let legacy =
+            WorkspaceConfig::from_pnpm_version(&document, &"10.34.9".parse().unwrap()).unwrap();
+        let native =
+            WorkspaceConfig::from_pnpm_version(&document, &"12.14.0".parse().unwrap()).unwrap();
+        let legacy_rules = manifest::Overrides::new(&document, &legacy);
+        let native_rules = manifest::Overrides::new(&document, &native);
+        assert!(!legacy_rules.same_applicable_rules(&native_rules, "leaf", "consumer", "1.0.0"));
+        assert!(!native_rules.same_applicable_rules(&legacy_rules, "leaf", "consumer", "1.0.0"));
+    }
+
+    #[test]
+    fn role_proof_preserves_unchanged_promoted_peers_without_creating_optional_edges() {
+        let key = "consumer@1.0.0";
+        let raw = json!({"name":"consumer","version":"1.0.0",
+            "dependencies":{"ordinary":"1.0.0"},
+            "optionalDependencies":{"both":"1.2.0","optional":"1.2.0"},
+            "peerDependencies":{"both":"^0.5","peer-only":"^0.5"}});
+        let doc = json!({"overrides":{
+            "consumer>both@^0.5":"npm:replacement@0.5.0",
+            "consumer>peer-only@^0.5":"npm:replacement@0.5.0"
+        }});
+        let project = |runner: &str| {
+            let configuration =
+                WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
+            let rules = manifest::Overrides::new(&doc, &configuration);
+            published_declarations(&raw, key, &rules, &configuration).unwrap()
+        };
+        let transition = |before, after| PublishedRoleTransitions {
+            before: project(before),
+            after: project(after),
+            optional: BTreeSet::from(["both".into(), "optional".into()]),
+            peers: BTreeSet::from(["both".into(), "peer-only".into()]),
+        };
+        // A changed runner policy can leave a peer-only promoted edge exactly
+        // the same. Preserve the effective alias even though the original
+        // publication never authored it as an ordinary dependency.
+        let early = transition("11.28.12", "12.15.0");
+        assert!(early.before.role("peer-only") == early.after.role("peer-only"));
+        assert!(early.retains_promoted_pin("peer-only", Some("dependencies")));
+        assert!(!early.retains_promoted_pin("peer-only", None));
+        assert!(!early.retains_promoted_pin("both", Some("optionalDependencies")));
+        assert!(!early.retains_promoted_pin("ordinary", Some("dependencies")));
+        // New fallback peer metadata does not redefine the ordinary edge.
+        assert!(
+            transition("11.28.6", "11.28.12")
+                .retains_promoted_pin("peer-only", Some("dependencies"))
+        );
+        assert!(
+            matches!(early.transition("peer-only", Some("dependencies")),
+            Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"dependencies",specifier,peer_metadata:Some((range,false))}))
+                if specifier=="npm:replacement@0.5.0" && range=="^0.5")
+        );
+        assert!(
+            matches!(early.transition("both", Some("optionalDependencies")),
+            Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+                if specifier=="npm:replacement@0.5.0")
+        );
+        assert!(early.transition("optional", None).is_none());
+        assert!(early.transition("ordinary", Some("dependencies")).is_none());
+
+        // Before 12.17, a peer promotion can supply the optional group.
+        // Its provenance, rather than the group name, makes recovery necessary.
+        let promoted_optional = transition("12.15.0", "12.16.0");
+        assert!(promoted_optional.before.role("both") == promoted_optional.after.role("both"));
+        assert!(promoted_optional.retains_promoted_pin("both", Some("optionalDependencies")));
+        assert!(
+            matches!(promoted_optional.transition("both", Some("optionalDependencies")),
+            Some(KnownDependencyRole::Present(ExposedDependency::Ordinary {group:"optionalDependencies",specifier,..}))
+                if specifier=="npm:replacement@0.5.0")
+        );
+        assert!(promoted_optional.transition("both", None).is_none());
+
+        let late = transition("11.28.12", "12.21.0");
+        assert!(!late.retains_promoted_pin("peer-only", Some("dependencies")));
+        assert!(matches!(late.transition("peer-only", Some("dependencies")),
+            Some(KnownDependencyRole::Present(ExposedDependency::Peer(range,false))) if range=="^0.5"));
+        // An unchanged optional fallback is not an instruction to synthesize
+        // a pin if an earlier installation omitted it for unrelated reasons.
+        assert!(late.before.role("both") == late.after.role("both"));
+        assert!(late.transition("both", None).is_none());
+        assert!(late.transition("both", Some("dependencies")).is_none());
+        assert!(
+            late.transition("both", Some("optionalDependencies"))
+                .is_none()
+        );
+        assert!(late.transition("optional", None).is_none());
+    }
+
+    #[test]
+    fn early_native_promotion_that_cannot_resolve_omits_the_optional_edge() {
+        let legacy_only = "1.0.900719925474100";
+        let raw = json!({"name":"consumer","version":"1.0.0",
+            "optionalDependencies":{"leaf":"1.2.0"},"peerDependencies":{"leaf":"^0.5"}});
+        let document = json!({"overrides":{"consumer>leaf@^0.5":legacy_only}});
+        // 12.15 promotes the non-range selector into the optional group;
+        // the selected release is outside the native resolver's grammar.
+        // 12.21 preserves the original ordinary optional declaration.
+        for (runner, omitted) in [("12.15.0", true), ("12.21.0", false)] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&document, &runner.parse().unwrap()).unwrap();
+            let rules = manifest::Overrides::new(&document, &config);
+            let declarations =
+                published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
+            if omitted {
+                assert!(declarations.role("leaf").is_none());
+            } else {
+                assert!(
+                    matches!(declarations.role("leaf"),Some(ExposedDependency::Ordinary{group:"optionalDependencies",specifier,..}) if specifier=="1.2.0")
+                );
+            }
+            assert!(declarations.peers.is_empty());
+        }
+    }
+
+    #[test]
+    fn published_dependency_group_distinguishes_absence_from_invalidity() {
+        let lookup = |raw: Value| {
+            dependency_declaration(&raw, "optionalDependencies", "leaf", &["consumer", "leaf"])
+        };
+        for raw in [
+            json!({}),
+            json!({"optionalDependencies": {"other":"1.0.0"}}),
+        ] {
+            assert_eq!(lookup(raw).unwrap(), None);
+        }
+        assert_eq!(
+            lookup(json!({"optionalDependencies":{"leaf":"1.2.0"}})).unwrap(),
+            Some("1.2.0".into())
+        );
+        for group in [
+            json!(null),
+            json!(["leaf"]),
+            json!(false),
+            json!("leaf"),
+            json!({"leaf":false}),
+        ] {
+            assert!(lookup(json!({"optionalDependencies":group})).is_err());
+        }
+    }
 }

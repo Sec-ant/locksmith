@@ -1,4 +1,4 @@
-name: YAML round-trip fuzzing
+name: Lockfile fuzzing
 
 on:
   schedule:
@@ -9,6 +9,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/locksmith/Cargo.toml'
+      - 'crates/locksmith/src/**'
+      - 'crates/locksmith/tests/support/graph/**'
       - 'justfile'
       - 'fuzz/**'
       - '.github/workflows/fuzz.yml'
@@ -17,9 +19,13 @@ permissions:
   contents: read
 
 jobs:
-  roundtrip:
+  fuzz:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [yaml_roundtrip, graph_operations]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -34,12 +40,12 @@ jobs:
       - run: cargo clippy --locked -p locksmith-fuzz --all-targets --all-features -- -D warnings
       - run: cargo install --locked cargo-fuzz --version '=0.13.1'
       - run: rustup toolchain install nightly --profile minimal
-      - run: just fuzz "$SECONDS_TO_RUN"
+      - run: just fuzz "$SECONDS_TO_RUN" "${{ matrix.target }}"
         env:
           SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '15' || '900' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: yaml-roundtrip-failure
-          path: fuzz/artifacts/yaml_roundtrip/
+          name: ${{ matrix.target }}-failure
+          path: fuzz/artifacts/${{ matrix.target }}/
           if-no-files-found: ignore

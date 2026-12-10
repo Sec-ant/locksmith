@@ -130,7 +130,7 @@ fn select_workspace<T, E: From<LockfileError> + Display>(
         duplicate_snapshots,
     );
     let side = match selected {
-        Ok(side) => side,
+        Ok(choice) => choice.side(),
         Err(mut error) => {
             // An older runner can reject settings valid for a newer candidate.
             let mut candidates = candidates.map(OnceCell::into_inner);

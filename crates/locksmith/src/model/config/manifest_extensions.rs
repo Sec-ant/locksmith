@@ -81,7 +81,7 @@ impl WorkspaceConfig {
     }
 
     fn sorted_extension_dependencies(&self) -> bool {
-        self.pnpm_version.as_ref().is_some_and(|v| v.major() >= 12)
+        self.runner_semantics().sorts_extension_dependencies()
     }
 
     /// Apply project package extensions to an authored manifest before readPackage.

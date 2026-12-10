@@ -52,10 +52,21 @@ pub(super) fn checked_checksum(doc: &Value, cfg: &WorkspaceConfig) -> Result<(),
     }
 }
 
+/// An unknown runner may interpret an npm: catalog as either a legacy
+/// package alias or an own-name shorthand; equal headers do not attest identity.
+pub(super) fn ambiguous_catalog_identity(config: &WorkspaceConfig) -> bool {
+    config.pnpm_version.is_none()
+        && config
+            .catalogs
+            .values()
+            .flat_map(|entries| entries.values())
+            .any(|specifier| config.registry_specifier(specifier) != specifier)
+}
+
 pub(super) fn apply(
-    baseline: &Lockfile,
+    baseline: &crate::lockfile::CheckedProjectLockfile<'_, '_>,
     candidate: &Lockfile,
-    [before, after]: [&WorkspaceConfig; 2],
+    after: &WorkspaceConfig,
     inputs: super::ChangeSet<'_>,
     registry: Option<&crate::RegistryMetadata>,
     inferred: bool,
@@ -66,9 +77,11 @@ pub(super) fn apply(
             .as_ref()
             .and_then(Value::as_object)
     }
-    let base = baseline
-        .project()
-        .ok_or_else(|| missing(&[], "missing baseline project lockfile"))?;
+    let checked = baseline.project();
+    let base = checked.document();
+    let before = checked
+        .configuration()
+        .expect("baseline checked against workspace configuration");
     let donor = candidate
         .project()
         .ok_or_else(|| missing(&[], "missing installed project lockfile"))?;
@@ -81,10 +94,26 @@ pub(super) fn apply(
         .into_iter()
         .flatten()
         .eq(rules(after).into_iter().flatten());
+    let docs = [base, donor];
+    let configs = [before, after];
+    let catalogs_changed =
+        before.catalogs != after.catalogs || base.get("catalogs") != donor.get("catalogs");
+    let catalog_evidence = if !catalogs_changed
+        && configs
+            .iter()
+            .any(|config| ambiguous_catalog_identity(config))
+    {
+        Some(rules::CatalogEvidence::new(docs, configs)?)
+    } else {
+        None
+    };
     if before == after
         && !changes_overrides
         && !changes_extensions
-        && base.get("catalogs") == donor.get("catalogs")
+        && !catalogs_changed
+        && !catalog_evidence
+            .as_ref()
+            .is_some_and(rules::CatalogEvidence::identities_changed)
     {
         return Ok(None);
     }
@@ -106,8 +135,10 @@ pub(super) fn apply(
     }
     checked_checksum(base, before)?;
     checked_checksum(donor, after)?;
-    let docs = [base, donor];
-    let configs = [before, after];
+    let catalog_evidence = match catalog_evidence {
+        Some(evidence) => evidence,
+        None => rules::CatalogEvidence::new(docs, configs)?,
+    };
     let header = override_header(docs, configs, root, changes_overrides)?;
     let names = if changes_overrides {
         rules::override_names(docs)
@@ -118,6 +149,20 @@ pub(super) fn apply(
     let overrides = manifest::Overrides::new(donor, after);
     let override_edits = changed_override_edges(docs, &baseline_overrides, &names, &overrides);
     let policy = config::ResolutionCompatibility::new(before, after, base);
+    let override_rules = &overrides;
+    let competing: HashSet<_> = override_edits
+        .iter()
+        .flat_map(|(&pkg, names)| {
+            let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
+            names
+                .iter()
+                .copied()
+                .filter(move |name| {
+                    rule_edges::competing_override(override_rules, name, parent, version)
+                })
+                .map(move |name| (pkg, name))
+        })
+        .collect();
     let affected = if changes_extensions || !override_edits.is_empty() {
         super::affected_by(base, |key| {
             let pkg = pin::package_key(key);
@@ -125,8 +170,10 @@ pub(super) fn apply(
                 || override_edits.get(pkg).is_some_and(|names| {
                     donor["snapshots"].get(key).is_none()
                         || names.iter().any(|n| {
-                            dependency(&base["snapshots"][key], n)
-                                != dependency(&donor["snapshots"][key], n)
+                            let retained = dependency(&base["snapshots"][key], n);
+                            retained != dependency(&donor["snapshots"][key], n)
+                                || (retained.is_some()
+                                    && (registry.is_some() || competing.contains(&(pkg, *n))))
                                 || ["peerDependencies", "peerDependenciesMeta"]
                                     .iter()
                                     .any(|f| {
@@ -140,12 +187,11 @@ pub(super) fn apply(
         BTreeSet::new()
     };
     let mut output = base.clone();
-    let catalog_roots =
-        if before.catalogs != after.catalogs || base.get("catalogs") != donor.get("catalogs") {
-            rules::catalogs(&mut output, docs, configs, &affected)?
-        } else {
-            RootChoices::new()
-        };
+    let catalog_roots = if catalogs_changed || catalog_evidence.identities_changed() {
+        rules::catalogs(&mut output, docs, configs, &affected, &catalog_evidence)?
+    } else {
+        RootChoices::new()
+    };
     match header {
         OverrideHeader::Keep => {}
         OverrideHeader::Replace(value) => output["overrides"] = value,
@@ -156,7 +202,14 @@ pub(super) fn apply(
                 .remove("overrides");
         }
     }
-    let roots = rules::importer_choices(docs, configs, &output, &names, catalog_roots)?;
+    let roots = rules::importer_choices(
+        docs,
+        configs,
+        &output,
+        &names,
+        catalog_roots,
+        &catalog_evidence,
+    )?;
     if let Some(checksum) = donor.get("packageExtensionsChecksum") {
         output["packageExtensionsChecksum"] = checksum.clone();
     } else {
@@ -194,7 +247,7 @@ pub(super) fn apply(
         unprojected = walk.materialize(&mut output)?;
     }
     Ok(Some((
-        baseline.converged_project(output, candidate),
+        baseline.lockfile().converged_project(output, candidate),
         Projection {
             roots,
             bindings,
@@ -413,14 +466,24 @@ impl Projector<'_> {
         }
         let [base, donor] = self.docs;
         let pkg = pin::package_key(old);
-        if base["packages"][pkg].get("resolution") != donor["packages"][pkg].get("resolution")
-            || !base["packages"][pkg]["resolution"]["integrity"].is_string()
-        {
-            return Err(missing(
+        let verified_artifact = base["packages"][pkg].get("resolution")
+            == donor["packages"][pkg].get("resolution")
+            && base["packages"][pkg]["resolution"]["integrity"].is_string();
+        let artifact_error = || {
+            missing(
                 &["packages", pkg],
                 "workspace edit requires the same verified package artifact",
             )
-            .into());
+            .into()
+        };
+        // An unchanged package can witness a no-op declaration edit even
+        // for a directory resolution without registry integrity. A different
+        // unverified package cannot prove that its declaration is the same.
+        if (!self.policy.unchanged(old) || self.override_edits.contains_key(pkg))
+            && !verified_artifact
+            && !graph::same_package(&base["packages"][pkg], &donor["packages"][pkg])
+        {
+            return Err(artifact_error());
         }
         let previous = &base["snapshots"][old];
         let installed = &donor["snapshots"][next];
@@ -444,11 +507,21 @@ impl Projector<'_> {
             }
             let witness = self.witness(name, &child, installed[group].get(name))?;
             let projected = self.visit(&child, &witness)?;
-            edit.bind_child(&donor["packages"][pkg], name, &child, projected);
+            if projected.key != child || !projected.peers.is_empty() {
+                edit.bind_child(&donor["packages"][pkg], name, &child, projected);
+            }
         }
         self.verify_local_providers(old, next, &mut edit)?;
         let mut body = edit.body;
         let result = self.parent(old, next, &mut body, edit.peers, edit.declared)?;
+        // Rule checking above must still complete successfully. Any direct
+        // metadata change already required artifact evidence before applying
+        // the rules; now require that evidence for graph/identity edits too.
+        if !verified_artifact
+            && (result.key != old || body != *previous || !result.peers.is_empty())
+        {
+            return Err(artifact_error());
+        }
         if let Some(existing) = self.records.get(&result.key) {
             if existing != &body {
                 return Err(ProjectionError::MixedPeers);
@@ -524,7 +597,7 @@ impl Projector<'_> {
                                 .any(|m| m.importer == id && m.before != m.after))
                     {
                         let fits = current["specifier"].as_str().is_some_and(|s| {
-                            catalog::accepts_pin(name, s, pin, output, Some(self.config))
+                            catalog::accepts_pin(name, s, pin, output, self.config)
                         });
                         if !fits {
                             continue;
@@ -532,8 +605,10 @@ impl Projector<'_> {
                     }
                     let next = self.witness(name, &old, current.get("version"))?;
                     let selected = self.visit(&old, &next)?;
-                    output["importers"][id][group][name]["version"] =
-                        pin::reference(name, &selected.key).into();
+                    if selected.key != old {
+                        output["importers"][id][group][name]["version"] =
+                            pin::reference(name, &selected.key).into();
+                    }
                     if !selected.peers.is_empty() {
                         bindings.push(bindings::Root {
                             id: id.clone(),

@@ -47,6 +47,23 @@ pub struct Lockfile {
     preserve_baseline: bool,
 }
 
+/// A checked lockfile with a required project graph. Configuration-dependent
+/// project operations cannot accidentally consume only an environment document.
+pub(crate) struct CheckedProjectLockfile<'doc, 'cfg> {
+    lockfile: &'doc Lockfile,
+    project: graph::CheckedGraph<'doc, 'cfg>,
+}
+
+impl<'doc, 'cfg> CheckedProjectLockfile<'doc, 'cfg> {
+    pub(crate) fn lockfile(&self) -> &'doc Lockfile {
+        self.lockfile
+    }
+
+    pub(crate) fn project(&self) -> graph::CheckedGraph<'doc, 'cfg> {
+        self.project
+    }
+}
+
 /// Parse an owned YAML document, reusing its text buffer for source blocks.
 impl TryFrom<String> for Lockfile {
     type Error = LockfileError;
@@ -99,6 +116,22 @@ impl Lockfile {
         self.documents.get(&kind).map(AsRef::as_ref)
     }
 
+    pub(crate) fn raw_graph(&self, kind: DocumentKind) -> Option<graph::RawGraph<'_>> {
+        self.document(kind)
+            .map(|document| graph::RawGraph::new(document, kind))
+    }
+
+    pub(crate) fn checked_graph<'doc, 'cfg>(
+        &'doc self,
+        kind: DocumentKind,
+        config: Option<&'cfg WorkspaceConfig>,
+    ) -> Result<graph::CheckedGraph<'doc, 'cfg>, LockfileError> {
+        self.raw_graph(kind)
+            .ok_or_else(|| LockfileError::InvalidDocument(format!("missing {kind} document")))?
+            .check(config)
+            .map_err(LockfileError::InvalidGraph)
+    }
+
     /// Package-manager version recorded in pnpm's bootstrap document, when present.
     #[must_use]
     pub fn recorded_pnpm_version(&self) -> Option<node_semver::Version> {
@@ -122,9 +155,9 @@ impl Lockfile {
                 return false;
             };
             // pnpm 6.17.1–11.x require the separate executable pin. pnpm 12 can retain it.
-            let release = (resolved.major(), resolved.minor(), resolved.patch());
             if manager.requires_pin
-                && ((6, 17, 1)..(12, 0, 0)).contains(&release)
+                && crate::RunnerSemantics::for_version(Some(&resolved))
+                    .requires_separate_executable()
                 && !pins.contains_key("@pnpm/exe")
             {
                 return false;
@@ -209,14 +242,10 @@ impl Lockfile {
         &self,
         importer: &str,
     ) -> Result<crate::DependencyClosure, LockfileError> {
-        let document = self
-            .project()
+        let raw = self
+            .raw_graph(DocumentKind::Project)
             .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
-        graph::closure(
-            document,
-            DocumentKind::Project,
-            &std::collections::BTreeSet::from([importer.into()]),
-        )
+        raw.closure(&BTreeSet::from([importer.into()]))
     }
 
     /// Inspect dependencies reachable from all project importers in a single traversal.
@@ -224,14 +253,10 @@ impl Lockfile {
     /// # Errors
     /// Returns an error if the project is missing or a reachable dependency has an invalid reference.
     pub fn workspace_closure(&self) -> Result<crate::DependencyClosure, LockfileError> {
-        let document = self
-            .project()
+        let raw = self
+            .raw_graph(DocumentKind::Project)
             .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
-        graph::closure(
-            document,
-            DocumentKind::Project,
-            &graph::keys(document, "importers"),
-        )
+        raw.closure(&graph::keys(raw.document(), "importers"))
     }
 
     /// Check all importer and snapshot edges, package records and catalog pins.
@@ -272,10 +297,8 @@ impl Lockfile {
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<(), LockfileError> {
-        self.validate_with_options(Some(config), options)?;
-        let document = self
-            .project()
-            .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
+        let checked = self.checked_project_with_options(Some(config), options)?;
+        let document = checked.project().document();
         if !config.matches_config_dependencies(self.environment()) {
             return Err(crate::model::manifest::mismatch(
                 ".",
@@ -410,16 +433,60 @@ impl Lockfile {
         self.validate_with_options(config, ValidateOptions::default())
     }
 
+    pub(crate) fn checked_project_with_config<'doc, 'cfg>(
+        &'doc self,
+        config: Option<&'cfg WorkspaceConfig>,
+    ) -> Result<CheckedProjectLockfile<'doc, 'cfg>, LockfileError> {
+        self.checked_project_with_options(config, ValidateOptions::default())
+    }
+
+    fn checked_project_with_options<'doc, 'cfg>(
+        &'doc self,
+        config: Option<&'cfg WorkspaceConfig>,
+        options: ValidateOptions,
+    ) -> Result<CheckedProjectLockfile<'doc, 'cfg>, LockfileError> {
+        let project = self
+            .checked_with_options(config, options)?
+            .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
+        Ok(CheckedProjectLockfile {
+            lockfile: self,
+            project,
+        })
+    }
+
     fn validate_with_options(
         &self,
         config: Option<&crate::WorkspaceConfig>,
         options: ValidateOptions,
     ) -> Result<(), LockfileError> {
+        self.checked_with_options(config, options).map(|_| ())
+    }
+
+    fn checked_with_options<'doc, 'cfg>(
+        &'doc self,
+        config: Option<&'cfg WorkspaceConfig>,
+        options: ValidateOptions,
+    ) -> Result<Option<graph::CheckedGraph<'doc, 'cfg>>, LockfileError> {
+        let mut checked_project = None;
         let mut issues = Vec::new();
         for (&kind, document) in &self.documents {
-            issues.extend(graph::validate_with_config(document, kind, config));
-            if options.no_orphans {
-                issues.extend(graph::orphan_issues(document, kind));
+            let raw = graph::RawGraph::new(document, kind);
+            match raw.check(config) {
+                Ok(graph) => {
+                    if options.no_orphans {
+                        issues.extend(graph.orphan_issues());
+                    }
+                    if kind == DocumentKind::Project {
+                        checked_project = Some(graph);
+                    }
+                }
+                Err(invalid) => {
+                    issues.extend(invalid);
+                    if options.no_orphans {
+                        // Preserve the aggregate diagnostics of raw validation.
+                        issues.extend(raw.orphan_issues());
+                    }
+                }
             }
         }
         if options.canonical {
@@ -496,7 +563,7 @@ impl Lockfile {
             }
         }
         if issues.is_empty() {
-            Ok(())
+            Ok(checked_project)
         } else {
             issues.sort_by(|a, b| {
                 a.document
@@ -750,6 +817,46 @@ impl WorkspaceConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checked_lockfile_preserves_source_and_configuration_provenance() {
+        let text = "# original comment\r\nlockfileVersion: '9.0'\r\nimporters: {.: {}}\r\n";
+        let lock = Lockfile::parse(text).unwrap();
+        let config = WorkspaceConfig::default();
+        let checked = lock.checked_project_with_config(Some(&config)).unwrap();
+        assert!(std::ptr::eq(checked.lockfile(), &lock));
+        assert!(
+            lock.checked_graph(DocumentKind::Environment, Some(&config))
+                .is_err()
+        );
+        let project = checked.project();
+        assert!(std::ptr::eq(project.document(), lock.project().unwrap()));
+        assert!(std::ptr::eq(project.configuration().unwrap(), &config));
+        assert!(std::ptr::eq(
+            lock.checked_graph(DocumentKind::Project, Some(&config))
+                .unwrap()
+                .document(),
+            project.document()
+        ));
+        assert_eq!(
+            checked
+                .lockfile()
+                .to_yaml(FormatOptions::default())
+                .unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn a_checked_environment_only_lock_cannot_produce_a_checked_project() {
+        let lock =
+            Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {configDependencies: {}}}\n")
+                .unwrap();
+        lock.validate(ValidateOptions::default()).unwrap();
+        let config = WorkspaceConfig::default();
+        assert!(matches!(lock.checked_project_with_config(Some(&config)),
+            Err(LockfileError::InvalidDocument(message)) if message == "missing project document"));
+    }
 
     #[test]
     fn parse_for_repair_does_not_treat_environment_only_lockfile_as_project() {

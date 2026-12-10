@@ -226,7 +226,7 @@ pub fn inspect(
                 .get(requirement.provider.as_str())
                 .into_iter()
                 .flatten()
-                .filter(|v| range.accepts(v))
+                .filter(|v| range.accepts_for_inspection(v))
                 .map(ToString::to_string)
                 .collect();
             PeerGroup {

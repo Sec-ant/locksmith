@@ -314,7 +314,21 @@ fn repair_matches_native_pnpm_workspace_and_publication_hook_edges() {
     let manifest = json!({"name":"app","packageManager":format!("pnpm@{}",version.trim())});
     let mut settings = json!({"packages":[],"registry":registry.base,"minimumReleaseAge":0,"pnpmfile":".pnpmfile.cjs","pmOnFail":"ignore"});
     write(root, "package.json", &manifest);
-    write(root, "pnpm-workspace.yaml", &settings);
+    // pnpm 9/10 read the registry from .npmrc, whereas later runners
+    // accept general settings in workspace YAML. Keep the registry route
+    // in the native configuration source so discovery and repair agree.
+    let legacy = matches!(version.trim().split('.').next(), Some("9" | "10"));
+    let mut workspace_settings = settings.clone();
+    if legacy {
+        workspace_settings
+            .as_object_mut()
+            .unwrap()
+            .remove("registry");
+        fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
+    } else {
+        fs::write(root.join(".npmrc"), "").unwrap();
+    }
+    write(root, "pnpm-workspace.yaml", &workspace_settings);
     write(
         root,
         "policy.json",
@@ -404,6 +418,7 @@ exports.hooks = {readPackage(pkg) {
             "package.json",
             "pnpm-lock.yaml",
             "pnpm-workspace.yaml",
+            ".npmrc",
             ".pnpmfile.cjs",
             "policy.json",
         ],

@@ -375,6 +375,42 @@ fn override_selector_handles_multi_level_and_spaced_combinators() {
 }
 
 #[test]
+fn unused_overrides_resolve_the_catalog_by_the_target_package() {
+    // pnpm writes the catalog pin even when the selector doesn't match any
+    // dependency. A fragment of its range must never become the catalog key.
+    for (rule, resolves) in [
+        ("foo@<2 >", true),
+        ("foo@* || > dist-tag", true),
+        ("foo@* > =next", true),
+        (">foo", false),
+    ] {
+        let config = WorkspaceConfig::from_pnpm(&json!({
+            "catalog": {"foo": "1.5.0"},
+            "overrides": {rule: "catalog:"}
+        }))
+        .unwrap();
+        let lock = Lockfile::parse(
+            &json!({
+                "lockfileVersion": "9.0",
+                "overrides": {rule: "1.5.0"},
+                "importers": {".": {}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = lock.validate_workspace(
+            &BTreeMap::from([(".".into(), json!({}))]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        );
+        assert_eq!(result.is_ok(), resolves, "{rule}: {result:?}");
+    }
+}
+
+#[test]
 fn semver_comparators_after_a_parent_selector_remain_part_of_the_range() {
     for range in [
         ">=1.0.0\t>1.1.0",
@@ -508,7 +544,7 @@ snapshots:
     .unwrap();
     assert_eq!(c1.project(), c3.project());
 
-    // Documented boundary counterexample 1: plain three-way merge breaks unconstrained override
+    // Plain three-way merge breaks unconstrained override
     // insertion ties in parent (ours-first) order, so concurrent additions targeting the same
     // package are intentionally non-commutative unless contextual resolution orders them.
     let base_ov =
@@ -536,17 +572,20 @@ snapshots:
         .collect();
     assert_eq!(k1, ["base", "foo@^1.0.0", "foo@>=1.0.0"]);
     assert_eq!(k2, ["base", "foo@>=1.0.0", "foo@^1.0.0"]);
+}
 
-    // Documented boundary counterexample 2: package_key follows pnpm's removeSuffix rule and
-    // strips any trailing balanced parenthesized group, including literal file: path suffixes.
+#[test]
+fn package_keys_strip_trailing_groups_after_a_nonempty_locator() {
     assert_eq!(
         package_key("foo@file:packages/lib(v1)"),
         "foo@file:packages/lib"
     );
+    assert_eq!(package_key("(peer@1.0.0)"), "(peer@1.0.0)");
+    assert_eq!(package_key("foo@file:lib(v1))"), "foo@file:lib(v1))");
 }
 
 #[test]
-fn counterexample_5_external_importer_relative_link_cannot_corrupt_path() {
+fn external_importer_relative_link_cannot_corrupt_path() {
     use std::collections::BTreeMap;
 
     // External workspace member `../ext` linking to internal member `packages/lib` cannot
@@ -630,11 +669,11 @@ importers:
 }
 
 #[test]
-fn counterexamples_6_and_7_override_selector_v_prefix_and_digit_packages() {
-    // Counterexample 6: `v`-prefixed semver comparator (`>v1.0.0`) must NOT split as parent>child.
-    // Counterexample 7: spaced parent selector targeting digit-prefixed npm packages
+fn override_selector_handles_v_prefix_and_digit_packages() {
+    // A `v`-prefixed semver comparator (`>v1.0.0`) must NOT split as parent>child.
+    // A spaced parent selector targeting digit-prefixed npm packages
     // (`app > 3d-view`, `app@1.0.0 > 7zip-bin@^5.0.0`) MUST split at the parent-child `>`.
-    // Counterexample 8 (found by Z3 SMT solver!): compound `>=` + `>` range (`bar@>=1.0.0 >1.1.0`)
+    // A compound `>=` + `>` range (`bar@>=1.0.0 >1.1.0`)
     // must NOT split at the second `>`.
     let lock = Lockfile::parse(
         "\

@@ -126,14 +126,18 @@ fn changing_one_provider_preserves_existing_policy_for_unchanged_providers() {
 
 #[test]
 fn competing_new_peer_providers_use_the_consumers_declared_range() {
-    for (range, expected, prerelease, child_range) in [
-        ("2.0.0", Some("2.0.0"), false, None),
-        ("1.0.0", Some("1.0.0"), false, None),
-        ("*", None, false, None),
-        ("3.0.0", None, false, None),
-        ("1.0.0", None, true, None),
-        (">=1.0.0-beta <2.0.0", Some("1.0.0-beta"), true, None),
-        ("*", Some("2.0.0"), false, Some("2.0.0")),
+    for (runner, range, expected, prerelease, child_range) in [
+        (None, "2.0.0", Some("2.0.0"), false, None),
+        (None, "1.0.0", Some("1.0.0"), false, None),
+        (None, "*", None, false, None),
+        (None, "3.0.0", None, false, None),
+        (None, "1.0.0", None, true, None),
+        (None, ">=1.0.0-beta <2.0.0", Some("1.0.0-beta"), true, None),
+        (None, "*", Some("2.0.0"), false, Some("2.0.0")),
+        // The explicit pnpm resolver allows a prerelease at the release core.
+        (Some("10.34.9"), "1.0.0", Some("1.0.0-beta"), true, None),
+        // Both locked candidates satisfy the pnpm range; no unique evidence.
+        (Some("10.34.9"), "*", None, true, None),
     ] {
         let first = if prerelease { "1.0.0-beta" } else { "1.0.0" };
         let make = |wrapper: u8, upgraded: bool| {
@@ -182,8 +186,15 @@ fn competing_new_peer_providers_use_the_consumers_declared_range() {
             }
             Lockfile::parse(&data.to_string()).unwrap()
         };
-        let before = cfg(&json!({"overrides":{"left":"1.0.0","right":"1.0.0"}}));
-        let after = cfg(&json!({"overrides":{"left":"2.0.0","right":"2.0.0"}}));
+        let config = |value| match runner {
+            Some(runner) => {
+                locksmith::WorkspaceConfig::from_pnpm_version(&value, &runner.parse().unwrap())
+                    .unwrap()
+            }
+            None => cfg(&value),
+        };
+        let before = config(json!({"overrides":{"left":"1.0.0","right":"1.0.0"}}));
+        let after = config(json!({"overrides":{"left":"2.0.0","right":"2.0.0"}}));
         for explicit in [false, true] {
             let mut manifests =
                 BTreeMap::from([(".".into(), json!({"dependencies":{"wrapper":"2.0.0"}}))]);
@@ -231,7 +242,7 @@ fn competing_new_peer_providers_use_the_consumers_declared_range() {
             } else {
                 assert!(
                     matches!(result, Err(LockfileError::ResolutionRequired { .. })),
-                    "{range}: {result:?}"
+                    "{runner:?}, {range}: {result:?}"
                 );
             }
         }
