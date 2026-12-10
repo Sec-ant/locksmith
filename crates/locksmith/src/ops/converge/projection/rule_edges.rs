@@ -210,14 +210,15 @@ impl Projector<'_> {
                     name,
                     "original dependency declaration is needed to retain the baseline pin",
                 )?
+                .map(|spec| (group, spec))
             } else {
                 None
             };
             let known = declaration
                 .map(|(group, spec)| (spec, Some(group)))
                 .or(published
-                    .as_deref()
-                    .map(|spec| (spec, installed_edge.or(old_edge).map(|(group, _)| group))))
+                    .as_ref()
+                    .map(|(group, spec)| (spec.as_str(), Some(*group))))
                 .or((coverage == OverrideCoverage::Fixed).then_some(("*", None)));
             let (mut constraint, mut published_role) = if needs_declaration && ordinary {
                 let role = resolve::published::effective_ordinary_declaration(

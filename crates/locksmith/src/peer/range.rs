@@ -338,9 +338,6 @@ fn native_comparator(term: &str) -> Option<Range> {
 }
 
 fn native_inspection_range(text: &str) -> Option<Range> {
-    if text == ">*" {
-        return None;
-    }
     let hyphen;
     let text = if let Some((start, end)) = text.split_once(" - ") {
         hyphen = format!(">={} <={}", start.trim(), end.trim());
@@ -439,12 +436,12 @@ mod prerelease_policies {
             "* <1.0.0",
             "* *",
             ">=*",
+            ">*",
         ] {
             let range = PeerRange::new(wanted, PeerVersionMatching::Pnpm12);
             assert!(range.accepts_for_inspection(&version), "{wanted}");
         }
         for wanted in [
-            ">*",
             "0.x",
             "^0.0.0",
             ">=0.0.0",

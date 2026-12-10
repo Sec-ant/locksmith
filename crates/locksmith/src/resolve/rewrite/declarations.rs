@@ -801,12 +801,17 @@ pub(super) fn extend_dependencies(
         if group == "optionalDependencies" && ignores_optional(name) {
             continue;
         }
-        if result.get(group).and_then(|m| m.get(name)).is_some()
-            || (group == "dependencies"
-                && result
-                    .get("optionalDependencies")
-                    .and_then(|m| m.get(name))
-                    .is_some())
+        // A bound peer is stored in a snapshot's ordinary edges; that edge
+        // alone cannot establish that the ordinary declaration shadows an
+        // extension. Require the publication before treating it as such.
+        let recorded_peer = package["peerDependencies"].get(name).is_some();
+        if !recorded_peer
+            && (result.get(group).and_then(|m| m.get(name)).is_some()
+                || (group == "dependencies"
+                    && result
+                        .get("optionalDependencies")
+                        .and_then(|m| m.get(name))
+                        .is_some()))
         {
             continue;
         }
@@ -817,7 +822,7 @@ pub(super) fn extend_dependencies(
         else {
             continue;
         };
-        if package["peerDependencies"].get(name).is_some()
+        if recorded_peer
             || sources.inputs[side]
                 .rules
                 .relevant(name, parent_name, parent_version)
@@ -2285,6 +2290,42 @@ mod transition_contracts {
         .unwrap();
         assert_eq!(actual, body);
         assert!(extended.changed.is_empty());
+    }
+
+    #[test]
+    fn bound_peer_edges_do_not_prove_an_extension_is_shadowed() {
+        let key = "consumer@1.0.0";
+        let before = WorkspaceConfig::default();
+        let final_config = WorkspaceConfig::from_pnpm(
+            &json!({"packageExtensions":{"consumer@1":{"dependencies":{"leaf":"1.0.0"}}}}),
+        )
+        .unwrap();
+        for group in ["dependencies", "optionalDependencies"] {
+            let body = json!({(group):{"leaf":"1.2.0"}});
+            let source = json!({"packages":{key:{"resolution":{"integrity":"same"},"peerDependencies":{"leaf":"^1"}}},
+                "snapshots":{key:body}});
+            let docs = [&source; 4];
+            let sources = stage_sources(docs, [&before; 4], &source, &final_config, None);
+            let mut previous = SnapshotProviders {
+                source: None,
+                providers: Default::default(),
+            };
+            let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), Some(docs[2])]);
+            let mut actual = body.clone();
+            let result = extend_dependencies(
+                key,
+                0,
+                &mut actual,
+                &mut previous,
+                &source,
+                &sources,
+                &mut peers,
+            );
+            assert!(
+                matches!(result, Err(LockfileError::ResolutionRequired { .. })),
+                "{group}"
+            );
+        }
     }
 
     #[test]

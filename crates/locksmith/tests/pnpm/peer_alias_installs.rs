@@ -349,6 +349,7 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         "* <1.0.0",
         "* *",
         ">=*",
+        ">*",
         ">=0.0.0-0",
         "0.x",
         "^0.0.0",

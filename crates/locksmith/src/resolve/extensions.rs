@@ -52,6 +52,14 @@ pub(crate) fn plan_scoped(
     plan_inner(graph.document(), cfg, None, Some(graph.closure()), registry)
 }
 
+enum Constraint<'a> {
+    Exact {
+        authored_group: Option<&'static str>,
+        spec: std::borrow::Cow<'a, str>,
+    },
+    InstalledWitness(&'a Value),
+}
+
 fn plan_inner(
     doc: &Value,
     cfg: &WorkspaceConfig,
@@ -110,38 +118,57 @@ fn plan_inner(
                 continue;
             }
             let relevant = overrides.relevant(name, parent, version);
-            let spec = if relevant.iter().any(|rule| rule.requires_authored_group()) {
+            let constraint = if relevant.iter().any(|rule| rule.requires_authored_group()) {
                 // A real publication can shadow an extension or promote a
                 // peer. A snapshot group cannot establish the authored role.
-                super::published::effective_ordinary_declaration(
-                    registry,
-                    cfg,
-                    &overrides,
-                    pkg,
-                    release,
-                    name,
-                    "original declaration is needed to repair a group-qualified extension",
-                )?
-                .filter(|role| role.group == "dependencies" && role.overridden)
-                .map(|role| std::borrow::Cow::Owned(role.specifier))
+                // Convergence alone may retain a checked installed witness
+                // after the registry has marked this publication unavailable.
+                if let Some(donor) = installed
+                    && registry.is_some_and(|r| r.unavailable_manifests.contains(release))
+                {
+                    Some(Constraint::InstalledWitness(donor))
+                } else {
+                    super::published::effective_ordinary_declaration(
+                        registry,
+                        cfg,
+                        &overrides,
+                        pkg,
+                        release,
+                        name,
+                        "original declaration is needed to repair a group-qualified extension",
+                    )?
+                    .filter(|role| role.overridden)
+                    .map(|role| Constraint::Exact {
+                        authored_group: Some(role.group),
+                        spec: std::borrow::Cow::Owned(role.specifier),
+                    })
+                }
             } else if manifest::OverrideTarget::all_unconditional(&relevant) {
                 let Some(declaration) = value.as_str() else {
                     continue;
                 };
-                overrides.apply(&identity, ".", name, declaration, Some("dependencies"))?
+                overrides
+                    .apply(&identity, ".", name, declaration, Some("dependencies"))?
+                    .map(|spec| Constraint::Exact {
+                        authored_group: None,
+                        spec,
+                    })
             } else {
                 continue;
             };
-            if let Some(spec) = spec
-                && pin::alias(&spec)
-                    .map_or(spec.as_ref(), |(_, v)| v)
-                    .parse::<node_semver::Version>()
-                    .is_ok()
+            if let Some(constraint) = constraint
+                && match &constraint {
+                    Constraint::Exact { spec, .. } => pin::alias(spec)
+                        .map_or(spec.as_ref(), |(_, v)| v)
+                        .parse::<node_semver::Version>()
+                        .is_ok(),
+                    Constraint::InstalledWitness(_) => true,
+                }
             {
                 constraints
                     .entry(release.as_str())
                     .or_insert_with(Vec::new)
-                    .push((*name, spec));
+                    .push((*name, constraint));
             }
         }
     }
@@ -161,8 +188,39 @@ fn plan_inner(
             continue;
         }
         let mut changes = Vec::new();
-        for (name, spec) in targets {
+        for (name, constraint) in targets {
             let edge = graph::dependency(body, name);
+            let (authored_group, spec) = match constraint {
+                Constraint::Exact {
+                    authored_group,
+                    spec,
+                } => (*authored_group, spec),
+                Constraint::InstalledWitness(donor) => {
+                    let witnessed = donor["snapshots"]
+                        .get(key)
+                        .and_then(|body| graph::dependency(body, name));
+                    if edge != witnessed {
+                        return Err(crate::model::error::missing(
+                            &["snapshots", key, name],
+                            "skipped publication requires an unchanged installed dependency witness",
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if let Some(group) = authored_group {
+                if edge.is_some_and(|(recorded, _)| recorded != group) {
+                    return Err(crate::model::error::missing(
+                        &["snapshots", key, name],
+                        "recorded dependency group differs from the verified publication",
+                    ));
+                }
+                // An optional authored declaration may be omitted by the
+                // runner; repairing a version must not invent an edge.
+                if group == "optionalDependencies" && edge.is_none() {
+                    continue;
+                }
+            }
             if edge.is_some_and(|(_, pin)| catalog::accepts_pin(name, spec, pin, doc, cfg)) {
                 continue;
             }
@@ -197,7 +255,13 @@ fn plan_inner(
                     graph::section(donor, "snapshots"),
                 ));
             }
-            changes.push((edge.map_or("dependencies", |(g, _)| g), *name, pin));
+            changes.push((
+                authored_group
+                    .or_else(|| edge.map(|(group, _)| group))
+                    .unwrap_or("dependencies"),
+                *name,
+                pin,
+            ));
         }
         for (_, name, pin) in &changes {
             if graph::transitive(body).any(|peer| peer == *name)
@@ -313,6 +377,83 @@ mod authored_group_contract {
     use super::*;
     use crate::{DocumentKind, RegistryMetadata, RegistryRequest};
     use serde_json::json;
+
+    #[test]
+    fn extension_constraints_require_publication_or_an_unchanged_installed_witness() {
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        for group in ["dependencies", "optionalDependencies"] {
+            for overridden in [false, true] {
+                let rules = if overridden {
+                    json!({"host>leaf":"2.0.0","host>leaf:peer":"3.0.0"})
+                } else {
+                    json!({"host>leaf:peer":"3.0.0"})
+                };
+                let settings = json!({"overrides":rules,"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+                let cfg =
+                    WorkspaceConfig::from_pnpm_version(&settings, &"12.25.1".parse().unwrap())
+                        .unwrap();
+                let mut doc = json!({"overrides":rules,"packages":{
+                    "host@1.0.0":{"resolution":{"integrity":integrity}},
+                    "leaf@1.0.0":{"resolution":{"integrity":integrity}},
+                    "leaf@2.0.0":{"resolution":{"integrity":integrity}}
+                },"snapshots":{"host@1.0.0":{(group):{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+                let mut publication = RegistryMetadata::default();
+                publication
+                    .insert(
+                        &RegistryRequest::Manifest {
+                            name: "host".into(),
+                            version: "1.0.0".into(),
+                        },
+                        json!({"name":"host","version":"1.0.0",(group):{"leaf":"^1"},
+                    "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                        "https://example.org/",
+                        false,
+                    )
+                    .unwrap();
+                let mut skipped = RegistryMetadata::default();
+                skipped.skip_manifest("host", "1.0.0");
+                fn graph(doc: &Value) -> graph::RawGraph<'_> {
+                    graph::RawGraph::new(doc, DocumentKind::Project)
+                }
+                assert!(plan(graph(&doc), &cfg, None, Some(&skipped)).is_err());
+                assert!(
+                    plan(graph(&doc), &cfg, Some(&doc), Some(&skipped))
+                        .unwrap()
+                        .is_empty()
+                );
+                let mut contradictory = doc.clone();
+                contradictory["snapshots"]["host@1.0.0"][group]["leaf"] = "2.0.0".into();
+                assert!(matches!(
+                    plan(graph(&doc), &cfg, Some(&contradictory), Some(&skipped)),
+                    Err(LockfileError::ResolutionRequired { request: None, .. })
+                ));
+                if overridden {
+                    let mut mismatched = doc.clone();
+                    let other = if group == "dependencies" {
+                        "optionalDependencies"
+                    } else {
+                        "dependencies"
+                    };
+                    mismatched["snapshots"]["host@1.0.0"] = json!({(other):{"leaf":"1.0.0"}});
+                    assert!(matches!(
+                        plan(graph(&mismatched), &cfg, None, Some(&publication)),
+                        Err(LockfileError::ResolutionRequired { request: None, .. })
+                    ));
+                    let mut omitted = doc.clone();
+                    omitted["snapshots"]["host@1.0.0"] = json!({});
+                    let omission = plan(graph(&omitted), &cfg, None, Some(&publication)).unwrap();
+                    assert_eq!(omission.is_empty(), group == "optionalDependencies");
+                }
+                let proposal = plan(graph(&doc), &cfg, None, Some(&publication)).unwrap();
+                assert_eq!(proposal.is_empty(), !overridden, "{group}, {overridden}");
+                proposal.apply(&mut doc);
+                assert_eq!(
+                    doc["snapshots"]["host@1.0.0"][group]["leaf"],
+                    if overridden { "2.0.0" } else { "1.0.0" }
+                );
+            }
+        }
+    }
 
     #[test]
     fn group_qualified_extension_repair_uses_published_role() {

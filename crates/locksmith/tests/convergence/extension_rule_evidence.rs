@@ -890,3 +890,37 @@ fn changed_group_rules_verify_equal_and_absent_installed_pins() {
     ));
     assert!(check(&removed, &missing, &removed_config, Some(&registry)).is_err());
 }
+
+#[test]
+fn changed_group_override_keeps_an_unbound_optional_peer_role() {
+    let settings = |version: &str| json!({"overrides":{"host>extra:peer":version}});
+    let lockfile = |version: &str| {
+        let overrides = settings(version);
+        let mut doc = lock(
+            json!({".":{"dependencies":{"host":{"specifier":"1","version":"1.0.0"}}}}),
+            json!({"host@1.0.0":{}}),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["overrides"] = overrides["overrides"].clone();
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
+        doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"extra":version});
+        doc["packages"]["host@1.0.0"]["peerDependenciesMeta"] = json!({"extra":{"optional":true}});
+        (
+            locksmith::WorkspaceConfig::from_pnpm_version(&overrides, &"12.25.1".parse().unwrap())
+                .unwrap(),
+            parse(doc),
+        )
+    };
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","peerDependencies":{"extra":"^1"},
+        "peerDependenciesMeta":{"extra":{"optional":true}},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+    let before = lockfile("^1");
+    let after = lockfile("^2");
+    EdgeOutcome::Installed.check(
+        "unbound optional peer",
+        converge_edge(&before, &after, Some(&registry)),
+        &after.1,
+    );
+}
