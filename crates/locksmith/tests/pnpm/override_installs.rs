@@ -1929,3 +1929,104 @@ fn optional_removal_does_not_revive_duplicate_production_declarations() {
         },
     );
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn changed_bound_peer_roles_agree_with_native_publication_projection() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, ManifestChange, RegistryMetadata, RegistryRequest, converge};
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let host = json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},
+        "peerDependencies":{"leaf":"^1"},"peerDependenciesMeta":{"leaf":{"optional":true}}});
+    let mut required_host = host.clone();
+    required_host["name"] = "required-host".into();
+    required_host
+        .as_object_mut()
+        .unwrap()
+        .remove("peerDependenciesMeta");
+    with_registry(
+        vec![
+            host.clone(),
+            required_host.clone(),
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            for (host, name) in [(&host, "host"), (&required_host, "required-host")] {
+                for (remove_prod, bound) in
+                    [(false, false), (false, true), (true, true), (true, false)]
+                {
+                    let dir = root.path().join(format!("{name}-{remove_prod}-{bound}"));
+                    fs::create_dir(&dir).unwrap();
+                    let make = |range: &str, version: &str| {
+                        let mut settings = json!({"packages":[],"minimumReleaseAge":0,"autoInstallPeers":false,
+                        "overrides":{(format!("{name}>leaf:peer")):range}});
+                        if remove_prod {
+                            settings["overrides"][format!("{name}>leaf:prod")] = "-".into();
+                        }
+                        let mut manifest = json!({"name":"fixture","private":true,"dependencies":{(name):"1.0.0"}});
+                        if bound {
+                            manifest["dependencies"]["leaf"] = version.into();
+                        }
+                        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                        fs::write(
+                            dir.join("pnpm-workspace.yaml"),
+                            serde_saphyr::to_string(&settings).unwrap(),
+                        )
+                        .unwrap();
+                        let native =
+                            native_install(&dir, &root.path().join("store"), registry, false);
+                        (settings, manifest, native)
+                    };
+                    let (before, old_manifest, old) = make("^1", "1.0.0");
+                    let (after, new_manifest, native) = make("^2", "2.0.0");
+                    let mut publication = (*host).clone();
+                    publication["dist"] = json!({"integrity":native.project().unwrap()["packages"][format!("{name}@1.0.0")]["resolution"]["integrity"],
+                    "tarball":format!("{registry}/{name}/-/{name}-1.0.0.tgz")});
+                    let mut evidence = RegistryMetadata::default();
+                    evidence
+                        .insert(
+                            &RegistryRequest::Manifest {
+                                name: name.into(),
+                                version: "1.0.0".into(),
+                            },
+                            publication,
+                            registry,
+                            false,
+                        )
+                        .unwrap();
+                    let old_config = cfg(&before);
+                    let final_config = cfg(&after);
+                    let changes = [ManifestChange {
+                        importer: ".",
+                        before: Some(&old_manifest),
+                        after: Some(&new_manifest),
+                    }];
+                    let result = converge(
+                        &old,
+                        &native,
+                        &changes,
+                        ConvergeOptions {
+                            baseline_configuration: Some(&old_config),
+                            configuration: Some(&final_config),
+                            registry: Some(&evidence),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{name}/{remove_prod}/{bound}: {e}"));
+                    for section in ["importers", "packages", "snapshots"] {
+                        assert_eq!(
+                            result.project().unwrap()[section],
+                            native.project().unwrap()[section],
+                            "{name}/{remove_prod}/{bound} {section}"
+                        );
+                    }
+                }
+            }
+        },
+    );
+}

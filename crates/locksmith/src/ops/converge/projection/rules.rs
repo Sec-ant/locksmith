@@ -444,40 +444,98 @@ pub(super) fn importer_choices(
     Ok(choices)
 }
 
-/// Publication evidence for an ordinary snapshot edge. The selector is
-/// carried separately because tag resolution can replace it with a pin.
+/// Projected publication evidence. An ordinary declaration can provide
+/// a peer internally; an external binding is not an authored ordinary edge.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PublicationRole {
     NotChecked,
     ProvenAbsent,
-    Present(&'static str),
+    Ordinary(&'static str),
+    ExternalPeer,
 }
 
 impl PublicationRole {
     pub(super) fn constraint<'a>(
-        declaration: Option<resolve::published::EffectiveOrdinaryDeclaration>,
-    ) -> (Option<std::borrow::Cow<'a, str>>, Self) {
-        match declaration {
-            Some(role) => (
-                Some(std::borrow::Cow::Owned(role.specifier)),
-                Self::Present(role.group),
-            ),
-            None => (None, Self::ProvenAbsent),
-        }
+        declaration: resolve::published::EffectiveDependencyDeclaration,
+        key: &str,
+        name: &str,
+        hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
+    ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self), LockfileError> {
+        use resolve::published::{ExposedDependency, KnownDependencyRole};
+        let bound = || {
+            if let Some(bindings) = crate::peer::explicit_bindings(key) {
+                Ok(bindings.contains_key(name))
+            } else {
+                hashed_bindings()
+                    .map(|bindings| bindings.contains_key(name))
+                    .ok_or_else(|| {
+                        missing(
+                            &["snapshots", key, name],
+                            "cannot verify the effective peer binding",
+                        )
+                    })
+            }
+        };
+        Ok(match declaration.role {
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group,
+                specifier,
+                peer_metadata,
+            }) => {
+                // The publication may carry both a peer and an ordinary
+                // fallback. A peer-qualified instance proves which role
+                // supplied the edge; the snapshot group cannot do so.
+                if let Some((range, _)) = peer_metadata
+                    && bound()?
+                {
+                    (Some(std::borrow::Cow::Owned(range)), Self::ExternalPeer)
+                } else {
+                    (
+                        Some(std::borrow::Cow::Owned(specifier)),
+                        Self::Ordinary(group),
+                    )
+                }
+            }
+            KnownDependencyRole::Present(ExposedDependency::Peer(specifier, _)) => {
+                (Some(std::borrow::Cow::Owned(specifier)), Self::ExternalPeer)
+            }
+            KnownDependencyRole::Absent => (None, Self::ProvenAbsent),
+        })
+    }
+
+    /// Both early and late publication checks follow the same
+    /// installed-instance context, including opaque pnpm peer suffixes.
+    pub(super) fn constraint_for_instance<'a>(
+        declaration: resolve::published::EffectiveDependencyDeclaration,
+        key: &str,
+        name: &str,
+        peers: &mut crate::peer::Merger<'_>,
+    ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self), LockfileError> {
+        Self::constraint(declaration, key, name, || {
+            peers.binding_context(1, key, &BTreeMap::new())
+        })
     }
 
     pub(super) fn group(self) -> Option<&'static str> {
         match self {
-            Self::Present(group) => Some(group),
+            Self::Ordinary(group) => Some(group),
             _ => None,
+        }
+    }
+
+    pub(super) fn ordinary(self, otherwise: bool) -> bool {
+        match self {
+            Self::NotChecked => otherwise,
+            Self::Ordinary(_) => true,
+            _ => false,
         }
     }
 
     pub(super) fn permits_omission(self, otherwise: impl FnOnce() -> bool) -> bool {
         match self {
             Self::NotChecked => otherwise(),
-            Self::ProvenAbsent => true,
-            Self::Present(group) => group == "optionalDependencies",
+            Self::ProvenAbsent | Self::ExternalPeer => true,
+            Self::Ordinary(group) => group == "optionalDependencies",
         }
     }
 }
@@ -525,6 +583,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
     let current = manifest::Overrides::new(donor, after);
     let mut samples = std::collections::HashMap::new();
     let mut group_edits = std::collections::HashMap::new();
+    let mut peer_contexts = None;
     for (key, body) in graph::section(base, "snapshots").into_iter().flatten() {
         samples.entry(pin::package_key(key)).or_insert(body);
     }
@@ -576,9 +635,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
             .chain(changed_groups.iter().copied())
             .collect::<BTreeSet<_>>();
         for name in changed_edges {
-            if new_pkg["peerDependencies"].get(name).is_some() {
-                continue;
-            }
+            let group_changed = changed_groups.contains(&name);
             let required = expected[1][0].get(name);
             let ext = crate::model::config::ordinary_extension(&expected[1], name)
                 .and_then(|(group, value)| value.as_str().map(|spec| (spec, Some(group))));
@@ -596,7 +653,6 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 && !current.same_applicable_rules(&previous, name, parent, version)
                 && super::rule_edges::competing_override(&current, name, parent, version)
                 && previous_edge.is_some();
-            let group_changed = changed_groups.contains(&name);
             let identity = serde_json::json!({"name":parent,"version":version});
             let extension_removed = if !competing
                 && !group_changed
@@ -606,8 +662,12 @@ pub(in crate::ops::converge) fn check_installed_rules(
             } else {
                 false
             };
-            let (spec, published_group) = if competing || extension_removed || group_changed {
-                let role = resolve::published::effective_ordinary_declaration(
+            let verify_publication = competing || extension_removed || group_changed;
+            if new_pkg["peerDependencies"].get(name).is_some() && !verify_publication {
+                continue;
+            }
+            let (spec, published_group) = if verify_publication {
+                let role = resolve::published::effective_dependency_declaration(
                     registry,
                     after,
                     &current,
@@ -616,7 +676,13 @@ pub(in crate::ops::converge) fn check_installed_rules(
                     name,
                     "original dependency declaration is needed to verify the installed competing override",
                 )?;
-                PublicationRole::constraint(role)
+                PublicationRole::constraint(role, key, name, || {
+                    peer_contexts
+                        .get_or_insert_with(|| {
+                            crate::peer::Merger::new([Some(base), Some(donor), None])
+                        })
+                        .binding_context(1, key, &BTreeMap::new())
+                })?
             } else {
                 let Some((spec, group)) = ext.or(overridden.then_some(("*", None))) else {
                     continue;
@@ -642,7 +708,8 @@ pub(in crate::ops::converge) fn check_installed_rules(
                     published_group
                         .group()
                         .is_none_or(|expected| expected == group)
-                        && (!checkable_registry_selector(after, s)
+                        && (!published_group.ordinary(true)
+                            || !checkable_registry_selector(after, s)
                             || catalog::accepts_pin(name, s, p, donor, after))
                 }
                 _ => true,
@@ -722,6 +789,182 @@ mod override_transition_contracts {
             removed["snapshots"]["host@1.0.0"] = json!({});
             assert_eq!(check(&removed, Some(&registry)).is_ok(), !survives);
         }
+    }
+
+    #[test]
+    fn shared_publication_role_uses_explicit_or_verified_hashed_binding_evidence() {
+        use resolve::published::{
+            EffectiveDependencyDeclaration, ExposedDependency, KnownDependencyRole,
+        };
+        let dual = || EffectiveDependencyDeclaration {
+            role: KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: "dependencies",
+                specifier: "^1".into(),
+                peer_metadata: Some(("^2".into(), true)),
+            }),
+            overridden: false,
+        };
+        for (key, context, expected) in [
+            ("host@1.0.0", None, "^1"),
+            ("host@1.0.0(leaf@2.0.0)", None, "^2"),
+            ("host@1.0.0(opaquehash)", Some(BTreeMap::new()), "^1"),
+            (
+                "host@1.0.0(opaquehash)",
+                Some(BTreeMap::from([("leaf".into(), "2.0.0".into())])),
+                "^2",
+            ),
+        ] {
+            let (spec, role) =
+                PublicationRole::constraint(dual(), key, "leaf", || context).unwrap();
+            assert_eq!(spec.as_deref(), Some(expected));
+            assert_eq!(role.group(), (expected == "^1").then_some("dependencies"));
+        }
+        assert!(matches!(
+            PublicationRole::constraint(dual(), "host@1.0.0(opaquehash)", "leaf", || None),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+    }
+
+    #[test]
+    fn installed_fallback_distinguishes_ordinary_supplied_peers_from_external_bindings() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let runner = "12.25.1".parse().unwrap();
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},
+                "peerDependencies":{"leaf":"^1"},"peerDependenciesMeta":{"leaf":{"optional":true}},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        for remove_ordinary in [false, true] {
+            let rules = |range| {
+                let mut r = json!({"host>leaf:peer":range});
+                if remove_ordinary {
+                    r["host>leaf:prod"] = "-".into();
+                }
+                r
+            };
+            let old_rules = rules("^1");
+            let final_rules = rules("^2");
+            let before =
+                WorkspaceConfig::from_pnpm_version(&json!({"overrides":old_rules}), &runner)
+                    .unwrap();
+            let after =
+                WorkspaceConfig::from_pnpm_version(&json!({"overrides":final_rules}), &runner)
+                    .unwrap();
+            let base = json!({"overrides":old_rules,"packages":{"host@1.0.0":{"resolution":{"integrity":integrity},
+                "peerDependencies":{"leaf":"^1"},"peerDependenciesMeta":{"leaf":{"optional":true}}}},
+                "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+            let mut donor = base.clone();
+            donor["overrides"] = final_rules;
+            donor["packages"]["host@1.0.0"]["peerDependencies"]["leaf"] = "^2".into();
+            let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+            let changed = BTreeSet::from(["leaf"]);
+            for (group, pin) in [
+                ("dependencies", Some("1.0.0")),
+                ("dependencies", Some("2.0.0")),
+                ("optionalDependencies", Some("1.0.0")),
+                ("dependencies", None),
+            ] {
+                donor["snapshots"] = json!({});
+                let key = if remove_ordinary && pin.is_some() {
+                    format!("host@1.0.0(leaf@{})", pin.unwrap())
+                } else {
+                    "host@1.0.0".into()
+                };
+                donor["snapshots"][&key] = match pin {
+                    Some(pin) => json!({(group):{"leaf":pin}}),
+                    None => json!({}),
+                };
+                let outcome = check_installed_rules(
+                    [&base, &donor],
+                    [&before, &after],
+                    &policy,
+                    &changed,
+                    Some(&registry),
+                );
+                // Bound external peers are validated by the peer policy, not
+                // by the ordinary dependency selector. Only the proved
+                // ordinary declaration requires its group and matching pin.
+                assert_eq!(
+                    outcome.is_ok(),
+                    remove_ordinary || (group == "dependencies" && pin == Some("1.0.0")),
+                    "{remove_ordinary}/{group}/{pin:?}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installed_fallback_uses_verified_hashed_peer_context_and_skips_unqualified_peer_checks() {
+        use crate::model::checksum::{HashStyle, digest};
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let v = "12.25.1".parse().unwrap();
+        let old_rules = json!({"host>leaf:peer":"^1"});
+        let new_rules = json!({"host>leaf:peer":"^2"});
+        let config = |rule: &Value| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rule,"peersSuffixMaxLength":4}),
+                &v,
+            )
+            .unwrap()
+        };
+        let base = json!({"overrides":old_rules,"settings":{"peersSuffixMaxLength":4},"packages":{
+            "host@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^1"}},
+            "leaf@1.0.0":{"resolution":{}}},"snapshots":{"host@1.0.0(leaf@1.0.0)":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1","version":"1.0.0(leaf@1.0.0)"},"leaf":{"specifier":"1","version":"1.0.0"}}}}});
+        let hash = digest("leaf@2.0.0", HashStyle::Sha256);
+        let key = format!("host@1.0.0({hash})");
+        let donor = json!({"overrides":new_rules,"settings":{"peersSuffixMaxLength":4},"packages":{
+            "host@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^2"}},
+            "leaf@2.0.0":{"resolution":{}}},"snapshots":{(&key):{"dependencies":{"leaf":"2.0.0"}},"leaf@2.0.0":{}},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1","version":format!("1.0.0({hash})")},"leaf":{"specifier":"2","version":"2.0.0"}}}}});
+        let before = config(&old_rules);
+        let after = config(&new_rules);
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},"peerDependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        check_installed_rules(
+            [&base, &donor],
+            [&before, &after],
+            &policy,
+            &changed,
+            Some(&registry),
+        )
+        .unwrap();
+        let unqualified = json!({"host>leaf":"^2"});
+        let mut ordinary = donor.clone();
+        ordinary["overrides"] = unqualified.clone();
+        let unqualified_cfg = config(&unqualified);
+        let old_unqualified = json!({"host>leaf":"^1"});
+        let mut previous = base.clone();
+        previous["overrides"] = old_unqualified.clone();
+        let previous_cfg = config(&old_unqualified);
+        let policy = crate::model::config::ResolutionCompatibility::new(
+            &previous_cfg,
+            &unqualified_cfg,
+            &previous,
+        );
+        check_installed_rules(
+            [&previous, &ordinary],
+            [&previous_cfg, &unqualified_cfg],
+            &policy,
+            &changed,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]

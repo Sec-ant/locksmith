@@ -197,31 +197,11 @@ impl Projector<'_> {
                                         !r.unavailable_manifests.contains(pkg)
                                     }))))));
             let ordinary = !peer_names.contains(name);
-            let published = if needs_declaration && !ordinary {
-                let group = installed_edge
-                    .or(old_edge)
-                    .map_or("peerDependencies", |edge| edge.0);
-                resolve::published::declaration(
-                    self.registry,
-                    self.config,
-                    new_pkg,
-                    pkg,
-                    group,
-                    name,
-                    "original dependency declaration is needed to retain the baseline pin",
-                )?
-                .map(|spec| (group, spec))
-            } else {
-                None
-            };
             let known = declaration
                 .map(|(group, spec)| (spec, Some(group)))
-                .or(published
-                    .as_ref()
-                    .map(|(group, spec)| (spec.as_str(), Some(*group))))
                 .or((coverage == OverrideCoverage::Fixed).then_some(("*", None)));
-            let (mut constraint, mut published_role) = if needs_declaration && ordinary {
-                let role = resolve::published::effective_ordinary_declaration(
+            let (mut constraint, mut published_role) = if needs_declaration {
+                let role = resolve::published::effective_dependency_declaration(
                     self.registry,
                     self.config,
                     &self.overrides,
@@ -230,7 +210,7 @@ impl Projector<'_> {
                     name,
                     "original dependency declaration is needed to retain the baseline pin",
                 )?;
-                PublicationRole::constraint(role)
+                PublicationRole::constraint_for_instance(role, next, name, &mut self.peers)?
             } else {
                 (
                     match known {
@@ -253,13 +233,12 @@ impl Projector<'_> {
                 !peer_names.contains(name)
                     && old_edge.is_some_and(|(_, old_pin)| fits(spec, old_pin, base, self.config))
             };
-            let checkable = |spec: &str| {
+            let checkable = |spec: &str, role: PublicationRole| {
                 spec.starts_with("link:")
-                    || ordinary && checkable_registry_selector(self.config, spec)
+                    || role.ordinary(ordinary) && checkable_registry_selector(self.config, spec)
             };
             let mut check_pin = old_edge.is_none()
                 || coverage == OverrideCoverage::Fixed
-                || published.is_some()
                 || published_role != PublicationRole::NotChecked;
             let before = &self.baseline_overrides;
             let previous_replacements = || before.relevant(name, parent_name, version);
@@ -309,7 +288,7 @@ impl Projector<'_> {
                 (Some((_, old_pin)), Some((_, pin)), Some(spec))
                     if !check_pin
                         && declaration.is_some()
-                        && checkable(spec)
+                        && checkable(spec, published_role)
                         && !fits(spec, pin, donor, self.config)
                         && !can_retain(spec) =>
                 {
@@ -325,21 +304,19 @@ impl Projector<'_> {
                 }
                 _ => false,
             };
-            let verify_group = if declaration.is_some()
+            let verify_publication = !needs_declaration
+                && declaration.is_some()
                 && coverage != OverrideCoverage::Fixed
-                && (has_publication || needs_publication || coverage == OverrideCoverage::Competing)
-            {
-                installed_edge.or(old_edge).map(|(group, _)| group)
-            } else {
-                None
-            };
+                && (has_publication
+                    || needs_publication
+                    || coverage == OverrideCoverage::Competing);
             let reason =
                 "package declaration is needed to verify a pin outside the extension constraint";
-            if verify_group.is_some() && !unpatched {
+            if verify_publication && !unpatched {
                 return Err(missing(&["snapshots", next, name], reason));
             }
-            if ordinary && verify_group.is_some() {
-                let role = resolve::published::effective_ordinary_declaration(
+            if verify_publication {
+                let evidence = resolve::published::effective_dependency_declaration(
                     self.registry,
                     self.config,
                     &self.overrides,
@@ -348,35 +325,16 @@ impl Projector<'_> {
                     name,
                     reason,
                 )?;
-                if let Some(role) = &role {
-                    check_pin = role.overridden || !can_retain(&role.specifier);
-                }
-                (constraint, published_role) = PublicationRole::constraint(role);
-            }
-            let verified;
-            if !ordinary && let Some(group) = verify_group {
-                verified = resolve::published::declaration(
-                    self.registry,
-                    self.config,
-                    new_pkg,
-                    pkg,
-                    group,
+                let overridden = evidence.overridden;
+                (constraint, published_role) = PublicationRole::constraint_for_instance(
+                    evidence,
+                    next,
                     name,
-                    reason,
+                    &mut self.peers,
                 )?;
-                constraint = if let Some(spec) = verified.as_deref() {
-                    if let Some(replacement) =
-                        self.overrides.select(&parent, name, spec, Some(group))?
-                    {
-                        check_pin = true;
-                        self.overrides.resolve(".", name, replacement)?
-                    } else {
-                        check_pin = !can_retain(spec);
-                        Some(spec.into())
-                    }
-                } else {
-                    None
-                };
+                if let Some(spec) = constraint.as_deref() {
+                    check_pin = overridden || !can_retain(spec);
+                }
             }
             if let Some(expected) = published_role.group()
                 && installed_edge.is_some_and(|(actual, _)| actual != expected)
@@ -461,7 +419,7 @@ impl Projector<'_> {
                         !rules[0].contains_key(name) || rules[1].contains_key(name)
                     });
                 let wrong_pin = check_pin
-                    && checkable(spec)
+                    && checkable(spec, published_role)
                     && installed_edge.is_some_and(|(_, pin)| !fits(spec, pin, donor, self.config));
                 if required_missing || wrong_pin {
                     if old_edge.is_none()

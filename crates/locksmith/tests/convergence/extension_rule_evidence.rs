@@ -924,3 +924,69 @@ fn changed_group_override_keeps_an_unbound_optional_peer_role() {
         &after.1,
     );
 }
+
+#[test]
+fn changed_peer_overrides_use_the_publication_role_even_for_bound_peers() {
+    use sha2::{Digest, Sha256};
+    let settings = |range: &str, remove_prod: bool, hashed: bool| {
+        let mut settings = json!({"overrides":{"host>extra:peer":range}});
+        if remove_prod {
+            settings["overrides"]["host>extra:prod"] = "-".into();
+        }
+        if hashed {
+            settings["peersSuffixMaxLength"] = json!(4);
+        }
+        settings
+    };
+    let candidate = |range: &str, pin: &str, remove_prod: bool, hashed: bool| {
+        let config = settings(range, remove_prod, hashed);
+        let suffix = if hashed {
+            let digest = Sha256::digest(format!("extra@{pin}").as_bytes());
+            digest[..16]
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        } else {
+            format!("extra@{pin}")
+        };
+        let key = format!("host@1.0.0({suffix})");
+        let mut doc = lock(
+            json!({".":{"dependencies":{"host":{"specifier":"1","version":format!("1.0.0({suffix})")},"extra":{"specifier":pin,"version":pin}}}}),
+            json!({(&key):{"optionalDependencies":{"extra":pin}}, format!("extra@{pin}"): {}}),
+        ).project().unwrap().clone();
+        doc["overrides"] = config["overrides"].clone();
+        if hashed {
+            doc["settings"]["peersSuffixMaxLength"] = json!(4);
+        }
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
+        doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"extra":range});
+        doc["packages"]["host@1.0.0"]["peerDependenciesMeta"] = json!({"extra":{"optional":true}});
+        (
+            locksmith::WorkspaceConfig::from_pnpm_version(&config, &"12.25.1".parse().unwrap())
+                .unwrap(),
+            parse(doc),
+        )
+    };
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &host_manifest(),
+            json!({"name":"host","version":"1.0.0","dependencies":{"extra":"^1"},
+        "peerDependencies":{"extra":"^1"},"peerDependenciesMeta":{"extra":{"optional":true}},
+        "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    for remove_prod in [true, false] {
+        for hashed in [false, true] {
+            let before = candidate("^1", "1.0.0", remove_prod, hashed);
+            let after = candidate("^2", "2.0.0", remove_prod, hashed);
+            EdgeOutcome::Installed.check(
+                &format!("bound peer remove={remove_prod} hash={hashed}"),
+                converge_edge(&before, &after, Some(&registry)),
+                &after.1,
+            );
+        }
+    }
+}

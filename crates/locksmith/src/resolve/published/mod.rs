@@ -336,24 +336,24 @@ pub(crate) fn effective_ordinary_declaration(
     name: &str,
     reason: &str,
 ) -> Result<Option<EffectiveOrdinaryDeclaration>, LockfileError> {
-    let key = pin::package_key(key);
-    let path = ["snapshots", key, name];
-    let raw = published_manifest(registry, config, package, key, &path, reason)?;
-    let mut projected = published_declarations(&raw, key, rules, config)?;
-    let Some(decl) = projected.ordinary.shift_remove(name) else {
-        return Ok(None);
-    };
-    Ok(Some(EffectiveOrdinaryDeclaration {
-        group: decl.group,
-        specifier: decl.specifier,
-        overridden: decl.overridden,
-    }))
+    let evidence =
+        effective_dependency_declaration(registry, config, rules, package, key, name, reason)?;
+    Ok(match evidence.role {
+        KnownDependencyRole::Present(ExposedDependency::Ordinary {
+            group, specifier, ..
+        }) => Some(EffectiveOrdinaryDeclaration {
+            group,
+            specifier,
+            overridden: evidence.overridden,
+        }),
+        _ => None,
+    })
 }
 
 /// Effective role of a declaration, as computed by the same publication
 /// projection used for newly introduced releases.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) enum ExposedDependency {
+pub(crate) enum ExposedDependency {
     Peer(String, bool),
     Ordinary {
         group: &'static str,
@@ -364,7 +364,7 @@ pub(super) enum ExposedDependency {
 
 /// A role established by publication or installed evidence. Confirmed
 /// absence is distinct from the caller having no decision/evidence.
-pub(super) enum KnownDependencyRole {
+pub(crate) enum KnownDependencyRole {
     Absent,
     Present(ExposedDependency),
 }
@@ -376,6 +376,37 @@ impl From<Option<ExposedDependency>> for KnownDependencyRole {
             None => Self::Absent,
         }
     }
+}
+
+/// The shared projected role is authoritative even when a bound peer is
+/// stored under snapshot dependencies. The override marker is separate from
+/// the role's equality: identical effective declarations need not be edited
+/// merely because their provenance changed.
+pub(crate) struct EffectiveDependencyDeclaration {
+    pub(crate) role: KnownDependencyRole,
+    pub(crate) overridden: bool,
+}
+
+pub(crate) fn effective_dependency_declaration(
+    registry: Option<&RegistryMetadata>,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+    reason: &str,
+) -> Result<EffectiveDependencyDeclaration, LockfileError> {
+    let key = pin::package_key(key);
+    let path = ["snapshots", key, name];
+    let raw = published_manifest(registry, config, package, key, &path, reason)?;
+    let projected = published_declarations(&raw, key, rules, config)?;
+    Ok(EffectiveDependencyDeclaration {
+        role: projected.role(name).into(),
+        overridden: projected
+            .ordinary
+            .get(name)
+            .is_some_and(|decl| decl.overridden),
+    })
 }
 
 impl PublishedDeclarations {
@@ -1072,7 +1103,7 @@ mod declaration_contracts {
             crate::model::registry::Publication {
                 manifest: json!({"name":"consumer","version":"1.0.0",
                 "dependencies":{"leaf":"1.0.0","other":"1.0.0"},
-                "optionalDependencies":{"optional":"1.0.0"}}),
+                "optionalDependencies":{"optional":"1.0.0"},"peerDependencies":{"external":"^1"}}),
                 resolution: package["resolution"].clone(),
             },
         );
@@ -1099,6 +1130,21 @@ mod declaration_contracts {
                     declared.overridden
                 ),
                 (group, spec, overridden)
+            );
+        }
+        for name in ["external", "missing"] {
+            assert!(
+                effective_ordinary_declaration(
+                    Some(&registry),
+                    &config,
+                    &rules,
+                    &package,
+                    key,
+                    name,
+                    "test original role"
+                )
+                .unwrap()
+                .is_none()
             );
         }
     }
