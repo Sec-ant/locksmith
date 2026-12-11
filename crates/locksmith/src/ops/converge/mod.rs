@@ -253,6 +253,7 @@ fn finish_converged_project(
                 after,
                 no_orphans,
                 options.registry,
+                options.patches,
             )?;
             None
         }
@@ -428,14 +429,12 @@ fn select(
             after,
             inputs,
             options.registry,
+            options.patches,
             inferred,
         ) {
             Ok(plan) => (plan, Some(checked)),
             Err(projection::ProjectionError::Input(error)) => return Err(error),
-            Err(
-                projection::ProjectionError::MixedPeers
-                | projection::ProjectionError::InstalledWitness,
-            ) => {
+            Err(projection::ProjectionError::MixedPeers) => {
                 return installed::converge(
                     &checked,
                     candidate,
@@ -443,6 +442,7 @@ fn select(
                     after,
                     options.no_orphans,
                     options.registry,
+                    options.patches,
                 );
             }
         }
@@ -478,6 +478,7 @@ fn select(
                 options.configuration.unwrap(),
                 options.no_orphans,
                 options.registry,
+                options.patches,
             );
         }
         result => result?,

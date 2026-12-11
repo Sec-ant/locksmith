@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     DocumentKind, LockfileError, Value,
-    model::{error::issue, pin, schema},
+    model::{error::issue, patch, pin, schema},
 };
 
 /// Shared completion policy for convergence and merges.
@@ -365,6 +365,50 @@ pub(crate) fn restore_baseline_orphans(
             );
             issues.clear();
         }
+    }
+    // A copied record must also retain the same reference identities and
+    // applicable patch as in the checked source. Existing output records
+    // already have their own verified identities and take precedence.
+    let patches = patch::index(document);
+    for key in &closure.snapshots {
+        if document["snapshots"].get(key).is_some() {
+            continue;
+        }
+        let actual = patch::hash_in_key(key);
+        if (actual.is_some() || document.get("patchedDependencies").is_some())
+            && patch::desired_hash_with_index(
+                key,
+                document,
+                [document, baseline, baseline, baseline],
+                Some(&patches),
+            ) != Ok(actual)
+        {
+            shadowed.insert(key.clone());
+            continue;
+        }
+        for_each_reference(
+            &baseline["snapshots"][key],
+            kind,
+            "snapshots",
+            key,
+            false,
+            &mut issues,
+            |_, name, reference, _| {
+                if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                    let raw = locator.as_str();
+                    schema::write_snapshot_key(&mut scratch, name, raw);
+                    // If the source resolved the raw spelling, a named
+                    // spelling selected in the combined graph would rebind it.
+                    if scratch != raw
+                        && baseline["snapshots"].get(&scratch).is_none()
+                        && document["snapshots"].get(&scratch).is_some()
+                    {
+                        shadowed.insert(key.clone());
+                    }
+                }
+            },
+        );
+        issues.clear();
     }
     if !shadowed.is_empty() {
         let blocked = affected_by(baseline, |key| shadowed.contains(key));

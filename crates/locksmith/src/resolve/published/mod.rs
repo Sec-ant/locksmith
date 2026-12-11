@@ -319,28 +319,6 @@ pub(crate) fn declaration(
     dependency_declaration(&raw, group, name, &path)
 }
 
-pub(crate) struct EffectiveOrdinaryDeclaration {
-    pub(crate) group: &'static str,
-    pub(crate) specifier: String,
-    pub(crate) overridden: bool,
-}
-
-/// Verify a publication and project its ordinary edge independently of the
-/// dependency group a candidate happened to record. A confirmed absent edge
-/// is distinct from missing publication evidence.
-fn ordinary_role(evidence: EffectiveDependencyDeclaration) -> Option<EffectiveOrdinaryDeclaration> {
-    match evidence.role {
-        KnownDependencyRole::Present(ExposedDependency::Ordinary {
-            group, specifier, ..
-        }) => Some(EffectiveOrdinaryDeclaration {
-            group,
-            specifier,
-            overridden: evidence.overridden,
-        }),
-        _ => None,
-    }
-}
-
 /// Effective role of a declaration, as computed by the same publication
 /// projection used for newly introduced releases.
 #[derive(Clone, PartialEq, Eq)]
@@ -378,11 +356,51 @@ pub(crate) struct EffectiveDependencyDeclaration {
     pub(crate) overridden: bool,
 }
 
+impl EffectiveDependencyDeclaration {
+    pub(crate) fn check_peer_metadata(
+        &self,
+        package: &Value,
+        instance: &str,
+        name: &str,
+    ) -> Result<(), LockfileError> {
+        let expected = match &self.role {
+            KnownDependencyRole::Present(ExposedDependency::Peer(range, optional)) => {
+                Some((range, *optional))
+            }
+            KnownDependencyRole::Present(ExposedDependency::Ordinary { peer_metadata, .. }) => {
+                peer_metadata
+                    .as_ref()
+                    .map(|(range, optional)| (range, *optional))
+            }
+            KnownDependencyRole::Absent => None,
+        };
+        let actual = package["peerDependencies"][name].as_str().map(|range| {
+            (
+                range,
+                package["peerDependenciesMeta"][name]["optional"] == true,
+            )
+        });
+        // An independently verified ordinary declaration can supply an
+        // already recorded peer. Compare authoritative projected metadata
+        // when a peer is exposed, or when the declaration was proven absent.
+        if (expected.is_some() || matches!(self.role, KnownDependencyRole::Absent))
+            && actual != expected.map(|(range, optional)| (range.as_str(), optional))
+        {
+            return Err(missing(
+                &["snapshots", instance, name],
+                "recorded peer metadata differs from the verified publication",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Scoped to one immutable registry/rule context. Cache release-level roles,
 /// but recheck each instance identity and locked artifact before using them.
 #[derive(Default)]
 pub(crate) struct PublicationProjectionCache {
     releases: HashMap<String, (Option<Value>, PublishedDeclarations)>,
+    neutral_patches: patch::ManifestNeutralPatches,
 }
 
 pub(crate) type PublicationContext<'a, 'b> = (
@@ -392,6 +410,12 @@ pub(crate) type PublicationContext<'a, 'b> = (
 );
 
 impl PublicationProjectionCache {
+    pub(crate) fn with_patches(neutral_patches: patch::ManifestNeutralPatches) -> Self {
+        Self {
+            neutral_patches,
+            ..Default::default()
+        }
+    }
     pub(crate) fn dependency(
         &mut self,
         (registry, config, rules): PublicationContext<'_, '_>,
@@ -400,9 +424,11 @@ impl PublicationProjectionCache {
         name: &str,
         reason: &str,
     ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
-        let key = pin::package_key(instance);
         let path = ["snapshots", instance, name];
-        require_unpatched(instance, &path, reason)?;
+        let key = self
+            .neutral_patches
+            .publication_key(instance)
+            .ok_or_else(|| missing(&path, reason))?;
         let integrity = package["resolution"].get("integrity");
         let projected = match self.releases.entry(key.to_owned()) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -417,7 +443,7 @@ impl PublicationProjectionCache {
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let path = ["snapshots", key, name];
-                let raw = published_manifest(registry, config, package, instance, &path, reason)?;
+                let raw = published_manifest(registry, config, package, key, &path, reason)?;
                 let projected = published_declarations(&raw, key, rules, config)?;
                 &mut entry.insert((integrity.cloned(), projected)).1
             }
@@ -429,18 +455,6 @@ impl PublicationProjectionCache {
                 .get(name)
                 .is_some_and(|decl| decl.overridden),
         })
-    }
-
-    pub(crate) fn ordinary(
-        &mut self,
-        context: PublicationContext<'_, '_>,
-        package: &Value,
-        instance: &str,
-        name: &str,
-        reason: &str,
-    ) -> Result<Option<EffectiveOrdinaryDeclaration>, LockfileError> {
-        self.dependency(context, package, instance, name, reason)
-            .map(ordinary_role)
     }
 }
 
@@ -1161,37 +1175,38 @@ mod declaration_contracts {
             ("other", "dependencies", "1.0.0", false),
         ] {
             let declared = cache
-                .ordinary(context, &package, key, name, "test original role")
-                .unwrap()
+                .dependency(context, &package, key, name, "test original role")
                 .unwrap();
-            assert_eq!(
-                (
-                    declared.group,
-                    declared.specifier.as_str(),
-                    declared.overridden
-                ),
-                (group, spec, overridden)
-            );
+            assert!(matches!(
+                declared.role,
+                KnownDependencyRole::Present(ExposedDependency::Ordinary{
+                    group: actual_group, specifier, ..
+                }) if actual_group == group && specifier == spec
+            ));
+            assert_eq!(declared.overridden, overridden);
         }
-        for name in ["external", "missing"] {
-            assert!(
-                cache
-                    .ordinary(context, &package, key, name, "test original role")
-                    .unwrap()
-                    .is_none()
-            );
-        }
+        assert!(matches!(
+            cache.dependency(context, &package, key, "external", "test original role").unwrap().role,
+            KnownDependencyRole::Present(ExposedDependency::Peer(range, false)) if range == "^1"
+        ));
+        assert!(matches!(
+            cache
+                .dependency(context, &package, key, "missing", "test original role")
+                .unwrap()
+                .role,
+            KnownDependencyRole::Absent
+        ));
         assert_eq!(cache.releases.len(), 1);
         let wrong = json!({"resolution":{"integrity":"different"}});
         assert!(
             cache
-                .ordinary(context, &wrong, key, "leaf", "test original role")
+                .dependency(context, &wrong, key, "leaf", "test original role")
                 .is_err()
         );
         let patched = "consumer@1.0.0(patch_hash=abc)";
         assert!(
             cache
-                .ordinary(context, &package, patched, "leaf", "test original role")
+                .dependency(context, &package, patched, "leaf", "test original role")
                 .is_err()
         );
         assert!(

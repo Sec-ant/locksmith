@@ -12,6 +12,22 @@ pub(crate) fn same_link_pin(left: &str, right: &str) -> bool {
     left == right || matches!((left, right), ("link:", "link:.") | ("link:.", "link:"))
 }
 
+// An extension declaration can retain the author's relative path spelling.
+pub(crate) fn same_link_target(spec: &str, pin: &str) -> bool {
+    if same_link_pin(spec, pin) {
+        return true;
+    }
+    let (Some(left), Some(right)) = (spec.strip_prefix("link:"), pin.strip_prefix("link:")) else {
+        return false;
+    };
+    let relative = |path: &str| {
+        !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !path.starts_with('\\')
+    };
+    relative(left)
+        && relative(right)
+        && graph::linked_importer(".", left) == graph::linked_importer(".", right)
+}
+
 pub(crate) fn injected(name: &str, manifest: &Value, configuration: &WorkspaceConfig) -> bool {
     manifest
         .get("dependenciesMeta")

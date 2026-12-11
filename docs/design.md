@@ -268,7 +268,7 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
 
 `pnpm install --lockfile-only` resolves the graph from the manifests. Ranges are re-evaluated, so unrelated records can move. `converge` accepts the installed graph only where the edit requires it. The result is a valid lockfile with the smallest set of changes that the edit justifies.
 
-Instance-specific evidence matters for group-qualified overrides on patched packages. An unpatched registry manifest cannot prove a declaration removed by a patch. If an authored-role change affects a matched patched artifact, convergence uses the checked native installed assignment for that instance, including optional edge omissions or restorations, and retains only independently portable baseline pins elsewhere. Merge and repair require a compatible installed witness to reconstruct such a role; an unpatched cached publication alone does not authorize restoring a patched edge.
+Instance-specific evidence matters for group-qualified overrides on patched packages. An unpatched registry manifest cannot prove a declaration removed by a patch. For convergence, publication evidence is applicable to a patched artifact only when the exact recorded patch hash is verified from the available patch bytes and the diff establishes that the manifest was unchanged. Otherwise an authored-role change requires native resolution rather than reconstructing the role from an unpatched cached publication.
 
 ### Worked example
 
@@ -415,4 +415,4 @@ Ordinary YAML reads and duplicate-snapshot recovery share document boundaries, p
 
 ### Public repository replay
 
-For a network-backed release check, run `node scripts/replay-public.mjs <locksmith-binary> <pnpm-runners>`. The runner directory holds native binaries at `<version>/pnpm` for the exact versions declared in the script. It uses disposable shallow checkouts at the pinned commits, checks frozen install byte stability and convergence idempotence, and never writes to an existing checkout. The nightly public replay runs on main; ordinary PR CI uses the smaller deterministic contracts and native fixture matrix.
+For a network-backed release check, run `node scripts/replay-public.mjs <locksmith-binary> <pnpm-runners>`. The runner directory holds native binaries at `<version>/pnpm` for the exact versions declared in the script. It uses disposable shallow checkouts at the pinned commits, checks frozen lockfile-only install byte stability and convergence idempotence, and never writes to an existing checkout. The nightly public replay runs on main; ordinary PR CI uses the smaller deterministic contracts and native fixture matrix.

@@ -1779,12 +1779,17 @@ fn changing_group_overrides_matches_native_publication_and_extension_roles() {
         ("peer", "peerDependencies", false),
         ("prod", "dependencies", true),
         ("optional", "optionalDependencies", true),
+        ("optional", "optionalDependencies", false),
     ];
     let mut releases = vec![json!({"name":"leaf","version":"1.0.0"})];
     for (i, (_, field, extension)) in cases.iter().enumerate() {
         let mut consumer = json!({"name":format!("consumer-{i}"),"version":"1.0.0"});
         if !extension {
             consumer[*field] = json!({"leaf":"^1"});
+        }
+        if i == 5 {
+            consumer["peerDependencies"] = json!({"leaf":"^1"});
+            consumer["peerDependenciesMeta"] = json!({"leaf":{"optional":true}});
         }
         releases.push(consumer);
     }
@@ -2056,7 +2061,7 @@ fn parentless_group_change_preserves_native_patched_instance_edges() {
     use super::generated_installs::{native_install, with_registry};
     use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, converge};
     use std::collections::BTreeMap;
-    if super::pnpm_version().major() < 12 {
+    if super::pnpm_version() < &(12, 17, 0).into() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -2087,6 +2092,9 @@ fn parentless_group_change_preserves_native_patched_instance_edges() {
         let before = prepare("before", false);
         let after = prepare("after", true);
         let mut evidence = RegistryMetadata::default();
+        let host_pkg = &before.2.project().unwrap()["packages"]["host@1.0.0"];
+        evidence.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"1.0.0"},"dist":{"integrity":host_pkg["resolution"]["integrity"],"tarball":format!("{registry}/host/-/host-1.0.0.tgz")}}), &format!("{registry}/"),false).unwrap();
         if let Some(pkg) = after.2.project().unwrap()["packages"].get("leaf@2.0.0") {
             evidence.insert(&RegistryRequest::Manifest{name:"leaf".into(),version:"2.0.0".into()},
                 json!({"name":"leaf","version":"2.0.0","dist":{"integrity":pkg["resolution"]["integrity"],"tarball":format!("{registry}/leaf/-/leaf-2.0.0.tgz")}}), &format!("{registry}/"),false).unwrap();
@@ -2117,4 +2125,60 @@ fn parentless_group_change_preserves_native_patched_instance_edges() {
             );
         }
     });
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN"]
+fn native_registry_range_is_distinct_from_strict_workspace_range() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, converge};
+    if super::pnpm_version() < &(12, 22, 0).into() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let raw = json!({"packages":[],"minimumReleaseAge":0});
+    with_registry(
+        vec![
+            json!({"name":"leaf","version":"1.2.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            let prepare = |name: &str, selector: &str| {
+                let dir = root.path().join(name);
+                fs::create_dir(&dir).unwrap();
+                let manifest = json!({"name":"fixture","private":true,"dependencies":{"leaf":selector},"pnpm":raw});
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), raw.to_string()).unwrap();
+                (
+                    manifest,
+                    native_install(&dir, &root.path().join("store"), registry, false),
+                )
+            };
+            let (before, base) = prepare("before", "1.2.0");
+            let (after, donor) = prepare("after", "^1 trailing");
+            assert_eq!(
+                donor.project().unwrap()["importers"]["."]["dependencies"]["leaf"]["version"],
+                "1.2.0"
+            );
+            let config = cfg(&raw);
+            let edits = [locksmith::ManifestChange {
+                importer: ".",
+                before: Some(&before),
+                after: Some(&after),
+            }];
+            let result = converge(
+                &base,
+                &donor,
+                &edits,
+                ConvergeOptions {
+                    baseline_configuration: Some(&config),
+                    configuration: Some(&config),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.project(), donor.project());
+        },
+    );
 }

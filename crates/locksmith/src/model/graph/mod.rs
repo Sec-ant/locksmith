@@ -1008,7 +1008,8 @@ pub(crate) fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTre
     let mut scratch = String::new();
     for (id, (_, record)) in records.iter().enumerate() {
         for (_, name, reference) in dep_edges(record) {
-            if let Some(reference) = reference.as_str() {
+            if let Some(locator) = reference.as_str().and_then(pin::SnapshotLocator::from_raw) {
+                let reference = locator.as_str();
                 schema::write_snapshot_key(&mut scratch, name, reference);
                 if let Some(target) = index.get(scratch.as_str()).or_else(|| index.get(reference)) {
                     reverse[*target].push(id);

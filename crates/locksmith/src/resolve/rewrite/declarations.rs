@@ -563,11 +563,6 @@ pub(super) fn extend_dependencies(
         .final_rules
         .unrecorded_runner_overrides(&source.rules, parent_name, parent_version, &Value::Null)
         .into_iter()
-        .chain(sources.final_rules.changed_group_overrides(
-            &source.rules,
-            parent_name,
-            parent_version,
-        ))
         .filter(|name| {
             graph::dependency(result, name).is_none()
                 || package["peerDependencies"].get(*name).is_some()
@@ -587,6 +582,11 @@ pub(super) fn extend_dependencies(
                             })
                         }))
         })
+        .chain(sources.final_rules.changed_group_overrides(
+            &source.rules,
+            parent_name,
+            parent_version,
+        ))
         .collect();
     // A locked optional wildcard peer might have been authored solely in
     // peerDependenciesMeta. Non-removal overrides leave that declaration

@@ -355,16 +355,19 @@ fn native_primary(text: &str, mode: PeerVersionMatching) -> Option<Vec<Range>> {
         // The native fork represents a wildcard major by an explicit
         // stable zero lower bound, except for ordered comparisons.
         let body = body.trim_start_matches('=').trim_start_matches('v');
-        let wildcard = body
-            .split('.')
-            .next()
-            .is_some_and(|part| matches!(part, "*" | "x" | "X"))
-            .then_some(match (operator, updated) {
-                (Operator::Gt | Operator::Lt, true) => "<0.0.0-0",
-                (Operator::Gt, false) => ">0.0.0",
-                (Operator::Lt, false) => "<0.0.0",
-                _ => ">=0.0.0",
-            });
+        // A hyphen pair contains a meaningful opposite endpoint; keep
+        // it intact rather than treating its left endpoint as an open range.
+        let wildcard = (!term.contains(" - ")
+            && body
+                .split('.')
+                .next()
+                .is_some_and(|part| matches!(part, "*" | "x" | "X")))
+        .then_some(match (operator, updated) {
+            (Operator::Gt | Operator::Lt, true) => "<0.0.0-0",
+            (Operator::Gt, false) => ">0.0.0",
+            (Operator::Lt, false) => "<0.0.0",
+            _ => ">=0.0.0",
+        });
         let normalized = wildcard.map(Cow::Borrowed).or_else(|| {
             // The updated fork stops parsing a caret/tilde partial at
             // its first wildcard, ignoring any subsequent components.

@@ -93,7 +93,7 @@ fn recorded_tag_alias_for(
         is_dist_tag(selector)
             && !configuration.map_or_else(
                 || selector.parse::<node_semver::Range>().is_ok(),
-                |config| config.valid_range(selector),
+                |config| config.valid_registry_range(selector),
             )
             && version_from_pin(name, target, package_key(reference)).is_some_and(|v| {
                 configuration.map_or_else(
@@ -157,6 +157,12 @@ impl WorkspaceConfig {
         } else {
             matches_version(range, version)
         }
+    }
+
+    /// Registry range parsing follows the resolver's loose native grammar,
+    /// not the strict workspace/override/peer predicate.
+    pub(crate) fn valid_registry_range(&self, range: &str) -> bool {
+        crate::DependencyRange::parse(range, self.runner_semantics()).is_some()
     }
 
     pub(crate) fn valid_version(&self, version: &str) -> bool {
@@ -231,7 +237,7 @@ pub(crate) fn retains_interpreted_release(
     {
         return true;
     }
-    if range.starts_with("npm:") || config.valid_range(range) {
+    if range.starts_with("npm:") || config.valid_registry_range(range) {
         return range_accepts(name, range, reference, config);
     }
     same
@@ -262,7 +268,10 @@ pub(crate) fn range_accepts(
 ) -> bool {
     let (target, range) = alias(specifier).unwrap_or((name, specifier));
     let version = version_from_pin(name, target, package_key(reference));
-    configuration.version_matches(range, version)
+    let runner = configuration.runner_semantics();
+    crate::DependencyRange::parse(range, runner)
+        .zip(version.and_then(|v| crate::DependencyVersion::parse(v, runner)))
+        .is_some_and(|(range, version)| range.matches(&version))
 }
 
 pub(crate) fn version_from_pin<'a>(name: &str, target: &str, pin: &'a str) -> Option<&'a str> {
@@ -275,6 +284,20 @@ pub(crate) fn version_from_pin<'a>(name: &str, target: &str, pin: &'a str) -> Op
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn registry_and_workspace_ranges_are_distinct_after_native_strict_boundary() {
+        for runner in ["12.22.0", "12.28.0", "12.29.0"] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+            assert!(config.version_matches("^1", Some("1.2.0")));
+            assert!(!config.version_matches("^1", Some("2.0.0")));
+            assert!(!config.version_matches("^1 trailing", Some("1.2.0")));
+            assert!(config.valid_registry_range("^1 trailing"));
+            assert!(range_accepts("leaf", "^1 trailing", "1.2.0", &config));
+            assert!(!range_accepts("leaf", "^1 trailing", "2.0.0", &config));
+        }
+    }
 
     #[test]
     fn range_membership_and_self_alias_use_the_runner_grammar() {

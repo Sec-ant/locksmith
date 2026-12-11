@@ -15,6 +15,7 @@ pub(super) fn converge(
     after: &WorkspaceConfig,
     no_orphans: bool,
     registry: Option<&crate::RegistryMetadata>,
+    patches: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Lockfile, LockfileError> {
     let checked_candidate = candidate.checked_project_with_config(Some(after))?;
     let checked_base = baseline.project();
@@ -28,12 +29,13 @@ pub(super) fn converge(
     check_manifests([base, donor], inputs, before, after)?;
     let policy = config::ResolutionCompatibility::new(before, after, base);
     let overrides = super::projection::override_names([base, donor]);
-    super::projection::check_installed_rules(
+    super::projection::check_installed_rules_with_patches(
         [base, donor],
         [before, after],
         &policy,
         &overrides,
         registry,
+        patch::ManifestNeutralPatches::from_recorded(after, patches, donor),
     )?;
 
     let mut output: Option<Value> = None;

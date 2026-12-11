@@ -33,14 +33,7 @@ pub(crate) fn for_each_snapshot_owner<'doc, 'target>(
         }
         return;
     }
-    // Each reverse target may visit the whole overlapping graph. Compare
-    // that work with two condensation walks and one pass per machine word
-    // of importer roots. Both strategies share exactly the same locators.
-    if targets.len() > importers.len().div_ceil(u64::BITS as usize) + 2 {
-        batched_owners(document, targets, visit);
-    } else {
-        reverse_owners(document, targets, visit);
-    }
+    SourceIndex::indexed(document, targets).visit(targets, visit);
 }
 
 /// In addition to query cardinality, probe a few evenly spaced roots. A
@@ -107,6 +100,7 @@ fn for_each_resolved_edge<'doc>(
     }
 }
 
+#[cfg(test)]
 fn reverse_owners<'doc, 'target>(
     document: &'doc Value,
     targets: &BTreeSet<&'target str>,
@@ -126,6 +120,49 @@ impl<'doc> ReverseOwners<'doc> {
             parents: reverse_edges(document, "snapshots", false),
             roots: reverse_edges(document, "importers", true),
         }
+    }
+
+    /// Compare bounded, sampled ancestor work for the actual requested
+    /// targets with condensation and one propagation per importer word.
+    /// The sampling work is capped by the estimated batched work and never
+    /// traverses unrelated descendants or multiplies by every importer.
+    fn prefers_batch(&self, document: &Value, targets: &BTreeSet<&str>) -> bool {
+        let words = section(document, "importers")
+            .map_or(0, |roots| roots.len().div_ceil(u64::BITS as usize));
+        if targets.len() <= words + 2 {
+            return false;
+        }
+        let nodes = section(document, "snapshots").map_or(0, serde_json::Map::len);
+        let edges = self
+            .parents
+            .values()
+            .fold(0usize, |cost, parents| cost.saturating_add(parents.len()));
+        let stride = targets.len().div_ceil(4);
+        let samples = targets.len().div_ceil(stride);
+        let budget = nodes
+            .saturating_add(edges)
+            .saturating_mul(words + 2)
+            .saturating_mul(samples)
+            / targets.len();
+        let mut work = 0usize;
+        let mut visited = HashSet::new();
+        let mut pending = Vec::new();
+        for &target in targets.iter().step_by(stride) {
+            visited.clear();
+            pending.push(target);
+            while let Some(key) = pending.pop() {
+                if !visited.insert(key) {
+                    continue;
+                }
+                let parents = self.parents.get(key).map_or(&[][..], Vec::as_slice);
+                work = work.saturating_add(1).saturating_add(parents.len());
+                if work > budget {
+                    return true;
+                }
+                pending.extend(parents.iter().copied());
+            }
+        }
+        false
     }
 
     fn visit<'target>(
@@ -162,12 +199,13 @@ impl<'doc> ReverseOwners<'doc> {
 /// Propagate importer membership through the condensed snapshot graph, one
 /// word of importer identities at a time. This handles cycles without a
 /// fixpoint loop and uses O(vertices + edges + importers) working memory.
+#[cfg(test)]
 fn batched_owners<'doc, 'target>(
     document: &'doc Value,
     targets: &BTreeSet<&'target str>,
     visit: impl FnMut(&'target str, &'doc str),
 ) {
-    BatchedOwners::new(document).visit(targets, visit);
+    BatchedOwners::from_reverse(document, ReverseOwners::new(document)).visit(targets, visit);
 }
 
 struct BatchedOwners<'doc> {
@@ -177,21 +215,27 @@ struct BatchedOwners<'doc> {
 }
 
 impl<'doc> BatchedOwners<'doc> {
-    fn new(document: &'doc Value) -> Self {
+    fn from_reverse(document: &'doc Value, reverse: ReverseOwners<'doc>) -> Self {
         let mut graph = DiGraph::<(), ()>::new();
         let nodes: HashMap<_, _> = section(document, "snapshots")
             .into_iter()
             .flatten()
             .map(|(key, _)| (key.as_str(), graph.add_node(())))
             .collect();
-        for_each_resolved_edge(document, "snapshots", false, |parent, child| {
-            graph.add_edge(nodes[parent], nodes[child], ());
-        });
+        // Reuse the exact typed edges already resolved for the cost
+        // estimate instead of traversing and resolving the document again.
+        for (child, parents) in reverse.parents {
+            for parent in parents {
+                graph.add_edge(nodes[parent], nodes[child], ());
+            }
+        }
         let reachability = CondensedReachability::new(&graph);
         let mut roots: HashMap<&str, Vec<NodeIndex>> = HashMap::new();
-        for_each_resolved_edge(document, "importers", true, |id, child| {
-            roots.entry(id).or_default().push(nodes[child]);
-        });
+        for (child, owners) in reverse.roots {
+            for id in owners {
+                roots.entry(id).or_default().push(nodes[child]);
+            }
+        }
         let roots: Vec<_> = roots.into_iter().collect();
         Self {
             nodes,
@@ -249,6 +293,29 @@ enum SourceIndex<'doc> {
     Forward(ForwardOwners<'doc>),
     Reverse(ReverseOwners<'doc>),
     Batched(BatchedOwners<'doc>),
+}
+
+impl<'doc> SourceIndex<'doc> {
+    fn indexed(document: &'doc Value, targets: &BTreeSet<&str>) -> Self {
+        let reverse = ReverseOwners::new(document);
+        if reverse.prefers_batch(document, targets) {
+            Self::Batched(BatchedOwners::from_reverse(document, reverse))
+        } else {
+            Self::Reverse(reverse)
+        }
+    }
+
+    fn visit<'target>(
+        &self,
+        targets: &BTreeSet<&'target str>,
+        visit: impl FnMut(&'target str, &'doc str),
+    ) {
+        match self {
+            Self::Forward(index) => index.visit(targets, visit),
+            Self::Reverse(index) => index.visit(targets, visit),
+            Self::Batched(index) => index.visit(targets, visit),
+        }
+    }
 }
 
 /// Preserve the actual first forward traversal, not an index of unreachable
@@ -339,17 +406,12 @@ impl<'doc> SourceOwnership<'doc> {
         if self.dense.is_none() {
             self.dense = Self::dense_query(self.document, targets.len());
             if self.dense == Some(true) {
-                self.index = Some(SourceIndex::Batched(BatchedOwners::new(self.document)));
+                self.index = Some(SourceIndex::indexed(self.document, targets));
             }
         }
-        match self
-            .index
+        self.index
             .get_or_insert_with(|| SourceIndex::Reverse(ReverseOwners::new(self.document)))
-        {
-            SourceIndex::Forward(index) => index.visit(targets, visit),
-            SourceIndex::Reverse(index) => index.visit(targets, visit),
-            SourceIndex::Batched(index) => index.visit(targets, visit),
-        }
+            .visit(targets, visit);
     }
 }
 
@@ -576,6 +638,45 @@ mod generated {
                 assert!(actual.entry(target.to_owned()).or_default().insert(id.to_owned()));
             });
             prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn targeted_work_selects_reverse_for_sparse_targets_and_batch_for_shared_ancestors() {
+        let mut doc = json!({"importers":{},"snapshots":{}});
+        // All roots share a chain, but only one owns independent leaf targets.
+        for i in 0..640 {
+            doc["importers"][format!("w{i}")]["dependencies"]["p0"] = json!({"version":"1.0.0"});
+        }
+        for i in 0..500 {
+            let key = format!("p{i}@1.0.0");
+            doc["snapshots"][key] = if i < 499 {
+                json!({"dependencies":{format!("p{}",i+1):"1.0.0"}})
+            } else {
+                json!({})
+            };
+        }
+        let sparse: Vec<_> = (0..20).map(|i| format!("leaf{i}@1.0.0")).collect();
+        for (i, key) in sparse.iter().enumerate() {
+            doc["snapshots"][key] = json!({});
+            doc["importers"]["w0"]["dependencies"][format!("leaf{i}")] = json!({"version":"1.0.0"});
+        }
+        assert!(prefer_index(&doc, section(&doc, "importers").unwrap()));
+        let sparse: BTreeSet<_> = sparse.iter().map(String::as_str).collect();
+        assert!(matches!(
+            SourceIndex::indexed(&doc, &sparse),
+            SourceIndex::Reverse(_)
+        ));
+        let dense: Vec<_> = (450..500).map(|i| format!("p{i}@1.0.0")).collect();
+        let dense: BTreeSet<_> = dense.iter().map(String::as_str).collect();
+        assert!(matches!(
+            SourceIndex::indexed(&doc, &dense),
+            SourceIndex::Batched(_)
+        ));
+        for (targets, expected_count) in [(&sparse, 20), (&dense, 50 * 640)] {
+            let mut count = 0;
+            SourceIndex::indexed(&doc, targets).visit(targets, |_, _| count += 1);
+            assert_eq!(count, expected_count);
         }
     }
 

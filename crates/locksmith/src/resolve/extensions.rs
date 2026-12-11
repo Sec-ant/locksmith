@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
     LockfileError, Value, WorkspaceConfig, model::catalog, model::config, model::graph,
-    model::manifest, model::patch, model::pin, peer,
+    model::manifest, model::patch, model::pin, model::workspace_links, peer,
 };
 
 #[derive(Default)]
@@ -53,6 +53,7 @@ pub(crate) fn plan_scoped(
 }
 
 enum Constraint<'a> {
+    Absent,
     Selector {
         authored_group: Option<&'static str>,
         spec: std::borrow::Cow<'a, str>,
@@ -141,19 +142,27 @@ fn plan_inner(
                 {
                     Some(Constraint::InstalledWitness(donor))
                 } else {
-                    publications
-                        .ordinary(
-                            (registry, cfg, &overrides),
-                            pkg,
-                            release,
-                            name,
-                            "original declaration is needed to repair a group-qualified extension",
-                        )?
-                        .filter(|role| role.overridden)
-                        .map(|role| Constraint::Selector {
-                            authored_group: Some(role.group),
-                            spec: std::borrow::Cow::Owned(role.specifier),
-                        })
+                    use super::published::{ExposedDependency, KnownDependencyRole};
+                    let declaration = publications.dependency(
+                        (registry, cfg, &overrides),
+                        pkg,
+                        release,
+                        name,
+                        "original declaration is needed to repair a group-qualified extension",
+                    )?;
+                    declaration.check_peer_metadata(pkg, release, name)?;
+                    match declaration.role {
+                        KnownDependencyRole::Absent => Some(Constraint::Absent),
+                        KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                            group,
+                            specifier,
+                            ..
+                        }) if declaration.overridden => Some(Constraint::Selector {
+                            authored_group: Some(group),
+                            spec: std::borrow::Cow::Owned(specifier),
+                        }),
+                        _ => None,
+                    }
                 }
             } else if manifest::OverrideTarget::all_unconditional(&relevant) {
                 let Some(declaration) = value.as_str() else {
@@ -176,9 +185,10 @@ fn plan_inner(
                     } => {
                         let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
                         selector.parse::<node_semver::Version>().is_ok()
-                            || authored_group.is_some() && cfg.valid_range(selector)
+                            || authored_group.is_some()
+                                && (cfg.valid_registry_range(selector) || spec.starts_with("link:"))
                     }
-                    Constraint::InstalledWitness(_) => true,
+                    Constraint::InstalledWitness(_) | Constraint::Absent => true,
                 }
             {
                 constraints
@@ -209,10 +219,23 @@ fn plan_inner(
                     authored_group,
                     spec,
                 } => (*authored_group, spec),
+                Constraint::Absent => {
+                    if edge.is_some() {
+                        return Err(crate::model::error::missing(
+                            &["snapshots", key, name],
+                            "recorded dependency was removed by the verified publication rules",
+                        ));
+                    }
+                    continue;
+                }
                 Constraint::InstalledWitness(donor) => {
-                    let witnessed = donor["snapshots"]
-                        .get(key)
-                        .and_then(|body| graph::dependency(body, name));
+                    let snapshot = donor["snapshots"].get(key).ok_or_else(|| {
+                        crate::model::error::missing(
+                            &["snapshots", key, name],
+                            "skipped publication requires an installed snapshot witness",
+                        )
+                    })?;
+                    let witnessed = graph::dependency(snapshot, name);
                     if edge != witnessed {
                         return Err(crate::model::error::missing(
                             &["snapshots", key, name],
@@ -235,7 +258,13 @@ fn plan_inner(
                     continue;
                 }
             }
-            if edge.is_some_and(|(_, pin)| catalog::accepts_pin(name, spec, pin, doc, cfg)) {
+            if edge.is_some_and(|(_, pin)| {
+                if spec.starts_with("link:") {
+                    workspace_links::same_link_target(spec, pin)
+                } else {
+                    catalog::accepts_pin(name, spec, pin, doc, cfg)
+                }
+            }) {
                 continue;
             }
             // Publication-backed ranges must be checked even when the
@@ -573,5 +602,83 @@ mod authored_group_contract {
             .unwrap()
             .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod role_evidence_tests {
+    use super::*;
+    use crate::{DocumentKind, RegistryMetadata, RegistryRequest};
+    use serde_json::json;
+
+    #[test]
+    fn group_qualified_extension_requires_an_authoritative_role_and_witness() {
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let build = |replacement: &str, edge: Option<&str>| {
+            let settings = json!({"overrides":{"host>leaf:prod":replacement},
+                "packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+            let cfg =
+                WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+            let mut doc = json!({"overrides":settings["overrides"],
+                "packages":{key:{"resolution":{"integrity":integrity}}},
+                "snapshots":{key:{}}});
+            if let Some(edge) = edge {
+                doc["snapshots"][key]["dependencies"]["leaf"] = edge.into();
+            }
+            (cfg, doc)
+        };
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,
+                "tarball":"https://example.org/host.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let check = |cfg: &WorkspaceConfig,
+                     doc: &Value,
+                     donor: Option<&Value>,
+                     registry: &RegistryMetadata| {
+            plan(
+                graph::RawGraph::new(doc, DocumentKind::Project),
+                cfg,
+                donor,
+                Some(registry),
+            )
+        };
+        for (replacement, edge, valid) in [
+            ("-", None, true),
+            ("-", Some("1.0.0"), false),
+            ("link:./local", Some("link:local"), true),
+            ("link:./local", Some("link:other"), false),
+        ] {
+            let (cfg, doc) = build(replacement, edge);
+            let result = check(&cfg, &doc, None, &registry);
+            assert_eq!(result.is_ok(), valid, "{replacement} {edge:?}");
+            if let Ok(plan) = result {
+                assert!(plan.is_empty());
+            }
+        }
+
+        let mut skipped = RegistryMetadata::default();
+        skipped.skip_manifest("host", "1.0.0");
+        let (cfg, doc) = build("-", None);
+        let empty = json!({"snapshots":{}});
+        assert!(matches!(
+            check(&cfg, &doc, Some(&empty), &skipped),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+        assert!(check(&cfg, &doc, Some(&doc), &skipped).unwrap().is_empty());
+        let (_, changed) = build("-", Some("1.0.0"));
+        assert!(matches!(
+            check(&cfg, &doc, Some(&changed), &skipped),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
     }
 }

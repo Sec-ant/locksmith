@@ -3,7 +3,146 @@ use crate::{
     LockfileError, Value, model::checksum, model::error::missing, model::pin, model::schema,
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Proof that the recorded patch bytes leave package.json untouched. Unknown
+/// patch forms or unavailable bytes never authorize publication-based roles.
+#[derive(Default, Clone)]
+pub(crate) struct ManifestNeutralPatches(HashSet<String>);
+
+impl ManifestNeutralPatches {
+    pub(crate) fn from_recorded(
+        config: &crate::WorkspaceConfig,
+        contents: Option<&BTreeMap<String, String>>,
+        document: &Value,
+    ) -> Self {
+        let mut result = Self::default();
+        let Some(contents) = contents else {
+            return result;
+        };
+        for (selector, path) in config.patches.iter().flatten() {
+            let Some(text) = contents.get(path) else {
+                continue;
+            };
+            let recorded = &document["patchedDependencies"][selector];
+            let hash = checksum::patch_hash(text, config.patch_encoding);
+            if recorded.as_str().or_else(|| recorded["hash"].as_str()) == Some(hash.as_str())
+                && manifest_neutral_diff(text)
+            {
+                result.0.insert(hash);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn publication_key<'a>(&self, instance: &'a str) -> Option<&'a str> {
+        hash_in_key(instance)
+            .is_none_or(|hash| self.0.contains(hash))
+            .then(|| pin::package_key(instance))
+    }
+}
+
+fn manifest_neutral_diff(text: &str) -> bool {
+    let valid_path = |path: &str| {
+        let path = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/"));
+        path.is_some_and(|path| {
+            !path.is_empty()
+                && !path.contains(['\\', '\"'])
+                && path
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | ".." | "package.json"))
+        })
+    };
+    let mut files = 0usize;
+    let mut headers = [false; 2];
+    for line in text.lines() {
+        if let Some(paths) = line.strip_prefix("diff --git ") {
+            if files > 0 && headers != [true; 2] {
+                return false;
+            }
+            let paths: Vec<_> = paths.split_ascii_whitespace().collect();
+            if paths.len() != 2 || !paths.iter().all(|path| valid_path(path)) {
+                return false;
+            }
+            files += 1;
+            headers = [false; 2];
+        } else if let Some(path) = line.strip_prefix("--- ") {
+            if files == 0 || (path != "/dev/null" && !valid_path(path)) {
+                return false;
+            }
+            headers[0] = true;
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            if files == 0 || (path != "/dev/null" && !valid_path(path)) {
+                return false;
+            }
+            headers[1] = true;
+        } else if line.starts_with("rename ")
+            || line.starts_with("copy ")
+            || line.starts_with("GIT binary patch")
+            || line.starts_with("Binary files ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("new file mode ") && !line.ends_with("100644")
+            || line.starts_with("index ") && line.ends_with("120000")
+        {
+            return false;
+        }
+    }
+    files > 0 && headers == [true; 2]
+}
+
+#[cfg(test)]
+mod manifest_evidence_tests {
+    use super::*;
+    #[test]
+    fn neutral_publication_requires_exact_recorded_patch_bytes() {
+        let marker = "diff --git a/marker b/marker\nnew file mode 100644\n--- /dev/null\n+++ b/marker\n@@ -0,0 +1 @@\n+marker\n";
+        let cfg = crate::WorkspaceConfig::from_pnpm_version(
+            &json!({"patchedDependencies":{"host@1.0.0":"host.patch"}}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let contents = BTreeMap::from([("host.patch".to_owned(), marker.to_owned())]);
+        let hash = checksum::patch_hash(marker, cfg.patch_encoding);
+        let doc = json!({"patchedDependencies":{"host@1.0.0":hash}});
+        let instance = format!("host@1.0.0(patch_hash={hash})");
+        let proof = ManifestNeutralPatches::from_recorded(&cfg, Some(&contents), &doc);
+        for (files, recorded) in [
+            (BTreeMap::new(), doc.clone()),
+            (
+                contents.clone(),
+                json!({"patchedDependencies":{"host@1.0.0":"different"}}),
+            ),
+        ] {
+            assert!(
+                ManifestNeutralPatches::from_recorded(&cfg, Some(&files), &recorded)
+                    .publication_key(&instance)
+                    .is_none()
+            );
+        }
+        assert_eq!(proof.publication_key(&instance), Some("host@1.0.0"));
+        assert!(
+            ManifestNeutralPatches::from_recorded(&cfg, None, &doc)
+                .publication_key(&instance)
+                .is_none()
+        );
+        assert!(
+            proof
+                .publication_key("host@1.0.0(patch_hash=another)")
+                .is_none()
+        );
+        for patch in [
+            marker.replace("marker", "package.json"),
+            "unknown patch format".into(),
+            marker.replace("100644", "120000"),
+            format!("diff --git a/marker b/marker\n{marker}"),
+            marker.replace("--- /dev/null", "--- unknown"),
+            marker.replace("+++ b/marker", "+++ unknown"),
+        ] {
+            assert!(!manifest_neutral_diff(&patch));
+        }
+    }
+}
 
 pub(crate) fn hash_in_key(key: &str) -> Option<&str> {
     checked_hash_in_key(key).ok().flatten()

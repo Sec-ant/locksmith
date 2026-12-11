@@ -68,3 +68,46 @@ fn scoped_pruning_rejects_missing_or_invalid_preexisting_orphan_packages() {
         );
     }
 }
+
+#[test]
+fn installed_scope_restores_only_orphans_compatible_with_final_patches_and_reference_identity() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{},"local":{}},
+        "patchedDependencies":{"patched@1.0.0":"old"},
+        "packages":{
+            "child@1.0.0":{"resolution":{"integrity":"child"}},
+            "parent@1.0.0":{"resolution":{"integrity":"parent"}},
+            "patched@1.0.0":{"resolution":{"integrity":"patched"}},
+            "other@1.0.0":{"resolution":{"integrity":"other"}},
+            "linkable@1.0.0":{"resolution":{"integrity":"linkable"}}},
+        "snapshots":{
+            "child@1.0.0":{},
+            "parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}},
+            "patched@1.0.0(patch_hash=old)":{},
+            "other@1.0.0":{},
+            "linkable@1.0.0":{"dependencies":{"local":"link:local"}}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{
+        "alias":{"specifier":"npm:child@1.0.0","version":"child@1.0.0"}}},"local":{}},
+        "patchedDependencies":{"patched@1.0.0":"new"},
+        "packages":{"alias@child@1.0.0":{"resolution":{"integrity":"alias"}}},
+        "snapshots":{"alias@child@1.0.0":{}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    assert!(result["snapshots"].get("parent@1.0.0").is_none());
+    assert!(
+        result["snapshots"]
+            .get("patched@1.0.0(patch_hash=old)")
+            .is_none()
+    );
+    assert_eq!(result["snapshots"]["other@1.0.0"], json!({}));
+    assert_eq!(
+        result["snapshots"]["linkable@1.0.0"]["dependencies"]["local"],
+        "link:local"
+    );
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}

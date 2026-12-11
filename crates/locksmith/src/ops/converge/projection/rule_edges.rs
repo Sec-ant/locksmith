@@ -227,7 +227,7 @@ impl Projector<'_> {
             };
             let fits = |spec: &str, pin: &str, doc: &Value, config| {
                 if spec.starts_with("link:") {
-                    same_link_target(spec, pin)
+                    workspace_links::same_link_target(spec, pin)
                 } else {
                     catalog::accepts_pin(name, spec, pin, doc, config)
                 }
@@ -345,7 +345,7 @@ impl Projector<'_> {
                     (constraint.as_deref(), installed_edge)
                 && let Some((target, selector)) = pin::alias(spec)
                 && pin::is_dist_tag(selector)
-                && !self.config.valid_range(selector)
+                && !self.config.valid_registry_range(selector)
                 && !self.config.valid_version(selector)
             {
                 if !pin::recorded_tag_alias(name, spec, installed_pin) {
@@ -365,7 +365,7 @@ impl Projector<'_> {
                     && has_publication
                     && registry.is_some_and(|r| !r.hook_processed)
                 {
-                    let previous = self.publications[0].ordinary(
+                    let previous = self.publications[0].dependency(
                         (
                             self.registry,
                             self.baseline_overrides.configuration(),
@@ -376,27 +376,24 @@ impl Projector<'_> {
                         name,
                         "original declaration is needed to verify a retained tag",
                     )?;
-                    if previous
-                        .as_ref()
-                        .is_some_and(|role| role.group == group && role.specifier == spec)
-                    {
+                    use resolve::published::{ExposedDependency, KnownDependencyRole};
+                    if matches!(
+                        previous.role,
+                        KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                            group: authored_group, specifier, ..
+                        }) if authored_group == group && specifier == spec
+                    ) {
                         continue;
                     }
                 }
-                let selected = self
-                    .registry
-                    .and_then(|r| r.selected(target, selector))
-                    .ok_or_else(|| {
-                        resolve::published::need_version(
-                            &["snapshots", next, name],
-                            name,
-                            spec,
-                            self.config,
-                            self.registry,
-                            format!("registry selection is needed to verify {spec}"),
-                        )
-                    })?;
-                constraint = Some(format!("npm:{selected}").into());
+                constraint = super::rules::selected_alias(
+                    self.registry,
+                    self.config,
+                    &["snapshots", next, name],
+                    name,
+                    spec,
+                )?
+                .map(Into::into);
             }
             if (known.is_some() || published_role != PublicationRole::NotChecked)
                 && constraint.is_none()
@@ -526,22 +523,6 @@ impl Projector<'_> {
     }
 }
 
-// An extension declaration can retain the author's relative path spelling.
-pub(super) fn same_link_target(spec: &str, pin: &str) -> bool {
-    if workspace_links::same_link_pin(spec, pin) {
-        return true;
-    }
-    let (Some(left), Some(right)) = (spec.strip_prefix("link:"), pin.strip_prefix("link:")) else {
-        return false;
-    };
-    let relative = |path: &str| {
-        !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !path.starts_with('\\')
-    };
-    relative(left)
-        && relative(right)
-        && graph::linked_importer(".", left) == graph::linked_importer(".", right)
-}
-
 #[derive(PartialEq, Eq)]
 enum OverrideCoverage {
     Conditional,
@@ -572,7 +553,7 @@ fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCo
                     && !left
                         .as_str()
                         .zip(right.as_str())
-                        .is_some_and(|(a, b)| same_link_target(a, b))
+                        .is_some_and(|(a, b)| workspace_links::same_link_target(a, b))
             });
     if competing {
         OverrideCoverage::Competing

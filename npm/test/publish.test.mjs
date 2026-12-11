@@ -92,6 +92,7 @@ test('registry visibility checks exact integrity and distinguishes missing, tran
     await assert.rejects(published(root, release.version, response(status)), TransientLookupError);
   }
   await assert.rejects(published(root, release.version, async () => { throw new Error('connection reset'); }), TransientLookupError);
+  await assert.rejects(published(root, release.version, async () => ({ status: 200, ok: true, json: async () => { throw new Error('body interrupted'); } })), TransientLookupError);
   await assert.rejects(published(root, release.version, response(401)), /returned 401/);
   await assert.rejects(published(root, release.version, response(200, { dist: { integrity: 'different' } })), /different contents/);
   const h = harness();

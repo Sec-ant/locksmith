@@ -34,7 +34,13 @@ export async function published(pkg, version, lookup = fetch) {
     throw new TransientLookupError(`npm lookup for ${pkg.name} returned ${response.status}`);
   }
   if (!response.ok) throw new Error(`npm lookup for ${pkg.name} returned ${response.status}`);
-  if ((await response.json()).dist?.integrity !== pkg.integrity) {
+  let metadata;
+  try {
+    metadata = await response.json();
+  } catch (cause) {
+    throw new TransientLookupError(`npm metadata for ${pkg.name} could not be read`, { cause });
+  }
+  if (metadata?.dist?.integrity !== pkg.integrity) {
     throw new Error(`${pkg.name}@${version} is already published with different contents`);
   }
   return true;

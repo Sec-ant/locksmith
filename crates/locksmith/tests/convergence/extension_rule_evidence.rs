@@ -771,61 +771,20 @@ fn competing_overrides_verify_the_published_role_without_trusting_the_installed_
     let runner: node_semver::Version = "12.25.1".parse().unwrap();
     let mut group_base = patched_before.clone();
     group_base.0.pnpm_version = Some(runner.clone());
-    let mut group_candidate = patch(configured_edge(
-        "dependencies",
-        None,
-        "1.0.0",
-        Some(json!({"host>extra:optional":"2.0.0"})),
-        false,
-    ));
-    group_candidate.0.pnpm_version = Some(runner.clone());
-    let result = converge_edge(&group_base, &group_candidate, Some(&raw)).unwrap();
-    assert_eq!(result.project(), group_candidate.1.project());
-    let mut parentless = patch(configured_edge(
-        "dependencies",
-        None,
-        "1.0.0",
-        Some(json!({"leaf:optional":"2.0.0"})),
-        false,
-    ));
-    parentless.0.pnpm_version = Some(runner);
-    let lock_extra = |(cfg, lock): (locksmith::WorkspaceConfig, Lockfile)| {
-        let mut doc = lock.project().unwrap().clone();
-        doc["packages"]["extra@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
-        (cfg, parse(doc))
-    };
-    let group_base = lock_extra(group_base);
-    let parentless = lock_extra(parentless);
-    // The parentless rule can affect all unpatched releases; those still
-    // require their own publication evidence. Patched host itself has only
-    // the matched installed witness.
-    let mut evidence = RegistryMetadata::default();
-    for (name, version) in [("extra", "1.0.0"), ("leaf", "2.0.0")] {
-        evidence.insert(&RegistryRequest::Manifest { name:name.into(), version:version.into() },
-            json!({"name":name,"version":version,"dist":{"integrity":HOST_INTEGRITY,"tarball":format!("https://example.org/{name}.tgz")}}),"https://example.org/",false).unwrap();
+    for selector in ["host>extra:optional", "host>extra:prod"] {
+        let mut group_candidate = patch(configured_edge(
+            "dependencies",
+            None,
+            "1.0.0",
+            Some(json!({selector:"2.0.0"})),
+            false,
+        ));
+        group_candidate.0.pnpm_version = Some(runner.clone());
+        assert!(
+            matches!(converge_edge(&group_base,&group_candidate,Some(&raw)),
+            Err(LockfileError::ResolutionRequired { request:None,path,.. }) if path == ["snapshots","host@1.0.0(patch_hash=abc)","extra"])
+        );
     }
-    let output = converge_edge(&group_base, &parentless, Some(&evidence)).unwrap();
-    assert_eq!(output.project(), parentless.1.project());
-    // An omitted optional may be introduced by the installed rule change;
-    // copying the checked installed witnesses preserves it rather than
-    // assuming absence in the baseline means the declaration did not exist.
-    let mut doc = parentless.1.project().unwrap().clone();
-    doc["packages"]["leaf@2.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY}});
-    doc["snapshots"]["leaf@2.0.0"] = json!({"optional":true});
-    doc["snapshots"]["host@1.0.0(patch_hash=abc)"]["optionalDependencies"]["leaf"] = "2.0.0".into();
-    let restored = (parentless.0.clone(), parse(doc));
-    assert_eq!(
-        converge_edge(&group_base, &restored, Some(&evidence))
-            .unwrap()
-            .project(),
-        restored.1.project()
-    );
-    assert_eq!(
-        converge_edge(&restored, &group_base, Some(&evidence))
-            .unwrap()
-            .project(),
-        group_base.1.project()
-    );
 }
 
 #[test]
@@ -984,6 +943,14 @@ fn changed_group_override_keeps_an_unbound_optional_peer_role() {
         converge_edge(&before, &after, Some(&registry)),
         &after.1,
     );
+    for peer in [json!({"extra":"^1"}), json!({})] {
+        let mut drift = after.1.project().unwrap().clone();
+        drift["packages"]["host@1.0.0"]["peerDependencies"] = peer;
+        assert!(matches!(
+            converge_edge(&before, &(after.0.clone(), parse(drift)), Some(&registry)),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+    }
 }
 
 #[test]

@@ -281,7 +281,8 @@ fn verify_hook_edges(
             continue;
         }
         let (target, selector) = config.registry_request(name, spec);
-        if selector != "*" && (!pin::is_dist_tag(selector) || config.valid_range(selector)) {
+        if selector != "*" && (!pin::is_dist_tag(selector) || config.valid_registry_range(selector))
+        {
             return Err(unresolved());
         }
         let version = pin::version_from_pin(name, target, pin::package_key(locked))

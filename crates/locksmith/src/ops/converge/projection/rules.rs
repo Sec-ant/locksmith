@@ -521,7 +521,11 @@ impl PublicationRole {
             .dependency(context, package, key, name, reason)
             .and_then(|declaration| {
                 let overridden = declaration.overridden;
-                Self::constraint(declaration, key, name, reference, hashed_bindings)
+                declaration
+                    .check_peer_metadata(package, key, name)
+                    .and_then(|()| {
+                        Self::constraint(declaration, key, name, reference, hashed_bindings)
+                    })
                     .map(|(spec, role)| (spec, role, overridden))
             })
     }
@@ -566,9 +570,42 @@ impl PublicationRole {
 // Keep opaque recorded specifiers as witnesses, but verify every registry
 // range, exact release and alias using the selected runner's grammar.
 pub(super) fn checkable_registry_selector(config: &WorkspaceConfig, specifier: &str) -> bool {
-    config.valid_range(specifier)
+    config.valid_registry_range(specifier)
         || config.valid_version(specifier)
         || pin::alias(specifier).is_some()
+}
+
+/// Registry tags require the exact release selected by the registry. A
+/// matching package name alone cannot establish the chosen version.
+pub(super) fn selected_alias(
+    registry: Option<&crate::RegistryMetadata>,
+    config: &WorkspaceConfig,
+    path: &[&str],
+    name: &str,
+    spec: &str,
+) -> Result<Option<String>, LockfileError> {
+    let Some((target, selector)) = pin::alias(spec) else {
+        return Ok(None);
+    };
+    if !pin::is_dist_tag(selector)
+        || config.valid_registry_range(selector)
+        || config.valid_version(selector)
+    {
+        return Ok(None);
+    }
+    let selected = registry
+        .and_then(|r| r.selected(target, selector))
+        .ok_or_else(|| {
+            resolve::published::need_version(
+                path,
+                name,
+                spec,
+                config,
+                registry,
+                format!("registry selection is needed to verify {spec}"),
+            )
+        })?;
+    Ok(Some(format!("npm:{selected}")))
 }
 
 /// The installed edge has an independently checkable, fixed replacement
@@ -595,25 +632,23 @@ fn changed_fixed_rule(
 
 /// Check the installed records used as a unit. A package extension fills
 /// missing published fields. An unconditional override can replace that value.
-pub(in crate::ops::converge) fn check_installed_rules(
+pub(in crate::ops::converge) fn check_installed_rules_with_patches(
     [base, donor]: [&Value; 2],
     [before, after]: [&WorkspaceConfig; 2],
     policy: &crate::model::config::ResolutionCompatibility<'_>,
     changed: &BTreeSet<&str>,
     registry: Option<&crate::RegistryMetadata>,
+    neutral_patches: patch::ManifestNeutralPatches,
 ) -> Result<(), LockfileError> {
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
     let mut samples = std::collections::HashMap::new();
     let mut group_edits = std::collections::HashMap::new();
     let mut peer_contexts = None;
-    let mut publications = resolve::published::PublicationProjectionCache::default();
-    let mut patched_sources = std::collections::HashSet::new();
+    let mut publications =
+        resolve::published::PublicationProjectionCache::with_patches(neutral_patches);
     for (key, body) in graph::section(base, "snapshots").into_iter().flatten() {
         samples.entry(pin::package_key(key)).or_insert(body);
-        if let Some(hash) = patch::hash_in_key(key) {
-            patched_sources.insert((pin::package_key(key), hash));
-        }
     }
     for (key, body) in graph::section(donor, "snapshots").into_iter().flatten() {
         let pkg = pin::package_key(key);
@@ -691,19 +726,6 @@ pub(in crate::ops::converge) fn check_installed_rules(
                 false
             };
             let verify_publication = competing || extension_removed || group_changed;
-            // The caller has checked the installed graph against its final
-            // workspace. For a matched patched artifact, that instance's
-            // exact edge (including omission) is the only available role
-            // witness. The restoration planner excludes changed override
-            // names; no baseline pin or unpatched manifest may replace it.
-            if group_changed
-                && patch::hash_in_key(key)
-                    .is_some_and(|hash| patched_sources.contains(&(pkg, hash)))
-                && new_pkg["resolution"]["integrity"].is_string()
-                && base["packages"][pkg].get("resolution") == new_pkg.get("resolution")
-            {
-                continue;
-            }
             if new_pkg["peerDependencies"].get(name).is_some() && !verify_publication {
                 continue;
             }
@@ -732,7 +754,14 @@ pub(in crate::ops::converge) fn check_installed_rules(
                     PublicationRole::NotChecked,
                 )
             };
-            let valid = match (spec.as_deref(), pin) {
+            let exact = if let (Some(spec), Some(_)) = (spec.as_deref(), pin)
+                && published_group.ordinary(true)
+            {
+                selected_alias(registry, after, &["snapshots", key, name], name, spec)?
+            } else {
+                None
+            };
+            let valid = match (exact.as_deref().or(spec.as_deref()), pin) {
                 (spec, None) => published_group.permits_omission(|| {
                     spec.is_none() || required.is_none() || expected[1][1].contains_key(name)
                 }),
@@ -749,7 +778,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
                         .is_none_or(|expected| expected == group)
                         && (!published_group.ordinary(true)
                             || if s.starts_with("link:") {
-                                super::rule_edges::same_link_target(s, p)
+                                crate::model::workspace_links::same_link_target(s, p)
                             } else {
                                 !checkable_registry_selector(after, s)
                                     || catalog::accepts_pin(name, s, p, donor, after)
@@ -769,9 +798,73 @@ pub(in crate::ops::converge) fn check_installed_rules(
 }
 
 #[cfg(test)]
+fn check_installed_rules(
+    docs: [&Value; 2],
+    configs: [&WorkspaceConfig; 2],
+    policy: &crate::model::config::ResolutionCompatibility<'_>,
+    changed: &BTreeSet<&str>,
+    registry: Option<&crate::RegistryMetadata>,
+) -> Result<(), LockfileError> {
+    check_installed_rules_with_patches(docs, configs, policy, changed, registry, Default::default())
+}
+
+#[cfg(test)]
 mod override_transition_contracts {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn installed_fallback_checks_selected_alias_tag_before_acceptance() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let version = "12.29.0".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+        let rules = json!({"host>leaf:prod":"npm:replacement@latest"});
+        let after =
+            WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &version).unwrap();
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        let changed = BTreeSet::from(["leaf"]);
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let mut donor = base.clone();
+        donor["overrides"] = rules;
+        donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "replacement@2.0.0".into();
+        let check = |candidate: &Value, registry: &RegistryMetadata| {
+            check_installed_rules(
+                [&base, candidate],
+                [&before, &after],
+                &policy,
+                &changed,
+                Some(registry),
+            )
+        };
+        assert!(matches!(check(&donor,&registry),
+            Err(LockfileError::ResolutionRequired { request: Some(request), .. })
+            if matches!(request.as_ref(), RegistryRequest::Version {name,selector} if name == "replacement" && selector == "latest")
+        ));
+        registry.insert(&RegistryRequest::Version{name:"replacement".into(),selector:"latest".into()},
+            json!({"name":"replacement","version":"2.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/replacement.tgz"}}),
+            "https://example.org/", false).unwrap();
+        check(&donor, &registry).unwrap();
+        donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "replacement@3.0.0".into();
+        assert!(matches!(
+            check(&donor, &registry),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+    }
 
     #[test]
     fn installed_fallback_verifies_a_removed_shadowed_extension() {
@@ -1057,15 +1150,17 @@ mod override_transition_contracts {
         assert!(matches!(
             check(&donor, None),
             Err(LockfileError::ResolutionRequired {
-                request: Some(_),
+                request: Some(request),
                 ..
-            })
+            }) if matches!(request.as_ref(), RegistryRequest::Manifest { name, version } if name == "host" && version == "1.0.0")
         ));
         let mut registry = RegistryMetadata::default();
         registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
             json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},
                 "dist":{"integrity":integrity,"tarball":"https://example.org/host/-/host-1.0.0.tgz"}}),"https://example.org/",false).unwrap();
-        assert!(check(&donor, Some(&registry)).is_err());
+        assert!(
+            matches!(check(&donor, Some(&registry)), Err(LockfileError::ResolutionRequired { request: None, path, .. }) if path == ["snapshots", "host@1.0.0", "leaf"])
+        );
         donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
         check(&donor, Some(&registry)).unwrap();
         let mut patched_donor = donor.clone();
@@ -1087,14 +1182,16 @@ mod override_transition_contracts {
         patched_base["snapshots"]["host@1.0.0(patch_hash=abc)"] = original;
         let patched_policy =
             crate::model::config::ResolutionCompatibility::new(&before, &after, &patched_base);
-        check_installed_rules(
-            [&patched_base, &patched_donor],
-            [&before, &after],
-            &patched_policy,
-            &changed,
-            None,
-        )
-        .unwrap();
+        assert!(
+            check_installed_rules(
+                [&patched_base, &patched_donor],
+                [&before, &after],
+                &patched_policy,
+                &changed,
+                None,
+            )
+            .is_err()
+        );
         let mut linked = donor.clone();
         linked["overrides"] = json!({"host>leaf:prod":"link:./local"});
         let link_config =
