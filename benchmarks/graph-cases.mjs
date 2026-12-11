@@ -37,7 +37,7 @@ const importer = dependencies => ({
 const site = index => `apps/site-${String(index).padStart(4, '0')}`;
 const peerName = (name, index) => index === 0 ? name : `${name}-${index}`;
 
-function ownership(directory, width, depth, branches, participants, disputes = 1) {
+function ownership(directory, width, depth, branches, participants, disputes = 1, closureDepth = 0) {
   mkdirSync(directory);
   const overrides = {'unrelated>unused': '1.0.0'};
   let doc;
@@ -49,6 +49,11 @@ function ownership(directory, width, depth, branches, participants, disputes = 1
       pkg(doc, name, version);
       snapshot(doc, name, version);
     }
+    if (closureDepth) {
+      chain(doc, 'provider-common', closureDepth);
+      // All distinct provider roots share a retained cycle.
+      doc.snapshots[`provider-common-${closureDepth - 1}@1.0.0`].dependencies = {'provider-common-0': '1.0.0'};
+    }
     const provider = `1.0.0(host@${host})`;
     for (let index = 0; index < disputes; index++) {
       const plugin = peerName('plugin', index);
@@ -56,7 +61,7 @@ function ownership(directory, width, depth, branches, participants, disputes = 1
       pkg(doc, plugin, '1.0.0', {peerDependencies: {[partner]: '*'}});
       pkg(doc, partner, '1.0.0', {peerDependencies: {host: '*'}});
       snapshot(doc, plugin, `1.0.0(${partner}@1.0.0)`, {[partner]: provider});
-      snapshot(doc, partner, provider, {host, leaf: host});
+      snapshot(doc, partner, provider, {host, leaf: host, ...(closureDepth ? {'provider-common-0': '1.0.0'} : {})});
     }
     for (let branch = 0; branch < branches; branch++) chain(doc, `common-${branch}`, depth);
     for (let index = 0; index < width; index++) {
@@ -146,5 +151,6 @@ const root = process.argv[2];
 ownership(join(root, 'peer-shared'), 512, 384, 1, 512);
 ownership(join(root, 'peer-disjoint'), 256, 32, 256, 1);
 ownership(join(root, 'peer-many'), 408, 768, 10, 408, 128);
+ownership(join(root, 'peer-closure'), 408, 384, 2, 408, 192, 2048);
 inspection(join(root, 'inspect-deep.yaml'));
 migration(join(root, 'migration'));

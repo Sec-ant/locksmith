@@ -134,11 +134,12 @@ for size in 1000 4000; do
 done
 
 # Shared concrete peer disputes exercise ownership beyond repeated clean merges.
-for case in merge-peer-shared merge-peer-disjoint merge-peer-many; do
+for case in merge-peer-shared merge-peer-disjoint merge-peer-many merge-peer-closure; do
   "$bench/cli" "$case"
   "${LOCKSMITH_BIN:-locksmith}" validate "$LOCKSMITH_OUTPUT" --no-orphans
   expected=1
   [ "$case" != merge-peer-many ] || expected=128
+  [ "$case" != merge-peer-closure ] || expected=192
   actual=$(grep -Ec '"partner(-[0-9]+)?": "1\.0\.0\(host@1\.0\.0\)"' "$LOCKSMITH_OUTPUT")
   test "$actual" -eq "$expected"
 done

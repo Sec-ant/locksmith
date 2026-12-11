@@ -438,16 +438,16 @@ pub(crate) fn reconcile_workspace_peers(
                     index.add(&name, reference);
                     index.add_snapshots(&snapshots);
                 }
-                // Adding records may change alias lookup, even for an unchanged
-                // edge. An ordinary edge edit changes only its owning body.
-                if snapshots.is_empty() && packages.is_empty() {
-                    cache.invalidate_body(&key);
-                } else {
-                    cache = NativeClosureCache::default();
-                }
+                // Body edits and new lookup candidates invalidate only affected
+                // certificates and their reverse reachability.
+                let adds_records = !snapshots.is_empty() || !packages.is_empty();
+                cache.invalidate_edit(&key, &snapshots);
                 let graph = current.to_mut();
                 install_closure(graph, snapshots, packages);
                 graph["snapshots"][&key][group][&name] = choice.reference.into();
+                if adds_records && let Some(side) = choice.native {
+                    cache.certify_installed(graph, inputs, side, &provider);
+                }
                 selected = true;
                 break;
             }
@@ -630,55 +630,141 @@ struct ClosureChoice<'a> {
     edited: Option<EditedEdge<'a>>,
 }
 
-type NativeWitness = (usize, String);
-
-/// Successful, fully retained native closures, indexed by each body read.
-/// Adding any record invalidates all checks because alias lookup can change.
+/// A certificate for a retained node includes its traversed native child
+/// edges. All children of a certified node are certified, including cycles.
+/// Publish certificates only after a whole traversal succeeds without
+/// additions; edited bodies and changed lookup candidates invalidate their
+/// reverse reachable certificates.
 #[derive(Default)]
-struct NativeClosureCache {
-    checked: HashMap<NativeWitness, HashSet<String>>,
-    by_body: HashMap<String, HashSet<NativeWitness>>,
-    memberships: usize,
+struct NativeClosureSide {
+    children: ClosureEdges,
+    parents: HashMap<String, HashSet<String>>,
+    by_lookup: HashMap<String, HashSet<String>>,
 }
 
-impl NativeClosureCache {
-    fn contains(&self, witness: &NativeWitness) -> bool {
-        self.checked.contains_key(witness)
+#[derive(Default)]
+struct NodeWitness {
+    children: Vec<String>,
+    lookup_keys: HashSet<String>,
+}
+
+impl NodeWitness {
+    fn observe_lookup(&mut self, name: &str, reference: &str) {
+        let named = graph::snapshot_key(name, reference, None);
+        self.lookup_keys.insert(named);
+        self.lookup_keys.insert(reference.to_owned());
+    }
+}
+
+impl NativeClosureSide {
+    fn contains(&self, key: &str) -> bool {
+        self.children.contains_key(key)
     }
 
-    fn record(&mut self, witness: NativeWitness, bodies: HashSet<String>, snapshot_count: usize) {
-        // Keep the sum of footprints linear in the staged graph, even when
-        // distinct providers share most of their descendants. Each footprint
-        // contains only retained snapshot keys, so one always fits. Evict
-        // old checks as a batch rather than making cache hits mutate an LRU.
-        let budget = snapshot_count.saturating_mul(2);
-        if self.memberships.saturating_add(bodies.len()) > budget {
-            *self = Self::default();
+    fn record(&mut self, checked: ClosureEdges) {
+        for (key, witness) in checked {
+            for child in &witness.children {
+                self.parents
+                    .entry(child.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            for lookup in &witness.lookup_keys {
+                self.by_lookup
+                    .entry(lookup.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            self.children.insert(key, witness);
         }
-        self.memberships += bodies.len();
-        for body in &bodies {
-            self.by_body
-                .entry(body.clone())
-                .or_default()
-                .insert(witness.clone());
-        }
-        self.checked.insert(witness, bodies);
+    }
+
+    fn touches_additions(&self, snapshots: &Records) -> bool {
+        snapshots.keys().any(|key| self.by_lookup.contains_key(key))
+    }
+
+    fn invalidate_additions(&mut self, snapshots: &Records) {
+        let pending = snapshots
+            .keys()
+            .flat_map(|key| self.by_lookup.get(key).into_iter().flatten().cloned())
+            .collect();
+        self.invalidate(pending);
     }
 
     fn invalidate_body(&mut self, body: &str) {
-        if let Some(witnesses) = self.by_body.remove(body) {
-            for witness in witnesses {
-                let bodies = self.checked.remove(&witness).expect("indexed witness");
-                self.memberships -= bodies.len();
-                for key in bodies {
-                    if let Some(entries) = self.by_body.get_mut(&key) {
-                        entries.remove(&witness);
-                        if entries.is_empty() {
-                            self.by_body.remove(&key);
-                        }
-                    }
-                }
+        self.invalidate(vec![body.to_owned()]);
+    }
+
+    fn invalidate(&mut self, mut pending: Vec<String>) {
+        while let Some(key) = pending.pop() {
+            let Some(witness) = self.children.remove(&key) else {
+                continue;
+            };
+            if let Some(parents) = self.parents.remove(&key) {
+                pending.extend(parents);
             }
+            for child in witness.children {
+                remove_index_entry(&mut self.parents, &child, &key);
+            }
+            for lookup in witness.lookup_keys {
+                remove_index_entry(&mut self.by_lookup, &lookup, &key);
+            }
+        }
+    }
+}
+
+/// One certificate per retained (source side, snapshot), and one reverse
+/// edge per dependency. Space is linear in the donor graphs, independent of
+/// how many overlapping provider roots are queried. Additions invalidate
+/// only potential alias lookup changes; certified package metadata already
+/// exists and cannot be overwritten by an adoption.
+#[derive(Default)]
+struct NativeClosureCache([NativeClosureSide; 2]);
+
+impl NativeClosureCache {
+    fn invalidate_edit(&mut self, body: &str, snapshots: &Records) {
+        for side in &mut self.0 {
+            side.invalidate_body(body);
+            side.invalidate_additions(snapshots);
+        }
+    }
+
+    #[cfg(test)]
+    fn invalidate_body(&mut self, body: &str) {
+        self.invalidate_edit(body, &Records::new());
+    }
+
+    fn certify_installed(
+        &mut self,
+        output: &Value,
+        inputs: [&Value; 2],
+        side: usize,
+        provider: &str,
+    ) {
+        #[cfg(feature = "bench-profile")]
+        let _span = crate::profile::span("workspace_peer_provider_closure");
+        // An installed plan may now contain previously missing providers.
+        // Certify only the actual post-edit graph, without adopting anything.
+        if let Some((snapshots, packages, checked)) = witnessed_closure(
+            output,
+            inputs,
+            side,
+            provider,
+            Some(&self.0[side]),
+            &|_, _, _| false,
+        ) && snapshots.is_empty()
+            && packages.is_empty()
+        {
+            self.0[side].record(checked);
+        }
+    }
+}
+
+fn remove_index_entry(index: &mut HashMap<String, HashSet<String>>, lookup: &str, key: &str) {
+    if let Some(entries) = index.get_mut(lookup) {
+        entries.remove(key);
+        if entries.is_empty() {
+            index.remove(lookup);
         }
     }
 }
@@ -720,21 +806,15 @@ fn provider_closure(
         if key != provider {
             return None;
         }
-        let witness = (side, provider.to_owned());
-        if cache.contains(&witness) {
+        let cached = native.map(|_| &cache.0[side]);
+        if cached.is_some_and(|certificates| certificates.contains(provider)) {
             return Some((Records::new(), Records::new()));
         }
-        let (snapshots, packages, bodies) =
-            witnessed_closure(output, inputs, side, provider, can_adopt)?;
+        let (snapshots, packages, checked) =
+            witnessed_closure(output, inputs, side, provider, cached, can_adopt)?;
         if snapshots.is_empty() {
             if packages.is_empty() && native.is_some() {
-                cache.record(
-                    witness,
-                    bodies,
-                    graph::section(output, "snapshots")
-                        .expect("retained closure")
-                        .len(),
-                );
+                cache.0[side].record(checked);
             }
             return Some((snapshots, packages));
         }
@@ -759,6 +839,7 @@ fn install_closure(output: &mut Value, snapshots: Records, packages: Records) {
 }
 
 type Records = BTreeMap<String, Value>;
+type ClosureEdges = HashMap<String, NodeWitness>;
 fn combined_snapshot_key(
     output: &Value,
     additions: &Records,
@@ -832,15 +913,21 @@ fn witnessed_closure(
     inputs: [&Value; 2],
     side: usize,
     root: &str,
+    cached: Option<&NativeClosureSide>,
     can_adopt: &impl Fn(usize, &str, &Value) -> bool,
-) -> Option<(Records, Records, HashSet<String>)> {
+) -> Option<(Records, Records, ClosureEdges)> {
     let input = inputs[side];
     let mut snapshots = Records::new();
     let mut packages = Records::new();
-    let mut seen = HashSet::new();
+    let mut checked = HashMap::new();
+    let mut used_certificate = false;
     let mut pending = vec![root.to_owned()];
     while let Some(key) = pending.pop() {
-        if !seen.insert(key.clone()) {
+        if cached.is_some_and(|side| side.contains(&key)) {
+            used_certificate = true;
+            continue;
+        }
+        if checked.contains_key(&key) {
             continue;
         }
         let locator = pin::package_key(&key);
@@ -858,21 +945,27 @@ fn witnessed_closure(
         } else if !can_adopt(side, &key, output) {
             return None;
         }
+        let mut witness = NodeWitness::default();
         for (group, name, value) in graph::dep_edges(body) {
             // A different retained peer edge has its own installed witness
             // and will be reconsidered by the subsequent ownership pass.
-            if retained.is_some_and(|existing| existing[group].get(name) != Some(value)) {
+            // Its current alias lookup is still a part of the certificate.
+            if let Some(actual) = retained.and_then(|existing| existing[group].get(name))
+                && actual != value
+            {
+                witness.observe_lookup(name, actual.as_str()?);
                 continue;
             }
             let reference = value.as_str()?;
             if !reference.starts_with("link:") {
-                pending.push(graph::snapshot_key(
-                    name,
-                    reference,
-                    graph::section(input, "snapshots"),
-                ));
+                witness.observe_lookup(name, reference);
+                let child =
+                    graph::snapshot_key(name, reference, graph::section(input, "snapshots"));
+                pending.push(child.clone());
+                witness.children.push(child);
             }
         }
+        checked.insert(key.clone(), witness);
         if output["packages"].get(locator).is_none() {
             packages.insert(locator.to_owned(), package.clone());
         }
@@ -880,12 +973,18 @@ fn witnessed_closure(
             snapshots.insert(key, body.clone());
         }
     }
+    // Certificates apply to the current graph, not a hypothetical graph
+    // containing additions. Revisit every edge if an adoption could change
+    // the alias resolution of a skipped descendant (including the edited edge).
+    if used_certificate && cached.is_some_and(|side| side.touches_additions(&snapshots)) {
+        return witnessed_closure(output, inputs, side, root, None, can_adopt);
+    }
     // A full alias key may resolve differently after the closure is added.
     // Check every witnessed unchanged edge, including retained descendants;
     // the retained index checks old edges outside the adopted closure too.
     let combined_key =
         |name: &str, reference: &str| combined_snapshot_key(output, &snapshots, name, reference);
-    for key in &seen {
+    for key in checked.keys() {
         let body = &input["snapshots"][key];
         let retained = output["snapshots"].get(key);
         for (group, name, edge) in graph::dep_edges(body) {
@@ -901,7 +1000,7 @@ fn witnessed_closure(
             }
         }
     }
-    Some((snapshots, packages, seen))
+    Some((snapshots, packages, checked))
 }
 
 #[cfg(test)]
@@ -1512,7 +1611,7 @@ mod tests {
         });
         let mut staged = donor.clone();
         let mut cache = NativeClosureCache::default();
-        let witness = (0, "provider@1.0.0".to_owned());
+        let witness = "provider@1.0.0";
         let check = |output: &Value, cache: &mut NativeClosureCache| {
             provider_closure(
                 output,
@@ -1531,29 +1630,199 @@ mod tests {
             .is_some()
         };
         assert!(check(&staged, &mut cache));
-        assert!(cache.contains(&witness));
+        assert!(cache.0[0].contains(witness));
         cache.invalidate_body("unrelated@1.0.0");
-        assert!(cache.contains(&witness));
+        assert!(cache.0[0].contains(witness));
         assert!(check(&staged, &mut cache));
         cache.invalidate_body("helper@1.0.0");
-        assert!(!cache.contains(&witness));
-        assert!(cache.by_body.is_empty());
+        assert!(!cache.0[0].contains(witness));
+        assert!(cache.0[0].contains("leaf@1.0.0"));
+        assert!(cache.0[0].parents.is_empty());
         staged["snapshots"]["helper@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
         assert!(!check(&staged, &mut cache));
 
         // A body can be present before its package metadata has been
         // materialized. A closure requiring additions is not cached.
+        cache = NativeClosureCache::default();
         staged = donor.clone();
         staged["packages"]
             .as_object_mut()
             .unwrap()
             .remove("leaf@1.0.0");
         assert!(check(&staged, &mut cache));
-        assert!(!cache.contains(&witness));
+        assert!(!cache.0[0].contains(witness));
     }
 
     #[test]
-    fn overlapping_native_closure_cache_has_a_linear_membership_budget() {
+    fn cyclic_certificates_require_complete_validation_and_invalidate_both_sides() {
+        let donor = json!({
+            "packages":{"a@1.0.0":{},"b@1.0.0":{},"leaf@1.0.0":{}},
+            "snapshots":{
+                "a@1.0.0":{"dependencies":{"b":"1.0.0"}},
+                "b@1.0.0":{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},
+                "leaf@1.0.0":{}
+            }
+        });
+        let mut staged = donor.clone();
+        let mut cache = NativeClosureCache::default();
+        let check = |staged: &Value, side: usize, name: &str, cache: &mut NativeClosureCache| {
+            let provider = format!("{name}@1.0.0");
+            provider_closure(
+                staged,
+                [&donor, &donor],
+                ClosureChoice {
+                    name,
+                    reference: "1.0.0",
+                    provider: &provider,
+                    native: Some(side),
+                    edited: None,
+                },
+                &mut None,
+                cache,
+                &|_, _, _| false,
+            )
+            .is_some()
+        };
+        for side in 0..2 {
+            assert!(check(&staged, side, "a", &mut cache));
+            assert!(check(&staged, side, "b", &mut cache));
+            assert_eq!(cache.0[side].children.len(), 3);
+        }
+        cache.invalidate_body("a@1.0.0");
+        staged["snapshots"]["a@1.0.0"]["dependencies"]["b"] = "2.0.0".into();
+        for side in 0..2 {
+            assert!(!cache.0[side].contains("a@1.0.0"));
+            assert!(!cache.0[side].contains("b@1.0.0"));
+            assert!(cache.0[side].contains("leaf@1.0.0"));
+            assert!(!check(&staged, side, "b", &mut cache));
+            assert_eq!(cache.0[side].children.len(), 1);
+            assert!(cache.0[side].parents.is_empty());
+        }
+    }
+
+    #[test]
+    fn installed_adoptions_reuse_shared_certificates_until_an_alias_lookup_changes() {
+        let donor = json!({
+            "packages":{
+                "first@1.0.0":{},"second@1.0.0":{},"common@1.0.0":{},"child@1.0.0":{}
+            },
+            "snapshots":{
+                "first@1.0.0":{"dependencies":{"common":"1.0.0"}},
+                "second@1.0.0":{"dependencies":{"common":"1.0.0"}},
+                "common@1.0.0":{"dependencies":{"nested":"child@1.0.0"}},
+                "child@1.0.0":{}
+            }
+        });
+        let inputs = [&donor, &donor];
+        let mut staged = donor.clone();
+        for key in ["first@1.0.0", "second@1.0.0"] {
+            staged["snapshots"].as_object_mut().unwrap().remove(key);
+            staged["packages"].as_object_mut().unwrap().remove(key);
+        }
+        let mut cache = NativeClosureCache::default();
+        let mut retained = None;
+        for name in ["first", "second"] {
+            let provider = format!("{name}@1.0.0");
+            let (snapshots, packages, checked) = witnessed_closure(
+                &staged,
+                inputs,
+                0,
+                &provider,
+                Some(&cache.0[0]),
+                &|_, _, _| true,
+            )
+            .unwrap();
+            assert_eq!(checked.len(), if name == "first" { 3 } else { 1 });
+            let plan = provider_closure(
+                &staged,
+                inputs,
+                ClosureChoice {
+                    name,
+                    reference: "1.0.0",
+                    provider: &provider,
+                    native: Some(0),
+                    edited: None,
+                },
+                &mut retained,
+                &mut cache,
+                &|_, _, _| true,
+            );
+            assert_eq!(plan, Some((snapshots.clone(), packages.clone())));
+            cache.invalidate_edit("unrelated@1.0.0", &snapshots);
+            install_closure(&mut staged, snapshots, packages);
+            cache.certify_installed(&staged, inputs, 0, &provider);
+            assert!(cache.0[0].contains("common@1.0.0"));
+            assert!(cache.0[0].contains(&provider));
+        }
+        assert_eq!(cache.0[0].children.len(), 4);
+        // An insertion from the other source redirects the old alias edge.
+        let additions = Records::from([("nested@child@1.0.0".to_owned(), json!({}))]);
+        assert!(cache.0[0].touches_additions(&additions));
+        cache.invalidate_edit("unrelated@1.0.0", &additions);
+        install_closure(&mut staged, additions, Records::new());
+        assert_eq!(cache.0[0].children.len(), 1);
+        assert!(cache.0[0].contains("child@1.0.0"));
+        for root in ["first@1.0.0", "second@1.0.0"] {
+            cache.certify_installed(&staged, inputs, 0, root);
+            assert!(!cache.0[0].contains(root));
+            assert!(
+                witnessed_closure(&staged, inputs, 0, root, Some(&cache.0[0]), &|_, _, _| {
+                    false
+                })
+                .is_none()
+            );
+            assert!(witnessed_closure(&staged, inputs, 0, root, None, &|_, _, _| false).is_none());
+        }
+    }
+
+    #[test]
+    fn cached_and_fresh_closures_agree_after_any_small_graph_body_edit() {
+        let keys = ["a@1.0.0", "b@1.0.0", "c@1.0.0"];
+        let names = ["a", "b", "c"];
+        // Exhaust every directed graph on three nodes, including self-loops,
+        // cycles, disconnected components, and shared descendants. The fresh
+        // traversal is an independent oracle for reuse and invalidation.
+        for mask in 0..(1 << (keys.len() * keys.len())) {
+            let mut donor = json!({"packages":{},"snapshots":{}});
+            for (from, key) in keys.iter().enumerate() {
+                donor["packages"][key] = json!({});
+                let mut dependencies = serde_json::Map::new();
+                for (to, name) in names.iter().enumerate() {
+                    if mask & (1 << (from * keys.len() + to)) != 0 {
+                        dependencies.insert((*name).into(), "1.0.0".into());
+                    }
+                }
+                donor["snapshots"][key] = json!({"dependencies":dependencies});
+            }
+            for edited in keys {
+                let mut staged = donor.clone();
+                let mut cache = NativeClosureSide::default();
+                let inputs = [&donor, &donor];
+                for root in keys {
+                    let (_, _, checked) =
+                        witnessed_closure(&staged, inputs, 0, root, Some(&cache), &|_, _, _| false)
+                            .expect("unaltered native graph");
+                    cache.record(checked);
+                }
+                cache.invalidate_body(edited);
+                staged["snapshots"][edited]["dependencies"]["changed"] = "2.0.0".into();
+                for root in keys {
+                    let check = |cached| {
+                        witnessed_closure(&staged, inputs, 0, root, cached, &|_, _, _| false)
+                            .map(|(snapshots, packages, _)| (snapshots, packages))
+                    };
+                    assert_eq!(
+                        check(Some(&cache)),
+                        check(None),
+                        "mask={mask}, edited={edited}, root={root}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_native_closures_share_certificates_and_reverse_edges() {
         let mut donor = json!({"packages": {}, "snapshots": {}});
         for index in 0..4 {
             let key = format!("shared-{index}@1.0.0");
@@ -1588,23 +1857,18 @@ mod tests {
                 )
                 .is_some()
             );
-            assert!(cache.memberships <= 2 * 8);
+            assert_eq!(cache.0[0].children.len(), 5 + index);
             assert_eq!(
-                cache.memberships,
-                cache.checked.values().map(HashSet::len).sum::<usize>()
-            );
-            assert_eq!(
-                cache.memberships,
-                cache.by_body.values().map(HashSet::len).sum::<usize>()
+                cache.0[0].parents.values().map(HashSet::len).sum::<usize>(),
+                4 + index
             );
         }
-        // Three five-body witnesses fit; the fourth evicts old footprints.
-        assert_eq!(cache.memberships, 5);
-        assert!(cache.contains(&(0, "provider-3@1.0.0".to_owned())));
-        assert!(!cache.contains(&(0, "provider-0@1.0.0".to_owned())));
+        // Shared descendants and all four roots are certified once.
+        assert_eq!(cache.0[0].children.len(), 8);
+        assert!(cache.0[0].contains("provider-0@1.0.0"));
+        assert!(cache.0[0].contains("provider-3@1.0.0"));
         cache.invalidate_body("shared-0@1.0.0");
-        assert_eq!(cache.memberships, 0);
-        assert!(cache.checked.is_empty() && cache.by_body.is_empty());
+        assert!(cache.0[0].children.is_empty() && cache.0[0].parents.is_empty());
     }
 
     #[test]

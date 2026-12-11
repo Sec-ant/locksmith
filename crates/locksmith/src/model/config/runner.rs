@@ -140,6 +140,11 @@ impl<'a> RunnerSemantics<'a> {
         self.major_at_least(12) && self.at_least((12, 22, 0))
     }
 
+    /// pnpm 12.28 updates the native wildcard comparator bounds.
+    pub(crate) fn updated_native_wildcards(self) -> bool {
+        self.major_at_least(12) && self.at_least((12, 28, 0))
+    }
+
     /// Default override tie-breaking rule; explicit API overrides may replace it.
     pub fn override_tie_break(self) -> OverrideTieBreak {
         if self.major_at_least(12) {

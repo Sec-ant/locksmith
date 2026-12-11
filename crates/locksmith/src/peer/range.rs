@@ -23,6 +23,9 @@ pub enum PeerVersionMatching {
     /// Native resolver after the strict peer-range validation boundary.
     #[serde(rename = "pnpm12")]
     Pnpm12Strict,
+    /// Native resolver with the updated wildcard comparator bounds.
+    #[serde(rename = "pnpm12")]
+    Pnpm12UpdatedWildcards,
     /// Report a definite result when all supported resolvers agree.
     Unspecified,
 }
@@ -36,6 +39,12 @@ impl PeerVersionMatching {
             Some(11) => Self::Pnpm11,
             Some(12)
                 if crate::model::config::RunnerSemantics::for_version(version)
+                    .updated_native_wildcards() =>
+            {
+                Self::Pnpm12UpdatedWildcards
+            }
+            Some(12)
+                if crate::model::config::RunnerSemantics::for_version(version)
                     .strict_native_peer_ranges() =>
             {
                 Self::Pnpm12Strict
@@ -46,11 +55,14 @@ impl PeerVersionMatching {
     }
 
     fn native(self) -> bool {
-        matches!(self, Self::Pnpm12 | Self::Pnpm12Strict)
+        matches!(
+            self,
+            Self::Pnpm12 | Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards
+        )
     }
 
     fn parse_range(self, text: &str) -> Option<Alternative> {
-        if self == Self::Pnpm12Strict
+        if matches!(self, Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards)
             && crate::model::manifest::NpmRange::parse_with_syntax(
                 text,
                 crate::model::config::NpmRangeSyntax::OrderedWildcards,
@@ -59,7 +71,7 @@ impl PeerVersionMatching {
         {
             return None;
         }
-        Alternative::parse(text, self.native())
+        Alternative::parse(text, self.native().then_some(self))
     }
 }
 
@@ -111,7 +123,7 @@ impl PeerRange {
     pub(crate) fn new(wanted: &str, mode: PeerVersionMatching) -> Self {
         use PeerVersionMatching::*;
         let policies: &[_] = match mode {
-            Unspecified => &[Pnpm10, Pnpm11, Pnpm12, Pnpm12Strict],
+            Unspecified => &[Pnpm10, Pnpm11, Pnpm12, Pnpm12Strict, Pnpm12UpdatedWildcards],
             _ => std::slice::from_ref(&mode),
         };
         Self(
@@ -164,6 +176,7 @@ impl ParsedRange {
             PeerVersionMatching::Pnpm11
                 | PeerVersionMatching::Pnpm12
                 | PeerVersionMatching::Pnpm12Strict
+                | PeerVersionMatching::Pnpm12UpdatedWildcards
         );
         // The older JS resolver strips exactly one leading workspace: prefix.
         let wanted = if schemes {
@@ -209,9 +222,9 @@ impl ParsedRange {
             return self.arms.iter().any(|arm| {
                 let primary = arm
                     .native_primary
-                    .as_ref()
-                    .map_or(arm.range.as_ref(), Option::as_ref);
-                primary.is_some_and(|range| range.satisfies(version))
+                    .as_deref()
+                    .unwrap_or(arm.range.as_slice());
+                primary.iter().any(|range| range.satisfies(version))
                     || version.is_prerelease()
                         && arm
                             .pnpm12_range
@@ -271,7 +284,7 @@ pub(crate) fn satisfies_semver(version: &Version, wanted: &str) -> bool {
     wanted
         .split("||")
         .map(str::trim)
-        .filter_map(|arm| Alternative::parse(arm, false))
+        .filter_map(|arm| Alternative::parse(arm, None))
         .filter_map(|arm| arm.range)
         .any(|range| range.satisfies(version))
 }
@@ -310,47 +323,82 @@ impl Operator {
         .find_map(|(prefix, operator)| term.strip_prefix(prefix).map(|body| (operator, body)))
         .unwrap_or((Bare, term))
     }
-
-    // pnpm uses a fork of node-semver. Its primary comparator maps a
-    // wildcard major to an unbounded inclusive lower bound for <=,
-    // and to an exclusive zero lower bound for >. Its prerelease fallback
-    // instead treats an unspecified major as wholly unbounded.
-    fn primary_wildcard(self, body: &str) -> Option<&'static str> {
-        let entirely_wildcard =
-            !body.is_empty() && body.split('.').all(|part| matches!(part, "*" | "x" | "X"));
-        match (self, entirely_wildcard) {
-            (Self::Gt, true) => Some(">0.0.0"),
-            (Self::Lte, true) => Some(">=0.0.0"),
-            _ => None,
-        }
-    }
 }
 
-fn native_primary(text: &str) -> Option<Option<Range>> {
-    // The common parser is already equivalent for ordinary comparators.
-    // Reparse only when one of the native fork's wildcard operators occurs.
-    // A separate primary range preserves npm semantics for selecting new pins.
-    if !text.contains(['x', 'X', '*']) || !(text.contains('>') || text.contains("<=")) {
-        return None;
-    }
+/// Keep the operator and operand (or hyphen pair) together in every
+/// comparator parser. The native prerelease fallback deliberately uses
+/// its own whitespace policy, matching pnpm's separate implementation.
+fn comparator_terms(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let mut tokens = text.split_whitespace().peekable();
-    let mut changed = false;
-    let mut normalized = String::new();
-    while let Some(token) = tokens.next() {
-        let term: Cow<'_, str> = if matches!(token, ">" | "<=") && tokens.peek().is_some() {
-            format!("{token}{}", tokens.next().unwrap()).into()
-        } else {
-            token.into()
-        };
+    std::iter::from_fn(move || {
+        let token = tokens.next()?;
+        Some(
+            if matches!(token, ">" | ">=" | "<" | "<=" | "=" | "^" | "~" | "~>")
+                && tokens.peek().is_some()
+            {
+                format!("{token}{}", tokens.next().unwrap()).into()
+            } else if tokens.next_if_eq(&"-").is_some() {
+                format!("{token} - {}", tokens.next().unwrap_or("")).into()
+            } else {
+                token.into()
+            },
+        )
+    })
+}
+
+fn native_primary(text: &str, mode: PeerVersionMatching) -> Option<Vec<Range>> {
+    let updated = mode == PeerVersionMatching::Pnpm12UpdatedWildcards;
+    let mut terms = comparator_terms(text).peekable();
+    let mut bounds: Vec<Range> = Vec::new();
+    while let Some(term) = terms.next() {
         let (operator, body) = Operator::split(&term);
-        let value = operator.primary_wildcard(body);
-        changed |= value.is_some();
-        if !normalized.is_empty() {
-            normalized.push(' ');
+        // The native fork represents a wildcard major by an explicit
+        // stable zero lower bound, except for ordered comparisons.
+        let body = body.trim_start_matches('=').trim_start_matches('v');
+        let wildcard = body
+            .split('.')
+            .next()
+            .is_some_and(|part| matches!(part, "*" | "x" | "X"))
+            .then_some(match (operator, updated) {
+                (Operator::Gt | Operator::Lt, true) => "<0.0.0-0",
+                (Operator::Gt, false) => ">0.0.0",
+                (Operator::Lt, false) => "<0.0.0",
+                _ => ">=0.0.0",
+            });
+        let normalized = wildcard.map(Cow::Borrowed).or_else(|| {
+            // The updated fork stops parsing a caret/tilde partial at
+            // its first wildcard, ignoring any subsequent components.
+            let prefix = match (updated, operator) {
+                (true, Operator::Caret) => "^",
+                (true, Operator::Tilde) => "~",
+                _ => return None,
+            };
+            let parts: Vec<_> = body.split('.').collect();
+            let index = parts
+                .iter()
+                .position(|part| matches!(*part, "*" | "x" | "X"))?;
+            (index > 0).then(|| format!("{prefix}{}", parts[..index].join(".")).into())
+        });
+        // Most declarations are an ordinary single comparator. Reuse the
+        // npm range already parsed, instead of allocating another range.
+        if bounds.is_empty() && terms.peek().is_none() && normalized.is_none() && term == text {
+            return None;
         }
-        normalized.push_str(value.unwrap_or(&term));
+        let Some(range) = Range::parse(normalized.as_deref().unwrap_or(&term)).ok() else {
+            continue;
+        };
+        // Native pnpm folds adjacent bounds, retaining both when their
+        // intersection is empty. This differs from npm conjunctions.
+        if let Some(previous) = bounds.pop() {
+            if let Some(intersection) = previous.intersect(&range) {
+                bounds.push(intersection);
+                continue;
+            }
+            bounds.push(previous);
+        }
+        bounds.push(range);
     }
-    changed.then(|| Alternative::parse(&normalized, false).and_then(|a| a.range))
+    (!bounds.is_empty()).then_some(bounds)
 }
 
 fn native_comparator(term: &str) -> Option<Range> {
@@ -431,34 +479,29 @@ fn native_inspection_range(text: &str) -> Option<Range> {
 }
 
 struct Alternative {
-    // None denotes a valid arm with an empty intersection.
+    // None denotes an empty npm intersection or a native-only parsed arm.
     range: Option<Range>,
     partial_ceiling: Option<Version>,
     explicit_prerelease: bool,
-    native_primary: Option<Option<Range>>,
+    native_primary: Option<Vec<Range>>,
     pnpm12_range: Option<(Box<str>, std::sync::OnceLock<Option<Range>>)>,
 }
 
 impl Alternative {
-    fn parse(text: &str, native: bool) -> Option<Self> {
+    fn parse(text: &str, native: Option<PeerVersionMatching>) -> Option<Self> {
         let whole = comparator(text);
-        let mut range = Some(Range::parse(whole).ok()?);
+        let native_primary = native.and_then(|mode| native_primary(text, mode));
+        let mut range = match Range::parse(whole) {
+            Ok(range) => Some(range),
+            // Native inspection has an independently parsed comparator set.
+            // Do not treat a native-only arm as an opaque wildcard or use
+            // native disjunctions to choose new, unresolved package pins.
+            Err(_) if native_primary.is_some() => None,
+            Err(_) => return None,
+        };
         let mut partial_ceiling: Option<Version> = None;
         let mut explicit_prerelease = false;
-        let mut tokens = text.split_whitespace().peekable();
-        while let Some(token) = tokens.next() {
-            // Whitespace is legal between an operator and its operand. A
-            // hyphen range is one comparator even though it spans three words.
-            let term: Cow<'_, str> =
-                if matches!(token, ">" | ">=" | "<" | "<=" | "=" | "~" | "~>" | "^")
-                    && tokens.peek().is_some()
-                {
-                    format!("{token}{}", tokens.next().unwrap()).into()
-                } else if tokens.next_if_eq(&"-").is_some() {
-                    format!("{token} - {}", tokens.next().unwrap_or("")).into()
-                } else {
-                    token.into()
-                };
+        for term in comparator_terms(text) {
             let normalized = comparator(&term);
             if normalized != whole
                 && let Ok(part) = Range::parse(normalized)
@@ -489,8 +532,8 @@ impl Alternative {
             range,
             partial_ceiling,
             explicit_prerelease,
-            native_primary: if native { native_primary(text) } else { None },
-            pnpm12_range: native.then(|| (text.into(), std::sync::OnceLock::new())),
+            native_primary,
+            pnpm12_range: native.map(|_| (text.into(), std::sync::OnceLock::new())),
         })
     }
 }
@@ -546,6 +589,50 @@ mod prerelease_policies {
                 Some(UnknownReason::OpaqueSpecifier)
             ))
         );
+    }
+
+    #[test]
+    fn updated_native_wildcard_bounds_preserve_composed_peer_ranges() {
+        let earlier = PeerVersionMatching::for_pnpm(Some(&Version::parse("12.27.0").unwrap()));
+        assert_eq!(earlier, PeerVersionMatching::Pnpm12Strict);
+        for runner in ["12.28.0", "12.29.0"] {
+            let mode = PeerVersionMatching::for_pnpm(Some(&Version::parse(runner).unwrap()));
+            assert_eq!(mode, PeerVersionMatching::Pnpm12UpdatedWildcards);
+            for wildcard in ["*", "x", "X", "*.*"] {
+                for separator in ["", " "] {
+                    let greater = format!(">{separator}{wildcard}");
+                    let range = PeerRange::new(&greater, mode);
+                    assert!(!range.accepts_for_inspection(&Version::parse("1.0.0").unwrap()));
+                    assert!(range.accepts_for_inspection(&Version::parse("1.0.0-beta").unwrap()));
+                    assert!(
+                        PeerRange::new(&greater, earlier)
+                            .accepts_for_inspection(&Version::parse("1.0.0").unwrap())
+                    );
+                    let combined = format!("* {greater}");
+                    assert!(
+                        PeerRange::new(&combined, mode)
+                            .accepts_for_inspection(&Version::parse("0.0.0").unwrap())
+                    );
+                    let combined = format!("{greater} >=1");
+                    let range = PeerRange::new(&combined, mode);
+                    assert!(!range.accepts_for_inspection(&Version::parse("0.0.0").unwrap()));
+                    assert!(range.accepts_for_inspection(&Version::parse("1.0.0").unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn updated_partial_wildcards_have_native_inspection_evidence() {
+        let mode = PeerVersionMatching::Pnpm12UpdatedWildcards;
+        for prefix in ["^", "~"] {
+            for wildcard in ["*", "x", "X"] {
+                let range = PeerRange::new(&format!("{prefix}1.{wildcard}.3"), mode);
+                assert!(range.accepts_for_inspection(&Version::parse("1.2.3").unwrap()));
+                assert!(!range.accepts_for_inspection(&Version::parse("2.0.0").unwrap()));
+                assert!(!range.accepts_for_inspection(&Version::parse("0.0.0-alpha.1").unwrap()));
+            }
+        }
     }
 
     #[test]

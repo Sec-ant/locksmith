@@ -294,35 +294,37 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
         PeerVersionMatching::Pnpm11,
         PeerVersionMatching::Pnpm12,
         PeerVersionMatching::Pnpm12Strict,
+        PeerVersionMatching::Pnpm12UpdatedWildcards,
         PeerVersionMatching::Unspecified,
     ] {
         let rules = PeerRules {
             version_matching: policy,
             ..PeerRules::default()
         };
-        for (wanted, version, satisfies) in [
-            ("^4.0.0-rc.7", "4.0.0-rc.6", false),
-            ("^4.0.0-rc.7", "4.0.0-rc.7", true),
-            (">1.0.0-rc.1", "1.0.0-rc.1", false),
-            (">1.0.0-rc.1", "1.0.0-alpha.1", false),
-            (">1.0.0-rc.1", "1.0.0-rc.2", true),
-            (">=2.0.0 <1.0.0", "0.8.0", false),
-            (">=2.0.0 <1.0.0", "2.1.0", false),
-            (">=2.0.0 <3.0.0", "2.1.0", true),
-            (">= 2.0.0 < 1.0.0 || ^4", "2.1.0", false),
-            (">=2.0.0 <1.0.0 || ^4", "4.1.0", true),
-            (">*", "2.1.0", false),
-            ("*", "2.1.0", true),
-            (">1", "2.1.0", true),
-            ("1.0.0 - 3.0.0", "2.1.0", true),
+        // The real pnpm peers-check oracle exercises these same disjoint
+        // ranges. Native sets retain disjoint comparator bounds; npm sets
+        // intersect them. The 12.28 boundary also changes ordered wildcard bounds.
+        for (wanted, version, expected) in [
+            ("^4.0.0-rc.7", "4.0.0-rc.6", [false; 3]),
+            ("^4.0.0-rc.7", "4.0.0-rc.7", [true; 3]),
+            (">1.0.0-rc.1", "1.0.0-rc.1", [false; 3]),
+            (">1.0.0-rc.1", "1.0.0-alpha.1", [false; 3]),
+            (">1.0.0-rc.1", "1.0.0-rc.2", [true; 3]),
+            (">=2.0.0 <1.0.0", "0.8.0", [false, true, true]),
+            (">=2.0.0 <1.0.0", "2.1.0", [false, true, true]),
+            (">=2.0.0 <3.0.0", "2.1.0", [true; 3]),
+            (">= 2.0.0 < 1.0.0 || ^4", "2.1.0", [false, true, true]),
+            (">=2.0.0 <1.0.0 || ^4", "4.1.0", [true; 3]),
+            (">*", "2.1.0", [false, true, false]),
+            ("*", "2.1.0", [true; 3]),
+            (">1", "2.1.0", [true; 3]),
+            ("1.0.0 - 3.0.0", "2.1.0", [true; 3]),
         ] {
-            let satisfies = if wanted == ">*" {
-                matches!(
-                    policy,
-                    PeerVersionMatching::Pnpm12 | PeerVersionMatching::Pnpm12Strict
-                )
-            } else {
-                satisfies
+            let satisfies = match policy {
+                PeerVersionMatching::Pnpm12 | PeerVersionMatching::Pnpm12Strict => expected[1],
+                PeerVersionMatching::Pnpm12UpdatedWildcards => expected[2],
+                PeerVersionMatching::Unspecified => expected.iter().all(|value| *value),
+                _ => expected[0],
             };
             let report = inspect(
                 &lock(&binding(wanted, version, json!({"resolution":{}}))),
@@ -337,7 +339,8 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
             );
             if !satisfies {
                 let g = &report.peers[0];
-                let ambiguous = wanted == ">*" && policy == PeerVersionMatching::Unspecified;
+                let ambiguous = policy == PeerVersionMatching::Unspecified
+                    && expected.iter().any(|value| *value != expected[0]);
                 assert_eq!(
                     g.requirement.status,
                     if ambiguous {

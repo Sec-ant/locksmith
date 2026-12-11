@@ -10,7 +10,7 @@ cd "$LOCKSMITH_BENCH_DIR/worktree"
 case "$1" in
   merge) set -- merge ../base.yaml ../ours.yaml ../theirs.yaml ;;
   merge-context) set -- merge ../base.yaml ../ours.yaml ../theirs.yaml --context ../context.json ;;
-  merge-peer-shared|merge-peer-disjoint|merge-peer-many)
+  merge-peer-shared|merge-peer-disjoint|merge-peer-many|merge-peer-closure)
     graph="../${1#merge-}"
     set -- merge "$graph/base.yaml" "$graph/base.yaml" "$graph/theirs.yaml" --context "$graph/context.json" ;;
   validate-workspace) set -- validate --workspace ;;

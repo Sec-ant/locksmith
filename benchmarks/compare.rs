@@ -110,6 +110,7 @@ fn main() -> io::Result<ExitCode> {
         "merge-peer-shared",
         "merge-peer-disjoint",
         "merge-peer-many",
+        "merge-peer-closure",
         "validate-workspace",
         "registry-64",
         "registry-512",
