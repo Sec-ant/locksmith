@@ -2050,6 +2050,42 @@ fn changed_bound_peer_roles_agree_with_native_publication_projection() {
                             "{name}/{remove_prod}/{bound} {section}"
                         );
                     }
+                    if remove_prod && bound && name == "required-host" {
+                        let expected = native.project().unwrap();
+                        let mut missing_edge = expected.clone();
+                        let instance = format!("{name}@1.0.0(leaf@2.0.0)");
+                        let snapshot = &mut missing_edge["snapshots"][instance.as_str()];
+                        let removed =
+                            ["dependencies", "optionalDependencies"]
+                                .into_iter()
+                                .any(|group| {
+                                    snapshot[group]
+                                        .as_object_mut()
+                                        .and_then(|edges| edges.remove("leaf"))
+                                        .is_some()
+                                });
+                        assert!(removed, "expected the bound edge in {instance}: {snapshot}");
+                        let missing_edge =
+                            Lockfile::parse(&serde_saphyr::to_string(&missing_edge).unwrap())
+                                .unwrap();
+                        let corrected = converge(
+                            &old,
+                            &missing_edge,
+                            &changes,
+                            ConvergeOptions {
+                                baseline_configuration: Some(&old_config),
+                                configuration: Some(&final_config),
+                                registry: Some(&evidence),
+                                ..Default::default()
+                            },
+                        );
+                        if let Ok(output) = corrected {
+                            assert_eq!(
+                                output.project().unwrap()["snapshots"],
+                                expected["snapshots"]
+                            );
+                        }
+                    }
                 }
             }
         },
@@ -2483,8 +2519,16 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
         |registry| {
             for (case, field, suffix, selector) in [
                 ("prod", "dependencies", "prod", "2.0.0"),
+                ("peer-range", "dependencies", "prod", "2.0.0"),
+                ("peer-promotion", "dependencies", "prod", "2.0.0"),
                 ("prod-remove", "dependencies", "prod", "-"),
                 ("optional-remove", "optionalDependencies", "optional", "-"),
+                (
+                    "duplicate-optional-remove",
+                    "optionalDependencies",
+                    "optional",
+                    "-",
+                ),
                 ("shadow", "dependencies", "prod", "2.0.0"),
                 ("ranged-prod", "dependencies", "@^1:prod", "2.0.0"),
                 ("shadow-range", "dependencies", "@^1:prod", "1.0.0"),
@@ -2528,7 +2572,14 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                 } else {
                     format!("host>leaf:{suffix}")
                 };
-                let settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{rule:selector},"packageExtensions":{"host":{(field):{"leaf":"^1"}}}});
+                let mut settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{rule:selector},"packageExtensions":{"host":{(field):{"leaf":"^1"}}}});
+                if case == "duplicate-optional-remove" {
+                    settings["packageExtensions"]["host"]["dependencies"] = json!({"leaf":"^2"});
+                } else if case == "peer-range" {
+                    settings["overrides"]["host>leaf:peer"] = json!("^3");
+                } else if case == "peer-promotion" {
+                    settings["overrides"]["host>leaf:peer"] = json!("npm:leaf@2.0.0");
+                }
                 let host = match case {
                     "shadow" => "2.0.0",
                     "shadow-range" => "3.0.0",
@@ -2540,7 +2591,8 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                 let lock = native_install(&dir, &root.path().join("store"), registry, false);
                 let snapshot = &lock.project().unwrap()["snapshots"][format!("host@{host}")];
                 if case.ends_with("-remove") {
-                    assert!(snapshot[field].get("leaf").is_none());
+                    assert!(snapshot["dependencies"].get("leaf").is_none());
+                    assert!(snapshot["optionalDependencies"].get("leaf").is_none());
                 } else if case == "shadow" {
                     assert_eq!(snapshot["optionalDependencies"]["leaf"], "2.0.0");
                 } else {
@@ -2561,8 +2613,21 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                     registry: None,
                     no_orphans: false,
                 };
-                let repaired = repair(&original, &context).unwrap();
-                assert_eq!(repaired.to_yaml(Default::default()).unwrap(), original);
+                let repaired = repair(&original, &context);
+                if case == "peer-promotion" {
+                    assert!(matches!(
+                        repaired,
+                        Err(locksmith::LockfileError::ResolutionRequired {
+                            request: Some(_),
+                            ..
+                        })
+                    ));
+                } else {
+                    assert_eq!(
+                        repaired.unwrap().to_yaml(Default::default()).unwrap(),
+                        original
+                    );
+                }
             }
         },
     );
@@ -3111,6 +3176,91 @@ fn native_neutral_patch_keeps_qualified_override_publication_evidence() {
                     donor.project().unwrap()[field],
                     "{field}"
                 );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn native_ignored_optional_extension_is_preserved_with_an_ordinary_duplicate() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, RepairContext, converge, repair};
+    use std::collections::BTreeMap;
+
+    if super::pnpm_version().major() < 12 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let settings = json!({
+        "packages": [],
+        "minimumReleaseAge": 0,
+        "ignoredOptionalDependencies": ["leaf"],
+        "overrides": {"host>leaf": "2.0.0"},
+        "packageExtensions": {
+            "host": {"dependencies": {"leaf": "^1"}, "optionalDependencies": {"leaf": "^1"}}
+        }
+    });
+    with_registry(
+        vec![
+            json!({"name": "host", "version": "1.0.0"}),
+            json!({"name": "leaf", "version": "2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            for (qualified, independently_locked) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                if qualified && super::pnpm_version() < &"12.17.0".parse().unwrap() {
+                    continue;
+                }
+                let mut settings = settings.clone();
+                if qualified {
+                    settings["overrides"] = json!({"host>leaf:prod": "2.0.0"});
+                }
+                let config = cfg(&settings);
+                let dir = root
+                    .path()
+                    .join(format!("{qualified}-{independently_locked}"));
+                fs::create_dir(&dir).unwrap();
+                let mut manifest = json!({
+                    "name": "fixture", "private": true, "dependencies": {"host": "1.0.0"}
+                });
+                if independently_locked {
+                    manifest["dependencies"]["leaf"] = json!("2.0.0");
+                }
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                let installed = native_install(&dir, &root.path().join("store"), registry, false);
+                let original = fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
+                let host = &installed.project().unwrap()["snapshots"]["host@1.0.0"];
+                assert!(host["dependencies"].get("leaf").is_none());
+                assert!(host["optionalDependencies"].get("leaf").is_none());
+                let repaired = repair(
+                    &original,
+                    &RepairContext {
+                        manifests: &BTreeMap::from([(".".into(), manifest)]),
+                        configuration: &config,
+                        patches: &BTreeMap::new(),
+                        parents: &[],
+                        registry: None,
+                        no_orphans: false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(repaired.to_yaml(Default::default()).unwrap(), original);
+                let converged = converge(
+                    &installed,
+                    &installed,
+                    &[],
+                    ConvergeOptions {
+                        baseline_configuration: Some(&config),
+                        configuration: Some(&config),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(converged.to_yaml(Default::default()).unwrap(), original);
             }
         },
     );

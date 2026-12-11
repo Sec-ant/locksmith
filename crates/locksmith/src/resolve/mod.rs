@@ -400,6 +400,7 @@ fn resolve_sources(
     let sources = GraphSources {
         prefer_baseline,
         repair: matches!(bootstrap, Bootstrap::ProjectOnly(_)),
+        sibling_declarations: Default::default(),
         inputs,
         final_rules,
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
@@ -485,9 +486,21 @@ fn resolve_sources(
             Ok(lock) => return Ok(lock),
             Err(AttemptError::ConflictingAliases(error)) => return Err(error.into()),
             Err(AttemptError::MayRetry(error)) => {
-                if !preferences.extend(&error, branches, context, &retry_indices) {
-                    return Err(error);
+                if preferences.extend(&error, branches, context, &retry_indices) {
+                    continue;
                 }
+                if matches!(error, LockfileError::ResolutionRequired { .. })
+                    && sources.sibling_declarations.get() == SiblingDeclarations::Available
+                {
+                    // Preserve any complete graph supported by exact instances before
+                    // letting a sibling release witness a previously unresolved declaration.
+                    sources
+                        .sibling_declarations
+                        .set(SiblingDeclarations::Enabled);
+                    preferences = preference::Preferences::default();
+                    continue;
+                }
+                return Err(error);
             }
         }
     }
@@ -518,7 +531,7 @@ fn finalize_project(
             output,
             [docs[preferred], docs[other]],
             inherit,
-            |side, key, metadata| {
+            &|side, key, metadata| {
                 let source = [preferred, other][side];
                 let input = &sources.inputs[source];
                 input.compatibility.unchanged(key)
@@ -594,8 +607,17 @@ struct GraphSource<'a> {
     tie_break: crate::OverrideTieBreak,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum SiblingDeclarations {
+    #[default]
+    Unseen,
+    Available,
+    Enabled,
+}
+
 struct GraphSources<'a> {
     repair: bool,
+    sibling_declarations: std::cell::Cell<SiblingDeclarations>,
     prefer_baseline: bool,
     registry: Option<&'a crate::RegistryMetadata>,
     inputs: [GraphSource<'a>; 4],

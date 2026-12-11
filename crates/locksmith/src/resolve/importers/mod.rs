@@ -885,6 +885,7 @@ mod witness_contracts {
     fn sources<'a>(docs: [&'a Value; 4], config: &'a WorkspaceConfig) -> GraphSources<'a> {
         GraphSources {
             repair: false,
+            sibling_declarations: Default::default(),
             prefer_baseline: false,
             registry: None,
             inputs: docs.map(|document| GraphSource {

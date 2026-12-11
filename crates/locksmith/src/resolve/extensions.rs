@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
-    LockfileError, Value, WorkspaceConfig, model::catalog, model::config, model::graph,
-    model::manifest, model::patch, model::pin, peer,
+    LockfileError, Value, WorkspaceConfig, model::catalog::snapshot_selector_matches,
+    model::config, model::graph, model::manifest, model::patch, model::pin, peer,
 };
 
 #[derive(Default)]
@@ -79,19 +79,158 @@ pub(crate) fn plan_scoped(
 
 enum Constraint<'a> {
     Absent,
-    Selector {
-        authored_group: Option<&'static str>,
+    Published {
+        group: &'static str,
         peer_metadata: bool,
+        spec: String,
+    },
+    ExactOverride {
         spec: std::borrow::Cow<'a, str>,
+        optional: bool,
     },
     RetainOnly {
         group: &'static str,
+        optional: bool,
         spec: Option<std::borrow::Cow<'a, str>>,
         shadowed_optional: bool,
         shadowed_range: bool,
         installed: Option<&'a Value>,
     },
     InstalledWitness(&'a Value),
+}
+
+struct RewriteSelector<'a> {
+    authored_group: Option<&'static str>,
+    peer_metadata: bool,
+    spec: &'a str,
+}
+
+impl Constraint<'_> {
+    /// Authorize a selector rewrite or verify a retention-only witness.
+    fn rewrite_selector(
+        &self,
+        doc: &Value,
+        cfg: &WorkspaceConfig,
+        registry: Option<&crate::RegistryMetadata>,
+        key: &str,
+        name: &str,
+        edge: Option<(&str, &str)>,
+    ) -> Result<Option<RewriteSelector<'_>>, LockfileError> {
+        match self {
+            Self::Published {
+                group,
+                peer_metadata,
+                spec,
+            } => Ok(Some(RewriteSelector {
+                authored_group: Some(*group),
+                peer_metadata: *peer_metadata,
+                spec,
+            })),
+            Self::ExactOverride { spec, optional } => {
+                if *optional && edge.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(RewriteSelector {
+                    authored_group: None,
+                    peer_metadata: false,
+                    spec,
+                }))
+            }
+            Self::Absent => {
+                if edge.is_some() {
+                    return Err(crate::model::error::missing(
+                        &["snapshots", key, name],
+                        "recorded dependency was removed by the verified publication rules",
+                    ));
+                }
+                Ok(None)
+            }
+            Self::RetainOnly {
+                group,
+                optional,
+                spec,
+                shadowed_optional,
+                shadowed_range,
+                installed,
+            } => {
+                // A range-qualified rule may match the extension but not
+                // the original dependency that shadows it. Under the
+                // checked recorded policy a present edge is a retention
+                // witness only; it cannot justify a replacement.
+                let retained = installed.is_none_or(|donor| {
+                    let release = pin::package_key(key);
+                    donor["packages"].get(release) == doc["packages"].get(release)
+                        && donor["snapshots"]
+                            .get(key)
+                            .is_some_and(|body| graph::dependency(body, name) == edge)
+                }) && match (edge, spec.as_deref()) {
+                    (None, None) => true,
+                    (None, Some(_)) => *optional,
+                    (Some(("optionalDependencies", _)), _)
+                        if *shadowed_optional
+                            && (!cfg.runner_semantics().native_resolver() || spec.is_none()) =>
+                    {
+                        true
+                    }
+                    (Some((recorded, _)), _)
+                        if *shadowed_range
+                            && (recorded == *group
+                                || recorded == "optionalDependencies" && *shadowed_optional) =>
+                    {
+                        true
+                    }
+                    (Some((recorded, reference)), Some(spec)) => {
+                        (recorded == *group
+                            || recorded == "optionalDependencies" && *shadowed_optional)
+                            && (snapshot_selector_matches(doc, cfg, name, spec, reference)
+                                || super::published::registry_tag(cfg, name, spec).is_some_and(
+                                    |(target, _)| {
+                                        pin::version_from_pin(
+                                            name,
+                                            target,
+                                            pin::package_key(reference),
+                                        )
+                                        .is_some_and(|v| cfg.valid_version(v))
+                                    },
+                                ))
+                    }
+                    (Some(_), None) => false,
+                };
+                if !retained {
+                    let release = pin::package_key(key);
+                    let lookup = if registry.is_some_and(|r| r.manifest_unavailable(release)) {
+                        None
+                    } else {
+                        crate::RegistryRequest::manifest(release)
+                    };
+                    return Err(super::published::request(
+                        crate::model::error::missing(
+                            &["snapshots", key, name],
+                            "original declaration is needed to repair a group-qualified extension",
+                        ),
+                        lookup,
+                    ));
+                }
+                Ok(None)
+            }
+            Self::InstalledWitness(donor) => {
+                let snapshot = donor["snapshots"].get(key).ok_or_else(|| {
+                    crate::model::error::missing(
+                        &["snapshots", key, name],
+                        "skipped publication requires an installed snapshot witness",
+                    )
+                })?;
+                let witnessed = graph::dependency(snapshot, name);
+                if edge != witnessed {
+                    return Err(crate::model::error::missing(
+                        &["snapshots", key, name],
+                        "skipped publication requires an unchanged installed dependency witness",
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
 }
 
 fn plan_inner(
@@ -173,8 +312,9 @@ fn plan_inner(
         let identity = serde_json::json!({"name":parent,"version":version});
         let names: BTreeSet<_> = fields[0].keys().chain(fields[1].keys()).copied().collect();
         for name in names {
-            let (extension_group, value) =
+            let extension =
                 config::ordinary_extension(&fields, name, cfg).expect("ordinary extension name");
+            let extension_group = extension.authored_group;
             let relevant = overrides.relevant(name, parent, version);
             let group_qualified = relevant.iter().any(|rule| rule.requires_authored_group());
             let has_peer_role = fields[2].contains_key(name)
@@ -188,6 +328,18 @@ fn plan_inner(
                 // peer. A snapshot group cannot establish the authored role.
                 // Convergence alone may retain a checked installed witness
                 // after the registry has marked this publication unavailable.
+                // Native optional removal clears a duplicate production entry too.
+                // Without a target range the original selector cannot change the
+                // removal. Only a checked omission may be retained under this role.
+                let retention_group = if cfg.runner_semantics().native_resolver()
+                    && fields[1].get(name).is_some_and(|value| value.is_string())
+                    && !fields[3].contains_key(name)
+                    && relevant.iter().all(|rule| rule.removes_any_optional())
+                {
+                    "optionalDependencies"
+                } else {
+                    extension_group
+                };
                 if let Some(donor) = installed
                     && registry.is_some_and(|r| r.manifest_unavailable(release))
                 {
@@ -197,9 +349,10 @@ fn plan_inner(
                     && registry.is_none_or(|r| !r.releases.contains_key(release))
                     && manifest::OverrideTarget::compatible_recorded_group(
                         &relevant,
-                        extension_group,
+                        retention_group,
+                        cfg,
                     )
-                    && let Some(declaration) = value.as_str()
+                    && let Some(declaration) = extension.value.as_str()
                 {
                     // Repair has checked the existing configuration and reachable
                     // records. This evidence permits retention only, never a rewrite.
@@ -212,18 +365,19 @@ fn plan_inner(
                         } else {
                             installed
                         },
-                        group: extension_group,
+                        group: retention_group,
+                        optional: extension.optional,
                         spec: overrides.apply(
                             &identity,
                             ".",
                             name,
                             declaration,
-                            Some(extension_group),
+                            Some(retention_group),
                         )?,
                         shadowed_range: relevant
                             .iter()
                             .all(|rule| rule.depends_on_authored_range()),
-                        shadowed_optional: extension_group == "dependencies"
+                        shadowed_optional: retention_group == "dependencies"
                             && relevant
                                 .iter()
                                 .all(|rule| rule.excludes_group("optionalDependencies")),
@@ -244,43 +398,32 @@ fn plan_inner(
                             group,
                             specifier,
                             peer_metadata,
-                        }) if declaration.overridden => Some(Constraint::Selector {
-                            authored_group: Some(group),
+                        }) if declaration.overridden => Some(Constraint::Published {
+                            group,
                             peer_metadata: peer_metadata.is_some(),
-                            spec: std::borrow::Cow::Owned(specifier),
+                            spec: specifier,
                         }),
                         _ => None,
                     }
                 }
             } else if manifest::OverrideTarget::all_unconditional(&relevant) {
-                let Some(declaration) = value.as_str() else {
+                let Some(declaration) = extension.value.as_str() else {
                     continue;
                 };
                 overrides
                     .apply(&identity, ".", name, declaration, Some("dependencies"))?
-                    .map(|spec| Constraint::Selector {
-                        authored_group: None,
-                        peer_metadata: false,
+                    .filter(|spec| {
+                        let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
+                        selector.parse::<node_semver::Version>().is_ok()
+                    })
+                    .map(|spec| Constraint::ExactOverride {
                         spec,
+                        optional: extension.optional,
                     })
             } else {
                 continue;
             };
-            if let Some(constraint) = constraint
-                && match &constraint {
-                    Constraint::Selector {
-                        authored_group,
-                        spec,
-                        ..
-                    } => {
-                        let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
-                        authored_group.is_some() || selector.parse::<node_semver::Version>().is_ok()
-                    }
-                    Constraint::InstalledWitness(_)
-                    | Constraint::Absent
-                    | Constraint::RetainOnly { .. } => true,
-                }
-            {
+            if let Some(constraint) = constraint {
                 constraints
                     .entry(release.as_str())
                     .or_insert_with(Vec::new)
@@ -304,106 +447,13 @@ fn plan_inner(
         let mut changes = Vec::new();
         for (name, constraint) in targets {
             let edge = graph::dependency(body, name);
-            let (authored_group, peer_metadata, spec) = match constraint {
-                Constraint::Selector {
-                    authored_group,
-                    peer_metadata,
-                    spec,
-                } => (*authored_group, *peer_metadata, spec),
-                Constraint::Absent => {
-                    if edge.is_some() {
-                        return Err(crate::model::error::missing(
-                            &["snapshots", key, name],
-                            "recorded dependency was removed by the verified publication rules",
-                        ));
-                    }
-                    continue;
-                }
-                Constraint::RetainOnly {
-                    group,
-                    spec,
-                    shadowed_optional,
-                    shadowed_range,
-                    installed,
-                } => {
-                    // A range-qualified rule may match the extension but not
-                    // the original dependency that shadows it. Under the
-                    // checked recorded policy a present edge is a retention
-                    // witness only; it cannot justify a replacement.
-                    let retained = installed.is_none_or(|donor| {
-                        let release = pin::package_key(key);
-                        donor["packages"].get(release) == doc["packages"].get(release)
-                            && donor["snapshots"]
-                                .get(key)
-                                .is_some_and(|body| graph::dependency(body, name) == edge)
-                    }) && match (edge, spec.as_deref()) {
-                        (None, None) => true,
-                        (None, Some(_)) => *group == "optionalDependencies",
-                        (Some(("optionalDependencies", _)), _)
-                            if *shadowed_optional
-                                && (!cfg.runner_semantics().native_resolver()
-                                    || spec.is_none()) =>
-                        {
-                            true
-                        }
-                        (Some((recorded, _)), _)
-                            if *shadowed_range
-                                && (recorded == *group
-                                    || recorded == "optionalDependencies"
-                                        && *shadowed_optional) =>
-                        {
-                            true
-                        }
-                        (Some((recorded, reference)), Some(spec)) => {
-                            (recorded == *group
-                                || recorded == "optionalDependencies" && *shadowed_optional)
-                                && (selector_matches(doc, cfg, name, spec, reference)
-                                    || super::published::registry_tag(cfg, name, spec).is_some_and(
-                                        |(target, _)| {
-                                            pin::version_from_pin(
-                                                name,
-                                                target,
-                                                pin::package_key(reference),
-                                            )
-                                            .is_some_and(|v| cfg.valid_version(v))
-                                        },
-                                    ))
-                        }
-                        (Some(_), None) => false,
-                    };
-                    if !retained {
-                        let release = pin::package_key(key);
-                        let lookup = if registry.is_some_and(|r| r.manifest_unavailable(release)) {
-                            None
-                        } else {
-                            crate::RegistryRequest::manifest(release)
-                        };
-                        return Err(super::published::request(
-                            crate::model::error::missing(
-                                &["snapshots", key, name],
-                                "original declaration is needed to repair a group-qualified extension",
-                            ),
-                            lookup,
-                        ));
-                    }
-                    continue;
-                }
-                Constraint::InstalledWitness(donor) => {
-                    let snapshot = donor["snapshots"].get(key).ok_or_else(|| {
-                        crate::model::error::missing(
-                            &["snapshots", key, name],
-                            "skipped publication requires an installed snapshot witness",
-                        )
-                    })?;
-                    let witnessed = graph::dependency(snapshot, name);
-                    if edge != witnessed {
-                        return Err(crate::model::error::missing(
-                            &["snapshots", key, name],
-                            "skipped publication requires an unchanged installed dependency witness",
-                        ));
-                    }
-                    continue;
-                }
+            let Some(RewriteSelector {
+                authored_group,
+                peer_metadata,
+                spec,
+            }) = constraint.rewrite_selector(doc, cfg, registry, key, name, edge)?
+            else {
+                continue;
             };
             if peer_metadata
                 && super::published::verified_ordinary_peer_binding(
@@ -472,8 +522,8 @@ fn plan_inner(
             } else {
                 None
             };
-            let spec = exact.as_deref().unwrap_or(spec.as_ref());
-            if edge.is_some_and(|(_, pin)| selector_matches(doc, cfg, name, spec, pin)) {
+            let spec = exact.as_deref().unwrap_or(spec);
+            if edge.is_some_and(|(_, pin)| snapshot_selector_matches(doc, cfg, name, spec, pin)) {
                 continue;
             }
             // Publication-backed ranges must be checked even when the
@@ -490,11 +540,11 @@ fn plan_inner(
                 ));
             }
             let pin = peers
-                .exact_override([key], cfg, name, spec)
+                .exact_override(&[key], cfg, name, spec)
                 .or_else(|| {
                     let donor = installed?;
                     let (_, selected) = graph::dependency(donor["snapshots"].get(key)?, name)?;
-                    let pin = peers.exact_override([key, key], cfg, name, spec)?;
+                    let pin = peers.exact_override(&[key, key], cfg, name, spec)?;
                     (pin == selected).then_some(pin)
                 })
                 .ok_or_else(|| {
@@ -528,47 +578,7 @@ fn plan_inner(
                 pin,
             ));
         }
-        for (_, name, pin) in &changes {
-            if graph::transitive(body).any(|peer| peer == *name)
-                || peer::explicit_bindings(key).is_some_and(|m| m.contains_key(name))
-            {
-                return Err(crate::model::error::missing(
-                    &["snapshots", key, name],
-                    "the override also changes the parent’s peer identity",
-                ));
-            }
-            // Check the final set of siblings, including other edges repaired in
-            // this same record, before reusing the parent's existing identity.
-            for group in ["dependencies", "optionalDependencies"] {
-                for (sibling, value) in graph::section(body, group).into_iter().flatten() {
-                    if sibling == name || changes.iter().any(|(_, edited, _)| edited == sibling) {
-                        continue;
-                    }
-                    if let Some(reference) = value.as_str() {
-                        verify_provider(
-                            [doc, installed.unwrap_or(doc)],
-                            key,
-                            sibling,
-                            reference,
-                            name,
-                            pin,
-                        )?;
-                    }
-                }
-            }
-            for (_, sibling, reference) in &changes {
-                if sibling != name {
-                    verify_provider(
-                        [doc, installed.unwrap_or(doc)],
-                        key,
-                        sibling,
-                        reference,
-                        name,
-                        pin,
-                    )?;
-                }
-            }
-        }
+        verify_sibling_bindings([doc, installed.unwrap_or(doc)], key, body, &changes)?;
         plan.edges.extend(
             changes
                 .into_iter()
@@ -600,16 +610,40 @@ fn plan_inner(
     Ok(plan)
 }
 
-/// Check the actual locked artifact for non-registry selectors, rather than
-/// interpreting an opaque spelling as a registry range.
-fn selector_matches(
-    doc: &Value,
-    cfg: &WorkspaceConfig,
-    name: &str,
-    spec: &str,
-    reference: &str,
-) -> bool {
-    catalog::snapshot_selector_matches(doc, cfg, name, spec, reference)
+fn verify_sibling_bindings(
+    documents: [&Value; 2],
+    key: &str,
+    body: &Value,
+    changes: &[(&str, &str, String)],
+) -> Result<(), LockfileError> {
+    for (_, name, pin) in changes {
+        if graph::transitive(body).any(|peer| peer == *name)
+            || peer::explicit_bindings(key).is_some_and(|m| m.contains_key(name))
+        {
+            return Err(crate::model::error::missing(
+                &["snapshots", key, name],
+                "the override also changes the parent’s peer identity",
+            ));
+        }
+        // Check the final set of siblings, including other edges repaired in
+        // this same record, before reusing the parent's existing identity.
+        for group in ["dependencies", "optionalDependencies"] {
+            for (sibling, value) in graph::section(body, group).into_iter().flatten() {
+                if sibling == name || changes.iter().any(|(_, edited, _)| edited == sibling) {
+                    continue;
+                }
+                if let Some(reference) = value.as_str() {
+                    verify_provider(documents, key, sibling, reference, name, pin)?;
+                }
+            }
+        }
+        for (_, sibling, reference) in changes {
+            if sibling != name {
+                verify_provider(documents, key, sibling, reference, name, pin)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_provider(
@@ -1086,21 +1120,21 @@ mod role_evidence_tests {
         let cfg =
             WorkspaceConfig::from_pnpm_version(&json!({}), &"12.29.0".parse().unwrap()).unwrap();
         let mut doc = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{"leaf@file:vendor/leaf":{}}});
-        assert!(selector_matches(
+        assert!(snapshot_selector_matches(
             &doc,
             &cfg,
             "leaf",
             "file:./vendor/leaf",
             "file:vendor/leaf"
         ));
-        assert!(!selector_matches(
+        assert!(!snapshot_selector_matches(
             &doc,
             &cfg,
             "leaf",
             "file:vendor/other",
             "file:vendor/leaf"
         ));
-        assert!(!selector_matches(
+        assert!(!snapshot_selector_matches(
             &doc,
             &cfg,
             "leaf",
@@ -1108,7 +1142,7 @@ mod role_evidence_tests {
             "1.0.0"
         ));
         doc["packages"]["leaf@file:vendor/leaf"]["resolution"]["directory"] = "vendor/other".into();
-        assert!(!selector_matches(
+        assert!(!snapshot_selector_matches(
             &doc,
             &cfg,
             "leaf",
@@ -1116,7 +1150,7 @@ mod role_evidence_tests {
             "file:vendor/leaf"
         ));
         let directory = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{"leaf@file:vendor/leaf":{}}});
-        assert!(!selector_matches(
+        assert!(!snapshot_selector_matches(
             &directory,
             &cfg,
             "leaf",
@@ -1124,14 +1158,14 @@ mod role_evidence_tests {
             "file:vendor/leaf"
         ));
         let archive = json!({"packages":{"leaf@file:vendor/leaf.tgz":{"resolution":{"tarball":"file:vendor/leaf.tgz"}}},"snapshots":{"leaf@file:vendor/leaf.tgz":{}}});
-        assert!(selector_matches(
+        assert!(snapshot_selector_matches(
             &archive,
             &cfg,
             "leaf",
             "file:./vendor/leaf.tgz",
             "file:vendor/leaf.tgz"
         ));
-        assert!(!selector_matches(
+        assert!(!snapshot_selector_matches(
             &archive,
             &cfg,
             "leaf",

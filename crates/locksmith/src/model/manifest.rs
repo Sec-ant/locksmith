@@ -10,7 +10,7 @@ pub(crate) use override_selector::{
 use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 pub(crate) use crate::model::error::mismatch;
@@ -482,11 +482,28 @@ impl OverrideTarget<'_> {
 
     /// A checked ordinary edge can be retained under the effective extension
     /// selector but cannot be rewritten without knowing the published role.
-    pub(crate) fn compatible_recorded_group(rules: &[&Self], field: &str) -> bool {
+    /// With no recorded peer declaration, a range-valued peer override
+    /// cannot promote a peer into an ordinary dependency.
+    pub(crate) fn compatible_recorded_group(
+        rules: &[&Self],
+        field: &str,
+        config: &WorkspaceConfig,
+    ) -> bool {
         !rules.is_empty()
-            && rules
-                .iter()
-                .all(|rule| rule.group.is_none_or(|group| group.matches(field)))
+            && rules.iter().all(|rule| {
+                rule.group.is_none_or(|group| group.matches(field))
+                    || rule.group == Some(schema::OverrideGroup::Peer)
+                        && rule
+                            .value
+                            .as_str()
+                            .is_some_and(|spec| valid_peer_range(spec, config))
+            })
+    }
+
+    pub(crate) fn removes_any_optional(&self) -> bool {
+        self.group == Some(schema::OverrideGroup::Optional)
+            && self.range.is_none()
+            && self.value.as_str() == Some("-")
     }
 
     pub(crate) fn excludes_group(&self, field: &str) -> bool {
@@ -528,7 +545,7 @@ pub(crate) struct Overrides<'a> {
     lock_settings: OnceCell<crate::LockSettings>,
     range_cache: RefCell<HashMap<String, Option<node_semver::Range>>>,
     version_cache: RefCell<HashMap<String, Option<node_semver::Version>>>,
-    verified_pairs: RefCell<HashSet<(String, String)>>,
+    verified_pairs: RefCell<Vec<(String, String)>>,
     optional_rules: OptionalRules,
     config: &'a WorkspaceConfig,
 }
@@ -561,7 +578,7 @@ impl<'a> Overrides<'a> {
             if ok {
                 let mut pairs = self.verified_pairs.borrow_mut();
                 if pairs.len() < 128 {
-                    pairs.insert((range.to_owned(), version.to_owned()));
+                    pairs.push((range.to_owned(), version.to_owned()));
                 }
             }
             return ok;
@@ -596,7 +613,7 @@ impl<'a> Overrides<'a> {
         if ok {
             let mut pairs = self.verified_pairs.borrow_mut();
             if pairs.len() < 128 {
-                pairs.insert((range.to_owned(), version.to_owned()));
+                pairs.push((range.to_owned(), version.to_owned()));
             }
         }
         ok
@@ -826,7 +843,7 @@ impl<'a> Overrides<'a> {
             lock_settings: OnceCell::new(),
             range_cache: RefCell::new(HashMap::new()),
             version_cache: RefCell::new(HashMap::new()),
-            verified_pairs: RefCell::new(HashSet::new()),
+            verified_pairs: RefCell::new(Vec::new()),
             // pnpm's native resolver began applying optional exclusions to fresh
             // importer and package manifests in 12.4.1. Earlier 12.x frozen
             // checks already used the configured patterns.

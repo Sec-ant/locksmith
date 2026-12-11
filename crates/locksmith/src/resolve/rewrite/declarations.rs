@@ -96,15 +96,13 @@ pub(super) fn repair_peer_declarations(
             changed.insert(name.clone());
             continue;
         }
-        let witnessed = sources.order.iter().find_map(|source| {
-            let candidate = sources.inputs[*source].document.get("packages")?.get(key)?;
-            (sources.inputs[*source].compatibility.accepts(key)
-                && (crate::model::patch::hash_in_key(instance).is_none()
-                    || sources.inputs[*source].document["snapshots"]
-                        .get(instance)
-                        .is_some())
+        let instance_hash = crate::model::patch::hash_in_key(instance);
+        let declaration_in = |side: usize| {
+            let input = &sources.inputs[side];
+            let candidate = input.document.get("packages")?.get(key)?;
+            (input.compatibility.accepts(key)
                 && candidate.get("resolution") == package.get("resolution")
-                && sources.inputs[*source].rules.same_applicable_rules(
+                && input.rules.same_applicable_rules(
                     &sources.final_rules,
                     name,
                     parent_name,
@@ -112,7 +110,56 @@ pub(super) fn repair_peer_declarations(
                 ))
             .then(|| candidate.get("peerDependencies")?.get(name)?.as_str())
             .flatten()
-        });
+        };
+        let witnessed = sources
+            .order
+            .iter()
+            .find_map(|&side| {
+                (instance_hash.is_none()
+                    || sources.inputs[side].document["snapshots"]
+                        .get(instance)
+                        .is_some())
+                .then(|| declaration_in(side))
+                .flatten()
+            })
+            .or_else(|| {
+                // A checked, manifest-neutral patch and matching publication can
+                // witness a release declaration across distinct consumer bindings.
+                // Rebinding the actual edge still requires this instance's providers.
+                let hash = instance_hash?;
+                sources.neutral_patches.publication_key(instance)?;
+                let (package_name, _) = pin::package_parts(key)?;
+                let candidates = sources.candidates().get(package_name)?;
+                let mut witnesses = sources.order.iter().filter_map(|&side| {
+                    // In contextual repair the target view may be the damaged lock.
+                    // Its sibling cannot be the independent source of a missing record.
+                    if sources.repair && side == crate::resolve::Source::Ours as usize {
+                        return None;
+                    }
+                    let declaration = declaration_in(side)?;
+                    let input = sources.inputs[side].document;
+                    (sources.authorized_patch(instance, input)
+                        && candidates.iter().any(|&(source, donor)| {
+                            source == side
+                                && donor.package().as_str() == key
+                                && crate::model::patch::hash_in_key(donor.as_str()) == Some(hash)
+                        }))
+                    .then_some(declaration)
+                });
+                let first = witnesses.next()?;
+                if !witnesses.all(|other| other == first) {
+                    return None;
+                }
+                match sources.sibling_declarations.get() {
+                    crate::resolve::SiblingDeclarations::Enabled => Some(first),
+                    _ => {
+                        sources
+                            .sibling_declarations
+                            .set(crate::resolve::SiblingDeclarations::Available);
+                        None
+                    }
+                }
+            });
         let expected = if let Some(witnessed) = witnessed {
             Cow::Borrowed(witnessed)
         } else if known_declaration {
@@ -643,7 +690,17 @@ pub(super) fn extend_dependencies(
     let ignores_optional = sources.final_rules.optional_exclusion()?;
     let mut reconstructed = BTreeMap::new();
     let mut verified_additions = BTreeSet::new();
-    let addition_names: BTreeSet<_> = additions.iter().map(|addition| addition.name).collect();
+    let mut addition_names = BTreeSet::new();
+    for addition in additions {
+        // Native pnpm selects one declaration for a duplicate name and
+        // stores it as optional. A matching final snapshot or publication
+        // supplies that combined role, including an ignored omission.
+        if !addition_names.insert(addition.name)
+            && sources.configuration.runner_semantics().native_resolver()
+        {
+            omitted.insert(addition.name);
+        }
+    }
     let mut publication_roles = None;
     let source_ignores_optional = source.rules.optional_exclusion()?;
     for name in omitted {
@@ -1296,6 +1353,7 @@ mod transition_contracts {
                 let documents = [&before, &target, &before, &before];
                 let sources = GraphSources {
                     repair: false,
+                    sibling_declarations: Default::default(),
                     prefer_baseline: false,
                     registry: None,
                     inputs: std::array::from_fn(|side| GraphSource {
@@ -1388,6 +1446,7 @@ mod transition_contracts {
         let final_rules = Overrides::new(final_doc, final_config);
         GraphSources {
             repair: false,
+            sibling_declarations: Default::default(),
             prefer_baseline: false,
             registry,
             inputs: std::array::from_fn(|side| {

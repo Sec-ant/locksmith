@@ -1055,6 +1055,7 @@ mod pin_only_override_contracts {
             .unwrap();
         let sources = GraphSources {
             repair: false,
+            sibling_declarations: Default::default(),
             prefer_baseline: false,
             registry: Some(&registry),
             inputs: std::array::from_fn(|_| GraphSource {
@@ -1145,6 +1146,7 @@ mod pin_only_override_contracts {
         for (old, unchanged) in [(&target, true), (&previous, false)] {
             let sources = GraphSources {
                 repair: true,
+                sibling_declarations: Default::default(),
                 prefer_baseline: false,
                 registry: None,
                 inputs: std::array::from_fn(|_| GraphSource {

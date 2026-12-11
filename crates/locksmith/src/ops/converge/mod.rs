@@ -209,7 +209,7 @@ fn finish_converged_project(
             project,
             [base, installed],
             inherit,
-            |side, key, _| {
+            &|side, key, _| {
                 if side == 1 {
                     return true;
                 }
@@ -724,7 +724,7 @@ mod finishing_contracts {
                 &mixed,
                 [base.project().unwrap(), candidate.project().unwrap()],
                 [true; 3],
-                |_, _, _| true
+                &|_, _, _| true
             )
             .is_err()
         );

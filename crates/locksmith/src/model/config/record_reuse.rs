@@ -119,21 +119,33 @@ pub(crate) const EXTENSION_GROUPS: [&str; 4] = [
     "peerDependenciesMeta",
 ];
 pub(crate) type ExtensionFields<'a> = [BTreeMap<&'a str, &'a Value>; 4];
+/// The selector's authored role and the storage role of its snapshot edge.
+#[derive(Clone, Copy)]
+pub(crate) struct OrdinaryExtension<'a> {
+    pub authored_group: &'static str,
+    pub value: &'a Value,
+    pub optional: bool,
+}
+
 pub(crate) fn ordinary_extension<'a>(
     fields: &ExtensionFields<'a>,
     name: &str,
     config: &WorkspaceConfig,
-) -> Option<(&'static str, &'a Value)> {
-    // Native transitive children take the production selector while the
-    // presence of an optional declaration determines the storage group.
-    let order = if config.runner_semantics().native_resolver() {
-        [0, 1]
+) -> Option<OrdinaryExtension<'a>> {
+    let production = fields[0].get(name).map(|&value| ("dependencies", value));
+    let optional = fields[1]
+        .get(name)
+        .map(|&value| ("optionalDependencies", value));
+    let (authored_group, value) = if config.runner_semantics().native_resolver() {
+        production.or(optional)
     } else {
-        [1, 0]
-    };
-    order
-        .into_iter()
-        .find_map(|i| fields[i].get(name).map(|v| (EXTENSION_GROUPS[i], *v)))
+        optional.or(production)
+    }?;
+    Some(OrdinaryExtension {
+        authored_group,
+        value,
+        optional: optional.is_some(),
+    })
 }
 
 type EffectiveExtensions<'a> = [ExtensionFields<'a>; 2];

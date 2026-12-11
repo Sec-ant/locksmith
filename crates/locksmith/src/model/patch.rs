@@ -40,7 +40,8 @@ impl ManifestNeutralPatches {
     }
 
     pub(crate) fn publication_key<'a>(&self, instance: &'a str) -> Option<&'a str> {
-        hash_in_key(instance)
+        checked_hash_in_key(instance)
+            .ok()?
             .is_none_or(|hash| self.0.contains(hash))
             .then(|| pin::package_key(instance))
     }
@@ -191,6 +192,8 @@ mod manifest_evidence_tests {
             );
         }
         assert_eq!(proof.publication_key(&instance), Some("host@1.0.0"));
+        assert_eq!(proof.publication_key("host@1.0.0"), Some("host@1.0.0"));
+        assert!(proof.publication_key("host@1.0.0(patch_hash=)").is_none());
         assert!(
             ManifestNeutralPatches::from_recorded(&cfg, None, &doc)
                 .publication_key(&instance)

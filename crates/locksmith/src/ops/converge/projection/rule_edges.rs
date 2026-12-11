@@ -160,14 +160,20 @@ impl Projector<'_> {
         });
         let has_publication = registry.is_some_and(|r| r.releases.contains_key(pkg));
         for name in changed {
-            let declaration = config::ordinary_extension(rules, name, self.config)
-                .map(|(group, value)| {
-                    value.as_str().map(|spec| (group, spec)).ok_or_else(|| {
-                        missing(
-                            &["packageExtensions", pkg, name],
-                            "expected a dependency specifier",
-                        )
-                    })
+            let extension = config::ordinary_extension(rules, name, self.config);
+            let required = extension.is_some_and(|field| !field.optional);
+            let declaration = extension
+                .map(|field| {
+                    field
+                        .value
+                        .as_str()
+                        .map(|spec| (field.authored_group, spec))
+                        .ok_or_else(|| {
+                            missing(
+                                &["packageExtensions", pkg, name],
+                                "expected a dependency specifier",
+                            )
+                        })
                 })
                 .transpose()?;
             let old_edge = dependency(previous, name);
@@ -216,7 +222,7 @@ impl Projector<'_> {
                     [
                         next,
                         name,
-                        "original dependency declaration is needed to retain the baseline pin",
+                        "original dependency declaration is needed to verify the override",
                     ],
                     installed_edge.map(|(_, reference)| reference),
                     &mut self.peers,
@@ -266,7 +272,12 @@ impl Projector<'_> {
                 };
                 if let Some((group, spec)) =
                     config::ordinary_extension(previous_rules, name, before.configuration())
-                        .and_then(|(group, value)| value.as_str().map(|spec| (group, spec)))
+                        .and_then(|field| {
+                            field
+                                .value
+                                .as_str()
+                                .map(|spec| (field.authored_group, spec))
+                        })
                     && before
                         .apply(&parent, ".", name, spec, Some(group))?
                         .as_deref()
@@ -410,10 +421,8 @@ impl Projector<'_> {
             let mut installed_edge = installed_edge;
             let recovered;
             if let Some(spec) = constraint.as_deref() {
-                let required_missing = installed_edge.is_none()
-                    && !published_role.permits_omission(|| {
-                        !rules[0].contains_key(name) || rules[1].contains_key(name)
-                    });
+                let required_missing =
+                    installed_edge.is_none() && !published_role.permits_omission(|| !required);
                 let wrong_pin = check_pin
                     && checkable(spec, published_role)
                     && installed_edge.is_some_and(|(_, pin)| !fits(spec, pin, donor, self.config));
@@ -421,12 +430,11 @@ impl Projector<'_> {
                     if old_edge.is_none()
                         && verified_manifest
                         && declaration.is_some_and(|(_, d)| d != spec)
-                        && rules[0].contains_key(name)
-                        && !rules[1].contains_key(name)
+                        && required
                         && new_pkg["peerDependencies"].get(name).is_none()
                         && let Some(pin) =
                             self.peers
-                                .exact_override([old, next], self.config, name, spec)
+                                .exact_override(&[old, next], self.config, name, spec)
                         && (!self.config.resolution.has_pnpmfile()
                             || resolve::published::hook_requires_dependency(
                                 self.registry,

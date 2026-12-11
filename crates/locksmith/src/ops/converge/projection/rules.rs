@@ -490,18 +490,26 @@ impl PublicationRole {
                 }
             }
             KnownDependencyRole::Present(ExposedDependency::Peer(specifier, _)) => {
-                if reference.is_some()
-                    && !resolve::published::verified_peer_binding(
+                let invalid = match reference {
+                    Some(_) => (!resolve::published::verified_peer_binding(
                         key,
                         name,
                         reference,
                         hashed_bindings,
-                    )?
-                {
-                    return Err(missing(
-                        &["snapshots", key, name],
-                        "cannot verify the effective peer binding",
-                    ));
+                    )?)
+                    .then_some("cannot verify the effective peer binding"),
+                    None => crate::peer::explicit_bindings(key)
+                        .map_or_else(
+                            || {
+                                hashed_bindings()
+                                    .is_some_and(|bindings| bindings.contains_key(name))
+                            },
+                            |bindings| bindings.contains_key(name),
+                        )
+                        .then_some("recorded peer binding has no snapshot edge"),
+                };
+                if let Some(reason) = invalid {
+                    return Err(missing(&["snapshots", key, name], reason));
                 }
                 (Some(std::borrow::Cow::Owned(specifier)), Self::ExternalPeer)
             }
@@ -674,9 +682,14 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
             .collect::<BTreeSet<_>>();
         for name in changed_edges {
             let group_changed = changed_groups.contains(&name);
-            let required = expected[1][0].get(name);
-            let ext = crate::model::config::ordinary_extension(&expected[1], name, after)
-                .and_then(|(group, value)| value.as_str().map(|spec| (spec, Some(group))));
+            let extension = crate::model::config::ordinary_extension(&expected[1], name, after);
+            let required = extension.is_some_and(|field| !field.optional);
+            let ext = extension.and_then(|field| {
+                field
+                    .value
+                    .as_str()
+                    .map(|spec| (spec, Some(field.authored_group)))
+            });
             let overridden = changed_fixed_rule(
                 &previous,
                 &current,
@@ -734,7 +747,11 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                     &mut publications,
                     (registry, after, &current),
                     (base["packages"].get(pkg), new_pkg),
-                    [key,name,"original dependency declaration is needed to verify the installed competing override"],
+                    [
+                        key,
+                        name,
+                        "original dependency declaration is needed to verify the override",
+                    ],
                     pin.map(|(_, reference)| reference),
                     || {
                         peer_contexts
@@ -743,7 +760,8 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                             })
                             .binding_context(1, key, &BTreeMap::new())
                     },
-                ).map(|(spec,role,_)| (spec,role))?
+                )
+                .map(|(spec, role, _)| (spec, role))?
             } else {
                 let Some((spec, group)) = ext.or(overridden.then_some(("*", None))) else {
                     continue;
@@ -755,9 +773,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                 )
             };
             let valid = match (spec.as_deref(), pin) {
-                (spec, None) => published_group.permits_omission(|| {
-                    spec.is_none() || required.is_none() || expected[1][1].contains_key(name)
-                }),
+                (spec, None) => published_group.permits_omission(|| spec.is_none() || !required),
                 (None, Some(_)) => false,
                 (Some(s), Some((group, p)))
                     if competing

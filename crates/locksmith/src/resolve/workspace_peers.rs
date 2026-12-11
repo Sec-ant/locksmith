@@ -268,7 +268,7 @@ pub(crate) fn reconcile_workspace_peers(
     output: &Value,
     inputs: [&Value; 2],
     inherit_root: [bool; 3],
-    can_adopt: impl Fn(usize, &str, &Value) -> bool,
+    can_adopt: &dyn Fn(usize, &str, &Value) -> bool,
 ) -> Result<Option<Value>, PeerReconcileFailure> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("workspace_peer_reconcile");
@@ -419,7 +419,7 @@ pub(crate) fn reconcile_workspace_peers(
                     },
                     &mut retained,
                     &mut cache,
-                    &can_adopt,
+                    can_adopt,
                 ) else {
                     continue;
                 };
@@ -780,7 +780,7 @@ fn provider_closure(
     choice: ClosureChoice<'_>,
     retained: &mut Option<RetainedReferences>,
     cache: &mut NativeClosureCache,
-    can_adopt: &impl Fn(usize, &str, &Value) -> bool,
+    can_adopt: &dyn Fn(usize, &str, &Value) -> bool,
 ) -> Option<(Records, Records)> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("workspace_peer_provider_closure");
@@ -917,7 +917,7 @@ fn witnessed_closure(
     side: usize,
     root: &str,
     cached: Option<&NativeClosureSide>,
-    can_adopt: &impl Fn(usize, &str, &Value) -> bool,
+    can_adopt: &dyn Fn(usize, &str, &Value) -> bool,
 ) -> Option<(Records, Records, ClosureEdges)> {
     let input = inputs[side];
     let mut snapshots = Records::new();
@@ -1089,7 +1089,7 @@ mod tests {
         let mut b = aliased(second, "2.0.0", "1.0.0");
 
         let choose = |a: &Value, b: &Value| {
-            reconcile_workspace_peers(b, [a, b], [false; 3], |_, _, _| true).unwrap()
+            reconcile_workspace_peers(b, [a, b], [false; 3], &|_, _, _| true).unwrap()
         };
         let scope = workspace_scope(&a["importers"], ".", false);
         assert_eq!(scope["host-alias"], "host@1.0.0");
@@ -1433,7 +1433,7 @@ mod tests {
             "child@1.0.0".into();
         // Both scopes agree, so keeping the installed provider is permitted.
         assert!(
-            reconcile_workspace_peers(&b, [&a, &b], [false; 3], |_, _, _| true)
+            reconcile_workspace_peers(&b, [&a, &b], [false; 3], &|_, _, _| true)
                 .unwrap()
                 .is_none()
         );
@@ -1443,7 +1443,7 @@ mod tests {
         staged["importers"] = a["importers"].clone();
         let unchanged = staged.clone();
         assert!(matches!(
-            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true),
             Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(staged, unchanged);
@@ -1474,7 +1474,7 @@ mod tests {
         let b = aliased(second, "2.0.0");
         // Both scopes accept both providers; without an alias collision the
         // preferred concrete provider can be adopted.
-        let preferred = reconcile_workspace_peers(&b, [&a, &b], [false; 3], |_, _, _| true)
+        let preferred = reconcile_workspace_peers(&b, [&a, &b], [false; 3], &|_, _, _| true)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1487,7 +1487,7 @@ mod tests {
         staged["snapshots"][format!("partner@{first}")] = json!({});
         staged["packages"]["partner@child@1.0.0"] = json!({});
         assert!(
-            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true)
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true)
                 .unwrap()
                 .is_none()
         );
@@ -1519,7 +1519,7 @@ mod tests {
         b["importers"]["."]["dependencies"]["host"]["version"] = "2.0.0".into();
         let mut out = a.clone();
         out["importers"] = b["importers"].clone();
-        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], |side, _, _| side == 1)
+        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], &|side, _, _| side == 1)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1528,7 +1528,7 @@ mod tests {
         );
         assert!(result["snapshots"].get("leaf@2.0.0").is_some());
         assert!(matches!(
-            reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| false),
+            reconcile_workspace_peers(&out, [&a, &b], [false; 3], &|_, _, _| false),
             Err(PeerReconcileFailure { .. })
         ));
     }
@@ -1553,7 +1553,7 @@ mod tests {
         staged["snapshots"]["partner@2.0.0"] = json!({});
         let original = staged.clone();
         assert!(matches!(
-            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true),
             Err(PeerReconcileFailure { path, .. }) if path == ["snapshots", "plugin@1.0.0(partner@1.0.0)", "dependencies", "partner"]
         ));
         assert_eq!(staged, original);
@@ -1576,7 +1576,7 @@ mod tests {
         // The selected provider is missing, so it must come from the native
         // source that actually voted for it, not simply the first matching key.
         staged["snapshots"].as_object_mut().unwrap().remove(&key);
-        let result = reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true)
+        let result = reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1590,7 +1590,7 @@ mod tests {
         staged["snapshots"][&key] = a["snapshots"][&key].clone();
         let original = staged.clone();
         assert!(matches!(
-            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true),
             Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(staged, original);
@@ -1599,7 +1599,7 @@ mod tests {
         staged["snapshots"][consumer]["dependencies"]["partner"] = second.into();
         let original = staged.clone();
         assert!(matches!(
-            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true),
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true),
             Err(PeerReconcileFailure { .. })
         ));
         assert_eq!(staged, original);
@@ -1607,7 +1607,7 @@ mod tests {
         staged["packages"]["leaf@2.0.0"] = b["packages"]["leaf@2.0.0"].clone();
         staged["snapshots"]["leaf@2.0.0"] = b["snapshots"]["leaf@2.0.0"].clone();
         assert!(
-            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], |_, _, _| true)
+            reconcile_workspace_peers(&staged, [&a, &b], [false; 3], &|_, _, _| true)
                 .unwrap()
                 .is_none()
         );
@@ -2069,7 +2069,7 @@ mod tests {
         let a = document(first, "1.0.0");
         let b = document(second, "2.0.0");
         let out = b.clone();
-        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| true)
+        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], &|_, _, _| true)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2083,12 +2083,12 @@ mod tests {
         assert_eq!(result["snapshots"].get("leaf@1.0.0"), Some(&json!({})));
         assert_eq!(result["packages"].get("leaf@1.0.0"), Some(&json!({})));
         assert!(
-            reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| false)
+            reconcile_workspace_peers(&out, [&a, &b], [false; 3], &|_, _, _| false)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            reconcile_workspace_peers(&result, [&a, &b], [false; 3], |_, _, _| true)
+            reconcile_workspace_peers(&result, [&a, &b], [false; 3], &|_, _, _| true)
                 .unwrap()
                 .is_none()
         );
@@ -2123,7 +2123,7 @@ mod tests {
         b["snapshots"][&inner] = a["snapshots"][&inner].clone();
         a["snapshots"][&inner]["dependencies"]["child"] = left.into();
         b["snapshots"][&inner]["dependencies"]["child"] = right.into();
-        let result = reconcile_workspace_peers(&b, [&a, &b], [false; 3], |_, _, _| true)
+        let result = reconcile_workspace_peers(&b, [&a, &b], [false; 3], &|_, _, _| true)
             .unwrap()
             .unwrap();
         // The first rewrite makes root reach the inner dispute. Initially
@@ -2135,7 +2135,7 @@ mod tests {
         );
         assert_eq!(result["snapshots"][&inner]["dependencies"]["child"], left);
         assert!(
-            reconcile_workspace_peers(&result, [&a, &b], [false; 3], |_, _, _| true)
+            reconcile_workspace_peers(&result, [&a, &b], [false; 3], &|_, _, _| true)
                 .unwrap()
                 .is_none()
         );
@@ -2171,7 +2171,7 @@ mod tests {
         let mut out = b.clone();
         out["importers"].as_object_mut().unwrap().remove("second");
         out["snapshots"].as_object_mut().unwrap().remove(&inner);
-        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], |_, _, _| true)
+        let result = reconcile_workspace_peers(&out, [&a, &b], [false; 3], &|_, _, _| true)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2180,7 +2180,7 @@ mod tests {
         );
         assert_eq!(result["snapshots"][&inner]["dependencies"]["child"], left);
         assert!(
-            reconcile_workspace_peers(&result, [&a, &b], [false; 3], |_, _, _| true)
+            reconcile_workspace_peers(&result, [&a, &b], [false; 3], &|_, _, _| true)
                 .unwrap()
                 .is_none()
         );

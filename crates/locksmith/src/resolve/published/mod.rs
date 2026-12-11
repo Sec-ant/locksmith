@@ -933,14 +933,14 @@ impl PublishedRoleTransitions {
         let instance = key;
         let key = pin::package_key(instance);
         let path = ["snapshots", instance, name];
-        let verified = sources.neutral_patches.publication_key(instance).ok_or_else(|| missing(&path,"original dependency declaration is required after changing the override runner policy"))?;
+        let verified = sources.neutral_patches.publication_key(instance).ok_or_else(|| missing(&path,"original dependency declaration is needed to project the final workspace rules"))?;
         let raw_after = published_manifest(
             sources.registry,
             sources.configuration,
             package,
             verified,
             &path,
-            "original dependency declaration is required after changing the override runner policy",
+            "original dependency declaration is needed to project the final workspace rules",
         )?;
         // Preserve the precise edge diagnostic for malformed input before
         // computing release-wide projections.

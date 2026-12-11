@@ -525,3 +525,98 @@ fn removed_overrides_recover_extensions_before_rebinding_new_peers() {
     assert_eq!(package["version"], "18.2.0");
     assert_eq!(provider["version"], "18.3.1");
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn duplicate_extension_additions_follow_the_verified_native_role() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        LockfileError, MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, merge,
+    };
+    use std::collections::BTreeMap;
+
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let host = json!({"name":"host","version":"1.0.0"});
+    with_registry(
+        vec![
+            host.clone(),
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            let base_manifest = json!({"name":"fixture","private":true,
+            "dependencies":{"one":"npm:leaf@1.0.0","two":"npm:leaf@2.0.0"}});
+            let mut final_manifest = base_manifest.clone();
+            final_manifest["dependencies"]["host"] = json!("1.0.0");
+            for ignored in [false, true] {
+                let mut before = json!({"packages":[],"minimumReleaseAge":0});
+                if ignored {
+                    before["ignoredOptionalDependencies"] = json!(["leaf"]);
+                }
+                let mut after = before.clone();
+                after["packageExtensions"] = json!({"host":{"dependencies":{"leaf":"1.0.0"},
+                    "optionalDependencies":{"leaf":"2.0.0"}}});
+                let install = |id: &str, manifest: &Value, config: &Value| {
+                    let dir = root.path().join(format!("{ignored}-{id}"));
+                    fs::create_dir(&dir).unwrap();
+                    fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                    fs::write(dir.join("pnpm-workspace.yaml"), config.to_string()).unwrap();
+                    native_install(&dir, &root.path().join("store"), registry, false)
+                };
+                let base = install("base", &base_manifest, &before);
+                let ours = install("ours", &base_manifest, &after);
+                let theirs = install("theirs", &final_manifest, &before);
+                let native = install("native", &final_manifest, &after);
+                let before = cfg(&before);
+                let after = cfg(&after);
+                let manifests = BTreeMap::from([(".".into(), final_manifest.clone())]);
+                let patches = BTreeMap::new();
+                let context = MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&before, &after, &before],
+                    configuration: &after,
+                    patches: &patches,
+                    registry: None,
+                };
+                let error = merge(&base, &ours, &theirs, Some(&context)).unwrap_err();
+                let LockfileError::ResolutionRequired {
+                    request: Some(request),
+                    ..
+                } = error
+                else {
+                    panic!("missing host publication: {error}")
+                };
+                assert_eq!(
+                    *request,
+                    RegistryRequest::Manifest {
+                        name: "host".into(),
+                        version: "1.0.0".into()
+                    }
+                );
+                let mut published = host.clone();
+                published["dist"] = json!({"integrity":theirs.project().unwrap()["packages"]["host@1.0.0"]["resolution"]["integrity"],
+                "tarball":format!("{registry}/host/-/host-1.0.0.tgz")});
+                let mut evidence = RegistryMetadata::default();
+                evidence
+                    .insert(&request, published, registry, false)
+                    .unwrap();
+                let merged = merge(
+                    &base,
+                    &ours,
+                    &theirs,
+                    Some(&MergeContext {
+                        registry: Some(&evidence),
+                        ..context
+                    }),
+                )
+                .unwrap();
+                assert_eq!(merged.project(), native.project());
+            }
+        },
+    );
+}

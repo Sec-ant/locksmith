@@ -380,6 +380,8 @@ pub(crate) fn direct_snapshot_artifact_matches(
     None
 }
 
+/// Check the actual locked artifact for non-registry selectors, rather than
+/// interpreting an opaque spelling as a registry range.
 pub(crate) fn snapshot_selector_matches(
     document: &Value,
     configuration: &WorkspaceConfig,
