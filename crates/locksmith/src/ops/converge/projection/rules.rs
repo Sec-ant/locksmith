@@ -463,21 +463,51 @@ impl PublicationRole {
         hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self), LockfileError> {
         use resolve::published::{ExposedDependency, KnownDependencyRole};
-        let actual = reference.map_or(name, |reference| {
-            crate::peer::canonical_binding(name, reference).0
-        });
         let bound = || {
+            let Some(reference) = reference else {
+                return Ok(false);
+            };
+            let (actual, _) = crate::peer::canonical_binding(name, reference);
+            let mismatch = || {
+                missing(
+                    &["snapshots", key, name],
+                    "recorded peer edge differs from the verified binding",
+                )
+            };
             if let Some(bindings) = crate::peer::explicit_bindings(key) {
-                Ok(bindings.contains_key(name) || bindings.contains_key(actual))
+                let binding = bindings
+                    .get_key_value(name)
+                    .or_else(|| bindings.get_key_value(actual));
+                match binding {
+                    None => Ok(false),
+                    Some((&target, &token))
+                        if crate::peer::token_matches(name, reference, target, token) =>
+                    {
+                        Ok(true)
+                    }
+                    Some(_) => Err(mismatch()),
+                }
             } else {
-                hashed_bindings()
-                    .map(|bindings| bindings.contains_key(name) || bindings.contains_key(actual))
-                    .ok_or_else(|| {
-                        missing(
-                            &["snapshots", key, name],
-                            "cannot verify the effective peer binding",
-                        )
-                    })
+                let bindings = hashed_bindings().ok_or_else(|| {
+                    missing(
+                        &["snapshots", key, name],
+                        "cannot verify the effective peer binding",
+                    )
+                })?;
+                match crate::peer::bound_reference(name, reference, |n| {
+                    bindings.get(n).map(String::as_str)
+                }) {
+                    None => Ok(false),
+                    Some(bound) => {
+                        let (actual, pin) = crate::peer::canonical_binding(name, reference);
+                        let (target, expected) = crate::peer::canonical_binding(name, &bound);
+                        if actual == target && crate::peer::same_binding(pin, expected, true) {
+                            Ok(true)
+                        } else {
+                            Err(mismatch())
+                        }
+                    }
+                }
             }
         };
         Ok(match declaration.role {
@@ -501,6 +531,12 @@ impl PublicationRole {
                 }
             }
             KnownDependencyRole::Present(ExposedDependency::Peer(specifier, _)) => {
+                if reference.is_some() && !bound()? {
+                    return Err(missing(
+                        &["snapshots", key, name],
+                        "cannot verify the effective peer binding",
+                    ));
+                }
                 (Some(std::borrow::Cow::Owned(specifier)), Self::ExternalPeer)
             }
             KnownDependencyRole::Absent => (None, Self::ProvenAbsent),
@@ -512,17 +548,18 @@ impl PublicationRole {
     pub(super) fn verified_constraint<'a>(
         cache: &mut resolve::published::PublicationProjectionCache,
         context: resolve::published::PublicationContext<'_, '_>,
-        package: &Value,
+        packages: (Option<&Value>, &Value),
         [key, name, reason]: [&str; 3],
         reference: Option<&str>,
         hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self, bool), LockfileError> {
+        let (baseline, package) = packages;
         cache
             .dependency(context, package, key, name, reason)
             .and_then(|declaration| {
                 let overridden = declaration.overridden;
                 declaration
-                    .check_peer_metadata(package, key, name)
+                    .check_peer_metadata(baseline, package, key, name)
                     .and_then(|()| {
                         Self::constraint(declaration, key, name, reference, hashed_bindings)
                     })
@@ -533,12 +570,12 @@ impl PublicationRole {
     pub(super) fn verified_for_instance<'a>(
         cache: &mut resolve::published::PublicationProjectionCache,
         context: resolve::published::PublicationContext<'_, '_>,
-        package: &Value,
+        packages: (Option<&Value>, &Value),
         path: [&str; 3],
         reference: Option<&str>,
         peers: &mut crate::peer::Merger<'_>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self, bool), LockfileError> {
-        Self::verified_constraint(cache, context, package, path, reference, || {
+        Self::verified_constraint(cache, context, packages, path, reference, || {
             peers.binding_context(1, path[0], &BTreeMap::new())
         })
     }
@@ -708,7 +745,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                 PublicationRole::verified_constraint(
                     &mut publications,
                     (registry, after, &current),
-                    new_pkg,
+                    (base["packages"].get(pkg), new_pkg),
                     [key,name,"original dependency declaration is needed to verify the installed competing override"],
                     pin.map(|(_, reference)| reference),
                     || {
@@ -966,6 +1003,33 @@ mod override_transition_contracts {
             ),
             Err(LockfileError::ResolutionRequired { request: None, .. })
         ));
+        // A verified dependency with no recorded edge uses the ordinary
+        // fallback. A peer role has to carry its corresponding binding.
+        let (spec, role) =
+            PublicationRole::constraint(dual(), "host@1.0.0", "leaf", None, || None).unwrap();
+        assert_eq!(spec.as_deref(), Some("^1"));
+        assert_eq!(role.group(), Some("dependencies"));
+        for (key, context) in [
+            ("host@1.0.0(leaf@1.0.0)", None),
+            (
+                "host@1.0.0(opaquehash)",
+                Some(BTreeMap::from([("leaf".into(), "1.0.0".into())])),
+            ),
+        ] {
+            assert!(
+                PublicationRole::constraint(dual(), key, "leaf", Some("2.0.0"), || context)
+                    .is_err()
+            );
+        }
+        let peer = EffectiveDependencyDeclaration {
+            role: KnownDependencyRole::Present(ExposedDependency::Peer("^2".into(), false)),
+            overridden: false,
+            peer_metadata_authoritative: true,
+        };
+        assert!(
+            PublicationRole::constraint(peer, "host@1.0.0", "leaf", Some("2.0.0"), || None)
+                .is_err()
+        );
         for (key, context) in [
             ("host@1.0.0(actual@2.0.0)", None),
             (

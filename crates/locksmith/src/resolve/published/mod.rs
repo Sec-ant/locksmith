@@ -408,6 +408,7 @@ pub(crate) struct EffectiveDependencyDeclaration {
 impl EffectiveDependencyDeclaration {
     pub(crate) fn check_peer_metadata(
         &self,
+        baseline: Option<&Value>,
         package: &Value,
         instance: &str,
         name: &str,
@@ -429,14 +430,22 @@ impl EffectiveDependencyDeclaration {
                 package["peerDependenciesMeta"][name]["optional"] == true,
             )
         });
-        // An independently verified ordinary declaration can supply an
-        // already recorded peer. Compare authoritative projected metadata
-        // when a peer is exposed, or when the declaration was proven absent.
-        if (self.peer_metadata_authoritative
-            || expected.is_some()
-            || matches!(self.role, KnownDependencyRole::Absent))
-            && actual != expected.map(|(range, optional)| (range.as_str(), optional))
-        {
+        // An unchanged peer on the same recorded artifact can have separate
+        // baseline evidence. Publication evidence never authorizes inventing
+        // new peer metadata for an ordinary declaration.
+        let retained = !self.peer_metadata_authoritative
+            && expected.is_none()
+            && matches!(
+                self.role,
+                KnownDependencyRole::Present(ExposedDependency::Ordinary { .. })
+            )
+            && baseline.is_some_and(|old| {
+                old["resolution"] == package["resolution"]
+                    && old["peerDependencies"].get(name) == package["peerDependencies"].get(name)
+                    && old["peerDependenciesMeta"].get(name)
+                        == package["peerDependenciesMeta"].get(name)
+            });
+        if actual != expected.map(|(range, optional)| (range.as_str(), optional)) && !retained {
             return Err(missing(
                 &["snapshots", instance, name],
                 "recorded peer metadata differs from the verified publication",

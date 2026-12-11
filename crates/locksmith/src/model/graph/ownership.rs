@@ -110,6 +110,7 @@ fn reverse_owners<'doc, 'target>(
 }
 
 struct ReverseOwners<'doc> {
+    document: &'doc Value,
     parents: HashMap<&'doc str, Vec<&'doc str>>,
     roots: HashMap<&'doc str, Vec<&'doc str>>,
 }
@@ -117,9 +118,28 @@ struct ReverseOwners<'doc> {
 impl<'doc> ReverseOwners<'doc> {
     fn new(document: &'doc Value) -> Self {
         Self {
+            document,
             parents: reverse_edges(document, "snapshots", false),
             roots: reverse_edges(document, "importers", true),
         }
+    }
+
+    fn batch_budget(&self) -> usize {
+        let words = section(self.document, "importers")
+            .map_or(0, |roots| roots.len().div_ceil(u64::BITS as usize));
+        let nodes = section(self.document, "snapshots").map_or(0, serde_json::Map::len);
+        let edges = self
+            .parents
+            .values()
+            .fold(0usize, |cost, parents| cost.saturating_add(parents.len()));
+        let roots = self
+            .roots
+            .values()
+            .fold(0usize, |cost, roots| cost.saturating_add(roots.len()));
+        nodes
+            .saturating_add(edges)
+            .saturating_mul(words + 2)
+            .saturating_add(roots)
     }
 
     /// Compare bounded, sampled ancestor work for the actual requested
@@ -132,18 +152,9 @@ impl<'doc> ReverseOwners<'doc> {
         if targets.len() <= words + 2 {
             return false;
         }
-        let nodes = section(document, "snapshots").map_or(0, serde_json::Map::len);
-        let edges = self
-            .parents
-            .values()
-            .fold(0usize, |cost, parents| cost.saturating_add(parents.len()));
         let stride = targets.len().div_ceil(4);
         let samples = targets.len().div_ceil(stride);
-        let budget = nodes
-            .saturating_add(edges)
-            .saturating_mul(words + 2)
-            .saturating_mul(samples)
-            / targets.len();
+        let budget = self.batch_budget().saturating_mul(samples) / targets.len();
         let mut work = 0usize;
         let mut visited = HashSet::new();
         let mut pending = Vec::new();
@@ -155,7 +166,11 @@ impl<'doc> ReverseOwners<'doc> {
                     continue;
                 }
                 let parents = self.parents.get(key).map_or(&[][..], Vec::as_slice);
-                work = work.saturating_add(1).saturating_add(parents.len());
+                let owners = self.roots.get(key).map_or(&[][..], Vec::as_slice);
+                work = work
+                    .saturating_add(1)
+                    .saturating_add(parents.len())
+                    .saturating_add(owners.len());
                 if work > budget {
                     return true;
                 }
@@ -168,29 +183,48 @@ impl<'doc> ReverseOwners<'doc> {
     fn visit<'target>(
         &self,
         targets: &BTreeSet<&'target str>,
+        visit: impl FnMut(&'target str, &'doc str),
+    ) {
+        self.visit_budgeted(targets, self.batch_budget(), visit);
+    }
+
+    fn visit_budgeted<'target>(
+        &self,
+        targets: &BTreeSet<&'target str>,
+        budget: usize,
         mut visit: impl FnMut(&'target str, &'doc str),
     ) {
         let mut visited = HashSet::new();
         let mut pending = Vec::new();
         let mut emitted = HashSet::new();
+        let mut work = 0usize;
         for &target in targets {
             visited.clear();
             emitted.clear();
+            pending.clear();
             pending.push(target);
             while let Some(key) = pending.pop() {
                 if !visited.insert(key) {
                     continue;
                 }
-                if let Some(owners) = self.roots.get(key) {
-                    for &id in owners {
-                        if emitted.insert(id) {
-                            visit(target, id);
-                        }
-                    }
+                let parents = self.parents.get(key).map_or(&[][..], Vec::as_slice);
+                let owners = self.roots.get(key).map_or(&[][..], Vec::as_slice);
+                work = work
+                    .saturating_add(1)
+                    .saturating_add(parents.len())
+                    .saturating_add(owners.len());
+                if work > budget {
+                    // No owners of the current target have yet been emitted.
+                    // Finish it and every later target via one batched traversal.
+                    let remaining = targets.range(target..).copied().collect();
+                    BatchedOwners::from_reverse(self.document, self).visit(&remaining, visit);
+                    return;
                 }
-                if let Some(direct) = self.parents.get(key) {
-                    pending.extend(direct.iter().copied());
-                }
+                emitted.extend(owners.iter().copied());
+                pending.extend(parents.iter().copied());
+            }
+            for &id in &emitted {
+                visit(target, id);
             }
         }
     }
@@ -205,7 +239,7 @@ fn batched_owners<'doc, 'target>(
     targets: &BTreeSet<&'target str>,
     visit: impl FnMut(&'target str, &'doc str),
 ) {
-    BatchedOwners::from_reverse(document, ReverseOwners::new(document)).visit(targets, visit);
+    BatchedOwners::from_reverse(document, &ReverseOwners::new(document)).visit(targets, visit);
 }
 
 struct BatchedOwners<'doc> {
@@ -215,7 +249,7 @@ struct BatchedOwners<'doc> {
 }
 
 impl<'doc> BatchedOwners<'doc> {
-    fn from_reverse(document: &'doc Value, reverse: ReverseOwners<'doc>) -> Self {
+    fn from_reverse(document: &'doc Value, reverse: &ReverseOwners<'doc>) -> Self {
         let mut graph = DiGraph::<(), ()>::new();
         let nodes: HashMap<_, _> = section(document, "snapshots")
             .into_iter()
@@ -224,15 +258,15 @@ impl<'doc> BatchedOwners<'doc> {
             .collect();
         // Reuse the exact typed edges already resolved for the cost
         // estimate instead of traversing and resolving the document again.
-        for (child, parents) in reverse.parents {
+        for (&child, parents) in &reverse.parents {
             for parent in parents {
                 graph.add_edge(nodes[parent], nodes[child], ());
             }
         }
         let reachability = CondensedReachability::new(&graph);
         let mut roots: HashMap<&str, Vec<NodeIndex>> = HashMap::new();
-        for (child, owners) in reverse.roots {
-            for id in owners {
+        for (&child, owners) in &reverse.roots {
+            for &id in owners {
                 roots.entry(id).or_default().push(nodes[child]);
             }
         }
@@ -299,7 +333,7 @@ impl<'doc> SourceIndex<'doc> {
     fn indexed(document: &'doc Value, targets: &BTreeSet<&str>) -> Self {
         let reverse = ReverseOwners::new(document);
         if reverse.prefers_batch(document, targets) {
-            Self::Batched(BatchedOwners::from_reverse(document, reverse))
+            Self::Batched(BatchedOwners::from_reverse(document, &reverse))
         } else {
             Self::Reverse(reverse)
         }
@@ -677,6 +711,25 @@ mod generated {
             let mut count = 0;
             SourceIndex::indexed(&doc, targets).visit(targets, |_, _| count += 1);
             assert_eq!(count, expected_count);
+        }
+    }
+
+    #[test]
+    fn switching_walks_preserves_each_owner_exactly_once() {
+        let doc = json!({"importers":{".":{"dependencies":{"a":{"specifier":"1","version":"1.0.0"}}},
+            "other":{"dependencies":{"b":{"specifier":"1","version":"1.0.0"}}}},
+            "snapshots":{"a@1.0.0":{"dependencies":{"b":"1.0.0"}},"b@1.0.0":{}}});
+        let targets = BTreeSet::from(["a@1.0.0", "b@1.0.0"]);
+        let reverse = ReverseOwners::new(&doc);
+        for budget in [0, 1, usize::MAX] {
+            let mut owners = BTreeSet::new();
+            reverse.visit_budgeted(&targets, budget, |target, owner| {
+                assert!(owners.insert((target, owner)));
+            });
+            assert_eq!(
+                owners,
+                BTreeSet::from([("a@1.0.0", "."), ("b@1.0.0", "."), ("b@1.0.0", "other")])
+            );
         }
     }
 

@@ -18,16 +18,14 @@ impl Plan {
         self.edges.is_empty()
     }
 
-    /// Returns whether the plan added records whose own constraints need checking.
-    pub(crate) fn apply(self, doc: &mut Value) -> bool {
-        let added = !self.records.is_empty();
+    /// Apply a non-empty plan; callers must recompute its reachable scope.
+    pub(crate) fn apply(self, doc: &mut Value) {
         for (section, key, value) in self.records {
             doc[section][key] = value;
         }
         for (key, group, name, pin) in self.edges {
             doc["snapshots"][key][group][name] = pin.into();
         }
-        added
     }
 }
 
@@ -84,6 +82,7 @@ fn plan_inner(
         return Ok(plan);
     }
 
+    let preserve_recorded_tags = reachable.is_some();
     let computed;
     let reachable = match reachable {
         Some(scope) => scope,
@@ -158,7 +157,7 @@ fn plan_inner(
                         name,
                         "original declaration is needed to repair a group-qualified extension",
                     )?;
-                    declaration.check_peer_metadata(pkg, release, name)?;
+                    declaration.check_peer_metadata(Some(pkg), pkg, release, name)?;
                     match declaration.role {
                         KnownDependencyRole::Absent => Some(Constraint::Absent),
                         KnownDependencyRole::Present(ExposedDependency::Ordinary {
@@ -192,11 +191,7 @@ fn plan_inner(
                         spec,
                     } => {
                         let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
-                        selector.parse::<node_semver::Version>().is_ok()
-                            || authored_group.is_some()
-                                && (cfg.valid_registry_range(selector)
-                                    || spec.starts_with("link:")
-                                    || super::published::registry_tag(cfg, name, spec).is_some())
+                        authored_group.is_some() || selector.parse::<node_semver::Version>().is_ok()
                     }
                     Constraint::InstalledWitness(_) | Constraint::Absent => true,
                 }
@@ -268,6 +263,19 @@ fn plan_inner(
                     continue;
                 }
             }
+            // Repair preserves an already locked release of the declared
+            // target, even when the registry has since advanced its tag.
+            if preserve_recorded_tags
+                && authored_group.is_some()
+                && super::published::registry_tag(cfg, name, spec).is_some_and(|(target, _)| {
+                    edge.is_some_and(|(_, reference)| {
+                        pin::version_from_pin(name, target, pin::package_key(reference))
+                            .is_some_and(|version| cfg.valid_version(version))
+                    })
+                })
+            {
+                continue;
+            }
             let exact = if authored_group.is_some() {
                 super::published::selected_tag(
                     registry,
@@ -283,6 +291,14 @@ fn plan_inner(
             if edge.is_some_and(|(_, pin)| {
                 if spec.starts_with("link:") {
                     workspace_links::same_link_target(spec, pin)
+                } else if catalog::is_tarball_url(spec) {
+                    catalog::tarball_snapshot_key(name, spec, pin)
+                        .and_then(|key| doc["packages"].get(pin::package_key(&key)))
+                        .and_then(|record| record["version"].as_str())
+                        .is_some_and(|version| {
+                            catalog::tarball_record_matches(doc, name, spec, pin, version)
+                                == Some(true)
+                        })
                 } else {
                     catalog::accepts_pin(name, spec, pin, doc, cfg)
                 }
@@ -691,6 +707,14 @@ mod role_evidence_tests {
             }
         }
 
+        // Publication-backed tarball declarations retain a matching locked artifact.
+        let url = "https://example.org/leaf.tgz";
+        let (cfg, mut doc) = build(url, Some(url));
+        let release = format!("leaf@{url}");
+        doc["packages"][&release] = json!({"version":"1.0.0","resolution":{"tarball":url}});
+        doc["snapshots"][&release] = json!({});
+        assert!(check(&cfg, &doc, None, &registry).unwrap().is_empty());
+
         let mut skipped = RegistryMetadata::default();
         skipped.skip_manifest("host", "1.0.0");
         let (cfg, doc) = build("-", None);
@@ -741,6 +765,19 @@ mod role_evidence_tests {
             json!({"name":"replacement","version":"2.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/replacement.tgz"}}),
             "https://example.org/",false).unwrap();
         assert!(plan_for(&doc, &registry).unwrap().is_empty());
+        // The same registry tag can advance after a healthy install. The
+        // repair policy retains that installed release without a fresh lookup.
+        let scope = graph::RawGraph::new(&doc, DocumentKind::Project)
+            .check_scope(&BTreeSet::from([".".to_owned()]))
+            .unwrap();
+        registry.insert(&RegistryRequest::Version{name:"replacement".into(),selector:"latest".into()},
+            json!({"name":"replacement","version":"3.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/replacement-3.tgz"}}),
+            "https://example.org/",false).unwrap();
+        assert!(
+            plan_scoped(&scope, &cfg, Some(&registry))
+                .unwrap()
+                .is_empty()
+        );
         doc["importers"] = json!({".":{}});
         assert!(
             plan_for(&doc, &RegistryMetadata::default())

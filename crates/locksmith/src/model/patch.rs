@@ -57,7 +57,30 @@ fn manifest_neutral_diff(text: &str) -> bool {
     let mut files = 0usize;
     let mut headers = [false; 2];
     let mut current = [None; 2];
+    let mut hunk = [0usize; 2];
+    let count = |range: &str, sign: char| {
+        let range = range.strip_prefix(sign)?;
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        start.parse::<usize>().ok()?;
+        count.parse::<usize>().ok()
+    };
     for line in text.lines() {
+        if hunk != [0; 2] {
+            let used = match line.as_bytes().first() {
+                Some(b' ') => [1, 1],
+                Some(b'-') => [1, 0],
+                Some(b'+') => [0, 1],
+                Some(b'\\') if line == "\\ No newline at end of file" => continue,
+                _ => return false,
+            };
+            let (Some(left), Some(right)) =
+                (hunk[0].checked_sub(used[0]), hunk[1].checked_sub(used[1]))
+            else {
+                return false;
+            };
+            hunk = [left, right];
+            continue;
+        }
         if let Some(paths) = line.strip_prefix("diff --git ") {
             if files > 0 && headers != [true; 2] {
                 return false;
@@ -79,6 +102,19 @@ fn manifest_neutral_diff(text: &str) -> bool {
                 return false;
             }
             headers[1] = true;
+        } else if let Some(header) = line.strip_prefix("@@ ") {
+            if headers != [true; 2] {
+                return false;
+            }
+            let mut words = header.split_ascii_whitespace();
+            let (Some(left), Some(right), Some("@@")) = (
+                words.next().and_then(|range| count(range, '-')),
+                words.next().and_then(|range| count(range, '+')),
+                words.next(),
+            ) else {
+                return false;
+            };
+            hunk = [left, right];
         } else if line.starts_with("rename ")
             || line.starts_with("copy ")
             || line.starts_with("GIT binary patch")
@@ -91,12 +127,29 @@ fn manifest_neutral_diff(text: &str) -> bool {
             return false;
         }
     }
-    files > 0 && headers == [true; 2]
+    files > 0 && headers == [true; 2] && hunk == [0; 2]
 }
 
 #[cfg(test)]
 mod manifest_evidence_tests {
     use super::*;
+    #[test]
+    fn neutral_diff_distinguishes_headers_and_document_content() {
+        let patch = "diff --git a/docs.txt b/docs.txt\n--- a/docs.txt\n+++ b/docs.txt\n@@ -1 +1 @@\n-old heading\n+++ new heading\n@@ -5,2 +5,2 @@\n unchanged\n-old end\n+new end\n";
+        assert!(manifest_neutral_diff(patch));
+        let single = "diff --git a/docs.txt b/docs.txt\n--- a/docs.txt\n+++ b/docs.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n";
+        assert!(manifest_neutral_diff(single));
+        // Truncated or damaged ordinary patch text cannot prove a complete edit.
+        for incomplete in [
+            single.replace("+new", "new"),
+            single.replace("+new", "-new"),
+            single.replace("+++ b/docs.txt\n", ""),
+            single.replace("@@ -1 +1 @@", "@@ unknown @@"),
+        ] {
+            assert!(!manifest_neutral_diff(&incomplete));
+        }
+    }
+
     #[test]
     fn neutral_publication_requires_exact_recorded_patch_bytes() {
         let marker = "diff --git a/marker b/marker\nnew file mode 100644\n--- /dev/null\n+++ b/marker\n@@ -0,0 +1 @@\n+marker\n";

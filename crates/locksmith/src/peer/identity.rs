@@ -153,7 +153,7 @@ pub(super) fn link_peer_id(path: &str, encoding: LinkedPeerEncoding) -> String {
     String::from_utf16_lossy(&units)
 }
 
-pub(super) fn token_matches(name: &str, reference: &str, token_name: &str, token: &str) -> bool {
+pub(crate) fn token_matches(name: &str, reference: &str, token_name: &str, token: &str) -> bool {
     if let Some(path) = reference.strip_prefix("link:") {
         return name == token_name
             && [LinkedPeerEncoding::Filename, LinkedPeerEncoding::Path]

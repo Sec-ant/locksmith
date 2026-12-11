@@ -164,7 +164,12 @@ pub(super) fn run(
         })?;
     #[cfg(feature = "bench-profile")]
     drop(inputs_span);
-    let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate) {
+    let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate)
+        || config
+            .patches
+            .as_ref()
+            .is_some_and(|rules| !rules.is_empty())
+    {
         workspace::patches_with_depth(&config, max_depth, working_file)?
     } else {
         BTreeMap::new()

@@ -313,6 +313,7 @@ pub(crate) fn restore_baseline_orphans(
     document: &mut std::borrow::Cow<'_, Value>,
     checked: super::CheckedGraph<'_, '_>,
     config: Option<&crate::WorkspaceConfig>,
+    compatible: impl Fn(&str) -> bool,
 ) -> Result<(), LockfileError> {
     let kind = checked.kind();
     let baseline = checked.document();
@@ -336,12 +337,6 @@ pub(crate) fn restore_baseline_orphans(
     let candidate = document.as_ref();
     let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
     let (live, _) = reachable_refs(candidate, true);
-    let combined: HashSet<_> = closure
-        .snapshots
-        .iter()
-        .copied()
-        .chain(live.iter().map(|key| key.as_str()))
-        .collect();
     let patches = patch::index(candidate);
     let mut blocked = BTreeSet::new();
     let mut scratch = String::new();
@@ -358,11 +353,32 @@ pub(crate) fn restore_baseline_orphans(
         } else {
             baseline
         };
-        if (actual.is_some() || candidate.get("patchedDependencies").is_some())
-            && patch::desired_hash_with_index(key, candidate, [package_source; 4], Some(&patches))
-                != Ok(actual)
+        if !compatible(key)
+            || (actual.is_some() || candidate.get("patchedDependencies").is_some())
+                && patch::desired_hash_with_index(
+                    key,
+                    candidate,
+                    [package_source; 4],
+                    Some(&patches),
+                ) != Ok(actual)
         {
             blocked.insert(key);
+        }
+    }
+    // Exclusions based on the final rules determine which records can
+    // actually survive. Only those records may participate in alias checks.
+    if !blocked.is_empty() {
+        closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
+        closure = RestorationClosure::walk(candidate, baseline, &roots);
+    }
+    let combined: HashSet<_> = closure
+        .snapshots
+        .iter()
+        .copied()
+        .chain(live.iter().map(|key| key.as_str()))
+        .collect();
+    for &key in &closure.snapshots {
+        if candidate["snapshots"].get(key).is_some() {
             continue;
         }
         super::for_each_checked_reference(
@@ -387,31 +403,12 @@ pub(crate) fn restore_baseline_orphans(
     // A candidate-only orphan outside the assembled closure is discarded.
     // It cannot veto restoration. References from surviving candidate records
     // (including candidate records adopted through baseline orphan roots) can.
-    for source in ["importers", "snapshots"] {
-        for (key, body) in section(candidate, source).into_iter().flatten() {
-            if source == "snapshots" && !combined.contains(key.as_str()) {
-                continue;
-            }
-            super::for_each_checked_reference(
-                body,
-                source,
-                source == "importers",
-                |_, name, reference| {
-                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
-                        let raw = locator.as_str();
-                        schema::write_snapshot_key(&mut scratch, name, raw);
-                        if scratch != raw
-                            && candidate["snapshots"].get(&scratch).is_none()
-                            && candidate["snapshots"].get(raw).is_some()
-                            && let Some(&named) = closure.snapshots.get(scratch.as_str())
-                        {
-                            blocked.insert(named);
-                        }
-                    }
-                },
-            );
-        }
-    }
+    let competing = super::competing_named_targets(candidate, |key| combined.contains(key));
+    blocked.extend(
+        competing
+            .iter()
+            .filter_map(|name| closure.snapshots.get(name.as_str()).copied()),
+    );
     if !blocked.is_empty() {
         // Propagate along the actual selected-record graph. A shared
         // candidate record's outgoing edges are not the baseline's edges.

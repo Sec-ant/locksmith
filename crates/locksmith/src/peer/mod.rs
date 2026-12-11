@@ -19,7 +19,9 @@ mod three_way;
 pub(crate) use bindings::optional_requirement;
 use bindings::{BindingGraph, Bindings, ConstructedBindings};
 pub(crate) use exact::same_binding;
-pub(crate) use identity::{context as explicit_bindings, matches_bindings, root_provider};
+pub(crate) use identity::{
+    context as explicit_bindings, matches_bindings, root_provider, token_matches,
+};
 pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{

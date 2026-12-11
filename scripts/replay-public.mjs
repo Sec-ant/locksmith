@@ -93,7 +93,9 @@ if (positionals.length !== 2) {
 }
 const root = mkdtempSync(join(resolve(values.workspace), 'locksmith-replay-'));
 try {
-  const env = {...process.env, CI: 'true'};
+  // Public replays own their disposable repositories and Git configuration.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+  env.CI = 'true';
   for (const variable of ['HOME', 'XDG_RUNTIME_DIR', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME']) {
     const folder = join(root, variable.toLowerCase());
     mkdirSync(folder, {mode: 0o700});

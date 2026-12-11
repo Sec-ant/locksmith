@@ -75,7 +75,17 @@ pub(super) fn converge(
         let mut project = output
             .take()
             .map_or(std::borrow::Cow::Borrowed(donor), std::borrow::Cow::Owned);
-        graph::restore_baseline_orphans(&mut project, checked_base, Some(after))?;
+        let previous_rules = manifest::Overrides::new(base, before);
+        let final_rules = manifest::Overrides::new(donor, after);
+        graph::restore_baseline_orphans(&mut project, checked_base, Some(after), |key| {
+            orphan_is_compatible(
+                base,
+                key,
+                &policy,
+                [&previous_rules, &final_rules],
+                &overrides,
+            )
+        })?;
         if let std::borrow::Cow::Owned(project) = project {
             output = Some(project);
         }
@@ -84,6 +94,67 @@ pub(super) fn converge(
         Some(project) => Ok(baseline.converged_project(project, candidate)),
         None if baseline.environment() == candidate.environment() => Ok(candidate.clone()),
         None => Ok(baseline.converged_project(donor.clone(), candidate)),
+    }
+}
+
+/// Missing snapshots have only baseline evidence. An affected declaration
+/// requires newly installed evidence, even when the package is unreachable.
+fn orphan_is_compatible(
+    base: &Value,
+    key: &str,
+    policy: &config::ResolutionCompatibility<'_>,
+    [previous, current]: [&manifest::Overrides<'_>; 2],
+    changed: &BTreeSet<&str>,
+) -> bool {
+    let release = pin::package_key(key);
+    policy.unchanged(release)
+        && release.rsplit_once('@').is_some_and(|(parent, version)| {
+            changed.iter().all(|name| {
+                current.same_applicable_rules(previous, name, parent, version)
+                    || (!current.changed_group_rule(previous, name, parent, version)
+                        && graph::dependency(&base["snapshots"][key], name).is_none()
+                        && base["packages"][release]["peerDependencies"]
+                            .get(name)
+                            .is_none()
+                        && !previous
+                            .relevant(name, parent, version)
+                            .iter()
+                            .any(|rule| rule.value == "-"))
+            })
+        })
+}
+
+#[cfg(test)]
+mod orphan_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn baseline_orphans_require_unchanged_applicable_rules() {
+        let settings = json!({"packageExtensions":{"host":{"dependencies":{"leaf":"^2"}}}});
+        let after =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+        let before =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &"12.29.0".parse().unwrap()).unwrap();
+        let base = json!({"packages":{"host@1.0.0":{},"other@1.0.0":{}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"other@1.0.0":{}}});
+        let previous = manifest::Overrides::new(&base, &before);
+        let current = manifest::Overrides::new(&base, &after);
+        let policy = config::ResolutionCompatibility::new(&before, &after, &base);
+        assert!(!orphan_is_compatible(
+            &base,
+            "host@1.0.0",
+            &policy,
+            [&previous, &current],
+            &BTreeSet::new()
+        ));
+        assert!(orphan_is_compatible(
+            &base,
+            "other@1.0.0",
+            &policy,
+            [&previous, &current],
+            &BTreeSet::new()
+        ));
     }
 }
 
@@ -359,11 +430,13 @@ fn incompatible_subgraphs(
                 .then(|| parent.map(|p| manifest::OverrideParent::new(p, before)))
         })
         .collect();
+    let protected_names = graph::competing_named_targets(donor, |_| true);
     super::affected_by(base, |key| {
         let release = pin::package_key(key);
         let body = &base["snapshots"][key];
         let package = &base["packages"][release];
-        !package["resolution"]["integrity"].is_string()
+        protected_names.contains(key)
+            || !package["resolution"]["integrity"].is_string()
             || !policy.unchanged(release)
             || patch::hash_in_key(key).is_some()
             || donor["packages"]

@@ -981,6 +981,44 @@ fn check_references(
     );
 }
 
+/// Names that are absent from a source graph but whose insertion would change
+/// how an existing checked reference resolves. Retained references are stable
+/// across graph restoration only if these names remain absent.
+pub(crate) fn competing_named_targets(
+    document: &Value,
+    retained: impl Fn(&str) -> bool,
+) -> HashSet<String> {
+    let mut competing = HashSet::new();
+    let mut scratch = String::new();
+    let snapshots = section(document, "snapshots");
+    for source in ["importers", "snapshots"] {
+        for (key, body) in section(document, source).into_iter().flatten() {
+            if source == "snapshots" && !retained(key) {
+                continue;
+            }
+            for_each_checked_reference(
+                body,
+                source,
+                source == "importers",
+                |_, name, reference| {
+                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                        let raw = locator.as_str();
+                        schema::write_snapshot_key(&mut scratch, name, raw);
+                        if scratch != raw
+                            && snapshots.is_some_and(|records| {
+                                !records.contains_key(&scratch) && records.contains_key(raw)
+                            })
+                        {
+                            competing.insert(scratch.clone());
+                        }
+                    }
+                },
+            );
+        }
+    }
+    competing
+}
+
 pub(crate) fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String> {
     let records: Vec<_> = section(document, "snapshots")
         .into_iter()

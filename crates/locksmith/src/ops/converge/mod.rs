@@ -281,7 +281,8 @@ fn finish_converged_project(
             projection::checked_checksum(project, config)?;
             projection::checked_overrides(project, config, root)?;
             let mut seen = BTreeSet::new();
-            while plan.apply(project) {
+            while !plan.is_empty() {
+                plan.apply(project);
                 let digest = crate::model::checksum::json_sha256(project);
                 if !seen.insert(digest) {
                     return Err(crate::model::error::missing(

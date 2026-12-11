@@ -1102,7 +1102,14 @@ pub(crate) fn effective_overrides(
         } else {
             selector.clone()
         };
-        rules.insert(recorded_selector, Value::from(value));
+        if rules
+            .insert(recorded_selector, Value::from(value))
+            .is_some()
+        {
+            return Err(LockfileError::InvalidDocument(format!(
+                "multiple authored override selectors normalize to {rule:?}"
+            )));
+        }
     }
     Ok((!rules.is_empty()).then_some(Value::Object(rules)))
 }
@@ -1268,6 +1275,17 @@ mod override_contracts {
             &rules.relevant("leaf", "consumer", "1.0.0")
         ));
         assert!(schema::unconditional_overrides(&doc).is_empty());
+    }
+
+    #[test]
+    fn normalized_override_headers_require_unique_selectors() {
+        let settings = json!({"overrides":{"leaf":"2.0.0"," leaf ":"3.0.0"}});
+        let config =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.21.0".parse().unwrap()).unwrap();
+        assert!(matches!(
+            effective_overrides(&config, None),
+            Err(LockfileError::InvalidDocument(_))
+        ));
     }
 
     #[test]

@@ -16,7 +16,7 @@ fn installed_scope_keeps_existing_reference_identity_when_restoring_other_orphan
         .check(None)
         .unwrap();
     let mut result = Cow::Borrowed(&candidate);
-    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
     assert_eq!(result["importers"], candidate["importers"]);
     assert_eq!(
         schema::snapshot_key("alias", "child@1.0.0", section(&result, "snapshots")),
@@ -39,12 +39,12 @@ fn installed_scope_reuses_checked_reachability_and_does_not_clone_unchanged_reco
         .check(None)
         .unwrap();
     let mut same = Cow::Borrowed(&original);
-    restore_baseline_orphans(&mut same, checked, None).unwrap();
+    restore_baseline_orphans(&mut same, checked, None, |_| true).unwrap();
     assert!(matches!(same, Cow::Borrowed(_)));
     let candidate =
         json!({"lockfileVersion":"9.0","importers":{".":{}},"packages":{},"snapshots":{}});
     let mut removed = Cow::Borrowed(&candidate);
-    restore_baseline_orphans(&mut removed, checked, None).unwrap();
+    restore_baseline_orphans(&mut removed, checked, None, |_| true).unwrap();
     assert!(matches!(removed, Cow::Borrowed(_)));
 }
 
@@ -95,7 +95,7 @@ fn installed_scope_restores_only_orphans_compatible_with_final_patches_and_refer
         .check(None)
         .unwrap();
     let mut result = Cow::Borrowed(&candidate);
-    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
     assert!(result["snapshots"].get("parent@1.0.0").is_none());
     assert!(
         result["snapshots"]
@@ -110,6 +110,13 @@ fn installed_scope_restores_only_orphans_compatible_with_final_patches_and_refer
     super::super::RawGraph::new(&result, DocumentKind::Project)
         .check(None)
         .unwrap();
+    let mut filtered = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut filtered, checked, None, |key| key != "other@1.0.0").unwrap();
+    assert!(filtered["snapshots"].get("other@1.0.0").is_none());
+    assert_eq!(
+        filtered["snapshots"]["linkable@1.0.0"]["dependencies"]["local"],
+        "link:local"
+    );
 }
 
 #[test]
@@ -125,7 +132,7 @@ fn discarded_candidate_orphans_do_not_change_restored_alias_identity() {
         .check(None)
         .unwrap();
     let mut result = Cow::Borrowed(&candidate);
-    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
     assert_eq!(result["snapshots"], original["snapshots"]);
     super::super::RawGraph::new(&result, DocumentKind::Project)
         .check(None)
@@ -148,7 +155,7 @@ fn patched_orphan_uses_retained_package_record_without_borrowing_fields() {
         .check(None)
         .unwrap();
     let mut result = Cow::Borrowed(&candidate);
-    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
     assert!(result["snapshots"].get(&instance).is_none());
     assert_eq!(result["packages"][key], candidate["packages"][key]);
     super::super::RawGraph::new(&result, DocumentKind::Project)
@@ -171,7 +178,7 @@ fn shared_orphan_uses_candidate_edges_before_propagating_restoration_conflicts()
         .check(None)
         .unwrap();
     let mut result = Cow::Borrowed(&candidate);
-    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
     assert!(result["snapshots"].get("alias@child@1.0.0").is_none());
     assert_eq!(
         result["snapshots"]["parent@1.0.0"],

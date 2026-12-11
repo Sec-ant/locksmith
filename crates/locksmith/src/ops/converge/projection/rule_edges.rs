@@ -202,7 +202,7 @@ impl Projector<'_> {
                 PublicationRole::verified_for_instance(
                     &mut self.publications[1],
                     (self.registry, self.config, &self.overrides),
-                    new_pkg,
+                    (base["packages"].get(pkg), new_pkg),
                     [
                         next,
                         name,
@@ -318,7 +318,7 @@ impl Projector<'_> {
                     PublicationRole::verified_for_instance(
                         &mut self.publications[1],
                         (self.registry, self.config, &self.overrides),
-                        new_pkg,
+                        (base["packages"].get(pkg), new_pkg),
                         [next, name, reason],
                         installed_edge.map(|(_, reference)| reference),
                         &mut self.peers,
