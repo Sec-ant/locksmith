@@ -1060,7 +1060,17 @@ fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
     alias["snapshots"]["shadow@1.0.0"]["transitivePeerDependencies"] = json!(["leaf"]);
     let mut only_alias = alias.clone();
     only_alias["snapshots"][&bridge]["dependencies"] = json!({"shadow":"1.0.0"});
-    for expected in [&lock, &cycle, &alias, &only_alias] {
+    // With no outer consumer, pnpm records the locally supplied version on bridge.
+    let local = "1.0.0(leaf@4.0.0)";
+    let mut local_identity = only_alias.clone();
+    let body = local_identity["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&bridge)
+        .unwrap();
+    local_identity["snapshots"][format!("bridge@{local}")] = body;
+    local_identity["snapshots"]["host@1.0.0"]["dependencies"]["bridge"] = json!(local);
+    for expected in [&lock, &cycle, &alias, &local_identity] {
         let result = repair_stale(expected.clone()).unwrap();
         assert_eq!(result.project(), Some(expected));
     }
@@ -1075,7 +1085,7 @@ fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
     outside["snapshots"][&middle]["dependencies"]["private-consumer"] = json!("1.0.0(leaf@4.0.0)");
     let mut borrowed = alias.clone();
     borrowed["packages"]["shadow@1.0.0"]["peerDependencies"] = json!({"local-alias":"*"});
-    let mut forged = only_alias;
+    let mut forged = local_identity;
     forged["snapshots"]["shadow@1.0.0"]["dependencies"]["private-consumer"] = json!(bound);
     forged["snapshots"][format!("private-consumer@{bound}")] =
         json!({"dependencies":{"leaf":target}});
@@ -1098,6 +1108,7 @@ fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
     shadowed["snapshots"]["shadow@1.0.0"]["dependencies"]["leaf"] = json!(target);
     for doc in [
         wrong,
+        only_alias,
         missing,
         contradictory,
         shadowed,
@@ -1113,5 +1124,61 @@ fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
             Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
                 if path == ["snapshots", "host@1.0.0", "leaf"]
         ));
+    }
+}
+
+#[test]
+fn fixed_link_repair_verifies_instance_keys_and_children_of_a_peer_consumer() {
+    let target = "link:vendor/leaf";
+    let rules = json!({"host>leaf":target,"first>leaf:peer":target,"second>leaf:peer":target});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules,"autoInstallPeers":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]);
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    // pnpm 12 encodes the same provider as a token or as its truncated SHA-256
+    // digest when peersSuffixMaxLength is 1.
+    let token = "1.0.0(leaf@vendor+leaf)";
+    let hash = "1.0.0(ca5ac1bdc300c5a65fa2e19d5ebbd60b)";
+    for (bridge, first, second, pin, accepts) in [
+        (token, token, token, target, true),
+        (hash, hash, hash, target, true),
+        ("1.0.0(leaf@3.0.0)", token, token, target, false),
+        (
+            "1.0.0(00000000000000000000000000000000)",
+            hash,
+            hash,
+            target,
+            false,
+        ),
+        ("1.0.0(other@1.0.0)", token, token, target, false),
+        (token, "1.0.0(leaf@3.0.0)", token, target, false),
+        (token, token, "1.0.0(leaf@4.0.0)", "4.0.0", false),
+    ] {
+        let mut lock = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},"first@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"second@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@4.0.0":{"resolution":{}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"bridge":bridge,"leaf":"3.0.0"}},
+                (format!("bridge@{bridge}")):{"dependencies":{"first":first},"transitivePeerDependencies":["leaf"]},
+                (format!("first@{first}")):{"dependencies":{"leaf":target,"second":second}},
+                (format!("second@{second}")):{"dependencies":{"leaf":pin}},"leaf@4.0.0":{}}});
+        let result = repair(&lock.to_string(), &context);
+        if accepts {
+            lock["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(target);
+            assert_eq!(result.unwrap().project(), Some(&lock));
+        } else {
+            assert!(
+                matches!(result,Err(locksmith::LockfileError::ResolutionRequired {path, request:None,..}) if path==["snapshots","host@1.0.0","leaf"])
+            );
+        }
     }
 }

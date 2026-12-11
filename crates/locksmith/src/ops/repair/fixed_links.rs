@@ -4,7 +4,10 @@ use crate::{
     model::{error::missing, graph, manifest, pin, schema, workspace_links::same_link_target},
     peer,
 };
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(super) struct FixedLinks<'a> {
     names: BTreeSet<&'a str>,
@@ -133,25 +136,39 @@ fn sibling_binding_matches(
     let mut scratch = String::new();
     let (key, body) = schema::resolve_snapshot_record(sibling, locator, snapshots, &mut scratch)?;
     let package = |key: &str| doc["packages"].get(pin::package_key(key));
-    let direct = |body: &Value| all_peer_pins(body, name, |pin| same_link_target(target, pin));
     let own = &package(key.as_str())?["peerDependencies"];
-    if own.get(name).is_some() {
-        return Some(direct(body));
-    }
-    if !graph::transitive(body).any(|peer| peer == name) {
+    if own.get(name).is_none() && !graph::transitive(body).any(|peer| peer == name) {
         return Some(true);
     }
 
-    let mut seen = BTreeSet::from([(key.into_str(), None)]);
-    let mut pending = vec![(body, own, None)];
-    let mut found = false;
-    while let Some((body, own, inherited_alias)) = pending.pop() {
-        // A package's ordinary provider supplies its descendants in a new scope.
-        if graph::dependency(body, name).is_some() {
+    // Each path carries the ordinary alias visible there. Record the reverse
+    // edges so an instance's identity can be checked against its own consumers.
+    let root = (key.into_str(), None);
+    let mut parents = BTreeMap::from([(root, Vec::new())]);
+    let mut pending = vec![(root, body, own)];
+    let mut required = BTreeSet::new();
+    let mut direct = BTreeSet::new();
+    let mut witnesses = Vec::new();
+    while let Some((state, body, own)) = pending.pop() {
+        let (_, inherited_alias) = state;
+        if own.get(name).is_some() {
+            if !all_peer_pins(body, name, |raw| match inherited_alias {
+                None => same_link_target(target, raw),
+                Some(local) => pin::SnapshotLocator::from_raw(raw)
+                    .and_then(|locator| {
+                        schema::resolve_snapshot_record(name, locator, snapshots, &mut scratch)
+                    })
+                    .is_some_and(|(key, _)| key.as_str() == local),
+            }) {
+                return Some(false);
+            }
+            direct.insert(state);
+            witnesses.push((state, inherited_alias.unwrap_or(target)));
+        } else if graph::dependency(body, name).is_some() {
+            // A named ordinary dependency supplies the subtree in its own scope.
             continue;
         }
-        // An ordinary npm alias can also supply the peer under its published name.
-        // Its exact snapshot explains only consumers that actually bind that instance.
+        required.insert(state);
         let mut local_alias = None;
         for (_, alias, reference) in graph::dep_edges(body) {
             let raw = reference.as_str()?;
@@ -183,36 +200,70 @@ fn sibling_binding_matches(
             };
             let (key, child) =
                 schema::resolve_snapshot_record(dependency, locator, snapshots, &mut scratch)?;
-            if !seen.insert((key.into_str(), scope)) {
+            let peers = &package(key.as_str())?["peerDependencies"];
+            if peers.get(name).is_none() && !graph::transitive(child).any(|peer| peer == name) {
                 continue;
             }
-            let peers = &package(key.as_str())?["peerDependencies"];
-            if peers.get(name).is_some() {
-                let matches = match scope {
-                    None => direct(child),
-                    Some(local) => all_peer_pins(child, name, |raw| {
-                        pin::SnapshotLocator::from_raw(raw)
-                            .and_then(|locator| {
-                                schema::resolve_snapshot_record(
-                                    name,
-                                    locator,
-                                    snapshots,
-                                    &mut scratch,
-                                )
-                            })
-                            .is_some_and(|(key, _)| key.as_str() == local)
-                    }),
-                };
-                if !matches {
-                    return Some(false);
-                }
-                found = true;
-            } else if graph::transitive(child).any(|peer| peer == name) {
-                pending.push((child, peers, scope));
-            }
+            let child_state = (key.into_str(), scope);
+            parents
+                .entry(child_state)
+                .or_insert_with(|| {
+                    pending.push((child_state, child, peers));
+                    Vec::new()
+                })
+                .push(state);
         }
     }
-    Some(found)
+
+    let mut merger = None;
+    let mut seen = BTreeSet::new();
+    let mut proven = BTreeSet::new();
+    while let Some((state, binding)) = witnesses.pop() {
+        if !seen.insert((state, binding)) {
+            continue;
+        }
+        if instance_admits_binding(doc, &mut merger, state.0, name, binding) {
+            proven.insert(state);
+            // A declared peer attests its own edge, independently of its children.
+            witnesses.extend(
+                parents[&state]
+                    .iter()
+                    .filter(|p| !direct.contains(p))
+                    .map(|&p| (p, binding)),
+            );
+        }
+    }
+    Some(proven.contains(&root) && proven == required)
+}
+
+fn instance_admits_binding<'a>(
+    doc: &'a Value,
+    merger: &mut Option<peer::Merger<'a>>,
+    key: &str,
+    name: &str,
+    binding: &str,
+) -> bool {
+    if let Some(tokens) = peer::explicit_bindings(key) {
+        if let Some(token) = tokens.get(name) {
+            return peer::token_matches(name, binding, name, token);
+        }
+        if tokens.keys().all(|token| *token == "patch_hash") {
+            return true;
+        }
+    }
+    // A bounded digest or a different named peer needs the snapshot's full
+    // binding context before we can decide whether it makes a claim here.
+    let merger = merger.get_or_insert_with(|| peer::Merger::new([Some(doc), None, None]));
+    let offered = BTreeMap::from([(name.to_owned(), binding.to_owned())]);
+    merger
+        .binding_context(0, key, &offered)
+        .is_some_and(|peers| {
+            peers.get(name).is_none_or(|raw| {
+                let (recorded_name, recorded) = peer::canonical_binding(name, raw);
+                let (expected_name, expected) = peer::canonical_binding(name, binding);
+                recorded_name == expected_name && same_link_target(recorded, expected)
+            })
+        })
 }
 
 fn all_peer_pins(body: &Value, name: &str, mut matches: impl FnMut(&str) -> bool) -> bool {
