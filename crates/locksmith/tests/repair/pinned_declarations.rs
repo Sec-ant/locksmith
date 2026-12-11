@@ -1136,7 +1136,10 @@ fn fixed_link_repair_verifies_instance_keys_and_children_of_a_peer_consumer() {
         &"12.29.0".parse().unwrap(),
     )
     .unwrap();
-    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]);
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"host":"1.0.0","another-host":"npm:host@2.0.0"}}),
+    )]);
     let context = RepairContext {
         manifests: &manifests,
         configuration: &config,
@@ -1165,15 +1168,16 @@ fn fixed_link_repair_verifies_instance_keys_and_children_of_a_peer_consumer() {
         (token, token, "1.0.0(leaf@4.0.0)", "4.0.0", false),
     ] {
         let mut lock = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
-            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
-            "packages":{"host@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},"first@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"second@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@4.0.0":{"resolution":{}}},
-            "snapshots":{"host@1.0.0":{"dependencies":{"bridge":bridge,"leaf":"3.0.0"}},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"another-host":{"specifier":"npm:host@2.0.0","version":"host@2.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},"first@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"second@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@4.0.0":{"resolution":{}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"bridge":bridge,"leaf":"3.0.0"}},"host@2.0.0":{"dependencies":{"bridge":bridge,"leaf":"3.0.0"}},
                 (format!("bridge@{bridge}")):{"dependencies":{"first":first},"transitivePeerDependencies":["leaf"]},
                 (format!("first@{first}")):{"dependencies":{"leaf":target,"second":second}},
                 (format!("second@{second}")):{"dependencies":{"leaf":pin}},"leaf@4.0.0":{}}});
         let result = repair(&lock.to_string(), &context);
         if accepts {
             lock["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(target);
+            lock["snapshots"]["host@2.0.0"]["dependencies"]["leaf"] = json!(target);
             assert_eq!(result.unwrap().project(), Some(&lock));
         } else {
             assert!(

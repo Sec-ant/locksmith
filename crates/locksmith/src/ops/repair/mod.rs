@@ -482,8 +482,10 @@ fn visit_reachable(
             }
         }
     }
-    for link in changed_links {
-        link.check_peer_bindings(doc)?;
+    // Share the checks while the restored graph is immutable.
+    let mut verified = std::collections::HashSet::new();
+    for link in &changed_links {
+        link.check_peer_bindings(doc, &mut verified)?;
     }
     Ok(())
 }

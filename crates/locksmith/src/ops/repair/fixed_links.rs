@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 
 pub(super) struct FixedLinks<'a> {
@@ -94,6 +94,8 @@ impl<'a> FixedLinks<'a> {
     }
 }
 
+type VerifiedBindings<'a> = HashSet<(pin::SnapshotKey<&'a str>, &'a str, &'a str)>;
+
 pub(super) struct ReplacedLink {
     parent: String,
     group: &'static str,
@@ -103,7 +105,13 @@ pub(super) struct ReplacedLink {
 impl ReplacedLink {
     // Check surviving siblings after their missing records have been restored.
     // A fixed path on its own cannot manufacture a new peer instance.
-    pub(super) fn check_peer_bindings(&self, doc: &Value) -> Result<(), LockfileError> {
+    pub(super) fn check_peer_bindings<'a>(
+        &'a self,
+        doc: &'a Value,
+        verified: &mut VerifiedBindings<'a>,
+    ) -> Result<(), LockfileError> {
+        let snapshots = graph::section(doc, "snapshots");
+        let mut scratch = String::new();
         let body = &doc["snapshots"][&self.parent];
         let target = body[self.group][&self.name]
             .as_str()
@@ -114,7 +122,22 @@ impl ReplacedLink {
             let Some(locator) = other.as_str().and_then(pin::SnapshotLocator::from_raw) else {
                 continue;
             };
-            if sibling_binding_matches(doc, sibling, locator, &self.name, target) != Some(true) {
+            let matches =
+                schema::resolve_snapshot_record(sibling, locator, snapshots, &mut scratch)
+                    .is_some_and(|(key, record)| {
+                        let verification = (key, self.name.as_str(), target);
+                        if verified.contains(&verification) {
+                            return true;
+                        }
+                        if sibling_binding_matches(doc, key, record, &self.name, target)
+                            != Some(true)
+                        {
+                            return false;
+                        }
+                        verified.insert(verification);
+                        true
+                    });
+            if !matches {
                 return Err(missing(
                     &["snapshots", &self.parent, &self.name],
                     "fixed link requires a matching child peer binding",
@@ -127,14 +150,13 @@ impl ReplacedLink {
 
 fn sibling_binding_matches(
     doc: &Value,
-    sibling: &str,
-    locator: pin::SnapshotLocator<'_>,
+    key: pin::SnapshotKey<&str>,
+    body: &Value,
     name: &str,
     target: &str,
 ) -> Option<bool> {
     let snapshots = graph::section(doc, "snapshots");
     let mut scratch = String::new();
-    let (key, body) = schema::resolve_snapshot_record(sibling, locator, snapshots, &mut scratch)?;
     let package = |key: &str| doc["packages"].get(pin::package_key(key));
     let own = &package(key.as_str())?["peerDependencies"];
     if own.get(name).is_none() && !graph::transitive(body).any(|peer| peer == name) {
