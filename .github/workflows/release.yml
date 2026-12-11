@@ -173,6 +173,7 @@ jobs:
   publish-npm:
     needs: [prepare, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: npm
     permissions:
       contents: read
@@ -194,7 +195,7 @@ jobs:
           pattern: npm-*
           path: dist/npm
           merge-multiple: true
-      - name: Publish platform packages, then es-locksmith
+      - name: Publish and verify platform packages, then es-locksmith
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: node npm/scripts/publish.mjs dist/npm "$TAG"

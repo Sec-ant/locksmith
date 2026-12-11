@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { verifyRegistryInstall } from '../scripts/publish.mjs';
 
 const [manager = 'npm'] = process.argv.slice(2);
 process.chdir(fileURLToPath(new URL('../../', import.meta.url)));
@@ -49,6 +50,11 @@ async function run(command, args) {
   if (code !== 0) throw new Error(`${basename(command)} exited with ${code}`);
 }
 try {
+  // Exercise the very same smoke check used after a real publication,
+  // against the exact packaged entry point and matching native tarball.
+  if (manager === 'npm' && process.platform === 'linux' && process.arch === 'x64') {
+    await verifyRegistryInstall(root, root.version, registry);
+  }
   writeFileSync(join(consumer, '.npmrc'), `registry=${registry}/\n`);
   writeFileSync(join(consumer, 'pnpm-workspace.yaml'), `registry: "${registry}/"\nminimumReleaseAge: 0\n`);
   copyFileSync('npm/test/consumer.mjs', join(consumer, 'consumer.mjs'));
