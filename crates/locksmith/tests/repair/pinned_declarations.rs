@@ -1054,7 +1054,13 @@ fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
     cycle["snapshots"][&middle]["dependencies"]["bridge"] = json!(bound);
     cycle["snapshots"][&middle]["optionalDependencies"] =
         json!({"external":"link:vendor/external"});
-    for expected in [&lock, &cycle] {
+    let mut alias = lock.clone();
+    alias["snapshots"]["shadow@1.0.0"]["dependencies"] =
+        json!({"local-alias":"leaf@4.0.0","private-consumer":"1.0.0(leaf@4.0.0)"});
+    alias["snapshots"]["shadow@1.0.0"]["transitivePeerDependencies"] = json!(["leaf"]);
+    let mut only_alias = alias.clone();
+    only_alias["snapshots"][&bridge]["dependencies"] = json!({"shadow":"1.0.0"});
+    for expected in [&lock, &cycle, &alias, &only_alias] {
         let result = repair_stale(expected.clone()).unwrap();
         assert_eq!(result.project(), Some(expected));
     }
@@ -1065,12 +1071,43 @@ fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
     missing["snapshots"][&second]["dependencies"] = json!({});
     let mut contradictory = lock.clone();
     contradictory["snapshots"][&second]["optionalDependencies"] = json!({"leaf":"4.0.0"});
+    let mut outside = alias.clone();
+    outside["snapshots"][&middle]["dependencies"]["private-consumer"] = json!("1.0.0(leaf@4.0.0)");
+    let mut borrowed = alias.clone();
+    borrowed["packages"]["shadow@1.0.0"]["peerDependencies"] = json!({"local-alias":"*"});
+    let mut forged = only_alias;
+    forged["snapshots"]["shadow@1.0.0"]["dependencies"]["private-consumer"] = json!(bound);
+    forged["snapshots"][format!("private-consumer@{bound}")] =
+        json!({"dependencies":{"leaf":target}});
+    let mut false_spelling = alias.clone();
+    false_spelling["snapshots"]["local-alias@leaf@4.0.0"] = json!({});
+    false_spelling["packages"]["local-alias@leaf@4.0.0"] = json!({"resolution":{}});
+    let mut lookalike = alias.clone();
+    lookalike["snapshots"]["shadow@1.0.0"]["dependencies"]["local-alias"] =
+        json!("leaf-extra@4.0.0");
+    lookalike["packages"]["leaf-extra@4.0.0"] = json!({"resolution":{}});
+    lookalike["snapshots"]["leaf-extra@4.0.0"] = json!({});
+    let mut ambiguous = alias;
+    ambiguous["snapshots"]["shadow@1.0.0"]["dependencies"]["second-alias"] = json!("leaf@5.0.0");
+    ambiguous["packages"]["leaf@5.0.0"] = json!({"resolution":{}});
+    ambiguous["snapshots"]["leaf@5.0.0"] = json!({});
     let mut shadowed = lock;
     shadowed["snapshots"][&bridge]["dependencies"] = json!({"shadow":"1.0.0","consumer":bound});
     shadowed["packages"]["bridge@1.0.0"]["peerDependencies"] = json!({"consumer":"*"});
     shadowed["snapshots"]["shadow@1.0.0"]["transitivePeerDependencies"] = json!(["leaf"]);
     shadowed["snapshots"]["shadow@1.0.0"]["dependencies"]["leaf"] = json!(target);
-    for doc in [wrong, missing, contradictory, shadowed] {
+    for doc in [
+        wrong,
+        missing,
+        contradictory,
+        shadowed,
+        outside,
+        borrowed,
+        forged,
+        false_spelling,
+        lookalike,
+        ambiguous,
+    ] {
         assert!(matches!(
             repair_stale(doc),
             Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })

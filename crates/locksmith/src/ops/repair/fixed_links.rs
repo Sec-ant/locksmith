@@ -2,6 +2,7 @@
 use crate::{
     LockfileError, Value, WorkspaceConfig,
     model::{error::missing, graph, manifest, pin, schema, workspace_links::same_link_target},
+    peer,
 };
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -132,17 +133,7 @@ fn sibling_binding_matches(
     let mut scratch = String::new();
     let (key, body) = schema::resolve_snapshot_record(sibling, locator, snapshots, &mut scratch)?;
     let package = |key: &str| doc["packages"].get(pin::package_key(key));
-    let direct = |body: &Value| {
-        let mut pins = graph::SNAPSHOT_GROUPS
-            .iter()
-            .filter_map(|&group| body[group].get(name))
-            .peekable();
-        pins.peek().is_some()
-            && pins.all(|pin| {
-                pin.as_str()
-                    .is_some_and(|pin| same_link_target(target, pin))
-            })
-    };
+    let direct = |body: &Value| all_peer_pins(body, name, |pin| same_link_target(target, pin));
     let own = &package(key.as_str())?["peerDependencies"];
     if own.get(name).is_some() {
         return Some(direct(body));
@@ -151,14 +142,38 @@ fn sibling_binding_matches(
         return Some(true);
     }
 
-    let mut seen = BTreeSet::from([key.into_str()]);
-    let mut pending = vec![(body, own)];
+    let mut seen = BTreeSet::from([(key.into_str(), None)]);
+    let mut pending = vec![(body, own, None)];
     let mut found = false;
-    while let Some((body, own)) = pending.pop() {
+    while let Some((body, own, inherited_alias)) = pending.pop() {
         // A package's ordinary provider supplies its descendants in a new scope.
         if graph::dependency(body, name).is_some() {
             continue;
         }
+        // An ordinary npm alias can also supply the peer under its published name.
+        // Its exact snapshot explains only consumers that actually bind that instance.
+        let mut local_alias = None;
+        for (_, alias, reference) in graph::dep_edges(body) {
+            let raw = reference.as_str()?;
+            if own.get(alias).is_some() || peer::canonical_binding(alias, raw).0 != name {
+                continue;
+            }
+            if !schema::resolve_snapshot_record(
+                alias,
+                pin::SnapshotLocator::from_raw(raw)?,
+                snapshots,
+                &mut scratch,
+            )
+            .is_some_and(|(key, _)| key.as_str() == raw)
+            {
+                continue;
+            }
+            if local_alias.is_some_and(|other| other != raw) {
+                return Some(false);
+            }
+            local_alias = Some(raw);
+        }
+        let scope = local_alias.or(inherited_alias);
         for (_, dependency, reference) in graph::dep_edges(body) {
             if own.get(dependency).is_some() {
                 continue;
@@ -168,19 +183,42 @@ fn sibling_binding_matches(
             };
             let (key, child) =
                 schema::resolve_snapshot_record(dependency, locator, snapshots, &mut scratch)?;
-            if !seen.insert(key.into_str()) {
+            if !seen.insert((key.into_str(), scope)) {
                 continue;
             }
             let peers = &package(key.as_str())?["peerDependencies"];
             if peers.get(name).is_some() {
-                if !direct(child) {
+                let matches = match scope {
+                    None => direct(child),
+                    Some(local) => all_peer_pins(child, name, |raw| {
+                        pin::SnapshotLocator::from_raw(raw)
+                            .and_then(|locator| {
+                                schema::resolve_snapshot_record(
+                                    name,
+                                    locator,
+                                    snapshots,
+                                    &mut scratch,
+                                )
+                            })
+                            .is_some_and(|(key, _)| key.as_str() == local)
+                    }),
+                };
+                if !matches {
                     return Some(false);
                 }
                 found = true;
             } else if graph::transitive(child).any(|peer| peer == name) {
-                pending.push((child, peers));
+                pending.push((child, peers, scope));
             }
         }
     }
     Some(found)
+}
+
+fn all_peer_pins(body: &Value, name: &str, mut matches: impl FnMut(&str) -> bool) -> bool {
+    let mut pins = graph::SNAPSHOT_GROUPS
+        .iter()
+        .filter_map(|&group| body[group].get(name))
+        .peekable();
+    pins.peek().is_some() && pins.all(|pin| pin.as_str().is_some_and(&mut matches))
 }
