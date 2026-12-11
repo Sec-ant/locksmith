@@ -498,15 +498,30 @@ impl PublicationRole {
                         hashed_bindings,
                     )?)
                     .then_some("cannot verify the effective peer binding"),
-                    None => crate::peer::explicit_bindings(key)
-                        .map_or_else(
-                            || {
-                                hashed_bindings()
-                                    .is_some_and(|bindings| bindings.contains_key(name))
-                            },
-                            |bindings| bindings.contains_key(name),
-                        )
-                        .then_some("recorded peer binding has no snapshot edge"),
+                    None => {
+                        let names = [
+                            Some(name),
+                            pin::alias(&specifier).map(|(provider, _)| provider),
+                        ];
+                        let bound = if let Some(bindings) = crate::peer::explicit_bindings(key) {
+                            names
+                                .into_iter()
+                                .flatten()
+                                .any(|name| bindings.contains_key(name))
+                        } else {
+                            let bindings = hashed_bindings().ok_or_else(|| {
+                                missing(
+                                    &["snapshots", key, name],
+                                    "cannot verify the effective peer binding",
+                                )
+                            })?;
+                            names
+                                .into_iter()
+                                .flatten()
+                                .any(|name| bindings.contains_key(name))
+                        };
+                        bound.then_some("recorded peer binding has no snapshot edge")
+                    }
                 };
                 if let Some(reason) = invalid {
                     return Err(missing(&["snapshots", key, name], reason));
@@ -550,7 +565,7 @@ impl PublicationRole {
         peers: &mut crate::peer::Merger<'_>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self, bool), LockfileError> {
         Self::verified_constraint(cache, context, packages, path, reference, || {
-            peers.binding_context(1, path[0], &BTreeMap::new())
+            peers.publication_bindings(1, path[0], path[1])
         })
     }
 
@@ -758,7 +773,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                             .get_or_insert_with(|| {
                                 crate::peer::Merger::new([Some(base), Some(donor), None])
                             })
-                            .binding_context(1, key, &BTreeMap::new())
+                            .publication_bindings(1, key, name)
                     },
                 )
                 .map(|(spec, role, _)| (spec, role))?
@@ -854,6 +869,35 @@ fn check_installed_rules(
 mod override_transition_contracts {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn absent_peer_edge_requires_evidence_that_the_peer_is_unbound() {
+        use resolve::published::{EffectiveDependencyDeclaration, ExposedDependency};
+        let check = |key: &str, spec: &str, bindings| {
+            PublicationRole::constraint(
+                EffectiveDependencyDeclaration {
+                    role: Some(ExposedDependency::Peer(spec.into(), true)).into(),
+                    overridden: false,
+                    peer_metadata_authoritative: true,
+                },
+                key,
+                "leaf",
+                None,
+                || bindings,
+            )
+        };
+        let hashed = "host@1.0.0(7fd77320040ef5b473411bf31df662eb)";
+        assert!(
+            matches!(check(hashed, "^2", None), Err(LockfileError::ResolutionRequired { message, .. })
+            if message.contains("cannot verify the effective peer binding"))
+        );
+        assert!(check(hashed, "^2", Some(BTreeMap::new())).is_ok());
+        assert!(
+            matches!(check("host@1.0.0(actual@2.0.0)", "npm:actual@^2", None),
+            Err(LockfileError::ResolutionRequired { message, .. })
+            if message.contains("recorded peer binding has no snapshot edge"))
+        );
+    }
 
     #[test]
     fn installed_fallback_checks_selected_alias_tag_before_acceptance() {

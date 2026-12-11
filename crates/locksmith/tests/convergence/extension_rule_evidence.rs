@@ -913,9 +913,11 @@ fn changed_group_rules_verify_equal_and_absent_installed_pins() {
 
 #[test]
 fn changed_group_override_keeps_an_unbound_optional_peer_role() {
-    let settings = |version: &str| json!({"overrides":{"host>extra:peer":version}});
-    let lockfile = |version: &str| {
-        let overrides = settings(version);
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest("provider@1.0.0");
+    let hash: String = digest[..16].iter().map(|x| format!("{x:02x}")).collect();
+    let lockfile = |version: &str, hashed: bool| {
+        let mut overrides = json!({"overrides":{"host>extra:peer":version}});
         let mut doc = lock(
             json!({".":{"dependencies":{"host":{"specifier":"1","version":"1.0.0"}}}}),
             json!({"host@1.0.0":{}}),
@@ -924,8 +926,27 @@ fn changed_group_override_keeps_an_unbound_optional_peer_role() {
         .unwrap()
         .clone();
         doc["overrides"] = overrides["overrides"].clone();
+        if hashed {
+            overrides["peersSuffixMaxLength"] = json!(4);
+            doc["settings"]["peersSuffixMaxLength"] = json!(4);
+            doc["importers"]["."]["dependencies"]["host"]["version"] =
+                format!("1.0.0({hash})").into();
+            doc["importers"]["."]["dependencies"]["provider"] =
+                json!({"specifier":"1.0.0","version":"1.0.0"});
+            doc["snapshots"]
+                .as_object_mut()
+                .unwrap()
+                .remove("host@1.0.0");
+            doc["snapshots"][format!("host@1.0.0({hash})")] =
+                json!({"dependencies":{"provider":"1.0.0"}});
+            doc["snapshots"]["provider@1.0.0"] = json!({});
+            doc["packages"]["provider@1.0.0"] = json!({"resolution":{}});
+        }
         doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
         doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"extra":version});
+        if hashed {
+            doc["packages"]["host@1.0.0"]["peerDependencies"]["provider"] = "^1".into();
+        }
         doc["packages"]["host@1.0.0"]["peerDependenciesMeta"] = json!({"extra":{"optional":true}});
         (
             locksmith::WorkspaceConfig::from_pnpm_version(&overrides, &"12.25.1".parse().unwrap())
@@ -936,8 +957,8 @@ fn changed_group_override_keeps_an_unbound_optional_peer_role() {
     let mut registry = RegistryMetadata::default();
     registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","peerDependencies":{"extra":"^1"},
         "peerDependenciesMeta":{"extra":{"optional":true}},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
-    let before = lockfile("^1");
-    let after = lockfile("^2");
+    let before = lockfile("^1", false);
+    let after = lockfile("^2", false);
     EdgeOutcome::Installed.check(
         "unbound optional peer",
         converge_edge(&before, &after, Some(&registry)),
@@ -951,6 +972,16 @@ fn changed_group_override_keeps_an_unbound_optional_peer_role() {
             Err(LockfileError::ResolutionRequired { request: None, .. })
         ));
     }
+    let before = lockfile("^1", true);
+    let after = lockfile("^2", true);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","peerDependencies":{"extra":"^1","provider":"^1"},
+        "peerDependenciesMeta":{"extra":{"optional":true}},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+    EdgeOutcome::Installed.check(
+        "unbound optional peer with an unrelated hashed binding",
+        converge_edge(&before, &after, Some(&registry)),
+        &after.1,
+    );
 }
 
 #[test]
@@ -1015,8 +1046,49 @@ fn changed_peer_overrides_use_the_publication_role_even_for_bound_peers() {
                 converge_edge(&before, &after, Some(&registry)),
                 &after.1,
             );
+            if remove_prod {
+                let mut missing_edge = after.1.project().unwrap().clone();
+                let host = missing_edge["snapshots"]
+                    .as_object_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|(key, _)| key.starts_with("host@"))
+                    .unwrap()
+                    .1;
+                host.as_object_mut().unwrap().remove("optionalDependencies");
+                let damaged = (after.0.clone(), parse(missing_edge));
+                let result = converge_edge(&before, &damaged, Some(&registry));
+                let expected = if hashed {
+                    "peer bindings cannot be verified"
+                } else {
+                    "recorded peer binding has no snapshot edge"
+                };
+                assert!(
+                    matches!(result, Err(LockfileError::ResolutionRequired { ref message, .. })
+                    if message.contains(expected)),
+                    "{result:?}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn a_convergence_extension_requires_a_dependency_specifier() {
+    use md5::{Digest, Md5};
+    let baseline = configured_edge("dependencies", None, "1.0.0", None, false);
+    let rules = json!({"host@1":{"dependencies":{"extra":false}}});
+    let settings =
+        locksmith::WorkspaceConfig::from_pnpm(&json!({"packageExtensions":rules})).unwrap();
+    let mut doc = baseline.1.project().unwrap().clone();
+    doc["packageExtensionsChecksum"] = format!("{:x}", Md5::digest(rules.to_string())).into();
+    let invalid = (settings, parse(doc));
+    let error = converge_edge(&baseline, &invalid, None).unwrap_err();
+    assert!(
+        matches!(error, LockfileError::ResolutionRequired { ref message, .. }
+        if message.contains("expected a dependency specifier")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1140,23 +1212,31 @@ fn changed_optional_file_selector_preserves_the_matching_local_artifact() {
     let base = parse(base);
     let mut registry = RegistryMetadata::default();
     registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
-    for (file, resolution) in [
+    for (declared, file, resolution) in [
         (
+            "vendor/leaf",
             "vendor/leaf",
             json!({"type":"directory","directory":"vendor/leaf"}),
         ),
         (
             "vendor/leaf.tgz",
+            "vendor/leaf.tgz",
             json!({"tarball":"file:vendor/leaf.tgz","integrity":HOST_INTEGRITY}),
         ),
+        (
+            "/work/vendor/./leaf.tgz",
+            "/work/vendor/leaf.tgz",
+            json!({"tarball":"file:/work/vendor/leaf.tgz","integrity":HOST_INTEGRITY}),
+        ),
     ] {
-        let selector = format!("file:{file}");
+        let selector = format!("file:{declared}");
+        let pin = format!("file:{file}");
         let settings = json!({"overrides":{"host>leaf:optional":selector}});
         let config = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
-        let local = format!("leaf@{selector}");
+        let local = format!("leaf@{pin}");
         let mut doc = lock(
             importers.clone(),
-            json!({"host@1.0.0":{"optionalDependencies":{"leaf":selector}},(&local):{}}),
+            json!({"host@1.0.0":{"optionalDependencies":{"leaf":pin}},(&local):{}}),
         )
         .project()
         .unwrap()
@@ -1248,5 +1328,234 @@ fn unchanged_local_artifact_witnesses_only_the_omitted_optional_edge() {
                 Err(LockfileError::ResolutionRequired { .. })
             ));
         }
+    }
+}
+
+#[test]
+fn recovering_a_published_optional_edge_preserves_its_verified_group() {
+    let version = "12.29.0".parse().unwrap();
+    let before = locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+    let (_, baseline) = configured_edge("optionalDependencies", None, "1.0.0", None, false);
+    let mut base = baseline.project().unwrap().clone();
+    base["snapshots"]["host@1.0.0"] = json!({});
+    base["packages"]["extra@2.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY}});
+    base["snapshots"]["extra@2.0.0"] = json!({});
+    base["importers"]["."]["dependencies"]["available"] =
+        json!({"specifier":"npm:extra@2.0.0","version":"extra@2.0.0"});
+    let mut donor = base.clone();
+    let extension = json!({"host@1":{"dependencies":{"extra":"^1"}}});
+    // Recorded by pnpm 12.29.0 for the extension above.
+    donor["packageExtensionsChecksum"] =
+        "sha256-rITOQObvCwh6O9L2qBzqLCxgkFP0cYMB/FBGluYov6k=".into();
+    let overrides = json!({"host>extra:prod":"2.0.0"});
+    let after = locksmith::WorkspaceConfig::from_pnpm_version(
+        &json!({"packageExtensions":extension,"overrides":overrides}),
+        &version,
+    )
+    .unwrap();
+    donor["overrides"] = overrides;
+    donor["snapshots"]["host@1.0.0"] = json!({"optionalDependencies":{"extra":"1.0.0"}});
+    donor["snapshots"]["extra@1.0.0"]["optional"] = true.into();
+    let mut publications = RegistryMetadata::default();
+    publications.insert(&host_manifest(), json!({"name":"host","version":"1.0.0","optionalDependencies":{"extra":"^1"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+    let before = (before, parse(base));
+    let donor = (after, parse(donor));
+    let repaired = converge_edge(&before, &donor, Some(&publications)).unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["snapshots"]["host@1.0.0"],
+        json!({"optionalDependencies":{"extra":"2.0.0"}})
+    );
+}
+
+#[test]
+fn sparse_and_dense_opaque_peer_assignments_preserve_ordinary_fallbacks() {
+    use locksmith::WorkspaceConfig;
+    use sha2::{Digest, Sha256};
+
+    let runner = "12.29.0".parse().unwrap();
+    let old_settings = json!({"peersSuffixMaxLength":4,"autoInstallPeers":false});
+    let mut new_settings = old_settings.clone();
+    new_settings["overrides"] = json!({"host>p00:prod":"2.0.0"});
+    let before = WorkspaceConfig::from_pnpm_version(&old_settings, &runner).unwrap();
+    let after = WorkspaceConfig::from_pnpm_version(&new_settings, &runner).unwrap();
+    for first_external in [1, 14] {
+        let mut dependencies = json!({});
+        let mut peers = json!({});
+        let mut edges = json!({});
+        let mut importers = json!({".":{"dependencies":{}}});
+        let mut snapshots = json!({});
+        let mut identity = Vec::new();
+        for index in 0..15 {
+            let name = format!("p{index:02}");
+            let pin = if index >= first_external {
+                "1.0.0"
+            } else {
+                "2.0.0"
+            };
+            dependencies[&name] = "2.0.0".into();
+            peers[&name] = "*".into();
+            edges[&name] = pin.into();
+            snapshots[format!("{name}@{pin}")] = json!({});
+            if index >= first_external {
+                identity.push(format!("{name}@{pin}"));
+                importers["."]["dependencies"][&name] = json!({"specifier":pin,"version":pin});
+            }
+        }
+        let hash = format!("{:x}", Sha256::digest(identity.join(")(")));
+        let version = format!("1.0.0({})", &hash[..32]);
+        importers["."]["dependencies"]["host"] = json!({"specifier":"1.0.0","version":version});
+        snapshots[format!("host@{version}")] = json!({"dependencies":edges});
+        let mut doc = lock(importers, snapshots).project().unwrap().clone();
+        doc["settings"]["peersSuffixMaxLength"] = 4.into();
+        doc["packages"]["host@1.0.0"] =
+            json!({"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":peers});
+        let mut evidence = RegistryMetadata::default();
+        evidence.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","dependencies":dependencies,"peerDependencies":peers,
+            "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        let baseline = (before.clone(), parse(doc.clone()));
+        doc["overrides"] = new_settings["overrides"].clone();
+        let installed = (after.clone(), parse(doc.clone()));
+        EdgeOutcome::Installed.check(
+            "same native peer assignment",
+            converge_edge(&baseline, &installed, Some(&evidence)),
+            &installed.1,
+        );
+        let forged = format!("{:x}", Sha256::digest(b"p14@9.0.0"));
+        let forged_version = format!("1.0.0({})", &forged[..32]);
+        let body = doc["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&format!("host@{version}"))
+            .unwrap();
+        doc["snapshots"][format!("host@{forged_version}")] = body;
+        doc["importers"]["."]["dependencies"]["host"]["version"] = forged_version.into();
+        let corrupted = (after.clone(), parse(doc));
+        EdgeOutcome::Reject.check(
+            "unobserved peer assignment",
+            converge_edge(&baseline, &corrupted, Some(&evidence)),
+            &corrupted.1,
+        );
+    }
+}
+
+#[test]
+fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fallback() {
+    use locksmith::WorkspaceConfig;
+    use sha2::{Digest, Sha256};
+
+    let runner = "12.29.0".parse().unwrap();
+    let file = "file:vendor/real.tgz";
+    let archive = format!("real@{file}");
+    let configure = |rule: &str, auto: bool| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"autoInstallPeers":auto,"peersSuffixMaxLength":4,"overrides":{(rule):file}}),
+            &runner,
+        )
+        .unwrap()
+    };
+    let mut publication = RegistryMetadata::default();
+    publication.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","dependencies":{"other":"npm:real@2.0.0"},
+        "peerDependencies":{"real":"*","other":"*"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),
+        "https://example.org/",false).unwrap();
+    for scenario in [
+        "direct",
+        "duplicate consumers with a workspace link",
+        "supplied alias",
+        "nested",
+        "missing provider",
+        "unknown digest",
+        "unrelated importer",
+        "other file provider",
+        "inherited alias",
+        "optional edge",
+        "automatic peers",
+    ] {
+        let digest = if scenario == "unknown digest" {
+            "real@3.0.0"
+        } else {
+            "real@1.0.0"
+        };
+        let hash = format!("{:x}", Sha256::digest(digest));
+        let version = format!("1.0.0({})", &hash[..32]);
+        let host = format!("host@{version}");
+        let mut doc = lock(
+            json!({".":{"dependencies":{"host":{"specifier":"1","version":version},"real":{"specifier":"1","version":"1.0.0"}}}}),
+            json!({(&host):{"dependencies":{"other":archive,"real":"1.0.0"}},"real@1.0.0":{},(&archive):{}}),
+        ).project().unwrap().clone();
+        doc["packages"]["host@1.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":{"real":"*","other":"*"}});
+        doc["packages"][&archive] =
+            json!({"version":"2.0.0","resolution":{"integrity":HOST_INTEGRITY,"tarball":file}});
+        let auto = scenario == "automatic peers";
+        doc["settings"]["autoInstallPeers"] = auto.into();
+        doc["settings"]["peersSuffixMaxLength"] = 4.into();
+        match scenario {
+            "supplied alias" => {
+                doc["importers"]["."]["dependencies"]["other"] =
+                    json!({"specifier":file,"version":archive})
+            }
+            "nested" => {
+                doc["importers"]["."]["dependencies"]["parent"] =
+                    json!({"specifier":"1","version":"1.0.0"});
+                doc["packages"]["parent@1.0.0"] =
+                    json!({"resolution":{"integrity":HOST_INTEGRITY}});
+                doc["snapshots"]["parent@1.0.0"] = json!({"dependencies":{"host":version}});
+            }
+            "missing provider" => {
+                doc["importers"]["."]["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("real");
+            }
+            "other file provider" => {
+                doc["importers"]["."]["dependencies"]["another"] =
+                    json!({"specifier":file,"version":archive});
+            }
+            "inherited alias" => {
+                doc["importers"]["app"] = doc["importers"]["."].clone();
+                doc["importers"]["."]["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("host");
+                doc["importers"]["."]["dependencies"]["other"] =
+                    json!({"specifier":file,"version":archive});
+            }
+            "optional edge" => {
+                let moved = doc["snapshots"][&host]["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("other")
+                    .unwrap();
+                doc["snapshots"][&host]["optionalDependencies"] = json!({"other":moved});
+            }
+            "unrelated importer" => {
+                doc["importers"]["app"] = json!({});
+            }
+            "duplicate consumers with a workspace link" => {
+                doc["importers"]["."]["dependencies"]["host-alias"] =
+                    json!({"specifier":"npm:host@1.0.0","version":host});
+                doc["importers"]["."]["dependencies"]["local"] =
+                    json!({"specifier":"link:local","version":"link:local"});
+                doc["importers"]["local"] = json!({});
+            }
+            _ => {}
+        }
+        let mut baseline = doc.clone();
+        baseline["overrides"] = json!({"host>other":file});
+        doc["overrides"] = json!({"host>other:prod":file});
+        let original = (configure("host>other", auto), parse(baseline));
+        let donor = (configure("host>other:prod", auto), parse(doc));
+        let expected = if matches!(
+            scenario,
+            "direct" | "unrelated importer" | "duplicate consumers with a workspace link"
+        ) {
+            EdgeOutcome::Installed
+        } else {
+            EdgeOutcome::Reject
+        };
+        expected.check(
+            scenario,
+            converge_edge(&original, &donor, Some(&publication)),
+            &donor.1,
+        );
     }
 }

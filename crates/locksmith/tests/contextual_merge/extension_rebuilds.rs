@@ -688,3 +688,68 @@ fn shadowed_production_extension_preserves_optional_edge() {
     assert_eq!(snapshot["optionalDependencies"]["existing"], "1.0.0");
     assert!(snapshot["dependencies"].get("existing").is_none());
 }
+
+#[test]
+fn duplicate_extension_additions_select_the_native_optional_record() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let before = json!({"packageExtensions":{"uninstalled-control":{"dependencies":{"uninstalled-child":"1.0.0"}}}});
+    let mut after = before.clone();
+    after["packageExtensions"]["host"] = json!({
+        "dependencies":{"leaf":"1.0.0"},
+        "optionalDependencies":{"leaf":"2.0.0"},
+    });
+    let version = "12.29.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(&before, &version).unwrap();
+    let after = WorkspaceConfig::from_pnpm_version(&after, &version).unwrap();
+    let base = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "packageExtensionsChecksum":"sha256-Szwywry3sQSlCdYb+a59e4U7u7jhyt834D7fhumN93Y=",
+        "importers":{".":{"dependencies":{
+            "one":{"specifier":"npm:leaf@1.0.0","version":"leaf@1.0.0"},
+            "two":{"specifier":"npm:leaf@2.0.0","version":"leaf@2.0.0"}
+        }}},
+        "packages":{"leaf@1.0.0":{"resolution":{"integrity":"sha512-one"}},"leaf@2.0.0":{"resolution":{"integrity":"sha512-two"}}},
+        "snapshots":{"leaf@1.0.0":{},"leaf@2.0.0":{}}
+    });
+    let mut ours = base.clone();
+    ours["packageExtensionsChecksum"] =
+        "sha256-1UuuGetlpN036DpaIKV6Ohq4sC+mrLfSeuKhgxZuxfk=".into();
+    let mut theirs = base.clone();
+    let host_integrity = "sha512-TI/a/KQv3DlctyHKJOAHIoSoXIlDr7GRfw9HPFuZVDT/IEg3nUA8yQavi7ONs4v5geJehBfFvvdjlHDDIvcdXQ==";
+    theirs["packages"]["host@1.0.0"] = json!({"resolution":{"integrity":host_integrity}});
+    theirs["snapshots"]["host@1.0.0"] = json!({});
+    theirs["importers"]["."]["dependencies"]["host"] =
+        json!({"specifier":"1.0.0","version":"1.0.0"});
+    let [base, ours, theirs] =
+        [base, ours, theirs].map(|doc| Lockfile::parse(&doc.to_string()).unwrap());
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"host":"1.0.0","one":"npm:leaf@1.0.0","two":"npm:leaf@2.0.0"}}),
+    )]);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(
+        &RegistryRequest::Manifest {name:"host".into(),version:"1.0.0".into()},
+        json!({"name":"host","version":"1.0.0","dist":{"integrity":host_integrity,"tarball":"https://example.org/host.tgz"}}),
+        "https://example.org/",false,
+    ).unwrap();
+    let merged = merge(
+        &base,
+        &ours,
+        &theirs,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &after, &before],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: Some(&registry),
+        }),
+    )
+    .unwrap();
+    // A clean pnpm 12.29.0 install picks the production selector and stores the edge as optional.
+    assert_eq!(
+        merged.project().unwrap()["snapshots"]["host@1.0.0"],
+        json!({"optionalDependencies":{"leaf":"1.0.0"}})
+    );
+}

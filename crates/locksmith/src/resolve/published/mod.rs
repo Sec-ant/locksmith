@@ -693,12 +693,24 @@ pub(crate) struct TagHistory<'a> {
 /// A different historical pin is never promoted into evidence by a lookup.
 pub(crate) struct PriorInstances<'a> {
     document: &'a Value,
+    tag_checks: std::cell::RefCell<HashMap<TagAgreement, bool>>,
     by_release: std::cell::OnceCell<HashMap<&'a str, Vec<(&'a str, &'a Value)>>>,
 }
+#[derive(Eq, Hash, PartialEq)]
+struct TagAgreement {
+    release: String,
+    patch: Option<String>,
+    dependency: String,
+    group: String,
+    selector: String,
+    pin: String,
+}
+
 impl<'a> PriorInstances<'a> {
     pub(crate) fn new(document: &'a Value) -> Self {
         Self {
             document,
+            tag_checks: Default::default(),
             by_release: Default::default(),
         }
     }
@@ -800,20 +812,50 @@ impl PublicationProjectionCache {
         mut previous_bindings: impl FnMut(&str) -> Option<BTreeMap<String, String>>,
     ) -> bool {
         let [key, name, group, spec] = path;
-        let mut sources = prior.sources(key).peekable();
-        sources.peek().is_some()
-            && sources.all(|(old, record)| {
-                self.retains_tag(
-                    context,
-                    after,
-                    (&prior.document["packages"][pin::package_key(key)], package),
-                    TagHistory {
-                        path: [old, name, group, spec],
-                        edges: [graph::dependency(record, name), edge],
-                    },
-                    || previous_bindings(old),
-                )
-            })
+        let release = pin::package_key(key);
+        let mut verify = || {
+            let mut sources = prior.sources(key).peekable();
+            sources.peek().is_some()
+                && sources.all(|(old, record)| {
+                    self.retains_tag(
+                        context,
+                        after,
+                        (&prior.document["packages"][release], package),
+                        TagHistory {
+                            path: [old, name, group, spec],
+                            edges: [graph::dependency(record, name), edge],
+                        },
+                        || previous_bindings(old),
+                    )
+                })
+        };
+        if prior.document["snapshots"].get(key).is_some() {
+            return verify();
+        }
+        let Some((recorded_group, pin)) = edge else {
+            return false;
+        };
+        if recorded_group != group
+            || prior.document["packages"][release]["resolution"] != package["resolution"]
+        {
+            return false;
+        }
+        // The caller keeps the baseline, registry and both rule configurations
+        // fixed for this pass. After a suffix miss only the release, patch and
+        // requested edge can change which historical sources agree.
+        let agreement = TagAgreement {
+            release: release.into(),
+            patch: patch::hash_in_key(key).map(str::to_owned),
+            dependency: name.into(),
+            group: group.into(),
+            selector: spec.into(),
+            pin: pin.into(),
+        };
+        *prior
+            .tag_checks
+            .borrow_mut()
+            .entry(agreement)
+            .or_insert_with(verify)
     }
 
     pub(crate) fn dependency(
@@ -1643,6 +1685,96 @@ mod declaration_contracts {
                 edges: [edge, edge]
             },
             || None
+        ));
+    }
+
+    #[test]
+    fn historical_tag_agreement_preserves_exact_instance_and_artifact_evidence() {
+        let config = WorkspaceConfig::default();
+        let package = json!({"resolution":{"integrity":"sha512-host"}});
+        let doc = json!({
+            "packages":{"host@1.0.0":package},
+            "snapshots":{
+                "host@1.0.0(peer@1.0.0)":{"dependencies":{"leaf":"1.0.0"}},
+                "host@1.0.0(peer@2.0.0)":{"dependencies":{"leaf":"1.0.0"}}
+            }
+        });
+        let rules = manifest::Overrides::new(&doc, &config);
+        let mut registry = RegistryMetadata::default();
+        registry.releases.insert(
+            "host@1.0.0".into(),
+            crate::model::registry::Publication {
+                manifest: json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"latest"}}),
+                resolution: package["resolution"].clone(),
+            },
+        );
+        let mut cache = PublicationProjectionCache::default();
+        let prior = PriorInstances::new(&doc);
+        let check = |cache: &mut PublicationProjectionCache,
+                     prior: &PriorInstances<'_>,
+                     key: &str,
+                     pin: Option<&str>,
+                     package: &Value| {
+            cache.retains_tag_from_baseline(
+                (Some(&registry), &config, &rules),
+                &config,
+                prior,
+                package,
+                (
+                    [key, "leaf", "dependencies", "latest"],
+                    pin.map(|pin| ("dependencies", pin)),
+                ),
+                |_| None,
+            )
+        };
+        for key in ["host@1.0.0(peer@3.0.0)", "host@1.0.0(peer@4.0.0)"] {
+            assert!(check(&mut cache, &prior, key, Some("1.0.0"), &package));
+        }
+        assert!(!check(
+            &mut cache,
+            &prior,
+            "host@1.0.0(peer@4.0.0)",
+            None,
+            &package
+        ));
+        assert!(!check(
+            &mut cache,
+            &prior,
+            "host@1.0.0(peer@4.0.0)",
+            Some("2.0.0"),
+            &package
+        ));
+        assert!(!check(
+            &mut cache,
+            &prior,
+            "host@1.0.0(peer@4.0.0)",
+            Some("1.0.0"),
+            &json!({"resolution":{"integrity":"sha512-other"}})
+        ));
+        assert!(!check(
+            &mut cache,
+            &prior,
+            "host@1.0.0(patch_hash=other)(peer@4.0.0)",
+            Some("1.0.0"),
+            &package
+        ));
+
+        let mut mixed = doc.clone();
+        mixed["snapshots"]["host@1.0.0(peer@2.0.0)"]["dependencies"]["leaf"] = "2.0.0".into();
+        let mixed = PriorInstances::new(&mixed);
+        assert!(!check(
+            &mut cache,
+            &mixed,
+            "host@1.0.0(peer@3.0.0)",
+            Some("1.0.0"),
+            &package
+        ));
+        assert!(check(
+            &mut cache,
+            &mixed,
+            "host@1.0.0(peer@1.0.0)",
+            Some("1.0.0"),
+            &package
         ));
     }
 

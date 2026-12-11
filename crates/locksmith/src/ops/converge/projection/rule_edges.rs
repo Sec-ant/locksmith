@@ -447,7 +447,8 @@ impl Projector<'_> {
                             )?)
                     {
                         recovered = pin;
-                        installed_edge = Some(("dependencies", recovered.as_str()));
+                        let group = published_role.group().unwrap_or("dependencies");
+                        installed_edge = Some((group, recovered.as_str()));
                     } else {
                         let reason = match installed_edge {
                             Some((_, pin)) => format!(

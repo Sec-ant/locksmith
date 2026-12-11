@@ -367,6 +367,10 @@ pub(crate) fn direct_snapshot_artifact_matches(
         return Some(file_artifact_matches(document, name, specifier, reference));
     }
     if is_tarball_url(specifier) {
+        let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
+        if document["snapshots"].get(&key).is_none() {
+            return Some(false);
+        }
         return Some(
             tarball_snapshot_key(name, specifier, reference)
                 .and_then(|key| document["packages"].get(pin::package_key(&key)))
@@ -558,6 +562,23 @@ mod tests {
                 false,
             ),
             ("link:./vendor/leaf", "link:vendor/leaf", true),
+            ("link:/../vendor/leaf", "link:/vendor/leaf", true),
+            ("link:/vendor/..", "link:/", true),
+            ("link:C:/vendor/./leaf", "link:C:/vendor/leaf", true),
+            ("link:C:/vendor/leaf", "link:D:/vendor/leaf", false),
+            ("link:C:vendor/leaf", "link:C:/vendor/leaf", false),
+            (
+                "link://server/share/../leaf",
+                "link://server/share/leaf",
+                true,
+            ),
+            ("link://server/share", "link://server/share/.", true),
+            (
+                "link://server/share/leaf",
+                "link://server/other/leaf",
+                false,
+            ),
+            ("link://server/share/leaf", "link:/server/share/leaf", false),
             ("^1", "1.0.0", true),
         ] {
             assert_eq!(
@@ -565,6 +586,30 @@ mod tests {
                 expected,
                 "{spec} {pin}"
             );
+        }
+    }
+
+    #[test]
+    fn http_artifact_evidence_requires_the_selected_peer_instance() {
+        let url = "https://example.org/leaf.tgz";
+        let release = format!("leaf@{url}");
+        let selected = format!("{release}(peer@1.0.0)");
+        let mut doc = json!({"packages":{&release:{"resolution":{"tarball":url},"version":"1.0.0"}},
+            "snapshots":{&release:{},format!("{release}(peer@2.0.0)"): {}}});
+        for (name, pin) in [
+            ("leaf", format!("{url}(peer@1.0.0)")),
+            ("alias", selected.clone()),
+        ] {
+            assert_eq!(
+                direct_snapshot_artifact_matches(&doc, name, url, &pin),
+                Some(false)
+            );
+            doc["snapshots"][&selected] = json!({});
+            assert_eq!(
+                direct_snapshot_artifact_matches(&doc, name, url, &pin),
+                Some(true)
+            );
+            doc["snapshots"].as_object_mut().unwrap().remove(&selected);
         }
     }
 

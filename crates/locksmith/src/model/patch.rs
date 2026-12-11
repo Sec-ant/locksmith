@@ -108,12 +108,12 @@ fn manifest_neutral_diff(text: &str) -> bool {
             headers = [false; 2];
             current = [Some(paths[0]), Some(paths[1])];
         } else if let Some(path) = line.strip_prefix("--- ") {
-            if files == 0 || (path != "/dev/null" && Some(path) != current[0]) {
+            if files == 0 || headers[0] || (path != "/dev/null" && Some(path) != current[0]) {
                 return false;
             }
             headers[0] = true;
         } else if let Some(path) = line.strip_prefix("+++ ") {
-            if files == 0 || (path != "/dev/null" && Some(path) != current[1]) {
+            if files == 0 || headers[1] || (path != "/dev/null" && Some(path) != current[1]) {
                 return false;
             }
             headers[1] = true;
@@ -130,7 +130,8 @@ fn manifest_neutral_diff(text: &str) -> bool {
                 return false;
             };
             hunk = [left, right];
-        } else if line.starts_with("rename ")
+        } else if line.starts_with(['+', '-', ' '])
+            || line.starts_with("rename ")
             || line.starts_with("copy ")
             || line.starts_with("GIT binary patch")
             || line.starts_with("Binary files ")
@@ -162,6 +163,37 @@ mod manifest_evidence_tests {
             single.replace("@@ -1 +1 @@", "@@ unknown @@"),
         ] {
             assert!(!manifest_neutral_diff(&incomplete));
+        }
+    }
+
+    #[test]
+    fn a_recorded_patch_with_extra_hunk_lines_cannot_supply_publication_evidence() {
+        let marker = "diff --git a/marker b/marker\nnew file mode 100644\n--- /dev/null\n+++ b/marker\n@@ -0,0 +1 @@\n+marker\n";
+        let cfg = crate::WorkspaceConfig::from_pnpm_version(
+            &json!({"patchedDependencies":{"host@1.0.0":"host.patch"}}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        for (tail, neutral) in [
+            ("\\ No newline at end of file\n", true),
+            ("@@ -0,0 +2 @@\n+more\n", true),
+            ("+extra\n", false),
+            ("-extra\n", false),
+            (" context\n", false),
+            ("+++ b/marker\n", false),
+            ("--- /dev/null\n", false),
+        ] {
+            let text = format!("{marker}{tail}");
+            let hash = checksum::patch_hash(&text, cfg.patch_encoding);
+            let contents = BTreeMap::from([("host.patch".to_owned(), text)]);
+            let doc = json!({"patchedDependencies":{"host@1.0.0":hash}});
+            let proof = ManifestNeutralPatches::from_recorded(&cfg, Some(&contents), &doc);
+            let instance = format!("host@1.0.0(patch_hash={hash})");
+            assert_eq!(
+                proof.publication_key(&instance).is_some(),
+                neutral,
+                "{tail}"
+            );
         }
     }
 

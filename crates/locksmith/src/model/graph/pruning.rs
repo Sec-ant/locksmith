@@ -606,7 +606,7 @@ impl<'a> RestorationClosure<'a> {
         intrinsic: BTreeSet<&'a str>,
     ) -> BTreeSet<String> {
         let conflicts = self.reference_conflicts(candidate, baseline, live);
-        self.select_with_conflicts(candidate, roots, live, intrinsic, &conflicts)
+        self.select_with_conflicts(candidate, roots, live, intrinsic, conflicts)
     }
 
     fn select_with_conflicts(
@@ -615,7 +615,7 @@ impl<'a> RestorationClosure<'a> {
         roots: &BTreeSet<String>,
         live: &HashSet<&'a str>,
         intrinsic: BTreeSet<&'a str>,
-        conflicts: &HashMap<&'a str, Vec<&'a str>>,
+        mut conflicts: HashMap<&'a str, Vec<&'a str>>,
     ) -> BTreeSet<String> {
         if intrinsic.is_empty() && conflicts.is_empty() {
             return roots.clone();
@@ -628,6 +628,9 @@ impl<'a> RestorationClosure<'a> {
                 .filter(|root| !blocked.contains(root.as_str()))
                 .cloned()
                 .collect();
+        }
+        for neighbors in conflicts.values_mut() {
+            neighbors.sort_unstable();
         }
         // Build the forward relation only for a disputed restoration. The
         // ordinary no-conflict path retains just the existing reverse walk.
@@ -670,14 +673,22 @@ impl<'a> RestorationClosure<'a> {
                 if accepted.contains(node) || !staged.insert(node) {
                     continue;
                 }
-                // Blocked nodes form an ancestor-closed set. Since the
-                // root is not blocked, no descendant can be blocked.
-                if let Some(&other) = conflicts
-                    .get(node)
-                    .into_iter()
-                    .flatten()
-                    .find(|other| accepted.contains(*other) || staged.contains(*other))
-                {
+                // The unblocked root reaches no conflict with a previously
+                // accepted node. Only this trial's staged nodes can conflict.
+                let other = conflicts.get(node).and_then(|neighbors| {
+                    if neighbors.len() <= staged.len() {
+                        neighbors
+                            .iter()
+                            .copied()
+                            .find(|other| staged.contains(other))
+                    } else {
+                        staged
+                            .iter()
+                            .copied()
+                            .find(|other| neighbors.binary_search(other).is_ok())
+                    }
+                });
+                if let Some(other) = other {
                     // Every ancestor reaching both endpoints must be rejected,
                     // but a root reaching just one is still a valid choice.
                     self.block_common_ancestors(&mut blocked, [node, other], &mut ancestors);

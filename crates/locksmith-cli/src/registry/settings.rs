@@ -33,6 +33,7 @@ pub(super) struct RegistrySettings {
     pub(super) rc: BTreeMap<String, String>,
     pub(super) config: Value,
     routes: std::result::Result<Routes, String>,
+    global_registry: Option<String>,
     global_auth_routes: BTreeMap<String, String>,
     env_auth_routes: BTreeMap<String, String>,
     env_registry: Option<String>,
@@ -89,6 +90,21 @@ fn normalize_authority(
         Some(port) if default_port != Some(port) => format!("{host}:{port}"),
         _ => host,
     }
+}
+
+// Compare HTTP origins as the transport does while preserving case-sensitive paths.
+fn registry_endpoint(url: &str) -> Option<Uri> {
+    let mut parts = url.trim_end_matches('/').parse::<Uri>().ok()?.into_parts();
+    let authority = parts.authority.as_ref()?;
+    if !authority.as_str().contains('@')
+        && matches!(
+            (parts.scheme.as_ref()?.as_str(), authority.port_u16()),
+            ("http", Some(80)) | ("https", Some(443))
+        )
+    {
+        parts.authority = Some(authority.host().parse().ok()?);
+    }
+    Uri::from_parts(parts).ok()
 }
 
 fn normalize_registry_root(url: &str) -> Result<String> {
@@ -284,6 +300,7 @@ impl RegistrySettings {
                 }
             }
         }
+        let global_registry = config["registry"].as_str().map(str::to_owned);
         copy_settings(&mut config, workspace);
         // A fixed reference time belongs to the project, not global config.yaml.
         if let Some(time) = workspace.get("referenceTime") {
@@ -337,6 +354,7 @@ impl RegistrySettings {
             routes: Self::routes(&config).map_err(|error| error.to_string()),
             rc,
             config,
+            global_registry,
             global_auth_routes,
             env_auth_routes,
             env_registry,
@@ -354,12 +372,8 @@ impl RegistrySettings {
             .and_then(|routes| routes.get("default"))
             .map(|(url, _)| url.as_str());
         let scalar = workspace.get("registry").and_then(Value::as_str);
-        let inherited = match scalar {
-            None => self.config["registry"].as_str(),
-            Some(_) => None,
-        };
         let conventional = configured
-            .or(inherited)
+            .or(self.global_registry.as_deref())
             .or_else(|| self.rc.get("registry").map(String::as_str))
             .or_else(|| self.global_auth_routes.get("default").map(String::as_str));
         // Preserve an unversioned caller's single explicit endpoint. Two native
@@ -373,7 +387,12 @@ impl RegistrySettings {
             .or(conventional);
         let mut routes = [legacy, early_modern, modern].into_iter().flatten();
         self.ambiguous_default = routes.next().is_some_and(|first| {
-            routes.any(|url| url.trim_end_matches('/') != first.trim_end_matches('/'))
+            routes.any(|url| {
+                first.trim_end_matches('/') != url.trim_end_matches('/')
+                    && registry_endpoint(first)
+                        .zip(registry_endpoint(url))
+                        .is_none_or(|(first, other)| first != other)
+            })
         });
     }
 
@@ -439,7 +458,7 @@ impl RegistrySettings {
                     .map(|v| (v.as_str(), false))
             });
         if scoped_route.is_none() && self.ambiguous_default {
-            return Err(format!("pnpm version is required to choose the default registry for {name} from competing settings; set packageManager or supply an effective registry with --context").into());
+            return Err(format!("pnpm version is required to choose the default registry for {name} from competing settings; set packageManager or make the configured default registry URLs agree").into());
         }
         let (base, qualified) = scoped_route
             .or_else(|| self.env_registry.as_deref().map(|v| (v, false)))

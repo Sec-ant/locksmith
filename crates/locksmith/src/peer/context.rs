@@ -110,6 +110,40 @@ impl<'a> Merger<'a> {
         self.binding_context_with(side, key, || Cow::Borrowed(previous_providers))
     }
 
+    /// A local file alias and a registry peer can have the same package name.
+    /// Return bindings for this declaration, preserving canonical-name lookup
+    /// unless the consuming importers independently separate their roles.
+    pub(crate) fn publication_bindings(
+        &mut self,
+        side: usize,
+        key: &str,
+        name: &str,
+    ) -> Option<BTreeMap<String, String>> {
+        let mut bindings = self.binding_context(side, key, &BTreeMap::new())?;
+        let doc = self.documents[side]?;
+        let snapshot = &doc["snapshots"][key];
+        if !bindings.contains_key(name)
+            && doc["settings"]["autoInstallPeers"] == false
+            && doc["packages"][pin::package_key(key)]["peerDependencies"]
+                .get(name)
+                .is_some()
+            && let Some(("dependencies", edge)) = graph::dependency(snapshot, name)
+            && let Some((target, _)) = pin::file_pin(name, edge)
+            && target != name
+            && let Some(bound) = bindings.get(target)
+            && graph::dependency(snapshot, target).is_some_and(|(_, edge)| edge == bound)
+            && !self.origins.contains_key(key)
+            && self.binding_graphs[side]
+                .verified_direct_omissions
+                .contains(key)
+            && self.binding_graphs[side]
+                .direct_importers_separate_file_alias(doc, key, name, target, bound)
+        {
+            bindings.remove(target);
+        }
+        Some(bindings)
+    }
+
     pub(crate) fn binding_context_with<'p>(
         &mut self,
         side: usize,

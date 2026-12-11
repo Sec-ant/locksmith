@@ -197,6 +197,6 @@ Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API do
 - Supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. Experimental lockfile formats are rejected by their format version.
 - locksmith never installs packages. Run `pnpm install` for that.
 - The library performs no I/O. The CLI reads project files, Git, and the registry.
-- Registry access is opt-in with `--allow-network`. For project-backed lookups, the CLI follows the selected pnpm release's registry settings. If the release is unknown and competing default registries would route a needed lookup differently, declare `packageManager`. Scripts using `merge` or `repair` can supply effective settings with `--context`.
+- Registry access is opt-in with `--allow-network`. For project-backed lookups, the CLI follows the selected pnpm release's registry settings. If the release is unknown and competing default registries would route a needed lookup differently, declare `packageManager` or make the configured default URLs agree. With `merge --context` or `repair --context`, the applicable registry environment variable takes precedence over the supplied default registry. A configured scope route takes precedence over that default.
 - Git-backed commands (`converge`, revision-based `repair`, and the Git driver) require Git 2.38 or later.
 - Writing commands finish assembling and checking their result before writing YAML. Use `validate` to check every record in a lockfile, including records outside repair scope.

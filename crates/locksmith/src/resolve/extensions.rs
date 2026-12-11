@@ -94,6 +94,7 @@ enum Constraint<'a> {
         spec: Option<std::borrow::Cow<'a, str>>,
         shadowed_optional: bool,
         shadowed_range: bool,
+        tag_requires_evidence: bool,
         installed: Option<&'a Value>,
     },
     InstalledWitness(&'a Value),
@@ -151,8 +152,25 @@ impl Constraint<'_> {
                 spec,
                 shadowed_optional,
                 shadowed_range,
+                tag_requires_evidence,
                 installed,
             } => {
+                if *tag_requires_evidence
+                    && let (Some((_, pin)), Some(spec)) = (edge, spec.as_deref())
+                    && let Some(selected) = super::published::selected_tag(
+                        registry,
+                        cfg,
+                        &["snapshots", key, name],
+                        name,
+                        spec,
+                    )?
+                    && !snapshot_selector_matches(doc, cfg, name, &selected, pin)
+                {
+                    return Err(crate::model::error::missing(
+                        &["snapshots", key, name],
+                        "recorded dependency differs from the selected release",
+                    ));
+                }
                 // A range-qualified rule may match the extension but not
                 // the original dependency that shadows it. Under the
                 // checked recorded policy a present edge is a retention
@@ -331,14 +349,26 @@ fn plan_inner(
                 // Native optional removal clears a duplicate production entry too.
                 // Without a target range the original selector cannot change the
                 // removal. Only a checked omission may be retained under this role.
+                let duplicate_keeps_production_selector = extension_group == "dependencies"
+                    && relevant.iter().all(|rule| {
+                        rule.excludes_group("dependencies")
+                            && !rule.excludes_group("optionalDependencies")
+                            && rule.value.as_str().is_some_and(|value| value != "-")
+                    });
                 let retention_group = if cfg.runner_semantics().native_resolver()
                     && fields[1].get(name).is_some_and(|value| value.is_string())
                     && !fields[3].contains_key(name)
-                    && relevant.iter().all(|rule| rule.removes_any_optional())
+                    && (duplicate_keeps_production_selector
+                        || relevant.iter().all(|rule| rule.removes_any_optional()))
                 {
                     "optionalDependencies"
                 } else {
                     extension_group
+                };
+                let selector_group = if duplicate_keeps_production_selector {
+                    extension_group
+                } else {
+                    retention_group
                 };
                 if let Some(donor) = installed
                     && registry.is_some_and(|r| r.manifest_unavailable(release))
@@ -367,16 +397,18 @@ fn plan_inner(
                         },
                         group: retention_group,
                         optional: extension.optional,
+                        tag_requires_evidence: baseline_rules.as_ref().is_some_and(|previous| {
+                            !overrides.same_applicable_rules(previous, name, parent, version)
+                        }),
                         spec: overrides.apply(
                             &identity,
                             ".",
                             name,
                             declaration,
-                            Some(retention_group),
+                            Some(selector_group),
                         )?,
-                        shadowed_range: relevant
-                            .iter()
-                            .all(|rule| rule.depends_on_authored_range()),
+                        shadowed_range: !duplicate_keeps_production_selector
+                            && relevant.iter().all(|rule| rule.depends_on_authored_range()),
                         shadowed_optional: retention_group == "dependencies"
                             && relevant
                                 .iter()
@@ -461,7 +493,7 @@ fn plan_inner(
                     name,
                     spec,
                     edge.map(|(_, pin)| pin),
-                    || peers.binding_context(0, key, &std::collections::BTreeMap::new()),
+                    || peers.publication_bindings(0, key, name),
                 )?
             {
                 continue;
@@ -616,6 +648,7 @@ fn verify_sibling_bindings(
     body: &Value,
     changes: &[(&str, &str, String)],
 ) -> Result<(), LockfileError> {
+    let edited_names: BTreeSet<_> = changes.iter().map(|(_, name, _)| *name).collect();
     for (_, name, pin) in changes {
         if graph::transitive(body).any(|peer| peer == *name)
             || peer::explicit_bindings(key).is_some_and(|m| m.contains_key(name))
@@ -627,14 +660,11 @@ fn verify_sibling_bindings(
         }
         // Check the final set of siblings, including other edges repaired in
         // this same record, before reusing the parent's existing identity.
-        for group in ["dependencies", "optionalDependencies"] {
-            for (sibling, value) in graph::section(body, group).into_iter().flatten() {
-                if sibling == name || changes.iter().any(|(_, edited, _)| edited == sibling) {
-                    continue;
-                }
-                if let Some(reference) = value.as_str() {
-                    verify_provider(documents, key, sibling, reference, name, pin)?;
-                }
+        let retained = graph::dep_edges(body)
+            .filter_map(|(_, sibling, value)| value.as_str().map(|reference| (sibling, reference)));
+        for (sibling, reference) in retained {
+            if !edited_names.contains(sibling.as_str()) {
+                verify_provider(documents, key, sibling, reference, name, pin)?;
             }
         }
         for (_, sibling, reference) in changes {
@@ -688,6 +718,162 @@ mod authored_group_contract {
     use super::*;
     use crate::{DocumentKind, RegistryMetadata, RegistryRequest};
     use serde_json::json;
+
+    #[test]
+    fn checked_repair_preserves_optional_omissions_and_non_promoting_peer_rules() {
+        for (overrides, optional, snapshots) in [
+            (json!({"host>leaf":"2.0.0"}), true, json!({})),
+            (json!({"host>leaf:optional":"-"}), true, json!({})),
+            (
+                json!({"host>leaf:optional":"3.0.0"}),
+                true,
+                json!({"optionalDependencies":{"leaf":"1.0.0"}}),
+            ),
+            (
+                json!({"host>leaf:peer":"^1"}),
+                false,
+                json!({"dependencies":{"leaf":"1.0.0"}}),
+            ),
+        ] {
+            let mut fields = json!({"dependencies":{"leaf":"^1"}});
+            if optional {
+                fields["optionalDependencies"] = json!({"leaf":"^2"});
+            }
+            let settings = json!({
+                "overrides":overrides,
+                "ignoredOptionalDependencies":["leaf"],
+                "packageExtensions":{"host":fields}
+            });
+            let config =
+                WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+            let doc = json!({
+                "overrides":overrides,
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "packages":{"host@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}}},
+                "snapshots":{"host@1.0.0":snapshots,"leaf@1.0.0":{}}
+            });
+            let graph = graph::RawGraph::new(&doc, DocumentKind::Project)
+                .check_scope(&BTreeSet::from([".".into()]))
+                .unwrap();
+            let mut repaired = doc.clone();
+            plan_scoped(&graph, &config, None)
+                .unwrap()
+                .apply(&mut repaired);
+            assert_eq!(repaired, doc, "{settings}");
+        }
+    }
+
+    #[test]
+    fn convergence_requires_evidence_before_retaining_a_pin_under_a_changed_tag() {
+        let build = |tag: &str| {
+            let overrides = json!({"host>leaf:prod":tag});
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":overrides,"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}}),
+                &"12.29.0".parse().unwrap(),
+            ).unwrap();
+            let document = json!({
+                "overrides":overrides,
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "packages":{"host@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}}},
+                "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}
+            });
+            (config, document)
+        };
+        let (before, base) = build("stable");
+        for tag in ["stable", "latest"] {
+            let (after, donor) = build(tag);
+            let result = plan_converge(
+                graph::RawGraph::new(&donor, DocumentKind::Project),
+                &after,
+                Some(&donor),
+                (&base, &before),
+                None,
+            );
+            if tag == "stable" {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LockfileError::ResolutionRequired {
+                        request: Some(_),
+                        ..
+                    })
+                ));
+            }
+        }
+        let (after, donor) = build("latest");
+        for (version, accepted) in [("1.0.0", true), ("2.0.0", false)] {
+            let mut registry = RegistryMetadata::default();
+            registry
+                .insert(
+                    &RegistryRequest::Version {
+                        name: "leaf".into(),
+                        selector: "latest".into(),
+                    },
+                    json!({"name":"leaf","version":version,"dist":{
+                        "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=",
+                        "tarball":"https://example.org/leaf.tgz"
+                    }}),
+                    "https://example.org/",
+                    false,
+                )
+                .unwrap();
+            let result = plan_converge(
+                graph::RawGraph::new(&donor, DocumentKind::Project),
+                &after,
+                Some(&donor),
+                (&base, &before),
+                Some(&registry),
+            );
+            assert_eq!(result.is_ok(), accepted, "{version}");
+        }
+    }
+
+    #[test]
+    fn checked_repair_refuses_edits_to_the_parents_current_peer_identity() {
+        let overrides = json!({"host>leaf":"2.0.0","host>other":"2.0.0"});
+        let config = WorkspaceConfig::from_pnpm(&json!({
+            "overrides":overrides,
+            "packageExtensions":{"host":{"dependencies":{"leaf":"^1","other":"^1"}}}
+        }))
+        .unwrap();
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let doc = json!({
+            "overrides":overrides,
+            "importers":{".":{"dependencies":{
+                "host":{"specifier":"1.0.0","version":"1.0.0"},
+                "leaf":{"specifier":"2.0.0","version":"2.0.0"},
+                "other":{"specifier":"2.0.0","version":"2.0.0"}
+            }}},
+            "packages":{"host@1.0.0":{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}},
+                "other@1.0.0":{"resolution":{"integrity":integrity}},"other@2.0.0":{"resolution":{"integrity":integrity}},"shared@1.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0","other":"1.0.0","shared":"1.0.0"}},
+                "leaf@1.0.0":{},"leaf@2.0.0":{},"other@1.0.0":{},"other@2.0.0":{},"shared@1.0.0":{}}
+        });
+        for transitive in [false, true] {
+            let mut input = doc.clone();
+            if transitive {
+                input["snapshots"]["host@1.0.0"]["transitivePeerDependencies"] = json!(["leaf"]);
+            }
+            let graph = graph::RawGraph::new(&input, DocumentKind::Project)
+                .check_scope(&BTreeSet::from([".".into()]))
+                .unwrap();
+            let result = plan_scoped(&graph, &config, None);
+            if transitive {
+                assert!(
+                    matches!(result, Err(LockfileError::ResolutionRequired { message, .. })
+                    if message.contains("also changes the parent"))
+                );
+            } else {
+                let mut output = input.clone();
+                result.unwrap().apply(&mut output);
+                assert_eq!(
+                    output["snapshots"]["host@1.0.0"]["dependencies"],
+                    json!({"leaf":"2.0.0","other":"2.0.0","shared":"1.0.0"})
+                );
+            }
+        }
+    }
 
     #[test]
     fn extension_constraints_require_publication_or_an_unchanged_installed_witness() {

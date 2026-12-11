@@ -416,8 +416,7 @@ fn resolve_sources(
         configuration: context.configuration,
         override_tie_break: context.configuration.override_tie_break,
     };
-    // All attempts use the same input indexes and final configuration. A retry
-    // changes only the preferences and the graph assembled from them.
+    // All attempts use the same input indexes and final configuration.
     let peer_index = peer::PeerIndex::new(
         sources
             .documents()

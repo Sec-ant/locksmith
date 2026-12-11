@@ -427,9 +427,17 @@ impl<'doc> ForwardOwners<'doc> {
         mut visit: impl FnMut(&'target str, &'doc str),
     ) {
         for (id, keys) in &self.0 {
-            for &target in targets {
-                if keys.contains(target) {
-                    visit(target, id);
+            if keys.len() < targets.len() {
+                for key in keys {
+                    if let Some(&target) = targets.get(key.as_str()) {
+                        visit(target, id);
+                    }
+                }
+            } else {
+                for &target in targets {
+                    if keys.contains(target) {
+                        visit(target, id);
+                    }
                 }
             }
         }
@@ -503,6 +511,18 @@ mod tests {
         assert!(
             matches!(&index.index, Some(SourceIndex::Forward(ForwardOwners(roots))) if roots.len()==1 && roots[0].1.len()==1)
         );
+        let mut owners_for = |targets| {
+            let mut owners = BTreeSet::new();
+            index.visit(&targets, |key, owner| {
+                owners.insert((key, owner));
+            });
+            owners
+        };
+        assert_eq!(
+            owners_for(BTreeSet::from(["a@1.0.0", "unused@1.0.0"])),
+            BTreeSet::from([("a@1.0.0", ".")]),
+        );
+        assert!(owners_for(BTreeSet::from(["missing@1.0.0", "unused@1.0.0"])).is_empty());
         for n in 0..10 {
             doc["importers"][format!("app{n}")] = doc["importers"]["."].clone();
         }

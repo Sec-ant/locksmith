@@ -313,10 +313,91 @@ pub(super) fn matching_encoding(
 #[derive(Default)]
 pub(super) struct BindingGraph<'a> {
     snapshots: Option<SnapshotGraph<'a>>,
+    direct_importers: DirectImporters<'a>,
+    pub(super) verified_direct_omissions: HashSet<&'a str>,
     parallelism: std::cell::OnceCell<usize>,
     inherited: HashMap<&'a str, BTreeMap<&'a str, BTreeSet<String>>>,
 }
 
+#[derive(Default)]
+struct DirectImporters<'a> {
+    owners: std::cell::OnceCell<HashMap<usize, Vec<&'a str>>>,
+    scopes: HashMap<&'a str, AliasProviders>,
+}
+
+struct AliasProviders {
+    local: BTreeMap<String, String>,
+    names: HashSet<String>,
+    files: HashSet<String>,
+}
+
+impl<'a> BindingGraph<'a> {
+    pub(super) fn direct_importers_separate_file_alias(
+        &mut self,
+        doc: &'a Value,
+        key: &str,
+        alias: &str,
+        target: &str,
+        bound: &str,
+    ) -> bool {
+        let graph = self
+            .snapshots
+            .get_or_insert_with(|| SnapshotGraph::new(doc));
+        let importers = &doc["importers"];
+        let owners = self.direct_importers.owners.get_or_init(|| {
+            let mut owners = HashMap::<usize, Vec<&str>>::new();
+            let mut named = String::new();
+            for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
+                let edges = crate::model::schema::DEPENDENCY_GROUPS
+                    .into_iter()
+                    .flat_map(|group| graph::section(record, group).into_iter().flatten())
+                    .filter_map(|(name, record)| {
+                        pin::ImporterReference::from_record(record).map(|pin| (name, pin.as_str()))
+                    });
+                for (name, edge) in edges {
+                    pin::write_snapshot_key(&mut named, name, edge);
+                    if let Some((_, node)) =
+                        pin::find_snapshot(&named, edge, |k| graph.index.get(k))
+                    {
+                        let ids = owners.entry(*node).or_default();
+                        if ids.last().copied() != Some(id.as_str()) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+            // A nested consumer can shadow any importer provider.
+            for (node, _) in &graph.edges {
+                owners.remove(node);
+            }
+            owners
+        });
+        let Some(ids) = graph.index.get(key).and_then(|node| owners.get(node)) else {
+            return false;
+        };
+        ids.iter().all(|&id| {
+            let scope = self.direct_importers.scopes.entry(id).or_insert_with(|| {
+                let local = super::importer_providers(importers, id, false);
+                let all = super::importer_providers(importers, id, true);
+                let names = canonical_providers(&all).keys().cloned().collect();
+                let files = all
+                    .iter()
+                    .filter_map(|(name, edge)| {
+                        pin::file_pin(name, edge).map(|(name, _)| name.to_owned())
+                    })
+                    .collect();
+                AliasProviders {
+                    local,
+                    names,
+                    files,
+                }
+            });
+            scope.local.get(target).map(String::as_str) == Some(bound)
+                && !scope.names.contains(alias)
+                && !scope.files.contains(target)
+        })
+    }
+}
 struct SnapshotGraph<'a> {
     index: HashMap<&'a str, usize>,
     nodes: Vec<SnapshotNode<'a>>,
@@ -414,7 +495,7 @@ pub(super) fn analyze_bindings<'a>(
         let style = HashStyle::recognize(hash)?;
         (Some(style), hash.to_owned())
     };
-    let snapshot = doc.get("snapshots")?.get(key)?;
+    let (instance, snapshot) = graph::section(doc, "snapshots")?.get_key_value(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
     let names = super::peer_names(package, snapshot);
     let binding = |record: &Value, name: &str| {
@@ -648,6 +729,7 @@ pub(super) fn analyze_bindings<'a>(
     }) {
         return None;
     }
+    graph.verified_direct_omissions.insert(instance);
     Some(recovered)
 }
 

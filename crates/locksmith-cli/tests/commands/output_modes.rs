@@ -371,6 +371,29 @@ fn local_driver_registration_uses_the_members_workspace_installation() {
 }
 
 #[test]
+fn driver_setup_previews_the_installed_executable_outside_git() {
+    let dir = tempfile::tempdir().unwrap();
+    write_input(dir.path(), "node_modules/.bin/locksmith", "#!/bin/sh\n");
+    let result = Command::new(CLI)
+        .current_dir(dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .args(["driver", "setup"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", report(&result));
+    let installed = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("node_modules/.bin/locksmith");
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains(installed.to_str().unwrap())
+    );
+}
+
+#[test]
 fn driver_setup_quotes_paths_patterns_and_resolves_subdirectory_bins() {
     let repo = Repo::new();
 

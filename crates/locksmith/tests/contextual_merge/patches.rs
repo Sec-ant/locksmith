@@ -532,6 +532,70 @@ fn a_patched_peer_declaration_retains_its_own_consumer_binding() {
 }
 
 #[test]
+fn sibling_declarations_require_agreeing_independent_sources() {
+    use locksmith::{LockfileError, RegistryRequest, RepairInput};
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(HOST_PATCH));
+    let before = patched_host_config("widget");
+    let after = patched_host_config("widget@1");
+    let final_donor = patched_host_document("widget@1", &["1.0.0"], &hash);
+    let ours = Lockfile::parse(&final_donor.to_string()).unwrap();
+    let old = patched_host_document("widget", &["1.0.0", "2.0.0"], &hash);
+    let theirs = Lockfile::parse(&old.to_string()).unwrap();
+    let mut conflicting = final_donor;
+    conflicting["packages"]["host@1.69.0"]["peerDependencies"]["widget"] = json!("2.0.0");
+    let base = Lockfile::parse(&conflicting.to_string()).unwrap();
+    let mut manifests = BTreeMap::from([(".".into(), json!({"private":true}))]);
+    for color in ["1.0.0", "2.0.0"] {
+        manifests.insert(
+            format!("apps/{color}"),
+            json!({"dependencies":{"host":"1.69.0","flavor":color}}),
+        );
+    }
+    let patches = BTreeMap::from([("host.patch".into(), HOST_PATCH.into())]);
+    let original_request = |error: LockfileError| {
+        matches!(error,
+            LockfileError::ResolutionRequired{request:Some(request), ..} if matches!(request.as_ref(),
+                RegistryRequest::Manifest{name,version} if name=="host" && version=="1.69.0"
+            )
+        )
+    };
+    let result = merge(
+        &base,
+        &ours,
+        &theirs,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&after, &after, &before],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        }),
+    );
+    assert!(original_request(result.unwrap_err()));
+
+    // The target parent contains one sibling, but neither independent source
+    // confirms the final declaration needed to disambiguate the damaged lock.
+    let previous = patched_host_document("widget", &["1.0.0"], &hash);
+    let previous = Lockfile::parse(&previous.to_string()).unwrap();
+    let damaged = "lockfileVersion: '9.0'\nsnapshots:\n  flavor@2.0.0: {}\n  flavor@2.0.0: {optional: true}\n";
+    let result = RepairInput::parse_with_merge_witness(
+        damaged,
+        [&previous, &ours, &theirs],
+        &MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &after, &before],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        },
+    );
+    assert!(original_request(result.unwrap_err()));
+}
+
+#[test]
 fn an_exact_consumer_resolution_precedes_a_sibling_peer_declaration() {
     use sha2::{Digest, Sha256};
 

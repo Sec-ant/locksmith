@@ -355,7 +355,7 @@ proptest::proptest! {
             let trial = expand(root,&accepted);
             if compatible(&trial) { accepted=trial; expected.insert(root.clone()); }
         }
-        let actual = closure.select_with_conflicts(&candidate,&roots,&HashSet::new(),intrinsic.clone(),&incompatible);
+        let actual = closure.select_with_conflicts(&candidate,&roots,&HashSet::new(),intrinsic.clone(),incompatible.clone());
         proptest::prop_assert_eq!(&actual,&expected);
         for root in roots.difference(&actual) { proptest::prop_assert!(!compatible(&expand(root,&accepted))); }
     }

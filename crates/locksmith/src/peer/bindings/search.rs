@@ -135,10 +135,15 @@ pub(super) fn recover(
                     } else {
                         (attempt % count, attempt / count)
                     };
-                    let size = if allow_omissions {
-                        fixed_size.unwrap_or(offset + 1)
-                    } else {
+                    let size = if !allow_omissions {
                         0
+                    } else if !release_first && fixed.is_none() && offset == 0 && names.len() > 2 {
+                        // Every single omission was covered by the optional and
+                        // fixed-name groups. Spend the same number of probes on
+                        // single retained bindings for packages with many fallbacks.
+                        names.len() - 1
+                    } else {
+                        fixed_size.unwrap_or(offset + 1)
                     };
                     let limit = combinations(names.len(), size, budget);
                     plans.push(Probe {

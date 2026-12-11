@@ -37,7 +37,26 @@ pub(crate) fn local_path_identity(path: &str) -> LocalPathIdentity {
     if let Some(below) = path.strip_prefix("~/") {
         LocalPathIdentity::Home(graph::linked_importer(".", below))
     } else if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
-        LocalPathIdentity::Absolute(path)
+        // Keep the POSIX root, drive or UNC share when resolving components.
+        let end = if path.starts_with("//") {
+            path.match_indices('/')
+                .nth(3)
+                .map_or(path.len(), |(i, _)| i)
+        } else if path.starts_with('/') {
+            0
+        } else if path.as_bytes().get(2) == Some(&b'/') {
+            2
+        } else {
+            // A drive-relative path depends on that drive's working directory.
+            return LocalPathIdentity::Absolute(path);
+        };
+        let (root, rest) = path.split_at(end);
+        let normal = graph::linked_importer(".", rest);
+        let below = match normal.trim_start_matches("../") {
+            "." | ".." => "",
+            below => below,
+        };
+        LocalPathIdentity::Absolute(format!("{root}/{below}"))
     } else {
         LocalPathIdentity::Workspace(graph::linked_importer(".", &path))
     }
