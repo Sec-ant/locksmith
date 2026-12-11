@@ -33,6 +33,12 @@ pub fn package_key(mut snapshot: &str) -> &str {
     snapshot
 }
 
+/// Links name a path from the lockfile root. Only a snapshot reference
+/// carries an installed peer or patch suffix.
+pub(crate) fn package_or_link(reference: &str) -> &str {
+    SnapshotLocator::from_raw(reference).map_or(reference, |locator| package_key(locator.as_str()))
+}
+
 pub(crate) fn without_last_peer_suffix(reference: &str) -> Option<&str> {
     trailing_group(reference)
         .filter(|(_, token)| is_suffix_token(token))

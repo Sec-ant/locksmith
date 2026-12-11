@@ -4,7 +4,10 @@ use super::{
     GraphSources, PeerChanges, PeerRequirements, RepairedSnapshot, peer_names,
     unresolvable_optional_release,
 };
-use crate::{LockfileError, Value, model::error::missing, model::graph, model::pin, peer};
+use crate::{
+    LockfileError, Value, model::error::missing, model::graph, model::pin,
+    model::workspace_links::same_link_target, peer,
+};
 use declarations::{extend_dependencies, repair_peer_declarations};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -368,18 +371,30 @@ impl SnapshotRepair<'_, '_> {
                     .expect("peer declaration"),
             ))
         } else if own_peer || needs_group {
-            Some(Cow::Borrowed(pin::package_key(reference)))
+            Some(Cow::Borrowed(pin::package_or_link(reference)))
         } else {
             sources.unqualified_rules.apply(
                 &self.parent,
                 ".",
                 name,
-                pin::package_key(reference),
+                pin::package_or_link(reference),
                 None,
             )?
         };
         if own_peer {
             return Ok(expected);
+        }
+        // A fixed replacement of a local path is independent of both its old
+        // spelling and a donor snapshot's recorded edge.
+        if (reference.starts_with("link:")
+            || expected
+                .as_deref()
+                .is_some_and(|target| target.starts_with("link:")))
+            && crate::model::manifest::OverrideTarget::all_unconditional(&after)
+        {
+            return sources
+                .final_rules
+                .apply(&self.parent, ".", name, reference, Some(group));
         }
         let before = sources.inputs[side]
             .rules
@@ -427,8 +442,29 @@ impl SnapshotRepair<'_, '_> {
                 .get(name)?
                 .as_str()
         });
+        // Changing one local path to another requires evidence for the
+        // specific destination. Competing conditional replacements need
+        // the published declaration to decide which one actually applied.
+        let locked_reference = locked_reference.filter(|locked| {
+            if !locked.starts_with("link:") {
+                return true;
+            }
+            let mut applicable = after
+                .iter()
+                .filter(|rule| !rule.excludes_group(group))
+                .peekable();
+            applicable.peek().is_some()
+                && applicable.all(|rule| {
+                    rule.value
+                        .as_str()
+                        .is_some_and(|target| same_link_target(target, locked))
+                })
+        });
         if let Some(reference) = locked_reference {
-            let version = pin::package_key(reference);
+            let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
+                return Ok(Some(Cow::Borrowed(reference)));
+            };
+            let version = pin::package_key(locator.as_str());
             return Ok(Some(if version.rsplit_once('@').is_some() {
                 Cow::Owned(format!("npm:{version}"))
             } else {
@@ -478,7 +514,7 @@ impl SnapshotRepair<'_, '_> {
                 &self.parent,
                 ".",
                 name,
-                pin::package_key(reference),
+                pin::package_or_link(reference),
                 None,
             );
         };
@@ -534,7 +570,6 @@ impl SnapshotRepair<'_, '_> {
             name,
             reference,
         } = edge;
-        let old_key = peers.snapshot_key(name, reference);
         let own_peer = package
             .get("peerDependencies")
             .and_then(|v| v.get(name))
@@ -555,8 +590,26 @@ impl SnapshotRepair<'_, '_> {
             expected = None;
             changes.omitted_optional.insert(name.to_owned());
         }
+        if !own_peer
+            && let Some(target) = expected
+                .as_deref()
+                .filter(|target| target.starts_with("link:"))
+            && (reference.starts_with("link:")
+                || crate::model::manifest::OverrideTarget::all_unconditional(
+                    &sources
+                        .final_rules
+                        .relevant(name, self.parent_name, self.parent_version),
+                ))
+        {
+            if !same_link_target(reference, target) {
+                result[group][name] = Value::String(target.to_owned());
+                changes.changed.insert(name.into());
+            }
+            return Ok(());
+        }
+        let old_key = peers.snapshot_key(name, reference);
         let mut needs_override = expected.as_ref().is_none_or(|range| {
-            range.as_ref() != pin::package_key(reference)
+            range.as_ref() != pin::package_or_link(reference)
                 && !sources.snapshot_accepts_pin_from(
                     name,
                     range,

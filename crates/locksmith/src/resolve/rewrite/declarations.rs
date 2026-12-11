@@ -338,12 +338,8 @@ fn artifact_specifier(specifier: &str) -> bool {
 }
 
 fn witnessed_specifier(reference: &str) -> String {
-    let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
-        // A link is a path and never carries a snapshot's peer suffix.
-        return reference.to_owned();
-    };
-    let reference = pin::package_key(locator.as_str());
-    if artifact_specifier(reference) {
+    let reference = pin::package_or_link(reference);
+    if reference.starts_with("link:") || artifact_specifier(reference) {
         return reference.to_owned();
     }
     match pin::package_parts(reference) {

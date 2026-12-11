@@ -2443,3 +2443,94 @@ fn final_link_witness_preserves_parentheses_in_the_directory_name() {
         );
     }
 }
+
+#[test]
+fn ordinary_link_replacements_keep_the_exact_directory_and_require_a_selected_target() {
+    use locksmith::WorkspaceConfig;
+    let host = "host@6.0.0";
+    let merge_link = |from: &str, final_rules: Value, donor: Option<&str>| {
+        let original = json!({"host>leaf":from});
+        let settings = |rules| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &"12.29.0".parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let lock = |rules: &Value, pin: &str| {
+            Lockfile::parse(&json!({
+            "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":rules, "importers":{".":{"dependencies":{"host":{"specifier":"6.0.0","version":"6.0.0"}}}},
+            "packages":{host:{"resolution":{"integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="}}, "leaf@3.0.0":{"resolution":{}}},
+            "snapshots":{host:{"optionalDependencies":{"leaf":pin}}, "leaf@3.0.0":{}}
+        }).to_string()).unwrap()
+        };
+        let old = settings(original.clone());
+        let start = lock(&original, from);
+        let witness_rules = if donor.is_some() {
+            &final_rules
+        } else {
+            &original
+        };
+        let witness_config = settings(witness_rules.clone());
+        let ancestor = lock(witness_rules, donor.unwrap_or(from));
+        let mut combined = final_rules;
+        combined["unused>child:prod"] = json!("1.0.0");
+        let config = settings(combined);
+        let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"6.0.0"}}))]);
+        merge(
+            &ancestor,
+            &start,
+            &start,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&witness_config, &old, &old],
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        )
+        .map(|merged| {
+            merged.project().unwrap()["snapshots"][host]["optionalDependencies"]["leaf"].clone()
+        })
+    };
+    let plain = "link:vendor/real";
+    for literal in [
+        "link:vendor/real(1)",
+        "link:vendor/real(peer@1)",
+        "link:vendor/real@next",
+    ] {
+        for (from, to) in [
+            (literal, plain),
+            (plain, literal),
+            (literal, literal),
+            ("3.0.0", literal),
+        ] {
+            for donor in [None, Some(to), Some(from), Some("link:vendor/unrelated")] {
+                assert_eq!(
+                    merge_link(from, json!({"host>leaf":to}), donor).unwrap(),
+                    to
+                );
+            }
+        }
+        let conditional = json!({"host>leaf@3.0.0":literal});
+        assert_eq!(
+            merge_link(plain, conditional.clone(), Some(literal)).unwrap(),
+            literal
+        );
+        for (rules, donor) in [
+            (conditional.clone(), None),
+            (conditional, Some("link:vendor/unrelated")),
+            (
+                json!({"host>leaf@2.0.0":plain,"host>leaf@3.0.0":literal}),
+                Some(literal),
+            ),
+        ] {
+            assert!(matches!(
+                merge_link(plain, rules, donor),
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
+    }
+}
