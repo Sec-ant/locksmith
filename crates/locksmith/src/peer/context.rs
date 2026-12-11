@@ -153,11 +153,18 @@ impl<'a> Merger<'a> {
         name: &str,
         version: &str,
         automatic: bool,
+        inherit_root: bool,
     ) -> bool {
         self.documents[side].is_some_and(|doc| {
             !self.origins.contains_key(key)
-                && self.binding_graphs[side]
-                    .direct_importers_admit_registry_peer(doc, key, name, version, automatic)
+                && self.binding_graphs[side].direct_importers_admit_registry_peer(
+                    doc,
+                    key,
+                    name,
+                    version,
+                    automatic,
+                    inherit_root,
+                )
         })
     }
 

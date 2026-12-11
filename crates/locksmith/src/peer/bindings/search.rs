@@ -403,7 +403,7 @@ fn match_candidates(
                 text.clear();
                 for (_, id) in ids
                     .iter()
-                    .filter(|(index, _)| index.is_none_or(|i| !indices.contains(&i)))
+                    .filter(|(index, _)| index.is_none_or(|i| indices.binary_search(&i).is_err()))
                 {
                     if !text.is_empty() {
                         text.push_str(")(");

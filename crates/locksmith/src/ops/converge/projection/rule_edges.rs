@@ -615,9 +615,14 @@ impl Projector<'_> {
                     self.peers.publication_bindings(side, key, name)
                 })
                 .is_ok_and(|bound| bound)
-                && self
-                    .peers
-                    .importers_admit_registry_peer(side, key, name, reference, automatic))
+                && self.peers.importers_admit_registry_peer(
+                    side,
+                    key,
+                    name,
+                    reference,
+                    automatic,
+                    config.resolution.workspace_root_peers,
+                ))
             .then_some(specifier)
         });
         old.zip(next)

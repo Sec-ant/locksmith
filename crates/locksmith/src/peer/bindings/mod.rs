@@ -322,7 +322,7 @@ pub(super) struct BindingGraph<'a> {
 #[derive(Default)]
 struct DirectImporters<'a> {
     owners: std::cell::OnceCell<HashMap<usize, Vec<&'a str>>>,
-    scopes: HashMap<&'a str, ImporterProviders>,
+    scopes: HashMap<(&'a str, bool), ImporterProviders>,
 }
 
 struct ImporterProviders {
@@ -341,7 +341,7 @@ impl<'a> BindingGraph<'a> {
         target: &str,
         bound: &str,
     ) -> bool {
-        self.direct_importers_match(doc, key, |_, scope| {
+        self.direct_importers_match(doc, key, true, |_, scope| {
             scope.local.get(target).map(String::as_str) == Some(bound)
                 && !scope.names.contains(alias)
                 && !scope.alias_targets.contains(alias)
@@ -356,9 +356,10 @@ impl<'a> BindingGraph<'a> {
         name: &str,
         reference: &str,
         automatic: bool,
+        inherit_root: bool,
     ) -> bool {
         let (target, version) = canonical_binding(name, reference);
-        self.direct_importers_match(doc, key, |record, scope| {
+        self.direct_importers_match(doc, key, inherit_root, |record, scope| {
             if scope.alias_targets.contains(name) || scope.files.contains(name) {
                 return false;
             }
@@ -383,6 +384,7 @@ impl<'a> BindingGraph<'a> {
         &mut self,
         doc: &'a Value,
         key: &str,
+        inherit_root: bool,
         witness: impl Fn(&Value, &ImporterProviders) -> bool,
     ) -> bool {
         let graph = self
@@ -421,30 +423,40 @@ impl<'a> BindingGraph<'a> {
             return false;
         };
         ids.iter().all(|&id| {
-            let scope = self.direct_importers.scopes.entry(id).or_insert_with(|| {
-                let local = super::importer_providers(importers, id, false);
-                let all = super::importer_providers(importers, id, true);
-                let names = all.keys().cloned().collect();
-                let alias_targets = all
-                    .iter()
-                    .filter_map(|(name, edge)| {
-                        let (target, _) = canonical_binding(name, edge);
-                        (target != name).then(|| target.to_owned())
-                    })
-                    .collect();
-                let files = all
-                    .iter()
-                    .filter_map(|(name, edge)| {
-                        pin::file_pin(name, edge).map(|(name, _)| name.to_owned())
-                    })
-                    .collect();
-                ImporterProviders {
-                    local,
-                    names,
-                    alias_targets,
-                    files,
-                }
-            });
+            let scope = self
+                .direct_importers
+                .scopes
+                .entry((id, inherit_root))
+                .or_insert_with(|| {
+                    let local = super::importer_providers(importers, id, false);
+                    let inherited;
+                    let all = if inherit_root && id != "." {
+                        inherited = super::importer_providers(importers, id, true);
+                        &inherited
+                    } else {
+                        &local
+                    };
+                    let names = all.keys().cloned().collect();
+                    let alias_targets = all
+                        .iter()
+                        .filter_map(|(name, edge)| {
+                            let (target, _) = canonical_binding(name, edge);
+                            (target != name).then(|| target.to_owned())
+                        })
+                        .collect();
+                    let files = all
+                        .iter()
+                        .filter_map(|(name, edge)| {
+                            pin::file_pin(name, edge).map(|(name, _)| name.to_owned())
+                        })
+                        .collect();
+                    ImporterProviders {
+                        local,
+                        names,
+                        alias_targets,
+                        files,
+                    }
+                });
             witness(&importers[id], scope)
         })
     }

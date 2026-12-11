@@ -51,6 +51,7 @@ pub(super) fn converge(
             [before, after],
             &policy,
             &overrides,
+            no_orphans,
         );
         if plan.edges.is_empty() {
             break;
@@ -117,6 +118,9 @@ fn orphan_is_compatible(
                             && base["packages"][release]["peerDependencies"]
                                 .get(name)
                                 .is_none()
+                            && base["packages"][release]["peerDependenciesMeta"]
+                                .get(name)
+                                .is_none()
                             && !previous
                                 .relevant(name, parent, version)
                                 .iter()
@@ -158,6 +162,63 @@ mod orphan_tests {
             &BTreeSet::new()
         ));
     }
+    #[test]
+    fn a_removed_peer_cannot_leave_metadata_in_a_baseline_orphan() {
+        let base = json!({
+            "packages": {
+                "host@1.0.0": {"peerDependenciesMeta":{"leaf":{"optional":true}}},
+                "other@1.0.0": {}
+            },
+            "snapshots":{"host@1.0.0":{},"other@1.0.0":{}}
+        });
+        let final_doc = json!({"overrides":{"host>leaf":"-"}});
+        let pnpm = "12.29.0".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&base, &pnpm).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&final_doc, &pnpm).unwrap();
+        let previous = manifest::Overrides::new(&base, &before);
+        let current = manifest::Overrides::new(&final_doc, &after);
+        let policy = config::ResolutionCompatibility::new(&before, &after, &base);
+        let allows = |key| {
+            orphan_is_compatible(
+                &base,
+                key,
+                &policy,
+                [&previous, &current],
+                &BTreeSet::from(["leaf"]),
+            )
+        };
+        assert!(!allows("host@1.0.0"));
+        assert!(allows("other@1.0.0"));
+    }
+    #[test]
+    fn a_baseline_pin_is_portable_only_if_the_conflicting_donor_reference_is_pruned() {
+        let base = json!({
+            "packages":{
+                "ordinary@1.0.0":{"resolution":{"integrity":"sha512-ordinary"}},
+                "nested@child@1.0.0":{"resolution":{"integrity":"sha512-child"}}
+            },
+            "snapshots":{
+                "ordinary@1.0.0":{"dependencies":{"nested":"child@1.0.0"}},
+                "nested@child@1.0.0":{}
+            }
+        });
+        let mut donor = json!({
+            "importers":{".":{}},
+            "packages":{"child@1.0.0":{"resolution":{"integrity":"sha512-child"}}},
+            "snapshots":{"child@1.0.0":{},"orphan@1.0.0":{"dependencies":{"nested":"child@1.0.0"}}}
+        });
+        let config = WorkspaceConfig::default();
+        let policy = config::ResolutionCompatibility::new(&config, &config, &base);
+        let blocked = |donor: &Value, no_orphans| {
+            incompatible_subgraphs(&base, donor, &config, &policy, &BTreeSet::new(), no_orphans)
+                .contains("ordinary@1.0.0")
+        };
+        assert!(blocked(&donor, false));
+        assert!(!blocked(&donor, true));
+        donor["importers"]["."]["dependencies"]["orphan"] =
+            json!({"specifier":"1.0.0","version":"1.0.0"});
+        assert!(blocked(&donor, true));
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +235,7 @@ fn restorations<'a>(
     [before, after]: [&WorkspaceConfig; 2],
     policy: &config::ResolutionCompatibility<'_>,
     overrides: &BTreeSet<&str>,
+    no_orphans: bool,
 ) -> Restorations<'a> {
     let peers = peer_names([base, donor], changes);
     let mut plan = Restorations::default();
@@ -273,7 +335,9 @@ fn restorations<'a>(
                     if absent || !ordinary {
                         if blocked
                             .get_or_insert_with(|| {
-                                incompatible_subgraphs(base, donor, before, policy, overrides)
+                                incompatible_subgraphs(
+                                    base, donor, before, policy, overrides, no_orphans,
+                                )
                             })
                             .contains(old_key)
                         {
@@ -422,6 +486,7 @@ fn incompatible_subgraphs(
     before: &WorkspaceConfig,
     policy: &config::ResolutionCompatibility<'_>,
     changed: &BTreeSet<&str>,
+    no_orphans: bool,
 ) -> BTreeSet<String> {
     let removed: Vec<_> = graph::section(base, "overrides")
         .into_iter()
@@ -432,7 +497,14 @@ fn incompatible_subgraphs(
                 .then(|| parent.map(|p| manifest::OverrideParent::new(p, before)))
         })
         .collect();
-    let protected_names = graph::competing_named_targets(donor, |_| true);
+    let live = no_orphans.then(|| {
+        graph::reachable_snapshots_from(
+            donor,
+            graph::section(donor, "importers").into_iter().flatten(),
+        )
+    });
+    let protected_names =
+        graph::competing_named_targets(donor, |key| live.as_ref().is_none_or(|l| l.contains(key)));
     super::affected_by(base, |key| {
         let release = pin::package_key(key);
         let body = &base["snapshots"][key];

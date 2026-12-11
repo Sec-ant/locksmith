@@ -480,7 +480,7 @@ impl<'doc> SourceOwnership<'doc> {
             }
             return;
         }
-        if self.dense.is_none() {
+        if self.dense.is_none() && matches!(self.index, Some(SourceIndex::Forward(_))) {
             self.dense = Self::dense_query(self.document, targets.len());
             if self.dense == Some(true) {
                 self.index = Some(SourceIndex::indexed(self.document));

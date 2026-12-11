@@ -552,7 +552,14 @@ impl PublicationRole {
             && let Some(reference) = reference
             && let Some((target, _)) = specifier.as_deref().and_then(pin::alias)
             && crate::peer::canonical_binding(name, reference).0 != target
-            && !peers.importers_admit_registry_peer(1, key, name, reference, false)
+            && !peers.importers_admit_registry_peer(
+                1,
+                key,
+                name,
+                reference,
+                false,
+                context.1.resolution.workspace_root_peers,
+            )
         {
             return Err(missing(
                 &["snapshots", key, name],

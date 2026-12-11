@@ -591,6 +591,22 @@ impl<'a> RestorationClosure<'a> {
         blocked.extend(left.intersection(right).copied());
     }
 
+    /// All roots that reach this endpoint and any conflicting neighbor are
+    /// invalid. One walk from the neighbors bounds repeated trials of a shared
+    /// chain even when a different neighbor makes each root invalid.
+    fn block_neighborhood_ancestors(
+        &self,
+        blocked: &mut BTreeSet<&'a str>,
+        endpoint: &'a str,
+        neighbors: &[&'a str],
+    ) {
+        let mut left = BTreeSet::new();
+        let mut right = BTreeSet::new();
+        self.block_ancestors(&mut left, vec![endpoint]);
+        self.block_ancestors(&mut right, neighbors.to_vec());
+        blocked.extend(left.intersection(&right).copied());
+    }
+
     /// Deterministic maximal compatible set, not an optimizing search.
     /// Existing candidate roots take precedence, then baseline roots in
     /// lexical order. Each accepted root brings its complete selected closure.
@@ -689,9 +705,20 @@ impl<'a> RestorationClosure<'a> {
                     }
                 });
                 if let Some(other) = other {
-                    // Every ancestor reaching both endpoints must be rejected,
-                    // but a root reaching just one is still a valid choice.
-                    self.block_common_ancestors(&mut blocked, [node, other], &mut ancestors);
+                    // A shared endpoint can invalidate several different
+                    // roots. Learn all those constraints before the next trial.
+                    let node_neighbors = &conflicts[node];
+                    let other_neighbors = &conflicts[other];
+                    let (endpoint, neighbors) = if node_neighbors.len() >= other_neighbors.len() {
+                        (node, node_neighbors)
+                    } else {
+                        (other, other_neighbors)
+                    };
+                    if neighbors.len() > 1 {
+                        self.block_neighborhood_ancestors(&mut blocked, endpoint, neighbors);
+                    } else {
+                        self.block_common_ancestors(&mut blocked, [node, other], &mut ancestors);
+                    }
                     valid = false;
                     break;
                 }

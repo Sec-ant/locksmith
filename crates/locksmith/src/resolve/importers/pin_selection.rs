@@ -365,10 +365,13 @@ impl PinSelector<'_, '_> {
                 continue;
             }
             let version = reference(name, key.as_str());
-            if self
-                .sources
-                .accepts_pin_from(name, specifier, &version, self.output, docs[side])
-            {
+            if self.sources.snapshot_accepts_pin_from(
+                name,
+                specifier,
+                &version,
+                self.output,
+                docs[side],
+            ) {
                 return Some(Pin::snapshot(side, key.to_owned(), version, true));
             }
         }

@@ -1662,6 +1662,29 @@ fn a_registry_peer_can_outlive_an_unchanged_local_fallback() {
             &make("host>other:prod", link, reference, identity, auto),
         );
     }
+    // A root-only declaration is irrelevant to the automatic provider of a
+    // member whose installation does not inherit workspace root peers.
+    let mut member = [base.clone(), donor.clone()];
+    for (config, doc) in &mut member {
+        config.resolution.workspace_root_peers = false;
+        doc["importers"]["app"] = doc["importers"]["."].clone();
+        let root = doc["importers"]["."]["dependencies"]
+            .as_object_mut()
+            .unwrap();
+        root.remove("host");
+        root.insert(
+            "other".into(),
+            json!({"specifier":"2.0.0","version":"2.0.0"}),
+        );
+    }
+    assert_eq!(
+        run(&member[0], &member[1], &publication)
+            .unwrap()
+            .project()
+            .unwrap(),
+        &member[1].1
+    );
+
     let with_hook = |mut doc: serde_json::Value| {
         doc["pnpmfileChecksum"] = "hook".into();
         let settings = json!({
