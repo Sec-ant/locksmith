@@ -45,7 +45,7 @@ impl PeerVersionMatching {
             }
             Some(12)
                 if crate::model::config::RunnerSemantics::for_version(version)
-                    .strict_native_peer_ranges() =>
+                    .strict_native_semver_ranges() =>
             {
                 Self::Pnpm12Strict
             }

@@ -3,8 +3,8 @@ mod override_selector;
 
 use override_selector::{DeclarationRange, OverrideRange};
 pub(crate) use override_selector::{
-    NpmRange, OverrideParent, npm_range_grammar, npm_range_membership, npm_range_valid,
-    npm_version_valid, parse_npm_version,
+    NpmRange, OverrideParent, native_strict_range, npm_range_grammar, npm_range_membership,
+    npm_range_valid, npm_version_valid, parse_npm_version,
 };
 
 use std::{
@@ -554,7 +554,11 @@ impl<'a> Overrides<'a> {
             if let Some(cached) = ranges.get(range) {
                 cached.clone()
             } else {
-                let parsed = range.parse::<node_semver::Range>().ok();
+                let parsed = if self.config.runner_semantics().strict_native_semver_ranges() {
+                    native_strict_range(range)
+                } else {
+                    range.parse::<node_semver::Range>().ok()
+                };
                 ranges.insert(range.to_owned(), parsed.clone());
                 parsed
             }
@@ -900,7 +904,6 @@ impl<'a> Overrides<'a> {
                     continue;
                 }
             }
-            let range = rule.target.range.as_ref();
             let value = rule.target.value.as_str().ok_or_else(|| {
                 LockfileError::InvalidDocument(format!(
                     "override {:?} must be a string",
@@ -912,7 +915,7 @@ impl<'a> Overrides<'a> {
             } else {
                 &mut generic
             };
-            best.push((range, value));
+            best.push((rule, value));
         }
         if let Some(selector) = unknown_parent_group.or({
             if qualified.is_empty() {
@@ -931,19 +934,38 @@ impl<'a> Overrides<'a> {
         } else {
             qualified
         };
-        // pnpm 11.28.13/12.22 switched to Cartesian strict subset ranking.
-        // The old intersection policy is safe when there is only one applicable
-        // result. Refuse ambiguous competing results rather than choosing with
-        // the previous runner's ordering.
-        if self.config.runner_semantics().subset_override_precedence()
-            && matches
-                .first()
-                .is_some_and(|first| matches.iter().any(|candidate| first.1 != candidate.1))
-        {
-            return Err(LockfileError::InvalidDocument(format!(
-                "competing overrides for {name:?} require pnpm subset precedence"
-            )));
+        // Newer pnpm selects a typed target before an untyped one, then the
+        // first undominated Cartesian (parent range, target range) selector.
+        if self.config.runner_semantics().subset_override_precedence() {
+            let typed = matches.iter().any(|(rule, _)| rule.target.group.is_some());
+            matches.retain(|(rule, _)| !typed || rule.target.group.is_some());
+            let covers = |broad: &OverrideRule<'_>, narrow: &OverrideRule<'_>| {
+                broad.parent.as_ref().is_none_or(|parent| {
+                    narrow
+                        .parent
+                        .as_ref()
+                        .is_some_and(|other| parent.covers(other))
+                }) && broad
+                    .target
+                    .range
+                    .as_ref()
+                    .is_none_or(|range| range.covers(narrow.target.range.as_ref()))
+            };
+            let mut undominated = matches.iter().filter(|(candidate, _)| {
+                !matches
+                    .iter()
+                    .any(|(other, _)| covers(candidate, other) && !covers(other, candidate))
+            });
+            return Ok(match self.config.override_tie_break {
+                OverrideTieBreak::Last => undominated.next_back(),
+                _ => undominated.next(),
+            }
+            .map(|(_, value)| *value));
         }
+        let mut matches: Vec<_> = matches
+            .into_iter()
+            .map(|(rule, value)| (rule.target.range.as_ref(), value))
+            .collect();
         let intersects = |left: Option<&OverrideRange<'_>>, right| {
             left.is_none_or(|left| left.intersects_selector(right))
         };
@@ -1099,6 +1121,23 @@ mod override_contracts {
     }
 
     #[test]
+    fn cached_native_membership_respects_the_strict_runner_boundary() {
+        let doc = json!({});
+        for (runner, matches) in [("12.21.0", false), ("12.22.0", true), ("12.29.0", true)] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
+            let overrides = Overrides::new(&doc, &config);
+            for _ in 0..2 {
+                assert_eq!(
+                    overrides.version_satisfies_range("> =1.0.0", "1.2.0"),
+                    matches
+                );
+                assert!(!overrides.version_satisfies_range("> =1.0.0", "0.9.0"));
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_new_selector_families_are_reported_before_graph_rewrite() {
         for (runner, selector, supported) in [
             ("12.21.0", "leaf@*", true),
@@ -1125,21 +1164,70 @@ mod override_contracts {
         }
         let doc = json!({"overrides":{"leaf@^1":"1.0.0","leaf@>=1.1 <2":"1.2.0"}});
         let parent = json!({"name":"consumer","version":"1.0.0"});
-        for (runner, supported) in [
-            ("12.21.0", true),
-            ("12.22.0", false),
-            ("11.28.12", true),
-            ("11.28.13", false),
+        for (runner, expected) in [
+            ("12.21.0", "1.0.0"),
+            ("12.22.0", "1.2.0"),
+            ("11.28.12", "1.2.0"),
+            ("11.28.13", "1.2.0"),
         ] {
             let config =
                 WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
             let rules = Overrides::new(&doc, &config);
             assert_eq!(
-                rules.select(&parent, "leaf", "1.2.0", None).is_ok(),
-                supported,
+                rules.select(&parent, "leaf", "1.2.0", None).unwrap(),
+                Some(expected),
                 "{runner}"
             );
         }
+    }
+
+    #[test]
+    fn strict_subset_order_is_cartesian_and_dependency_role_precedes_ranges() {
+        let parent = json!({"name":"consumer","version":"1.2.0"});
+        let cases = [
+            (
+                json!({"consumer@^1>leaf@1.x || 2.x":"broad","consumer@1.2.0>leaf@1.x":"narrow"}),
+                "narrow",
+            ),
+            (
+                json!({"consumer@1.2.0>leaf@1.x || 2.x":"first","consumer@^1>leaf@1.x":"second"}),
+                "first",
+            ),
+            (
+                json!({"consumer@1.2.0>leaf@1.x":"untyped","consumer@^1>leaf:optional":"typed"}),
+                "typed",
+            ),
+        ];
+        for (overrides, expected) in cases {
+            let doc = json!({"overrides":overrides});
+            let config =
+                WorkspaceConfig::from_pnpm_version(&doc, &"12.22.0".parse().unwrap()).unwrap();
+            assert_eq!(
+                Overrides::new(&doc, &config)
+                    .select(&parent, "leaf", ">=1 <3", Some("optionalDependencies"))
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_last_tie_break_keeps_nondominated_cartesian_constraints() {
+        let doc = json!({"overrides":{
+            "consumer@1.2.0>leaf@1.x || 2.x":"first",
+            "consumer@^1>leaf@1.x":"second",
+            "consumer@^1>leaf@1.x || 2.x":"dominated"
+        }});
+        let mut config =
+            WorkspaceConfig::from_pnpm_version(&doc, &"12.22.0".parse().unwrap()).unwrap();
+        let parent = json!({"name":"consumer","version":"1.2.0"});
+        config.override_tie_break = OverrideTieBreak::Last;
+        assert_eq!(
+            Overrides::new(&doc, &config)
+                .select(&parent, "leaf", ">=1 <3", None)
+                .unwrap(),
+            Some("second")
+        );
     }
 
     #[test]

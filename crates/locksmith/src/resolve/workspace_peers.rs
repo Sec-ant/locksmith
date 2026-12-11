@@ -1720,18 +1720,13 @@ mod tests {
             staged["packages"].as_object_mut().unwrap().remove(key);
         }
         let mut cache = NativeClosureCache::default();
+        let allow = |_, _: &str, _: &Value| true;
         let mut retained = None;
         for name in ["first", "second"] {
             let provider = format!("{name}@1.0.0");
-            let (snapshots, packages, checked) = witnessed_closure(
-                &staged,
-                inputs,
-                0,
-                &provider,
-                Some(&cache.0[0]),
-                &|_, _, _| true,
-            )
-            .unwrap();
+            let (snapshots, packages, checked) =
+                witnessed_closure(&staged, inputs, 0, &provider, Some(&cache.0[0]), &allow)
+                    .unwrap();
             assert_eq!(checked.len(), if name == "first" { 3 } else { 1 });
             let plan = provider_closure(
                 &staged,
@@ -1745,7 +1740,7 @@ mod tests {
                 },
                 &mut retained,
                 &mut cache,
-                &|_, _, _| true,
+                &allow,
             );
             assert_eq!(plan, Some((snapshots.clone(), packages.clone())));
             cache.invalidate_edit("unrelated@1.0.0", &snapshots);
@@ -1766,12 +1761,9 @@ mod tests {
             cache.certify_installed(&staged, inputs, 0, root);
             assert!(!cache.0[0].contains(root));
             assert!(
-                witnessed_closure(&staged, inputs, 0, root, Some(&cache.0[0]), &|_, _, _| {
-                    false
-                })
-                .is_none()
+                witnessed_closure(&staged, inputs, 0, root, Some(&cache.0[0]), &allow).is_none()
             );
-            assert!(witnessed_closure(&staged, inputs, 0, root, None, &|_, _, _| false).is_none());
+            assert!(witnessed_closure(&staged, inputs, 0, root, None, &allow).is_none());
         }
     }
 
@@ -1915,6 +1907,72 @@ mod tests {
         assert_eq!(out["snapshots"], b["snapshots"]);
         assert_eq!(out["packages"], b["packages"]);
         assert_eq!(out["importers"], retained["importers"]);
+    }
+
+    #[test]
+    fn adoption_rechecks_certified_deferred_alias_lookups_before_installing() {
+        let native = |host: &str| {
+            let peer = format!("peer@1.0.0(host@{host})");
+            json!({
+                "packages":{
+                    "provider@1.0.0":{"peerDependencies":{"alias":"*"}},
+                    "peer@1.0.0":{"peerDependencies":{"host":"*"}},
+                    (format!("host@{host}")):{}
+                },
+                "snapshots":{
+                    "provider@1.0.0":{"dependencies":{"alias":peer}},
+                    (peer):{"dependencies":{"host":host}},
+                    (format!("host@{host}")):{}
+                }
+            })
+        };
+        let mut a = native("1.0.0");
+        let staged = native("2.0.0");
+        let reference = "peer@1.0.0(host@2.0.0)";
+        let alias_key = graph::snapshot_key("alias", reference, None);
+        a["packages"][pin::package_key(&alias_key)] = json!({});
+        a["snapshots"][&alias_key] = json!({});
+        a["packages"]["new@1.0.0"] = json!({});
+        a["snapshots"]["new@1.0.0"] =
+            json!({"dependencies":{"provider":"1.0.0","alias":reference}});
+        let inputs = [&a, &staged];
+        let mut cache = NativeClosureCache::default();
+        cache.certify_installed(&staged, inputs, 0, "provider@1.0.0");
+        assert!(cache.0[0].contains("provider@1.0.0"));
+        let fresh =
+            witnessed_closure(&staged, inputs, 0, "new@1.0.0", None, &|_, _, _| true).unwrap();
+        assert!(fresh.0.contains_key(&alias_key));
+        assert!(cache.0[0].touches_additions(&fresh.0));
+        let reused = witnessed_closure(
+            &staged,
+            inputs,
+            0,
+            "new@1.0.0",
+            Some(&cache.0[0]),
+            &|_, _, _| true,
+        )
+        .unwrap();
+        assert_eq!((reused.0, reused.1), (fresh.0, fresh.1));
+        assert!(reused.2.contains_key("provider@1.0.0"));
+        // The full reference would redirect an already installed deferred
+        // binding; the retained index must still reject the adoption.
+        assert!(
+            provider_closure(
+                &staged,
+                inputs,
+                ClosureChoice {
+                    name: "new",
+                    reference: "1.0.0",
+                    provider: "new@1.0.0",
+                    native: Some(0),
+                    edited: None
+                },
+                &mut None,
+                &mut cache,
+                &|_, _, _| true
+            )
+            .is_none()
+        );
     }
 
     #[test]

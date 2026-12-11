@@ -12,7 +12,8 @@ pub(crate) use selectors::{selector, split_override};
 use crate::{
     WorkspaceConfig,
     model::manifest::{
-        npm_range_grammar, npm_range_membership, npm_range_valid, npm_version_valid,
+        native_strict_range, npm_range_grammar, npm_range_membership, npm_range_valid,
+        npm_version_valid,
     },
 };
 use suffix::trailing_group;
@@ -139,6 +140,8 @@ impl WorkspaceConfig {
     pub(crate) fn valid_range(&self, range: &str) -> bool {
         if npm_range_grammar(self) {
             npm_range_valid(range, self)
+        } else if self.runner_semantics().strict_native_semver_ranges() {
+            native_strict_range(range).is_some()
         } else {
             range.parse::<node_semver::Range>().is_ok()
         }
@@ -147,6 +150,10 @@ impl WorkspaceConfig {
     pub(crate) fn version_matches(&self, range: &str, version: Option<&str>) -> bool {
         if npm_range_grammar(self) {
             version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
+        } else if self.runner_semantics().strict_native_semver_ranges() {
+            native_strict_range(range)
+                .zip(version.and_then(|v| v.parse::<node_semver::Version>().ok()))
+                .is_some_and(|(range, version)| range.satisfies(&version))
         } else {
             matches_version(range, version)
         }

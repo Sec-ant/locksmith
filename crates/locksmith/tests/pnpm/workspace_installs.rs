@@ -337,8 +337,9 @@ fn merged_bootstrap_config_dependencies_pass_a_clean_frozen_install() {
 fn workspace_range_grammar_matches_native_runner() {
     use std::{collections::BTreeMap, env, process::Command};
     let runner = super::pnpm_version();
-    let legacy = runner.major() < 12;
-    let shorthand = runner.major() == 11 && runner >= &(11, 1, 0).into();
+    let strict = runner >= &(12, 22, 0).into();
+    let legacy = runner.major() < 12 || strict;
+    let shorthand = (runner.major() == 11 && runner >= &(11, 1, 0).into()) || strict;
     let nonsemver_fresh = match runner.major() {
         11 => runner >= &(11, 28, 0).into(),
         12 => runner >= &(12, 7, 0).into(),

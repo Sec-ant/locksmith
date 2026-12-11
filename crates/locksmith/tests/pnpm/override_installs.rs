@@ -707,8 +707,10 @@ fn bundled_optional_remains_absent_when_runner_changes_override_applicability() 
             )
         };
         let runner = super::pnpm_version();
-        if runner.major() == 11 && runner >= &node_semver::Version::from((11, 28, 6)) {
-            // The npm grammar matches the unconditional parent-qualified
+        if (runner.major() == 11 && runner >= &node_semver::Version::from((11, 28, 6)))
+            || runner >= &node_semver::Version::from((12, 22, 0))
+        {
+            // The strict grammar matches the unconditional parent-qualified
             // removal, and these runners also remove metadata-only peers.
             // Every possible authored role is therefore absent, independent
             // of the omitted bundling metadata; no registry evidence needed.
@@ -845,7 +847,10 @@ fn restored_optional_dependency_transitions_between_ordinary_and_peer_roles() {
                     .unwrap();
                     let native = native_install(&dir, &root.path().join("store"), registry, false);
                     let doc = native.project().unwrap();
-                    let modern = super::pnpm_version().major() >= 12;
+                    let runner = super::pnpm_version();
+                    let modern = runner.major() >= 12
+                        && (runner < &(12, 22, 0).into()
+                            || selector.parse::<node_semver::Version>().is_err());
                     let bound_key = "consumer@1.0.0(leaf@0.5.0)";
                     let legacy_ref = if bound { "1.0.0(leaf@0.5.0)" } else { "1.0.0" };
                     let legacy_key = format!("consumer@{legacy_ref}");
@@ -1206,6 +1211,11 @@ fn fixed_optional_override_omission_matches_native_without_publication() {
         return;
     }
     for (generic, expected) in [("1.0.900719925474100", None), ("3.0.0", Some("3.0.0"))] {
+        let expected = if super::pnpm_version() >= &(12, 22, 0).into() {
+            Some("2.0.0")
+        } else {
+            expected
+        };
         let root = tempfile::tempdir().unwrap();
         let consumer =
             json!({"name":"consumer","version":"1.2.0","optionalDependencies":{"leaf":"1.0.0"}});
