@@ -64,7 +64,7 @@ Then register the driver once per clone (requires Git 2.38+):
 pnpm exec locksmith driver setup --apply
 ```
 
-`driver setup --apply` writes `merge.locksmith.name` and `merge.locksmith.driver` to the repository's local Git config. It uses the project's `./node_modules/.bin/locksmith` when present and otherwise records the bare name `locksmith`. With `--global`, it writes to your user-wide Git config and defaults to the bare name even when the project has a local executable. Git resolves that name through `PATH` when the driver runs. Use `--bin <PATH>` to select the executable in either scope.
+`driver setup --apply` writes `merge.locksmith.name` and `merge.locksmith.driver` to the repository's local Git config. It uses `node_modules/.bin/locksmith` in the current directory or in the nearest pnpm project within the same Git worktree. When no matching local executable is available, it records the bare name `locksmith`. With `--global`, it writes to your user-wide Git config and defaults to the bare name even when the project has a local executable. Git resolves that name through `PATH` when the driver runs. Use `--bin <PATH>` to select the executable in either scope.
 
 Omit `--apply` to preview the Git commands. Use `--allow-network` to enable registry lookups during a merge. For a nested lockfile, `--lockfile <PATTERN>` prints the matching `.gitattributes` entry. If its first directory starts with a hyphen, rerun `driver setup --apply` with the original scope, executable (`--bin`) and network setting (`--allow-network`) to refresh an existing driver configuration.
 
@@ -197,6 +197,6 @@ Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API do
 - Supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. Experimental lockfile formats are rejected by their format version.
 - locksmith never installs packages. Run `pnpm install` for that.
 - The library performs no I/O. The CLI reads project files, Git, and the registry.
-- Registry access is opt-in with `--allow-network`.
+- Registry access is opt-in with `--allow-network`. For project-backed lookups, the CLI follows the selected pnpm release's registry settings. If the release is unknown and competing default registries would route a needed lookup differently, declare `packageManager`. Scripts using `merge` or `repair` can supply effective settings with `--context`.
 - Git-backed commands (`converge`, revision-based `repair`, and the Git driver) require Git 2.38 or later.
 - Writing commands finish assembling and checking their result before writing YAML. Use `validate` to check every record in a lockfile, including records outside repair scope.

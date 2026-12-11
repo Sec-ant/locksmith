@@ -147,12 +147,12 @@ fn repair_resolves_missing_catalog_entries_in_lowest_direct_mode() {
         "package.json",
         &json!({"packageManager": "pnpm@10.34.9", "dependencies": {"dep": "catalog:"}}),
     );
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
     write(
         root,
         "pnpm-workspace.yaml",
         &json!({
             "catalog": {"dep": "^1"},
-            "registry": registry.base,
             "minimumReleaseAge": 0,
             "resolutionMode": "lowest-direct"
         }),
@@ -211,10 +211,11 @@ fn repair_fetches_the_locked_manifest_under_time_based_resolution() {
         "package.json",
         &json!({"packageManager":"pnpm@10.34.9","dependencies":{"widget":"^1"}}),
     );
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
     write(
         root,
         "pnpm-workspace.yaml",
-        &json!({"registry":registry.base,"resolutionMode":"time-based"}),
+        &json!({"resolutionMode":"time-based"}),
     );
     write(
         root,
@@ -314,21 +315,8 @@ fn repair_matches_native_pnpm_workspace_and_publication_hook_edges() {
     let manifest = json!({"name":"app","packageManager":format!("pnpm@{}",version.trim())});
     let mut settings = json!({"packages":[],"registry":registry.base,"minimumReleaseAge":0,"pnpmfile":".pnpmfile.cjs","pmOnFail":"ignore"});
     write(root, "package.json", &manifest);
-    // pnpm 9/10 read the registry from .npmrc, whereas later runners
-    // accept general settings in workspace YAML. Keep the registry route
-    // in the native configuration source so discovery and repair agree.
-    let legacy = matches!(version.trim().split('.').next(), Some("9" | "10"));
-    let mut workspace_settings = settings.clone();
-    if legacy {
-        workspace_settings
-            .as_object_mut()
-            .unwrap()
-            .remove("registry");
-        fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
-    } else {
-        fs::write(root.join(".npmrc"), "").unwrap();
-    }
-    write(root, "pnpm-workspace.yaml", &workspace_settings);
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
+    write(root, "pnpm-workspace.yaml", &settings);
     write(
         root,
         "policy.json",
@@ -502,12 +490,13 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         "package.json",
         &json!({"name":"app","packageManager":"pnpm@10.34.9","dependencies":{"widget":"1.0.0"}}),
     );
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
     fs::create_dir(root.join("member")).unwrap();
     write(root, "member/package.json", &json!({"name":"member"}));
     write(
         root,
         "pnpm-workspace.yaml",
-        &json!({"packages":["member"],"pnpmfile":"hooks/../.pnpmfile.cjs","registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
+        &json!({"packages":["member"],"pnpmfile":"hooks/../.pnpmfile.cjs","minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
     );
     write(
         root,

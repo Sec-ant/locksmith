@@ -1,5 +1,11 @@
 //! Load an explicit JSON workspace context for a standalone three-way merge.
-use crate::{lockfiles::Sources, registry::ProjectRc, resolution, status::Result, ui::Ui};
+use crate::{
+    lockfiles::Sources,
+    registry::{Network, ProjectRc},
+    resolution,
+    status::Result,
+    ui::Ui,
+};
 use locksmith::{Lockfile, MergeContext, MergeTarget};
 use serde::Deserialize;
 use serde_json::Value;
@@ -69,7 +75,7 @@ pub(super) fn from_file<P: AsRef<Path>>(
         &context,
         &settings,
         &crate::hooks::Hooks::default(),
-        allow_network.then_some(ProjectRc::Working),
+        allow_network.then_some(Network::Effective(ProjectRc::Working)),
         ui,
     )?;
     Ok((lock, pnpm_major))

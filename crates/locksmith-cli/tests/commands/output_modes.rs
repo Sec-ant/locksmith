@@ -342,6 +342,35 @@ snapshots: {}
 }
 
 #[test]
+fn local_driver_registration_uses_the_members_workspace_installation() {
+    let repo = Repo::new();
+    repo.write("node_modules/.bin/locksmith", "");
+    repo.write("nested/pnpm-workspace.yaml", "packages: ['apps/*']\n");
+    repo.write("nested/apps/web/package.json", "{}");
+
+    let register = |member: &str| {
+        let result = repo.cmd(CLI, &["-C", member, "driver", "setup", "--apply"]);
+        assert!(result.status.success(), "{}", report(&result));
+        repo.git(&["config", "--local", "merge.locksmith.driver"])
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(
+        register("apps/web"),
+        "./node_modules/.bin/locksmith driver run -- %O %A %B %P"
+    );
+    assert_eq!(
+        register("nested/apps/web"),
+        "locksmith driver run -- %O %A %B %P"
+    );
+    repo.write("nested/node_modules/.bin/locksmith", "");
+    assert_eq!(
+        register("nested/apps/web"),
+        "./nested/node_modules/.bin/locksmith driver run -- %O %A %B %P"
+    );
+}
+
+#[test]
 fn driver_setup_quotes_paths_patterns_and_resolves_subdirectory_bins() {
     let repo = Repo::new();
 

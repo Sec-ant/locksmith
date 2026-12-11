@@ -199,7 +199,9 @@ pub(super) fn run(
     let result = crate::registry::resolve(
         crate::registry::Lookup::Converge,
         &work_hooks,
-        allow_network.then_some(crate::registry::ProjectRc::Working),
+        allow_network.then_some(crate::registry::Network::Project(
+            crate::registry::ProjectRc::Working,
+        )),
         &working.config,
         working.pnpm_version.as_ref(),
         ui,

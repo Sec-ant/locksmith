@@ -1,6 +1,176 @@
 use super::*;
 
 #[test]
+fn revision_repair_uses_the_installed_runners_default_registry_sources() {
+    let doc = json!({"name":"leaf","dist-tags":{"latest":"1.0.0"},
+        "time":{"1.0.0":"2020-01-01T00:00:00Z"},"versions":{"1.0.0":{}}});
+    let registry = Registry::serve(BTreeMap::from([("leaf", doc)]));
+    let cases = [
+        ("10.33.2", None, "npmrc"),
+        ("10.33.2", Some("npm_config_registry"), "env"),
+        ("10.33.2", Some("pnpm_config_registry"), "npmrc"),
+        ("11.9.0", None, "npmrc"),
+        ("11.10.0", None, "workspace"),
+        ("12.29.0", Some("npm_config_registry"), "workspace"),
+        ("12.29.0", Some("pnpm_config_registry"), "env"),
+    ];
+    for (runner, variable, _) in cases {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            &json!({"packageManager":format!("pnpm@{runner}"),"dependencies":{"leaf":"1.0.0"}}),
+        );
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            &json!({"packages":[],"registry":format!("{}/workspace/",registry.base),"minimumReleaseAge":0,"pmOnFail":"ignore"}),
+        );
+        fs::write(
+            root.join(".npmrc"),
+            format!("registry={}/npmrc/\n", registry.base),
+        )
+        .unwrap();
+        write(
+            root,
+            "pnpm-lock.yaml",
+            &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+        );
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Missing pin",
+            ],
+        ] {
+            assert!(run(root, "git", args).status.success());
+        }
+        let mut cmd = command(root, CLI);
+        if let Some(variable) = variable {
+            cmd.env(variable, format!("{}/env/", registry.base));
+        }
+        let result = cmd.args(["repair", "--allow-network"]).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{runner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let routes = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        routes,
+        cases.map(|(_, _, wanted)| format!("/{wanted}/leaf"))
+    );
+}
+
+#[test]
+fn an_unversioned_project_requests_a_registry_decision_only_for_ambiguous_lookups() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({
+            "name":"leaf","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}}
+        }),
+    )]));
+    let manifest = json!({"private":true,"dependencies":{"leaf":"1.0.0"}});
+    let settings = json!({"packages":[],"registry":format!("{}/workspace/",registry.base),"minimumReleaseAge":0});
+    write(root, "package.json", &manifest);
+    write(root, "pnpm-workspace.yaml", &settings);
+    fs::write(
+        root.join(".npmrc"),
+        format!("registry={}/project/\n", registry.base),
+    )
+    .unwrap();
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "Missing pin",
+        ],
+    ] {
+        assert!(run(root, "git", args).status.success());
+    }
+    let automatic = run(root, CLI, &["repair", "--allow-network"]);
+    assert!(!automatic.status.success());
+    assert!(automatic.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&automatic.stderr)
+            .contains("pnpm version is required to choose the default registry")
+    );
+    write(
+        root,
+        "context.json",
+        &json!({"configuration":settings,"manifests":{".":manifest}}),
+    );
+    let explicit = run(
+        root,
+        CLI,
+        &[
+            "repair",
+            "pnpm-lock.yaml",
+            "--context",
+            "context.json",
+            "--allow-network",
+        ],
+    );
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    fs::write(root.join("pnpm-lock.yaml"), &explicit.stdout).unwrap();
+    assert!(
+        run(
+            root,
+            "git",
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qam",
+                "Complete lock"
+            ]
+        )
+        .status
+        .success()
+    );
+    let healthy = run(root, CLI, &["repair", "--allow-network"]);
+    assert!(healthy.status.success());
+    assert_eq!(healthy.stdout, explicit.stdout);
+    let paths: Vec<_> = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(paths, ["/workspace/leaf"]);
+}
+
+#[test]
 fn registry_selection_uses_scope_auth_release_age_and_a_single_metadata_request() {
     let dir = tempdir().unwrap();
     let root = dir.path();

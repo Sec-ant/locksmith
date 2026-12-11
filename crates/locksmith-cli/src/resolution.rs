@@ -1,5 +1,5 @@
 //! Assemble workspace resolution inputs and apply registry and peer policy.
-use crate::{policy::Policy, registry::ProjectRc, status::Result, ui::Ui};
+use crate::{policy::Policy, registry::Network, status::Result, ui::Ui};
 use locksmith::{Lockfile, MergeContext};
 use serde_json::Value;
 
@@ -12,7 +12,12 @@ pub(super) fn bootstrap_configuration(
     crate::workspace::apply_manager_policy(&mut config);
     config
         .config_registries
-        .extend(crate::registry::bootstrap_registries(raw, lock, read_rc)?);
+        .extend(crate::registry::bootstrap_registries(
+            raw,
+            lock,
+            config.pnpm_version.as_ref(),
+            read_rc,
+        )?);
     Ok(config)
 }
 
@@ -21,7 +26,7 @@ pub(super) fn merge_with_context(
     context: &MergeContext<'_>,
     raw: &Value,
     hooks: &crate::hooks::Hooks,
-    network: Option<ProjectRc<'_>>,
+    network: Option<Network<'_>>,
     ui: &Ui,
 ) -> Result<Lockfile> {
     let result = crate::registry::resolve(

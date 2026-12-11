@@ -57,6 +57,7 @@ struct Registry {
 pub fn bootstrap_registries(
     workspace: &Value,
     lock: Option<locksmith::MergeInput<'_>>,
+    pnpm_version: Option<&node_semver::Version>,
     read_project_rc: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<BTreeMap<String, String>> {
     let mut routes = BTreeMap::new();
@@ -78,6 +79,7 @@ pub fn bootstrap_registries(
                 settings: rc.as_deref(),
                 credentials: None,
             },
+            pnpm_version,
         )?;
         for name in names {
             let scope = name.split_once('/').map_or("default", |(scope, _)| scope);
@@ -89,6 +91,12 @@ pub fn bootstrap_registries(
     Ok(routes)
 }
 
+#[derive(Clone, Copy)]
+pub enum Network<'a> {
+    Project(ProjectRc<'a>),
+    Effective(ProjectRc<'a>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
     Merge,
@@ -98,7 +106,7 @@ pub enum Lookup {
 pub fn resolve(
     purpose: Lookup,
     hooks: &crate::hooks::Hooks,
-    network: Option<ProjectRc<'_>>,
+    network: Option<Network<'_>>,
     config: &Value,
     pnpm_version: Option<&node_semver::Version>,
     ui: &Ui,
@@ -219,11 +227,17 @@ impl Registry {
     fn new(
         workspace: &Value,
         pnpm_version: Option<&node_semver::Version>,
-        project: ProjectRc<'_>,
+        network: Network<'_>,
         reads_packages: bool,
         ui: &Ui,
     ) -> Result<Self> {
-        let mut settings = RegistrySettings::load(workspace, project)?;
+        let project = match network {
+            Network::Project(rc) | Network::Effective(rc) => rc,
+        };
+        let mut settings = RegistrySettings::load(workspace, project, pnpm_version)?;
+        if pnpm_version.is_none() && matches!(network, Network::Project(_)) {
+            settings.check_unversioned_registry(workspace);
+        }
         let min_age =
             apply_registry_config(&mut settings.config, &settings.rc, pnpm_version, |key| {
                 env_config("pnpm", key).or_else(|| env_config("npm", key))

@@ -420,6 +420,11 @@ impl<'a> RunnerSemantics<'a> {
         self.version.is_none_or(|v| v.major() < 11)
     }
 
+    /// Whether the project workspace YAML can supply the default registry.
+    pub fn workspace_yaml_registry(self) -> bool {
+        self.modern_or_unknown((11, 10, 0))
+    }
+
     /// Workspace YAML input policy, with the narrow 10.5 transition.
     pub fn workspace_settings(self) -> WorkspaceSettingsPolicy {
         if self.before((10, 5, 0)) {

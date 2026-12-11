@@ -56,6 +56,7 @@ pub(super) fn run(
         manifests,
         config,
         settings: project.config,
+        explicit_settings: false,
         patches,
         rootless: !project.has_root_manifest,
         hooks: Some(hooks),
@@ -155,6 +156,7 @@ pub(super) fn from_file(
         manifests,
         config,
         settings,
+        explicit_settings: true,
         patches,
         rootless,
         hooks,
@@ -169,6 +171,7 @@ struct EffectiveWorkspace {
     manifests: BTreeMap<String, Value>,
     config: WorkspaceConfig,
     settings: Value,
+    explicit_settings: bool,
     patches: BTreeMap<String, String>,
     rootless: bool,
     hooks: Option<Hooks>,
@@ -290,7 +293,11 @@ impl EffectiveWorkspace {
         registry::resolve(
             registry::Lookup::Merge,
             hooks,
-            Some(rc),
+            Some(if self.explicit_settings {
+                registry::Network::Effective(rc)
+            } else {
+                registry::Network::Project(rc)
+            }),
             &self.settings,
             self.config.pnpm_version.as_ref(),
             ui,
