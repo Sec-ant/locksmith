@@ -43,39 +43,15 @@ impl<'a> FixedLinks<'a> {
         &self,
         doc: &mut Cow<'_, Value>,
         key: &str,
+        changed: &mut Vec<ReplacedLink>,
     ) -> Result<(), LockfileError> {
-        let edits = self.replacements(doc, key)?;
-        for (group, name, target) in edits {
-            let body = &doc["snapshots"][key];
-            // A child that consumes this provider must already bind the fixed path.
-            // A patch to this edge alone cannot manufacture a new peer instance.
-            for (_, sibling, other) in
-                graph::dep_edges(body).filter(|(_, sibling, _)| sibling.as_str() != name)
-            {
-                let Some(locator) = other.as_str().and_then(pin::SnapshotLocator::from_raw) else {
-                    continue;
-                };
-                let child = graph::snapshot_key(
-                    sibling,
-                    locator.as_str(),
-                    graph::section(doc, "snapshots"),
-                );
-                let binding_matches = doc["packages"]
-                    .get(pin::package_key(&child))
-                    .zip(doc["snapshots"].get(&child))
-                    .is_some_and(|(package, body)| {
-                        !peer::peer_names(package, body).contains(name.as_str())
-                            || graph::dependency(body, &name)
-                                .is_some_and(|(_, pin)| same_link_target(&target, pin))
-                    });
-                if !binding_matches {
-                    return Err(missing(
-                        &["snapshots", key, &name],
-                        "fixed link requires a matching child peer binding",
-                    ));
-                }
-            }
-            doc.to_mut()["snapshots"][key][group][name] = Value::String(target);
+        for (group, name, target) in self.replacements(doc, key)? {
+            doc.to_mut()["snapshots"][key][group][&name] = Value::String(target);
+            changed.push(ReplacedLink {
+                parent: key.to_owned(),
+                group,
+                name,
+            });
         }
         Ok(())
     }
@@ -112,5 +88,46 @@ impl<'a> FixedLinks<'a> {
             }
         }
         Ok(edits)
+    }
+}
+
+pub(super) struct ReplacedLink {
+    parent: String,
+    group: &'static str,
+    name: String,
+}
+
+impl ReplacedLink {
+    // Check surviving siblings after their missing records have been restored.
+    // A fixed path on its own cannot manufacture a new peer instance.
+    pub(super) fn check_peer_bindings(&self, doc: &Value) -> Result<(), LockfileError> {
+        let body = &doc["snapshots"][&self.parent];
+        let target = body[self.group][&self.name]
+            .as_str()
+            .expect("replaced link");
+        for (_, sibling, other) in
+            graph::dep_edges(body).filter(|(_, sibling, _)| *sibling != &self.name)
+        {
+            let Some(locator) = other.as_str().and_then(pin::SnapshotLocator::from_raw) else {
+                continue;
+            };
+            let child =
+                graph::snapshot_key(sibling, locator.as_str(), graph::section(doc, "snapshots"));
+            let binding_matches = doc["packages"]
+                .get(pin::package_key(&child))
+                .zip(doc["snapshots"].get(&child))
+                .is_some_and(|(package, body)| {
+                    !peer::peer_names(package, body).contains(self.name.as_str())
+                        || graph::dependency(body, &self.name)
+                            .is_some_and(|(_, pin)| same_link_target(target, pin))
+                });
+            if !binding_matches {
+                return Err(missing(
+                    &["snapshots", &self.parent, &self.name],
+                    "fixed link requires a matching child peer binding",
+                ));
+            }
+        }
+        Ok(())
     }
 }

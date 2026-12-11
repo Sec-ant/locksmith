@@ -823,6 +823,10 @@ fn fixed_link_repair_follows_only_the_final_reachable_graph() {
             doc["snapshots"].get("leaf@3.0.0"),
             retains_old_release.then_some(&old_leaf)
         );
+        assert_eq!(
+            doc["packages"].get("leaf@3.0.0"),
+            retains_old_release.then_some(&base["packages"]["leaf@3.0.0"])
+        );
         let text = output.to_yaml(Default::default()).unwrap();
         assert_eq!(
             repair(&text, &context)
@@ -901,30 +905,104 @@ fn fixed_link_repair_respects_existing_peer_bindings() {
             "snapshots":{"host@6.0.0":{"dependencies":{"raw":"link:vendor/raw","sink":sink.strip_prefix("sink@").unwrap()},"optionalDependencies":{"leaf":"3.0.0"}},
                          "leaf@3.0.0":{},sink:{"dependencies":{"leaf":provider}}}
         });
-        if !accepts {
-            let mut missing = doc.clone();
-            missing["packages"]
-                .as_object_mut()
-                .unwrap()
-                .remove("sink@1.0.0");
-            missing["snapshots"].as_object_mut().unwrap().remove(sink);
-            assert!(matches!(
-                repair(&missing.to_string(), &context),
-                Err(locksmith::LockfileError::ResolutionRequired { .. })
-            ));
-        }
-        let result = repair(&doc.to_string(), &context);
-        if accepts {
-            assert_eq!(
-                result.unwrap().project().unwrap()["snapshots"]["host@6.0.0"]["optionalDependencies"]
-                    ["leaf"],
-                target
+        let parent = Lockfile::parse(&doc.to_string()).unwrap();
+        let parents = [(&parent, &cfg)];
+        for (missing_package, missing_snapshot) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut damaged = doc.clone();
+            if missing_package {
+                damaged["packages"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("sink@1.0.0");
+            }
+            if missing_snapshot {
+                damaged["snapshots"].as_object_mut().unwrap().remove(sink);
+            }
+            // The old registry leaf is needed only when the surviving sink still consumes it.
+            if accepts {
+                for section in ["packages", "snapshots"] {
+                    damaged[section]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("leaf@3.0.0");
+                }
+            }
+            let repaired = repair(
+                &damaged.to_string(),
+                &RepairContext {
+                    parents: if missing_package || missing_snapshot {
+                        &parents
+                    } else {
+                        &[]
+                    },
+                    ..context
+                },
             );
-        } else {
-            assert!(matches!(
-                result,
-                Err(locksmith::LockfileError::ResolutionRequired { .. })
-            ));
+            if accepts {
+                let repaired = repaired.unwrap();
+                let output = repaired.project().unwrap();
+                assert_eq!(
+                    output["snapshots"]["host@6.0.0"]["optionalDependencies"]["leaf"],
+                    target
+                );
+                assert_eq!(output["snapshots"][sink], doc["snapshots"][sink]);
+                assert!(output["packages"].get("leaf@3.0.0").is_none());
+                assert!(output["snapshots"].get("leaf@3.0.0").is_none());
+            } else {
+                assert!(matches!(
+                    repaired,
+                    Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+                        if path == ["snapshots", "host@6.0.0", "leaf"]
+                ));
+            }
         }
+        let mut missing = doc.clone();
+        missing["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sink@1.0.0");
+        missing["snapshots"].as_object_mut().unwrap().remove(sink);
+        assert!(matches!(
+            repair(&missing.to_string(), &context),
+            Err(locksmith::LockfileError::ResolutionRequired { path, request: Some(_), .. })
+                if path == ["packages", "sink@1.0.0"]
+        ));
+    }
+}
+
+#[test]
+fn fixed_links_replace_all_obsolete_siblings_before_checking_peer_bindings() {
+    let leaf = "link:vendor/leaf";
+    let sink = "link:vendor/sink";
+    let rules = json!({"host>leaf":leaf, "host>sink":sink});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    for (leaf_group, sink_group) in [
+        ("dependencies", "optionalDependencies"),
+        ("optionalDependencies", "dependencies"),
+    ] {
+        let mut doc = json!({"lockfileVersion":"9.0","overrides":rules,
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"sink@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}}},
+            "snapshots":{"host@1.0.0":{leaf_group:{"leaf":"3.0.0"},sink_group:{"sink":"1.0.0(leaf@3.0.0)"}},
+                         "sink@1.0.0(leaf@3.0.0)":{"dependencies":{"leaf":"3.0.0"}}}
+        });
+        let repaired = repair(&doc.to_string(), &context).unwrap();
+        doc["snapshots"]["host@1.0.0"][leaf_group]["leaf"] = json!(leaf);
+        doc["snapshots"]["host@1.0.0"][sink_group]["sink"] = json!(sink);
+        assert_eq!(repaired.project().unwrap(), &doc);
     }
 }

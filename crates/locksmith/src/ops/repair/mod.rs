@@ -418,6 +418,7 @@ fn visit_reachable(
         enqueue(doc, "importers", id, importer, &mut pending)?;
     }
     let mut donor: Option<Lockfile> = None;
+    let mut changed_links = Vec::new();
     while !pending.is_empty() {
         let mut deferred = BTreeSet::new();
         while let Some(key) = pending.pop_first() {
@@ -442,7 +443,7 @@ fn visit_reachable(
                     deferred.insert((section, id.to_owned()));
                 }
             }
-            enqueue_snapshot(doc, &key, links, &mut pending)?;
+            enqueue_snapshot(doc, &key, links, &mut pending, &mut changed_links)?;
         }
         if deferred.is_empty() {
             break;
@@ -477,9 +478,12 @@ fn visit_reachable(
             })?;
             doc.to_mut()[section][&key] = record.clone();
             if section == "snapshots" {
-                enqueue_snapshot(doc, &key, links, &mut pending)?;
+                enqueue_snapshot(doc, &key, links, &mut pending, &mut changed_links)?;
             }
         }
+    }
+    for link in changed_links {
+        link.check_peer_bindings(doc)?;
     }
     Ok(())
 }
@@ -489,9 +493,10 @@ fn enqueue_snapshot(
     key: &str,
     links: Option<&fixed_links::FixedLinks<'_>>,
     pending: &mut BTreeSet<String>,
+    changed_links: &mut Vec<fixed_links::ReplacedLink>,
 ) -> Result<(), LockfileError> {
     if let Some(links) = links {
-        links.repair_snapshot(doc, key)?;
+        links.repair_snapshot(doc, key, changed_links)?;
     }
     if let Some(snapshot) = doc["snapshots"].get(key) {
         enqueue(doc, "snapshots", key, snapshot, pending)?;
