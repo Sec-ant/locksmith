@@ -886,3 +886,59 @@ fn a_separate_provider_instance_cannot_witness_the_shared_snapshot() {
         );
     }
 }
+
+#[test]
+fn installed_fallback_preserves_the_restored_pins_shared_descendant_identity() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let (baseline, candidate, _, after) = shared_peer_installs();
+    let mut base = baseline.project().unwrap().clone();
+    let mut installed = candidate.project().unwrap().clone();
+    for (doc, version, child) in [
+        (&mut base, "1.0.0", "nested@artifact@1.0.0"),
+        (&mut installed, "1.1.0", "artifact@1.0.0"),
+    ] {
+        doc["importers"]["a"]["dependencies"]["ordinary"] =
+            json!({"specifier":"^1","version":version});
+        let key = format!("ordinary@{version}");
+        doc["snapshots"][&key] = if version == "1.0.0" {
+            json!({"dependencies":{"shared":"1.0.0"}})
+        } else {
+            json!({})
+        };
+        doc["snapshots"]["shared@1.0.0"] = json!({"dependencies":{"nested":"artifact@1.0.0"}});
+        doc["snapshots"][child] = json!({});
+        for release in [&key, "shared@1.0.0", child] {
+            doc["packages"][release] = json!({"resolution":{"integrity":"sha512-test"}});
+        }
+    }
+
+    let base = parse(base);
+    let before = WorkspaceConfig::default();
+    let run = |installed| {
+        converge(
+            &base,
+            &parse(installed),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                no_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let result = run(installed);
+    let output = result.project().unwrap();
+    assert_eq!(
+        output["importers"]["a"]["dependencies"]["ordinary"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        output["snapshots"]["shared@1.0.0"]["dependencies"]["nested"],
+        "artifact@1.0.0"
+    );
+    assert!(output["snapshots"].get("nested@artifact@1.0.0").is_some());
+    assert!(output["snapshots"].get("artifact@1.0.0").is_none());
+}

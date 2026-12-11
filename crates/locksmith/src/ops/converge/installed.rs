@@ -505,6 +505,7 @@ fn incompatible_subgraphs(
     });
     let protected_names =
         graph::competing_named_targets(donor, |key| live.as_ref().is_none_or(|l| l.contains(key)));
+    let snapshots = [base, donor].map(|doc| graph::section(doc, "snapshots"));
     super::affected_by(base, |key| {
         let release = pin::package_key(key);
         let body = &base["snapshots"][key];
@@ -516,7 +517,15 @@ fn incompatible_subgraphs(
             || donor["packages"]
                 .get(release)
                 .is_some_and(|p| !graph::same_package(p, package))
-            || donor["snapshots"].get(key).is_some_and(|s| s != body)
+            || donor["snapshots"].get(key).is_some_and(|installed| {
+                // Identical references can resolve differently in the two indexes.
+                installed != body
+                    || !super::snapshot_equivalence::same_record(
+                        (body, 0),
+                        (installed, 1),
+                        snapshots,
+                    )
+            })
             || graph::dep_edges(body).any(|(_, name, p)| {
                 changed.contains(name.as_str())
                     || p.as_str().is_some_and(|p| p.starts_with("link:"))

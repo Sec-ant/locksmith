@@ -424,9 +424,11 @@ impl SnapshotRepair<'_, '_> {
             parent_version,
         ) && (admits_witness(reference)
             || !after.iter().any(|rule| {
-                rule.value
-                    .as_str()
-                    .is_some_and(|spec| spec.starts_with("link:"))
+                !rule.excludes_group(group)
+                    && rule
+                        .value
+                        .as_str()
+                        .is_some_and(|spec| spec.starts_with("link:"))
             }))
         {
             return Ok(expected);

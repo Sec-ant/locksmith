@@ -2598,3 +2598,49 @@ fn published_ordinary_role_can_select_a_group_qualified_local_link() {
         target
     );
 }
+
+#[test]
+fn an_override_for_another_group_does_not_require_a_manifest_for_an_unchanged_link() {
+    use locksmith::WorkspaceConfig;
+    let link = "link:vendor/old";
+    let before = json!({"host>leaf:optional":"link:vendor/new"});
+    let mut after = before.clone();
+    after["unused>child:prod"] = json!("1.0.0");
+    let source = Lockfile::parse(
+        &json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":before,
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{"integrity":"sha512-test"}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":link}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = |rules| {
+        WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &"12.29.0".parse().unwrap())
+            .unwrap()
+    };
+    let before = config(before);
+    let after = config(after);
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]);
+    let result = merge(
+        &source,
+        &source,
+        &source,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before; 3],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        result.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+        link
+    );
+}
