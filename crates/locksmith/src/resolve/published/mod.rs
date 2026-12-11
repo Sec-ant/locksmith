@@ -633,22 +633,31 @@ impl EffectiveDependencyDeclaration {
         // An unchanged peer on the same recorded artifact can have separate
         // baseline evidence. Publication evidence never authorizes inventing
         // new peer metadata for an ordinary declaration.
+        let same_recorded_peer = || {
+            baseline.is_some_and(|old| {
+                old["resolution"] == package["resolution"]
+                    && old["peerDependencies"].get(name) == package["peerDependencies"].get(name)
+                    && old["peerDependenciesMeta"].get(name)
+                        == package["peerDependenciesMeta"].get(name)
+            })
+        };
         let retained = !self.peer_metadata_authoritative
             && expected.is_none()
             && matches!(
                 self.role,
                 KnownDependencyRole::Present(ExposedDependency::Ordinary { .. })
             )
-            && baseline.is_some_and(|old| {
-                old["resolution"] == package["resolution"]
-                    && old["peerDependencies"].get(name) == package["peerDependencies"].get(name)
-                    && old["peerDependenciesMeta"].get(name)
-                        == package["peerDependenciesMeta"].get(name)
-            });
-        let metadata_without_peer =
-            expected.is_none() && package["peerDependenciesMeta"].get(name).is_some();
+            && same_recorded_peer();
+        // pnpm omits metadata for a required peer, including an explicit
+        // optional:false in its publication. An unchanged entry can still
+        // be retained from the identical recorded artifact.
+        let unexpected_metadata = package["peerDependenciesMeta"].get(name).is_some()
+            && match expected {
+                None => true,
+                Some((_, optional)) => !optional && !same_recorded_peer(),
+            };
         if (actual != expected.map(|(range, optional)| (range.as_str(), optional))
-            || metadata_without_peer)
+            || unexpected_metadata)
             && !retained
         {
             return Err(missing(
