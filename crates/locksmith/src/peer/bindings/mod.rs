@@ -594,7 +594,40 @@ pub(super) fn analyze_bindings<'a>(
             versions_only,
         });
     }
-    search::recover(doc, key, &direct, &found, &hash, style, &graph.parallelism)
+    if let Some(context) =
+        search::recover(doc, key, &direct, &found, &hash, style, &graph.parallelism)
+    {
+        return Some(context);
+    }
+    // A direct snapshot edge whose name also occurs in peerDependencies can
+    // be the package's own ordinary fallback. Native pnpm includes only the
+    // externally bound names in the opaque identity. Treat those observed
+    // references as candidates, not mandatory bindings; keep the patch
+    // identity fixed and accept only an exact match of the recorded identity.
+    let mut fixed = BTreeMap::new();
+    let mut candidates: BTreeMap<&str, BTreeSet<String>> = found.into_iter().collect();
+    for (name, value) in &direct {
+        if name == "patch_hash" {
+            fixed.insert(name.clone(), value.clone());
+        } else {
+            candidates
+                .entry(name.as_str())
+                .or_default()
+                .insert(value.clone());
+        }
+    }
+    if fixed.len() == direct.len() {
+        return None;
+    }
+    search::recover(
+        doc,
+        key,
+        &fixed,
+        &candidates,
+        &hash,
+        style,
+        &graph.parallelism,
+    )
 }
 
 fn transitive_aliases(
@@ -648,4 +681,25 @@ fn transitive_aliases(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod opaque_binding_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ordinary_fallback_does_not_change_a_patched_peer_identity() {
+        let hash = digest("a@1.0.0", HashStyle::Sha256);
+        let patch = digest("ordinary local patch", HashStyle::Sha256);
+        let key = format!("host@1.0.0(patch_hash={patch})({hash})");
+        let doc = json!({"packages":{"host@1.0.0":{"peerDependencies":{"a":"*","leaf":"*"}},"a@1.0.0":{},"leaf@1.0.0":{}},
+            "snapshots":{(&key):{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},"a@1.0.0":{},"leaf@1.0.0":{}}});
+        let mut peers = crate::peer::Merger::new([Some(&doc), None, None]);
+        let bindings = peers.binding_context(0, &key, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            bindings,
+            BTreeMap::from([("a".into(), "1.0.0".into()), ("patch_hash".into(), patch)])
+        );
+    }
 }

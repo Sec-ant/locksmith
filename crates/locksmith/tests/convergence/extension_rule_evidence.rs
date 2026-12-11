@@ -1083,3 +1083,100 @@ fn verified_ordinary_tag_can_supply_a_same_name_peer_and_peer_removal_is_authori
         Err(LockfileError::ResolutionRequired { request: None, .. })
     ));
 }
+
+#[test]
+fn an_unchanged_tag_survives_an_unrelated_hashed_peer_context() {
+    use sha2::{Digest, Sha256};
+    let candidate = |extension: &str| {
+        let settings = json!({"packageExtensions":{"host@1":{"dependencies":{"extra":extension}}},"peersSuffixMaxLength":4});
+        let suffix = Sha256::digest(b"a@1.0.0")[..16]
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>();
+        let key = format!("host@1.0.0({suffix})");
+        let mut doc = lock(json!({".":{"dependencies":{"host":{"specifier":"1","version":format!("1.0.0({suffix})")},"a":{"specifier":"1","version":"1.0.0"}}}}),
+            json!({(&key):{"dependencies":{"a":"1.0.0","extra":"real@3.0.0"}},"a@1.0.0":{},"real@3.0.0":{}})).project().unwrap().clone();
+        doc["settings"]["peersSuffixMaxLength"] = 4.into();
+        doc["packageExtensionsChecksum"] = format!(
+            "{:x}",
+            md5::Md5::digest(settings["packageExtensions"].to_string())
+        )
+        .into();
+        doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"a":"*","extra":"*"});
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
+        (
+            locksmith::WorkspaceConfig::from_pnpm(&settings).unwrap(),
+            parse(doc),
+        )
+    };
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","dependencies":{"extra":"npm:real@latest"},"peerDependencies":{"a":"*","extra":"*"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+    let before = candidate("npm:real@^1");
+    let after = candidate("npm:real@^2");
+    EdgeOutcome::Installed.check(
+        "historical local tag with unrelated hashed peer",
+        converge_edge(&before, &after, Some(&registry)),
+        &after.1,
+    );
+}
+
+#[test]
+fn changed_optional_file_selector_preserves_the_matching_local_artifact() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let runner = "12.29.0".parse().unwrap();
+    let before_settings = json!({"overrides":{"host>leaf:optional":"^1"}});
+    let before_cfg = WorkspaceConfig::from_pnpm_version(&before_settings, &runner).unwrap();
+    let importers = json!({".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}});
+    let mut base = lock(
+        importers.clone(),
+        json!({"host@1.0.0":{"optionalDependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}),
+    )
+    .project()
+    .unwrap()
+    .clone();
+    base["overrides"] = before_settings["overrides"].clone();
+    base["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
+    let base = parse(base);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+    for (file, resolution) in [
+        (
+            "vendor/leaf",
+            json!({"type":"directory","directory":"vendor/leaf"}),
+        ),
+        (
+            "vendor/leaf.tgz",
+            json!({"tarball":"file:vendor/leaf.tgz","integrity":HOST_INTEGRITY}),
+        ),
+    ] {
+        let selector = format!("file:{file}");
+        let settings = json!({"overrides":{"host>leaf:optional":selector}});
+        let config = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let local = format!("leaf@{selector}");
+        let mut doc = lock(
+            importers.clone(),
+            json!({"host@1.0.0":{"optionalDependencies":{"leaf":selector}},(&local):{}}),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["overrides"] = settings["overrides"].clone();
+        doc["packages"]["host@1.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
+        doc["packages"][&local] = json!({"version":"2.0.0","resolution":resolution});
+        let candidate = parse(doc.clone());
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&before_cfg),
+            configuration: Some(&config),
+            registry: Some(&registry),
+            ..Default::default()
+        };
+        let result = converge(&base, &candidate, &[], options).unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["host@1.0.0"],
+            candidate.project().unwrap()["snapshots"]["host@1.0.0"]
+        );
+        doc["packages"][&local]["resolution"] =
+            json!({"type":"directory","directory":"vendor/elsewhere"});
+        assert!(converge(&base, &parse(doc), &[], options).is_err());
+    }
+}

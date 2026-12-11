@@ -340,7 +340,6 @@ pub(crate) fn restore_baseline_orphans(
     let (live, _) = reachable_refs(candidate, true);
     let patches = patch::index(candidate);
     let mut blocked = BTreeSet::new();
-    let mut scratch = String::new();
 
     // The assembled graph chooses a record by presence, never borrows
     // fields from another record, and preserves each source-local identity.
@@ -370,77 +369,19 @@ pub(crate) fn restore_baseline_orphans(
             blocked.insert(key);
         }
     }
-    // Exclusions based on the final rules determine which records can
-    // actually survive. Only those records may participate in alias checks.
-    if !blocked.is_empty() {
-        closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
-        closure = RestorationClosure::walk(candidate, baseline, &roots);
-    }
-    // First exclude roots incompatible with permanent live references.
+    // Importers and their reachable candidate graph are permanent.
+    // Candidate reference fallback names are forbidden independently of
+    // which optional orphan roots can ultimately be retained.
     let permanent = super::competing_named_targets(candidate, |key| live.contains(key));
     blocked.extend(
         permanent
             .iter()
             .filter_map(|name| closure.snapshots.get(name.as_str()).copied()),
     );
-    if !blocked.is_empty() {
-        closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
-        closure = RestorationClosure::walk(candidate, baseline, &roots);
-    }
-    let combined: HashSet<_> = closure
-        .snapshots
-        .iter()
-        .copied()
-        .chain(live.iter().map(|key| key.as_str()))
-        .collect();
-    // A candidate-only orphan outside the assembled closure is discarded.
-    // It cannot veto restoration. References from surviving candidate records
-    // (including candidate records adopted through baseline orphan roots) can.
-    let competing = super::competing_named_targets(candidate, |key| combined.contains(key));
-    blocked.extend(
-        competing
-            .iter()
-            .filter_map(|name| closure.snapshots.get(name.as_str()).copied()),
-    );
-    if !blocked.is_empty() {
-        closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
-        closure = RestorationClosure::walk(candidate, baseline, &roots);
-    }
-    // Candidate reference constraints are authoritative. Only their surviving
-    // selected closure may veto a source-local baseline reference.
-    let combined: HashSet<_> = closure
-        .snapshots
-        .iter()
-        .copied()
-        .chain(live.iter().map(|key| key.as_str()))
-        .collect();
-    for &key in &closure.snapshots {
-        if candidate["snapshots"].get(key).is_some() {
-            continue;
-        }
-        super::for_each_checked_reference(
-            &baseline["snapshots"][key],
-            "snapshots",
-            false,
-            |_, name, reference| {
-                if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
-                    let raw = locator.as_str();
-                    schema::write_snapshot_key(&mut scratch, name, raw);
-                    if scratch != raw
-                        && baseline["snapshots"].get(&scratch).is_none()
-                        && combined.contains(scratch.as_str())
-                    {
-                        blocked.insert(key);
-                    }
-                }
-            },
-        );
-    }
-
-    if !blocked.is_empty() {
-        // Propagate along the actual selected-record graph. A shared
-        // candidate record's outgoing edges are not the baseline's edges.
-        closure.exclude_roots(&mut roots, blocked);
+    let live_keys: HashSet<_> = live.iter().map(|key| key.as_str()).collect();
+    let selected = closure.select_roots(candidate, baseline, &roots, &live_keys, blocked);
+    if roots != selected {
+        roots = selected;
         closure = RestorationClosure::walk(candidate, baseline, &roots);
     }
     let retained: HashSet<String> = closure
@@ -538,16 +479,169 @@ impl<'a> RestorationClosure<'a> {
         closure
     }
 
-    fn exclude_roots(&self, roots: &mut BTreeSet<String>, mut blocked: BTreeSet<&'a str>) {
-        let mut pending: Vec<_> = blocked.iter().copied().collect();
+    /// A source-local fallback reference conflicts only with a named
+    /// identity that would be retained alongside that reference. Build the
+    /// symmetric constraints once over the selected graph; never let a
+    /// discarded tentative record impose a permanent veto.
+    fn reference_conflicts(
+        &self,
+        candidate: &'a Value,
+        baseline: &'a Value,
+        live: &HashSet<&str>,
+    ) -> HashMap<&'a str, Vec<&'a str>> {
+        let mut conflicts: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut scratch = String::new();
+        for &key in &self.snapshots {
+            let source = if candidate["snapshots"].get(key).is_some() {
+                candidate
+            } else {
+                baseline
+            };
+            super::for_each_checked_reference(
+                &source["snapshots"][key],
+                "snapshots",
+                false,
+                |_, name, reference| {
+                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                        let raw = locator.as_str();
+                        schema::write_snapshot_key(&mut scratch, name, raw);
+                        if scratch != raw
+                            && source["snapshots"].get(&scratch).is_none()
+                            && source["snapshots"].get(raw).is_some()
+                            && let Some(target) =
+                                self.snapshots.get(scratch.as_str()).copied().or_else(|| {
+                                    live.contains(scratch.as_str())
+                                        .then(|| {
+                                            section(candidate, "snapshots")?
+                                                .get_key_value(&scratch)
+                                                .map(|(key, _)| key.as_str())
+                                        })
+                                        .flatten()
+                                })
+                        {
+                            conflicts.entry(key).or_default().push(target);
+                            conflicts.entry(target).or_default().push(key);
+                        }
+                    }
+                },
+            );
+        }
+        conflicts
+    }
+
+    fn block_ancestors(&self, blocked: &mut BTreeSet<&'a str>, mut pending: Vec<&'a str>) {
         while let Some(key) = pending.pop() {
-            for &parent in self.parents.get(key).into_iter().flatten() {
-                if blocked.insert(parent) {
-                    pending.push(parent);
-                }
+            if blocked.insert(key) {
+                pending.extend(self.parents.get(key).into_iter().flatten().copied());
             }
         }
-        roots.retain(|root| !blocked.contains(root.as_str()));
+    }
+
+    /// Deterministic maximal compatible set, not an optimizing search.
+    /// Existing candidate roots take precedence, then baseline roots in
+    /// lexical order. Each accepted root brings its complete selected closure.
+    /// It can only veto another root if it actually survives. An incompatible
+    /// root cannot become admissible as the accepted closure grows, so block
+    /// its ancestors once rather than retrying every disputed reference.
+    fn select_roots(
+        &self,
+        candidate: &'a Value,
+        baseline: &'a Value,
+        roots: &BTreeSet<String>,
+        live: &HashSet<&'a str>,
+        intrinsic: BTreeSet<&'a str>,
+    ) -> BTreeSet<String> {
+        let conflicts = self.reference_conflicts(candidate, baseline, live);
+        self.select_with_conflicts(candidate, roots, live, intrinsic, &conflicts)
+    }
+
+    fn select_with_conflicts(
+        &self,
+        candidate: &Value,
+        roots: &BTreeSet<String>,
+        live: &HashSet<&'a str>,
+        intrinsic: BTreeSet<&'a str>,
+        conflicts: &HashMap<&'a str, Vec<&'a str>>,
+    ) -> BTreeSet<String> {
+        if intrinsic.is_empty() && conflicts.is_empty() {
+            return roots.clone();
+        }
+        let mut blocked = BTreeSet::new();
+        self.block_ancestors(&mut blocked, intrinsic.into_iter().collect());
+        if conflicts.is_empty() {
+            return roots
+                .iter()
+                .filter(|root| !blocked.contains(root.as_str()))
+                .cloned()
+                .collect();
+        }
+        // Build the forward relation only for a disputed restoration. The
+        // ordinary no-conflict path retains just the existing reverse walk.
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&child, parents) in &self.parents {
+            for &parent in parents {
+                children.entry(parent).or_default().push(child);
+            }
+        }
+        let mut accepted = live.clone();
+        self.block_ancestors(
+            &mut blocked,
+            accepted
+                .iter()
+                .flat_map(|key| conflicts.get(key).into_iter().flatten().copied())
+                .collect(),
+        );
+        let mut kept = BTreeSet::new();
+        for root in roots
+            .iter()
+            .filter(|key| candidate["snapshots"].get(*key).is_some())
+            .chain(
+                roots
+                    .iter()
+                    .filter(|key| candidate["snapshots"].get(*key).is_none()),
+            )
+        {
+            let key = *self
+                .snapshots
+                .get(root.as_str())
+                .expect("checked baseline root");
+            if blocked.contains(key) {
+                continue;
+            }
+            let mut staged = HashSet::new();
+            let mut pending = vec![key];
+            let mut valid = true;
+            while let Some(node) = pending.pop() {
+                if accepted.contains(node) || !staged.insert(node) {
+                    continue;
+                }
+                if blocked.contains(node)
+                    || conflicts
+                        .get(node)
+                        .into_iter()
+                        .flatten()
+                        .any(|other| accepted.contains(other) || staged.contains(other))
+                {
+                    valid = false;
+                    break;
+                }
+                pending.extend(children.get(node).into_iter().flatten().copied());
+            }
+            if valid {
+                self.block_ancestors(
+                    &mut blocked,
+                    staged
+                        .iter()
+                        .flat_map(|node| conflicts.get(node).into_iter().flatten().copied())
+                        .collect(),
+                );
+                accepted.extend(staged);
+                kept.insert(root.clone());
+            } else {
+                self.block_ancestors(&mut blocked, vec![key]);
+            }
+        }
+        kept
     }
 }
 

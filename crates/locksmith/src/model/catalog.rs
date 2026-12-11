@@ -1,5 +1,5 @@
 //! Match catalog declarations and resolved pins against dependency references.
-use crate::{Value, WorkspaceConfig, model::pin};
+use crate::{Value, WorkspaceConfig, model::graph, model::pin};
 
 /// A catalog declaration paired with the effective registry interpretation.
 /// Construct once from the runner or observed importer evidence; downstream
@@ -317,6 +317,39 @@ pub(crate) fn accepts_pin_from(
         || pin::exact_legacy_release_matches(name, specifier, reference, configuration)
 }
 
+/// A locked local directory or archive must identify the same path in the
+/// snapshot key and its package record. This does not consult the filesystem.
+pub(crate) fn file_artifact_matches(
+    document: &Value,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+) -> bool {
+    let Some(path) = specifier.strip_prefix("file:") else {
+        return false;
+    };
+    let Some((_, recorded)) = pin::file_pin(name, reference) else {
+        return false;
+    };
+    let same = |candidate: &str| super::workspace_links::same_path_target(path, candidate);
+    if !same(recorded) {
+        return false;
+    }
+    let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
+    if document["snapshots"].get(&key).is_none() {
+        return false;
+    }
+    let resolution = &document["packages"][pin::package_key(&key)]["resolution"];
+    if resolution["type"] == "directory" {
+        resolution["directory"].as_str().is_some_and(same)
+    } else {
+        resolution["tarball"]
+            .as_str()
+            .and_then(|url| url.strip_prefix("file:"))
+            .is_some_and(same)
+    }
+}
+
 pub(crate) fn is_tarball_url(spec: &str) -> bool {
     spec.starts_with("https://") || spec.starts_with("http://")
 }
@@ -457,6 +490,37 @@ pub(crate) fn tarball_record_matches(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_artifact_evidence_requires_the_selected_snapshot() {
+        let doc = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{}});
+        assert!(!file_artifact_matches(
+            &doc,
+            "leaf",
+            "file:vendor/leaf",
+            "1.0.0"
+        ));
+        assert!(!file_artifact_matches(
+            &doc,
+            "leaf",
+            "file:vendor/leaf",
+            "file:vendor/leaf"
+        ));
+        assert!(!file_artifact_matches(
+            &doc,
+            "leaf",
+            "^1",
+            "file:vendor/leaf"
+        ));
+        let mut complete = doc;
+        complete["snapshots"]["leaf@file:vendor/leaf"] = json!({});
+        assert!(file_artifact_matches(
+            &complete,
+            "leaf",
+            "file:vendor/leaf",
+            "file:vendor/leaf"
+        ));
+    }
 
     #[test]
     fn shared_catalog_interpretation_requires_consistent_evidence() {

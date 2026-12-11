@@ -20,6 +20,15 @@ pub(crate) fn same_link_target(spec: &str, pin: &str) -> bool {
     let (Some(left), Some(right)) = (spec.strip_prefix("link:"), pin.strip_prefix("link:")) else {
         return false;
     };
+    same_path_target(left, right)
+}
+
+/// Normalize only relative workspace paths. Absolute locations retain their
+/// root and must be identical because the lock has no host filesystem.
+pub(crate) fn same_path_target(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
     let relative = |path: &str| {
         !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !path.starts_with('\\')
     };

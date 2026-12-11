@@ -226,6 +226,8 @@ impl Projector<'_> {
             let fits = |spec: &str, pin: &str, doc: &Value, config| {
                 if spec.starts_with("link:") {
                     workspace_links::same_link_target(spec, pin)
+                } else if spec.starts_with("file:") {
+                    catalog::file_artifact_matches(doc, name, spec, pin)
                 } else {
                     catalog::accepts_pin(name, spec, pin, doc, config)
                 }
@@ -236,7 +238,9 @@ impl Projector<'_> {
             };
             let checkable = |spec: &str, role: PublicationRole| {
                 spec.starts_with("link:")
-                    || role.ordinary(ordinary) && checkable_registry_selector(self.config, spec)
+                    || role.ordinary(ordinary)
+                        && (spec.starts_with("file:")
+                            || checkable_registry_selector(self.config, spec))
             };
             let mut check_pin = old_edge.is_none()
                 || coverage == OverrideCoverage::Fixed
@@ -367,8 +371,14 @@ impl Projector<'_> {
                         ),
                         self.config,
                         (&base["packages"][pkg], new_pkg),
-                        [old, name, group, spec],
-                        [old_edge, installed_edge],
+                        resolve::published::TagHistory {
+                            path: [old, name, group, spec],
+                            edges: [old_edge, installed_edge],
+                        },
+                        || {
+                            self.peers
+                                .binding_context(0, old, &std::collections::BTreeMap::new())
+                        },
                     )
                 {
                     continue;

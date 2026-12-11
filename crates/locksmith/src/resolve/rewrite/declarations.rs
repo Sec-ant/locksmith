@@ -435,18 +435,29 @@ fn resolve_locked_declaration(
     peers: &mut peer::Merger<'_>,
     preferred: Option<(usize, &str)>,
 ) -> Option<(String, BTreeSet<String>)> {
-    let (actual_name, _) = sources.registry_target(name, desired)?;
+    let local = desired.starts_with("file:");
+    let actual_name = if local {
+        None
+    } else {
+        Some(sources.registry_target(name, desired)?.0)
+    };
     let mut resolve_candidate =
         |candidate_side: usize, candidate: pin::SnapshotKey<&str>, existing_patch: bool| {
             let candidate_ref = pin::reference(name, candidate.as_str());
-            if !sources.accepts_pin_from(
-                name,
-                desired,
-                &candidate_ref,
-                metadata,
-                sources.inputs[candidate_side].document,
-            ) || sources.authorized_patch(candidate.as_str(), metadata) != existing_patch
-            {
+            let source = sources.inputs[candidate_side].document;
+            let fits = if local {
+                graph::snapshot_key(name, &candidate_ref, graph::section(source, "snapshots"))
+                    == candidate.as_str()
+                    && crate::model::catalog::file_artifact_matches(
+                        source,
+                        name,
+                        desired,
+                        &candidate_ref,
+                    )
+            } else {
+                sources.accepts_pin_from(name, desired, &candidate_ref, metadata, source)
+            };
+            if !fits || sources.authorized_patch(candidate.as_str(), metadata) != existing_patch {
                 return None;
             }
             let hash = sources.desired_patch(candidate.as_str(), metadata).ok()?;
@@ -475,20 +486,54 @@ fn resolve_locked_declaration(
         );
         if source.document["snapshots"].get(key.as_str()).is_some()
             && source.compatibility.accepts(key.as_str())
-            && key
-                .package()
-                .as_str()
-                .rsplit_once('@')
-                .is_some_and(|(actual, _)| actual == actual_name)
+            && actual_name.is_none_or(|name| {
+                key.package()
+                    .as_str()
+                    .rsplit_once('@')
+                    .is_some_and(|(actual, _)| actual == name)
+            })
             && let Some(resolved) =
                 resolve_candidate(side, pin::SnapshotKey::from_record(key.as_str()), true)
         {
             return Some(resolved);
         }
     }
+    let local_candidates = if local {
+        // A local artifact may have a manifest name different from the
+        // dependency alias. Preserve donor preference and deterministic
+        // instance order rather than forcing it into registry-name lookup.
+        let mut records: Vec<_> = sources
+            .candidates()
+            .values()
+            .flatten()
+            .copied()
+            .filter(|(_, key)| pin::file_pin(name, key.as_str()).is_some())
+            .filter(|(side, key)| {
+                crate::model::catalog::file_artifact_matches(
+                    sources.inputs[*side].document,
+                    name,
+                    desired,
+                    &pin::reference(name, key.as_str()),
+                )
+            })
+            .collect();
+        records.sort_by_key(|(side, key)| {
+            (
+                *side == super::super::PUBLISHED,
+                !sources.inputs[*side].compatibility.unchanged(key.as_str()),
+                sources.order.iter().position(|n| n == side),
+                (*key).into_str(),
+            )
+        });
+        records
+    } else {
+        Vec::new()
+    };
     for existing_patch in [true, false] {
-        for &(candidate_side, candidate) in
-            sources.candidates().get(actual_name).into_iter().flatten()
+        for &(candidate_side, candidate) in actual_name
+            .into_iter()
+            .flat_map(|name| sources.candidates().get(name).into_iter().flatten())
+            .chain(&local_candidates)
         {
             if let Some(resolved) = resolve_candidate(candidate_side, candidate, existing_patch) {
                 return Some(resolved);
@@ -1046,6 +1091,59 @@ mod transition_contracts {
             graph::dependency(&result, "leaf"),
             Some(("optionalDependencies", "1.2.0"))
         );
+    }
+
+    #[test]
+    fn optional_selector_can_reuse_existing_local_artifact() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let runner = "12.29.0".parse().unwrap();
+        for (file, resolution) in [
+            (
+                "vendor/leaf",
+                json!({"type":"directory","directory":"vendor/leaf"}),
+            ),
+            (
+                "vendor/leaf.tgz",
+                json!({"tarball":"file:vendor/leaf.tgz","integrity":integrity}),
+            ),
+        ] {
+            let local = format!("local-leaf@file:{file}");
+            let before_doc = json!({"overrides":{"host>leaf:optional":"^1"},"packages":{key:{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{"integrity":integrity}},(&local):{"resolution":resolution,"version":"2.0.0"}},"snapshots":{key:{"optionalDependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},(&local):{}}});
+            let final_doc = json!({"overrides":{"host>leaf:optional":format!("file:{file}")}});
+            let before = WorkspaceConfig::from_pnpm_version(&before_doc, &runner).unwrap();
+            let after = WorkspaceConfig::from_pnpm_version(&final_doc, &runner).unwrap();
+            let mut registry = RegistryMetadata::default();
+            registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+            let sources = stage_sources(
+                [&before_doc; 4],
+                [&before; 4],
+                &final_doc,
+                &after,
+                Some(&registry),
+            );
+            let mut result = before_doc["snapshots"][key].clone();
+            let mut previous = SnapshotProviders {
+                source: None,
+                providers: Default::default(),
+            };
+            let mut peers = peer::Merger::new([Some(&before_doc); 3]);
+            extend_dependencies(
+                key,
+                0,
+                &mut result,
+                &mut previous,
+                &final_doc,
+                &sources,
+                &mut peers,
+            )
+            .unwrap();
+            assert_eq!(
+                graph::dependency(&result, "leaf"),
+                Some(("optionalDependencies", local.as_str()))
+            );
+        }
     }
 
     #[test]

@@ -551,6 +551,12 @@ pub(crate) type PublicationContext<'a, 'b> = (
     &'a manifest::Overrides<'b>,
 );
 
+/// The exact source instance and old/new edge for a historical tag.
+pub(crate) struct TagHistory<'a> {
+    pub path: [&'a str; 4],
+    pub edges: [Option<(&'a str, &'a str)>; 2],
+}
+
 impl PublicationProjectionCache {
     pub(crate) fn with_patches(neutral_patches: patch::ManifestNeutralPatches) -> Self {
         Self {
@@ -566,8 +572,11 @@ impl PublicationProjectionCache {
         context: PublicationContext<'_, '_>,
         after: &WorkspaceConfig,
         packages: (&Value, &Value),
-        [instance, name, group, spec]: [&str; 4],
-        edges: [Option<(&str, &str)>; 2],
+        TagHistory {
+            path: [instance, name, group, spec],
+            edges,
+        }: TagHistory<'_>,
+        previous_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
     ) -> bool {
         let (registry, before, _) = context;
         let Some((target, tag)) = registry_tag(after, name, spec) else {
@@ -592,7 +601,7 @@ impl PublicationProjectionCache {
         self.dependency(
             context, packages.0, instance, name,
             "original declaration is needed to verify a retained tag",
-        ).is_ok_and(|declaration| matches!(declaration.role, KnownDependencyRole::Present(ExposedDependency::Ordinary { group: prior, specifier, .. }) if prior == group && specifier == spec))
+        ).is_ok_and(|declaration| matches!(declaration.role, KnownDependencyRole::Present(ExposedDependency::Ordinary { group: prior, specifier, peer_metadata }) if prior == group && specifier == spec && (peer_metadata.is_none() || verified_peer_binding(instance,name,Some(old.1),previous_bindings).is_ok_and(|bound| !bound))))
     }
 
     pub(crate) fn dependency(
@@ -1390,6 +1399,26 @@ fn package_record(raw: &Value, resolution: &Value, declarations: &PublishedDecla
 #[cfg(test)]
 mod declaration_contracts {
     use super::*;
+
+    #[test]
+    fn tag_history_does_not_witness_a_numeric_selector() {
+        let config = WorkspaceConfig::default();
+        let doc = json!({});
+        let rules = manifest::Overrides::new(&doc, &config);
+        let package = json!({"resolution":{}});
+        let edge = Some(("dependencies", "1.0.0"));
+        let mut cache = PublicationProjectionCache::default();
+        assert!(!cache.retains_tag(
+            (None, &config, &rules),
+            &config,
+            (&package, &package),
+            TagHistory {
+                path: ["host@1.0.0", "leaf", "dependencies", "^1"],
+                edges: [edge, edge]
+            },
+            || None
+        ));
+    }
 
     #[test]
     fn published_ordinary_evidence_retains_override_selection_and_authored_role() {

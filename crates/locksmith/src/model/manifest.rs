@@ -480,13 +480,13 @@ impl OverrideTarget<'_> {
         self.group.is_some()
     }
 
-    /// A checked ordinary edge can attest an unambiguous fixed group rule,
-    /// but cannot recover a publication-specific ranged or alternate role.
-    pub(crate) fn fixed_for_recorded_group(rules: &[&Self], field: &str) -> bool {
+    /// A checked ordinary edge can be retained under the effective extension
+    /// selector but cannot be rewritten without knowing the published role.
+    pub(crate) fn compatible_recorded_group(rules: &[&Self], field: &str) -> bool {
         !rules.is_empty()
-            && rules.iter().all(|rule| {
-                rule.range.is_none() && rule.group.is_none_or(|group| group.matches(field))
-            })
+            && rules
+                .iter()
+                .all(|rule| rule.group.is_none_or(|group| group.matches(field)))
     }
 
     pub(crate) fn is_conditional(&self) -> bool {

@@ -135,6 +135,7 @@ fn plan_inner(
     let overrides = manifest::Overrides::new(doc, cfg);
     let baseline_rules = baseline.map(|(doc, cfg)| manifest::Overrides::new(doc, cfg));
     let mut baseline_publications = super::published::PublicationProjectionCache::default();
+    let mut baseline_peers = None;
     let mut publications = super::published::PublicationProjectionCache::default();
     // Publication evidence is demanded only for a release with an instance
     // this plan is allowed to edit. A package-only record or patched instance
@@ -190,7 +191,7 @@ fn plan_inner(
                 } else if preserve_recorded_tags
                     && !has_peer_role
                     && registry.is_none_or(|r| !r.releases.contains_key(release))
-                    && manifest::OverrideTarget::fixed_for_recorded_group(
+                    && manifest::OverrideTarget::compatible_recorded_group(
                         &relevant,
                         extension_group,
                     )
@@ -388,13 +389,20 @@ fn plan_inner(
                         (registry, before, previous),
                         cfg,
                         (&base["packages"][release], &doc["packages"][release]),
-                        [key, name, group, spec],
-                        [
-                            base["snapshots"]
-                                .get(key)
-                                .and_then(|record| graph::dependency(record, name)),
-                            edge,
-                        ],
+                        super::published::TagHistory {
+                            path: [key, name, group, spec],
+                            edges: [
+                                base["snapshots"]
+                                    .get(key)
+                                    .and_then(|record| graph::dependency(record, name)),
+                                edge,
+                            ],
+                        },
+                        || {
+                            baseline_peers
+                                .get_or_insert_with(|| peer::Merger::new([Some(base), None, None]))
+                                .binding_context(0, key, &std::collections::BTreeMap::new())
+                        },
                     )
                 } else {
                     false
@@ -554,21 +562,8 @@ fn selector_matches(
     if spec.starts_with("link:") {
         return workspace_links::same_link_target(spec, reference);
     }
-    if let Some(path) = spec.strip_prefix("file:") {
-        let Some((_, recorded)) = pin::file_pin(name, reference) else {
-            return false;
-        };
-        let expected = graph::linked_importer(".", path);
-        if graph::linked_importer(".", recorded) != expected {
-            return false;
-        }
-        let key = graph::snapshot_key(name, reference, graph::section(doc, "snapshots"));
-        let resolution = &doc["packages"][pin::package_key(&key)]["resolution"];
-        return doc["snapshots"].get(&key).is_some()
-            && resolution["type"] == "directory"
-            && resolution["directory"]
-                .as_str()
-                .is_some_and(|directory| graph::linked_importer(".", directory) == expected);
+    if spec.starts_with("file:") {
+        return catalog::file_artifact_matches(doc, name, spec, reference);
     }
     if catalog::is_tarball_url(spec) {
         return catalog::tarball_snapshot_key(name, spec, reference)
@@ -883,15 +878,17 @@ mod role_evidence_tests {
         ));
     }
     #[test]
-    fn healthy_fixed_group_extensions_can_be_retained_offline_but_not_rewritten() {
+    fn healthy_group_extensions_can_be_retained_offline_but_not_rewritten() {
         use crate::model::graph::RawGraph;
         let key = "host@1.0.0";
         let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
-        for (group, suffix) in [
-            ("dependencies", "prod"),
-            ("optionalDependencies", "optional"),
+        for (group, suffix, range) in [
+            ("dependencies", "prod", ""),
+            ("dependencies", "prod", "@^1"),
+            ("optionalDependencies", "optional", ""),
+            ("optionalDependencies", "optional", "@^1"),
         ] {
-            let settings = json!({"overrides":{(format!("host>leaf:{suffix}")):"2.0.0"},"packageExtensions":{"host":{(group):{"leaf":"^1"}}}});
+            let settings = json!({"overrides":{(format!("host>leaf{range}:{suffix}")):"2.0.0"},"packageExtensions":{"host":{(group):{"leaf":"^1"}}}});
             let cfg =
                 WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
             let mut doc = json!({"overrides":settings["overrides"],"packages":{key:{"resolution":{"integrity":integrity}},
@@ -963,6 +960,29 @@ mod role_evidence_tests {
             "leaf",
             "file:vendor/leaf",
             "file:vendor/leaf"
+        ));
+        let directory = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{"leaf@file:vendor/leaf":{}}});
+        assert!(!selector_matches(
+            &directory,
+            &cfg,
+            "leaf",
+            "file:/vendor/leaf",
+            "file:vendor/leaf"
+        ));
+        let archive = json!({"packages":{"leaf@file:vendor/leaf.tgz":{"resolution":{"tarball":"file:vendor/leaf.tgz"}}},"snapshots":{"leaf@file:vendor/leaf.tgz":{}}});
+        assert!(selector_matches(
+            &archive,
+            &cfg,
+            "leaf",
+            "file:./vendor/leaf.tgz",
+            "file:vendor/leaf.tgz"
+        ));
+        assert!(!selector_matches(
+            &archive,
+            &cfg,
+            "leaf",
+            "file:vendor/other.tgz",
+            "file:vendor/leaf.tgz"
         ));
     }
 
@@ -1057,6 +1077,34 @@ mod role_evidence_tests {
             ),
             Err(LockfileError::ResolutionRequired { request: None, .. })
         ));
+    }
+
+    #[test]
+    fn extension_tag_history_uses_the_old_hashed_peer_context() {
+        use crate::model::checksum::{HashStyle, digest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let settings = json!({"overrides":{"host>leaf:prod":"latest"},"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}},"peersSuffixMaxLength":4});
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+        let hash = digest("a@1.0.0", HashStyle::Sha256);
+        let key = format!("host@1.0.0({hash})");
+        let doc = json!({"overrides":settings["overrides"],"settings":{"peersSuffixMaxLength":4},
+            "packages":{"host@1.0.0":{"resolution":{"integrity":integrity},"peerDependencies":{"a":"*","leaf":"*"}},"a@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}}},
+            "snapshots":{(&key):{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},"a@1.0.0":{},"leaf@1.0.0":{}},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1","version":format!("1.0.0({hash})")},"a":{"specifier":"1","version":"1.0.0"}}}}});
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},"peerDependencies":{"a":"*","leaf":"*"},"dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        assert!(
+            plan_converge(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                Some(&doc),
+                (&doc, &cfg),
+                Some(&registry)
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]

@@ -49,9 +49,16 @@ fn manifest_neutral_diff(text: &str) -> bool {
             !path.is_empty()
                 && !path.contains(['\\', '\"'])
                 && !path.chars().any(char::is_whitespace)
-                && path
-                    .split('/')
-                    .all(|part| !matches!(part, "" | "." | ".." | "package.json"))
+                && path.split('/').all(|part| {
+                    // Neutrality must hold on every supported filesystem,
+                    // not only a case-sensitive checkout.
+                    !matches!(part, "" | "." | "..")
+                        && part.is_ascii()
+                        && !part.eq_ignore_ascii_case("package.json")
+                        && !part.ends_with('.')
+                        && !part.contains(':')
+                        && !part.chars().any(char::is_control)
+                })
         })
     };
     let mut files = 0usize;
