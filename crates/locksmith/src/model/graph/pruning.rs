@@ -330,7 +330,8 @@ pub(crate) fn restore_baseline_orphans(
     }
     let (snaps, pkgs) = reachable_refs(baseline, true);
     let mut roots = collect_unreached_set(baseline, "snapshots", &snaps);
-    let packages = collect_unreached_set(baseline, "packages", &pkgs);
+    let mut packages = collect_unreached_set(baseline, "packages", &pkgs);
+    packages.retain(|key| document["packages"].get(key).is_some() || compatible(key));
     if roots.is_empty() && packages.is_empty() {
         return Ok(());
     }
@@ -392,6 +393,27 @@ pub(crate) fn restore_baseline_orphans(
         .copied()
         .chain(live.iter().map(|key| key.as_str()))
         .collect();
+    // A candidate-only orphan outside the assembled closure is discarded.
+    // It cannot veto restoration. References from surviving candidate records
+    // (including candidate records adopted through baseline orphan roots) can.
+    let competing = super::competing_named_targets(candidate, |key| combined.contains(key));
+    blocked.extend(
+        competing
+            .iter()
+            .filter_map(|name| closure.snapshots.get(name.as_str()).copied()),
+    );
+    if !blocked.is_empty() {
+        closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
+        closure = RestorationClosure::walk(candidate, baseline, &roots);
+    }
+    // Candidate reference constraints are authoritative. Only their surviving
+    // selected closure may veto a source-local baseline reference.
+    let combined: HashSet<_> = closure
+        .snapshots
+        .iter()
+        .copied()
+        .chain(live.iter().map(|key| key.as_str()))
+        .collect();
     for &key in &closure.snapshots {
         if candidate["snapshots"].get(key).is_some() {
             continue;
@@ -415,15 +437,6 @@ pub(crate) fn restore_baseline_orphans(
         );
     }
 
-    // A candidate-only orphan outside the assembled closure is discarded.
-    // It cannot veto restoration. References from surviving candidate records
-    // (including candidate records adopted through baseline orphan roots) can.
-    let competing = super::competing_named_targets(candidate, |key| combined.contains(key));
-    blocked.extend(
-        competing
-            .iter()
-            .filter_map(|name| closure.snapshots.get(name.as_str()).copied()),
-    );
     if !blocked.is_empty() {
         // Propagate along the actual selected-record graph. A shared
         // candidate record's outgoing edges are not the baseline's edges.

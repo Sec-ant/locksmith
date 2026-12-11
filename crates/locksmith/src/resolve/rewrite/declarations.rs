@@ -744,7 +744,7 @@ pub(super) fn extend_dependencies(
             let Some(role) = projections.transition(name, recorded_group) else {
                 continue;
             };
-            (role, projections.retains_promoted_pin(name, recorded_group))
+            (role, projections.prefers_recorded_pin(name, recorded_group))
         };
         let had_peer = package["peerDependencies"].get(name).is_some();
         if had_peer {
@@ -1005,6 +1005,47 @@ mod transition_contracts {
         )
         .unwrap();
         assert!(graph::dependency(&result, "leaf").is_none());
+    }
+
+    #[test]
+    fn widened_optional_selector_prefers_compatible_recorded_release() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let runner = "12.29.0".parse().unwrap();
+        let before_doc = json!({"overrides":{"host>leaf:optional":"^1.1"},"packages":{key:{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{"integrity":integrity}},"leaf@1.2.0":{"resolution":{"integrity":integrity}}},"snapshots":{key:{"optionalDependencies":{"leaf":"1.2.0"}},"leaf@1.0.0":{},"leaf@1.2.0":{}}});
+        let final_doc = json!({"overrides":{"host>leaf:optional":"^1"}});
+        let before = WorkspaceConfig::from_pnpm_version(&before_doc, &runner).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&final_doc, &runner).unwrap();
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        let sources = stage_sources(
+            [&before_doc; 4],
+            [&before; 4],
+            &final_doc,
+            &after,
+            Some(&registry),
+        );
+        let mut result = before_doc["snapshots"][key].clone();
+        let mut previous = SnapshotProviders {
+            source: None,
+            providers: Default::default(),
+        };
+        let mut peers = peer::Merger::new([Some(&before_doc); 3]);
+        extend_dependencies(
+            key,
+            0,
+            &mut result,
+            &mut previous,
+            &final_doc,
+            &sources,
+            &mut peers,
+        )
+        .unwrap();
+        assert_eq!(
+            graph::dependency(&result, "leaf"),
+            Some(("optionalDependencies", "1.2.0"))
+        );
     }
 
     #[test]

@@ -84,6 +84,10 @@ enum Constraint<'a> {
         peer_metadata: bool,
         spec: std::borrow::Cow<'a, str>,
     },
+    RetainOnly {
+        group: &'static str,
+        spec: std::borrow::Cow<'a, str>,
+    },
     InstalledWitness(&'a Value),
 }
 
@@ -162,14 +166,16 @@ fn plan_inner(
             )
         })?;
         let identity = serde_json::json!({"name":parent,"version":version});
-        for (name, value) in &fields[0] {
+        let names: BTreeSet<_> = fields[0].keys().chain(fields[1].keys()).copied().collect();
+        for name in names {
+            let (extension_group, value) =
+                config::ordinary_extension(&fields, name).expect("ordinary extension name");
             let relevant = overrides.relevant(name, parent, version);
             let group_qualified = relevant.iter().any(|rule| rule.requires_authored_group());
-            if fields[1].contains_key(name)
-                || !group_qualified
-                    && (fields[2].contains_key(name)
-                        || pkg["peerDependencies"].get(*name).is_some())
-            {
+            let has_peer_role = fields[2].contains_key(name)
+                || pkg["peerDependencies"].get(name).is_some()
+                || pkg["peerDependenciesMeta"].get(name).is_some();
+            if !group_qualified && (extension_group != "dependencies" || has_peer_role) {
                 continue;
             }
             let constraint = if group_qualified {
@@ -181,6 +187,23 @@ fn plan_inner(
                     && registry.is_some_and(|r| r.manifest_unavailable(release))
                 {
                     Some(Constraint::InstalledWitness(donor))
+                } else if preserve_recorded_tags
+                    && !has_peer_role
+                    && registry.is_none_or(|r| !r.releases.contains_key(release))
+                    && manifest::OverrideTarget::fixed_for_recorded_group(
+                        &relevant,
+                        extension_group,
+                    )
+                    && let Some(declaration) = value.as_str()
+                    && let Some(spec) =
+                        overrides.apply(&identity, ".", name, declaration, Some(extension_group))?
+                {
+                    // Repair has checked the existing configuration and reachable
+                    // records. This evidence permits retention only, never a rewrite.
+                    Some(Constraint::RetainOnly {
+                        group: extension_group,
+                        spec,
+                    })
                 } else {
                     use super::published::{ExposedDependency, KnownDependencyRole};
                     let declaration = publications.dependency(
@@ -229,13 +252,15 @@ fn plan_inner(
                         let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
                         authored_group.is_some() || selector.parse::<node_semver::Version>().is_ok()
                     }
-                    Constraint::InstalledWitness(_) | Constraint::Absent => true,
+                    Constraint::InstalledWitness(_)
+                    | Constraint::Absent
+                    | Constraint::RetainOnly { .. } => true,
                 }
             {
                 constraints
                     .entry(release.as_str())
                     .or_insert_with(Vec::new)
-                    .push((*name, constraint));
+                    .push((name, constraint));
             }
         }
     }
@@ -266,6 +291,41 @@ fn plan_inner(
                         return Err(crate::model::error::missing(
                             &["snapshots", key, name],
                             "recorded dependency was removed by the verified publication rules",
+                        ));
+                    }
+                    continue;
+                }
+                Constraint::RetainOnly { group, spec } => {
+                    let retained = match edge {
+                        None => *group == "optionalDependencies",
+                        Some((recorded, reference)) => {
+                            recorded == *group
+                                && (selector_matches(doc, cfg, name, spec, reference)
+                                    || super::published::registry_tag(cfg, name, spec).is_some_and(
+                                        |(target, _)| {
+                                            pin::version_from_pin(
+                                                name,
+                                                target,
+                                                pin::package_key(reference),
+                                            )
+                                            .is_some_and(|v| cfg.valid_version(v))
+                                        },
+                                    ))
+                        }
+                    };
+                    if !retained {
+                        let release = pin::package_key(key);
+                        let lookup = if registry.is_some_and(|r| r.manifest_unavailable(release)) {
+                            None
+                        } else {
+                            crate::RegistryRequest::manifest(release)
+                        };
+                        return Err(super::published::request(
+                            crate::model::error::missing(
+                                &["snapshots", key, name],
+                                "original declaration is needed to repair a group-qualified extension",
+                            ),
+                            lookup,
                         ));
                     }
                     continue;
@@ -313,9 +373,8 @@ fn plan_inner(
             }
             // Repair preserves an already locked release of the declared
             // target, even when the registry has since advanced its tag.
-            let tag_target =
-                authored_group.and_then(|_| super::published::registry_tag(cfg, name, spec));
-            if let Some((target, tag)) = tag_target
+            if let Some(group) = authored_group
+                && let Some((target, _)) = super::published::registry_tag(cfg, name, spec)
                 && edge.is_some_and(|(_, reference)| {
                     pin::version_from_pin(name, target, pin::package_key(reference))
                         .is_some_and(|version| cfg.valid_version(version))
@@ -323,25 +382,20 @@ fn plan_inner(
             {
                 let unchanged = if let Some(((base, before), previous)) =
                     baseline.zip(baseline_rules.as_ref())
-                    && super::published::registry_tag(before, name, spec) == Some((target, tag))
-                    && !before.resolution.has_pnpmfile()
-                    && registry.is_some_and(|r| !r.hook_processed)
-                    && base["snapshots"]
-                        .get(key)
-                        .is_some_and(|record| graph::dependency(record, name) == edge)
-                    && graph::same_package(
-                        &base["packages"][pin::package_key(key)],
-                        &doc["packages"][pin::package_key(key)],
-                    ) {
-                    use super::published::{ExposedDependency, KnownDependencyRole};
-                    let declaration = baseline_publications.dependency(
+                {
+                    let release = pin::package_key(key);
+                    baseline_publications.retains_tag(
                         (registry, before, previous),
-                        &base["packages"][pin::package_key(key)],
-                        key,
-                        name,
-                        "original declaration is needed to verify a retained tag",
-                    )?;
-                    matches!(declaration.role, KnownDependencyRole::Present(ExposedDependency::Ordinary { group, specifier, .. }) if Some(group) == authored_group && specifier == spec.as_ref())
+                        cfg,
+                        (&base["packages"][release], &doc["packages"][release]),
+                        [key, name, group, spec],
+                        [
+                            base["snapshots"]
+                                .get(key)
+                                .and_then(|record| graph::dependency(record, name)),
+                            edge,
+                        ],
+                    )
                 } else {
                     false
                 };
@@ -361,21 +415,7 @@ fn plan_inner(
                 None
             };
             let spec = exact.as_deref().unwrap_or(spec.as_ref());
-            if edge.is_some_and(|(_, pin)| {
-                if spec.starts_with("link:") {
-                    workspace_links::same_link_target(spec, pin)
-                } else if catalog::is_tarball_url(spec) {
-                    catalog::tarball_snapshot_key(name, spec, pin)
-                        .and_then(|key| doc["packages"].get(pin::package_key(&key)))
-                        .and_then(|record| record["version"].as_str())
-                        .is_some_and(|version| {
-                            catalog::tarball_record_matches(doc, name, spec, pin, version)
-                                == Some(true)
-                        })
-                } else {
-                    catalog::accepts_pin(name, spec, pin, doc, cfg)
-                }
-            }) {
+            if edge.is_some_and(|(_, pin)| selector_matches(doc, cfg, name, spec, pin)) {
                 continue;
             }
             // Publication-backed ranges must be checked even when the
@@ -500,6 +540,45 @@ fn plan_inner(
         }
     }
     Ok(plan)
+}
+
+/// Check the actual locked artifact for non-registry selectors, rather than
+/// interpreting an opaque spelling as a registry range.
+fn selector_matches(
+    doc: &Value,
+    cfg: &WorkspaceConfig,
+    name: &str,
+    spec: &str,
+    reference: &str,
+) -> bool {
+    if spec.starts_with("link:") {
+        return workspace_links::same_link_target(spec, reference);
+    }
+    if let Some(path) = spec.strip_prefix("file:") {
+        let Some((_, recorded)) = pin::file_pin(name, reference) else {
+            return false;
+        };
+        let expected = graph::linked_importer(".", path);
+        if graph::linked_importer(".", recorded) != expected {
+            return false;
+        }
+        let key = graph::snapshot_key(name, reference, graph::section(doc, "snapshots"));
+        let resolution = &doc["packages"][pin::package_key(&key)]["resolution"];
+        return doc["snapshots"].get(&key).is_some()
+            && resolution["type"] == "directory"
+            && resolution["directory"]
+                .as_str()
+                .is_some_and(|directory| graph::linked_importer(".", directory) == expected);
+    }
+    if catalog::is_tarball_url(spec) {
+        return catalog::tarball_snapshot_key(name, spec, reference)
+            .and_then(|key| doc["packages"].get(pin::package_key(&key)))
+            .and_then(|record| record["version"].as_str())
+            .is_some_and(|version| {
+                catalog::tarball_record_matches(doc, name, spec, reference, version) == Some(true)
+            });
+    }
+    catalog::accepts_pin(name, spec, reference, doc, cfg)
 }
 
 fn verify_provider(
@@ -804,6 +883,90 @@ mod role_evidence_tests {
         ));
     }
     #[test]
+    fn healthy_fixed_group_extensions_can_be_retained_offline_but_not_rewritten() {
+        use crate::model::graph::RawGraph;
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        for (group, suffix) in [
+            ("dependencies", "prod"),
+            ("optionalDependencies", "optional"),
+        ] {
+            let settings = json!({"overrides":{(format!("host>leaf:{suffix}")):"2.0.0"},"packageExtensions":{"host":{(group):{"leaf":"^1"}}}});
+            let cfg =
+                WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+            let mut doc = json!({"overrides":settings["overrides"],"packages":{key:{"resolution":{"integrity":integrity}},
+                "leaf@1.0.0":{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}}},
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "snapshots":{key:{(group):{"leaf":"2.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+            let check = |doc: &Value, registry: Option<&RegistryMetadata>| {
+                let graph = RawGraph::new(doc, DocumentKind::Project)
+                    .check_scope(&BTreeSet::from([".".to_owned()]))
+                    .unwrap();
+                plan_scoped(&graph, &cfg, registry)
+            };
+            assert!(check(&doc, None).unwrap().is_empty());
+            doc["snapshots"][key][group]["leaf"] = "1.0.0".into();
+            assert!(matches!(
+                check(&doc, None),
+                Err(LockfileError::ResolutionRequired {
+                    request: Some(_),
+                    ..
+                })
+            ));
+            let mut skipped = RegistryMetadata::default();
+            skipped.skip_manifest("host", "1.0.0");
+            assert!(matches!(
+                check(&doc, Some(&skipped)),
+                Err(LockfileError::ResolutionRequired { request: None, .. })
+            ));
+            let mut registry = RegistryMetadata::default();
+            registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+            let proposal = check(&doc, Some(&registry)).unwrap();
+            assert!(!proposal.is_empty());
+            proposal.apply(&mut doc);
+            assert_eq!(doc["snapshots"][key][group]["leaf"], "2.0.0");
+            doc["snapshots"][key] = json!({});
+            assert_eq!(check(&doc, None).is_ok(), group == "optionalDependencies");
+        }
+    }
+
+    #[test]
+    fn directory_selector_uses_the_locked_artifact_location() {
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &"12.29.0".parse().unwrap()).unwrap();
+        let mut doc = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{"leaf@file:vendor/leaf":{}}});
+        assert!(selector_matches(
+            &doc,
+            &cfg,
+            "leaf",
+            "file:./vendor/leaf",
+            "file:vendor/leaf"
+        ));
+        assert!(!selector_matches(
+            &doc,
+            &cfg,
+            "leaf",
+            "file:vendor/other",
+            "file:vendor/leaf"
+        ));
+        assert!(!selector_matches(
+            &doc,
+            &cfg,
+            "leaf",
+            "file:vendor/leaf",
+            "1.0.0"
+        ));
+        doc["packages"]["leaf@file:vendor/leaf"]["resolution"]["directory"] = "vendor/other".into();
+        assert!(!selector_matches(
+            &doc,
+            &cfg,
+            "leaf",
+            "file:vendor/leaf",
+            "file:vendor/leaf"
+        ));
+    }
+
+    #[test]
     fn ordinary_extension_pin_is_checked_when_publication_also_has_peer_metadata() {
         let key = "host@1.0.0";
         let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
@@ -936,6 +1099,7 @@ mod role_evidence_tests {
         let scope = graph::RawGraph::new(&doc, DocumentKind::Project)
             .check_scope(&BTreeSet::from([".".to_owned()]))
             .unwrap();
+        assert!(plan_scoped(&scope, &cfg, None).unwrap().is_empty());
         registry.insert(&RegistryRequest::Version{name:"replacement".into(),selector:"latest".into()},
             json!({"name":"replacement","version":"3.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/replacement-3.tgz"}}),
             "https://example.org/",false).unwrap();
@@ -957,6 +1121,17 @@ mod role_evidence_tests {
         );
         let mut changed_base = doc.clone();
         changed_base["snapshots"][key]["dependencies"]["leaf"] = "replacement@1.0.0".into();
+        assert!(
+            plan_converge(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                Some(&doc),
+                (&changed_base, &cfg),
+                Some(&registry)
+            )
+            .is_err()
+        );
+        changed_base["snapshots"][key] = json!({});
         assert!(
             plan_converge(
                 graph::RawGraph::new(&doc, DocumentKind::Project),

@@ -761,7 +761,7 @@ mod generated {
             "snapshots":{"a@1.0.0":{"dependencies":{"b":"1.0.0"}},"b@1.0.0":{}}});
         let targets = BTreeSet::from(["a@1.0.0", "b@1.0.0"]);
         let reverse = ReverseOwners::new(&doc);
-        for budget in [0, 1, usize::MAX] {
+        for budget in [0, 1, 2, usize::MAX] {
             let mut owners = BTreeSet::new();
             reverse.visit_budgeted(&targets, budget, |target, owner| {
                 assert!(owners.insert((target, owner)));

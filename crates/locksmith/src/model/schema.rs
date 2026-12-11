@@ -3,7 +3,10 @@ mod workspace_paths;
 
 pub(crate) use workspace_paths::{linked_importer, relative_path};
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde_json::Map;
 
@@ -379,10 +382,15 @@ pub(crate) fn parent_matches(selector: &str, name: &str, version: &str) -> bool 
 /// neither of which is fully represented in an importer.
 pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<(&str, &str), &str> {
     let mut candidates = BTreeMap::new();
+    let mut generic_names = BTreeSet::new();
+    let mut ambiguous_names = BTreeSet::new();
     let rules = section(document, "overrides");
     for (rule, value) in rules.into_iter().flatten() {
         let (rule, group) = OverrideGroup::split(rule);
         let (parent, name, range) = override_selector(rule);
+        if group.is_none() && parent.is_none() && range.is_none() && !generic_names.insert(name) {
+            ambiguous_names.insert(name);
+        }
         if group.is_none()
             && parent.is_none()
             && range.is_none()
@@ -411,6 +419,7 @@ pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<(&str, &str)
             }
         }
     }
+    candidates.retain(|(_, name), _| !ambiguous_names.contains(name));
     candidates
 }
 

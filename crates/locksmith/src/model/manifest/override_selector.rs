@@ -34,7 +34,11 @@ pub(crate) fn npm_range_membership(
 /// The native strict parser uses npm's normalized conjunctions, followed by
 /// the native version domain. Keep this separate from loose registry parsing.
 pub(crate) fn native_strict_range(text: &str) -> Option<node_semver::Range> {
-    native_range_from_sets(&parse_branches(text, NpmRangeSyntax::OrderedWildcards)?)
+    native_range_from_sets(&parse_branches_in_domain(
+        text,
+        NpmRangeSyntax::OrderedWildcards,
+        true,
+    )?)
 }
 
 fn native_range_from_sets(sets: &ComparatorSets) -> Option<node_semver::Range> {
@@ -53,7 +57,6 @@ fn native_range_from_sets(sets: &ComparatorSets) -> Option<node_semver::Range> {
                 Operator::LessEqual => "<=",
             };
             let version = bound.version.to_string();
-            version.parse::<node_semver::Version>().ok()?;
             let term = Range::parse(format!("{prefix}{version}")).ok()?;
             current = current.and_then(|old| old.intersect(&term));
         }
@@ -118,7 +121,7 @@ impl<'a> OverrideRange<'a> {
         let npm = syntax.and_then(|syntax| NpmRange::parse_with_syntax(text, syntax));
         let strict_native = policy.strict_native_semver_ranges();
         let native_sets = strict_native
-            .then(|| parse_branches(text, NpmRangeSyntax::OrderedWildcards))
+            .then(|| parse_branches_in_domain(text, NpmRangeSyntax::OrderedWildcards, true))
             .flatten();
         let native = native_sets.as_ref().and_then(native_range_from_sets);
         Self {
@@ -513,11 +516,21 @@ fn null_set(set: &ComparatorSet) -> bool {
 }
 
 fn parse_branches(text: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSets> {
+    parse_branches_in_domain(text, syntax, false)
+}
+
+fn parse_branches_in_domain(
+    text: &str,
+    syntax: NpmRangeSyntax,
+    native: bool,
+) -> Option<ComparatorSets> {
     // Rust and js-semver accept NEL as whitespace; ECMAScript does not.
     if text.contains('') {
         return None;
     }
-    text.split("||").map(|arm| parse_arm(arm, syntax)).collect()
+    text.split("||")
+        .map(|arm| parse_arm(arm, syntax, native))
+        .collect()
 }
 
 fn parse_extended(text: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSets> {
@@ -597,6 +610,24 @@ fn version_build(atom: &str) -> Option<&str> {
         return None;
     }
     Some(version)
+}
+
+/// Validate every strict native operand before the conjunction can
+/// simplify into an empty set, while retaining npm's normalized semantics.
+/// pnpm's strict wrapper already desugars ordered major wildcards to null
+/// from 12.22; the underlying loose native range behavior differs.
+fn parse_domain_atom(atom: &str, syntax: NpmRangeSyntax, native: bool) -> Option<ComparatorSet> {
+    let parsed = parse_versioned_atom(atom, syntax)?;
+    if native {
+        for bound in parsed.iter().flatten() {
+            bound
+                .version
+                .to_string()
+                .parse::<node_semver::Version>()
+                .ok()?;
+        }
+    }
+    Some(parsed)
 }
 
 fn parse_versioned_atom(atom: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
@@ -701,11 +732,11 @@ fn hyphen_endpoint(endpoint: &str, upper: bool) -> Option<Cow<'_, str>> {
 /// js-semver for every complete comparator expression, preserving AND
 /// rather than treating individual expressions as ranges whose answers
 /// can be unioned.
-fn parse_arm(arm: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
+fn parse_arm(arm: &str, syntax: NpmRangeSyntax, native: bool) -> Option<ComparatorSet> {
     let arm = arm.trim_matches(npm_whitespace);
     // Common exact, partial, caret, and tilde ranges have one atom.
     if !arm.contains('+') && !arm.chars().any(npm_whitespace) {
-        return parse_versioned_atom(arm, syntax);
+        return parse_domain_atom(arm, syntax, native);
     }
     // npm collapses whitespace before removing build metadata. A detached
     // build token can therefore leave extra separator whitespace behind.
@@ -765,7 +796,10 @@ fn parse_arm(arm: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
     let mut seen = BTreeSet::new();
     let mut comparators = Vec::new();
     for atom in atoms {
-        for comparator in parse_versioned_atom(&atom, syntax)?.into_iter().flatten() {
+        for comparator in parse_domain_atom(&atom, syntax, native)?
+            .into_iter()
+            .flatten()
+        {
             if seen.insert(comparator.clone()) {
                 comparators.push(Some(comparator));
             }
@@ -1070,6 +1104,25 @@ mod tests {
         assert!(native_strict_range("latest").is_none());
         assert!(native_strict_range("1.0.900719925474100").is_none());
         assert!(native_strict_range("* || 1.0.900719925474100").is_none());
+    }
+
+    #[test]
+    fn strict_native_override_wildcards_keep_union_conjunctions() {
+        for runner in ["12.22.0", "12.27.0", "12.28.0", "12.29.0"] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &serde_json::json!({}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            let ordered = OverrideRange::new(">*", &config);
+            let stable = OverrideRange::new("^1", &config);
+            assert!(!ordered.matches_release("1.2.0"));
+            assert!(!ordered.matches_release("0.0.0"));
+            assert!(!ordered.covers(Some(&stable)));
+            let union = OverrideRange::new(">* || ^4", &config);
+            assert!(union.matches_release("4.1.0"));
+            assert!(!union.matches_release("1.2.0"));
+        }
     }
 
     #[test]

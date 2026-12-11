@@ -358,30 +358,20 @@ impl Projector<'_> {
                 if old_edge == installed_edge && fixed_before()?.as_deref() == Some(spec) {
                     continue;
                 }
-                if old_edge == installed_edge
-                    && has_publication
-                    && registry.is_some_and(|r| !r.hook_processed)
-                {
-                    let previous = self.publications[0].dependency(
+                if has_publication
+                    && self.publications[0].retains_tag(
                         (
                             self.registry,
                             self.baseline_overrides.configuration(),
                             &self.baseline_overrides,
                         ),
-                        &base["packages"][pkg],
-                        old,
-                        name,
-                        "original declaration is needed to verify a retained tag",
-                    )?;
-                    use resolve::published::{ExposedDependency, KnownDependencyRole};
-                    if matches!(
-                        previous.role,
-                        KnownDependencyRole::Present(ExposedDependency::Ordinary {
-                            group: authored_group, specifier, ..
-                        }) if authored_group == group && specifier == spec
-                    ) {
-                        continue;
-                    }
+                        self.config,
+                        (&base["packages"][pkg], new_pkg),
+                        [old, name, group, spec],
+                        [old_edge, installed_edge],
+                    )
+                {
+                    continue;
                 }
                 constraint = resolve::published::selected_tag(
                     self.registry,

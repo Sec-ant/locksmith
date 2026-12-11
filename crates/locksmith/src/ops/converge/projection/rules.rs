@@ -615,6 +615,8 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
     let mut samples = std::collections::HashMap::new();
     let mut group_edits = std::collections::HashMap::<&str, Vec<&str>>::new();
     let mut peer_contexts = None;
+    let mut previous_publications =
+        resolve::published::PublicationProjectionCache::with_patches(neutral_patches.clone());
     let mut publications =
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches);
     for (key, body) in graph::section(base, "snapshots").into_iter().flatten() {
@@ -758,6 +760,25 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                         || overridden
                         || previous_edge.is_none() =>
                 {
+                    if published_group.ordinary(true)
+                        && published_group
+                            .group()
+                            .is_none_or(|expected| expected == group)
+                        && previous_publications.retains_tag(
+                            (registry, before, &previous),
+                            after,
+                            (&base["packages"][pkg], new_pkg),
+                            [key, name, group, s],
+                            [
+                                base["snapshots"]
+                                    .get(key)
+                                    .and_then(|record| super::dependency(record, name)),
+                                pin,
+                            ],
+                        )
+                    {
+                        continue;
+                    }
                     let exact = if published_group.ordinary(true) {
                         resolve::published::selected_tag(
                             registry,
@@ -861,6 +882,33 @@ mod override_transition_contracts {
             check(&donor, &registry),
             Err(LockfileError::ResolutionRequired { request: None, .. })
         ));
+    }
+
+    #[test]
+    fn adding_an_inapplicable_peer_rule_preserves_the_ordinary_tag_pin() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let runner = "12.29.0".parse().unwrap();
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let before_doc = json!({"overrides":{"host>leaf:prod":"npm:replacement@latest"}});
+        let after_doc =
+            json!({"overrides":{"host>leaf:prod":"npm:replacement@latest","host>leaf:peer":"^2"}});
+        let before = WorkspaceConfig::from_pnpm_version(&before_doc, &runner).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&after_doc, &runner).unwrap();
+        let base = json!({"overrides":before_doc["overrides"],"packages":{"host@1.0.0":{"resolution":{"integrity":integrity}}},"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"replacement@1.0.0"}}}});
+        let mut donor = base.clone();
+        donor["overrides"] = after_doc["overrides"].clone();
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},"dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        registry.insert(&RegistryRequest::Version{name:"replacement".into(),selector:"latest".into()},json!({"name":"replacement","version":"2.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/replacement.tgz"}}),"https://example.org/",false).unwrap();
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        check_installed_rules(
+            [&base, &donor],
+            [&before, &after],
+            &policy,
+            &BTreeSet::from(["leaf"]),
+            Some(&registry),
+        )
+        .unwrap();
     }
 
     #[test]

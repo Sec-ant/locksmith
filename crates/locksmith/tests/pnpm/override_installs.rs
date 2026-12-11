@@ -2415,3 +2415,112 @@ fn authored_roles_survive_combined_extension_and_group_changes() {
         },
     );
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn strict_native_parent_wildcards_match_native_install() {
+    use super::generated_installs::{native_install, with_registry};
+    use std::collections::BTreeMap;
+    let runner = super::pnpm_version();
+    if runner < &"12.22.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            for (i, selector) in [">*", ">x", ">=*", "^1"].into_iter().enumerate() {
+                let dir = root.path().join(format!("wildcard-{i}"));
+                fs::create_dir(&dir).unwrap();
+                let settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{(format!("consumer@{selector}>leaf")):"2.0.0"}});
+                let manifest = json!({"name":"consumer","version":"1.0.0","private":true,"dependencies":{"leaf":"1.0.0"}});
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                let lock = native_install(&dir, &root.path().join("store"), registry, false);
+                let expected = if i < 2 { "1.0.0" } else { "2.0.0" };
+                assert_eq!(
+                    lock.project().unwrap()["importers"]["."]["dependencies"]["leaf"]["version"],
+                    expected,
+                    "{selector} {runner}"
+                );
+                lock.validate_workspace(
+                    &BTreeMap::from([(".".into(), manifest)]),
+                    &Default::default(),
+                    &cfg(&settings),
+                    &BTreeMap::new(),
+                    Default::default(),
+                    |_| Ok(None),
+                )
+                .unwrap();
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn healthy_native_group_extensions_repair_offline_without_publication() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{RepairContext, repair};
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![
+            json!({"name":"host","version":"1.0.0"}),
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            for (case, field, suffix, selector) in [
+                ("prod", "dependencies", "prod", "2.0.0"),
+                ("optional", "optionalDependencies", "optional", "2.0.0"),
+                ("tag", "dependencies", "prod", "npm:leaf@latest"),
+                ("file", "dependencies", "prod", "file:vendor/leaf"),
+            ] {
+                let dir = root.path().join(case);
+                fs::create_dir(&dir).unwrap();
+                if case == "file" {
+                    fs::create_dir_all(dir.join("vendor/leaf")).unwrap();
+                    fs::write(
+                        dir.join("vendor/leaf/package.json"),
+                        json!({"name":"leaf","version":"2.0.0"}).to_string(),
+                    )
+                    .unwrap();
+                }
+                let settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{(format!("host>leaf:{suffix}")):selector},"packageExtensions":{"host":{(field):{"leaf":"^1"}}}});
+                let manifest = json!({"name":"fixture","version":"1.0.0","private":true,"dependencies":{"host":"1.0.0"}});
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                let lock = native_install(&dir, &root.path().join("store"), registry, false);
+                let pin = lock.project().unwrap()["snapshots"]["host@1.0.0"][field]["leaf"]
+                    .as_str()
+                    .unwrap();
+                if case == "file" {
+                    assert!(pin.starts_with("file:vendor/leaf"), "{pin}");
+                } else {
+                    assert!(pin.ends_with("2.0.0"), "{pin}");
+                }
+                let original = fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
+                let configuration = cfg(&settings);
+                let context = RepairContext {
+                    manifests: &BTreeMap::from([(".".into(), manifest)]),
+                    configuration: &configuration,
+                    patches: &BTreeMap::new(),
+                    parents: &[],
+                    registry: None,
+                    no_orphans: false,
+                };
+                let repaired = repair(&original, &context).unwrap();
+                assert_eq!(repaired.to_yaml(Default::default()).unwrap(), original);
+            }
+        },
+    );
+}

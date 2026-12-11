@@ -480,6 +480,15 @@ impl OverrideTarget<'_> {
         self.group.is_some()
     }
 
+    /// A checked ordinary edge can attest an unambiguous fixed group rule,
+    /// but cannot recover a publication-specific ranged or alternate role.
+    pub(crate) fn fixed_for_recorded_group(rules: &[&Self], field: &str) -> bool {
+        !rules.is_empty()
+            && rules.iter().all(|rule| {
+                rule.range.is_none() && rule.group.is_none_or(|group| group.matches(field))
+            })
+    }
+
     pub(crate) fn is_conditional(&self) -> bool {
         self.range.is_some() || self.group.is_some()
     }
@@ -1277,6 +1286,16 @@ mod override_contracts {
         assert_eq!(overrides.get(&("devDependencies", "leaf")), Some(&"2.0.0"));
         assert!(!overrides.contains_key(&("optionalDependencies", "leaf")));
         assert!(!overrides.contains_key(&("dependencies", "leaf")));
+    }
+
+    #[test]
+    fn ambiguous_generic_names_are_left_to_runner_aware_validation() {
+        let doc = json!({"overrides":{"leaf":"2.0.0"," leaf ":"3.0.0","other":"1.0.0"}});
+        let overrides = schema::unconditional_overrides(&doc);
+        for group in schema::DEPENDENCY_GROUPS {
+            assert!(!overrides.contains_key(&(group, "leaf")));
+            assert_eq!(overrides.get(&(group, "other")), Some(&"1.0.0"));
+        }
     }
 
     #[test]

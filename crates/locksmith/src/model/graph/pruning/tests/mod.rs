@@ -212,3 +212,49 @@ fn installed_scope_rebuilds_tentative_closures_after_live_reference_vetoes() {
         .check(None)
         .unwrap();
 }
+
+#[test]
+fn only_surviving_candidate_closure_can_veto_baseline_references() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"shared":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"parent@1.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}},"first@extra@1.0.0":{"resolution":{}},"shared@1.0.0":{"resolution":{}}},
+        "snapshots":{"parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}},"child@1.0.0":{},"first@extra@1.0.0":{"dependencies":{"shared":"1.0.0"}},"shared@1.0.0":{}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "packages":{"shared@1.0.0":{"resolution":{}},"alias@child@1.0.0":{"resolution":{}},"extra@1.0.0":{"resolution":{}}},
+        "snapshots":{"shared@1.0.0":{"dependencies":{"alias":"child@1.0.0","first":"extra@1.0.0"}},"alias@child@1.0.0":{},"extra@1.0.0":{}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
+    assert!(result["snapshots"].get("first@extra@1.0.0").is_none());
+    assert!(result["snapshots"].get("shared@1.0.0").is_none());
+    assert!(result["snapshots"].get("alias@child@1.0.0").is_none());
+    assert_eq!(
+        result["snapshots"]["parent@1.0.0"],
+        original["snapshots"]["parent@1.0.0"]
+    );
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}
+
+#[test]
+fn package_only_orphans_need_matching_final_policy() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{}},"packages":{
+        "host@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"^1"}},
+        "other@1.0.0":{"resolution":{}}},"snapshots":{}});
+    let candidate =
+        json!({"lockfileVersion":"9.0","importers":{".":{}},"packages":{},"snapshots":{}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None, |key| key != "host@1.0.0").unwrap();
+    assert!(result["packages"].get("host@1.0.0").is_none());
+    assert_eq!(
+        result["packages"]["other@1.0.0"],
+        original["packages"]["other@1.0.0"]
+    );
+}

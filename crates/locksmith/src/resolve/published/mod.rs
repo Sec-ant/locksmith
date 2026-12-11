@@ -212,7 +212,7 @@ fn published_declarations(
     Ok(declarations)
 }
 
-fn request(error: LockfileError, lookup: Option<RegistryRequest>) -> LockfileError {
+pub(super) fn request(error: LockfileError, lookup: Option<RegistryRequest>) -> LockfileError {
     match error {
         LockfileError::ResolutionRequired { path, message, .. } => {
             LockfileError::ResolutionRequired {
@@ -558,6 +558,43 @@ impl PublicationProjectionCache {
             ..Default::default()
         }
     }
+    /// A historical tag selection remains authoritative only if the exact
+    /// edge, artifact and projected ordinary declaration are unchanged.
+    /// All convergence paths use this same witness contract.
+    pub(crate) fn retains_tag(
+        &mut self,
+        context: PublicationContext<'_, '_>,
+        after: &WorkspaceConfig,
+        packages: (&Value, &Value),
+        [instance, name, group, spec]: [&str; 4],
+        edges: [Option<(&str, &str)>; 2],
+    ) -> bool {
+        let (registry, before, _) = context;
+        let Some((target, tag)) = registry_tag(after, name, spec) else {
+            return false;
+        };
+        let [Some(old), Some(new)] = edges else {
+            return false;
+        };
+        if old != new
+            || new.0 != group
+            || registry_tag(before, name, spec) != Some((target, tag))
+            || before.resolution.has_pnpmfile()
+            || registry.is_none_or(|r| {
+                r.hook_processed || !r.releases.contains_key(pin::package_key(instance))
+            })
+            || packages.0["resolution"] != packages.1["resolution"]
+            || !pin::version_from_pin(name, target, pin::package_key(new.1))
+                .is_some_and(|v| after.valid_version(v))
+        {
+            return false;
+        }
+        self.dependency(
+            context, packages.0, instance, name,
+            "original declaration is needed to verify a retained tag",
+        ).is_ok_and(|declaration| matches!(declaration.role, KnownDependencyRole::Present(ExposedDependency::Ordinary { group: prior, specifier, .. }) if prior == group && specifier == spec))
+    }
+
     pub(crate) fn dependency(
         &mut self,
         (registry, config, rules): PublicationContext<'_, '_>,
@@ -760,6 +797,24 @@ impl PublishedRoleTransitions {
                         })
                     )
                 })
+    }
+
+    /// Keep a compatible locked ordinary optional pin as a preference even
+    /// when its range changes. The resolver validates the final selector.
+    pub(super) fn prefers_recorded_pin(&self, name: &str, recorded_group: Option<&str>) -> bool {
+        self.retains_promoted_pin(name, recorded_group)
+            || (recorded_group == Some("optionalDependencies")
+                && [self.before.role(name), self.after.role(name)]
+                    .into_iter()
+                    .all(|role| {
+                        matches!(
+                            role,
+                            Some(ExposedDependency::Ordinary {
+                                group: "optionalDependencies",
+                                ..
+                            })
+                        )
+                    }))
     }
 
     /// A promoted ordinary edge with the same authored group and selector
