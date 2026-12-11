@@ -324,13 +324,10 @@ fn witnessed_exposed_declaration(
     }
     Some(
         ordinary
-            .map(|(group, reference)| {
-                let reference = pin::package_key(reference);
-                ExposedDependency::Ordinary {
-                    group,
-                    specifier: witnessed_specifier(reference),
-                    peer_metadata,
-                }
+            .map(|(group, reference)| ExposedDependency::Ordinary {
+                group,
+                specifier: witnessed_specifier(reference),
+                peer_metadata,
             })
             .into(),
     )
@@ -341,7 +338,12 @@ fn artifact_specifier(specifier: &str) -> bool {
 }
 
 fn witnessed_specifier(reference: &str) -> String {
-    if reference.starts_with("link:") || artifact_specifier(reference) {
+    let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
+        // A link is a path and never carries a snapshot's peer suffix.
+        return reference.to_owned();
+    };
+    let reference = pin::package_key(locator.as_str());
+    if artifact_specifier(reference) {
         return reference.to_owned();
     }
     match pin::package_parts(reference) {

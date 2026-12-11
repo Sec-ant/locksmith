@@ -2391,3 +2391,55 @@ fn ancestral_artifact_witness_keeps_its_own_package_and_exact_snapshot() {
         }
     }
 }
+
+#[test]
+fn final_link_witness_preserves_parentheses_in_the_directory_name() {
+    use locksmith::WorkspaceConfig;
+    let host = "host@6.0.0";
+    for target in ["link:vendor/real(1)", "link:vendor/real(peer@1)"] {
+        let rules = |value| json!({"host>leaf:optional":value});
+        let mut final_rules = rules(target);
+        final_rules["unused>child:prod"] = json!("1.0.0");
+        let config = |overrides| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":overrides}),
+                &"12.29.0".parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let old = config(rules("-"));
+        let witness = config(rules(target));
+        let final_config = config(final_rules);
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"host":"6.0.0","available":target}}),
+        )]);
+        let mut doc = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":rules("-"),"importers":{".":{"dependencies":{
+                "host":{"specifier":"6.0.0","version":"6.0.0"},"available":{"specifier":target,"version":target}}}},
+            "packages":{host:{"resolution":{"integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="}}},
+            "snapshots":{host:{}}});
+        let branches = Lockfile::parse(&doc.to_string()).unwrap();
+        doc["overrides"] = rules(target);
+        doc["snapshots"][host] = json!({"optionalDependencies":{"leaf":target}});
+        let base = Lockfile::parse(&doc.to_string()).unwrap();
+        let merged = merge(
+            &base,
+            &branches,
+            &branches,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&witness, &old, &old],
+                configuration: &final_config,
+                patches: &BTreeMap::new(),
+                registry: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.project().unwrap()["snapshots"][host]["optionalDependencies"]["leaf"],
+            target
+        );
+    }
+}
