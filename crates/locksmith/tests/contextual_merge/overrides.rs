@@ -2547,3 +2547,54 @@ fn ordinary_link_replacements_keep_the_exact_directory_and_require_a_selected_ta
         }
     }
 }
+
+#[test]
+fn published_ordinary_role_can_select_a_group_qualified_local_link() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let target = "link:vendor/real(1)";
+    let config = |value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":{"host>leaf:prod":value}}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let old = config("3.0.0");
+    let final_config = config(target);
+    let lock=Lockfile::parse(&json!({
+        "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "overrides":{"host>leaf:prod":"3.0.0"},"importers":{".":{"dependencies":{"host":{"specifier":"4.0.0","version":"4.0.0"}}}},
+        "packages":{"host@4.0.0":{"resolution":{"integrity":integrity}},"leaf@3.0.0":{"resolution":{}}},
+        "snapshots":{"host@4.0.0":{"dependencies":{"leaf":"3.0.0"}},"leaf@3.0.0":{}}
+    }).to_string()).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"4.0.0"}}))]);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"4.0.0".into()},json!({
+        "name":"host","version":"4.0.0","dependencies":{"leaf":"3.0.0"},"dist":{"integrity":integrity,"tarball":"https://registry.example/host/-/host-4.0.0.tgz"}
+    }),"https://registry.example/",false).unwrap();
+    let run = |evidence| {
+        merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&old; 3],
+                configuration: &final_config,
+                patches: &BTreeMap::new(),
+                registry: evidence,
+            }),
+        )
+    };
+    assert!(matches!(
+        run(None),
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
+    assert_eq!(
+        run(Some(&registry)).unwrap().project().unwrap()["snapshots"]["host@4.0.0"]["dependencies"]
+            ["leaf"],
+        target
+    );
+}

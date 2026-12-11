@@ -556,6 +556,35 @@ impl SnapshotRepair<'_, '_> {
         }
     }
 
+    fn ordinary_link_proven(
+        &self,
+        edge: SnapshotEdge<'_>,
+        target: &str,
+    ) -> Result<bool, LockfileError> {
+        let SnapshotEdge {
+            group,
+            name,
+            reference,
+        } = edge;
+        if reference.starts_with("link:")
+            || self
+                .sources
+                .final_rules
+                .fixed_link_target(self.parent_name, self.parent_version, name)?
+                .as_deref()
+                .is_some_and(|fixed| same_link_target(fixed, target))
+        {
+            return Ok(true);
+        }
+        use super::published::{ExposedDependency, KnownDependencyRole};
+        Ok(
+            matches!(super::published::effective_role(self.sources,self.package,self.key,name,
+            "the published dependency role is required to install a projected workspace link")?,
+            KnownDependencyRole::Present(ExposedDependency::Ordinary{group:recorded,specifier,peer_metadata:None})
+                if recorded==group && same_link_target(&specifier,target)),
+        )
+    }
+
     fn update_edge(
         &self,
         edge: SnapshotEdge<'_>,
@@ -601,12 +630,7 @@ impl SnapshotRepair<'_, '_> {
             && let Some(target) = expected
                 .as_deref()
                 .filter(|target| target.starts_with("link:"))
-            && (reference.starts_with("link:")
-                || sources
-                    .final_rules
-                    .fixed_link_target(self.parent_name, self.parent_version, name)?
-                    .as_deref()
-                    .is_some_and(|fixed| same_link_target(fixed, target)))
+            && self.ordinary_link_proven(edge, target)?
         {
             if !same_link_target(reference, target) {
                 result[group][name] = Value::String(target.to_owned());
