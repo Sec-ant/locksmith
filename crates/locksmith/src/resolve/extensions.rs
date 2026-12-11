@@ -88,6 +88,8 @@ enum Constraint<'a> {
         group: &'static str,
         spec: Option<std::borrow::Cow<'a, str>>,
         shadowed_optional: bool,
+        shadowed_range: bool,
+        installed: Option<&'a Value>,
     },
     InstalledWitness(&'a Value),
 }
@@ -156,7 +158,7 @@ fn plan_inner(
         if !editable.contains(release.as_str()) {
             continue;
         }
-        let Some((parent, version)) = release.rsplit_once('@') else {
+        let Some((parent, version)) = pin::manifest_identity(release, pkg) else {
             continue;
         };
         let Some(rules) = rules.get(parent) else {
@@ -172,7 +174,7 @@ fn plan_inner(
         let names: BTreeSet<_> = fields[0].keys().chain(fields[1].keys()).copied().collect();
         for name in names {
             let (extension_group, value) =
-                config::ordinary_extension(&fields, name).expect("ordinary extension name");
+                config::ordinary_extension(&fields, name, cfg).expect("ordinary extension name");
             let relevant = overrides.relevant(name, parent, version);
             let group_qualified = relevant.iter().any(|rule| rule.requires_authored_group());
             let has_peer_role = fields[2].contains_key(name)
@@ -190,7 +192,7 @@ fn plan_inner(
                     && registry.is_some_and(|r| r.manifest_unavailable(release))
                 {
                     Some(Constraint::InstalledWitness(donor))
-                } else if preserve_recorded_tags
+                } else if (preserve_recorded_tags || (baseline.is_some() && installed.is_some()))
                     && !has_peer_role
                     && registry.is_none_or(|r| !r.releases.contains_key(release))
                     && manifest::OverrideTarget::compatible_recorded_group(
@@ -202,6 +204,14 @@ fn plan_inner(
                     // Repair has checked the existing configuration and reachable
                     // records. This evidence permits retention only, never a rewrite.
                     Some(Constraint::RetainOnly {
+                        // The final convergence stage can only retain the exact
+                        // checked donor edge; it cannot use this evidence to
+                        // reconstruct another pin or another artifact.
+                        installed: if preserve_recorded_tags {
+                            None
+                        } else {
+                            installed
+                        },
                         group: extension_group,
                         spec: overrides.apply(
                             &identity,
@@ -210,6 +220,9 @@ fn plan_inner(
                             declaration,
                             Some(extension_group),
                         )?,
+                        shadowed_range: relevant
+                            .iter()
+                            .all(|rule| rule.depends_on_authored_range()),
                         shadowed_optional: extension_group == "dependencies"
                             && relevant
                                 .iter()
@@ -310,14 +323,34 @@ fn plan_inner(
                     group,
                     spec,
                     shadowed_optional,
+                    shadowed_range,
+                    installed,
                 } => {
-                    let retained = match (edge, spec.as_deref()) {
+                    // A range-qualified rule may match the extension but not
+                    // the original dependency that shadows it. Under the
+                    // checked recorded policy a present edge is a retention
+                    // witness only; it cannot justify a replacement.
+                    let retained = installed.is_none_or(|donor| {
+                        let release = pin::package_key(key);
+                        donor["packages"].get(release) == doc["packages"].get(release)
+                            && donor["snapshots"]
+                                .get(key)
+                                .is_some_and(|body| graph::dependency(body, name) == edge)
+                    }) && match (edge, spec.as_deref()) {
                         (None, None) => true,
                         (None, Some(_)) => *group == "optionalDependencies",
                         (Some(("optionalDependencies", _)), _)
                             if *shadowed_optional
                                 && (!cfg.runner_semantics().native_resolver()
                                     || spec.is_none()) =>
+                        {
+                            true
+                        }
+                        (Some((recorded, _)), _)
+                            if *shadowed_range
+                                && (recorded == *group
+                                    || recorded == "optionalDependencies"
+                                        && *shadowed_optional) =>
                         {
                             true
                         }
@@ -977,19 +1010,26 @@ mod role_evidence_tests {
             };
             assert!(check(&doc, None).unwrap().is_empty());
             doc["snapshots"][key][group]["leaf"] = "1.0.0".into();
-            assert!(matches!(
-                check(&doc, None),
-                Err(LockfileError::ResolutionRequired {
-                    request: Some(_),
-                    ..
-                })
-            ));
             let mut skipped = RegistryMetadata::default();
             skipped.skip_manifest("host", "1.0.0");
-            assert!(matches!(
-                check(&doc, Some(&skipped)),
-                Err(LockfileError::ResolutionRequired { request: None, .. })
-            ));
+            if range.is_empty() {
+                assert!(matches!(
+                    check(&doc, None),
+                    Err(LockfileError::ResolutionRequired {
+                        request: Some(_),
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    check(&doc, Some(&skipped)),
+                    Err(LockfileError::ResolutionRequired { request: None, .. })
+                ));
+            } else {
+                // A publication with a different selector can shadow this extension.
+                // Checked recorded rules and a present pin authorize retention only.
+                assert!(check(&doc, None).unwrap().is_empty());
+                assert!(check(&doc, Some(&skipped)).unwrap().is_empty());
+            }
             let mut registry = RegistryMetadata::default();
             registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
             let proposal = check(&doc, Some(&registry)).unwrap();
@@ -999,6 +1039,46 @@ mod role_evidence_tests {
             doc["snapshots"][key] = json!({});
             assert_eq!(check(&doc, None).is_ok(), group == "optionalDependencies");
         }
+    }
+
+    #[test]
+    fn checked_donor_can_retain_a_shadowed_range_but_not_a_different_artifact() {
+        let key = "host@1.0.0";
+        let settings = json!({"overrides":{"host>leaf@^1:prod":"1.0.0"},
+            "packageExtensions":{"host":{"dependencies":{"leaf":"^1"},"optionalDependencies":{"leaf":"^2"}}}});
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+        let doc = json!({"overrides":settings["overrides"],"packages":{key:{"resolution":{"integrity":"sha512-existing"}},"leaf@2.0.0":{"resolution":{}}},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "snapshots":{key:{"optionalDependencies":{"leaf":"2.0.0"}},"leaf@2.0.0":{}}});
+        let check = |candidate: &Value, donor: &Value| {
+            plan_converge(
+                graph::RawGraph::new(candidate, DocumentKind::Project),
+                &cfg,
+                Some(donor),
+                (&doc, &cfg),
+                None,
+            )
+        };
+        assert!(check(&doc, &doc).unwrap().is_empty());
+        let mut changed = doc.clone();
+        changed["packages"][key]["resolution"]["integrity"] = "sha512-different".into();
+        assert!(matches!(
+            check(&changed, &doc),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+        changed = doc.clone();
+        changed["snapshots"][key]["optionalDependencies"]["leaf"] = "1.0.0".into();
+        assert!(matches!(
+            check(&changed, &doc),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
     }
 
     #[test]

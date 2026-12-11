@@ -62,6 +62,16 @@ fn published_declarations(
     rules: &manifest::Overrides<'_>,
     config: &WorkspaceConfig,
 ) -> Result<PublishedDeclarations, LockfileError> {
+    project_declarations(raw, key, rules, config, None)
+}
+
+fn project_declarations(
+    raw: &Value,
+    key: &str,
+    rules: &manifest::Overrides<'_>,
+    config: &WorkspaceConfig,
+    only: Option<&str>,
+) -> Result<PublishedDeclarations, LockfileError> {
     // pnpm 9.15.1 removed a package's own name from its peer requirements.
     let exclude_self = config.runner_semantics().excludes_self_peer();
     // pnpm 12 before 12.17 used the promoted selector for an existing optional edge.
@@ -73,6 +83,7 @@ fn published_declarations(
     let mut removed_dependencies = BTreeSet::new();
     let mut removed_optional = BTreeSet::new();
     let mut effective_optional = BTreeSet::new();
+    let mut removed_ordinary = BTreeSet::new();
     for group in ["dependencies", "optionalDependencies", "peerDependencies"] {
         let Some(entries) = raw.get(group) else {
             continue;
@@ -81,6 +92,9 @@ fn published_declarations(
             .as_object()
             .ok_or_else(|| missing(&[key, group], "expected a dependency mapping"))?
         {
+            if only.is_some_and(|only| only != name) {
+                continue;
+            }
             let value = value
                 .as_str()
                 .ok_or_else(|| missing(&[key, group, name], "expected a dependency selector"))?;
@@ -104,6 +118,9 @@ fn published_declarations(
                 None => Some(Cow::Borrowed(value)),
             };
             let Some(mut spec) = spec else {
+                if group != "peerDependencies" {
+                    removed_ordinary.insert(name.as_str());
+                }
                 if group == "dependencies" || (native_duplicate && group == "optionalDependencies")
                 {
                     removed_dependencies.insert(name.as_str());
@@ -208,12 +225,20 @@ fn published_declarations(
             );
         }
     }
+    for (name, declaration) in &mut declarations.ordinary {
+        // A removed sibling can change the surviving storage role even
+        // when its own selector did not match a rule.
+        declaration.overridden |= removed_ordinary.contains(name.as_str());
+    }
     // Optional metadata alone can declare a peer without a selector.
     let fallback = manifest::records_fallback_peers(config);
     for (name, meta) in graph::section(raw, "peerDependenciesMeta")
         .into_iter()
         .flatten()
     {
+        if only.is_some_and(|only| only != name) {
+            continue;
+        }
         if meta["optional"] == true {
             declarations.authored_peers.insert(name.clone());
         }
@@ -639,8 +664,16 @@ impl EffectiveDependencyDeclaration {
 /// but recheck each instance identity and locked artifact before using them.
 #[derive(Default)]
 pub(crate) struct PublicationProjectionCache {
-    releases: HashMap<String, (Option<Value>, PublishedDeclarations)>,
+    releases: HashMap<String, (Option<Value>, ReleaseProjection)>,
     neutral_patches: patch::ManifestNeutralPatches,
+}
+
+// Whole-release projection is reused on the normal path. If one declaration
+// cannot be projected, narrow queries still evaluate the requested name under
+// exactly the same rules, ignoring only entry-local errors for unrelated names.
+enum ReleaseProjection {
+    Complete(PublishedDeclarations),
+    Individual(Value),
 }
 
 pub(crate) type PublicationContext<'a, 'b> = (
@@ -811,8 +844,19 @@ impl PublicationProjectionCache {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let path = ["snapshots", key, name];
                 let raw = published_manifest(registry, config, package, key, &path, reason)?;
-                let projected = published_declarations(&raw, key, rules, config)?;
+                let projected = match published_declarations(&raw, key, rules, config) {
+                    Ok(projected) => ReleaseProjection::Complete(projected),
+                    Err(_) => ReleaseProjection::Individual(raw.into_owned()),
+                };
                 &mut entry.insert((integrity.cloned(), projected)).1
+            }
+        };
+        let individual;
+        let projected = match projected {
+            ReleaseProjection::Complete(projected) => projected,
+            ReleaseProjection::Individual(raw) => {
+                individual = project_declarations(raw, key, rules, config, Some(name))?;
+                &individual
             }
         };
         Ok(EffectiveDependencyDeclaration {
@@ -1407,7 +1451,7 @@ pub(super) fn records(
                 .into_iter()
                 .flat_map(|m| m.keys())
             {
-                if let Some((name, _)) = pin::package_key(key).rsplit_once('@')
+                if let Some((name, _)) = pin::package_parts(pin::package_key(key))
                     && needed.contains(name)
                     && compatible.accepts(key)
                 {
@@ -1946,6 +1990,41 @@ mod declaration_contracts {
                 selector.map(|_| "optionalDependencies")
             );
         }
+    }
+
+    #[test]
+    fn projected_role_is_independent_of_unrelated_publication_declarations() {
+        let key = "host@1.0.0";
+        let doc = json!({"overrides":{"host>leaf:prod":"-"}});
+        let config = WorkspaceConfig::from_pnpm_version(&doc, &"12.29.0".parse().unwrap()).unwrap();
+        let rules = manifest::Overrides::new(&doc, &config);
+        let package = json!({"resolution":{"integrity":"sha512-test"}});
+        let mut registry = RegistryMetadata::default();
+        registry.releases.insert(key.into(),crate::model::registry::Publication{
+            manifest:json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},"optionalDependencies":{"leaf":"^2","other":false},"peerDependenciesMeta":{"independent":{"optional":true}}}),
+            resolution:package["resolution"].clone(),
+        });
+        let mut cache = PublicationProjectionCache::default();
+        let context = (Some(&registry), &config, &rules);
+        let leaf = cache
+            .dependency(context, &package, key, "leaf", "role")
+            .unwrap();
+        assert!(leaf.overridden);
+        assert!(
+            matches!(leaf.role,KnownDependencyRole::Present(ExposedDependency::Ordinary{group:"optionalDependencies",specifier,..}) if specifier=="^2")
+        );
+        assert!(
+            cache
+                .dependency(context, &package, key, "other", "role")
+                .is_err()
+        );
+        assert!(matches!(
+            cache
+                .dependency(context, &package, key, "absent", "role")
+                .unwrap()
+                .role,
+            KnownDependencyRole::Absent
+        ));
     }
 
     #[test]

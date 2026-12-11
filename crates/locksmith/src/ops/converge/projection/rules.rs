@@ -619,13 +619,17 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches.clone());
     let mut publications =
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches);
-    for (key, body) in graph::section(donor, "snapshots").into_iter().flatten() {
-        let pkg = pin::package_key(key);
-        let Some((parent, version)) = pkg.rsplit_once('@') else {
-            continue;
-        };
+    let packages = graph::section(donor, "snapshots")
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, body)| {
+            let pkg = pin::package_key(key);
+            let new_pkg = &donor["packages"][pkg];
+            let (parent, version) = pin::manifest_identity(pkg, new_pkg)?;
+            Some((key, body, pkg, new_pkg, parent, version))
+        });
+    for (key, body, pkg, new_pkg, parent, version) in packages {
         let old = prior_instances.sources(key).next().map(|(_, body)| body);
-        let new_pkg = &donor["packages"][pkg];
         let expected = if !policy.unchanged(pkg) {
             policy.effective_extensions(pkg).ok_or_else(|| {
                 missing(&["packageExtensions", pkg], "invalid extension declaration")
@@ -671,7 +675,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
         for name in changed_edges {
             let group_changed = changed_groups.contains(&name);
             let required = expected[1][0].get(name);
-            let ext = crate::model::config::ordinary_extension(&expected[1], name)
+            let ext = crate::model::config::ordinary_extension(&expected[1], name, after)
                 .and_then(|(group, value)| value.as_str().map(|spec| (spec, Some(group))));
             let overridden = changed_fixed_rule(
                 &previous,

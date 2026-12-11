@@ -53,7 +53,9 @@ pub(super) fn repair_snapshot(
         return Ok(unchanged(package.clone()));
     }
     let mut previous = snapshot_providers(key, side, body)?;
-    let Some((parent_name, parent_version)) = pin::package_key(key).rsplit_once('@') else {
+    let Some((parent_name, parent_version)) =
+        pin::manifest_identity(pin::package_key(key), package)
+    else {
         return Ok(unchanged(package.clone()));
     };
     let mut result = body.clone();
@@ -554,19 +556,17 @@ impl SnapshotRepair<'_, '_> {
             );
         if own_peer
             && needs_configuration
-            && !pin::package_key(&old_key)
-                .rsplit_once('@')
-                .is_some_and(|(name, _)| {
-                    sources
-                        .candidates()
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .any(|(_, candidate)| {
-                            candidate.package().as_str() == pin::package_key(&old_key)
-                                && sources.authorized_patch(candidate.as_str(), metadata)
-                        })
-                })
+            && !pin::package_parts(pin::package_key(&old_key)).is_some_and(|(name, _)| {
+                sources
+                    .candidates()
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, candidate)| {
+                        candidate.package().as_str() == pin::package_key(&old_key)
+                            && sources.authorized_patch(candidate.as_str(), metadata)
+                    })
+            })
             && let Some(declaration) = package["peerDependencies"][name].as_str()
             && !sources.snapshot_accepts_pin_from(
                 name,
@@ -588,8 +588,7 @@ impl SnapshotRepair<'_, '_> {
             changes.removed.insert(name.into());
             return Ok(());
         };
-        let (old_name, old_version) = pin::package_key(&old_key)
-            .rsplit_once('@')
+        let (old_name, old_version) = pin::package_parts(pin::package_key(&old_key))
             .ok_or_else(|| missing(&["snapshots", key, name], "missing package identity"))?;
         let desired = if needs_override {
             expected.as_ref()

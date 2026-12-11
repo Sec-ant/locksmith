@@ -39,6 +39,33 @@ pub(crate) fn without_last_peer_suffix(reference: &str) -> Option<&str> {
         .map(|(base, _)| base)
 }
 
+/// Split a named package key at its name/locator boundary. The locator
+/// may itself contain @, including in file paths and remote URLs.
+pub(crate) fn package_parts(key: &str) -> Option<(&str, &str)> {
+    let offset = usize::from(key.starts_with('@'));
+    let split = offset + key.get(offset..)?.find('@')?;
+    Some((&key[..split], &key[split + 1..]))
+}
+
+/// Name and manifest version for a package selector. Local/remote locators
+/// identify source artifacts, not versions.
+pub(crate) fn manifest_identity<'a>(
+    key: &'a str,
+    package: &'a crate::Value,
+) -> Option<(&'a str, &'a str)> {
+    let (name, locator) = package_parts(key)?;
+    let version = if locator.starts_with("file:")
+        || locator.starts_with("link:")
+        || locator.starts_with("http://")
+        || locator.starts_with("https://")
+    {
+        package["version"].as_str().unwrap_or(locator)
+    } else {
+        locator
+    };
+    Some((name, version))
+}
+
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
 pub(crate) fn file_pin<'a>(name: &'a str, reference: &'a str) -> Option<(&'a str, &'a str)> {
     let pin = package_key(reference);
@@ -126,6 +153,8 @@ pub(crate) fn pinned_specifier<'a>(
 
 impl WorkspaceConfig {
     /// pnpm 11.1 added npm:<range> as shorthand for a range on the dependency's own name.
+    /// Native alias disambiguation uses the strict range predicate, before
+    /// the registry resolver applies its separate loose picker grammar.
     pub(crate) fn registry_specifier<'a>(&self, specifier: &'a str) -> &'a str {
         if let Some(range) = specifier.strip_prefix("npm:")
             && self.runner_semantics().npm_range_shorthand()
@@ -286,6 +315,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn package_name_and_manifest_version_are_independent_of_artifact_locator() {
+        let local = json!({"version":"1.2.3"});
+        assert_eq!(
+            package_parts("@scope/leaf@https://example.org/leaf@2.tgz"),
+            Some(("@scope/leaf", "https://example.org/leaf@2.tgz"))
+        );
+        assert_eq!(
+            manifest_identity("local@file:vendor/local", &local),
+            Some(("local", "1.2.3"))
+        );
+        assert_eq!(
+            manifest_identity("local@1.0.0", &local),
+            Some(("local", "1.0.0"))
+        );
+        assert!(package_parts("link:vendor/local").is_none());
+    }
+
+    #[test]
     fn registry_and_workspace_ranges_are_distinct_after_native_strict_boundary() {
         for runner in ["12.22.0", "12.28.0", "12.29.0"] {
             let config =
@@ -294,6 +341,10 @@ mod tests {
             assert!(!config.version_matches("^1", Some("2.0.0")));
             assert!(!config.version_matches("^1 trailing", Some("1.2.0")));
             assert!(config.valid_registry_range("^1 trailing"));
+            assert_eq!(
+                config.registry_request("leaf", "npm:^1 trailing"),
+                ("^1 trailing", "*")
+            );
             assert!(range_accepts("leaf", "^1 trailing", "1.2.0", &config));
             assert!(!range_accepts("leaf", "^1 trailing", "2.0.0", &config));
         }

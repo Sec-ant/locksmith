@@ -357,32 +357,51 @@ fn native_primary(text: &str, mode: PeerVersionMatching) -> Option<Vec<Range>> {
         let body = body.trim_start_matches('=').trim_start_matches('v');
         // A hyphen pair contains a meaningful opposite endpoint; keep
         // it intact rather than treating its left endpoint as an open range.
-        let wildcard = (!term.contains(" - ")
+        let wildcard_major = !term.contains(" - ")
             && (updated || !matches!(operator, Operator::Caret | Operator::Tilde))
             && body
                 .split('.')
                 .next()
-                .is_some_and(|part| matches!(part, "*" | "x" | "X")))
-        .then_some(match (operator, updated) {
-            (Operator::Gt | Operator::Lt, true) => "<0.0.0-0",
-            (Operator::Gt, false) => ">0.0.0",
-            (Operator::Lt, false) => "<0.0.0",
-            _ => ">=0.0.0",
-        });
-        let normalized = wildcard.map(Cow::Borrowed).or_else(|| {
-            // The updated fork stops parsing a caret/tilde partial at
-            // its first wildcard, ignoring any subsequent components.
-            let prefix = match (updated, operator) {
-                (true, Operator::Caret) => "^",
-                (true, Operator::Tilde) => "~",
-                _ => return None,
-            };
-            let parts: Vec<_> = body.split('.').collect();
-            let index = parts
-                .iter()
-                .position(|part| matches!(*part, "*" | "x" | "X"))?;
-            (index > 0).then(|| format!("{prefix}{}", parts[..index].join(".")).into())
-        });
+                .is_some_and(|part| matches!(part, "*" | "x" | "X"));
+        let normalized = wildcard_major
+            .then(|| match (operator, updated) {
+                (Operator::Gt | Operator::Lt, true) => Cow::Borrowed("<0.0.0-0"),
+                (Operator::Gt | Operator::Lt, false) => {
+                    let mut components: Vec<_> = body
+                        .split('.')
+                        .take(3)
+                        .map(|part| {
+                            if matches!(part, "*" | "x" | "X") {
+                                "0"
+                            } else {
+                                part
+                            }
+                        })
+                        .collect();
+                    components.resize(3, "0");
+                    let prefix = if matches!(operator, Operator::Gt) {
+                        ">"
+                    } else {
+                        "<"
+                    };
+                    Cow::Owned(format!("{prefix}{}", components.join(".")))
+                }
+                _ => Cow::Borrowed(">=0.0.0"),
+            })
+            .or_else(|| {
+                // The updated fork stops parsing a caret/tilde partial at
+                // its first wildcard, ignoring any subsequent components.
+                let prefix = match (updated, operator) {
+                    (true, Operator::Caret) => "^",
+                    (true, Operator::Tilde) => "~",
+                    _ => return None,
+                };
+                let parts: Vec<_> = body.split('.').collect();
+                let index = parts
+                    .iter()
+                    .position(|part| matches!(*part, "*" | "x" | "X"))?;
+                (index > 0).then(|| format!("{prefix}{}", parts[..index].join(".")).into())
+            });
         // Most declarations are an ordinary single comparator. Reuse the
         // npm range already parsed, instead of allocating another range.
         if bounds.is_empty() && terms.peek().is_none() && normalized.is_none() && term == text {
@@ -588,6 +607,15 @@ mod prerelease_policies {
                     }
                 }
             }
+        }
+        // Before the updated wildcard parser, ordered wildcard-major
+        // comparators preserve their numeric tail.
+        for (wanted, accepted) in [(">x.1.2", false), ("<x.1.2", true)] {
+            assert_eq!(
+                PeerRange::new(wanted, old)
+                    .accepts_for_inspection(&Version::parse("0.1.0").unwrap()),
+                accepted
+            );
         }
         // Native 12.22 applies strict npm grammar before native matching;
         // a rejected mixed hyphen arm is reported as opaque/accepted,

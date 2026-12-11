@@ -148,8 +148,7 @@ impl Projector<'_> {
         let new_pkg = &donor["packages"][pkg];
         let previous = &base["snapshots"][old];
         let installed = &donor["snapshots"][next];
-        let (parent_name, version) = pkg
-            .rsplit_once('@')
+        let (parent_name, version) = pin::manifest_identity(pkg, new_pkg)
             .ok_or_else(|| missing(&["packages", pkg], "expected a package identity"))?;
         let parent = serde_json::json!({"name":parent_name,"version":version});
         let verified_manifest = self.publications[1].publication_key(next).is_some();
@@ -161,7 +160,7 @@ impl Projector<'_> {
         });
         let has_publication = registry.is_some_and(|r| r.releases.contains_key(pkg));
         for name in changed {
-            let declaration = config::ordinary_extension(rules, name)
+            let declaration = config::ordinary_extension(rules, name, self.config)
                 .map(|(group, value)| {
                     value.as_str().map(|spec| (group, spec)).ok_or_else(|| {
                         missing(
@@ -265,8 +264,9 @@ impl Projector<'_> {
                     fits(spec, old_pin, base, before.configuration())
                         || pin::recorded_tag_alias(name, spec, old_pin)
                 };
-                if let Some((group, spec)) = config::ordinary_extension(previous_rules, name)
-                    .and_then(|(group, value)| value.as_str().map(|spec| (group, spec)))
+                if let Some((group, spec)) =
+                    config::ordinary_extension(previous_rules, name, before.configuration())
+                        .and_then(|(group, value)| value.as_str().map(|spec| (group, spec)))
                     && before
                         .apply(&parent, ".", name, spec, Some(group))?
                         .as_deref()

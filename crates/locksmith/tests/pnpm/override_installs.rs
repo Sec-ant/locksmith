@@ -2475,6 +2475,7 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
         vec![
             json!({"name":"host","version":"1.0.0"}),
             json!({"name":"host","version":"2.0.0","optionalDependencies":{"leaf":"^1"}}),
+            json!({"name":"host","version":"3.0.0","dependencies":{"leaf":"^2"}}),
             json!({"name":"leaf","version":"1.0.0"}),
             json!({"name":"leaf","version":"2.0.0"}),
         ],
@@ -2486,6 +2487,7 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                 ("optional-remove", "optionalDependencies", "optional", "-"),
                 ("shadow", "dependencies", "prod", "2.0.0"),
                 ("ranged-prod", "dependencies", "@^1:prod", "2.0.0"),
+                ("shadow-range", "dependencies", "@^1:prod", "1.0.0"),
                 ("optional", "optionalDependencies", "optional", "2.0.0"),
                 (
                     "ranged-optional",
@@ -2527,7 +2529,11 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                     format!("host>leaf:{suffix}")
                 };
                 let settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{rule:selector},"packageExtensions":{"host":{(field):{"leaf":"^1"}}}});
-                let host = if case == "shadow" { "2.0.0" } else { "1.0.0" };
+                let host = match case {
+                    "shadow" => "2.0.0",
+                    "shadow-range" => "3.0.0",
+                    _ => "1.0.0",
+                };
                 let manifest = json!({"name":"fixture","version":"1.0.0","private":true,"dependencies":{"host":host}});
                 fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
                 fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
@@ -2860,6 +2866,61 @@ fn native_duplicate_ordinary_selector_and_storage_group_contract() {
 
 #[test]
 #[ignore = "requires PNPM_BIN and loopback registry"]
+fn native_extension_duplicate_keeps_authored_role_during_convergence() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, converge};
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![
+            json!({"name":"host","version":"1.0.0"}),
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+            json!({"name":"leaf","version":"3.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            let before =
+                json!({"packages":[],"minimumReleaseAge":0,"overrides":{"host>leaf:prod":"3.0.0"}});
+            let mut after = before.clone();
+            after["packageExtensions"] = json!({"host":{"dependencies":{"leaf":"1.0.0"},"optionalDependencies":{"leaf":"2.0.0"}}});
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"host":"1.0.0"}});
+            let install = |id: &str, settings: &Value| {
+                let dir = root.path().join(id);
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                native_install(&dir, &root.path().join("store"), registry, false)
+            };
+            let base = install("base", &before);
+            let donor = install("donor", &after);
+            let expected = donor.project().unwrap();
+            assert_eq!(
+                expected["snapshots"]["host@1.0.0"]["optionalDependencies"]["leaf"],
+                "3.0.0"
+            );
+            let before = cfg(&before);
+            let after = cfg(&after);
+            let result = converge(
+                &base,
+                &donor,
+                &[],
+                ConvergeOptions {
+                    baseline_configuration: Some(&before),
+                    configuration: Some(&after),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.project(), donor.project());
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
 fn native_extension_addition_selects_existing_workspace_link() {
     use super::generated_installs::{native_install, with_registry};
     use locksmith::{MergeContext, MergeTarget, merge};
@@ -2960,6 +3021,22 @@ fn native_local_parent_retains_checked_optional_omission() {
             )
             .unwrap();
             assert_eq!(result.project(), donor.project());
+            let mut ranged = after;
+            ranged["overrides"] = json!({"local@^1>leaf:optional":"2.0.0"});
+            let ranged_donor = install("ranged", &ranged);
+            let ranged_config = cfg(&ranged);
+            let result = converge(
+                &base,
+                &ranged_donor,
+                &[],
+                ConvergeOptions {
+                    baseline_configuration: Some(&b),
+                    configuration: Some(&ranged_config),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.project(), ranged_donor.project());
         },
     );
 }

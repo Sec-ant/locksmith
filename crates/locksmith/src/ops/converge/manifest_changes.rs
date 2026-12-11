@@ -207,7 +207,7 @@ fn manifest_edits<'a>(
                     continue;
                 };
                 let key = graph::snapshot_key(name, pin, graph::section(doc, "snapshots"));
-                if let Some((actual, _)) = pin::package_key(&key).rsplit_once('@') {
+                if let Some((actual, _)) = pin::package_parts(pin::package_key(&key)) {
                     providers
                         .entry(actual.into())
                         .or_default()

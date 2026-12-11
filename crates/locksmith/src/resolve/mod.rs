@@ -716,7 +716,7 @@ impl<'a> GraphSources<'a> {
                         continue;
                     }
                     let key = pin::SnapshotKey::from_record(key);
-                    if let Some((name, _)) = key.package().into_str().rsplit_once('@') {
+                    if let Some((name, _)) = pin::package_parts(key.package().into_str()) {
                         candidates.entry(name).or_default().push((side, key));
                     }
                 }

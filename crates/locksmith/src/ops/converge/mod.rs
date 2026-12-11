@@ -225,11 +225,13 @@ fn finish_converged_project(
                 }) else {
                     return false;
                 };
-                crate::model::pin::package_key(key)
-                    .rsplit_once('@')
-                    .is_some_and(|(parent, version)| {
-                        previous.same_parent_rules(current, parent, version)
-                    })
+                crate::model::pin::manifest_identity(
+                    crate::model::pin::package_key(key),
+                    &base["packages"][crate::model::pin::package_key(key)],
+                )
+                .is_some_and(|(parent, version)| {
+                    previous.same_parent_rules(current, parent, version)
+                })
             },
         )
     };

@@ -556,12 +556,39 @@ impl<'a> RestorationClosure<'a> {
         }
     }
 
-    fn block_common_ancestors(&self, blocked: &mut BTreeSet<&'a str>, pair: [&'a str; 2]) {
-        let mut left = BTreeSet::new();
-        self.block_ancestors(&mut left, vec![pair[0]]);
-        let mut right = BTreeSet::new();
-        self.block_ancestors(&mut right, vec![pair[1]]);
-        blocked.extend(left.intersection(&right).copied());
+    fn block_common_ancestors(
+        &self,
+        blocked: &mut BTreeSet<&'a str>,
+        pair: [&'a str; 2],
+        cache: &mut Vec<(&'a str, BTreeSet<&'a str>)>,
+    ) {
+        // The reverse graph does not change during root selection. Keep a
+        // small recency-ordered cache, independent of how many conflicts
+        // occur. Each entry is bounded by the size of that immutable graph.
+        for endpoint in pair {
+            let entry = if let Some(index) = cache.iter().position(|(key, _)| *key == endpoint) {
+                cache.remove(index)
+            } else {
+                let mut ancestors = BTreeSet::new();
+                self.block_ancestors(&mut ancestors, vec![endpoint]);
+                (endpoint, ancestors)
+            };
+            if cache.len() == 4 {
+                cache.remove(0);
+            }
+            cache.push(entry);
+        }
+        let left = &cache
+            .iter()
+            .find(|(key, _)| *key == pair[0])
+            .expect("cached first endpoint")
+            .1;
+        let right = &cache
+            .iter()
+            .find(|(key, _)| *key == pair[1])
+            .expect("cached second endpoint")
+            .1;
+        blocked.extend(left.intersection(right).copied());
     }
 
     /// Deterministic maximal compatible set, not an optimizing search.
@@ -619,6 +646,7 @@ impl<'a> RestorationClosure<'a> {
                 .collect(),
         );
         let mut kept = BTreeSet::new();
+        let mut ancestors = Vec::new();
         for root in roots
             .iter()
             .filter(|key| candidate["snapshots"].get(*key).is_some())
@@ -652,7 +680,7 @@ impl<'a> RestorationClosure<'a> {
                 {
                     // Every ancestor reaching both endpoints must be rejected,
                     // but a root reaching just one is still a valid choice.
-                    self.block_common_ancestors(&mut blocked, [node, other]);
+                    self.block_common_ancestors(&mut blocked, [node, other], &mut ancestors);
                     valid = false;
                     break;
                 }

@@ -204,18 +204,20 @@ impl<'doc> ReverseOwners<'doc> {
         false
     }
 
+    #[cfg(test)]
     fn visit<'target>(
         &self,
         targets: &BTreeSet<&'target str>,
         visit: impl FnMut(&'target str, &'doc str),
     ) {
-        self.visit_budgeted(targets, self.budget, visit);
+        self.visit_budgeted(targets, self.budget, &Default::default(), visit);
     }
 
     fn visit_budgeted<'target>(
         &self,
         targets: &BTreeSet<&'target str>,
         budget: usize,
+        batched: &std::cell::OnceCell<BatchedOwners<'doc>>,
         mut visit: impl FnMut(&'target str, &'doc str),
     ) {
         let mut visited = HashSet::new();
@@ -241,7 +243,9 @@ impl<'doc> ReverseOwners<'doc> {
                     // No owners of the current target have yet been emitted.
                     // Finish it and every later target via one batched traversal.
                     let remaining = targets.range(target..).copied().collect();
-                    BatchedOwners::from_reverse(self.document, self).visit(&remaining, visit);
+                    batched
+                        .get_or_init(|| BatchedOwners::from_reverse(self.document, self))
+                        .visit(&remaining, visit);
                     return;
                 }
                 emitted.extend(owners.iter().copied());
@@ -376,7 +380,7 @@ impl<'doc> SourceIndex<'doc> {
                         .get_or_init(|| BatchedOwners::from_reverse(reverse.document, reverse))
                         .visit(targets, visit);
                 } else {
-                    reverse.visit(targets, visit);
+                    reverse.visit_budgeted(targets, reverse.budget, batched, visit);
                 }
             }
         }
@@ -768,7 +772,7 @@ mod generated {
         let reverse = ReverseOwners::new(&doc);
         for budget in [0, 1, 2, usize::MAX] {
             let mut owners = BTreeSet::new();
-            reverse.visit_budgeted(&targets, budget, |target, owner| {
+            reverse.visit_budgeted(&targets, budget, &Default::default(), |target, owner| {
                 assert!(owners.insert((target, owner)));
             });
             assert_eq!(

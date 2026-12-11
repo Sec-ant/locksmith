@@ -229,10 +229,7 @@ impl Projector<'_> {
                 }
                 continue;
             }
-            if name
-                == pin::package_key(old)
-                    .rsplit_once('@')
-                    .map_or("", |(n, _)| n)
+            if name == pin::package_parts(pin::package_key(old)).map_or("", |(n, _)| n)
                 || own.get(&name).is_some()
             {
                 continue;

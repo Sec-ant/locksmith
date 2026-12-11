@@ -493,6 +493,10 @@ impl OverrideTarget<'_> {
         self.group.is_some_and(|group| !group.matches(field))
     }
 
+    pub(crate) fn depends_on_authored_range(&self) -> bool {
+        self.range.is_some()
+    }
+
     pub(crate) fn is_conditional(&self) -> bool {
         self.range.is_some() || self.group.is_some()
     }

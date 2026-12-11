@@ -122,8 +122,16 @@ pub(crate) type ExtensionFields<'a> = [BTreeMap<&'a str, &'a Value>; 4];
 pub(crate) fn ordinary_extension<'a>(
     fields: &ExtensionFields<'a>,
     name: &str,
+    config: &WorkspaceConfig,
 ) -> Option<(&'static str, &'a Value)> {
-    [1, 0]
+    // Native transitive children take the production selector while the
+    // presence of an optional declaration determines the storage group.
+    let order = if config.runner_semantics().native_resolver() {
+        [0, 1]
+    } else {
+        [1, 0]
+    };
+    order
         .into_iter()
         .find_map(|i| fields[i].get(name).map(|v| (EXTENSION_GROUPS[i], *v)))
 }
@@ -160,6 +168,7 @@ pub(crate) struct ExtensionAddition<'a> {
 /// Compare global settings once and index changed extensions by package name.
 /// An extension for one package does not invalidate unrelated locked packages.
 pub(crate) struct ResolutionCompatibility<'a> {
+    document: &'a Value,
     global: bool,
     extensions: BTreeMap<&'a str, [ExtensionRules<'a>; 2]>,
     additions: BTreeMap<&'a str, Vec<ExtensionAddition<'a>>>,
@@ -216,6 +225,7 @@ impl<'a> ResolutionCompatibility<'a> {
                 .filter(affects_resolution)
                 .eq(target.parameters.iter().filter(affects_resolution));
         let mut result = Self {
+            document,
             global,
             extensions: BTreeMap::new(),
             additions: BTreeMap::new(),
@@ -268,7 +278,10 @@ impl<'a> ResolutionCompatibility<'a> {
         if !self.global {
             return None;
         }
-        let (name, version) = pin::package_key(key).rsplit_once('@')?;
+        let (name, version) = pin::manifest_identity(
+            pin::package_key(key),
+            &self.document["packages"][pin::package_key(key)],
+        )?;
         let rules = self.extensions.get(name)?;
         Some([
             extension_fields(&rules[0], name, version)?,
@@ -311,7 +324,10 @@ impl<'a> ResolutionCompatibility<'a> {
         if self.extensions.is_empty() || key.starts_with("link:") {
             return true;
         }
-        let Some((name, version)) = pin::package_key(key).rsplit_once('@') else {
+        let Some((name, version)) = pin::manifest_identity(
+            pin::package_key(key),
+            &self.document["packages"][pin::package_key(key)],
+        ) else {
             return false;
         };
         let Some(rules) = self.extensions.get(name) else {

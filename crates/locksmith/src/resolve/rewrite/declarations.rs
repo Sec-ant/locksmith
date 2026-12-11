@@ -52,7 +52,7 @@ pub(super) fn repair_peer_declarations(
     if sources.inputs[side].unchanged_rules {
         return Ok((result, changed));
     }
-    let Some((parent_name, parent_version)) = key.rsplit_once('@') else {
+    let Some((parent_name, parent_version)) = pin::manifest_identity(key, package) else {
         return Ok((result, changed));
     };
     let parent = json!({"name":parent_name,"version":parent_version});
@@ -185,8 +185,10 @@ pub(super) fn restore_exposed_peers(
         return Ok(());
     }
     let package_key = pin::package_key(key);
-    let (parent, version) = package_key.rsplit_once('@').expect("package identity");
     let source = &sources.inputs[side];
+    let (parent, version) =
+        pin::manifest_identity(package_key, &source.document["packages"][package_key])
+            .expect("package identity");
     for name in sources.final_rules.unrecorded_runner_overrides(
         &source.rules,
         parent,
@@ -492,10 +494,7 @@ fn resolve_locked_declaration(
         if source.document["snapshots"].get(key.as_str()).is_some()
             && source.compatibility.accepts(key.as_str())
             && actual_name.is_none_or(|name| {
-                key.package()
-                    .as_str()
-                    .rsplit_once('@')
-                    .is_some_and(|(actual, _)| actual == name)
+                pin::package_parts(key.package().as_str()).is_some_and(|(actual, _)| actual == name)
             })
             && let Some(resolved) =
                 resolve_candidate(side, pin::SnapshotKey::from_record(key.as_str()), true)
@@ -581,9 +580,10 @@ pub(super) fn extend_dependencies(
     let mut refreshed_peer_metadata = BTreeMap::new();
     let additions = sources.inputs[side].compatibility.additions(key);
     let package_key = pin::package_key(key);
-    let (parent_name, parent_version) = package_key.rsplit_once('@').expect("package identity");
     let source = &sources.inputs[side];
     let package = &source.document["packages"][package_key];
+    let (parent_name, parent_version) =
+        pin::manifest_identity(package_key, package).expect("package identity");
     let precedence_changed =
         crate::model::manifest::promotes_over_optional(source.rules.configuration())
             != crate::model::manifest::promotes_over_optional(sources.configuration);

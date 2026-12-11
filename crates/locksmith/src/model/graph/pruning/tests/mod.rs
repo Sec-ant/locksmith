@@ -360,3 +360,37 @@ proptest::proptest! {
         for root in roots.difference(&actual) { proptest::prop_assert!(!compatible(&expand(root,&accepted))); }
     }
 }
+
+#[test]
+fn common_ancestor_reuse_preserves_independent_roots_across_conflicts() {
+    let mut closure = RestorationClosure::default();
+    closure.parents.insert(
+        "shared",
+        vec!["left", "right", "third", "fourth", "independent"],
+    );
+    for (root, endpoint) in [
+        ("left", "a"),
+        ("right", "b"),
+        ("third", "c"),
+        ("fourth", "d"),
+    ] {
+        closure.parents.insert(endpoint, vec![root]);
+    }
+    let mut blocked = BTreeSet::new();
+    let mut cache = Vec::new();
+    for (root, endpoint) in [
+        ("left", "a"),
+        ("right", "b"),
+        ("third", "c"),
+        ("fourth", "d"),
+    ] {
+        closure.block_common_ancestors(&mut blocked, ["shared", endpoint], &mut cache);
+        assert!(blocked.contains(root));
+        assert!(!blocked.contains("independent"));
+        assert!(cache.len() <= 4);
+    }
+    assert_eq!(
+        blocked,
+        BTreeSet::from(["left", "right", "third", "fourth"])
+    );
+}

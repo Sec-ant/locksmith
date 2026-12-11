@@ -108,20 +108,22 @@ fn orphan_is_compatible(
 ) -> bool {
     let release = pin::package_key(key);
     policy.unchanged(release)
-        && release.rsplit_once('@').is_some_and(|(parent, version)| {
-            changed.iter().all(|name| {
-                current.same_applicable_rules(previous, name, parent, version)
-                    || (!current.changed_group_rule(previous, name, parent, version)
-                        && graph::dependency(&base["snapshots"][key], name).is_none()
-                        && base["packages"][release]["peerDependencies"]
-                            .get(name)
-                            .is_none()
-                        && !previous
-                            .relevant(name, parent, version)
-                            .iter()
-                            .any(|rule| rule.value == "-"))
-            })
-        })
+        && pin::manifest_identity(release, &base["packages"][release]).is_some_and(
+            |(parent, version)| {
+                changed.iter().all(|name| {
+                    current.same_applicable_rules(previous, name, parent, version)
+                        || (!current.changed_group_rule(previous, name, parent, version)
+                            && graph::dependency(&base["snapshots"][key], name).is_none()
+                            && base["packages"][release]["peerDependencies"]
+                                .get(name)
+                                .is_none()
+                            && !previous
+                                .relevant(name, parent, version)
+                                .iter()
+                                .any(|rule| rule.value == "-"))
+                })
+            },
+        )
 }
 
 #[cfg(test)]
@@ -451,7 +453,7 @@ fn incompatible_subgraphs(
                 .into_iter()
                 .flatten()
                 .any(|(n, _)| changed.contains(n.as_str()))
-            || release.rsplit_once('@').is_some_and(|(n, v)| {
+            || pin::manifest_identity(release, package).is_some_and(|(n, v)| {
                 removed
                     .iter()
                     .any(|parent| parent.as_ref().is_none_or(|p| p.matches(Some(n), Some(v))))

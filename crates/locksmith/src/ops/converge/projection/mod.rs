@@ -154,8 +154,14 @@ pub(super) fn apply(
     let before_rules = &baseline_overrides;
     let declaration_sensitive: HashSet<_> = override_edits
         .iter()
-        .flat_map(|(&pkg, names)| {
-            let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
+        .filter_map(|(&pkg, names)| {
+            let (parent, version) = pin::manifest_identity(
+                pkg,
+                donor["packages"].get(pkg).unwrap_or(&base["packages"][pkg]),
+            )?;
+            Some((pkg, names, parent, version))
+        })
+        .flat_map(|(pkg, names, parent, version)| {
             names
                 .iter()
                 .copied()
@@ -331,12 +337,12 @@ fn changed_override_edges<'a>(
         for doc in docs {
             for (key, body) in graph::section(doc, "snapshots").into_iter().flatten() {
                 let pkg = pin::package_key(key);
-                if !pkg.contains('@') {
+                let Some((parent, version)) = pin::manifest_identity(pkg, &doc["packages"][pkg])
+                else {
                     continue;
-                }
-                let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
+                };
                 let group_names = group_releases
-                    .insert(pkg)
+                    .insert((pkg, version))
                     .then(|| {
                         overrides
                             .changed_group_overrides(previous, parent, version)
@@ -364,10 +370,18 @@ fn changed_override_edges<'a>(
         // One release can have many peer instances in both locks. Match each
         // parent/child selector once, independent of the number of instances.
         override_edits.retain(|pkg, children| {
-            let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
-            children
-                .retain(|name| !previous.same_applicable_rules(overrides, name, parent, version));
-            !children.is_empty()
+            pin::manifest_identity(
+                pkg,
+                docs[1]["packages"]
+                    .get(pkg)
+                    .unwrap_or(&docs[0]["packages"][pkg]),
+            )
+            .is_some_and(|(parent, version)| {
+                children.retain(|name| {
+                    !previous.same_applicable_rules(overrides, name, parent, version)
+                });
+                !children.is_empty()
+            })
         });
     }
     override_edits
@@ -703,5 +717,32 @@ impl Projector<'_> {
         }
         bindings::insert_rebound(output, self.peers.into_generated())?;
         Ok(self.affected)
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ranged_parent_rules_use_manifest_version_for_local_artifacts() {
+        let key = "local@file:vendor/local";
+        let base = json!({"packages":{key:{"version":"1.0.0","resolution":{"type":"directory","directory":"vendor/local"}}},
+            "snapshots":{key:{"dependencies":{"leaf":"1.0.0"}}}});
+        let mut donor = base.clone();
+        let settings = json!({"overrides":{"local@^1>leaf:prod":"2.0.0"}});
+        donor["overrides"] = settings["overrides"].clone();
+        let runner = "12.29.0".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let prior = manifest::Overrides::new(&base, &before);
+        let current = manifest::Overrides::new(&donor, &after);
+        let names = BTreeSet::from(["leaf"]);
+        let edits = changed_override_edges([&base, &donor], &prior, &names, &current);
+        assert_eq!(edits.get(key), Some(&names));
+        donor["packages"][key]["version"] = "2.0.0".into();
+        let current = manifest::Overrides::new(&donor, &after);
+        assert!(changed_override_edges([&base, &donor], &prior, &names, &current).is_empty());
     }
 }
