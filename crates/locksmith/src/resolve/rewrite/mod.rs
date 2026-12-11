@@ -10,6 +10,33 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{borrow::Cow, cell::OnceCell};
 
+/// pnpm strips literal trailing URL groups from packages keys. When an
+/// identity would lose part of the URL during rebinding, only the exact
+/// peer-free, unpatched instance can be retained. Other URLs use normal
+/// peer and patch resolution.
+fn literal_url_reusable(
+    name: &str,
+    desired: &str,
+    key: &str,
+    source: &Value,
+    unpatched: bool,
+) -> Option<bool> {
+    if !key.ends_with(')') || !crate::model::catalog::is_tarball_url(desired) {
+        return None;
+    }
+    let base = crate::model::catalog::tarball_snapshot_key(name, desired, key)?;
+    (pin::package_key(&base) != base).then(|| {
+        key == base
+            && unpatched
+            && peer_names(source, key).is_empty()
+            && graph::snapshot_key(
+                name,
+                &pin::reference(name, key),
+                graph::section(source, "snapshots"),
+            ) == key
+    })
+}
+
 struct SnapshotProviders<'a> {
     source: Option<(usize, &'a str)>,
     providers: BTreeMap<String, String>,
@@ -735,6 +762,20 @@ impl SnapshotRepair<'_, '_> {
                         continue;
                     };
                     if (hash == crate::model::patch::hash_in_key(key.as_str())) != existing_patch {
+                        continue;
+                    }
+                    if let ReplacementMode::Override(desired) = mode
+                        && let Some(reusable) = literal_url_reusable(
+                            name,
+                            desired,
+                            key.as_str(),
+                            sources.inputs[side].document,
+                            existing_patch && hash.is_none(),
+                        )
+                    {
+                        if reusable {
+                            return Some(pin::reference(name, key.as_str()));
+                        }
                         continue;
                     }
                     let Some(bindings) = peers.source_context(side, key.as_str(), previous) else {

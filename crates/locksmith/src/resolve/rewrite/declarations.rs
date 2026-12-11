@@ -491,21 +491,36 @@ fn final_dependency_role<'a>(
             return None;
         }
         let snapshot = snapshot.expect("witnessed snapshot");
-        let role = witnessed_exposed_declaration(
+        let mut role = witnessed_exposed_declaration(
             candidate.expect("witnessed package"),
             snapshot,
             key,
             name,
         )?;
-        let artifact = match &role {
+        let artifact = match &mut role {
             KnownDependencyRole::Present(ExposedDependency::Ordinary {
                 group, specifier, ..
-            }) if artifact_specifier(specifier) => Some(RecordedPin::ArtifactWitness(
-                side,
-                snapshot[*group][name]
+            }) if artifact_specifier(specifier) => {
+                let reference = snapshot[*group][name]
                     .as_str()
-                    .expect("witnessed ordinary reference"),
-            )),
+                    .expect("witnessed ordinary reference");
+                // A URL's query can end with a literal parenthesized group.
+                // pnpm strips it from the package key but keeps it in the download URL.
+                if reference.ends_with(')') && crate::model::catalog::is_tarball_url(specifier) {
+                    let source = other.document;
+                    let record =
+                        graph::snapshot_key(name, reference, graph::section(source, "snapshots"));
+                    if let Some(url) =
+                        source["packages"][pin::package_key(&record)]["resolution"]["tarball"]
+                            .as_str()
+                        && crate::model::catalog::tarball_snapshot_key(name, url, reference)
+                            .is_some()
+                    {
+                        *specifier = url.to_owned();
+                    }
+                }
+                Some(RecordedPin::ArtifactWitness(side, reference))
+            }
             _ => None,
         };
         Some(WitnessedRole { role, artifact })
@@ -540,6 +555,15 @@ fn resolve_locked_declaration(
             return None;
         }
         let hash = sources.desired_patch(candidate.as_str(), metadata).ok()?;
+        if let Some(reusable) = super::literal_url_reusable(
+            name,
+            desired,
+            candidate.as_str(),
+            source,
+            existing_patch && hash.is_none(),
+        ) {
+            return reusable.then_some((candidate_ref, BTreeSet::new()));
+        }
         let bindings = peers.source_context(candidate_side, candidate.as_str(), previous)?;
         let resolved = peers
             .recontextualize_source(candidate_side, candidate.as_str(), &bindings, previous)

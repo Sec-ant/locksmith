@@ -2194,15 +2194,19 @@ fn optional_url_override_reuses_the_locked_tarball_under_another_alias() {
     let url = "https://registry.example/assets/real@1.0.0.tgz";
     let other = "https://registry.example/assets/other@1.0.0.tgz";
     let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-    let configuration = |value| {
+    let configuration = |rule: &str, value: &str| {
         WorkspaceConfig::from_pnpm_version(
-            &json!({"overrides":{"host>leaf:optional":value}}),
+            &json!({"overrides":{rule:value}}),
             &"12.29.0".parse().unwrap(),
         )
         .unwrap()
     };
-    let old = configuration("-");
-    let final_config = configuration(url);
+
+    let query = "https://registry.example/assets/real@1.0.0.tgz?build=";
+    let number = format!("{query}(1)");
+    let another = format!("{query}(2)");
+    let literal = format!("{query}(peer@1)");
+    let escaped = format!("{query}%28peer@1%29");
     let mut registry = RegistryMetadata::default();
     registry.insert(
         &RegistryRequest::Manifest { name: "host".into(), version: "6.0.0".into() },
@@ -2210,53 +2214,98 @@ fn optional_url_override_reuses_the_locked_tarball_under_another_alias() {
             "dist":{"integrity":integrity,"tarball":"https://registry.example/host/-/host-6.0.0.tgz"}}),
         "https://registry.example/", false,
     ).unwrap();
-    for (locator, tarball, available, expected) in [
-        (url, url, true, true),
-        (other, url, true, false),
-        (url, "file:real.tgz", true, false),
-        (url, url, false, false),
+    for (desired, locator, tarball, available, bound_peer, expected) in [
+        (url, url, url, true, false, true),
+        (url, other, url, true, false, false),
+        (url, url, "file:real.tgz", true, false, false),
+        (url, url, url, false, false, false),
+        (&number, &number, &number, true, false, true),
+        (&number, &another, &number, true, false, false),
+        (&literal, &literal, &literal, true, false, true),
+        (&literal, &literal, &literal, true, true, false),
+        (&escaped, &escaped, &escaped, true, true, true),
     ] {
-        let key = format!("real-package@{locator}");
-        let mut document = json!({"lockfileVersion":"9.0",
+        for (rule, previous) in [("host>leaf:optional", "-"), ("host>leaf", "3.0.0")] {
+            let old = configuration(rule, previous);
+            let final_config = configuration(rule, desired);
+            let package_locator = if locator == number || locator == another || locator == literal {
+                query
+            } else {
+                locator
+            };
+            let package = format!("real-package@{package_locator}");
+            let mut key = format!("real-package@{locator}");
+            if bound_peer {
+                key.push_str("(pnpm@12.29.0)");
+            }
+            let mut document = json!({"lockfileVersion":"9.0",
             "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
-            "overrides":{"host>leaf:optional":"-"},
+            "overrides":{rule:previous},
             "importers":{".":{"dependencies":{"host":{"specifier":"6.0.0","version":"6.0.0"}}}},
-            "packages":{host:{"resolution":{"integrity":integrity}}, &key:{
+            "packages":{host:{"resolution":{"integrity":integrity}}, &package:{
                 "version":"1.0.0","resolution":{"integrity":integrity,"tarball":tarball}}},
             "snapshots":{host:{}}});
-        let mut manifest = json!({"dependencies":{"host":"6.0.0"}});
-        if available {
-            document["snapshots"][&key] = json!({});
-            manifest["dependencies"]["available"] = json!(locator);
-            document["importers"]["."]["dependencies"]["available"] =
-                json!({"specifier":locator,"version":key});
-        }
-        let lock = Lockfile::parse(&document.to_string()).unwrap();
-        let manifests = BTreeMap::from([(".".into(), manifest)]);
-        let result = merge(
-            &lock,
-            &lock,
-            &lock,
-            Some(&MergeContext {
-                target: MergeTarget::Ours,
-                manifests: &manifests,
-                configurations: [&old; 3],
-                configuration: &final_config,
-                patches: &BTreeMap::new(),
-                registry: Some(&registry),
-            }),
-        );
-        if expected {
-            let output = result.unwrap();
-            assert_eq!(
-                output.project().unwrap()["snapshots"][host]["optionalDependencies"]["leaf"],
-                key
+            let mut manifest = json!({"dependencies":{"host":"6.0.0"}});
+            if previous == "3.0.0" {
+                document["packages"]["leaf@3.0.0"] = json!({"resolution":{"integrity":integrity}});
+                document["snapshots"]["leaf@3.0.0"] = json!({});
+                document["snapshots"][host]["optionalDependencies"] = json!({"leaf":"3.0.0"});
+            }
+            if available {
+                document["snapshots"][&key] = json!({});
+                manifest["dependencies"]["available"] = json!(locator);
+                document["importers"]["."]["dependencies"]["available"] =
+                    json!({"specifier":locator,"version":key});
+            }
+            if bound_peer {
+                manifest["dependencies"]["pnpm"] = json!("12.29.0");
+                document["importers"]["."]["dependencies"]["pnpm"] =
+                    json!({"specifier":"12.29.0","version":"12.29.0"});
+                document["packages"]["pnpm@12.29.0"] =
+                    json!({"resolution":{"integrity":integrity}});
+                document["snapshots"]["pnpm@12.29.0"] = json!({});
+                document["packages"][&package]["peerDependencies"] = json!({"pnpm":"12.*"});
+                document["snapshots"][&key]["dependencies"] = json!({"pnpm":"12.29.0"});
+            }
+            let lock = Lockfile::parse(&document.to_string()).unwrap();
+            let manifests = BTreeMap::from([(".".into(), manifest)]);
+            let result = merge(
+                &lock,
+                &lock,
+                &lock,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&old; 3],
+                    configuration: &final_config,
+                    patches: &BTreeMap::new(),
+                    registry: Some(&registry),
+                }),
             );
-        } else {
-            assert!(
-                matches!(result, Err(LockfileError::ResolutionRequired { .. })),
-                "{result:?}"
-            );
+            if expected {
+                let output = result.unwrap();
+                let snapshots = &output.project().unwrap()["snapshots"];
+                let host = if bound_peer {
+                    "host@6.0.0(pnpm@12.29.0)"
+                } else {
+                    host
+                };
+                assert_eq!(snapshots[host]["optionalDependencies"]["leaf"], key);
+                assert_eq!(
+                    snapshots
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .filter(|k| k.starts_with("real-package@"))
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(LockfileError::ResolutionRequired { .. })),
+                    "{result:?}"
+                );
+            }
         }
     }
 }
@@ -2271,8 +2320,16 @@ fn ancestral_artifact_witness_keeps_its_own_package_and_exact_snapshot() {
         ("file:vendor/real@1.tgz", "leaf"),
         ("https://registry.example/assets/real@1.tgz", "@scope/real"),
         ("https://registry.example/assets/real@1.tgz", "leaf"),
+        (
+            "https://registry.example/assets/real@1.tgz?build=(1)",
+            "real-package",
+        ),
     ] {
         let key = format!("{actual}@{selector}");
+        // The native packages key drops a literal final group. The snapshot keeps it.
+        let package_locator = selector.strip_suffix("(1)").unwrap_or(selector);
+        let package = format!("{actual}@{package_locator}");
+        let other_package = format!("another@{package_locator}");
         let reference = if actual == "leaf" { selector } else { &key };
         let other = format!("another@{selector}");
         let rules = |selector| json!({"host>leaf:optional":selector});
@@ -2296,7 +2353,7 @@ fn ancestral_artifact_witness_keeps_its_own_package_and_exact_snapshot() {
             "overrides":rules("-"),"importers":{".":{"dependencies":{
                 "host":{"specifier":"6.0.0","version":"6.0.0"},
                 "available":{"specifier":selector, "version":&key}}}},
-            "packages":{host:{"resolution":{"integrity":integrity}}, &key:resolution, &other:resolution},
+            "packages":{host:{"resolution":{"integrity":integrity}}, &package:resolution, &other_package:resolution},
             "snapshots":{host:{}, &key:{}, &other:{}}});
         let branches = Lockfile::parse(&data.to_string()).unwrap();
         for available in [true, false] {
