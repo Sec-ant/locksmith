@@ -200,6 +200,9 @@ mod manifest_evidence_tests {
         }
         let single = "diff --git a/docs.txt b/docs.txt\n--- a/docs.txt\n+++ b/docs.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n";
         assert!(manifest_neutral_diff(single));
+        for extra in ["@@ -3 +3 @@\n context\n", "@@ -3,0 +3,0 @@\n"] {
+            assert!(!manifest_neutral_diff(&format!("{single}{extra}")));
+        }
         // Truncated or damaged ordinary patch text cannot prove a complete edit.
         for incomplete in [
             single.replace("+new", "new"),

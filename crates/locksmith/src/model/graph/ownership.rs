@@ -347,7 +347,6 @@ impl<'doc> BatchedOwners<'doc> {
 pub(crate) struct SourceOwnership<'doc> {
     document: &'doc Value,
     index: Option<SourceIndex<'doc>>,
-    dense: Option<bool>,
     queried: bool,
 }
 
@@ -449,15 +448,8 @@ impl<'doc> SourceOwnership<'doc> {
         Self {
             document,
             index: None,
-            dense: None,
             queried: false,
         }
-    }
-
-    fn dense_query(document: &Value, targets: usize) -> Option<bool> {
-        let importers = section(document, "importers")?;
-        (targets > importers.len().div_ceil(u64::BITS as usize) + 2)
-            .then(|| prefer_index(document, importers))
     }
 
     pub(crate) fn visit<'target>(
@@ -479,12 +471,6 @@ impl<'doc> SourceOwnership<'doc> {
                     ForwardOwners::first(self.document, targets, visit).map(SourceIndex::Forward);
             }
             return;
-        }
-        if self.dense.is_none() && matches!(self.index, Some(SourceIndex::Forward(_))) {
-            self.dense = Self::dense_query(self.document, targets.len());
-            if self.dense == Some(true) {
-                self.index = Some(SourceIndex::indexed(self.document));
-            }
         }
         self.index
             .get_or_insert_with(|| SourceIndex::indexed(self.document))
