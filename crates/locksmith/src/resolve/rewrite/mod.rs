@@ -577,12 +577,21 @@ impl SnapshotRepair<'_, '_> {
             return Ok(true);
         }
         use super::published::{ExposedDependency, KnownDependencyRole};
-        Ok(
-            matches!(super::published::effective_role(self.sources,self.package,self.key,name,
-            "the published dependency role is required to install a projected workspace link")?,
-            KnownDependencyRole::Present(ExposedDependency::Ordinary{group:recorded,specifier,peer_metadata:None})
-                if recorded==group && same_link_target(&specifier,target)),
-        )
+        let role = super::published::effective_role(
+            self.sources,
+            self.package,
+            self.key,
+            name,
+            "the published dependency role is required to install a projected workspace link",
+        )?;
+        Ok(matches!(
+            role,
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: recorded,
+                specifier,
+                peer_metadata: None,
+            }) if recorded == group && same_link_target(&specifier, target)
+        ))
     }
 
     fn update_edge(
