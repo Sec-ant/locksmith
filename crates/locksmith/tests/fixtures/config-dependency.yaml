@@ -1,0 +1,43 @@
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      shared-config:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  shared-config@1.0.0:
+    resolution: {integrity: sha512-p43Sp732FeLUgAzP7faMyft6ol2zHKAKYaAgYAMlqXLCVqjk2cIPbxr/gTlIlXv5QDv4IdzwppHvDRACgybv+w==}
+
+snapshots:
+
+  shared-config@1.0.0: {}
+
+---
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      ordinary:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  ordinary@1.0.0:
+    resolution: {integrity: sha512-fN/zFCfxdwluluI2j3LFRN3FOmY596AzvlfGcjDLCev6V2XJ/NZ910aPc0OXJo/MsKVb0Z9nEakPftAXzPHpWg==}
+
+snapshots:
+
+  ordinary@1.0.0: {}

@@ -620,3 +620,57 @@ fn canonical_preserves_trailing_newlines_in_keep_block_scalars() {
         })
         .unwrap();
 }
+
+#[test]
+fn canonical_bootstrap_separator_matches_pnpm_and_accepts_the_previous_output() {
+    // pnpm 11.0.0 and 12.29.0 produce identical bytes for this config dependency.
+    let native = include_str!("../fixtures/config-dependency.yaml");
+    let legacy = native.replacen("\n\n---\n", "\n---\n", 1);
+    for major in [11, 12] {
+        let format = FormatOptions {
+            canonical: true,
+            pnpm_major: Some(major),
+        };
+        let check = ValidateOptions {
+            canonical: true,
+            pnpm_major: Some(major),
+            ..Default::default()
+        };
+        for input in [native, legacy.as_str()] {
+            let lock = Lockfile::parse(input).unwrap();
+            assert_eq!(lock.to_yaml(Default::default()).unwrap(), input);
+            assert_eq!(lock.to_yaml(format).unwrap(), native);
+            lock.validate(check).unwrap();
+        }
+        for bad in [
+            native.replacen("\n\n---\n", "\n\n\n---\n", 1),
+            legacy.replacen("snapshots:\n\n", "snapshots:\n\n\n", 1),
+            legacy.replace('\n', "\r\n"),
+        ] {
+            assert!(matches!(
+                Lockfile::parse(&bad).unwrap().validate(check),
+                Err(LockfileError::InvalidGraph(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn canonical_bootstrap_separator_preserves_a_final_keep_scalar() {
+    let yaml = "---\nlockfileVersion: '9.0'\nimporters: {'.': {configDependencies: {}}}\nzzNote: |+\n  hello\n\n---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\n";
+    let canonical = Lockfile::parse(yaml)
+        .unwrap()
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let reparsed = Lockfile::parse(&canonical).unwrap();
+    assert_eq!(reparsed.environment().unwrap()["zzNote"], "hello\n\n");
+    reparsed
+        .validate(ValidateOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
