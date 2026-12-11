@@ -1006,3 +1006,75 @@ fn fixed_links_replace_all_obsolete_siblings_before_checking_peer_bindings() {
         assert_eq!(repaired.project().unwrap(), &doc);
     }
 }
+
+#[test]
+fn fixed_link_repair_checks_the_consumers_of_a_transitive_peer() {
+    let target = "link:vendor/leaf";
+    let rules = json!({"host>leaf":target, "consumer>leaf:peer":target, "second>leaf:peer":target});
+    let configuration = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules, "autoInstallPeers":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]);
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &configuration,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let bound = "1.0.0(leaf@vendor+leaf)";
+    let bridge = format!("bridge@{bound}");
+    let middle = format!("middle@{bound}");
+    let second = format!("second@{bound}");
+    // pnpm propagates the two outer consumers through bridge. The private
+    // consumer obtains leaf@4 from shadow's own ordinary dependency.
+    let lock = json!({"lockfileVersion":"9.0","overrides":rules,
+        "settings":{"autoInstallPeers":false},
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"host@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},
+            "middle@1.0.0":{"resolution":{}},"shadow@1.0.0":{"resolution":{}},"leaf@4.0.0":{"resolution":{}},
+            "consumer@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},
+            "second@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},
+            "private-consumer@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}}},
+        "snapshots":{"host@1.0.0":{"dependencies":{"bridge":bound,"leaf":target}},
+            (&bridge):{"dependencies":{"consumer":bound,"middle":bound,"shadow":"1.0.0"},"transitivePeerDependencies":["leaf"]},
+            (&middle):{"dependencies":{"second":bound},"transitivePeerDependencies":["leaf"]},
+            (format!("consumer@{bound}")):{"dependencies":{"leaf":target}},(&second):{"dependencies":{"leaf":target}},
+            "shadow@1.0.0":{"dependencies":{"leaf":"4.0.0","private-consumer":"1.0.0(leaf@4.0.0)"}},
+            "private-consumer@1.0.0(leaf@4.0.0)":{"dependencies":{"leaf":"4.0.0"}},"leaf@4.0.0":{}}});
+    let repair_stale = |mut doc: serde_json::Value| {
+        doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!("3.0.0");
+        repair(&doc.to_string(), &context)
+    };
+    let mut cycle = lock.clone();
+    cycle["snapshots"]["host@1.0.0"]["dependencies"]["shadow"] = json!("1.0.0");
+    cycle["snapshots"][&middle]["dependencies"]["bridge"] = json!(bound);
+    cycle["snapshots"][&middle]["optionalDependencies"] =
+        json!({"external":"link:vendor/external"});
+    for expected in [&lock, &cycle] {
+        let result = repair_stale(expected.clone()).unwrap();
+        assert_eq!(result.project(), Some(expected));
+    }
+    let mut wrong = lock.clone();
+    wrong["snapshots"][&middle]["dependencies"]["second"] = json!("1.0.0(leaf@4.0.0)");
+    wrong["snapshots"]["second@1.0.0(leaf@4.0.0)"] = json!({"dependencies":{"leaf":"4.0.0"}});
+    let mut missing = lock.clone();
+    missing["snapshots"][&second]["dependencies"] = json!({});
+    let mut contradictory = lock.clone();
+    contradictory["snapshots"][&second]["optionalDependencies"] = json!({"leaf":"4.0.0"});
+    let mut shadowed = lock;
+    shadowed["snapshots"][&bridge]["dependencies"] = json!({"shadow":"1.0.0","consumer":bound});
+    shadowed["packages"]["bridge@1.0.0"]["peerDependencies"] = json!({"consumer":"*"});
+    shadowed["snapshots"]["shadow@1.0.0"]["transitivePeerDependencies"] = json!(["leaf"]);
+    shadowed["snapshots"]["shadow@1.0.0"]["dependencies"]["leaf"] = json!(target);
+    for doc in [wrong, missing, contradictory, shadowed] {
+        assert!(matches!(
+            repair_stale(doc),
+            Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+                if path == ["snapshots", "host@1.0.0", "leaf"]
+        ));
+    }
+}

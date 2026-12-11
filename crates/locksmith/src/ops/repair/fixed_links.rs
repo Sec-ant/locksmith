@@ -1,8 +1,7 @@
 //! Apply fixed local overrides before following a stale dependency into the registry.
 use crate::{
     LockfileError, Value, WorkspaceConfig,
-    model::{error::missing, graph, manifest, pin, workspace_links::same_link_target},
-    peer,
+    model::{error::missing, graph, manifest, pin, schema, workspace_links::same_link_target},
 };
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -111,17 +110,7 @@ impl ReplacedLink {
             let Some(locator) = other.as_str().and_then(pin::SnapshotLocator::from_raw) else {
                 continue;
             };
-            let child =
-                graph::snapshot_key(sibling, locator.as_str(), graph::section(doc, "snapshots"));
-            let binding_matches = doc["packages"]
-                .get(pin::package_key(&child))
-                .zip(doc["snapshots"].get(&child))
-                .is_some_and(|(package, body)| {
-                    !peer::peer_names(package, body).contains(self.name.as_str())
-                        || graph::dependency(body, &self.name)
-                            .is_some_and(|(_, pin)| same_link_target(target, pin))
-                });
-            if !binding_matches {
+            if sibling_binding_matches(doc, sibling, locator, &self.name, target) != Some(true) {
                 return Err(missing(
                     &["snapshots", &self.parent, &self.name],
                     "fixed link requires a matching child peer binding",
@@ -130,4 +119,68 @@ impl ReplacedLink {
         }
         Ok(())
     }
+}
+
+fn sibling_binding_matches(
+    doc: &Value,
+    sibling: &str,
+    locator: pin::SnapshotLocator<'_>,
+    name: &str,
+    target: &str,
+) -> Option<bool> {
+    let snapshots = graph::section(doc, "snapshots");
+    let mut scratch = String::new();
+    let (key, body) = schema::resolve_snapshot_record(sibling, locator, snapshots, &mut scratch)?;
+    let package = |key: &str| doc["packages"].get(pin::package_key(key));
+    let direct = |body: &Value| {
+        let mut pins = graph::SNAPSHOT_GROUPS
+            .iter()
+            .filter_map(|&group| body[group].get(name))
+            .peekable();
+        pins.peek().is_some()
+            && pins.all(|pin| {
+                pin.as_str()
+                    .is_some_and(|pin| same_link_target(target, pin))
+            })
+    };
+    let own = &package(key.as_str())?["peerDependencies"];
+    if own.get(name).is_some() {
+        return Some(direct(body));
+    }
+    if !graph::transitive(body).any(|peer| peer == name) {
+        return Some(true);
+    }
+
+    let mut seen = BTreeSet::from([key.into_str()]);
+    let mut pending = vec![(body, own)];
+    let mut found = false;
+    while let Some((body, own)) = pending.pop() {
+        // A package's ordinary provider supplies its descendants in a new scope.
+        if graph::dependency(body, name).is_some() {
+            continue;
+        }
+        for (_, dependency, reference) in graph::dep_edges(body) {
+            if own.get(dependency).is_some() {
+                continue;
+            }
+            let Some(locator) = reference.as_str().and_then(pin::SnapshotLocator::from_raw) else {
+                continue;
+            };
+            let (key, child) =
+                schema::resolve_snapshot_record(dependency, locator, snapshots, &mut scratch)?;
+            if !seen.insert(key.into_str()) {
+                continue;
+            }
+            let peers = &package(key.as_str())?["peerDependencies"];
+            if peers.get(name).is_some() {
+                if !direct(child) {
+                    return Some(false);
+                }
+                found = true;
+            } else if graph::transitive(child).any(|peer| peer == name) {
+                pending.push((child, peers));
+            }
+        }
+    }
+    Some(found)
 }
