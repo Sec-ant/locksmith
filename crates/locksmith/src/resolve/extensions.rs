@@ -96,6 +96,7 @@ enum Constraint<'a> {
         shadowed_optional: bool,
         shadowed_range: bool,
         tag_requires_evidence: bool,
+        verify_peer_tag: bool,
         installed: Option<&'a Value>,
     },
     InstalledWitness(&'a Value),
@@ -156,6 +157,7 @@ impl Constraint<'_> {
                 shadowed_range,
                 tag_requires_evidence,
                 installed,
+                ..
             } => {
                 if *tag_requires_evidence
                     && let (Some((_, pin)), Some(spec)) = (edge, spec.as_deref())
@@ -247,10 +249,13 @@ impl Constraint<'_> {
                     )
                 })?;
                 let witnessed = graph::dependency(snapshot, name);
-                if edge != witnessed {
+                let release = pin::package_key(key);
+                if edge != witnessed
+                    || donor["packages"].get(release) != doc["packages"].get(release)
+                {
                     return Err(crate::model::error::missing(
                         &["snapshots", key, name],
-                        "skipped publication requires an unchanged installed dependency witness",
+                        "skipped publication requires the same installed parent package and dependency edge",
                     ));
                 }
                 Ok(None)
@@ -379,12 +384,30 @@ fn plan_inner(
                 } else {
                     retention_group
                 };
+                // A fixed ordinary tag has no historical version to look up.
+                // Repair may retain the recorded registry release once each
+                // instance proves the edge agrees with its own peer context.
+                let fixed_peer_tag = preserve_recorded_tags
+                    && has_peer_role
+                    && retention_group == "dependencies"
+                    && pkg["peerDependencies"]
+                        .get(name)
+                        .is_some_and(Value::is_string)
+                    && relevant
+                        .iter()
+                        .all(|rule| !rule.depends_on_authored_range())
+                    && overrides
+                        .apply(&identity, ".", name, "*", Some(retention_group))?
+                        .as_deref()
+                        .is_some_and(|spec| {
+                            super::published::registry_tag(cfg, name, spec).is_some()
+                        });
                 if let Some(donor) = installed
                     && registry.is_some_and(|r| r.manifest_unavailable(release))
                 {
                     Some(Constraint::InstalledWitness(donor))
                 } else if (preserve_recorded_tags || (baseline.is_some() && installed.is_some()))
-                    && !has_peer_role
+                    && (!has_peer_role || fixed_peer_tag)
                     && registry.is_none_or(|r| !r.releases.contains_key(release))
                     && manifest::OverrideTarget::compatible_recorded_group(
                         &relevant,
@@ -407,6 +430,7 @@ fn plan_inner(
                         group: retention_group,
                         optional: extension.optional,
                         optional_excluded: ignores_optional(name),
+                        verify_peer_tag: fixed_peer_tag,
                         tag_requires_evidence: baseline_rules.as_ref().is_some_and(|previous| {
                             !overrides.same_applicable_rules(previous, name, parent, version)
                         }),
@@ -489,6 +513,18 @@ fn plan_inner(
         let mut changes = Vec::new();
         for (name, constraint) in targets {
             let edge = graph::dependency(body, name);
+            if let Constraint::RetainOnly {
+                verify_peer_tag: true,
+                ..
+            } = constraint
+            {
+                super::published::verified_peer_binding(
+                    key,
+                    name,
+                    edge.map(|(_, pin)| pin),
+                    || peers.publication_bindings(0, key, name),
+                )?;
+            }
             let Some(RewriteSelector {
                 authored_group,
                 peer_metadata,

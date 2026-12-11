@@ -269,3 +269,64 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
             .is_some()
     );
 }
+
+#[test]
+fn repair_retains_a_fixed_ordinary_tag_only_with_its_recorded_peer_binding() {
+    let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
+    let overrides = json!({"host>leaf:prod":"latest"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":overrides,"packageExtensions":extensions,"autoInstallPeers":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    for (host, external) in [
+        ("host@1.0.0(a@1.0.0)", false),
+        ("host@1.0.0(a@1.0.0)(leaf@1.0.0)", true),
+        // pnpm 12.29 encodes the same two provider sets at peersSuffixMaxLength: 4.
+        ("host@1.0.0(d0d44043b0c3a8f48821779854a87e23)", false),
+        ("host@1.0.0(4e45d1a11ef755262dc62c70e6286b4c)", true),
+    ] {
+        let mut dependencies = json!({"a":{"specifier":"1.0.0","version":"1.0.0"},"host":{"specifier":"1.0.0","version":host.strip_prefix("host@").unwrap()}});
+        let mut declared = json!({"host":"1.0.0","a":"1.0.0"});
+        if external {
+            dependencies["leaf"] = json!({"specifier":"1.0.0","version":"1.0.0"});
+            declared["leaf"] = json!("1.0.0");
+        }
+        let context = RepairContext {
+            manifests: &BTreeMap::from([(".".into(), json!({"dependencies":declared}))]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let mut doc = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+            "overrides":overrides,"packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+            "importers":{".":{"dependencies":dependencies}},
+            "packages":{"host@1.0.0":{"resolution":{},"peerDependencies":{"a":"*","leaf":"*"}},"a@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+            "snapshots":{host:{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},"a@1.0.0":{},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+        let source = doc.to_string();
+        assert_eq!(
+            repair(&source, &context)
+                .unwrap()
+                .to_yaml(Default::default())
+                .unwrap(),
+            source
+        );
+        if external {
+            doc["snapshots"][host]["dependencies"]["leaf"] = "2.0.0".into();
+            assert!(matches!(
+                repair(&doc.to_string(), &context),
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
+        doc["snapshots"][host]["dependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf");
+        assert!(matches!(
+            repair(&doc.to_string(), &context),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+    }
+}

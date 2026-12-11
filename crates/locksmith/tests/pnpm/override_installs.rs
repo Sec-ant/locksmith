@@ -2750,6 +2750,7 @@ fn optional_override_reuses_native_local_artifact_without_final_host_snapshot() 
 fn native_dual_role_tag_context_evidence() {
     use super::generated_installs::{native_install, with_registry};
     use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, converge};
+    use std::collections::BTreeMap;
     if super::pnpm_version() < &"12.17.0".parse().unwrap() {
         return;
     }
@@ -2782,6 +2783,22 @@ fn native_dual_role_tag_context_evidence() {
                 };
                 let base = install("base", &before);
                 let donor = install("donor", &after);
+                for (input, config) in [(&base, &before), (&donor, &after)] {
+                    let rendered = input.to_yaml(Default::default()).unwrap();
+                    let repaired = locksmith::repair(
+                        &rendered,
+                        &locksmith::RepairContext {
+                            manifests: &BTreeMap::from([(".".into(), manifest.clone())]),
+                            configuration: &cfg(config),
+                            patches: &BTreeMap::new(),
+                            parents: &[],
+                            registry: None,
+                            no_orphans: false,
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                    assert_eq!(repaired.to_yaml(Default::default()).unwrap(), rendered);
+                }
                 let expected = donor.project().unwrap();
                 assert_eq!(base.project().unwrap()["snapshots"], expected["snapshots"]);
                 contexts
@@ -3273,4 +3290,59 @@ fn native_ignored_optional_extension_is_preserved_with_an_ordinary_duplicate() {
             }
         },
     );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn skipped_extension_publication_retains_the_installed_parent_artifact() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, RegistryMetadata, converge};
+    let root = tempfile::tempdir().unwrap();
+    let settings = json!({"packages":[],"minimumReleaseAge":0,"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}},
+        "overrides":{"host>leaf:prod":"1.0.0"}});
+    let manifest = json!({"name":"sample","private":true,"dependencies":{"host":"1.0.0"}});
+    let mut locks = Vec::new();
+    for artifact in ["one", "two"] {
+        let dir = root.path().join(artifact);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+        with_registry(
+            vec![
+                json!({"name":"host","version":"1.0.0","description":artifact,"dependencies":{"leaf":"^1"}}),
+                json!({"name":"leaf","version":"1.0.0"}),
+            ],
+            &dir,
+            |registry| {
+                let store = dir.join("store");
+                let source = native_install(&dir, &store, registry, false);
+                let frozen = native_install(&dir, &store, registry, true);
+                assert_eq!(source.project(), frozen.project());
+                locks.push(source);
+            },
+        );
+    }
+    let release = "host@1.0.0";
+    let packages = |lock: &Lockfile| lock.project().unwrap()["packages"][release].clone();
+    assert_ne!(packages(&locks[0]), packages(&locks[1]));
+    assert_eq!(
+        locks[0].project().unwrap()["snapshots"][release],
+        locks[1].project().unwrap()["snapshots"][release]
+    );
+    let config = cfg(&settings);
+    let mut unavailable = RegistryMetadata::default();
+    unavailable.skip_manifest("host", "1.0.0");
+    let options = ConvergeOptions {
+        configuration: Some(&config),
+        baseline_configuration: Some(&config),
+        registry: Some(&unavailable),
+        ..Default::default()
+    };
+    assert_eq!(
+        packages(&converge(&locks[0], &locks[0], &[], options).unwrap()),
+        packages(&locks[0])
+    );
+    if let Ok(result) = converge(&locks[0], &locks[1], &[], options) {
+        assert_eq!(packages(&result), packages(&locks[1]));
+    }
 }

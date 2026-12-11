@@ -1863,3 +1863,40 @@ fn a_matching_peer_suffix_cannot_change_the_published_alias_target() {
         }
     }
 }
+
+#[test]
+fn skipped_publication_cannot_transfer_an_edge_between_different_parent_artifacts() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, WorkspaceConfig, converge};
+    let rules = json!({"host>leaf:prod":"1.0.0"});
+    let settings =
+        json!({"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}},"overrides":rules});
+    let config =
+        WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+    let input = |integrity: &str| {
+        Lockfile::parse(&json!({
+        "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "overrides":rules,"packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"host@1.0.0":{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{}}},
+        "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}
+    }).to_string()).unwrap()
+    };
+    let base = input("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+    let other = input("sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+    let mut registry = RegistryMetadata::default();
+    registry.skip_manifest("host", "1.0.0");
+    let options = ConvergeOptions {
+        configuration: Some(&config),
+        baseline_configuration: Some(&config),
+        registry: Some(&registry),
+        ..Default::default()
+    };
+    assert_eq!(
+        converge(&base, &base, &[], options).unwrap().project(),
+        base.project()
+    );
+    assert!(matches!(
+        converge(&base, &other, &[], options),
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
+}
