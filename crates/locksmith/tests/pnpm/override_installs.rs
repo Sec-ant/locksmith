@@ -3296,11 +3296,20 @@ fn native_ignored_optional_extension_is_preserved_with_an_ordinary_duplicate() {
 #[ignore = "requires PNPM_BIN and loopback registry"]
 fn skipped_extension_publication_retains_the_installed_parent_artifact() {
     use super::generated_installs::{native_install, with_registry};
-    use locksmith::{ConvergeOptions, RegistryMetadata, converge};
+    use locksmith::{ConvergeOptions, LockfileError, RegistryMetadata, RunnerSemantics, converge};
     let root = tempfile::tempdir().unwrap();
+    let grouped =
+        RunnerSemantics::for_version(Some(super::pnpm_version())).extended_override_selectors();
+    let selector = if grouped {
+        "host>leaf:prod"
+    } else {
+        "host>leaf"
+    };
     let settings = json!({"packages":[],"minimumReleaseAge":0,"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}},
-        "overrides":{"host>leaf:prod":"1.0.0"}});
-    let manifest = json!({"name":"sample","private":true,"dependencies":{"host":"1.0.0"}});
+        "overrides":{(selector):"1.0.0"}});
+    // Older runners read these settings from the root manifest.
+    let manifest = json!({"name":"sample","private":true,"dependencies":{"host":"1.0.0"},
+        "pnpm":{"overrides":settings["overrides"],"packageExtensions":settings["packageExtensions"]}});
     let mut locks = Vec::new();
     for artifact in ["one", "two"] {
         let dir = root.path().join(artifact);
@@ -3318,6 +3327,10 @@ fn skipped_extension_publication_retains_the_installed_parent_artifact() {
                 let source = native_install(&dir, &store, registry, false);
                 let frozen = native_install(&dir, &store, registry, true);
                 assert_eq!(source.project(), frozen.project());
+                assert_eq!(
+                    source.project().unwrap()["overrides"],
+                    settings["overrides"]
+                );
                 locks.push(source);
             },
         );
@@ -3342,7 +3355,17 @@ fn skipped_extension_publication_retains_the_installed_parent_artifact() {
         packages(&converge(&locks[0], &locks[0], &[], options).unwrap()),
         packages(&locks[0])
     );
-    if let Ok(result) = converge(&locks[0], &locks[1], &[], options) {
-        assert_eq!(packages(&result), packages(&locks[1]));
+    let different = converge(&locks[0], &locks[1], &[], options);
+    if grouped {
+        match different {
+            Ok(result) => assert_eq!(packages(&result), packages(&locks[1])),
+            Err(error) => assert!(
+                matches!(error, LockfileError::ResolutionRequired { .. }),
+                "{error}"
+            ),
+        }
+    } else {
+        // A fixed ordinary override can reuse the compatible baseline directly.
+        assert_eq!(packages(&different.unwrap()), packages(&locks[0]));
     }
 }
