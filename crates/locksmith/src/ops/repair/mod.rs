@@ -1,5 +1,6 @@
 //! Repair an existing lock without preferring an earlier branch's legal pins.
 mod evidence;
+mod fixed_links;
 mod importer_pins;
 mod peer_dependents;
 
@@ -302,6 +303,7 @@ impl RepairInput {
             effective_manifests,
             &mut tarball_pins,
         )?;
+        let links = fixed_links::FixedLinks::from_document(doc, context.configuration);
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         loop {
@@ -309,10 +311,18 @@ impl RepairInput {
                 match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
                     Ok(scope) => scope,
                     Err(_) => {
-                        fill_missing(&mut result, &evidence)?;
+                        visit_reachable(&mut result, Some(&evidence), links.as_ref(), &roots)?;
                         graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
                     }
                 };
+            if let Some(links) = &links
+                && links.needs_repair(&scope)?
+            {
+                // Replacing an edge with a link only removes snapshot references.
+                // Follow the remaining graph without looking up any new records.
+                visit_reachable(&mut result, None, Some(links), &roots)?;
+                continue;
+            }
             let plan = crate::resolve::extensions::plan_scoped(
                 &scope,
                 context.configuration,
@@ -393,11 +403,19 @@ fn compatible_hook_extensions(target: &WorkspaceConfig, source: &WorkspaceConfig
     !target.resolution.has_pnpmfile() || target.matches_hook_extensions(source)
 }
 
-fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(), LockfileError> {
+fn visit_reachable(
+    doc: &mut Cow<'_, Value>,
+    evidence: Option<&Evidence<'_>>,
+    links: Option<&fixed_links::FixedLinks<'_>>,
+    roots: &BTreeSet<String>,
+) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
-    for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
-        enqueue(doc, "importers", id, record, &mut pending)?;
+    for (id, importer) in roots
+        .iter()
+        .filter_map(|id| doc["importers"].get(id).map(|importer| (id, importer)))
+    {
+        enqueue(doc, "importers", id, importer, &mut pending)?;
     }
     let mut donor: Option<Lockfile> = None;
     while !pending.is_empty() {
@@ -410,9 +428,9 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
                 ("packages", pin::package_key(&key)),
                 ("snapshots", key.as_str()),
             ] {
-                if doc[section].get(id).is_some() {
+                let Some(evidence) = evidence.filter(|_| doc[section].get(id).is_none()) else {
                     continue;
-                }
+                };
                 if let Some(record) = evidence.record(doc, section, id)? {
                     if donor.as_ref().is_some_and(|d| {
                         d.project().expect("resolved project")[section].get(id) != Some(&record)
@@ -424,13 +442,12 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
                     deferred.insert((section, id.to_owned()));
                 }
             }
-            if let Some(snapshot) = doc["snapshots"].get(&key) {
-                enqueue(doc, "snapshots", &key, snapshot, &mut pending)?;
-            }
+            enqueue_snapshot(doc, &key, links, &mut pending)?;
         }
         if deferred.is_empty() {
             break;
         }
+        let evidence = evidence.expect("deferred records require evidence");
         // Importer repairs already contain the desired pins. They cannot serve
         // as independent evidence for reconstructing those same instances.
         let source = evidence.lock.project().expect("parsed project");
@@ -460,9 +477,24 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
             })?;
             doc.to_mut()[section][&key] = record.clone();
             if section == "snapshots" {
-                enqueue(doc, section, &key, record, &mut pending)?;
+                enqueue_snapshot(doc, &key, links, &mut pending)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn enqueue_snapshot(
+    doc: &mut Cow<'_, Value>,
+    key: &str,
+    links: Option<&fixed_links::FixedLinks<'_>>,
+    pending: &mut BTreeSet<String>,
+) -> Result<(), LockfileError> {
+    if let Some(links) = links {
+        links.repair_snapshot(doc, key)?;
+    }
+    if let Some(snapshot) = doc["snapshots"].get(key) {
+        enqueue(doc, "snapshots", key, snapshot, pending)?;
     }
     Ok(())
 }

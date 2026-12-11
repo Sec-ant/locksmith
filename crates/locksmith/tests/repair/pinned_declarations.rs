@@ -761,3 +761,170 @@ fn a_removed_local_catalog_provider_is_replaced_by_the_locked_registry_release()
         )
         .unwrap();
 }
+
+#[test]
+fn fixed_link_repair_follows_only_the_final_reachable_graph() {
+    let target = "link:vendor/real(1)";
+    let rules = json!({"host>leaf":target,"leaf>child":"link:vendor/new-child"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"6.0.0"}}))]),
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let outside = json!({"dependencies":{"missing":"99.0.0"}});
+    let old_leaf = json!({"dependencies":{"child":"link:vendor/old-child"}});
+    let base = json!({"lockfileVersion":"9.0","overrides":rules,
+        "importers":{".":{"dependencies":{"host":{"specifier":"6.0.0","version":"6.0.0"}}}},
+        "packages":{"host@6.0.0":{"resolution":{}},"leaf@3.0.0":{"resolution":{}},"outside@1.0.0":{"resolution":{}}},
+        "snapshots":{"host@6.0.0":{"optionalDependencies":{"leaf":target}},"leaf@3.0.0":old_leaf,"outside@1.0.0":outside}
+    });
+    let healthy = base.to_string();
+    assert_eq!(
+        repair(&healthy, &context)
+            .unwrap()
+            .to_yaml(Default::default())
+            .unwrap(),
+        healthy
+    );
+    for (pin, retains_old_release) in [
+        ("link:vendor/real", true),
+        ("3.0.0", true),
+        ("3.0.0", false),
+    ] {
+        let mut damaged = base.clone();
+        damaged["snapshots"]["host@6.0.0"]["optionalDependencies"]["leaf"] = json!(pin);
+        damaged["importers"]["removed-workspace"] =
+            json!({"dependencies":{"missing":{"specifier":"99.0.0","version":"99.0.0"}}});
+        if !retains_old_release {
+            for section in ["packages", "snapshots"] {
+                damaged[section]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("leaf@3.0.0");
+            }
+        }
+        let output = repair(&damaged.to_string(), &context).unwrap();
+        let doc = output.project().unwrap();
+        assert_eq!(
+            doc["snapshots"]["host@6.0.0"]["optionalDependencies"]["leaf"],
+            target
+        );
+        assert_eq!(doc["snapshots"]["outside@1.0.0"], outside);
+        assert!(doc["importers"].get("removed-workspace").is_none());
+        assert_eq!(
+            doc["snapshots"].get("leaf@3.0.0"),
+            retains_old_release.then_some(&old_leaf)
+        );
+        let text = output.to_yaml(Default::default()).unwrap();
+        assert_eq!(
+            repair(&text, &context)
+                .unwrap()
+                .to_yaml(Default::default())
+                .unwrap(),
+            text
+        );
+    }
+    let mut missing_parent = base.clone();
+    missing_parent["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host@6.0.0");
+    assert!(repair(&missing_parent.to_string(), &context).is_err());
+    let mut missing_child = base.clone();
+    missing_child["snapshots"]["host@6.0.0"]["dependencies"] =
+        json!({"child":"file:vendor/child.tgz"});
+    missing_child["snapshots"]["child@file:vendor/child.tgz"] = json!({});
+    assert!(repair(&missing_child.to_string(), &context).is_err());
+    let other_rules = json!({"other>leaf":target});
+    let other_config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":other_rules}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let mut other = base.clone();
+    other["overrides"] = other_rules;
+    other["snapshots"]["host@6.0.0"]["optionalDependencies"]["leaf"] = json!("link:vendor/real");
+    let unchanged = repair(
+        &other.to_string(),
+        &RepairContext {
+            configuration: &other_config,
+            ..context
+        },
+    )
+    .unwrap();
+    assert_eq!(unchanged.project().unwrap(), &other);
+    let mut omitted = base.clone();
+    omitted["snapshots"]["host@6.0.0"] = json!({});
+    assert_eq!(
+        repair(&omitted.to_string(), &context)
+            .unwrap()
+            .project()
+            .unwrap(),
+        &omitted
+    );
+}
+
+#[test]
+fn fixed_link_repair_respects_existing_peer_bindings() {
+    let target = "link:vendor/real(1)";
+    let rules = json!({"host>leaf":target});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"6.0.0"}}))]),
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    for (provider, accepts) in [(target, true), ("3.0.0", false)] {
+        let sink = if accepts {
+            "sink@1.0.0(leaf@vendor+real(1))"
+        } else {
+            "sink@1.0.0(leaf@3.0.0)"
+        };
+        let doc = json!({"lockfileVersion":"9.0","overrides":rules,
+            "importers":{".":{"dependencies":{"host":{"specifier":"6.0.0","version":"6.0.0"}}}},
+            "packages":{"host@6.0.0":{"resolution":{}},"sink@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@3.0.0":{"resolution":{}}},
+            "snapshots":{"host@6.0.0":{"dependencies":{"raw":"link:vendor/raw","sink":sink.strip_prefix("sink@").unwrap()},"optionalDependencies":{"leaf":"3.0.0"}},
+                         "leaf@3.0.0":{},sink:{"dependencies":{"leaf":provider}}}
+        });
+        if !accepts {
+            let mut missing = doc.clone();
+            missing["packages"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sink@1.0.0");
+            missing["snapshots"].as_object_mut().unwrap().remove(sink);
+            assert!(matches!(
+                repair(&missing.to_string(), &context),
+                Err(locksmith::LockfileError::ResolutionRequired { .. })
+            ));
+        }
+        let result = repair(&doc.to_string(), &context);
+        if accepts {
+            assert_eq!(
+                result.unwrap().project().unwrap()["snapshots"]["host@6.0.0"]["optionalDependencies"]
+                    ["leaf"],
+                target
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(locksmith::LockfileError::ResolutionRequired { .. })
+            ));
+        }
+    }
+}

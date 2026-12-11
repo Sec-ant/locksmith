@@ -422,11 +422,12 @@ impl SnapshotRepair<'_, '_> {
             name,
             parent_name,
             parent_version,
-        ) && (!after.iter().any(|rule| {
-            rule.value
-                .as_str()
-                .is_some_and(|spec| spec.starts_with("link:"))
-        }) || admits_witness(reference))
+        ) && (admits_witness(reference)
+            || !after.iter().any(|rule| {
+                rule.value
+                    .as_str()
+                    .is_some_and(|spec| spec.starts_with("link:"))
+            }))
         {
             return Ok(expected);
         }
@@ -601,11 +602,11 @@ impl SnapshotRepair<'_, '_> {
                 .as_deref()
                 .filter(|target| target.starts_with("link:"))
             && (reference.starts_with("link:")
-                || crate::model::manifest::OverrideTarget::all_unconditional(
-                    &sources
-                        .final_rules
-                        .relevant(name, self.parent_name, self.parent_version),
-                ))
+                || sources
+                    .final_rules
+                    .fixed_link_target(self.parent_name, self.parent_version, name)?
+                    .as_deref()
+                    .is_some_and(|fixed| same_link_target(fixed, target)))
         {
             if !same_link_target(reference, target) {
                 result[group][name] = Value::String(target.to_owned());

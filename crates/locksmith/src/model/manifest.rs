@@ -687,6 +687,23 @@ impl<'a> Overrides<'a> {
             .collect()
     }
 
+    /// An unconditional override can identify an ordinary link without the
+    /// original published selector or a snapshot for the linked directory.
+    pub(crate) fn fixed_link_target(
+        &self,
+        parent: &str,
+        version: &str,
+        name: &str,
+    ) -> Result<Option<Cow<'a, str>>, LockfileError> {
+        if !OverrideTarget::all_unconditional(&self.relevant(name, parent, version)) {
+            return Ok(None);
+        }
+        let manifest = serde_json::json!({"name":parent, "version":version});
+        Ok(self
+            .apply(&manifest, ".", name, "*", None)?
+            .filter(|target| target.starts_with("link:")))
+    }
+
     /// Compare the complete ordered rule context, not only individual
     /// selectors. A witness is transferable only if both contexts apply the
     /// same competing rules under the same tie-breaking policy.
