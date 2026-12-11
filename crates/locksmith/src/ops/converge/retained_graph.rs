@@ -296,7 +296,7 @@ fn retain_children(
                     });
                     if options
                         .registry
-                        .is_some_and(|data| data.unavailable_manifests.contains(parent))
+                        .is_some_and(|data| data.manifest_unavailable(parent))
                     {
                         continue;
                     }

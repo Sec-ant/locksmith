@@ -358,6 +358,7 @@ fn native_primary(text: &str, mode: PeerVersionMatching) -> Option<Vec<Range>> {
         // A hyphen pair contains a meaningful opposite endpoint; keep
         // it intact rather than treating its left endpoint as an open range.
         let wildcard = (!term.contains(" - ")
+            && (updated || !matches!(operator, Operator::Caret | Operator::Tilde))
             && body
                 .split('.')
                 .next()
@@ -551,6 +552,18 @@ mod prerelease_policies {
         let strict = PeerVersionMatching::for_pnpm(Some(&Version::parse("12.22.0").unwrap()));
         assert_eq!(old, PeerVersionMatching::Pnpm12);
         assert_eq!(strict, PeerVersionMatching::Pnpm12Strict);
+        let later = PeerVersionMatching::for_pnpm(Some(&Version::parse("12.29.0").unwrap()));
+        let stable = Version::parse("1.0.0").unwrap();
+        for wanted in ["^v*", "~v*"] {
+            assert!(
+                PeerRange::new(wanted, strict).check(&stable).is_some(),
+                "{wanted}"
+            );
+            assert!(
+                PeerRange::new(wanted, later).accepts_for_inspection(&stable),
+                "{wanted}"
+            );
+        }
         for mode in [old, strict] {
             for wildcard in ["*", "x", "X", "*.*"] {
                 for (operator, stable_zero, stable_later) in [

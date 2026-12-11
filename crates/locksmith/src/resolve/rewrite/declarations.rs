@@ -512,6 +512,14 @@ fn resolve_reconstructed_dependency(
     if desired.starts_with("link:") {
         return Ok((desired.to_owned(), BTreeSet::new()));
     }
+    let exact = published::selected_tag(
+        sources.registry,
+        sources.configuration,
+        &["snapshots", key, name],
+        name,
+        desired,
+    )?;
+    let desired = exact.as_deref().unwrap_or(desired);
     resolve_locked_declaration(name, desired, previous, metadata, sources, peers, preferred)
         .ok_or_else(|| {
             published::need_publication(
@@ -614,6 +622,8 @@ pub(super) fn extend_dependencies(
     let parent = json!({"name":parent_name,"version":parent_version});
     let ignores_optional = sources.final_rules.optional_exclusion()?;
     let mut reconstructed = BTreeMap::new();
+    let mut verified_additions = BTreeSet::new();
+    let addition_names: BTreeSet<_> = additions.iter().map(|addition| addition.name).collect();
     let mut publication_roles = None;
     let source_ignores_optional = source.rules.optional_exclusion()?;
     for name in omitted {
@@ -635,7 +645,7 @@ pub(super) fn extend_dependencies(
             });
         let no_recorded_role = graph::dependency(result, name).is_none()
             && package["peerDependencies"].get(name).is_none();
-        if no_recorded_role && source_preserved_peers {
+        if no_recorded_role && source_preserved_peers && !addition_names.contains(name) {
             let excluded_optional = ignores_optional(name)
                 && source_ignores_optional(name)
                 && after.iter().all(|rule| {
@@ -708,6 +718,9 @@ pub(super) fn extend_dependencies(
         let witnessed =
             final_dependency_role(sources, package, key, name, parent_name, parent_version);
         let (role, retain_recorded) = if let Some(witnessed) = witnessed {
+            if addition_names.contains(name) {
+                verified_additions.insert(name);
+            }
             (witnessed, false)
         } else {
             let projections = match &publication_roles {
@@ -717,6 +730,9 @@ pub(super) fn extend_dependencies(
                 )?),
             };
             let recorded_group = graph::dependency(result, name).map(|(group, _)| group);
+            if addition_names.contains(name) {
+                verified_additions.insert(name);
+            }
             let Some(role) = projections.transition(name, recorded_group) else {
                 continue;
             };
@@ -798,7 +814,9 @@ pub(super) fn extend_dependencies(
         specifier,
     } in additions
     {
-        if group == "optionalDependencies" && ignores_optional(name) {
+        if verified_additions.contains(name)
+            || group == "optionalDependencies" && ignores_optional(name)
+        {
             continue;
         }
         // A bound peer is stored in a snapshot's ordinary edges; that edge
@@ -834,8 +852,16 @@ pub(super) fn extend_dependencies(
                 "adding an extension to a peer or previously removed dependency requires its original declaration",
             ));
         }
+        let exact = published::selected_tag(
+            sources.registry,
+            sources.configuration,
+            &["snapshots", key, name],
+            name,
+            &desired,
+        )?;
+        let desired = exact.as_deref().unwrap_or(desired.as_ref());
         let (reference, required) =
-            resolve_locked_declaration(name, &desired, previous, metadata, sources, peers, None)
+            resolve_locked_declaration(name, desired, previous, metadata, sources, peers, None)
                 .ok_or_else(|| {
                     missing(
                         &["snapshots", key, name],
@@ -876,6 +902,64 @@ pub(super) fn extend_dependencies(
 mod transition_contracts {
     use super::*;
     use crate::{WorkspaceConfig, model::manifest::Overrides};
+
+    #[test]
+    fn verified_optional_shadowing_survives_the_extension_additions_phase() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let runner = "12.29.0".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        let settings = json!({"overrides":{"host>leaf:optional":"-"},"packageExtensions":{"host":{"dependencies":{"leaf":"^2"}}}});
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let base = json!({"packages":{key:{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+            "snapshots":{key:{"optionalDependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+        let final_doc = json!({"overrides":settings["overrides"]});
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let mut witnessed = base.clone();
+        witnessed["overrides"] = final_doc["overrides"].clone();
+        witnessed["snapshots"][key] = json!({});
+        for use_witness in [false, true] {
+            let candidate = if use_witness { &witnessed } else { &base };
+            let candidate_config = if use_witness { &after } else { &before };
+            let sources = stage_sources(
+                [&base, candidate, candidate, &base],
+                [&before, candidate_config, candidate_config, &before],
+                &final_doc,
+                &after,
+                Some(&registry),
+            );
+            let mut result = base["snapshots"][key].clone();
+            let mut previous = SnapshotProviders {
+                source: None,
+                providers: Default::default(),
+            };
+            let mut peers = peer::Merger::new([Some(&base), Some(candidate), Some(candidate)]);
+            extend_dependencies(
+                key,
+                0,
+                &mut result,
+                &mut previous,
+                &final_doc,
+                &sources,
+                &mut peers,
+            )
+            .unwrap();
+            assert!(graph::dependency(&result, "leaf").is_none());
+        }
+    }
 
     #[test]
     fn same_runner_peer_override_reconstruction_uses_npm_range_grammar() {

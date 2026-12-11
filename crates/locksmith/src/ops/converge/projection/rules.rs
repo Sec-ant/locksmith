@@ -575,39 +575,6 @@ pub(super) fn checkable_registry_selector(config: &WorkspaceConfig, specifier: &
         || pin::alias(specifier).is_some()
 }
 
-/// Registry tags require the exact release selected by the registry. A
-/// matching package name alone cannot establish the chosen version.
-pub(super) fn selected_alias(
-    registry: Option<&crate::RegistryMetadata>,
-    config: &WorkspaceConfig,
-    path: &[&str],
-    name: &str,
-    spec: &str,
-) -> Result<Option<String>, LockfileError> {
-    let Some((target, selector)) = pin::alias(spec) else {
-        return Ok(None);
-    };
-    if !pin::is_dist_tag(selector)
-        || config.valid_registry_range(selector)
-        || config.valid_version(selector)
-    {
-        return Ok(None);
-    }
-    let selected = registry
-        .and_then(|r| r.selected(target, selector))
-        .ok_or_else(|| {
-            resolve::published::need_version(
-                path,
-                name,
-                spec,
-                config,
-                registry,
-                format!("registry selection is needed to verify {spec}"),
-            )
-        })?;
-    Ok(Some(format!("npm:{selected}")))
-}
-
 /// The installed edge has an independently checkable, fixed replacement
 /// only when a relevant override was changed and final selection is
 /// unconditional. An extension may mention an otherwise unaffected edge.
@@ -643,13 +610,17 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
     let mut samples = std::collections::HashMap::new();
-    let mut group_edits = std::collections::HashMap::new();
+    let mut group_edits = std::collections::HashMap::<&str, Vec<&str>>::new();
     let mut peer_contexts = None;
     let mut publications =
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches);
     for (key, body) in graph::section(base, "snapshots").into_iter().flatten() {
         samples.entry(pin::package_key(key)).or_insert(body);
     }
+    let changed_group_names: Vec<_> = current
+        .group_rule_names(&previous)
+        .filter(|name| changed.contains(name))
+        .collect();
     for (key, body) in graph::section(donor, "snapshots").into_iter().flatten() {
         let pkg = pin::package_key(key);
         let Some((parent, version)) = pkg.rsplit_once('@') else {
@@ -683,9 +654,13 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                 }
             }
         }
-        let changed_groups = group_edits
-            .entry(pkg)
-            .or_insert_with(|| current.changed_group_overrides(&previous, parent, version));
+        let changed_groups = group_edits.entry(pkg).or_insert_with(|| {
+            changed_group_names
+                .iter()
+                .copied()
+                .filter(|name| current.changed_group_rule(&previous, name, parent, version))
+                .collect()
+        });
         let changed_edges = super::edges(body)
             .map(|(_, n, _)| n.as_str())
             .chain(
@@ -754,14 +729,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                     PublicationRole::NotChecked,
                 )
             };
-            let exact = if let (Some(spec), Some(_)) = (spec.as_deref(), pin)
-                && published_group.ordinary(true)
-            {
-                selected_alias(registry, after, &["snapshots", key, name], name, spec)?
-            } else {
-                None
-            };
-            let valid = match (exact.as_deref().or(spec.as_deref()), pin) {
+            let valid = match (spec.as_deref(), pin) {
                 (spec, None) => published_group.permits_omission(|| {
                     spec.is_none() || required.is_none() || expected[1][1].contains_key(name)
                 }),
@@ -773,6 +741,18 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                         || overridden
                         || previous_edge.is_none() =>
                 {
+                    let exact = if published_group.ordinary(true) {
+                        resolve::published::selected_tag(
+                            registry,
+                            after,
+                            &["snapshots", key, name],
+                            name,
+                            s,
+                        )?
+                    } else {
+                        None
+                    };
+                    let s = exact.as_deref().unwrap_or(s);
                     published_group
                         .group()
                         .is_none_or(|expected| expected == group)
@@ -867,6 +847,25 @@ mod override_transition_contracts {
     }
 
     #[test]
+    fn installed_fallback_retains_unchanged_tag_without_reselecting_it() {
+        let runner = "12.29.0".parse().unwrap();
+        let before=WorkspaceConfig::from_pnpm_version(&json!({"packageExtensions":{"host":{"dependencies":{"leaf":"npm:replacement@latest","extra":"1.0.0"}}}}),&runner).unwrap();
+        let after=WorkspaceConfig::from_pnpm_version(&json!({"packageExtensions":{"host":{"dependencies":{"leaf":"npm:replacement@latest","extra":"2.0.0"}}}}),&runner).unwrap();
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{}}},"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"replacement@1.0.0","extra":"1.0.0"}}}});
+        let mut donor = base.clone();
+        donor["snapshots"]["host@1.0.0"]["dependencies"]["extra"] = "2.0.0".into();
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        check_installed_rules(
+            [&base, &donor],
+            [&before, &after],
+            &policy,
+            &BTreeSet::new(),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn installed_fallback_verifies_a_removed_shadowed_extension() {
         use crate::{RegistryMetadata, RegistryRequest};
         let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
@@ -939,6 +938,7 @@ mod override_transition_contracts {
                 peer_metadata: Some(("^2".into(), true)),
             }),
             overridden: false,
+            peer_metadata_authoritative: true,
         };
         for (key, context, expected) in [
             ("host@1.0.0", None, "^1"),

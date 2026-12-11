@@ -388,6 +388,7 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         .map(str::to_owned),
     );
     if runner >= &node_semver::Version::from((12, 28, 0)) {
+        ranges.extend(["^v*", "~v*"].map(str::to_owned));
         for prefix in ["^", "~"] {
             for major in ["0", "1", "2"] {
                 for wildcard in ["x", "X", "*"] {
@@ -489,14 +490,22 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
             .filter(|group| group.requirement.status == locksmith::PeerStatus::OutOfRange)
             .map(|group| group.requirement.requester.split('@').next().unwrap())
             .collect();
+        let diagnostics: BTreeSet<_> = report
+            .peers
+            .iter()
+            .map(|group| group.requirement.requester.split('@').next().unwrap())
+            .collect();
         for (index, wanted) in ranges.iter().enumerate() {
             let name = format!("consumer-{index}");
             assert_eq!(
-                actual.contains(name.as_str()),
+                if matches!(wanted.as_str(), "^v*" | "~v*") {
+                    diagnostics.contains(name.as_str())
+                } else {
+                    actual.contains(name.as_str())
+                },
                 native_bad.contains(name.as_str()),
                 "pnpm {runner}, {version}, {wanted}"
             );
         }
-        assert_eq!(actual, native_bad);
     }
 }

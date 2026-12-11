@@ -84,6 +84,14 @@ fn plan_inner(
         return Ok(plan);
     }
 
+    let computed;
+    let reachable = match reachable {
+        Some(scope) => scope,
+        None => {
+            computed = graph::reachable(doc);
+            &computed
+        }
+    };
     let mut rules: HashMap<_, Vec<_>> = HashMap::new();
     for (selector, body) in extensions {
         let (_, name, _) = crate::model::schema::override_selector(selector);
@@ -98,7 +106,7 @@ fn plan_inner(
     // this plan is allowed to edit. A package-only record or patched instance
     // cannot witness a correction, even if its extension selector matches.
     let eligible = |(key, _): &(&String, &Value)| {
-        reachable.is_none_or(|c| c.snapshots.contains(*key)) && patch::hash_in_key(key).is_none()
+        reachable.snapshots.contains(*key) && patch::hash_in_key(key).is_none()
     };
     let editable: HashSet<_> = graph::section(doc, "snapshots")
         .into_iter()
@@ -138,7 +146,7 @@ fn plan_inner(
                 // Convergence alone may retain a checked installed witness
                 // after the registry has marked this publication unavailable.
                 if let Some(donor) = installed
-                    && registry.is_some_and(|r| r.unavailable_manifests.contains(release))
+                    && registry.is_some_and(|r| r.manifest_unavailable(release))
                 {
                     Some(Constraint::InstalledWitness(donor))
                 } else {
@@ -186,7 +194,9 @@ fn plan_inner(
                         let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
                         selector.parse::<node_semver::Version>().is_ok()
                             || authored_group.is_some()
-                                && (cfg.valid_registry_range(selector) || spec.starts_with("link:"))
+                                && (cfg.valid_registry_range(selector)
+                                    || spec.starts_with("link:")
+                                    || super::published::registry_tag(cfg, name, spec).is_some())
                     }
                     Constraint::InstalledWitness(_) | Constraint::Absent => true,
                 }
@@ -258,6 +268,18 @@ fn plan_inner(
                     continue;
                 }
             }
+            let exact = if authored_group.is_some() {
+                super::published::selected_tag(
+                    registry,
+                    cfg,
+                    &["snapshots", key, name],
+                    name,
+                    spec,
+                )?
+            } else {
+                None
+            };
+            let spec = exact.as_deref().unwrap_or(spec.as_ref());
             if edge.is_some_and(|(_, pin)| {
                 if spec.starts_with("link:") {
                     workspace_links::same_link_target(spec, pin)
@@ -271,7 +293,7 @@ fn plan_inner(
             // correction planner cannot construct a unique exact pin.
             // Never silently report success for a contradictory witness.
             if pin::alias(spec)
-                .map_or(spec.as_ref(), |(_, v)| v)
+                .map_or(spec, |(_, v)| v)
                 .parse::<node_semver::Version>()
                 .is_err()
             {
@@ -452,7 +474,7 @@ mod authored_group_contract {
                     "host@1.0.0":{"resolution":{"integrity":integrity}},
                     "leaf@1.0.0":{"resolution":{"integrity":integrity}},
                     "leaf@2.0.0":{"resolution":{"integrity":integrity}}
-                },"snapshots":{"host@1.0.0":{(group):{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+                },"importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},"snapshots":{"host@1.0.0":{(group):{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
                 let mut publication = RegistryMetadata::default();
                 publication
                     .insert(
@@ -521,7 +543,7 @@ mod authored_group_contract {
         let mut doc = json!({"overrides":settings["overrides"],"packages":{
             "host@1.0.0":{"resolution":{"integrity":integrity}},
             "leaf@1.0.0":{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}}
-        },"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+        },"importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
         let plan_for = |doc: &Value, registry| {
             plan(
                 graph::RawGraph::new(doc, DocumentKind::Project),
@@ -547,8 +569,11 @@ mod authored_group_contract {
             .unwrap();
         assert!(plan_for(&ineligible, None).unwrap().is_empty());
         ineligible["snapshots"]["host@1.0.0(patch_hash=abc)"] = host.clone();
+        ineligible["importers"]["."]["dependencies"]["host"]["version"] =
+            "1.0.0(patch_hash=abc)".into();
         assert!(plan_for(&ineligible, None).unwrap().is_empty());
         ineligible["snapshots"]["host@1.0.0"] = host;
+        ineligible["importers"]["."]["dependencies"]["host"]["version"] = "1.0.0".into();
         assert!(matches!(
             plan_for(&ineligible, None),
             Err(LockfileError::ResolutionRequired {
@@ -622,7 +647,7 @@ mod role_evidence_tests {
                 WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
             let mut doc = json!({"overrides":settings["overrides"],
                 "packages":{key:{"resolution":{"integrity":integrity}}},
-                "snapshots":{key:{}}});
+                "snapshots":{key:{}},"importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}}});
             if let Some(edge) = edge {
                 doc["snapshots"][key]["dependencies"]["leaf"] = edge.into();
             }
@@ -680,5 +705,47 @@ mod role_evidence_tests {
             check(&cfg, &doc, Some(&changed), &skipped),
             Err(LockfileError::ResolutionRequired { request: None, .. })
         ));
+    }
+    #[test]
+    fn active_extension_tags_require_selected_release_and_orphans_require_no_publication() {
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let key = "host@1.0.0";
+        let settings = json!({"overrides":{"host>leaf:prod":"npm:replacement@latest"},
+            "packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+        let mut doc = json!({"importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "overrides":settings["overrides"],"packages":{key:{"resolution":{"integrity":integrity}},
+                "replacement@2.0.0":{"resolution":{"integrity":integrity}}},
+            "snapshots":{key:{"dependencies":{"leaf":"replacement@2.0.0"}},"replacement@2.0.0":{}}});
+        let mut registry = RegistryMetadata::default();
+        registry.skip_manifest("host", "1.0.0");
+        // A successful later lookup replaces the earlier unavailability.
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+            "https://example.org/",false).unwrap();
+        registry.skip_manifest("host", "1.0.0");
+        let plan_for = |doc: &Value, registry: &RegistryMetadata| {
+            plan(
+                graph::RawGraph::new(doc, DocumentKind::Project),
+                &cfg,
+                Some(doc),
+                Some(registry),
+            )
+        };
+        assert!(
+            matches!(plan_for(&doc,&registry),Err(LockfileError::ResolutionRequired{request:Some(request),..})
+            if matches!(request.as_ref(),RegistryRequest::Version{name,selector} if name=="replacement" && selector=="latest"))
+        );
+        registry.insert(&RegistryRequest::Version{name:"replacement".into(),selector:"latest".into()},
+            json!({"name":"replacement","version":"2.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/replacement.tgz"}}),
+            "https://example.org/",false).unwrap();
+        assert!(plan_for(&doc, &registry).unwrap().is_empty());
+        doc["importers"] = json!({".":{}});
+        assert!(
+            plan_for(&doc, &RegistryMetadata::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 }

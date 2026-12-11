@@ -1,9 +1,9 @@
 //! Retain reachable records and update optional flags after graph changes.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{
-    DEPENDENCIES, Traversal, affected_by, check_importer_rules, check_package_record,
-    closure_all_refs, closure_with_snapshots, for_each_reference, reachable_refs, section,
+    DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
+    closure_with_snapshots, reachable_refs, section,
 };
 use crate::{
     DocumentKind, LockfileError, Value,
@@ -333,95 +333,126 @@ pub(crate) fn restore_baseline_orphans(
     if roots.is_empty() && packages.is_empty() {
         return Ok(());
     }
-    let mut closure = closure_with_snapshots(baseline, None, kind, &BTreeSet::new(), &roots)?;
-    // Adding a missing named spelling must not change the resolution of
-    // an existing reference. Reject every original orphan root whose
-    // closure would introduce such a spelling, including transitive roots.
-    let mut shadowed = BTreeSet::new();
+    let candidate = document.as_ref();
+    let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
+    let (live, _) = reachable_refs(candidate, true);
+    let combined: HashSet<_> = closure
+        .snapshots
+        .iter()
+        .copied()
+        .chain(live.iter().map(|key| key.as_str()))
+        .collect();
+    let patches = patch::index(candidate);
+    let mut blocked = BTreeSet::new();
     let mut scratch = String::new();
-    let mut issues = Vec::new();
-    for source in ["importers", "snapshots"] {
-        for (key, body) in section(document, source).into_iter().flatten() {
-            for_each_reference(
-                body,
-                kind,
-                source,
-                key,
-                source == "importers",
-                &mut issues,
-                |_, name, reference, _| {
-                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
-                        let reference = locator.as_str();
-                        schema::write_snapshot_key(&mut scratch, name, reference);
-                        if scratch != reference
-                            && document["snapshots"].get(&scratch).is_none()
-                            && document["snapshots"].get(reference).is_some()
-                            && closure.snapshots.contains(&scratch)
-                        {
-                            shadowed.insert(scratch.clone());
-                        }
-                    }
-                },
-            );
-            issues.clear();
-        }
-    }
-    // A copied record must also retain the same reference identities and
-    // applicable patch as in the checked source. Existing output records
-    // already have their own verified identities and take precedence.
-    let patches = patch::index(document);
-    for key in &closure.snapshots {
-        if document["snapshots"].get(key).is_some() {
+
+    // The assembled graph chooses a record by presence, never borrows
+    // fields from another record, and preserves each source-local identity.
+    for &key in &closure.snapshots {
+        if candidate["snapshots"].get(key).is_some() {
             continue;
         }
         let actual = patch::hash_in_key(key);
-        if (actual.is_some() || document.get("patchedDependencies").is_some())
-            && patch::desired_hash_with_index(
-                key,
-                document,
-                [document, baseline, baseline, baseline],
-                Some(&patches),
-            ) != Ok(actual)
+        let package_source = if candidate["packages"].get(pin::package_key(key)).is_some() {
+            candidate
+        } else {
+            baseline
+        };
+        if (actual.is_some() || candidate.get("patchedDependencies").is_some())
+            && patch::desired_hash_with_index(key, candidate, [package_source; 4], Some(&patches))
+                != Ok(actual)
         {
-            shadowed.insert(key.clone());
+            blocked.insert(key);
             continue;
         }
-        for_each_reference(
+        super::for_each_checked_reference(
             &baseline["snapshots"][key],
-            kind,
             "snapshots",
-            key,
             false,
-            &mut issues,
-            |_, name, reference, _| {
+            |_, name, reference| {
                 if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
                     let raw = locator.as_str();
                     schema::write_snapshot_key(&mut scratch, name, raw);
-                    // If the source resolved the raw spelling, a named
-                    // spelling selected in the combined graph would rebind it.
                     if scratch != raw
                         && baseline["snapshots"].get(&scratch).is_none()
-                        && document["snapshots"].get(&scratch).is_some()
+                        && combined.contains(scratch.as_str())
                     {
-                        shadowed.insert(key.clone());
+                        blocked.insert(key);
                     }
                 }
             },
         );
-        issues.clear();
     }
-    if !shadowed.is_empty() {
-        let blocked = affected_by(baseline, |key| shadowed.contains(key));
-        roots.retain(|root| !blocked.contains(root));
-        closure = closure_with_snapshots(baseline, None, kind, &BTreeSet::new(), &roots)?;
-    }
-    let document = document.to_mut();
-    let all_packages = packages.union(&closure.packages).cloned().collect();
-    for (section, records) in [("snapshots", closure.snapshots), ("packages", all_packages)] {
-        for key in records {
-            if document[section].get(&key).is_none() {
-                document[section][&key] = baseline[section][&key].clone();
+
+    // A candidate-only orphan outside the assembled closure is discarded.
+    // It cannot veto restoration. References from surviving candidate records
+    // (including candidate records adopted through baseline orphan roots) can.
+    for source in ["importers", "snapshots"] {
+        for (key, body) in section(candidate, source).into_iter().flatten() {
+            if source == "snapshots" && !combined.contains(key.as_str()) {
+                continue;
             }
+            super::for_each_checked_reference(
+                body,
+                source,
+                source == "importers",
+                |_, name, reference| {
+                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                        let raw = locator.as_str();
+                        schema::write_snapshot_key(&mut scratch, name, raw);
+                        if scratch != raw
+                            && candidate["snapshots"].get(&scratch).is_none()
+                            && candidate["snapshots"].get(raw).is_some()
+                            && let Some(&named) = closure.snapshots.get(scratch.as_str())
+                        {
+                            blocked.insert(named);
+                        }
+                    }
+                },
+            );
+        }
+    }
+    if !blocked.is_empty() {
+        // Propagate along the actual selected-record graph. A shared
+        // candidate record's outgoing edges are not the baseline's edges.
+        closure.exclude_roots(&mut roots, blocked);
+        closure = RestorationClosure::walk(candidate, baseline, &roots);
+    }
+    let retained: HashSet<String> = closure
+        .snapshots
+        .iter()
+        .copied()
+        .chain(live.iter().map(|key| key.as_str()))
+        .map(str::to_owned)
+        .collect();
+    let copied: Vec<String> = closure
+        .snapshots
+        .iter()
+        .copied()
+        .filter(|key| candidate["snapshots"].get(*key).is_none())
+        .map(str::to_owned)
+        .collect();
+    let all_packages: BTreeSet<String> = packages
+        .iter()
+        .cloned()
+        .chain(
+            closure
+                .snapshots
+                .iter()
+                .map(|key| pin::package_key(key).to_owned()),
+        )
+        .collect();
+
+    let document = document.to_mut();
+    if let Some(snapshots) = document.get_mut("snapshots").and_then(Value::as_object_mut) {
+        snapshots.retain(|key, _| retained.contains(key));
+    }
+    for key in copied {
+        document["snapshots"][&key] = baseline["snapshots"][&key].clone();
+    }
+    for key in all_packages {
+        if document["packages"].get(&key).is_none() {
+            document["packages"][&key] = baseline["packages"][&key].clone();
         }
     }
     prune_scoped_to(
@@ -433,6 +464,66 @@ pub(crate) fn restore_baseline_orphans(
         },
         config,
     )
+}
+
+/// Selected-record closure for installed retries: candidate records are
+/// authoritative at shared identities, while missing records come from the
+/// checked baseline. Resolve each edge in its own source before combining.
+#[derive(Default)]
+struct RestorationClosure<'a> {
+    snapshots: BTreeSet<&'a str>,
+    parents: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> RestorationClosure<'a> {
+    fn walk(candidate: &'a Value, baseline: &'a Value, roots: &BTreeSet<String>) -> Self {
+        let selected = |key: &str| {
+            [candidate, baseline].into_iter().find_map(|doc| {
+                section(doc, "snapshots")?
+                    .get_key_value(key)
+                    .map(|(key, body)| (doc, key.as_str(), body))
+            })
+        };
+        let mut closure = Self::default();
+        let mut pending: Vec<_> = roots
+            .iter()
+            .map(|root| selected(root).expect("checked baseline root").1)
+            .collect();
+        let mut scratch = String::new();
+        while let Some(key) = pending.pop() {
+            if !closure.snapshots.insert(key) {
+                continue;
+            }
+            let (source, key, body) = selected(key).expect("checked restoration source");
+            super::for_each_checked_reference(body, "snapshots", false, |_, name, reference| {
+                if let Some(locator) = pin::SnapshotLocator::from_raw(reference)
+                    && let Some((target, _)) = schema::resolve_snapshot_record(
+                        name,
+                        locator,
+                        section(source, "snapshots"),
+                        &mut scratch,
+                    )
+                {
+                    let target = target.into_str();
+                    closure.parents.entry(target).or_default().push(key);
+                    pending.push(target);
+                }
+            });
+        }
+        closure
+    }
+
+    fn exclude_roots(&self, roots: &mut BTreeSet<String>, mut blocked: BTreeSet<&'a str>) {
+        let mut pending: Vec<_> = blocked.iter().copied().collect();
+        while let Some(key) = pending.pop() {
+            for &parent in self.parents.get(key).into_iter().flatten() {
+                if blocked.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+        }
+        roots.retain(|root| !blocked.contains(root.as_str()));
+    }
 }
 
 fn collect_unreached<K: Eq + std::hash::Hash + std::borrow::Borrow<str>>(

@@ -1018,3 +1018,68 @@ fn changed_peer_overrides_use_the_publication_role_even_for_bound_peers() {
         }
     }
 }
+
+#[test]
+fn verified_ordinary_tag_can_supply_a_same_name_peer_and_peer_removal_is_authoritative() {
+    use locksmith::WorkspaceConfig;
+    let runner = "12.29.0".parse().unwrap();
+    let before = (
+        WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap(),
+        configured_edge("dependencies", None, "1.0.0", None, true).1,
+    );
+    let rules = json!({"host>extra:prod":"npm:real@latest"});
+    let after_cfg =
+        WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner).unwrap();
+    let mut candidate = configured_edge("dependencies", None, "real@2.0.0", None, true)
+        .1
+        .project()
+        .unwrap()
+        .clone();
+    candidate["overrides"] = rules;
+    let after = (after_cfg, parse(candidate));
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &host_manifest(),
+            json!({"name":"host","version":"1.0.0",
+        "dependencies":{"extra":"^1"},"peerDependencies":{"extra":"*"},"peerDependenciesMeta":{"extra":{"optional":false}},
+        "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let tag = RegistryRequest::Version {
+        name: "real".into(),
+        selector: "latest".into(),
+    };
+    registry.insert(&tag,json!({"name":"real","version":"2.0.0","dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/real.tgz"}}),
+        "https://example.org/",false).unwrap();
+    assert_eq!(
+        converge_edge(&before, &after, Some(&registry))
+            .unwrap()
+            .project(),
+        after.1.project()
+    );
+    let removal_rules = json!({"host>extra:peer":"-"});
+    let removal_config =
+        WorkspaceConfig::from_pnpm_version(&json!({"overrides":removal_rules}), &runner).unwrap();
+    let mut stale = before.1.project().unwrap().clone();
+    stale["overrides"] = removal_rules;
+    let mut clean = stale.clone();
+    clean["packages"]["host@1.0.0"]
+        .as_object_mut()
+        .unwrap()
+        .remove("peerDependencies");
+    let valid = (removal_config.clone(), parse(clean));
+    let invalid = (removal_config, parse(stale));
+    assert_eq!(
+        converge_edge(&before, &valid, Some(&registry))
+            .unwrap()
+            .project(),
+        valid.1.project()
+    );
+    assert!(matches!(
+        converge_edge(&before, &invalid, Some(&registry)),
+        Err(LockfileError::ResolutionRequired { request: None, .. })
+    ));
+}

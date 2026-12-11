@@ -193,9 +193,7 @@ impl Projector<'_> {
                         || (overridden.contains(name)
                             && (has_publication
                                 || (old_edge != installed_edge
-                                    && registry.is_some_and(|r| {
-                                        !r.unavailable_manifests.contains(pkg)
-                                    }))))));
+                                    && registry.is_some_and(|r| !r.manifest_unavailable(pkg)))))));
             let ordinary = !peer_names.contains(name);
             let known = declaration
                 .map(|(group, spec)| (spec, Some(group)))
@@ -340,15 +338,14 @@ impl Projector<'_> {
             }
             // Snapshot edges carry the selected version, not the distribution tag.
             if check_pin
-                && !peer_names.contains(name)
+                && published_role.ordinary(ordinary)
                 && let (Some(spec), Some((group, installed_pin))) =
                     (constraint.as_deref(), installed_edge)
-                && let Some((target, selector)) = pin::alias(spec)
-                && pin::is_dist_tag(selector)
-                && !self.config.valid_registry_range(selector)
-                && !self.config.valid_version(selector)
+                && let Some((target, _)) = resolve::published::registry_tag(self.config, name, spec)
             {
-                if !pin::recorded_tag_alias(name, spec, installed_pin) {
+                if !pin::version_from_pin(name, target, pin::package_key(installed_pin))
+                    .is_some_and(|v| self.config.valid_version(v))
+                {
                     return Err(missing(
                         &["snapshots", next, name],
                         format!(
@@ -386,7 +383,7 @@ impl Projector<'_> {
                         continue;
                     }
                 }
-                constraint = super::rules::selected_alias(
+                constraint = resolve::published::selected_tag(
                     self.registry,
                     self.config,
                     &["snapshots", next, name],

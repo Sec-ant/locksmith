@@ -28,6 +28,7 @@ struct PublishedDeclarations {
     ordinary: IndexMap<String, OrdinaryDeclaration>,
     /// Range and optionality by peer name.
     peers: BTreeMap<String, (String, bool)>,
+    authored_peers: BTreeSet<String>,
 }
 
 struct OrdinaryDeclaration {
@@ -81,6 +82,9 @@ fn published_declarations(
             let value = value
                 .as_str()
                 .ok_or_else(|| missing(&[key, group, name], "expected a dependency selector"))?;
+            if group == "peerDependencies" {
+                declarations.authored_peers.insert(name.clone());
+            }
             // Optional declarations shadow production before rule selection.
             if group == "dependencies" && raw["optionalDependencies"].get(name).is_some() {
                 removed_dependencies.insert(name.as_str());
@@ -186,6 +190,9 @@ fn published_declarations(
         .into_iter()
         .flatten()
     {
+        if meta["optional"] == true {
+            declarations.authored_peers.insert(name.clone());
+        }
         // Bundled dependencies still supply the peer without a snapshot edge.
         let suppress_fallback = !fallback
             && raw["dependencies"].get(name).is_some()
@@ -237,6 +244,46 @@ pub(crate) fn need_version(
 ) -> LockfileError {
     let lookup = lookup(name, spec, config);
     need_publication(path, lookup, config, registry, reason)
+}
+
+/// Resolve a registry tag only when an ordinary selector requires selection.
+pub(crate) fn registry_tag<'a>(
+    config: &WorkspaceConfig,
+    name: &'a str,
+    spec: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let (target, selector) = pin::alias(spec).unwrap_or((name, spec));
+    (pin::is_dist_tag(selector)
+        && !config.valid_registry_range(selector)
+        && !config.valid_version(selector))
+    .then_some((target, selector))
+}
+
+/// Registry tags require the exact release selected by the registry. A
+/// matching package name alone cannot establish the chosen version.
+pub(crate) fn selected_tag(
+    registry: Option<&crate::RegistryMetadata>,
+    config: &WorkspaceConfig,
+    path: &[&str],
+    name: &str,
+    spec: &str,
+) -> Result<Option<String>, LockfileError> {
+    let Some((target, selector)) = registry_tag(config, name, spec) else {
+        return Ok(None);
+    };
+    let selected = registry
+        .and_then(|r| r.selected(target, selector))
+        .ok_or_else(|| {
+            need_version(
+                path,
+                name,
+                spec,
+                config,
+                registry,
+                format!("registry selection is needed to verify {spec}"),
+            )
+        })?;
+    Ok(Some(format!("npm:{selected}")))
 }
 
 // A missing instance identifies its release even when a different peer
@@ -354,6 +401,8 @@ impl From<Option<ExposedDependency>> for KnownDependencyRole {
 pub(crate) struct EffectiveDependencyDeclaration {
     pub(crate) role: KnownDependencyRole,
     pub(crate) overridden: bool,
+    /// The publication actually declared a peer, so its projected absence is evidence of removal.
+    pub(crate) peer_metadata_authoritative: bool,
 }
 
 impl EffectiveDependencyDeclaration {
@@ -383,7 +432,9 @@ impl EffectiveDependencyDeclaration {
         // An independently verified ordinary declaration can supply an
         // already recorded peer. Compare authoritative projected metadata
         // when a peer is exposed, or when the declaration was proven absent.
-        if (expected.is_some() || matches!(self.role, KnownDependencyRole::Absent))
+        if (self.peer_metadata_authoritative
+            || expected.is_some()
+            || matches!(self.role, KnownDependencyRole::Absent))
             && actual != expected.map(|(range, optional)| (range.as_str(), optional))
         {
             return Err(missing(
@@ -450,6 +501,7 @@ impl PublicationProjectionCache {
         };
         Ok(EffectiveDependencyDeclaration {
             role: projected.role(name).into(),
+            peer_metadata_authoritative: projected.authored_peers.contains(name),
             overridden: projected
                 .ordinary
                 .get(name)
@@ -520,7 +572,7 @@ impl PublishedRoleTransitions {
         let instance = key;
         let key = pin::package_key(instance);
         let path = ["snapshots", instance, name];
-        let raw = published_manifest(
+        let raw_after = published_manifest(
             sources.registry,
             sources.configuration,
             package,
@@ -531,15 +583,24 @@ impl PublishedRoleTransitions {
         // Preserve the precise edge diagnostic for malformed input before
         // computing release-wide projections.
         for group in ["optionalDependencies", "peerDependencies"] {
-            dependency_declaration(&raw, group, name, &path)?;
+            dependency_declaration(&raw_after, group, name, &path)?;
         }
         let source = &sources.inputs[side].rules;
-        let before = published_declarations(&raw, key, source, source.configuration())?;
-        let after = published_declarations(&raw, key, &sources.final_rules, sources.configuration)?;
+        let raw_before = published_manifest(
+            sources.registry,
+            source.configuration(),
+            package,
+            instance,
+            &path,
+            "original dependency declaration is required to project the source policy",
+        )?;
+        let before = published_declarations(&raw_before, key, source, source.configuration())?;
+        let after =
+            published_declarations(&raw_after, key, &sources.final_rules, sources.configuration)?;
         let declared_names = |group| -> BTreeSet<String> {
-            graph::section(&raw, group)
+            [&raw_before, &raw_after]
                 .into_iter()
-                .flatten()
+                .flat_map(|raw| graph::section(raw, group).into_iter().flatten())
                 .map(|(name, _)| name.clone())
                 .collect()
         };
@@ -550,9 +611,13 @@ impl PublishedRoleTransitions {
             peers: declared_names("peerDependencies")
                 .into_iter()
                 .chain(
-                    graph::section(&raw, "peerDependenciesMeta")
+                    [&raw_before, &raw_after]
                         .into_iter()
-                        .flatten()
+                        .flat_map(|raw| {
+                            graph::section(raw, "peerDependenciesMeta")
+                                .into_iter()
+                                .flatten()
+                        })
                         .filter(|(_, meta)| meta["optional"] == true)
                         .map(|(name, _)| name.clone()),
                 )

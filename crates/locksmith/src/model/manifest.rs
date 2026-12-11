@@ -718,6 +718,13 @@ impl<'a> Overrides<'a> {
             && !self.same_applicable_rules(previous, name, parent, version)
     }
 
+    pub(crate) fn group_rule_names<'b>(
+        &'b self,
+        previous: &'b Self,
+    ) -> impl Iterator<Item = &'a str> + 'b {
+        self.group_names.union(&previous.group_names).copied()
+    }
+
     /// Group-qualified changes can alter a recorded peer's role even when
     /// the package manager version did not change.
     pub(crate) fn changed_group_overrides(
@@ -726,9 +733,7 @@ impl<'a> Overrides<'a> {
         parent: &str,
         version: &str,
     ) -> Vec<&'a str> {
-        self.group_names
-            .union(&previous.group_names)
-            .copied()
+        self.group_rule_names(previous)
             .filter(|name| self.changed_group_rule(previous, name, parent, version))
             .collect()
     }
@@ -934,11 +939,11 @@ impl<'a> Overrides<'a> {
         } else {
             qualified
         };
-        // Newer pnpm selects a typed target before an untyped one, then the
-        // first undominated Cartesian (parent range, target range) selector.
+        // Authored group specificity predates Cartesian subset ranking.
+        // Both runner ranking policies operate within the same typed tier.
+        let typed = matches.iter().any(|(rule, _)| rule.target.group.is_some());
+        matches.retain(|(rule, _)| !typed || rule.target.group.is_some());
         if self.config.runner_semantics().subset_override_precedence() {
-            let typed = matches.iter().any(|(rule, _)| rule.target.group.is_some());
-            matches.retain(|(rule, _)| !typed || rule.target.group.is_some());
             let covers = |broad: &OverrideRule<'_>, narrow: &OverrideRule<'_>| {
                 broad.parent.as_ref().is_none_or(|parent| {
                     narrow
@@ -1092,7 +1097,12 @@ pub(crate) fn effective_overrides(
                 )
             })?;
         }
-        rules.insert(selector.clone(), Value::from(value));
+        let recorded_selector = if semantics.native_resolver() {
+            rule.to_owned()
+        } else {
+            selector.clone()
+        };
+        rules.insert(recorded_selector, Value::from(value));
     }
     Ok((!rules.is_empty()).then_some(Value::Object(rules)))
 }
@@ -1258,6 +1268,37 @@ mod override_contracts {
             &rules.relevant("leaf", "consumer", "1.0.0")
         ));
         assert!(schema::unconditional_overrides(&doc).is_empty());
+    }
+
+    #[test]
+    fn group_specificity_precedes_range_ranking_on_all_extended_runners() {
+        for runner in ["12.17.0", "12.21.0", "12.28.0", "12.29.0"] {
+            for replacements in [
+                json!({"leaf":"2.0.0","leaf:optional ":"3.0.0"}),
+                json!({"leaf:optional ":"3.0.0","leaf":"2.0.0"}),
+            ] {
+                let settings = json!({"overrides":replacements});
+                let config =
+                    WorkspaceConfig::from_pnpm_version(&settings, &runner.parse().unwrap())
+                        .unwrap();
+                let doc = json!({"overrides":effective_overrides(&config,None).unwrap().unwrap()});
+                assert_eq!(doc["overrides"]["leaf:optional"], "3.0.0");
+                let rules = Overrides::new(&doc, &config);
+                let parent = json!({"name":"host","version":"1.0.0"});
+                assert_eq!(
+                    rules
+                        .select(&parent, "leaf", "1.0.0", Some("optionalDependencies"))
+                        .unwrap(),
+                    Some("3.0.0")
+                );
+                assert_eq!(
+                    rules
+                        .select(&parent, "leaf", "1.0.0", Some("dependencies"))
+                        .unwrap(),
+                    Some("2.0.0")
+                );
+            }
+        }
     }
 
     #[test]

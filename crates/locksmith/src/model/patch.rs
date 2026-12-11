@@ -48,6 +48,7 @@ fn manifest_neutral_diff(text: &str) -> bool {
         path.is_some_and(|path| {
             !path.is_empty()
                 && !path.contains(['\\', '\"'])
+                && !path.chars().any(char::is_whitespace)
                 && path
                     .split('/')
                     .all(|part| !matches!(part, "" | "." | ".." | "package.json"))
@@ -55,6 +56,7 @@ fn manifest_neutral_diff(text: &str) -> bool {
     };
     let mut files = 0usize;
     let mut headers = [false; 2];
+    let mut current = [None; 2];
     for line in text.lines() {
         if let Some(paths) = line.strip_prefix("diff --git ") {
             if files > 0 && headers != [true; 2] {
@@ -66,13 +68,14 @@ fn manifest_neutral_diff(text: &str) -> bool {
             }
             files += 1;
             headers = [false; 2];
+            current = [Some(paths[0]), Some(paths[1])];
         } else if let Some(path) = line.strip_prefix("--- ") {
-            if files == 0 || (path != "/dev/null" && !valid_path(path)) {
+            if files == 0 || (path != "/dev/null" && Some(path) != current[0]) {
                 return false;
             }
             headers[0] = true;
         } else if let Some(path) = line.strip_prefix("+++ ") {
-            if files == 0 || (path != "/dev/null" && !valid_path(path)) {
+            if files == 0 || (path != "/dev/null" && Some(path) != current[1]) {
                 return false;
             }
             headers[1] = true;

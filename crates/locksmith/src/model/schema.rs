@@ -324,6 +324,7 @@ pub(crate) enum OverrideGroup {
 
 impl OverrideGroup {
     pub(crate) fn split(rule: &str) -> (&str, Option<Self>) {
+        let rule = rule.trim();
         for (suffix, group) in [
             (":prod", Self::Production),
             (":optional", Self::Optional),

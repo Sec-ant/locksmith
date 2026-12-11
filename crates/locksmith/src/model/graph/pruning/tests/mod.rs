@@ -8,7 +8,7 @@ fn installed_scope_keeps_existing_reference_identity_when_restoring_other_orphan
         "alias@child@1.0.0":{"resolution":{"integrity":"alias"}},
         "other@1.0.0":{"resolution":{"integrity":"other"}},
         "parent@1.0.0":{"resolution":{"integrity":"parent"}}},
-        "snapshots":{"alias@child@1.0.0":{},"other@1.0.0":{},
+        "snapshots":{"alias@child@1.0.0":{"dependencies":{"parent":"1.0.0"}},"other@1.0.0":{},
             "parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}}}});
     let candidate = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"alias":{"specifier":"npm:child@1.0.0","version":"child@1.0.0"},"local":{"specifier":"workspace:*","version":"link:local"}}},"local":{}},
         "packages":{"child@1.0.0":{"resolution":{"integrity":"child"}}},"snapshots":{"child@1.0.0":{}}});
@@ -107,6 +107,78 @@ fn installed_scope_restores_only_orphans_compatible_with_final_patches_and_refer
         result["snapshots"]["linkable@1.0.0"]["dependencies"]["local"],
         "link:local"
     );
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}
+
+#[test]
+fn discarded_candidate_orphans_do_not_change_restored_alias_identity() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "packages":{"alias@child@1.0.0":{"resolution":{}},"other@1.0.0":{"resolution":{}}},
+        "snapshots":{"alias@child@1.0.0":{},"other@1.0.0":{}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "packages":{"child@1.0.0":{"resolution":{}},"unused@1.0.0":{"resolution":{}}},
+        "snapshots":{"child@1.0.0":{},"unused@1.0.0":{"dependencies":{"alias":"child@1.0.0"}}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    assert_eq!(result["snapshots"], original["snapshots"]);
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}
+
+#[test]
+fn patched_orphan_uses_retained_package_record_without_borrowing_fields() {
+    use std::borrow::Cow;
+    let key = "p@file:vendor/p.tgz";
+    let instance = format!("{key}(patch_hash=old)");
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "patchedDependencies":{"p@1.0.0":"old"},
+        "packages":{key:{"version":"1.0.0","resolution":{}}},
+        "snapshots":{(&instance):{}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "patchedDependencies":{"p@1.0.0":"old"},
+        "packages":{key:{"resolution":{}}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    assert!(result["snapshots"].get(&instance).is_none());
+    assert_eq!(result["packages"][key], candidate["packages"][key]);
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}
+
+#[test]
+fn shared_orphan_uses_candidate_edges_before_propagating_restoration_conflicts() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "packages":{"alias@child@1.0.0":{"resolution":{}},"parent@1.0.0":{"resolution":{}},
+            "other@1.0.0":{"resolution":{}}},
+        "snapshots":{"alias@child@1.0.0":{},"parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}},
+            "other@1.0.0":{}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "packages":{"child@1.0.0":{"resolution":{}},"parent@1.0.0":{"resolution":{}}},
+        "snapshots":{"child@1.0.0":{},"parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    assert!(result["snapshots"].get("alias@child@1.0.0").is_none());
+    assert_eq!(
+        result["snapshots"]["parent@1.0.0"],
+        candidate["snapshots"]["parent@1.0.0"]
+    );
+    assert_eq!(result["snapshots"]["child@1.0.0"], json!({}));
+    assert_eq!(result["snapshots"]["other@1.0.0"], json!({}));
     super::super::RawGraph::new(&result, DocumentKind::Project)
         .check(None)
         .unwrap();

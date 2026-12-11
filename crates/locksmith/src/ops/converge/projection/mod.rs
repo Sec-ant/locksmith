@@ -327,6 +327,10 @@ fn changed_override_edges<'a>(
 ) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     let mut override_edits = BTreeMap::<&str, BTreeSet<&str>>::new();
     if !names.is_empty() {
+        let changed_group_names: Vec<_> = overrides
+            .group_rule_names(previous)
+            .filter(|name| names.contains(name))
+            .collect();
         let mut group_releases = HashSet::new();
         for doc in docs {
             for (key, body) in graph::section(doc, "snapshots").into_iter().flatten() {
@@ -337,7 +341,11 @@ fn changed_override_edges<'a>(
                 let (parent, version) = pkg.rsplit_once('@').expect("versioned package");
                 let group_names = group_releases
                     .insert(pkg)
-                    .then(|| overrides.changed_group_overrides(previous, parent, version))
+                    .then(|| {
+                        changed_group_names.iter().copied().filter(|name| {
+                            overrides.changed_group_rule(previous, name, parent, version)
+                        })
+                    })
                     .into_iter()
                     .flatten();
                 for name in edges(body)
