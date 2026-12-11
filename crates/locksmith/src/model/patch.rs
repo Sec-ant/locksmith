@@ -35,6 +35,10 @@ impl ManifestNeutralPatches {
         result
     }
 
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
     pub(crate) fn publication_key<'a>(&self, instance: &'a str) -> Option<&'a str> {
         hash_in_key(instance)
             .is_none_or(|hash| self.0.contains(hash))
@@ -62,6 +66,7 @@ fn manifest_neutral_diff(text: &str) -> bool {
         })
     };
     let mut files = 0usize;
+    let mut edited = false;
     let mut headers = [false; 2];
     let mut current = [None; 2];
     let mut hunk = [0usize; 2];
@@ -85,11 +90,12 @@ fn manifest_neutral_diff(text: &str) -> bool {
             else {
                 return false;
             };
+            edited |= used[0] != used[1];
             hunk = [left, right];
             continue;
         }
         if let Some(paths) = line.strip_prefix("diff --git ") {
-            if files > 0 && headers != [true; 2] {
+            if files > 0 && (headers != [true; 2] || !edited) {
                 return false;
             }
             let paths: Vec<_> = paths.split_ascii_whitespace().collect();
@@ -97,6 +103,7 @@ fn manifest_neutral_diff(text: &str) -> bool {
                 return false;
             }
             files += 1;
+            edited = false;
             headers = [false; 2];
             current = [Some(paths[0]), Some(paths[1])];
         } else if let Some(path) = line.strip_prefix("--- ") {
@@ -134,7 +141,7 @@ fn manifest_neutral_diff(text: &str) -> bool {
             return false;
         }
     }
-    files > 0 && headers == [true; 2] && hunk == [0; 2]
+    files > 0 && headers == [true; 2] && hunk == [0; 2] && edited
 }
 
 #[cfg(test)]

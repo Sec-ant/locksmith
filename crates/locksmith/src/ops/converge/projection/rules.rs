@@ -612,34 +612,19 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
 ) -> Result<(), LockfileError> {
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
-    let mut samples = std::collections::HashMap::new();
+    let prior_instances = resolve::published::PriorInstances::new(base);
     let mut group_edits = std::collections::HashMap::<&str, Vec<&str>>::new();
     let mut peer_contexts = None;
     let mut previous_publications =
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches.clone());
     let mut publications =
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches);
-    for (key, body) in graph::section(base, "snapshots").into_iter().flatten() {
-        samples
-            .entry(pin::package_key(key))
-            .or_insert_with(Vec::new)
-            .push((key.as_str(), body));
-    }
-    let changed_group_names: Vec<_> = current
-        .group_rule_names(&previous)
-        .filter(|name| changed.contains(name))
-        .collect();
     for (key, body) in graph::section(donor, "snapshots").into_iter().flatten() {
         let pkg = pin::package_key(key);
         let Some((parent, version)) = pkg.rsplit_once('@') else {
             continue;
         };
-        let same_patch = |old: &str| patch::hash_in_key(old) == patch::hash_in_key(key);
-        let exact_old = base["snapshots"].get(key).map(|body| (key.as_str(), body));
-        let sample = samples
-            .get(pkg)
-            .and_then(|records| records.iter().copied().find(|(old, _)| same_patch(old)));
-        let old = exact_old.or(sample).map(|(_, body)| body);
+        let old = prior_instances.sources(key).next().map(|(_, body)| body);
         let new_pkg = &donor["packages"][pkg];
         let expected = if !policy.unchanged(pkg) {
             policy.effective_extensions(pkg).ok_or_else(|| {
@@ -666,10 +651,10 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
             }
         }
         let changed_groups = group_edits.entry(pkg).or_insert_with(|| {
-            changed_group_names
-                .iter()
-                .copied()
-                .filter(|name| current.changed_group_rule(&previous, name, parent, version))
+            current
+                .changed_group_overrides(&previous, parent, version)
+                .into_iter()
+                .filter(|name| changed.contains(name))
                 .collect()
         });
         let changed_edges = super::edges(body)
@@ -725,6 +710,17 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
             {
                 continue;
             }
+            if group_changed
+                && ext.is_none()
+                && resolve::published::retains_local_optional_omission(
+                    [base, donor],
+                    [&previous, &current],
+                    [key, key],
+                    name,
+                )
+            {
+                continue;
+            }
             let verify_publication = competing || extension_removed || group_changed;
             if new_pkg["peerDependencies"].get(name).is_some() && !verify_publication {
                 continue;
@@ -771,22 +767,13 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                             .group()
                             .is_none_or(|expected| expected == group)
                         && resolve::published::registry_tag(after, name, s).is_some()
-                        && let Some((prior, record)) = exact_old.or_else(|| {
-                            samples.get(pkg).and_then(|records| {
-                                records.iter().copied().find(|(old, record)| {
-                                    same_patch(old) && super::dependency(record, name) == pin
-                                })
-                            })
-                        })
-                        && previous_publications.retains_tag(
+                        && previous_publications.retains_tag_from_baseline(
                             (registry, before, &previous),
                             after,
-                            (&base["packages"][pkg], new_pkg),
-                            resolve::published::TagHistory {
-                                path: [prior, name, group, s],
-                                edges: [super::dependency(record, name), pin],
-                            },
-                            || {
+                            &prior_instances,
+                            new_pkg,
+                            ([key, name, group, s], pin),
+                            |prior| {
                                 peer_contexts
                                     .get_or_insert_with(|| {
                                         crate::peer::Merger::new([Some(base), Some(donor), None])
@@ -813,14 +800,11 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                         .group()
                         .is_none_or(|expected| expected == group)
                         && (!published_group.ordinary(true)
-                            || if s.starts_with("link:") {
-                                crate::model::workspace_links::same_link_target(s, p)
-                            } else if s.starts_with("file:") {
-                                catalog::file_artifact_matches(donor, name, s, p)
-                            } else {
-                                !checkable_registry_selector(after, s)
-                                    || catalog::accepts_pin(name, s, p, donor, after)
-                            })
+                            || catalog::direct_snapshot_artifact_matches(donor, name, s, p)
+                                .unwrap_or_else(|| {
+                                    !checkable_registry_selector(after, s)
+                                        || catalog::accepts_pin(name, s, p, donor, after)
+                                }))
                 }
                 _ => true,
             };
@@ -1394,6 +1378,33 @@ mod override_transition_contracts {
             check(&donor).unwrap();
             donor["packages"][&local]["resolution"] =
                 json!({"type":"directory","directory":"vendor/other"});
+            assert!(check(&donor).is_err());
+        }
+    }
+
+    #[test]
+    fn installed_fallback_retains_only_the_checked_local_optional_omission() {
+        let runner = "12.29.0".parse().unwrap();
+        let key = "local@file:vendor/local";
+        let base = json!({"packages":{(key):{"version":"1.0.0",
+            "resolution":{"type":"directory","directory":"vendor/local"}}},"snapshots":{(key):{}}});
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        for (role, expected) in [("optional", true), ("prod", false)] {
+            let mut donor = base.clone();
+            donor["overrides"] = json!({(format!("leaf:{role}")):"2.0.0"});
+            let after = WorkspaceConfig::from_pnpm_version(&donor, &runner).unwrap();
+            let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+            let check = |donor: &Value| {
+                check_installed_rules(
+                    [&base, donor],
+                    [&before, &after],
+                    &policy,
+                    &BTreeSet::from(["leaf"]),
+                    None,
+                )
+            };
+            assert_eq!(check(&donor).is_ok(), expected);
+            donor["packages"][key]["resolution"]["directory"] = "vendor/changed".into();
             assert!(check(&donor).is_err());
         }
     }

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
     LockfileError, Value, WorkspaceConfig, model::catalog, model::config, model::graph,
-    model::manifest, model::patch, model::pin, model::workspace_links, peer,
+    model::manifest, model::patch, model::pin, peer,
 };
 
 #[derive(Default)]
@@ -86,7 +86,8 @@ enum Constraint<'a> {
     },
     RetainOnly {
         group: &'static str,
-        spec: std::borrow::Cow<'a, str>,
+        spec: Option<std::borrow::Cow<'a, str>>,
+        shadowed_optional: bool,
     },
     InstalledWitness(&'a Value),
 }
@@ -135,6 +136,7 @@ fn plan_inner(
     let overrides = manifest::Overrides::new(doc, cfg);
     let baseline_rules = baseline.map(|(doc, cfg)| manifest::Overrides::new(doc, cfg));
     let mut baseline_publications = super::published::PublicationProjectionCache::default();
+    let prior_instances = baseline.map(|(doc, _)| super::published::PriorInstances::new(doc));
     let mut baseline_peers = None;
     let mut publications = super::published::PublicationProjectionCache::default();
     // Publication evidence is demanded only for a release with an instance
@@ -196,14 +198,22 @@ fn plan_inner(
                         extension_group,
                     )
                     && let Some(declaration) = value.as_str()
-                    && let Some(spec) =
-                        overrides.apply(&identity, ".", name, declaration, Some(extension_group))?
                 {
                     // Repair has checked the existing configuration and reachable
                     // records. This evidence permits retention only, never a rewrite.
                     Some(Constraint::RetainOnly {
                         group: extension_group,
-                        spec,
+                        spec: overrides.apply(
+                            &identity,
+                            ".",
+                            name,
+                            declaration,
+                            Some(extension_group),
+                        )?,
+                        shadowed_optional: extension_group == "dependencies"
+                            && relevant
+                                .iter()
+                                .all(|rule| rule.excludes_group("optionalDependencies")),
                     })
                 } else {
                     use super::published::{ExposedDependency, KnownDependencyRole};
@@ -296,11 +306,24 @@ fn plan_inner(
                     }
                     continue;
                 }
-                Constraint::RetainOnly { group, spec } => {
-                    let retained = match edge {
-                        None => *group == "optionalDependencies",
-                        Some((recorded, reference)) => {
-                            recorded == *group
+                Constraint::RetainOnly {
+                    group,
+                    spec,
+                    shadowed_optional,
+                } => {
+                    let retained = match (edge, spec.as_deref()) {
+                        (None, None) => true,
+                        (None, Some(_)) => *group == "optionalDependencies",
+                        (Some(("optionalDependencies", _)), _)
+                            if *shadowed_optional
+                                && (!cfg.runner_semantics().native_resolver()
+                                    || spec.is_none()) =>
+                        {
+                            true
+                        }
+                        (Some((recorded, reference)), Some(spec)) => {
+                            (recorded == *group
+                                || recorded == "optionalDependencies" && *shadowed_optional)
                                 && (selector_matches(doc, cfg, name, spec, reference)
                                     || super::published::registry_tag(cfg, name, spec).is_some_and(
                                         |(target, _)| {
@@ -313,6 +336,7 @@ fn plan_inner(
                                         },
                                     ))
                         }
+                        (Some(_), None) => false,
                     };
                     if !retained {
                         let release = pin::package_key(key);
@@ -385,23 +409,16 @@ fn plan_inner(
                     baseline.zip(baseline_rules.as_ref())
                 {
                     let release = pin::package_key(key);
-                    baseline_publications.retains_tag(
+                    baseline_publications.retains_tag_from_baseline(
                         (registry, before, previous),
                         cfg,
-                        (&base["packages"][release], &doc["packages"][release]),
-                        super::published::TagHistory {
-                            path: [key, name, group, spec],
-                            edges: [
-                                base["snapshots"]
-                                    .get(key)
-                                    .and_then(|record| graph::dependency(record, name)),
-                                edge,
-                            ],
-                        },
-                        || {
+                        prior_instances.as_ref().expect("baseline history"),
+                        &doc["packages"][release],
+                        ([key, name, group, spec], edge),
+                        |prior| {
                             baseline_peers
                                 .get_or_insert_with(|| peer::Merger::new([Some(base), None, None]))
-                                .binding_context(0, key, &std::collections::BTreeMap::new())
+                                .binding_context(0, prior, &std::collections::BTreeMap::new())
                         },
                     )
                 } else {
@@ -559,21 +576,7 @@ fn selector_matches(
     spec: &str,
     reference: &str,
 ) -> bool {
-    if spec.starts_with("link:") {
-        return workspace_links::same_link_target(spec, reference);
-    }
-    if spec.starts_with("file:") {
-        return catalog::file_artifact_matches(doc, name, spec, reference);
-    }
-    if catalog::is_tarball_url(spec) {
-        return catalog::tarball_snapshot_key(name, spec, reference)
-            .and_then(|key| doc["packages"].get(pin::package_key(&key)))
-            .and_then(|record| record["version"].as_str())
-            .is_some_and(|version| {
-                catalog::tarball_record_matches(doc, name, spec, reference, version) == Some(true)
-            });
-    }
-    catalog::accepts_pin(name, spec, reference, doc, cfg)
+    catalog::snapshot_selector_matches(doc, cfg, name, spec, reference)
 }
 
 fn verify_provider(
@@ -798,6 +801,77 @@ mod role_evidence_tests {
     use super::*;
     use crate::{DocumentKind, RegistryMetadata, RegistryRequest};
     use serde_json::json;
+
+    #[test]
+    fn offline_removal_and_duplicate_edge_retention_use_recorded_storage() {
+        let key = "host@1.0.0";
+        for (runner, replacement, group, pin, accepted) in [
+            (Some("12.29.0"), "-", None, None, true),
+            (
+                Some("12.29.0"),
+                "-",
+                Some("dependencies"),
+                Some("1.0.0"),
+                false,
+            ),
+            (
+                Some("12.29.0"),
+                "-",
+                Some("optionalDependencies"),
+                Some("1.0.0"),
+                true,
+            ),
+            (
+                Some("12.29.0"),
+                "2.0.0",
+                Some("optionalDependencies"),
+                Some("2.0.0"),
+                true,
+            ),
+            (
+                Some("12.29.0"),
+                "2.0.0",
+                Some("optionalDependencies"),
+                Some("1.0.0"),
+                false,
+            ),
+            (
+                None,
+                "2.0.0",
+                Some("optionalDependencies"),
+                Some("1.0.0"),
+                true,
+            ),
+        ] {
+            let settings = json!({"overrides":{"host>leaf:prod":replacement},
+                "packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+            let cfg = match runner {
+                Some(v) => {
+                    WorkspaceConfig::from_pnpm_version(&settings, &v.parse().unwrap()).unwrap()
+                }
+                None => WorkspaceConfig::from_pnpm(&settings).unwrap(),
+            };
+            let mut doc = json!({"overrides":settings["overrides"],
+                "packages":{key:{"resolution":{}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "snapshots":{key:{},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+            if let (Some(group), Some(pin)) = (group, pin) {
+                doc["snapshots"][key][group]["leaf"] = pin.into();
+            }
+            let checked = graph::RawGraph::new(&doc, DocumentKind::Project)
+                .check_scope(&BTreeSet::from([".".to_owned()]))
+                .unwrap();
+            let result = plan_scoped(&checked, &cfg, None);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{runner:?} {replacement} {group:?} {pin:?}"
+            );
+            if let Ok(plan) = result {
+                assert!(plan.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn group_qualified_extension_requires_an_authoritative_role_and_witness() {
@@ -1099,6 +1173,32 @@ mod role_evidence_tests {
                 graph::RawGraph::new(&doc, DocumentKind::Project),
                 &cfg,
                 Some(&doc),
+                (&doc, &cfg),
+                Some(&registry)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let next_hash = digest("a@2.0.0", HashStyle::Sha256);
+        let next_key = format!("host@1.0.0({next_hash})");
+        let mut next = doc.clone();
+        let mut previous = next["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&key)
+            .unwrap();
+        previous["dependencies"]["a"] = "2.0.0".into();
+        next["snapshots"][&next_key] = previous;
+        next["packages"]["a@2.0.0"] = json!({"resolution":{}});
+        next["snapshots"]["a@2.0.0"] = json!({});
+        next["importers"]["."]["dependencies"]["host"]["version"] =
+            format!("1.0.0({next_hash})").into();
+        next["importers"]["."]["dependencies"]["a"] = json!({"specifier":"2","version":"2.0.0"});
+        assert!(
+            plan_converge(
+                graph::RawGraph::new(&next, DocumentKind::Project),
+                &cfg,
+                Some(&next),
                 (&doc, &cfg),
                 Some(&registry)
             )

@@ -23,18 +23,28 @@ pub(crate) fn same_link_target(spec: &str, pin: &str) -> bool {
     same_path_target(left, right)
 }
 
-/// Normalize only relative workspace paths. Absolute locations retain their
-/// root and must be identical because the lock has no host filesystem.
-pub(crate) fn same_path_target(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
+/// Local path evidence has distinct roots. A host-specific absolute path
+/// cannot be re-anchored to a workspace or home directory without more evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LocalPathIdentity {
+    Workspace(String),
+    Home(String),
+    Absolute(String),
+}
+
+pub(crate) fn local_path_identity(path: &str) -> LocalPathIdentity {
+    let path = path.replace('\\', "/");
+    if let Some(below) = path.strip_prefix("~/") {
+        LocalPathIdentity::Home(graph::linked_importer(".", below))
+    } else if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        LocalPathIdentity::Absolute(path)
+    } else {
+        LocalPathIdentity::Workspace(graph::linked_importer(".", &path))
     }
-    let relative = |path: &str| {
-        !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !path.starts_with('\\')
-    };
-    relative(left)
-        && relative(right)
-        && graph::linked_importer(".", left) == graph::linked_importer(".", right)
+}
+
+pub(crate) fn same_path_target(left: &str, right: &str) -> bool {
+    left == right || local_path_identity(left) == local_path_identity(right)
 }
 
 pub(crate) fn injected(name: &str, manifest: &Value, configuration: &WorkspaceConfig) -> bool {

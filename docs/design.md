@@ -90,7 +90,11 @@ operations should consume the typed result rather than normalize the original st
   shorthand only for unknown runners; conflicting evidence needs an explicit policy.
   Validation, repair, merge and convergence share the interpretation.
 - **Publication role:** a recorded ordinary declaration carries its actual origin
-  (authored versus promoted peer). `KnownDependencyRole` distinguishes established
+  (authored versus promoted peer). Authored selector provenance and recorded
+  storage group are separate: native transitive prod/optional duplicates use
+  the production selector with optional storage after applying rules to each
+  authored group; importer declaration precedence is independent.
+  `KnownDependencyRole` distinguishes established
   absence from present roles; absence of a decision still means evidence is unavailable,
   not that an edge should be deleted.
 
@@ -269,7 +273,7 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
 
 `pnpm install --lockfile-only` resolves the graph from the manifests. Ranges are re-evaluated, so unrelated records can move. `converge` accepts the installed graph only where the edit requires it. The result is a valid lockfile with the smallest set of changes that the edit justifies.
 
-Instance-specific evidence matters for group-qualified overrides on patched packages. An unpatched registry manifest cannot prove a declaration removed by a patch. For convergence, publication evidence is applicable to a patched artifact only when the exact recorded patch hash is verified from the available patch bytes and the diff establishes that the manifest was unchanged. Otherwise an authored-role change requires native resolution rather than reconstructing the role from an unpatched cached publication.
+Instance-specific evidence matters for group-qualified overrides on patched packages. An unpatched registry manifest cannot prove a declaration removed by a patch. For merge, repair and convergence, publication evidence is applicable to a patched artifact only when the exact recorded patch hash is verified from the available patch bytes and the diff establishes that the manifest was unchanged. Otherwise an authored-role change requires native resolution rather than reconstructing the role from an unpatched cached publication.
 
 ### Worked example
 

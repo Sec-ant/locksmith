@@ -39,13 +39,14 @@ fn retires_unbound_peer(effective: Option<&str>, bound: bool, known: bool) -> bo
 }
 
 pub(super) fn repair_peer_declarations(
-    key: &str,
+    instance: &str,
     side: usize,
     package: &Value,
     body: &Value,
     reconciled: &BTreeSet<String>,
     sources: &GraphSources<'_>,
 ) -> Result<(Value, BTreeSet<String>), LockfileError> {
+    let key = pin::package_key(instance);
     let mut result = package.clone();
     let mut changed = BTreeSet::new();
     if sources.inputs[side].unchanged_rules {
@@ -98,6 +99,10 @@ pub(super) fn repair_peer_declarations(
         let witnessed = sources.order.iter().find_map(|source| {
             let candidate = sources.inputs[*source].document.get("packages")?.get(key)?;
             (sources.inputs[*source].compatibility.accepts(key)
+                && (crate::model::patch::hash_in_key(instance).is_none()
+                    || sources.inputs[*source].document["snapshots"]
+                        .get(instance)
+                        .is_some())
                 && candidate.get("resolution") == package.get("resolution")
                 && sources.inputs[*source].rules.same_applicable_rules(
                     &sources.final_rules,
@@ -121,7 +126,7 @@ pub(super) fn repair_peer_declarations(
             let original = published::original(
                 sources,
                 package,
-                key,
+                instance,
                 "peerDependencies",
                 name,
                 "original peer declaration is required to evaluate changed overrides",
@@ -455,7 +460,7 @@ fn resolve_locked_declaration(
                         &candidate_ref,
                     )
             } else {
-                sources.accepts_pin_from(name, desired, &candidate_ref, metadata, source)
+                sources.snapshot_accepts_pin_from(name, desired, &candidate_ref, metadata, source)
             };
             if !fits || sources.authorized_patch(candidate.as_str(), metadata) != existing_patch {
                 return None;
@@ -498,42 +503,12 @@ fn resolve_locked_declaration(
             return Some(resolved);
         }
     }
-    let local_candidates = if local {
-        // A local artifact may have a manifest name different from the
-        // dependency alias. Preserve donor preference and deterministic
-        // instance order rather than forcing it into registry-name lookup.
-        let mut records: Vec<_> = sources
-            .candidates()
-            .values()
-            .flatten()
-            .copied()
-            .filter(|(_, key)| pin::file_pin(name, key.as_str()).is_some())
-            .filter(|(side, key)| {
-                crate::model::catalog::file_artifact_matches(
-                    sources.inputs[*side].document,
-                    name,
-                    desired,
-                    &pin::reference(name, key.as_str()),
-                )
-            })
-            .collect();
-        records.sort_by_key(|(side, key)| {
-            (
-                *side == super::super::PUBLISHED,
-                !sources.inputs[*side].compatibility.unchanged(key.as_str()),
-                sources.order.iter().position(|n| n == side),
-                (*key).into_str(),
-            )
-        });
-        records
-    } else {
-        Vec::new()
-    };
+    let local_candidates = sources.local_candidates(desired);
     for existing_patch in [true, false] {
         for &(candidate_side, candidate) in actual_name
             .into_iter()
             .flat_map(|name| sources.candidates().get(name).into_iter().flatten())
-            .chain(&local_candidates)
+            .chain(local_candidates)
         {
             if let Some(resolved) = resolve_candidate(candidate_side, candidate, existing_patch) {
                 return Some(resolved);
@@ -905,22 +880,9 @@ pub(super) fn extend_dependencies(
                 "adding an extension to a peer or previously removed dependency requires its original declaration",
             ));
         }
-        let exact = published::selected_tag(
-            sources.registry,
-            sources.configuration,
-            &["snapshots", key, name],
-            name,
-            &desired,
+        let (reference, required) = resolve_reconstructed_dependency(
+            key, name, &desired, previous, metadata, sources, peers, None,
         )?;
-        let desired = exact.as_deref().unwrap_or(desired.as_ref());
-        let (reference, required) =
-            resolve_locked_declaration(name, desired, previous, metadata, sources, peers, None)
-                .ok_or_else(|| {
-                    missing(
-                        &["snapshots", key, name],
-                        format!("no locked resolution satisfies extension {desired}"),
-                    )
-                })?;
         insert_reconstructed_edge(result, previous, group, name, reference);
         changed.insert(name.to_owned());
         if !required.is_empty() {
@@ -1273,6 +1235,18 @@ mod transition_contracts {
         .unwrap();
         assert_eq!(repaired["peerDependencies"]["leaf"], "^3");
         assert_eq!(changed, BTreeSet::from(["leaf".to_owned()]));
+        let patched = "consumer@1.0.0(patch_hash=recorded)";
+        assert!(matches!(
+            repair_peer_declarations(
+                patched,
+                0,
+                &package,
+                &source["snapshots"][key],
+                &BTreeSet::new(),
+                &sources,
+            ),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
     }
 
     #[test]
@@ -1344,6 +1318,9 @@ mod transition_contracts {
                     override_tie_break: OverrideTieBreak::Last,
                     order: [0, 1, 2, 3],
                     candidates: Default::default(),
+                    local_candidates: Default::default(),
+                    neutral_patches: Default::default(),
+                    final_publications: Default::default(),
                     catalogs: Default::default(),
                 };
                 let result =
@@ -1437,6 +1414,9 @@ mod transition_contracts {
             override_tie_break: OverrideTieBreak::Last,
             order: [0, 1, 2, 3],
             candidates: Default::default(),
+            local_candidates: Default::default(),
+            neutral_patches: Default::default(),
+            final_publications: Default::default(),
             catalogs: Default::default(),
         }
     }

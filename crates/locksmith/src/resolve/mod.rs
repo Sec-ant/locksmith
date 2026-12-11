@@ -385,6 +385,18 @@ fn resolve_sources(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let unqualified = json!({"overrides": unqualified});
+    let mut neutral_patches = patch::ManifestNeutralPatches::from_recorded(
+        context.configuration,
+        Some(context.patches),
+        &metadata,
+    );
+    for (doc, config) in docs.into_iter().zip(context.configurations) {
+        neutral_patches.extend(patch::ManifestNeutralPatches::from_recorded(
+            config,
+            Some(context.patches),
+            doc,
+        ));
+    }
     let sources = GraphSources {
         prefer_baseline,
         repair: matches!(bootstrap, Bootstrap::ProjectOnly(_)),
@@ -393,6 +405,11 @@ fn resolve_sources(
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
         order,
         candidates: std::cell::OnceCell::new(),
+        local_candidates: std::cell::OnceCell::new(),
+        final_publications: std::cell::RefCell::new(
+            published::PublicationProjectionCache::with_patches(neutral_patches.clone()),
+        ),
+        neutral_patches,
         catalogs,
         registry: context.registry,
         configuration: context.configuration,
@@ -560,7 +577,10 @@ pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
     .collect()
 }
 
-type PackageCandidates<'a> = HashMap<&'a str, Vec<(usize, pin::SnapshotKey<&'a str>)>>;
+type CandidateEntries<'a> = Vec<(usize, pin::SnapshotKey<&'a str>)>;
+type PackageCandidates<'a> = HashMap<&'a str, CandidateEntries<'a>>;
+type LocalCandidates<'a> =
+    HashMap<crate::model::workspace_links::LocalPathIdentity, CandidateEntries<'a>>;
 
 struct GraphSource<'a> {
     document: &'a Value,
@@ -583,6 +603,9 @@ struct GraphSources<'a> {
     unqualified_rules: manifest::Overrides<'a>,
     order: [usize; 4],
     candidates: std::cell::OnceCell<PackageCandidates<'a>>,
+    local_candidates: std::cell::OnceCell<LocalCandidates<'a>>,
+    neutral_patches: patch::ManifestNeutralPatches,
+    final_publications: std::cell::RefCell<published::PublicationProjectionCache>,
     catalogs: metadata::CatalogInterpretations<'a>,
     configuration: &'a crate::WorkspaceConfig,
     override_tie_break: crate::OverrideTieBreak,
@@ -605,6 +628,50 @@ impl<'a> GraphSources<'a> {
             source,
             self.configuration,
         )
+    }
+
+    fn snapshot_accepts_pin_from(
+        &self,
+        name: &str,
+        specifier: &str,
+        reference: &str,
+        metadata: &Value,
+        source: &Value,
+    ) -> bool {
+        crate::model::catalog::direct_snapshot_artifact_matches(source, name, specifier, reference)
+            .unwrap_or_else(|| self.accepts_pin_from(name, specifier, reference, metadata, source))
+    }
+
+    fn local_candidates(&self, specifier: &str) -> &[(usize, pin::SnapshotKey<&'a str>)] {
+        use crate::model::workspace_links::local_path_identity;
+        let Some(path) = specifier.strip_prefix("file:") else {
+            return &[];
+        };
+        self.local_candidates
+            .get_or_init(|| {
+                let mut index = HashMap::<_, Vec<_>>::new();
+                for &(side, key) in self.candidates().values().flatten() {
+                    if let Some((_, path)) = pin::file_pin("", key.as_str()) {
+                        index
+                            .entry(local_path_identity(path))
+                            .or_default()
+                            .push((side, key));
+                    }
+                }
+                for entries in index.values_mut() {
+                    entries.sort_by_key(|(side, key)| {
+                        (
+                            *side == PUBLISHED,
+                            !self.inputs[*side].compatibility.unchanged(key.as_str()),
+                            self.order.iter().position(|n| n == side),
+                            key.into_str(),
+                        )
+                    });
+                }
+                index
+            })
+            .get(&local_path_identity(path))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn registry_target<'b>(

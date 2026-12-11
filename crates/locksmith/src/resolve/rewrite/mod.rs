@@ -74,14 +74,8 @@ pub(super) fn repair_snapshot(
         sources,
         peers,
     )?;
-    let (mut package, mut changed_peers) = repair_peer_declarations(
-        pin::package_key(key),
-        side,
-        package,
-        body,
-        &reconciled_peers,
-        sources,
-    )?;
+    let (mut package, mut changed_peers) =
+        repair_peer_declarations(key, side, package, body, &reconciled_peers, sources)?;
     for name in suppressed_peers {
         for group in ["peerDependencies", "peerDependenciesMeta"] {
             graph::remove_from_section(&mut package, group, &name);
@@ -459,16 +453,35 @@ impl SnapshotRepair<'_, '_> {
                 None,
             );
         };
-        let Some(declared) =
-            super::published::original(sources, package, key, group, name, reason)?
-        else {
-            return Ok(None);
-        };
-        let effective =
-            sources
-                .final_rules
-                .apply(&self.parent, ".", name, &declared, Some(group))?;
-        Ok(effective.map(|value| Cow::Owned(value.into_owned())))
+        use super::published::{ExposedDependency, KnownDependencyRole};
+        match super::published::effective_role(sources, package, key, name, reason)? {
+            KnownDependencyRole::Absent => Ok(None),
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: recorded,
+                specifier,
+                ..
+            }) if recorded == group => Ok(Some(Cow::Owned(specifier))),
+            // Runner transitions retire the old optional edge before the
+            // existing restoration stage exposes its newly effective peer.
+            KnownDependencyRole::Present(_)
+                if group == "optionalDependencies"
+                    && sources
+                        .final_rules
+                        .unrecorded_runner_overrides(
+                            &sources.inputs[side].rules,
+                            parent_name,
+                            parent_version,
+                            &Value::Null,
+                        )
+                        .contains(&name) =>
+            {
+                Ok(None)
+            }
+            _ => Err(missing(
+                &["snapshots", key, name],
+                "effective dependency role differs from the selected snapshot group",
+            )),
+        }
     }
 
     fn update_edge(
@@ -515,7 +528,7 @@ impl SnapshotRepair<'_, '_> {
         }
         let mut needs_override = expected.as_ref().is_none_or(|range| {
             range.as_ref() != pin::package_key(reference)
-                && !sources.accepts_pin_from(
+                && !sources.snapshot_accepts_pin_from(
                     name,
                     range,
                     reference,
@@ -555,7 +568,7 @@ impl SnapshotRepair<'_, '_> {
                         })
                 })
             && let Some(declaration) = package["peerDependencies"][name].as_str()
-            && !sources.accepts_pin_from(
+            && !sources.snapshot_accepts_pin_from(
                 name,
                 declaration,
                 reference,
@@ -688,9 +701,19 @@ impl SnapshotRepair<'_, '_> {
                     return Some(selected);
                 }
                 let mut deferred = Vec::new();
-                for &(side, key) in sources.candidates().get(actual_name).into_iter().flatten() {
+                let candidates = match mode {
+                    ReplacementMode::Override(desired) if desired.starts_with("file:") => {
+                        sources.local_candidates(desired)
+                    }
+                    _ => sources
+                        .candidates()
+                        .get(actual_name)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                };
+                for &(side, key) in candidates {
                     let matches = match mode {
-                        ReplacementMode::Override(desired) => sources.accepts_pin_from(
+                        ReplacementMode::Override(desired) => sources.snapshot_accepts_pin_from(
                             name,
                             desired,
                             &pin::reference(name, key.as_str()),
@@ -1005,6 +1028,113 @@ mod pin_only_override_contracts {
     };
 
     #[test]
+    fn selected_snapshot_group_cannot_override_the_verified_publication_role() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let version = "12.29.0".parse().unwrap();
+        let key = "host@1.0.0";
+        let metadata = json!({"overrides":{"host>leaf:optional":"2.0.0"}});
+        let config = WorkspaceConfig::from_pnpm_version(&metadata, &version).unwrap();
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let package = json!({"resolution":{"integrity":integrity}});
+        let local = "local-leaf@file:vendor/leaf";
+        let old = json!({"packages":{key:package,
+            "leaf@1.0.0":{"resolution":{}},
+            (local):{"version":"2.0.0","resolution":{"type":"directory","directory":"vendor/leaf"}}},
+            "snapshots":{key:{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},(local):{}}});
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let sources = GraphSources {
+            repair: false,
+            prefer_baseline: false,
+            registry: Some(&registry),
+            inputs: std::array::from_fn(|_| GraphSource {
+                document: &old,
+                previous_importers: &Value::Null,
+                rules: Overrides::new(&old, &config),
+                compatibility: ResolutionCompatibility::new(&config, &config, &old),
+                same_overrides: false,
+                matches_configuration: false,
+                unchanged_rules: false,
+                tie_break: OverrideTieBreak::Last,
+            }),
+            final_rules: Overrides::new(&metadata, &config),
+            unqualified_rules: Overrides::new(&metadata, &config),
+            configuration: &config,
+            override_tie_break: OverrideTieBreak::Last,
+            order: [0, 1, 2, 3],
+            candidates: Default::default(),
+            local_candidates: Default::default(),
+            neutral_patches: Default::default(),
+            final_publications: Default::default(),
+            catalogs: Default::default(),
+        };
+        let repair = SnapshotRepair {
+            key,
+            side: 0,
+            package: &package,
+            metadata: &metadata,
+            sources: &sources,
+            parent_name: "host",
+            parent_version: "1.0.0",
+            parent: json!({"name":"host","version":"1.0.0"}),
+        };
+        let result = repair.expected(
+            SnapshotEdge {
+                group: "dependencies",
+                name: "leaf",
+                reference: "1.0.0",
+            },
+            false,
+            false,
+            &|_| false,
+        );
+        assert!(matches!(
+            result,
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+        let result = repair.expected(
+            SnapshotEdge {
+                group: "optionalDependencies",
+                name: "leaf",
+                reference: "1.0.0",
+            },
+            false,
+            false,
+            &|_| false,
+        );
+        assert_eq!(result.unwrap().as_deref(), Some("2.0.0"));
+        // A direct file override searches the artifact index, not the
+        // registry alias name. A different local path cannot be reused.
+        let mut peers = peer::Merger::new([Some(&old); 3]);
+        for (selector, expected) in [
+            ("file:./vendor/leaf", Some(local)),
+            ("file:vendor/other", None),
+        ] {
+            let selected = repair.select_replacement(
+                "leaf",
+                "leaf@1.0.0",
+                "leaf",
+                ReplacementMode::Override(selector),
+                &BTreeMap::new(),
+                &mut DependencyChanges::default(),
+                &mut peers,
+            );
+            assert_eq!(selected.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn a_generic_override_cannot_replace_a_pin_witnessed_by_a_group_rule() {
         let version = "12.21.0".parse().unwrap();
         let config = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
@@ -1034,6 +1164,9 @@ mod pin_only_override_contracts {
                 override_tie_break: OverrideTieBreak::Last,
                 order: [0, 1, 2, 3],
                 candidates: Default::default(),
+                local_candidates: Default::default(),
+                neutral_patches: Default::default(),
+                final_publications: Default::default(),
                 catalogs: Default::default(),
             };
             let repair = SnapshotRepair {

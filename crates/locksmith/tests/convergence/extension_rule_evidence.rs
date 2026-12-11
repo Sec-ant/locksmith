@@ -1122,7 +1122,8 @@ fn an_unchanged_tag_survives_an_unrelated_hashed_peer_context() {
 
 #[test]
 fn changed_optional_file_selector_preserves_the_matching_local_artifact() {
-    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    use locksmith::{ConvergeOptions, MergeContext, MergeTarget, WorkspaceConfig, merge};
+    use std::collections::BTreeMap;
     let runner = "12.29.0".parse().unwrap();
     let before_settings = json!({"overrides":{"host>leaf:optional":"^1"}});
     let before_cfg = WorkspaceConfig::from_pnpm_version(&before_settings, &runner).unwrap();
@@ -1175,8 +1176,77 @@ fn changed_optional_file_selector_preserves_the_matching_local_artifact() {
             result.project().unwrap()["snapshots"]["host@1.0.0"],
             candidate.project().unwrap()["snapshots"]["host@1.0.0"]
         );
-        doc["packages"][&local]["resolution"] =
-            json!({"type":"directory","directory":"vendor/elsewhere"});
+        // The native target exists as a separate direct dependency in the
+        // old lock, even when no host instance records that final selector.
+        let mut source = base.project().unwrap().clone();
+        source["importers"]["."]["dependencies"]["local-leaf"] =
+            json!({"specifier":selector,"version":local});
+        source["packages"][&local] = doc["packages"][&local].clone();
+        source["snapshots"][&local] = json!({});
+        let source = parse(source);
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"host":"1.0.0","local-leaf":selector}}),
+        )]);
+        let merged = merge(
+            &source,
+            &source,
+            &source,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&before_cfg; 3],
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                registry: Some(&registry),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.project().unwrap()["snapshots"]["host@1.0.0"],
+            candidate.project().unwrap()["snapshots"]["host@1.0.0"]
+        );
+        let resolution = &mut doc["packages"][&local]["resolution"];
+        if resolution["type"] == "directory" {
+            resolution["directory"] = "vendor/elsewhere".into();
+        } else {
+            resolution["tarball"] = "file:vendor/elsewhere.tgz".into();
+        }
         assert!(converge(&base, &parse(doc), &[], options).is_err());
+    }
+}
+
+#[test]
+fn unchanged_local_artifact_witnesses_only_the_omitted_optional_edge() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let runner = "12.29.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let key = "local@file:vendor/local";
+    let base = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"local":{"specifier":"file:vendor/local","version":"file:vendor/local"}}}},
+        "packages":{(key):{"version":"1.0.0","resolution":{"type":"directory","directory":"vendor/local"}}},
+        "snapshots":{(key):{}}});
+    for (role, accepted) in [("optional", true), ("prod", false)] {
+        let settings = json!({"overrides":{(format!("leaf:{role}")):"2.0.0"}});
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let mut donor = base.clone();
+        donor["overrides"] = settings["overrides"].clone();
+        let result = converge(
+            &parse(base.clone()),
+            &parse(donor.clone()),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                ..Default::default()
+            },
+        );
+        if accepted {
+            assert_eq!(result.unwrap().project(), Some(&donor));
+        } else {
+            assert!(matches!(
+                result,
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
     }
 }

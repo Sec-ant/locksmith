@@ -12,7 +12,7 @@ use crate::{
         catalog, config,
         error::missing,
         graph::{self, dependency},
-        manifest, patch, pin, workspace_links,
+        manifest, pin, workspace_links,
     },
     resolve,
 };
@@ -152,9 +152,9 @@ impl Projector<'_> {
             .rsplit_once('@')
             .ok_or_else(|| missing(&["packages", pkg], "expected a package identity"))?;
         let parent = serde_json::json!({"name":parent_name,"version":version});
-        let unpatched = patch::hash_in_key(old).is_none();
+        let verified_manifest = self.publications[1].publication_key(next).is_some();
         let registry = self.registry.filter(|r| {
-            unpatched
+            verified_manifest
                 && (r.hook_processed
                     || !self.config.resolution.has_pnpmfile()
                         && base.get("pnpmfileChecksum").is_none())
@@ -185,6 +185,17 @@ impl Projector<'_> {
                 parent_name,
                 version,
             );
+            if group_changed
+                && declaration.is_none()
+                && resolve::published::retains_local_optional_omission(
+                    [base, donor],
+                    [&self.baseline_overrides, &self.overrides],
+                    [old, next],
+                    name,
+                )
+            {
+                continue;
+            }
             let needs_declaration = group_changed
                 || (declaration.is_none()
                     && coverage != OverrideCoverage::Fixed
@@ -224,13 +235,7 @@ impl Projector<'_> {
                 )
             };
             let fits = |spec: &str, pin: &str, doc: &Value, config| {
-                if spec.starts_with("link:") {
-                    workspace_links::same_link_target(spec, pin)
-                } else if spec.starts_with("file:") {
-                    catalog::file_artifact_matches(doc, name, spec, pin)
-                } else {
-                    catalog::accepts_pin(name, spec, pin, doc, config)
-                }
+                catalog::snapshot_selector_matches(doc, config, name, spec, pin)
             };
             let can_retain = |spec: &str| {
                 !peer_names.contains(name)
@@ -240,6 +245,7 @@ impl Projector<'_> {
                 spec.starts_with("link:")
                     || role.ordinary(ordinary)
                         && (spec.starts_with("file:")
+                            || catalog::is_tarball_url(spec)
                             || checkable_registry_selector(self.config, spec))
             };
             let mut check_pin = old_edge.is_none()
@@ -413,7 +419,7 @@ impl Projector<'_> {
                     && installed_edge.is_some_and(|(_, pin)| !fits(spec, pin, donor, self.config));
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
-                        && unpatched
+                        && verified_manifest
                         && declaration.is_some_and(|(_, d)| d != spec)
                         && rules[0].contains_key(name)
                         && !rules[1].contains_key(name)

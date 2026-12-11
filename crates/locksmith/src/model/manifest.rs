@@ -489,6 +489,10 @@ impl OverrideTarget<'_> {
                 .all(|rule| rule.group.is_none_or(|group| group.matches(field)))
     }
 
+    pub(crate) fn excludes_group(&self, field: &str) -> bool {
+        self.group.is_some_and(|group| !group.matches(field))
+    }
+
     pub(crate) fn is_conditional(&self) -> bool {
         self.range.is_some() || self.group.is_some()
     }
@@ -515,7 +519,7 @@ enum OptionalRules {
 pub(crate) struct Overrides<'a> {
     document: &'a Value,
     by_name: BTreeMap<&'a str, Vec<OverrideRule<'a>>>,
-    group_names: BTreeSet<&'a str>,
+    group_names: BTreeMap<Option<&'a str>, BTreeSet<&'a str>>,
     ignored_optional: OnceCell<Vec<String>>,
     lock_settings: OnceCell<crate::LockSettings>,
     range_cache: RefCell<HashMap<String, Option<node_semver::Range>>>,
@@ -723,11 +727,18 @@ impl<'a> Overrides<'a> {
             && !self.same_applicable_rules(previous, name, parent, version)
     }
 
-    pub(crate) fn group_rule_names<'b>(
-        &'b self,
-        previous: &'b Self,
-    ) -> impl Iterator<Item = &'a str> + 'b {
-        self.group_names.union(&previous.group_names).copied()
+    fn group_rule_names(&self, previous: &Self, parent: &str) -> BTreeSet<&'a str> {
+        // Parent-qualified exact names (including range-qualified parents)
+        // are indexed separately from generic rules. Apply parent ranges and
+        // full rule ranking only to the matching bucket.
+        [self, previous]
+            .into_iter()
+            .flat_map(|rules| {
+                [None, Some(parent)]
+                    .into_iter()
+                    .flat_map(|key| rules.group_names.get(&key).into_iter().flatten().copied())
+            })
+            .collect()
     }
 
     /// Group-qualified changes can alter a recorded peer's role even when
@@ -738,7 +749,8 @@ impl<'a> Overrides<'a> {
         parent: &str,
         version: &str,
     ) -> Vec<&'a str> {
-        self.group_rule_names(previous)
+        self.group_rule_names(previous, parent)
+            .into_iter()
             .filter(|name| self.changed_group_rule(previous, name, parent, version))
             .collect()
     }
@@ -782,12 +794,15 @@ impl<'a> Overrides<'a> {
 
     pub(crate) fn new(document: &'a Value, config: &'a WorkspaceConfig) -> Self {
         let mut by_name: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        let mut group_names = BTreeSet::new();
+        let mut group_names = BTreeMap::<_, BTreeSet<_>>::new();
         for (rule, value) in schema::section(document, "overrides").into_iter().flatten() {
             let (parent, name, range) = override_selector(rule);
             let group = schema::OverrideGroup::split(rule).1;
             if group.is_some() {
-                group_names.insert(name);
+                group_names
+                    .entry(parent.map(|p| pin::selector(p).0))
+                    .or_default()
+                    .insert(name);
             }
             by_name.entry(name).or_default().push(OverrideRule {
                 parent: parent.map(|p| OverrideParent::new(p, config)),

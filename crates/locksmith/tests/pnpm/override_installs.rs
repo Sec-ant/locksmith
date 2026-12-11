@@ -2474,6 +2474,7 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
     with_registry(
         vec![
             json!({"name":"host","version":"1.0.0"}),
+            json!({"name":"host","version":"2.0.0","optionalDependencies":{"leaf":"^1"}}),
             json!({"name":"leaf","version":"1.0.0"}),
             json!({"name":"leaf","version":"2.0.0"}),
         ],
@@ -2481,6 +2482,9 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
         |registry| {
             for (case, field, suffix, selector) in [
                 ("prod", "dependencies", "prod", "2.0.0"),
+                ("prod-remove", "dependencies", "prod", "-"),
+                ("optional-remove", "optionalDependencies", "optional", "-"),
+                ("shadow", "dependencies", "prod", "2.0.0"),
                 ("ranged-prod", "dependencies", "@^1:prod", "2.0.0"),
                 ("optional", "optionalDependencies", "optional", "2.0.0"),
                 (
@@ -2523,17 +2527,23 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                     format!("host>leaf:{suffix}")
                 };
                 let settings = json!({"packages":[],"minimumReleaseAge":0,"overrides":{rule:selector},"packageExtensions":{"host":{(field):{"leaf":"^1"}}}});
-                let manifest = json!({"name":"fixture","version":"1.0.0","private":true,"dependencies":{"host":"1.0.0"}});
+                let host = if case == "shadow" { "2.0.0" } else { "1.0.0" };
+                let manifest = json!({"name":"fixture","version":"1.0.0","private":true,"dependencies":{"host":host}});
                 fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
                 fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
                 let lock = native_install(&dir, &root.path().join("store"), registry, false);
-                let pin = lock.project().unwrap()["snapshots"]["host@1.0.0"][field]["leaf"]
-                    .as_str()
-                    .unwrap();
-                if matches!(case, "file" | "archive") {
-                    assert!(pin.starts_with(selector), "{pin}");
+                let snapshot = &lock.project().unwrap()["snapshots"][format!("host@{host}")];
+                if case.ends_with("-remove") {
+                    assert!(snapshot[field].get("leaf").is_none());
+                } else if case == "shadow" {
+                    assert_eq!(snapshot["optionalDependencies"]["leaf"], "2.0.0");
                 } else {
-                    assert!(pin.ends_with("2.0.0"), "{pin}");
+                    let pin = snapshot[field]["leaf"].as_str().unwrap();
+                    if matches!(case, "file" | "archive") {
+                        assert!(pin.starts_with(selector), "{pin}");
+                    } else {
+                        assert!(pin.ends_with("2.0.0"), "{pin}");
+                    }
                 }
                 let original = fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
                 let configuration = cfg(&settings);
@@ -2568,78 +2578,88 @@ fn optional_override_reuses_native_local_artifact_without_final_host_snapshot() 
     with_registry(
         vec![
             json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"}}),
+            json!({"name":"host","version":"2.0.0","dependencies":{"leaf":"^1"}}),
             json!({"name":"leaf","version":"1.0.0"}),
         ],
         root.path(),
         |registry| {
-            for (case, file) in [("directory", "vendor/leaf"), ("archive", "vendor/leaf.tgz")] {
-                let dir = root.path().join(case);
-                fs::create_dir_all(dir.join("vendor/leaf")).unwrap();
-                fs::write(
-                    dir.join("vendor/leaf/package.json"),
-                    json!({"name":"leaf","version":"2.0.0"}).to_string(),
-                )
-                .unwrap();
-                if case == "archive" {
-                    fs::rename(dir.join("vendor/leaf"), dir.join("vendor/package")).unwrap();
-                    let status = std::process::Command::new("tar")
-                        .current_dir(dir.join("vendor"))
-                        .args(["-czf", "leaf.tgz", "package"])
-                        .status()
-                        .unwrap();
-                    assert!(status.success());
-                }
-                let selector = format!("file:{file}");
-                let manifest = json!({"name":"fixture","version":"1.0.0","private":true,"dependencies":{"host":"1.0.0","local-leaf":selector}});
-                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
-                let before = json!({"packages":[],"minimumReleaseAge":0,"overrides":{"host>leaf:optional":"^1"}});
-                let after = json!({"packages":[],"minimumReleaseAge":0,"overrides":{"host>leaf:optional":selector}});
-                let install = |settings: &Value| {
-                    fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
-                    native_install(&dir, &root.path().join("store"), registry, false)
-                };
-                let old = install(&before);
-                let donor = install(&after);
-                assert_ne!(
-                    old.project().unwrap()["snapshots"]["host@1.0.0"],
-                    donor.project().unwrap()["snapshots"]["host@1.0.0"]
-                );
-                let mut evidence = RegistryMetadata::default();
-                evidence.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"dist":{"integrity":old.project().unwrap()["packages"]["host@1.0.0"]["resolution"]["integrity"],"tarball":format!("{registry}/host/-/host-1.0.0.tgz")}}),registry,false).unwrap();
-                let before_cfg = cfg(&before);
-                let after_cfg = cfg(&after);
-                let context = MergeContext {
-                    target: MergeTarget::Ours,
-                    manifests: &BTreeMap::from([(".".into(), manifest)]),
-                    configurations: [&before_cfg; 3],
-                    configuration: &after_cfg,
-                    patches: &BTreeMap::new(),
-                    registry: Some(&evidence),
-                };
-                let actual = merge(&old, &old, &old, Some(&context)).unwrap();
-                assert_eq!(
-                    actual.project().unwrap()["snapshots"]["host@1.0.0"],
-                    donor.project().unwrap()["snapshots"]["host@1.0.0"],
-                    "{case}"
-                );
-                actual.validate(Default::default()).unwrap();
-                let converged = converge(
-                    &old,
-                    &donor,
-                    &[],
-                    ConvergeOptions {
-                        baseline_configuration: Some(&before_cfg),
-                        configuration: Some(&after_cfg),
+            for (group, role, host) in [
+                ("optionalDependencies", "optional", "1.0.0"),
+                ("dependencies", "prod", "2.0.0"),
+            ] {
+                for (case, file) in [("directory", "vendor/leaf"), ("archive", "vendor/leaf.tgz")] {
+                    let dir = root.path().join(format!("{role}-{case}"));
+                    fs::create_dir_all(dir.join("vendor/leaf")).unwrap();
+                    fs::write(
+                        dir.join("vendor/leaf/package.json"),
+                        json!({"name":"leaf","version":"2.0.0"}).to_string(),
+                    )
+                    .unwrap();
+                    if case == "archive" {
+                        fs::rename(dir.join("vendor/leaf"), dir.join("vendor/package")).unwrap();
+                        let status = std::process::Command::new("tar")
+                            .current_dir(dir.join("vendor"))
+                            .args(["-czf", "leaf.tgz", "package"])
+                            .status()
+                            .unwrap();
+                        assert!(status.success());
+                    }
+                    let selector = format!("file:{file}");
+                    let manifest = json!({"name":"fixture","version":"1.0.0","private":true,"dependencies":{"host":host,"local-leaf":selector}});
+                    fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                    let rule = format!("host>leaf:{role}");
+                    let key = format!("host@{host}");
+                    let before =
+                        json!({"packages":[],"minimumReleaseAge":0,"overrides":{(&rule):"^1"}});
+                    let after =
+                        json!({"packages":[],"minimumReleaseAge":0,"overrides":{(&rule):selector}});
+                    let install = |settings: &Value| {
+                        fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                        native_install(&dir, &root.path().join("store"), registry, false)
+                    };
+                    let old = install(&before);
+                    let donor = install(&after);
+                    assert_ne!(
+                        old.project().unwrap()["snapshots"][&key],
+                        donor.project().unwrap()["snapshots"][&key]
+                    );
+                    let mut evidence = RegistryMetadata::default();
+                    evidence.insert(&RegistryRequest::Manifest{name:"host".into(),version:host.into()},json!({"name":"host","version":host,(group):{"leaf":"^1"},"dist":{"integrity":old.project().unwrap()["packages"][&key]["resolution"]["integrity"],"tarball":format!("{registry}/host/-/host-{host}.tgz")}}),registry,false).unwrap();
+                    let before_cfg = cfg(&before);
+                    let after_cfg = cfg(&after);
+                    let context = MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &BTreeMap::from([(".".into(), manifest)]),
+                        configurations: [&before_cfg; 3],
+                        configuration: &after_cfg,
+                        patches: &BTreeMap::new(),
                         registry: Some(&evidence),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                assert_eq!(
-                    converged.project().unwrap()["snapshots"]["host@1.0.0"],
-                    donor.project().unwrap()["snapshots"]["host@1.0.0"],
-                    "{case}"
-                );
+                    };
+                    let actual = merge(&old, &old, &old, Some(&context)).unwrap();
+                    assert_eq!(
+                        actual.project().unwrap()["snapshots"][&key],
+                        donor.project().unwrap()["snapshots"][&key],
+                        "{case}"
+                    );
+                    actual.validate(Default::default()).unwrap();
+                    let converged = converge(
+                        &old,
+                        &donor,
+                        &[],
+                        ConvergeOptions {
+                            baseline_configuration: Some(&before_cfg),
+                            configuration: Some(&after_cfg),
+                            registry: Some(&evidence),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        converged.project().unwrap()["snapshots"][&key],
+                        donor.project().unwrap()["snapshots"][&key],
+                        "{case}"
+                    );
+                }
             }
         },
     );
@@ -2726,6 +2746,295 @@ fn native_dual_role_tag_context_evidence() {
                 contexts[0], contexts[1],
                 "native local fallback and external peer must have distinct identities"
             );
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn native_duplicate_ordinary_selector_and_storage_group_contract() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{
+        ConvergeOptions, MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, converge,
+        merge,
+    };
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let host = json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"}});
+    with_registry(
+        vec![
+            host.clone(),
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            for (role, selector, expected) in [
+                ("prod", "2.0.0", Some("2.0.0")),
+                ("optional", "2.0.0", Some("1.0.0")),
+                ("prod", "-", Some("1.0.0")),
+                ("optional", "-", None),
+            ] {
+                let case = format!("{role}-{selector}");
+                let manifest = json!({"name":"fixture","private":true,"dependencies":{"host":"1.0.0","available":"npm:leaf@2.0.0"}});
+                let before = json!({"packages":[],"minimumReleaseAge":0,"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+                let mut after = before.clone();
+                after["overrides"] = json!({format!("host>leaf:{role}"):selector});
+                let install = |suffix: &str, settings: &Value| {
+                    let dir = root.path().join(format!("{case}-{suffix}"));
+                    fs::create_dir(&dir).unwrap();
+                    fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                    fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                    native_install(&dir, &root.path().join("store"), registry, false)
+                };
+                let base = install("base", &before);
+                let donor = install("donor", &after);
+                let target = donor.project().unwrap();
+                assert_eq!(
+                    target["snapshots"]["host@1.0.0"]["optionalDependencies"]["leaf"].as_str(),
+                    expected,
+                    "{case}"
+                );
+                assert!(
+                    target["snapshots"]["host@1.0.0"]["dependencies"]
+                        .get("leaf")
+                        .is_none(),
+                    "{case}"
+                );
+                let mut publication = host.clone();
+                publication["dist"] = json!({"integrity":target["packages"]["host@1.0.0"]["resolution"]["integrity"],"tarball":format!("{registry}/host/-/host-1.0.0.tgz")});
+                let mut evidence = RegistryMetadata::default();
+                evidence
+                    .insert(
+                        &RegistryRequest::Manifest {
+                            name: "host".into(),
+                            version: "1.0.0".into(),
+                        },
+                        publication,
+                        registry,
+                        false,
+                    )
+                    .unwrap();
+                let before_cfg = cfg(&before);
+                let after_cfg = cfg(&after);
+                let actual = converge(
+                    &base,
+                    &donor,
+                    &[],
+                    ConvergeOptions {
+                        baseline_configuration: Some(&before_cfg),
+                        configuration: Some(&after_cfg),
+                        registry: Some(&evidence),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{case} converge: {e}"));
+                let merged = merge(
+                    &base,
+                    &base,
+                    &base,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &BTreeMap::from([(".".into(), manifest)]),
+                        configurations: [&before_cfg; 3],
+                        configuration: &after_cfg,
+                        patches: &BTreeMap::new(),
+                        registry: Some(&evidence),
+                    }),
+                )
+                .unwrap_or_else(|e| panic!("{case} merge: {e}"));
+                for actual in [actual, merged] {
+                    assert_eq!(
+                        actual.project().unwrap()["snapshots"]["host@1.0.0"],
+                        target["snapshots"]["host@1.0.0"],
+                        "{case}"
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn native_extension_addition_selects_existing_workspace_link() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{MergeContext, MergeTarget, merge};
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![json!({"name":"host","version":"1.0.0"})],
+        root.path(),
+        |registry| {
+            let before = json!({"packages":["local"],"minimumReleaseAge":0,"overrides":{"host>leaf:prod":"link:local"},"packageExtensions":{"unrelated":{"dependencies":{"leaf":"^1"}}}});
+            let mut after = before.clone();
+            after["packageExtensions"]["host"] = json!({"dependencies":{"leaf":"^1"}});
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"host":"1.0.0"}});
+            let local = json!({"name":"leaf","version":"1.0.0"});
+            let install = |suffix: &str, settings: &Value| {
+                let dir = root.path().join(suffix);
+                fs::create_dir_all(dir.join("local")).unwrap();
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(dir.join("local/package.json"), local.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                native_install(&dir, &root.path().join("store"), registry, false)
+            };
+            let base = install("base", &before);
+            let donor = install("donor", &after);
+            let before_cfg = cfg(&before);
+            let after_cfg = cfg(&after);
+            let output = merge(
+                &base,
+                &base,
+                &base,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &BTreeMap::from([(".".into(), manifest), ("local".into(), local)]),
+                    configurations: [&before_cfg; 3],
+                    configuration: &after_cfg,
+                    patches: &BTreeMap::new(),
+                    registry: None,
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                output.project().unwrap()["snapshots"]["host@1.0.0"],
+                donor.project().unwrap()["snapshots"]["host@1.0.0"]
+            );
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN"]
+fn native_local_parent_retains_checked_optional_omission() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, converge};
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    with_registry(
+        vec![json!({"name":"leaf","version":"2.0.0"})],
+        root.path(),
+        |registry| {
+            let before = json!({"packages":[],"minimumReleaseAge":0});
+            let mut after = before.clone();
+            after["overrides"] = json!({"leaf:optional":"2.0.0"});
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"local":"file:vendor/local"}});
+            let install = |id: &str, settings: &Value| {
+                let dir = root.path().join(id);
+                fs::create_dir_all(dir.join("vendor/local")).unwrap();
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                fs::write(
+                    dir.join("vendor/local/package.json"),
+                    json!({"name":"local","version":"1.0.0"}).to_string(),
+                )
+                .unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                native_install(&dir, &root.path().join("store"), registry, false)
+            };
+            let base = install("before", &before);
+            let donor = install("after", &after);
+            assert_eq!(
+                base.project().unwrap()["snapshots"],
+                donor.project().unwrap()["snapshots"]
+            );
+            let b = cfg(&before);
+            let a = cfg(&after);
+            let result = converge(
+                &base,
+                &donor,
+                &[],
+                ConvergeOptions {
+                    baseline_configuration: Some(&b),
+                    configuration: Some(&a),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.project(), donor.project());
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn native_neutral_patch_keeps_qualified_override_publication_evidence() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, merge};
+    use std::collections::BTreeMap;
+    if super::pnpm_version() < &"12.17.0".parse().unwrap() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let publication = json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"}});
+    let patch = "diff --git a/marker.txt b/marker.txt\nnew file mode 100644\n--- /dev/null\n+++ b/marker.txt\n@@ -0,0 +1 @@\n+neutral marker\n";
+    with_registry(
+        vec![
+            publication.clone(),
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"2.0.0"}),
+        ],
+        root.path(),
+        |registry| {
+            let before = json!({"packages":[],"minimumReleaseAge":0,"patchedDependencies":{"host@1.0.0":"host.patch"}});
+            let mut after = before.clone();
+            after["overrides"] = json!({"host>leaf@^1":"2.0.0"});
+            let root_manifest = json!({"name":"fixture","private":true,"dependencies":{"host":"1.0.0","available":"npm:leaf@2.0.0"}});
+            let install = |id: &str, settings: &Value| {
+                let dir = root.path().join(id);
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("package.json"), root_manifest.to_string()).unwrap();
+                fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+                fs::write(dir.join("host.patch"), patch).unwrap();
+                native_install(&dir, &root.path().join("store"), registry, false)
+            };
+            let base = install("before", &before);
+            let donor = install("after", &after);
+            let mut publication = publication.clone();
+            publication["dist"] = json!({"integrity":base.project().unwrap()["packages"]["host@1.0.0"]["resolution"]["integrity"],"tarball":format!("{registry}/host/-/host-1.0.0.tgz")});
+            let mut evidence = RegistryMetadata::default();
+            evidence
+                .insert(
+                    &RegistryRequest::Manifest {
+                        name: "host".into(),
+                        version: "1.0.0".into(),
+                    },
+                    publication,
+                    registry,
+                    false,
+                )
+                .unwrap();
+            let b = cfg(&before);
+            let a = cfg(&after);
+            let result = merge(
+                &base,
+                &base,
+                &base,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &BTreeMap::from([(".".into(), root_manifest)]),
+                    configurations: [&b; 3],
+                    configuration: &a,
+                    patches: &BTreeMap::from([("host.patch".into(), patch.into())]),
+                    registry: Some(&evidence),
+                }),
+            )
+            .unwrap();
+            for field in ["importers", "packages", "snapshots"] {
+                assert_eq!(
+                    result.project().unwrap()[field],
+                    donor.project().unwrap()[field],
+                    "{field}"
+                );
+            }
         },
     );
 }

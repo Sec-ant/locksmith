@@ -350,6 +350,47 @@ pub(crate) fn file_artifact_matches(
     }
 }
 
+/// Non-registry artifact selectors require positive evidence for their
+/// precise target. None means the selector is not a direct artifact selector.
+pub(crate) fn direct_snapshot_artifact_matches(
+    document: &Value,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+) -> Option<bool> {
+    if specifier.starts_with("link:") {
+        return Some(super::workspace_links::same_link_target(
+            specifier, reference,
+        ));
+    }
+    if specifier.starts_with("file:") {
+        return Some(file_artifact_matches(document, name, specifier, reference));
+    }
+    if is_tarball_url(specifier) {
+        return Some(
+            tarball_snapshot_key(name, specifier, reference)
+                .and_then(|key| document["packages"].get(pin::package_key(&key)))
+                .and_then(|record| record["version"].as_str())
+                .is_some_and(|version| {
+                    tarball_record_matches(document, name, specifier, reference, version)
+                        == Some(true)
+                }),
+        );
+    }
+    None
+}
+
+pub(crate) fn snapshot_selector_matches(
+    document: &Value,
+    configuration: &WorkspaceConfig,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+) -> bool {
+    direct_snapshot_artifact_matches(document, name, specifier, reference)
+        .unwrap_or_else(|| accepts_pin(name, specifier, reference, document, configuration))
+}
+
 pub(crate) fn is_tarball_url(spec: &str) -> bool {
     spec.starts_with("https://") || spec.starts_with("http://")
 }
@@ -490,6 +531,40 @@ pub(crate) fn tarball_record_matches(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn artifact_scope_and_protocol_are_part_of_snapshot_evidence() {
+        let cfg = WorkspaceConfig::default();
+        let doc = json!({"snapshots":{"leaf@file:vendor/leaf.tgz":{},"leaf@https://example.org/leaf.tgz":{},"leaf@1.0.0":{}},"packages":{
+            "leaf@file:vendor/leaf.tgz":{"resolution":{"tarball":"file:vendor/leaf.tgz"},"version":"1.0.0"},
+            "leaf@https://example.org/leaf.tgz":{"resolution":{"tarball":"https://example.org/leaf.tgz"},"version":"1.0.0"},
+            "leaf@1.0.0":{"resolution":{}}}});
+        for (spec, pin, expected) in [
+            ("file:vendor\\leaf.tgz", "file:vendor/leaf.tgz", true),
+            ("file:./vendor/leaf.tgz", "file:vendor/leaf.tgz", true),
+            ("file:~/vendor/leaf.tgz", "file:vendor/leaf.tgz", false),
+            ("file:/vendor/leaf.tgz", "file:vendor/leaf.tgz", false),
+            (
+                "https://example.org/leaf.tgz",
+                "https://example.org/leaf.tgz",
+                true,
+            ),
+            ("https://example.org/leaf.tgz", "1.0.0", false),
+            (
+                "https://example.org/elsewhere.tgz",
+                "https://example.org/leaf.tgz",
+                false,
+            ),
+            ("link:./vendor/leaf", "link:vendor/leaf", true),
+            ("^1", "1.0.0", true),
+        ] {
+            assert_eq!(
+                snapshot_selector_matches(&doc, &cfg, "leaf", spec, pin),
+                expected,
+                "{spec} {pin}"
+            );
+        }
+    }
 
     #[test]
     fn local_artifact_evidence_requires_the_selected_snapshot() {

@@ -317,27 +317,29 @@ pub(crate) fn restore_baseline_orphans(
 ) -> Result<(), LockfileError> {
     let kind = checked.kind();
     let baseline = checked.document();
-    // If every original record is already present there is nothing to
-    // restore. Otherwise reuse the checked graph's reference invariants;
-    // discovering old orphans does not require validating every package again.
-    if ["snapshots", "packages"].into_iter().all(|section| {
-        super::section(baseline, section)
+    // An identical selected topology with identical package identities
+    // already has the baseline orphan scope. Presence alone is insufficient:
+    // a donor may have added unrelated orphans or made old live nodes unreachable.
+    if baseline["importers"] == document["importers"]
+        && baseline["snapshots"] == document["snapshots"]
+        && super::section(baseline, "packages")
             .into_iter()
             .flatten()
-            .all(|(key, _)| document[section].get(key).is_some())
-    }) {
+            .map(|(k, _)| k)
+            .eq(super::section(document, "packages")
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k))
+    {
         return Ok(());
     }
     let (snaps, pkgs) = reachable_refs(baseline, true);
     let mut roots = collect_unreached_set(baseline, "snapshots", &snaps);
     let mut packages = collect_unreached_set(baseline, "packages", &pkgs);
     packages.retain(|key| document["packages"].get(key).is_some() || compatible(key));
-    if roots.is_empty() && packages.is_empty() {
-        return Ok(());
-    }
     let candidate = document.as_ref();
     let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
-    let (live, _) = reachable_refs(candidate, true);
+    let (live, live_packages) = reachable_refs(candidate, true);
     let patches = patch::index(candidate);
     let mut blocked = BTreeSet::new();
 
@@ -409,6 +411,23 @@ pub(crate) fn restore_baseline_orphans(
         )
         .collect();
 
+    // Preserve the borrowed path exactly when the computed scope agrees
+    // with the selected graph, independent of whether restoration copied a record.
+    let same_scope = copied.is_empty()
+        && all_packages
+            .iter()
+            .all(|key| candidate["packages"].get(key).is_some())
+        && super::section(candidate, "snapshots")
+            .into_iter()
+            .flatten()
+            .all(|(key, _)| retained.contains(key))
+        && super::section(candidate, "packages")
+            .into_iter()
+            .flatten()
+            .all(|(key, _)| live_packages.contains(key.as_str()) || all_packages.contains(key));
+    if same_scope {
+        return Ok(());
+    }
     let document = document.to_mut();
     if let Some(snapshots) = document.get_mut("snapshots").and_then(Value::as_object_mut) {
         snapshots.retain(|key, _| retained.contains(key));
@@ -537,6 +556,14 @@ impl<'a> RestorationClosure<'a> {
         }
     }
 
+    fn block_common_ancestors(&self, blocked: &mut BTreeSet<&'a str>, pair: [&'a str; 2]) {
+        let mut left = BTreeSet::new();
+        self.block_ancestors(&mut left, vec![pair[0]]);
+        let mut right = BTreeSet::new();
+        self.block_ancestors(&mut right, vec![pair[1]]);
+        blocked.extend(left.intersection(&right).copied());
+    }
+
     /// Deterministic maximal compatible set, not an optimizing search.
     /// Existing candidate roots take precedence, then baseline roots in
     /// lexical order. Each accepted root brings its complete selected closure.
@@ -615,13 +642,17 @@ impl<'a> RestorationClosure<'a> {
                 if accepted.contains(node) || !staged.insert(node) {
                     continue;
                 }
-                if blocked.contains(node)
-                    || conflicts
-                        .get(node)
-                        .into_iter()
-                        .flatten()
-                        .any(|other| accepted.contains(other) || staged.contains(other))
+                // Blocked nodes form an ancestor-closed set. Since the
+                // root is not blocked, no descendant can be blocked.
+                if let Some(&other) = conflicts
+                    .get(node)
+                    .into_iter()
+                    .flatten()
+                    .find(|other| accepted.contains(*other) || staged.contains(*other))
                 {
+                    // Every ancestor reaching both endpoints must be rejected,
+                    // but a root reaching just one is still a valid choice.
+                    self.block_common_ancestors(&mut blocked, [node, other]);
                     valid = false;
                     break;
                 }

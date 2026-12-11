@@ -3,7 +3,6 @@ use super::PUBLISHED;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use node_semver::Version;
-use serde_json::json;
 
 use super::{GraphSources, published};
 use crate::model::pin::reference;
@@ -162,30 +161,26 @@ fn allows(
     if crate::model::patch::hash_in_key(edge.parent).is_some() {
         return Ok(false);
     }
-    let Some((name, version)) = parent.rsplit_once('@') else {
+    let Some((_, version)) = parent.rsplit_once('@') else {
         return Ok(false);
     };
     if version.parse::<Version>().is_err() || !pkg["resolution"]["integrity"].is_string() {
         return Ok(false);
     }
-    let Some(range) = published::original(
+    let published::KnownDependencyRole::Present(published::ExposedDependency::Ordinary {
+        group,
+        specifier,
+        ..
+    }) = published::effective_role(
         sources,
         pkg,
-        parent,
-        edge.group,
+        edge.parent,
         edge.name,
         "autoDedupe needs the original range to reconcile versions from different branches",
     )?
     else {
         return Ok(false);
     };
-    let parent_manifest = json!({"name":name,"version":version});
-    let Some(range) =
-        sources
-            .final_rules
-            .apply(&parent_manifest, ".", edge.name, &range, Some(edge.group))?
-    else {
-        return Ok(false);
-    };
-    Ok(sources.accepts_pin_from(edge.name, &range, pin, output, output))
+    Ok(group == edge.group
+        && sources.snapshot_accepts_pin_from(edge.name, &specifier, pin, output, output))
 }

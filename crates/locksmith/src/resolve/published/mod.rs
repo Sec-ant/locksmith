@@ -34,9 +34,10 @@ struct PublishedDeclarations {
 struct OrdinaryDeclaration {
     group: &'static str,
     specifier: String,
-    /// The effective edge was synthesized from a non-range peer override,
-    /// not from an authored ordinary dependency.
-    promoted_peer: bool,
+    /// Authored selector provenance is independent of the recorded group.
+    /// A native duplicate prod/optional edge uses the prod selector and
+    /// optional storage; promoted peers retain peer provenance.
+    authored_group: &'static str,
     overridden: bool,
 }
 
@@ -65,6 +66,7 @@ fn published_declarations(
     let exclude_self = config.runner_semantics().excludes_self_peer();
     // pnpm 12 before 12.17 used the promoted selector for an existing optional edge.
     let promotes_over_optional = manifest::promotes_over_optional(config);
+    let native_duplicate = config.runner_semantics().native_resolver();
     let own_name = raw["name"].as_str();
     let ignores_optional = rules.optional_exclusion()?;
     let mut declarations = PublishedDeclarations::default();
@@ -85,8 +87,14 @@ fn published_declarations(
             if group == "peerDependencies" {
                 declarations.authored_peers.insert(name.clone());
             }
-            // Optional declarations shadow production before rule selection.
-            if group == "dependencies" && raw["optionalDependencies"].get(name).is_some() {
+            // Native transitive child extraction applies overrides to both
+            // fields first, then takes the production selector and optional
+            // flag when the name appears in both. Legacy/inferred policy
+            // retains its previous optional-shadow interpretation.
+            if !native_duplicate
+                && group == "dependencies"
+                && raw["optionalDependencies"].get(name).is_some()
+            {
                 removed_dependencies.insert(name.as_str());
                 continue;
             }
@@ -96,8 +104,12 @@ fn published_declarations(
                 None => Some(Cow::Borrowed(value)),
             };
             let Some(mut spec) = spec else {
-                if group == "dependencies" {
+                if group == "dependencies" || (native_duplicate && group == "optionalDependencies")
+                {
                     removed_dependencies.insert(name.as_str());
+                    if group == "optionalDependencies" {
+                        declarations.ordinary.shift_remove(name);
+                    }
                 }
                 continue;
             };
@@ -126,10 +138,21 @@ fn published_declarations(
             if group == "optionalDependencies" {
                 if ignores_optional(name) {
                     removed_optional.insert(name.as_str());
+                    if native_duplicate {
+                        declarations.ordinary.shift_remove(name);
+                    }
                     continue;
                 }
                 // Bundling removes the snapshot edge, but the declaration still applies.
                 effective_optional.insert(name.as_str());
+                if native_duplicate && let Some(ordinary) = declarations.ordinary.get_mut(name) {
+                    if super::unresolvable_optional_release(group, &ordinary.specifier, config) {
+                        declarations.ordinary.shift_remove(name);
+                    } else {
+                        ordinary.group = "optionalDependencies";
+                    }
+                    continue;
+                }
                 if super::unresolvable_optional_release(group, &spec, config) {
                     continue;
                 }
@@ -137,6 +160,7 @@ fn published_declarations(
             if bundles(raw, name) {
                 continue;
             }
+            let authored_group = group;
             let group = if promoted {
                 // Modern pnpm resolves optional declaration precedence
                 // before attempting the release. A bundled or unresolvable
@@ -178,7 +202,7 @@ fn published_declarations(
                 OrdinaryDeclaration {
                     group,
                     specifier: spec.into_owned(),
-                    promoted_peer: promoted,
+                    authored_group,
                     overridden: replacement.is_some(),
                 },
             );
@@ -327,6 +351,32 @@ pub(crate) fn need_publication(
     request(missing(path, reason), lookup)
 }
 
+/// Shared publication projection for ordinary edge selection. Its output
+/// already incorporates the runner's authored-group selector and stored group.
+pub(super) fn effective_role(
+    sources: &super::GraphSources<'_>,
+    package: &Value,
+    key: &str,
+    name: &str,
+    reason: &str,
+) -> Result<KnownDependencyRole, LockfileError> {
+    sources
+        .final_publications
+        .borrow_mut()
+        .dependency(
+            (
+                sources.registry,
+                sources.configuration,
+                &sources.final_rules,
+            ),
+            package,
+            key,
+            name,
+            reason,
+        )
+        .map(|value| value.role)
+}
+
 pub(super) fn original(
     sources: &super::GraphSources<'_>,
     package: &Value,
@@ -335,6 +385,10 @@ pub(super) fn original(
     name: &str,
     reason: &str,
 ) -> Result<Option<String>, LockfileError> {
+    let key = sources
+        .neutral_patches
+        .publication_key(key)
+        .ok_or_else(|| missing(&["snapshots", key, name], reason))?;
     declaration(
         sources.registry,
         sources.configuration,
@@ -364,6 +418,50 @@ pub(crate) fn declaration(
     };
     let raw = published_manifest(registry, config, package, instance, &path, reason)?;
     dependency_declaration(&raw, group, name, &path)
+}
+
+/// A checked native donor can witness retention of an omitted optional
+/// local-artifact edge without claiming to know the absent authored spec.
+/// This is a retention-only contract: both documents must contain the exact
+/// instance and artifact, with no ordinary/peer edge, and every relevant
+/// rule must be optional-only. It cannot justify adding or rewriting an edge.
+pub(crate) fn retains_local_optional_omission(
+    [base, donor]: [&Value; 2],
+    [before, after]: [&manifest::Overrides<'_>; 2],
+    [old, next]: [&str; 2],
+    name: &str,
+) -> bool {
+    let release = pin::package_key(old);
+    let Some((parent, locator)) = release.split_once("@file:") else {
+        return false;
+    };
+    if pin::package_key(next) != release
+        || patch::hash_in_key(old) != patch::hash_in_key(next)
+        || base["packages"][release]["resolution"] != donor["packages"][release]["resolution"]
+    {
+        return false;
+    }
+    if [(base, old), (donor, next)].into_iter().any(|(doc, key)| {
+        doc["snapshots"].get(key).is_none()
+            || graph::dependency(&doc["snapshots"][key], name).is_some()
+            || doc["packages"][release]["peerDependencies"]
+                .get(name)
+                .is_some()
+            || doc["packages"][release]["peerDependenciesMeta"]
+                .get(name)
+                .is_some()
+    }) {
+        return false;
+    }
+    let version = donor["packages"][release]["version"]
+        .as_str()
+        .unwrap_or(locator);
+    let previous = before.relevant(name, parent, version);
+    let current = after.relevant(name, parent, version);
+    (!previous.is_empty() || !current.is_empty())
+        && previous.iter().chain(&current).all(|rule| {
+            rule.requires_authored_group() && !rule.excludes_group("optionalDependencies")
+        })
 }
 
 /// Effective role of a declaration, as computed by the same publication
@@ -557,12 +655,67 @@ pub(crate) struct TagHistory<'a> {
     pub edges: [Option<(&'a str, &'a str)>; 2],
 }
 
+/// Previous instances of one release/patch identity. Exact instances take
+/// precedence; after a peer-context change, every possible source must agree.
+/// A different historical pin is never promoted into evidence by a lookup.
+pub(crate) struct PriorInstances<'a> {
+    document: &'a Value,
+    by_release: std::cell::OnceCell<HashMap<&'a str, Vec<(&'a str, &'a Value)>>>,
+}
+impl<'a> PriorInstances<'a> {
+    pub(crate) fn new(document: &'a Value) -> Self {
+        Self {
+            document,
+            by_release: Default::default(),
+        }
+    }
+
+    pub(crate) fn sources<'b>(
+        &'b self,
+        key: &'b str,
+    ) -> impl Iterator<Item = (&'a str, &'a Value)> + 'b {
+        let exact = graph::section(self.document, "snapshots")
+            .and_then(|m| m.get_key_value(key))
+            .map(|(name, body)| (name.as_str(), body));
+        let other = exact
+            .is_none()
+            .then(|| {
+                self.by_release
+                    .get_or_init(|| {
+                        let mut index = HashMap::<_, Vec<_>>::new();
+                        for (key, body) in graph::section(self.document, "snapshots")
+                            .into_iter()
+                            .flatten()
+                        {
+                            index
+                                .entry(pin::package_key(key))
+                                .or_default()
+                                .push((key.as_str(), body));
+                        }
+                        index
+                    })
+                    .get(pin::package_key(key))
+            })
+            .flatten();
+        exact.into_iter().chain(
+            other
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(move |(old, _)| patch::hash_in_key(old) == patch::hash_in_key(key)),
+        )
+    }
+}
+
 impl PublicationProjectionCache {
     pub(crate) fn with_patches(neutral_patches: patch::ManifestNeutralPatches) -> Self {
         Self {
             neutral_patches,
             ..Default::default()
         }
+    }
+    pub(crate) fn publication_key<'a>(&self, instance: &'a str) -> Option<&'a str> {
+        self.neutral_patches.publication_key(instance)
     }
     /// A historical tag selection remains authoritative only if the exact
     /// edge, artifact and projected ordinary declaration are unchanged.
@@ -602,6 +755,32 @@ impl PublicationProjectionCache {
             context, packages.0, instance, name,
             "original declaration is needed to verify a retained tag",
         ).is_ok_and(|declaration| matches!(declaration.role, KnownDependencyRole::Present(ExposedDependency::Ordinary { group: prior, specifier, peer_metadata }) if prior == group && specifier == spec && (peer_metadata.is_none() || verified_peer_binding(instance,name,Some(old.1),previous_bindings).is_ok_and(|bound| !bound))))
+    }
+
+    pub(crate) fn retains_tag_from_baseline(
+        &mut self,
+        context: PublicationContext<'_, '_>,
+        after: &WorkspaceConfig,
+        prior: &PriorInstances<'_>,
+        package: &Value,
+        (path, edge): ([&str; 4], Option<(&str, &str)>),
+        mut previous_bindings: impl FnMut(&str) -> Option<BTreeMap<String, String>>,
+    ) -> bool {
+        let [key, name, group, spec] = path;
+        let mut sources = prior.sources(key).peekable();
+        sources.peek().is_some()
+            && sources.all(|(old, record)| {
+                self.retains_tag(
+                    context,
+                    after,
+                    (&prior.document["packages"][pin::package_key(key)], package),
+                    TagHistory {
+                        path: [old, name, group, spec],
+                        edges: [graph::dependency(record, name), edge],
+                    },
+                    || previous_bindings(old),
+                )
+            })
     }
 
     pub(crate) fn dependency(
@@ -673,11 +852,12 @@ pub(super) fn exposed_peer(
 ) -> Result<KnownDependencyRole, LockfileError> {
     let instance = key;
     let key = pin::package_key(instance);
+    let verified = sources.neutral_patches.publication_key(instance).ok_or_else(|| missing(&["packages",key,"peerDependencies",name],"original peer declaration is required after removing an ordinary optional dependency"))?;
     let raw = published_manifest(
         sources.registry,
         sources.configuration,
         package,
-        instance,
+        verified,
         &["packages", key, "peerDependencies", name],
         "original peer declaration is required after removing an ordinary optional dependency",
     )?;
@@ -709,11 +889,12 @@ impl PublishedRoleTransitions {
         let instance = key;
         let key = pin::package_key(instance);
         let path = ["snapshots", instance, name];
+        let verified = sources.neutral_patches.publication_key(instance).ok_or_else(|| missing(&path,"original dependency declaration is required after changing the override runner policy"))?;
         let raw_after = published_manifest(
             sources.registry,
             sources.configuration,
             package,
-            instance,
+            verified,
             &path,
             "original dependency declaration is required after changing the override runner policy",
         )?;
@@ -727,7 +908,7 @@ impl PublishedRoleTransitions {
             sources.registry,
             source.configuration(),
             package,
-            instance,
+            verified,
             &path,
             "original dependency declaration is required to project the source policy",
         )?;
@@ -780,7 +961,8 @@ impl PublishedRoleTransitions {
         // declaration. An authored ordinary optional must retain its locked
         // compatible pin, even when the manifest also declared a peer.
         let ordinary_peer_role = self.after.ordinary.get(name).is_some_and(|declaration| {
-            declaration.promoted_peer && recorded_group == Some(declaration.group)
+            declaration.authored_group == "peerDependencies"
+                && recorded_group == Some(declaration.group)
         });
         let external_peer_role = matches!(after, Some(ExposedDependency::Peer(..)));
         (before != after || ordinary_peer_role || external_peer_role).then(|| after.into())
@@ -835,8 +1017,8 @@ impl PublishedRoleTransitions {
             .get(name)
             .zip(self.after.ordinary.get(name))
             .is_some_and(|(before, after)| {
-                before.promoted_peer
-                    && after.promoted_peer
+                before.authored_group == "peerDependencies"
+                    && after.authored_group == "peerDependencies"
                     && before.group == after.group
                     && before.specifier == after.specifier
                     && recorded_group == Some(after.group)
@@ -1737,20 +1919,93 @@ mod declaration_contracts {
     }
 
     #[test]
-    fn publication_skips_shadowed_production_overrides_before_resolution() {
-        let raw = json!({"name":"consumer","version":"1.0.0",
-            "dependencies":{"leaf":"1.0.0"},
-            "optionalDependencies":{"leaf":"2.0.0"},
-            "peerDependenciesMeta":{"leaf":{"optional":true}}});
-        let document = json!({"overrides":{"consumer>leaf:prod":"catalog:missing"}});
-        let config =
-            WorkspaceConfig::from_pnpm_version(&document, &"12.25.1".parse().unwrap()).unwrap();
-        let rules = manifest::Overrides::new(&document, &config);
-        let declarations = published_declarations(&raw, "consumer@1.0.0", &rules, &config).unwrap();
-        assert!(
-            matches!(declarations.role("leaf"), Some(ExposedDependency::Ordinary{group:"optionalDependencies",specifier,..}) if specifier=="2.0.0")
-        );
-        assert!(declarations.peers.is_empty());
+    fn native_publication_uses_production_selector_with_optional_storage() {
+        let raw = json!({"name":"consumer","version":"1.0.0","dependencies":{"leaf":"1.0.0"},"optionalDependencies":{"leaf":"2.0.0"}});
+        let runner = "12.29.0".parse().unwrap();
+        for (role, replacement, selector, authored) in [
+            ("prod", "3.0.0", Some("3.0.0"), Some("dependencies")),
+            ("optional", "3.0.0", Some("1.0.0"), Some("dependencies")),
+            ("prod", "-", Some("2.0.0"), Some("optionalDependencies")),
+            ("optional", "-", None, None),
+            ("prod", "1.0.900719925474100", None, None),
+        ] {
+            let doc = json!({"overrides":{format!("consumer>leaf:{role}"):replacement}});
+            let config = WorkspaceConfig::from_pnpm_version(&doc, &runner).unwrap();
+            let declarations = published_declarations(
+                &raw,
+                "consumer@1.0.0",
+                &manifest::Overrides::new(&doc, &config),
+                &config,
+            )
+            .unwrap();
+            let ordinary = declarations.ordinary.get("leaf");
+            assert_eq!(ordinary.map(|r| r.specifier.as_str()), selector);
+            assert_eq!(ordinary.map(|r| r.authored_group), authored);
+            assert_eq!(
+                ordinary.map(|r| r.group),
+                selector.map(|_| "optionalDependencies")
+            );
+        }
+    }
+
+    #[test]
+    fn local_optional_omission_only_witnesses_unchanged_artifacts() {
+        let runner = "12.29.0".parse().unwrap();
+        let key = "local@file:vendor/local";
+        let base = json!({"snapshots":{(key):{}},
+            "packages":{(key):{"version":"1.0.0","resolution":{"type":"directory","directory":"vendor/local"}}}});
+        let before = json!({});
+        let after = json!({"overrides":{"leaf:optional":"2.0.0"}});
+        let before_cfg = WorkspaceConfig::from_pnpm_version(&before, &runner).unwrap();
+        let check = |donor: &Value, after: &Value, instance: &str| {
+            let cfg = WorkspaceConfig::from_pnpm_version(after, &runner).unwrap();
+            retains_local_optional_omission(
+                [&base, donor],
+                [
+                    &manifest::Overrides::new(&before, &before_cfg),
+                    &manifest::Overrides::new(after, &cfg),
+                ],
+                [key, instance],
+                "leaf",
+            )
+        };
+        assert!(check(&base, &after, key));
+        let after_cfg = WorkspaceConfig::from_pnpm_version(&after, &runner).unwrap();
+        assert!(!retains_local_optional_omission(
+            [&base, &base],
+            [
+                &manifest::Overrides::new(&before, &before_cfg),
+                &manifest::Overrides::new(&after, &after_cfg)
+            ],
+            ["local@1.0.0", "local@1.0.0"],
+            "leaf",
+        ));
+        assert!(!check(
+            &base,
+            &json!({"overrides":{"leaf:prod":"2.0.0"}}),
+            key
+        ));
+        assert!(!check(&base, &before, key));
+        assert!(!check(&base, &after, "local@file:vendor/other"));
+        let mut different = base.clone();
+        different["packages"][key]["resolution"]["directory"] = "vendor/other".into();
+        assert!(!check(&different, &after, key));
+        for field in ["dependencies", "optionalDependencies"] {
+            let mut donor = base.clone();
+            donor["snapshots"][key][field]["leaf"] = "1.0.0".into();
+            assert!(!check(&donor, &after, key));
+        }
+        let mut donor = base.clone();
+        donor["packages"][key]["peerDependencies"]["leaf"] = "^1".into();
+        assert!(!check(&donor, &after, key));
+        donor["packages"][key]
+            .as_object_mut()
+            .unwrap()
+            .remove("peerDependencies");
+        donor["packages"][key]["peerDependenciesMeta"]["leaf"] = json!({"optional":true});
+        assert!(!check(&donor, &after, key));
+        donor["snapshots"].as_object_mut().unwrap().remove(key);
+        assert!(!check(&donor, &after, key));
     }
 
     #[test]

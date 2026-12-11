@@ -221,6 +221,7 @@ fn retain_children(
     let config = options.configuration.unwrap_or(&default_config);
     let overrides = crate::model::manifest::Overrides::new(base, config);
     let mut versions = None;
+    let mut publications = crate::resolve::published::PublicationProjectionCache::default();
     let lookup = options.registry.is_some()
         && ((!config.resolution.has_pnpmfile() && base.get("pnpmfileChecksum").is_none())
             || options.registry.is_some_and(|data| data.hook_processed))
@@ -233,7 +234,7 @@ fn retain_children(
         if old == current || (!old.is_object() && !lookup) || affected[1].contains(key) {
             continue;
         }
-        let Some((parent_name, version)) = parent.rsplit_once('@') else {
+        let Some((_, _)) = parent.rsplit_once('@') else {
             continue;
         };
         let pkg = &candidate["packages"][parent];
@@ -243,7 +244,6 @@ fn retain_children(
         {
             continue;
         }
-        let parent_manifest = json!({"name":parent_name,"version":version});
         for group in ["dependencies", "optionalDependencies"] {
             for (name, value) in graph::section(current, group).into_iter().flatten() {
                 let Some(pin) = value.as_str() else { continue };
@@ -303,23 +303,26 @@ fn retain_children(
                     let Some(choices) = index.get(actual) else {
                         continue;
                     };
-                    let Some(decl) = crate::resolve::published::declaration(
-                        options.registry,
-                        config,
-                        pkg,
-                        parent,
-                        group,
-                        name,
-                        "original declaration is needed to retain an existing transitive pin",
-                    )?
+                    use crate::resolve::published::{ExposedDependency, KnownDependencyRole};
+                    let KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                        group: recorded,
+                        specifier: range,
+                        ..
+                    }) = publications
+                        .dependency(
+                            (options.registry, config, &overrides),
+                            pkg,
+                            key,
+                            name,
+                            "original declaration is needed to retain an existing transitive pin",
+                        )?
+                        .role
                     else {
                         continue;
                     };
-                    let Some(range) =
-                        overrides.apply(&parent_manifest, ".", name, &decl, Some(group))?
-                    else {
+                    if recorded != group {
                         continue;
-                    };
+                    }
                     let valid = |k: &str| {
                         reusable(k)
                             && catalog::accepts_pin(

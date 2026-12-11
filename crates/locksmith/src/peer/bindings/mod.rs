@@ -619,7 +619,7 @@ pub(super) fn analyze_bindings<'a>(
     if fixed.len() == direct.len() {
         return None;
     }
-    search::recover(
+    let recovered = search::recover(
         doc,
         key,
         &fixed,
@@ -627,7 +627,28 @@ pub(super) fn analyze_bindings<'a>(
         &hash,
         style,
         &graph.parallelism,
-    )
+    )?;
+    // A suffix attests canonical provider identities, not alias declaration
+    // names. If an omitted name could supply the same selected identity,
+    // the recorded digest alone cannot decide the declaration role.
+    let identity = |name: &str, value: &str| {
+        super::identity::peer_id(name, value, recovered.flat, recovered.linked_peer_encoding)
+    };
+    let selected: HashSet<_> = recovered
+        .peers
+        .iter()
+        .filter(|(name, _)| name.as_str() != "patch_hash")
+        .map(|(name, value)| identity(name, value))
+        .collect();
+    if candidates.iter().any(|(name, values)| {
+        !recovered.peers.contains_key(*name)
+            && values
+                .iter()
+                .any(|value| selected.contains(&identity(name, value)))
+    }) {
+        return None;
+    }
+    Some(recovered)
 }
 
 fn transitive_aliases(
@@ -687,6 +708,16 @@ fn transitive_aliases(
 mod opaque_binding_contracts {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn opaque_identity_cannot_choose_between_two_alias_declarations() {
+        let hash = digest("real@1.0.0", HashStyle::Sha256);
+        let key = format!("host@1.0.0({hash})");
+        let doc = json!({"packages":{"host@1.0.0":{"peerDependencies":{"alias-a":"*","alias-b":"*"}},"real@1.0.0":{}},
+            "snapshots":{(&key):{"dependencies":{"alias-a":"real@1.0.0","alias-b":"real@1.0.0"}},"real@1.0.0":{}}});
+        let mut peers = crate::peer::Merger::new([Some(&doc), None, None]);
+        assert!(peers.binding_context(0, &key, &BTreeMap::new()).is_none());
+    }
 
     #[test]
     fn ordinary_fallback_does_not_change_a_patched_peer_identity() {

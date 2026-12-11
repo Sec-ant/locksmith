@@ -33,7 +33,7 @@ pub(crate) fn for_each_snapshot_owner<'doc, 'target>(
         }
         return;
     }
-    SourceIndex::indexed(document, targets).visit(targets, visit);
+    SourceIndex::indexed(document).visit(targets, visit);
 }
 
 /// In addition to query cardinality, probe a few evenly spaced roots. A
@@ -349,17 +349,17 @@ pub(crate) struct SourceOwnership<'doc> {
 
 enum SourceIndex<'doc> {
     Forward(ForwardOwners<'doc>),
-    Reverse(ReverseOwners<'doc>),
-    Batched(BatchedOwners<'doc>),
+    Indexed {
+        reverse: Box<ReverseOwners<'doc>>,
+        batched: std::cell::OnceCell<BatchedOwners<'doc>>,
+    },
 }
 
 impl<'doc> SourceIndex<'doc> {
-    fn indexed(document: &'doc Value, targets: &BTreeSet<&str>) -> Self {
-        let reverse = ReverseOwners::new(document);
-        if reverse.prefers_batch(document, targets) {
-            Self::Batched(BatchedOwners::from_reverse(document, &reverse))
-        } else {
-            Self::Reverse(reverse)
+    fn indexed(document: &'doc Value) -> Self {
+        Self::Indexed {
+            reverse: Box::new(ReverseOwners::new(document)),
+            batched: Default::default(),
         }
     }
 
@@ -370,8 +370,15 @@ impl<'doc> SourceIndex<'doc> {
     ) {
         match self {
             Self::Forward(index) => index.visit(targets, visit),
-            Self::Reverse(index) => index.visit(targets, visit),
-            Self::Batched(index) => index.visit(targets, visit),
+            Self::Indexed { reverse, batched } => {
+                if reverse.prefers_batch(reverse.document, targets) {
+                    batched
+                        .get_or_init(|| BatchedOwners::from_reverse(reverse.document, reverse))
+                        .visit(targets, visit);
+                } else {
+                    reverse.visit(targets, visit);
+                }
+            }
         }
     }
 }
@@ -464,11 +471,11 @@ impl<'doc> SourceOwnership<'doc> {
         if self.dense.is_none() {
             self.dense = Self::dense_query(self.document, targets.len());
             if self.dense == Some(true) {
-                self.index = Some(SourceIndex::indexed(self.document, targets));
+                self.index = Some(SourceIndex::indexed(self.document));
             }
         }
         self.index
-            .get_or_insert_with(|| SourceIndex::Reverse(ReverseOwners::new(self.document)))
+            .get_or_insert_with(|| SourceIndex::indexed(self.document))
             .visit(targets, visit);
     }
 }
@@ -508,7 +515,7 @@ mod tests {
             assert_eq!(key, "a@1.0.0");
         });
         assert_eq!(actual.len(), 11);
-        assert!(matches!(index.index, Some(SourceIndex::Reverse(_))));
+        assert!(matches!(index.index, Some(SourceIndex::Indexed { .. })));
     }
 
     #[test]
@@ -737,21 +744,19 @@ mod generated {
         }
         assert!(prefer_index(&doc, section(&doc, "importers").unwrap()));
         let sparse: BTreeSet<_> = sparse.iter().map(String::as_str).collect();
-        assert!(matches!(
-            SourceIndex::indexed(&doc, &sparse),
-            SourceIndex::Reverse(_)
-        ));
+        let index = SourceIndex::indexed(&doc);
         let dense: Vec<_> = (450..500).map(|i| format!("p{i}@1.0.0")).collect();
         let dense: BTreeSet<_> = dense.iter().map(String::as_str).collect();
-        assert!(matches!(
-            SourceIndex::indexed(&doc, &dense),
-            SourceIndex::Batched(_)
-        ));
-        for (targets, expected_count) in [(&sparse, 20), (&dense, 50 * 640)] {
+        let reverse = ReverseOwners::new(&doc);
+        assert!(!reverse.prefers_batch(&doc, &sparse));
+        assert!(reverse.prefers_batch(&doc, &dense));
+        assert!(matches!(&index, SourceIndex::Indexed { batched, .. } if batched.get().is_none()));
+        for (targets, expected_count) in [(&dense, 50 * 640), (&sparse, 20)] {
             let mut count = 0;
-            SourceIndex::indexed(&doc, targets).visit(targets, |_, _| count += 1);
+            index.visit(targets, |_, _| count += 1);
             assert_eq!(count, expected_count);
         }
+        assert!(matches!(&index, SourceIndex::Indexed { batched, .. } if batched.get().is_some()));
     }
 
     #[test]
