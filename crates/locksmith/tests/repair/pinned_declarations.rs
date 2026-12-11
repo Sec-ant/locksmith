@@ -1186,3 +1186,59 @@ fn fixed_link_repair_verifies_instance_keys_and_children_of_a_peer_consumer() {
         }
     }
 }
+
+#[test]
+fn fixed_link_repair_selects_the_highest_local_registry_alias() {
+    let target = "link:vendor/leaf";
+    let rules = json!({"host>leaf":target, "shared>leaf:peer":target});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules,"autoInstallPeers":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    // pnpm 12 selects the higher published version under either alias spelling.
+    // The bridge and its consumer both retain that instance in the native lock.
+    let selected = "1.0.0(leaf@5.0.0)";
+    let bridge = format!("bridge@{selected}");
+    let shared = format!("shared@{selected}");
+    let mut doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"host@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},
+            "shared@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},
+            "leaf@4.0.0":{"resolution":{}},"leaf@5.0.0":{"resolution":{}}},
+        "snapshots":{"host@1.0.0":{"dependencies":{"bridge":selected,"leaf":target}},
+            (&bridge):{"dependencies":{"left":"leaf@4.0.0","right":"leaf@5.0.0","shared":selected},"transitivePeerDependencies":["leaf"]},
+            (&shared):{"dependencies":{"leaf":"5.0.0"}},"leaf@4.0.0":{},"leaf@5.0.0":{}}});
+    let repair_stale = |mut lock: serde_json::Value| {
+        lock["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!("3.0.0");
+        repair(&lock.to_string(), &context)
+    };
+    for (left, right) in [("leaf@4.0.0", "leaf@5.0.0"), ("leaf@5.0.0", "leaf@4.0.0")] {
+        doc["snapshots"][&bridge]["dependencies"]["left"] = json!(left);
+        doc["snapshots"][&bridge]["dependencies"]["right"] = json!(right);
+        assert_eq!(repair_stale(doc.clone()).unwrap().project(), Some(&doc));
+    }
+    // Equal release versions in distinct physical instances and a file source
+    // have no unique registry winner.
+    for (other, release) in [
+        ("leaf@5.0.0(extra@1.0.0)", "leaf@5.0.0"),
+        ("leaf@file:vendor/leaf.tgz", "leaf@file:vendor/leaf.tgz"),
+    ] {
+        let mut ambiguous = doc.clone();
+        ambiguous["packages"][release]["resolution"] = json!({});
+        ambiguous["snapshots"][other] = json!({});
+        ambiguous["snapshots"][&bridge]["dependencies"]["right"] = json!(other);
+        assert!(matches!(repair_stale(ambiguous),
+            Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+                if path == ["snapshots", "host@1.0.0", "leaf"]
+        ));
+    }
+}

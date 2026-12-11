@@ -1,6 +1,7 @@
 //! Build provider scopes and interpret aliased dependency references.
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -89,15 +90,19 @@ pub(crate) fn canonical_providers(
         if providers.contains_key(name) {
             continue;
         }
-        let replace = result.get(name).is_none_or(|old| {
-            matches!((pin::package_key(old).parse::<node_semver::Version>(), pin::package_key(version).parse::<node_semver::Version>()),
-                (Ok(old), Ok(new)) if new > old)
-        });
+        let replace = result
+            .get(name)
+            .is_none_or(|old| alias_version_order(version, old) == Some(Ordering::Greater));
         if replace {
             result.to_mut().insert(name.into(), version.into());
         }
     }
     result
+}
+
+pub(crate) fn alias_version_order(left: &str, right: &str) -> Option<Ordering> {
+    let release = |pin: &str| pin::package_key(pin).parse::<node_semver::Version>().ok();
+    Some(release(left)?.cmp(&release(right)?))
 }
 
 /// A file alias can coexist with a registry peer under its real name. Switching

@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashSet},
 };
 
@@ -192,9 +193,11 @@ fn sibling_binding_matches(
         }
         required.insert(state);
         let mut local_alias = None;
+        let mut tied = false;
         for (_, alias, reference) in graph::dep_edges(body) {
             let raw = reference.as_str()?;
-            if own.get(alias).is_some() || peer::canonical_binding(alias, raw).0 != name {
+            let (release, version) = peer::canonical_binding(alias, raw);
+            if own.get(alias).is_some() || release != name {
                 continue;
             }
             if !schema::resolve_snapshot_record(
@@ -207,10 +210,23 @@ fn sibling_binding_matches(
             {
                 continue;
             }
-            if local_alias.is_some_and(|other| other != raw) {
-                return Some(false);
+            if let Some(other) = local_alias
+                && other != raw
+            {
+                match peer::alias_version_order(version, peer::canonical_binding(name, other).1)? {
+                    Ordering::Greater => tied = false,
+                    Ordering::Less => continue,
+                    Ordering::Equal => {
+                        tied = true;
+                        continue;
+                    }
+                }
             }
             local_alias = Some(raw);
+        }
+        // A release tie cannot establish which physical instance pnpm installed.
+        if tied {
+            return Some(false);
         }
         let scope = local_alias.or(inherited_alias);
         for (_, dependency, reference) in graph::dep_edges(body) {
