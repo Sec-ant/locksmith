@@ -70,14 +70,19 @@ fn manifest_neutral_diff(text: &str) -> bool {
     let mut edited = false;
     let mut headers = [false; 2];
     let mut current = [None; 2];
+    let mut previous_end: Option<[usize; 2]> = None;
+    let mut adds_or_removes_file = false;
     let mut hunk = [0usize; 2];
     let mut hunk_edited = false;
     let mut marker_allowed = false;
-    let count = |range: &str, sign: char| {
+    let parse_range = |range: &str, sign: char| {
         let range = range.strip_prefix(sign)?;
         let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-        start.parse::<usize>().ok()?;
-        count.parse::<usize>().ok()
+        let start: usize = start.parse().ok()?;
+        let count: usize = count.parse().ok()?;
+        // Empty ranges start between lines. The remaining ranges are one-based.
+        let start = start.checked_sub(usize::from(count != 0))?;
+        Some((start, count, start.checked_add(count)?))
     };
     for line in text.lines() {
         if line == "\\ No newline at end of file" {
@@ -122,30 +127,45 @@ fn manifest_neutral_diff(text: &str) -> bool {
             files += 1;
             edited = false;
             headers = [false; 2];
+            previous_end = None;
+            adds_or_removes_file = false;
             current = [Some(paths[0]), Some(paths[1])];
         } else if let Some(path) = line.strip_prefix("--- ") {
             if files == 0 || headers[0] || (path != "/dev/null" && Some(path) != current[0]) {
                 return false;
             }
             headers[0] = true;
+            adds_or_removes_file |= path == "/dev/null";
         } else if let Some(path) = line.strip_prefix("+++ ") {
             if files == 0 || headers[1] || (path != "/dev/null" && Some(path) != current[1]) {
                 return false;
             }
             headers[1] = true;
+            adds_or_removes_file |= path == "/dev/null";
         } else if let Some(header) = line.strip_prefix("@@ ") {
             if headers != [true; 2] {
                 return false;
             }
             let mut words = header.split_ascii_whitespace();
-            let (Some(left), Some(right), Some("@@")) = (
-                words.next().and_then(|range| count(range, '-')),
-                words.next().and_then(|range| count(range, '+')),
+            let (
+                Some((left_start, left_count, left_end)),
+                Some((right_start, right_count, right_end)),
+                Some("@@"),
+            ) = (
+                words.next().and_then(|range| parse_range(range, '-')),
+                words.next().and_then(|range| parse_range(range, '+')),
                 words.next(),
-            ) else {
+            )
+            else {
                 return false;
             };
-            hunk = [left, right];
+            if previous_end.is_some_and(|[left, right]| {
+                adds_or_removes_file || left_start < left || right_start < right
+            }) {
+                return false;
+            }
+            previous_end = Some([left_end, right_end]);
+            hunk = [left_count, right_count];
             if hunk == [0; 2] {
                 return false;
             }
@@ -173,6 +193,11 @@ mod manifest_evidence_tests {
     fn neutral_diff_distinguishes_headers_and_document_content() {
         let patch = "diff --git a/docs.txt b/docs.txt\n--- a/docs.txt\n+++ b/docs.txt\n@@ -1 +1 @@\n-old heading\n+++ new heading\n@@ -5,2 +5,2 @@\n unchanged\n-old end\n+new end\n";
         assert!(manifest_neutral_diff(patch));
+        for ranges in ["@@ -1,2 +5,2 @@", "@@ -5,2 +1,2 @@"] {
+            assert!(!manifest_neutral_diff(
+                &patch.replace("@@ -5,2 +5,2 @@", ranges)
+            ));
+        }
         let single = "diff --git a/docs.txt b/docs.txt\n--- a/docs.txt\n+++ b/docs.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n";
         assert!(manifest_neutral_diff(single));
         // Truncated or damaged ordinary patch text cannot prove a complete edit.
@@ -196,7 +221,7 @@ mod manifest_evidence_tests {
         .unwrap();
         for (tail, neutral) in [
             ("\\ No newline at end of file\n", true),
-            ("@@ -0,0 +2 @@\n+more\n", true),
+            ("@@ -0,0 +2 @@\n+more\n", false),
             ("@@ -4 +4 @@\n context\n", false),
             ("@@ -0,0 +0,0 @@\n", false),
             (

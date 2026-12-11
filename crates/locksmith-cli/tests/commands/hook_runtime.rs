@@ -784,6 +784,34 @@ fn caught_environment_access_cannot_supply_hook_configuration() {
 }
 
 #[test]
+fn a_thrown_proxy_keeps_its_hook_diagnostic() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let repo = Repo::new();
+    let source = "exports.hooks = {afterAllResolved() { throw new Proxy(new Error('policy rejection'), {getPrototypeOf() {throw Error('secondary')}}) }}";
+    repo.write(".pnpmfile.cjs", source);
+    record_hook_checksum(
+        &repo,
+        &format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source))
+        ),
+    );
+    repo.commit("record the hook");
+    let result = repo.cmd(CLI, &["repair", "HEAD"]);
+    let diagnostic = report(&result);
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("afterAllResolved: policy rejection"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
 fn unavailable_fs_calls_identify_the_read_only_hook_boundary() {
     use base64::Engine;
     use sha2::{Digest, Sha256};

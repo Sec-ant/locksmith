@@ -1117,7 +1117,8 @@ pub(crate) fn effective_overrides(
         // Fail explicitly on newer selector families whose graph-wide
         // applicability/reconstruction is not represented by this model.
         // A wildcard version range is not a wildcard package name.
-        if (group_selector.is_some() && !semantics.extended_override_selectors())
+        if (group_selector.is_some()
+            && (!semantics.extended_override_selectors() || target.trim().is_empty()))
             || (wildcard && semantics.extended_override_selectors())
             || (range == Some("") && semantics.convergence_overrides())
         {
@@ -1145,7 +1146,7 @@ pub(crate) fn effective_overrides(
         };
         if rules
             .insert(recorded_selector, Value::from(value))
-            .is_some()
+            .is_some_and(|previous| previous.as_str() != Some(value))
         {
             return Err(LockfileError::InvalidDocument(format!(
                 "multiple authored override selectors normalize to {rule:?}"
@@ -1335,7 +1336,7 @@ mod override_contracts {
     }
 
     #[test]
-    fn normalized_override_headers_require_unique_selectors() {
+    fn normalized_override_headers_require_agreeing_replacements() {
         let settings = json!({"overrides":{"leaf":"2.0.0"," leaf ":"3.0.0"}});
         let config =
             WorkspaceConfig::from_pnpm_version(&settings, &"12.21.0".parse().unwrap()).unwrap();
@@ -1343,6 +1344,27 @@ mod override_contracts {
             effective_overrides(&config, None),
             Err(LockfileError::InvalidDocument(_))
         ));
+
+        let settings = json!({"overrides":{"leaf":"2.0.0"," leaf ":"2.0.0"}});
+        let config =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.21.0".parse().unwrap()).unwrap();
+        assert_eq!(
+            effective_overrides(&config, None).unwrap(),
+            Some(json!({"leaf":"2.0.0"}))
+        );
+    }
+
+    #[test]
+    fn extended_override_headers_reject_a_group_without_a_package() {
+        for selector in [":optional", "host>:prod"] {
+            let settings = json!({"overrides":{(selector):"2.0.0"}});
+            let config =
+                WorkspaceConfig::from_pnpm_version(&settings, &"12.21.0".parse().unwrap()).unwrap();
+            assert!(matches!(
+                effective_overrides(&config, None),
+                Err(LockfileError::InvalidDocument(_))
+            ));
+        }
     }
 
     #[test]

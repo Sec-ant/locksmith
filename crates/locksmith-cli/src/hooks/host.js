@@ -192,8 +192,8 @@
     try { return await fn(...args) }
     catch (error) {
       let message = error?.message ?? error
-      if (error instanceof TypeError && message === 'not a function' &&
-          missingFs?.key && missingFs.line && sourceLine(error.stack?.split('\n')[0]) === missingFs.line) {
+      if (message === 'not a function' && missingFs?.key && missingFs.line &&
+          error instanceof TypeError && sourceLine(error.stack?.split('\n')[0]) === missingFs.line) {
         message += '; the hook accessed unavailable fs.' + missingFs.key + ' on this line (workspace filesystem is read-only)'
       }
       throw Error(h.file + ' ' + phase + ': ' + message)
