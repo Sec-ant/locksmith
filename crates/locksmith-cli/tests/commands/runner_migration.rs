@@ -256,3 +256,51 @@ fn converge_replaces_an_invalid_baseline_manager_pin_even_when_the_version_is_un
         Lockfile::parse(&candidate).unwrap().environment()
     );
 }
+
+#[test]
+fn a_runner_registry_source_change_requires_the_same_effective_endpoint() {
+    for (project, workspace, expected_error) in [
+        (
+            "https://registry.example.test:443/a/",
+            "https://REGISTRY.example.test/a",
+            None,
+        ),
+        (
+            "https://registry.example.test/a",
+            "https://registry.example.test/b",
+            Some("changed workspace setting registry"),
+        ),
+        (
+            "https://registry.example.test/?query=1",
+            "https://registry.example.test/",
+            Some("expected an HTTP(S) registry URL"),
+        ),
+    ] {
+        let repo = Repo::new();
+        repo.write(
+            "pnpm-workspace.yaml",
+            &format!("packages: []\npmOnFail: ignore\nregistry: {workspace}\n"),
+        );
+        repo.write(".npmrc", &format!("registry={project}\n"));
+        repo.write(
+            "pnpm-lock.yaml",
+            r#"{"lockfileVersion":"9.0","importers":{".":{}}}"#,
+        );
+        repo.write("package.json", r#"{"packageManager":"pnpm@11.9.0"}"#);
+        repo.commit("track the legacy effective registry");
+        repo.write("package.json", r#"{"packageManager":"pnpm@11.10.0"}"#);
+        let out = registry_command(repo.0.path())
+            .args(["converge", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            expected_error.is_none(),
+            "{}",
+            report(&out)
+        );
+        if let Some(error) = expected_error {
+            assert!(report(&out).contains(error), "{}", report(&out));
+        }
+    }
+}

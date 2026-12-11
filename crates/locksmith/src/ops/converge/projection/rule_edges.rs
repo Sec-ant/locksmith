@@ -178,7 +178,6 @@ impl Projector<'_> {
                 .transpose()?;
             let old_edge = dependency(previous, name);
             let installed_edge = dependency(installed, name);
-            let coverage = override_coverage(self.overrides.relevant(name, parent_name, version));
             // A pin records the selected release, not the authored selector.
             // Equal installed edges witness no change for noncompeting rules
             // if that parent has no publication; unrelated cached manifests
@@ -190,6 +189,14 @@ impl Projector<'_> {
                 parent_name,
                 version,
             );
+            let relevant = self.overrides.relevant(name, parent_name, version);
+            let may_retain_link = group_changed
+                && has_publication
+                && old == next
+                && relevant
+                    .iter()
+                    .any(|rule| rule.value.as_str().is_some_and(|v| v.starts_with("link:")));
+            let coverage = override_coverage(relevant);
             if group_changed
                 && declaration.is_none()
                 && resolve::published::retains_local_optional_omission(
@@ -198,6 +205,12 @@ impl Projector<'_> {
                     [old, next],
                     name,
                 )
+            {
+                continue;
+            }
+            if may_retain_link
+                && let Some(("dependencies", reference)) = old_edge
+                && self.retains_registry_peer_over_link(next, name, reference)
             {
                 continue;
             }
@@ -532,6 +545,83 @@ impl Projector<'_> {
             }
         }
         Ok(())
+    }
+
+    // A registry peer can replace its ordinary local fallback. Retain it when
+    // both sources verify the same link and peer. Each direct importer must
+    // supply that release or leave the peer available for automatic installation.
+    fn retains_registry_peer_over_link(&mut self, key: &str, name: &str, reference: &str) -> bool {
+        use resolve::published::{ExposedDependency, KnownDependencyRole};
+        let [base, donor] = self.docs;
+        let rules = [&self.baseline_overrides, &self.overrides];
+        let parent = pin::package_key(key);
+        if !self.config.valid_version(reference)
+            || self.registry.is_none_or(|registry| registry.hook_processed)
+            || base["settings"]["autoInstallPeers"] != donor["settings"]["autoInstallPeers"]
+            || base["packages"][parent] != donor["packages"][parent]
+            || base["snapshots"][key] != donor["snapshots"][key]
+            || self.docs.into_iter().zip(rules).any(|(doc, rules)| {
+                let config = rules.configuration();
+                doc["settings"]["autoInstallPeers"] != config.resolution.lock.auto_install_peers
+                    || config.resolution.has_pnpmfile()
+                    || doc.get("pnpmfileChecksum").is_some()
+            })
+        {
+            return false;
+        }
+        // A plain registry release has its own snapshot and distribution
+        // integrity. A similarly named file or tarball cannot witness it.
+        let child = format!("{name}@{reference}");
+        let resolution = &donor["packages"][&child]["resolution"];
+        if base["snapshots"].get(&child).is_none()
+            || base["snapshots"][&child] != donor["snapshots"][&child]
+            || base["packages"][&child] != donor["packages"][&child]
+            || !resolution
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1)
+            || !catalog::content_digest(resolution)
+        {
+            return false;
+        }
+        let [old, next] = [0, 1].map(|side| {
+            let rules = rules[side];
+            let doc = self.docs[side];
+            let config = rules.configuration();
+            let automatic = config.resolution.lock.auto_install_peers;
+            let declaration = self.publications[side]
+                .dependency(
+                    (self.registry, config, rules),
+                    &doc["packages"][parent],
+                    key,
+                    name,
+                    "publication is needed to retain the installed peer over its local fallback",
+                )
+                .ok()?;
+            declaration
+                .check_peer_metadata(None, &doc["packages"][parent], key, name)
+                .ok()?;
+            let KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: "dependencies",
+                specifier,
+                peer_metadata: Some((range, false)),
+            }) = declaration.role
+            else {
+                return None;
+            };
+            (declaration.peer_metadata_authoritative
+                && specifier.starts_with("link:")
+                && config.version_matches(&range, Some(reference))
+                && resolve::published::verified_peer_binding(key, name, Some(reference), || {
+                    self.peers.publication_bindings(side, key, name)
+                })
+                .is_ok_and(|bound| bound)
+                && self
+                    .peers
+                    .importers_admit_registry_peer(side, key, name, reference, automatic))
+            .then_some(specifier)
+        });
+        old.zip(next)
+            .is_some_and(|(a, b)| workspace_links::same_link_target(&a, &b))
     }
 }
 

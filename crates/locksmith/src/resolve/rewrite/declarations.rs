@@ -253,10 +253,10 @@ pub(super) fn restore_exposed_peers(
             continue;
         }
         let witnessed = final_dependency_role(sources, package, key, name, parent, version);
-        let peer = if let Some(witnessed) = witnessed {
-            witnessed
+        let (peer, recorded) = if let Some(witnessed) = witnessed {
+            (witnessed.role, witnessed.artifact)
         } else {
-            published::exposed_peer(sources, package, key, name)?
+            (published::exposed_peer(sources, package, key, name)?, None)
         };
         match peer {
             KnownDependencyRole::Present(ExposedDependency::Peer(range, optional)) => {
@@ -272,7 +272,7 @@ pub(super) fn restore_exposed_peers(
                 }
                 let previous = previous.resolve(peers);
                 let (reference, required) = resolve_reconstructed_dependency(
-                    key, name, &specifier, previous, metadata, sources, peers, None,
+                    key, name, &specifier, previous, metadata, sources, peers, recorded,
                 )?;
                 insert_reconstructed_edge(result, previous, group, name, reference);
                 changes.removed.remove(name);
@@ -328,18 +328,38 @@ fn witnessed_exposed_declaration(
                 let reference = pin::package_key(reference);
                 ExposedDependency::Ordinary {
                     group,
-                    specifier: if reference.starts_with("link:")
-                        || reference.rsplit_once('@').is_none()
-                    {
-                        reference.to_owned()
-                    } else {
-                        format!("npm:{reference}")
-                    },
+                    specifier: witnessed_specifier(reference),
                     peer_metadata,
                 }
             })
             .into(),
     )
+}
+
+fn artifact_specifier(specifier: &str) -> bool {
+    specifier.starts_with("file:") || crate::model::catalog::is_tarball_url(specifier)
+}
+
+fn witnessed_specifier(reference: &str) -> String {
+    if reference.starts_with("link:") || artifact_specifier(reference) {
+        return reference.to_owned();
+    }
+    match pin::package_parts(reference) {
+        Some((_, locator)) if artifact_specifier(locator) => locator.to_owned(),
+        Some(_) => format!("npm:{reference}"),
+        None => reference.to_owned(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecordedPin<'a> {
+    Preferred(usize, &'a str),
+    ArtifactWitness(usize, &'a str),
+}
+
+struct WitnessedRole<'a> {
+    role: KnownDependencyRole,
+    artifact: Option<RecordedPin<'a>>,
 }
 
 fn insert_reconstructed_edge(
@@ -439,14 +459,14 @@ fn witnesses_dependency_role(
 /// Metadata alone cannot identify whether a same-name peer is externally
 /// bound or supplied by an ordinary edge. Only a snapshot of the same
 /// artifact under the final role policy may settle that distinction.
-fn final_dependency_role(
-    sources: &GraphSources<'_>,
+fn final_dependency_role<'a>(
+    sources: &GraphSources<'a>,
     package: &Value,
     key: &str,
     name: &str,
     parent: &str,
     version: &str,
-) -> Option<KnownDependencyRole> {
+) -> Option<WitnessedRole<'a>> {
     let package_key = pin::package_key(key);
     sources.order.iter().find_map(|&side| {
         // Publication records are provisional: a plain instance may already
@@ -459,7 +479,7 @@ fn final_dependency_role(
         let other = &sources.inputs[side];
         let candidate = other.document["packages"].get(package_key);
         let snapshot = other.document["snapshots"].get(key);
-        witnesses_dependency_role(
+        if !witnesses_dependency_role(
             package,
             candidate,
             snapshot,
@@ -467,16 +487,28 @@ fn final_dependency_role(
             other
                 .rules
                 .same_applicable_rules(&sources.final_rules, name, parent, version),
-        )
-        .then(|| {
-            witnessed_exposed_declaration(
-                candidate.expect("witnessed package"),
-                snapshot.expect("witnessed snapshot"),
-                key,
-                name,
-            )
-        })
-        .flatten()
+        ) {
+            return None;
+        }
+        let snapshot = snapshot.expect("witnessed snapshot");
+        let role = witnessed_exposed_declaration(
+            candidate.expect("witnessed package"),
+            snapshot,
+            key,
+            name,
+        )?;
+        let artifact = match &role {
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group, specifier, ..
+            }) if artifact_specifier(specifier) => Some(RecordedPin::ArtifactWitness(
+                side,
+                snapshot[*group][name]
+                    .as_str()
+                    .expect("witnessed ordinary reference"),
+            )),
+            _ => None,
+        };
+        Some(WitnessedRole { role, artifact })
     })
 }
 
@@ -487,49 +519,44 @@ fn resolve_locked_declaration(
     metadata: &Value,
     sources: &GraphSources<'_>,
     peers: &mut peer::Merger<'_>,
-    preferred: Option<(usize, &str)>,
+    preferred: Option<RecordedPin<'_>>,
 ) -> Option<(String, BTreeSet<String>)> {
-    let local = desired.starts_with("file:");
-    let actual_name = if local {
+    let artifact = artifact_specifier(desired);
+    let actual_name = if artifact {
         None
     } else {
         Some(sources.registry_target(name, desired)?.0)
     };
-    let mut resolve_candidate =
-        |candidate_side: usize, candidate: pin::SnapshotKey<&str>, existing_patch: bool| {
-            let candidate_ref = pin::reference(name, candidate.as_str());
-            let source = sources.inputs[candidate_side].document;
-            let fits = if local {
-                graph::snapshot_key(name, &candidate_ref, graph::section(source, "snapshots"))
-                    == candidate.as_str()
-                    && crate::model::catalog::file_artifact_matches(
-                        source,
-                        name,
-                        desired,
-                        &candidate_ref,
-                    )
-            } else {
-                sources.snapshot_accepts_pin_from(name, desired, &candidate_ref, metadata, source)
-            };
-            if !fits || sources.authorized_patch(candidate.as_str(), metadata) != existing_patch {
-                return None;
-            }
-            let hash = sources.desired_patch(candidate.as_str(), metadata).ok()?;
-            let bindings = peers.source_context(candidate_side, candidate.as_str(), previous)?;
-            let resolved = peers
-                .recontextualize_source(candidate_side, candidate.as_str(), &bindings, previous)
-                .and_then(|key| peers.repatch(candidate_side, &key, hash))?;
-            let required = bindings
-                .into_keys()
-                .filter(|name| name != "patch_hash")
-                .collect::<BTreeSet<_>>();
-            Some((pin::reference(name, &resolved), required))
-        };
+    let mut resolve_candidate = |candidate_side: usize,
+                                 candidate: pin::SnapshotKey<&str>,
+                                 existing_patch: bool| {
+        let candidate_ref = pin::reference(name, candidate.as_str());
+        let source = sources.inputs[candidate_side].document;
+        let fits = (!artifact
+            || graph::snapshot_key(name, &candidate_ref, graph::section(source, "snapshots"))
+                == candidate.as_str())
+            && sources.snapshot_accepts_pin_from(name, desired, &candidate_ref, metadata, source);
+        if !fits || sources.authorized_patch(candidate.as_str(), metadata) != existing_patch {
+            return None;
+        }
+        let hash = sources.desired_patch(candidate.as_str(), metadata).ok()?;
+        let bindings = peers.source_context(candidate_side, candidate.as_str(), previous)?;
+        let resolved = peers
+            .recontextualize_source(candidate_side, candidate.as_str(), &bindings, previous)
+            .and_then(|key| peers.repatch(candidate_side, &key, hash))?;
+        let required = bindings
+            .into_keys()
+            .filter(|name| name != "patch_hash")
+            .collect::<BTreeSet<_>>();
+        Some((pin::reference(name, &resolved), required))
+    };
     // Recover the exact recorded instance from its own source, rather than
     // letting a broad alias selector choose the first compatible release.
     // This is only a preference: the final selector, patch, compatibility and
     // provider scope checks are the same as for all other candidates.
-    if let Some((side, reference)) = preferred
+    if let Some(
+        RecordedPin::Preferred(side, reference) | RecordedPin::ArtifactWitness(side, reference),
+    ) = preferred
         && let Some(locator) = pin::SnapshotLocator::from_raw(reference)
     {
         let source = &sources.inputs[side];
@@ -549,12 +576,17 @@ fn resolve_locked_declaration(
             return Some(resolved);
         }
     }
-    let local_candidates = sources.local_candidates(desired);
+    // A final witness identifies this exact artifact and consumer instance.
+    // A different package under the same local path or URL cannot replace it.
+    if matches!(preferred, Some(RecordedPin::ArtifactWitness(..))) {
+        return None;
+    }
+    let artifact_candidates = sources.artifact_candidates(desired);
     for existing_patch in [true, false] {
         for &(candidate_side, candidate) in actual_name
             .into_iter()
             .flat_map(|name| sources.candidates().get(name).into_iter().flatten())
-            .chain(local_candidates)
+            .chain(artifact_candidates)
         {
             if let Some(resolved) = resolve_candidate(candidate_side, candidate, existing_patch) {
                 return Some(resolved);
@@ -573,7 +605,7 @@ fn resolve_reconstructed_dependency(
     metadata: &Value,
     sources: &GraphSources<'_>,
     peers: &mut peer::Merger<'_>,
-    preferred: Option<(usize, &str)>,
+    preferred: Option<RecordedPin<'_>>,
 ) -> Result<(String, BTreeSet<String>), LockfileError> {
     if desired.starts_with("link:") {
         return Ok((desired.to_owned(), BTreeSet::new()));
@@ -794,11 +826,11 @@ pub(super) fn extend_dependencies(
         }
         let witnessed =
             final_dependency_role(sources, package, key, name, parent_name, parent_version);
-        let (role, retain_recorded) = if let Some(witnessed) = witnessed {
+        let (role, retain_recorded, artifact) = if let Some(witnessed) = witnessed {
             if addition_names.contains(name) {
                 verified_additions.insert(name);
             }
-            (witnessed, false)
+            (witnessed.role, false, witnessed.artifact)
         } else {
             let projections = match &publication_roles {
                 Some(projections) => projections,
@@ -821,7 +853,11 @@ pub(super) fn extend_dependencies(
             let Some(role) = projections.transition(name, recorded_group) else {
                 continue;
             };
-            (role, projections.prefers_recorded_pin(name, recorded_group))
+            (
+                role,
+                projections.prefers_recorded_pin(name, recorded_group),
+                None,
+            )
         };
         let had_peer = package["peerDependencies"].get(name).is_some();
         if had_peer {
@@ -871,7 +907,7 @@ pub(super) fn extend_dependencies(
                 specifier,
                 peer_metadata,
             }) => {
-                reconstructed.insert(name, (group, specifier, retain_recorded));
+                reconstructed.insert(name, (group, specifier, retain_recorded, artifact));
                 if let Some(peer) = peer_metadata {
                     refreshed_peer_metadata.insert(name.to_owned(), peer);
                 }
@@ -946,10 +982,16 @@ pub(super) fn extend_dependencies(
             requirements.insert(name.to_owned(), required);
         }
     }
-    for (name, (group, desired, retain_recorded)) in reconstructed {
-        let preferred = retain_recorded
-            .then(|| result[group][name].as_str().map(|pin| (side, pin)))
-            .flatten();
+    for (name, (group, desired, retain_recorded, artifact)) in reconstructed {
+        let preferred = artifact.or_else(|| {
+            retain_recorded
+                .then(|| {
+                    result[group][name]
+                        .as_str()
+                        .map(|pin| RecordedPin::Preferred(side, pin))
+                })
+                .flatten()
+        });
         let (reference, required) = resolve_reconstructed_dependency(
             key, name, &desired, previous, metadata, sources, peers, preferred,
         )?;
@@ -1376,7 +1418,7 @@ mod transition_contracts {
                     override_tie_break: OverrideTieBreak::Last,
                     order: [0, 1, 2, 3],
                     candidates: Default::default(),
-                    local_candidates: Default::default(),
+                    artifact_candidates: Default::default(),
                     neutral_patches: Default::default(),
                     final_publications: Default::default(),
                     catalogs: Default::default(),
@@ -1473,7 +1515,7 @@ mod transition_contracts {
             override_tie_break: OverrideTieBreak::Last,
             order: [0, 1, 2, 3],
             candidates: Default::default(),
-            local_candidates: Default::default(),
+            artifact_candidates: Default::default(),
             neutral_patches: Default::default(),
             final_publications: Default::default(),
             catalogs: Default::default(),
@@ -1817,7 +1859,7 @@ mod transition_contracts {
             &alternative,
             &sources,
             &mut peers,
-            Some((0, opaque)),
+            Some(RecordedPin::Preferred(0, opaque)),
         )
         .unwrap();
         assert_eq!(selected.0, plain);
@@ -1840,7 +1882,7 @@ mod transition_contracts {
                 &patches,
                 &sources,
                 &mut peers,
-                Some((1, plain)),
+                Some(RecordedPin::Preferred(1, plain)),
             )
             .is_none()
         );

@@ -534,39 +534,32 @@ impl PublicationRole {
 
     /// Both early and late publication checks follow the same
     /// installed-instance context, including opaque pnpm peer suffixes.
-    pub(super) fn verified_constraint<'a>(
-        cache: &mut resolve::published::PublicationProjectionCache,
-        context: resolve::published::PublicationContext<'_, '_>,
-        packages: (Option<&Value>, &Value),
-        [key, name, reason]: [&str; 3],
-        reference: Option<&str>,
-        hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
-    ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self, bool), LockfileError> {
-        let (baseline, package) = packages;
-        cache
-            .dependency(context, package, key, name, reason)
-            .and_then(|declaration| {
-                let overridden = declaration.overridden;
-                declaration
-                    .check_peer_metadata(baseline, package, key, name)
-                    .and_then(|()| {
-                        Self::constraint(declaration, key, name, reference, hashed_bindings)
-                    })
-                    .map(|(spec, role)| (spec, role, overridden))
-            })
-    }
-
     pub(super) fn verified_for_instance<'a>(
         cache: &mut resolve::published::PublicationProjectionCache,
         context: resolve::published::PublicationContext<'_, '_>,
-        packages: (Option<&Value>, &Value),
-        path: [&str; 3],
+        (baseline, package): (Option<&Value>, &Value),
+        [key, name, reason]: [&str; 3],
         reference: Option<&str>,
         peers: &mut crate::peer::Merger<'_>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self, bool), LockfileError> {
-        Self::verified_constraint(cache, context, packages, path, reference, || {
-            peers.publication_bindings(1, path[0], path[1])
-        })
+        let declaration = cache.dependency(context, package, key, name, reason)?;
+        declaration.check_peer_metadata(baseline, package, key, name)?;
+        let overridden = declaration.overridden;
+        let (specifier, role) = Self::constraint(declaration, key, name, reference, || {
+            peers.publication_bindings(1, key, name)
+        })?;
+        if role == Self::ExternalPeer
+            && let Some(reference) = reference
+            && let Some((target, _)) = specifier.as_deref().and_then(pin::alias)
+            && crate::peer::canonical_binding(name, reference).0 != target
+            && !peers.importers_admit_registry_peer(1, key, name, reference, false)
+        {
+            return Err(missing(
+                &["snapshots", key, name],
+                "recorded peer edge targets a different package than the published peer alias",
+            ));
+        }
+        Ok((specifier, role, overridden))
     }
 
     pub(super) fn group(self) -> Option<&'static str> {
@@ -636,8 +629,9 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
     let prior_instances = resolve::published::PriorInstances::new(base);
-    let mut group_edits = std::collections::HashMap::<&str, Vec<&str>>::new();
+    let mut group_edits = std::collections::HashMap::<&str, BTreeSet<&str>>::new();
     let mut peer_contexts = None;
+    let peer_context = || crate::peer::Merger::new([Some(base), Some(donor), None]);
     let mut previous_publications =
         resolve::published::PublicationProjectionCache::with_patches(neutral_patches.clone());
     let mut publications =
@@ -729,16 +723,21 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                 false
             };
             let final_rules = current.relevant(name, parent, version);
-            let unconditional_removal = crate::model::manifest::removes_metadata_only_peers(after)
-                && !final_rules.is_empty()
+            let remove_metadata_only_peers =
+                crate::model::manifest::removes_metadata_only_peers(after);
+            let has_peer_metadata = |package: &Value| {
+                package["peerDependencies"].get(name).is_some()
+                    || package["peerDependenciesMeta"].get(name).is_some()
+            };
+            let unconditional_removal = !final_rules.is_empty()
                 && manifest::OverrideTarget::all_unconditional(&final_rules)
                 && final_rules
                     .iter()
                     .all(|rule| rule.value.as_str() == Some("-"));
             if unconditional_removal
                 && pin.is_none()
-                && new_pkg["peerDependencies"].get(name).is_none()
-                && new_pkg["peerDependenciesMeta"].get(name).is_none()
+                && !has_peer_metadata(new_pkg)
+                && (remove_metadata_only_peers || !has_peer_metadata(&base["packages"][pkg]))
             {
                 continue;
             }
@@ -758,7 +757,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                 continue;
             }
             let (spec, published_group) = if verify_publication {
-                PublicationRole::verified_constraint(
+                PublicationRole::verified_for_instance(
                     &mut publications,
                     (registry, after, &current),
                     (base["packages"].get(pkg), new_pkg),
@@ -768,13 +767,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                         "original dependency declaration is needed to verify the override",
                     ],
                     pin.map(|(_, reference)| reference),
-                    || {
-                        peer_contexts
-                            .get_or_insert_with(|| {
-                                crate::peer::Merger::new([Some(base), Some(donor), None])
-                            })
-                            .publication_bindings(1, key, name)
-                    },
+                    peer_contexts.get_or_insert_with(peer_context),
                 )
                 .map(|(spec, role, _)| (spec, role))?
             } else {
@@ -810,9 +803,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                             ([key, name, group, s], pin),
                             |prior| {
                                 peer_contexts
-                                    .get_or_insert_with(|| {
-                                        crate::peer::Merger::new([Some(base), Some(donor), None])
-                                    })
+                                    .get_or_insert_with(peer_context)
                                     .binding_context(0, prior, &BTreeMap::new())
                             },
                         )
@@ -1073,23 +1064,25 @@ mod override_transition_contracts {
 
     #[test]
     fn installed_fallback_accepts_unconditional_removal_without_publication() {
-        let runner = "12.29.0".parse().unwrap();
-        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
-        let settings = json!({"overrides":{"host>leaf":"-"},"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
-        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
-        let base = json!({"packages":{"host@1.0.0":{"resolution":{}}},"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
-        let mut donor = base.clone();
-        donor["overrides"] = settings["overrides"].clone();
-        donor["snapshots"]["host@1.0.0"] = json!({});
-        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
-        check_installed_rules(
-            [&base, &donor],
-            [&before, &after],
-            &policy,
-            &BTreeSet::from(["leaf"]),
-            None,
-        )
-        .unwrap();
+        for version in ["9.15.9", "12.29.0"] {
+            let runner = version.parse().unwrap();
+            let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+            let settings = json!({"overrides":{"host>leaf":"-"},"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+            let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+            let base = json!({"packages":{"host@1.0.0":{"resolution":{}}},"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+            let mut donor = base.clone();
+            donor["overrides"] = settings["overrides"].clone();
+            donor["snapshots"]["host@1.0.0"] = json!({});
+            let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+            check_installed_rules(
+                [&base, &donor],
+                [&before, &after],
+                &policy,
+                &BTreeSet::from(["leaf"]),
+                None,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

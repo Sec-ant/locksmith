@@ -409,20 +409,27 @@ fn http_url(text: &str) -> Option<url::Url> {
         .flatten()
 }
 
+fn unescaped_url(url: &url::Url) -> String {
+    url.as_str().replace("%28", "(").replace("%29", ")")
+}
+
+/// Pool equivalent URL spellings even when a literal trailing group is
+/// stripped from pnpm's package key. Exact URL and snapshot checks follow.
+pub(crate) fn tarball_index_key(locator: &str) -> String {
+    let normalized = http_url(locator).map(|url| unescaped_url(&url));
+    pin::package_key(normalized.as_deref().unwrap_or(locator)).to_owned()
+}
+
 pub(crate) fn same_url(actual: &str, declared: &str) -> bool {
     actual == declared
         || http_url(actual)
             .zip(http_url(declared))
-            .is_some_and(|(a, b)| {
-                a == b
-                    || a.as_str().replace("%28", "(").replace("%29", ")")
-                        == b.as_str().replace("%28", "(").replace("%29", ")")
-            })
+            .is_some_and(|(a, b)| a == b || unescaped_url(&a) == unescaped_url(&b))
 }
 
 // An immutable redirect may point at another HTTP origin. The lock binds that
 // download to the declared package key with its recorded content digest.
-fn content_digest(resolution: &Value) -> bool {
+pub(crate) fn content_digest(resolution: &Value) -> bool {
     resolution["integrity"].as_str().is_some_and(|s| {
         s.split_ascii_whitespace()
             .any(super::registry::valid_digest)

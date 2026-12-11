@@ -322,12 +322,13 @@ pub(super) struct BindingGraph<'a> {
 #[derive(Default)]
 struct DirectImporters<'a> {
     owners: std::cell::OnceCell<HashMap<usize, Vec<&'a str>>>,
-    scopes: HashMap<&'a str, AliasProviders>,
+    scopes: HashMap<&'a str, ImporterProviders>,
 }
 
-struct AliasProviders {
+struct ImporterProviders {
     local: BTreeMap<String, String>,
     names: HashSet<String>,
+    alias_targets: HashSet<String>,
     files: HashSet<String>,
 }
 
@@ -339,6 +340,50 @@ impl<'a> BindingGraph<'a> {
         alias: &str,
         target: &str,
         bound: &str,
+    ) -> bool {
+        self.direct_importers_match(doc, key, |_, scope| {
+            scope.local.get(target).map(String::as_str) == Some(bound)
+                && !scope.names.contains(alias)
+                && !scope.alias_targets.contains(alias)
+                && !scope.files.contains(target)
+        })
+    }
+
+    pub(super) fn direct_importers_admit_registry_peer(
+        &mut self,
+        doc: &'a Value,
+        key: &str,
+        name: &str,
+        reference: &str,
+        automatic: bool,
+    ) -> bool {
+        let (target, version) = canonical_binding(name, reference);
+        self.direct_importers_match(doc, key, |record, scope| {
+            if scope.alias_targets.contains(name) || scope.files.contains(name) {
+                return false;
+            }
+            if automatic && target == name && !scope.names.contains(name) {
+                return true;
+            }
+            let provider = &record["dependencies"][name];
+            let specifier = provider["specifier"].as_str();
+            let directly_pinned = if target == name {
+                specifier == Some(version)
+            } else {
+                specifier.and_then(pin::alias) == Some((target, version))
+            };
+            directly_pinned
+                && provider["version"].as_str() == Some(reference)
+                && record["devDependencies"].get(name).is_none()
+                && record["optionalDependencies"].get(name).is_none()
+        })
+    }
+
+    fn direct_importers_match(
+        &mut self,
+        doc: &'a Value,
+        key: &str,
+        witness: impl Fn(&Value, &ImporterProviders) -> bool,
     ) -> bool {
         let graph = self
             .snapshots
@@ -379,22 +424,28 @@ impl<'a> BindingGraph<'a> {
             let scope = self.direct_importers.scopes.entry(id).or_insert_with(|| {
                 let local = super::importer_providers(importers, id, false);
                 let all = super::importer_providers(importers, id, true);
-                let names = canonical_providers(&all).keys().cloned().collect();
+                let names = all.keys().cloned().collect();
+                let alias_targets = all
+                    .iter()
+                    .filter_map(|(name, edge)| {
+                        let (target, _) = canonical_binding(name, edge);
+                        (target != name).then(|| target.to_owned())
+                    })
+                    .collect();
                 let files = all
                     .iter()
                     .filter_map(|(name, edge)| {
                         pin::file_pin(name, edge).map(|(name, _)| name.to_owned())
                     })
                     .collect();
-                AliasProviders {
+                ImporterProviders {
                     local,
                     names,
+                    alias_targets,
                     files,
                 }
             });
-            scope.local.get(target).map(String::as_str) == Some(bound)
-                && !scope.names.contains(alias)
-                && !scope.files.contains(target)
+            witness(&importers[id], scope)
         })
     }
 }

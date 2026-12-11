@@ -902,7 +902,7 @@ mod witness_contracts {
             unqualified_rules: manifest::Overrides::new(&Value::Null, config),
             order: [0, 1, 2, 3],
             candidates: Default::default(),
-            local_candidates: Default::default(),
+            artifact_candidates: Default::default(),
             neutral_patches: Default::default(),
             final_publications: Default::default(),
             catalogs: Default::default(),

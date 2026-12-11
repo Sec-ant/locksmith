@@ -28,7 +28,7 @@ use ureq::Agent;
 use crate::{status::Result, ui::Ui};
 mod selection;
 mod settings;
-pub(super) use settings::{ProjectRc, working_rc};
+pub(super) use settings::{ProjectRc, same_default_registry, working_rc};
 use settings::{RegistrySettings, apply_registry_config, env_config};
 
 #[derive(Deserialize)]

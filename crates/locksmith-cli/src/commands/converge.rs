@@ -86,7 +86,23 @@ pub(super) fn run(
     {
         let a = project.config.get(key);
         let b = working.config.get(key);
+        if a == b {
+            continue;
+        }
         let supported = match key.as_str() {
+            "registry"
+                if upgrade
+                    && base_config.runner_semantics().workspace_yaml_registry()
+                        != config.runner_semantics().workspace_yaml_registry() =>
+            {
+                crate::registry::same_default_registry(
+                    [
+                        (&project.config, project.pnpm_version.as_ref()),
+                        (&working.config, working.pnpm_version.as_ref()),
+                    ],
+                    working_file(".npmrc")?.as_deref(),
+                )?
+            }
             "catalog" | "catalogs" | "overrides" | "packageExtensions" | "configDependencies" => {
                 true
             }
@@ -102,7 +118,7 @@ pub(super) fn run(
             | "pnpmfileChecksum" => upgrade,
             _ => false,
         };
-        if a != b && !supported {
+        if !supported {
             return Err(format!("changed workspace setting {key} in pnpm-workspace.yaml or package.json requires resolution").into());
         }
     }

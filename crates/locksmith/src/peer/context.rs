@@ -144,6 +144,23 @@ impl<'a> Merger<'a> {
         Some(bindings)
     }
 
+    /// Every direct consumer pins this release, or automatic installation
+    /// supplies it in a scope without a named provider or competing alias.
+    pub(crate) fn importers_admit_registry_peer(
+        &mut self,
+        side: usize,
+        key: &str,
+        name: &str,
+        version: &str,
+        automatic: bool,
+    ) -> bool {
+        self.documents[side].is_some_and(|doc| {
+            !self.origins.contains_key(key)
+                && self.binding_graphs[side]
+                    .direct_importers_admit_registry_peer(doc, key, name, version, automatic)
+        })
+    }
+
     pub(crate) fn binding_context_with<'p>(
         &mut self,
         side: usize,

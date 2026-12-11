@@ -71,6 +71,8 @@ fn manifest_neutral_diff(text: &str) -> bool {
     let mut headers = [false; 2];
     let mut current = [None; 2];
     let mut hunk = [0usize; 2];
+    let mut hunk_edited = false;
+    let mut marker_allowed = false;
     let count = |range: &str, sign: char| {
         let range = range.strip_prefix(sign)?;
         let (start, count) = range.split_once(',').unwrap_or((range, "1"));
@@ -78,12 +80,19 @@ fn manifest_neutral_diff(text: &str) -> bool {
         count.parse::<usize>().ok()
     };
     for line in text.lines() {
+        if line == "\\ No newline at end of file" {
+            if !marker_allowed {
+                return false;
+            }
+            marker_allowed = false;
+            continue;
+        }
+        marker_allowed = false;
         if hunk != [0; 2] {
             let used = match line.as_bytes().first() {
                 Some(b' ') => [1, 1],
                 Some(b'-') => [1, 0],
                 Some(b'+') => [0, 1],
-                Some(b'\\') if line == "\\ No newline at end of file" => continue,
                 _ => return false,
             };
             let (Some(left), Some(right)) =
@@ -91,8 +100,15 @@ fn manifest_neutral_diff(text: &str) -> bool {
             else {
                 return false;
             };
-            edited |= used[0] != used[1];
+            hunk_edited |= used[0] != used[1];
             hunk = [left, right];
+            if hunk == [0; 2] {
+                if !hunk_edited {
+                    return false;
+                }
+                edited = true;
+            }
+            marker_allowed = true;
             continue;
         }
         if let Some(paths) = line.strip_prefix("diff --git ") {
@@ -130,6 +146,10 @@ fn manifest_neutral_diff(text: &str) -> bool {
                 return false;
             };
             hunk = [left, right];
+            if hunk == [0; 2] {
+                return false;
+            }
+            hunk_edited = false;
         } else if line.starts_with(['+', '-', ' '])
             || line.starts_with("rename ")
             || line.starts_with("copy ")
@@ -177,6 +197,16 @@ mod manifest_evidence_tests {
         for (tail, neutral) in [
             ("\\ No newline at end of file\n", true),
             ("@@ -0,0 +2 @@\n+more\n", true),
+            ("@@ -4 +4 @@\n context\n", false),
+            ("@@ -0,0 +0,0 @@\n", false),
+            (
+                "\\ No newline at end of file\n\\ No newline at end of file\n",
+                false,
+            ),
+            (
+                "@@ -0,0 +2 @@\n\\ No newline at end of file\n+more\n",
+                false,
+            ),
             ("+extra\n", false),
             ("-extra\n", false),
             (" context\n", false),

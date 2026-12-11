@@ -701,8 +701,11 @@ impl SnapshotRepair<'_, '_> {
                 }
                 let mut deferred = Vec::new();
                 let candidates = match mode {
-                    ReplacementMode::Override(desired) if desired.starts_with("file:") => {
-                        sources.local_candidates(desired)
+                    ReplacementMode::Override(desired)
+                        if desired.starts_with("file:")
+                            || crate::model::catalog::is_tarball_url(desired) =>
+                    {
+                        sources.artifact_candidates(desired)
                     }
                     _ => sources
                         .candidates()
@@ -1074,7 +1077,7 @@ mod pin_only_override_contracts {
             override_tie_break: OverrideTieBreak::Last,
             order: [0, 1, 2, 3],
             candidates: Default::default(),
-            local_candidates: Default::default(),
+            artifact_candidates: Default::default(),
             neutral_patches: Default::default(),
             final_publications: Default::default(),
             catalogs: Default::default(),
@@ -1165,7 +1168,7 @@ mod pin_only_override_contracts {
                 override_tie_break: OverrideTieBreak::Last,
                 order: [0, 1, 2, 3],
                 candidates: Default::default(),
-                local_candidates: Default::default(),
+                artifact_candidates: Default::default(),
                 neutral_patches: Default::default(),
                 final_publications: Default::default(),
                 catalogs: Default::default(),

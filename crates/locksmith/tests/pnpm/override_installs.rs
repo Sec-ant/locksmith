@@ -2079,11 +2079,20 @@ fn changed_bound_peer_roles_agree_with_native_publication_projection() {
                                 ..Default::default()
                             },
                         );
-                        if let Ok(output) = corrected {
-                            assert_eq!(
+                        match corrected {
+                            Ok(output) => assert_eq!(
                                 output.project().unwrap()["snapshots"],
                                 expected["snapshots"]
-                            );
+                            ),
+                            Err(locksmith::LockfileError::ResolutionRequired {
+                                path,
+                                message,
+                                request: None,
+                            }) => {
+                                assert_eq!(path, ["snapshots", &instance, "leaf"]);
+                                assert_eq!(message, "recorded peer binding has no snapshot edge");
+                            }
+                            Err(error) => panic!("unexpected rejection of {instance}: {error}"),
                         }
                     }
                 }

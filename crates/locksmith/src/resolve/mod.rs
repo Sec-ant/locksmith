@@ -406,7 +406,7 @@ fn resolve_sources(
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
         order,
         candidates: std::cell::OnceCell::new(),
-        local_candidates: std::cell::OnceCell::new(),
+        artifact_candidates: std::cell::OnceCell::new(),
         final_publications: std::cell::RefCell::new(
             published::PublicationProjectionCache::with_patches(neutral_patches.clone()),
         ),
@@ -591,8 +591,23 @@ pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
 
 type CandidateEntries<'a> = Vec<(usize, pin::SnapshotKey<&'a str>)>;
 type PackageCandidates<'a> = HashMap<&'a str, CandidateEntries<'a>>;
-type LocalCandidates<'a> =
-    HashMap<crate::model::workspace_links::LocalPathIdentity, CandidateEntries<'a>>;
+#[derive(Eq, Hash, PartialEq)]
+enum ArtifactLocator {
+    File(crate::model::workspace_links::LocalPathIdentity),
+    Tarball(String),
+}
+
+impl ArtifactLocator {
+    fn from_specifier(specifier: &str) -> Option<Self> {
+        if let Some(path) = specifier.strip_prefix("file:") {
+            return Some(Self::File(
+                crate::model::workspace_links::local_path_identity(path),
+            ));
+        }
+        crate::model::catalog::is_tarball_url(specifier)
+            .then(|| Self::Tarball(crate::model::catalog::tarball_index_key(specifier)))
+    }
+}
 
 struct GraphSource<'a> {
     document: &'a Value,
@@ -624,7 +639,7 @@ struct GraphSources<'a> {
     unqualified_rules: manifest::Overrides<'a>,
     order: [usize; 4],
     candidates: std::cell::OnceCell<PackageCandidates<'a>>,
-    local_candidates: std::cell::OnceCell<LocalCandidates<'a>>,
+    artifact_candidates: std::cell::OnceCell<HashMap<ArtifactLocator, CandidateEntries<'a>>>,
     neutral_patches: patch::ManifestNeutralPatches,
     final_publications: std::cell::RefCell<published::PublicationProjectionCache>,
     catalogs: metadata::CatalogInterpretations<'a>,
@@ -663,20 +678,18 @@ impl<'a> GraphSources<'a> {
             .unwrap_or_else(|| self.accepts_pin_from(name, specifier, reference, metadata, source))
     }
 
-    fn local_candidates(&self, specifier: &str) -> &[(usize, pin::SnapshotKey<&'a str>)] {
-        use crate::model::workspace_links::local_path_identity;
-        let Some(path) = specifier.strip_prefix("file:") else {
+    fn artifact_candidates(&self, specifier: &str) -> &[(usize, pin::SnapshotKey<&'a str>)] {
+        let Some(locator) = ArtifactLocator::from_specifier(specifier) else {
             return &[];
         };
-        self.local_candidates
+        self.artifact_candidates
             .get_or_init(|| {
                 let mut index = HashMap::<_, Vec<_>>::new();
                 for &(side, key) in self.candidates().values().flatten() {
-                    if let Some((_, path)) = pin::file_pin("", key.as_str()) {
-                        index
-                            .entry(local_path_identity(path))
-                            .or_default()
-                            .push((side, key));
+                    if let Some((_, specifier)) = pin::package_parts(key.package().into_str())
+                        && let Some(locator) = ArtifactLocator::from_specifier(specifier)
+                    {
+                        index.entry(locator).or_default().push((side, key));
                     }
                 }
                 for entries in index.values_mut() {
@@ -691,7 +704,7 @@ impl<'a> GraphSources<'a> {
                 }
                 index
             })
-            .get(&local_path_identity(path))
+            .get(&locator)
             .map_or(&[], Vec::as_slice)
     }
 

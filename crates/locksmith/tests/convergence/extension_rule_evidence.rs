@@ -1559,3 +1559,284 @@ fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fall
         );
     }
 }
+
+#[test]
+fn a_registry_peer_can_outlive_an_unchanged_local_fallback() {
+    use locksmith::WorkspaceConfig;
+    use sha2::{Digest, Sha256};
+
+    let runner = "12.29.0".parse().unwrap();
+    let link = "link:vendor/real";
+    let publish = |peer: serde_json::Value| {
+        let mut publication = RegistryMetadata::default();
+        publication
+            .insert(
+                &host_manifest(),
+                json!({
+                    "name":"host","version":"1.0.0","dependencies":{"other":"npm:real@2.0.0"},
+                    "peerDependencies":peer,
+                    "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}
+                }),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        publication
+    };
+    let peers = json!({"real":"*", "other":"*"});
+    let publication = publish(peers.clone());
+    let make = |selector: &str, spec: &str, reference: &str, identity: &str, auto: bool| {
+        let digest = format!("{:x}", Sha256::digest(identity));
+        let version = format!("1.0.0({})", &digest[..32]);
+        let host = format!("host@{version}");
+        let config =
+            json!({"autoInstallPeers":auto,"peersSuffixMaxLength":4,"overrides":{(selector):spec}});
+        let mut doc = lock(
+            json!({".":{"dependencies":{"host":{"specifier":"1.0.0","version":version},"real":{"specifier":"1.0.0","version":"1.0.0"}}}}),
+            json!({(&host):{"dependencies":{"other":reference, "real":"1.0.0"}},"real@1.0.0":{},"other@2.0.0":{}}),
+        ).project().unwrap().clone();
+        doc["packages"]["host@1.0.0"] =
+            json!({"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":peers});
+        doc["packages"]["other@2.0.0"]["resolution"]["integrity"] = HOST_INTEGRITY.into();
+        if reference.starts_with("file:") {
+            let artifact = format!("other@{reference}");
+            doc["packages"][&artifact] = json!({"version":"2.0.0","resolution":{"integrity":HOST_INTEGRITY,"tarball":reference}});
+            doc["snapshots"][artifact] = json!({});
+        }
+        doc["settings"] = json!({"autoInstallPeers":auto,"peersSuffixMaxLength":4});
+        doc["overrides"] = config["overrides"].clone();
+        (
+            WorkspaceConfig::from_pnpm_version(&config, &runner).unwrap(),
+            doc,
+        )
+    };
+    // A from-scratch install supplies other as the registry package named other,
+    // although its published ordinary fallback aliases real and resolves to a link.
+    let tokens = "other@2.0.0)(real@1.0.0";
+    let run = |base: &(WorkspaceConfig, serde_json::Value),
+               donor: &(WorkspaceConfig, serde_json::Value),
+               registry: &RegistryMetadata| {
+        converge_edge(
+            &(base.0.clone(), parse(base.1.clone())),
+            &(donor.0.clone(), parse(donor.1.clone())),
+            Some(registry),
+        )
+    };
+    let base = make("host>other", "link:vendor/./real", "2.0.0", tokens, true);
+    let donor = make("host>other:prod", link, "2.0.0", tokens, true);
+    assert_eq!(
+        run(&base, &donor, &publication).unwrap().project().unwrap(),
+        &donor.1
+    );
+    let reject = |base: &(WorkspaceConfig, serde_json::Value),
+                  donor: &(WorkspaceConfig, serde_json::Value)| {
+        let result = run(base, donor, &publication);
+        assert!(
+            matches!(result, Err(LockfileError::ResolutionRequired { .. })),
+            "baseline {:?}, donor {:?}, outcome {result:?}",
+            base.1["overrides"],
+            donor.1["snapshots"]
+        );
+    };
+    reject(
+        &make("host>other", "link:previous", "2.0.0", tokens, true),
+        &donor,
+    );
+    reject(
+        &base,
+        &make(
+            "host>other:prod",
+            link,
+            "2.0.0",
+            "other@9.0.0)(real@1.0.0",
+            true,
+        ),
+    );
+    for (reference, identity, auto) in [
+        ("2.0.0", tokens, false),
+        ("link:wrong", "other@wrong)(real@1.0.0", true),
+        ("file:other.tgz", "other@file+other.tgz)(real@1.0.0", true),
+    ] {
+        reject(
+            &make("host>other", link, reference, identity, auto),
+            &make("host>other:prod", link, reference, identity, auto),
+        );
+    }
+    let with_hook = |mut doc: serde_json::Value| {
+        doc["pnpmfileChecksum"] = "hook".into();
+        let settings = json!({
+            "autoInstallPeers":true,
+            "peersSuffixMaxLength":4,
+            "overrides":doc["overrides"],
+            "pnpmfileChecksum":"hook"
+        });
+        (
+            WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap(),
+            doc,
+        )
+    };
+    reject(&with_hook(base.1.clone()), &with_hook(donor.1.clone()));
+    let mut changed_release = donor.clone();
+    changed_release.1["packages"]["other@2.0.0"]["resolution"]["integrity"] =
+        "sha512-different".into();
+    reject(&base, &changed_release);
+    let without_peer = publish(json!({"real":"*"}));
+    let mut ordinary_base = base.clone();
+    let mut ordinary_donor = donor.clone();
+    for doc in [&mut ordinary_base.1, &mut ordinary_donor.1] {
+        doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"real":"*"});
+    }
+    assert!(run(&ordinary_base, &ordinary_donor, &without_peer).is_err());
+    // The host digest can still match the historical peer even after its
+    // importer selects a different release. Both artifacts remain available.
+    let mut previous = make("host>other", link, "1.0.0", "other@1.0.0)(real@1.0.0", true);
+    let mut stale = make(
+        "host>other:prod",
+        link,
+        "1.0.0",
+        "other@1.0.0)(real@1.0.0",
+        true,
+    );
+    for ((_, doc), direct) in [(&mut previous, "1.0.0"), (&mut stale, "2.0.0")] {
+        doc["importers"]["."]["dependencies"]["other"] =
+            json!({"specifier":direct,"version":direct});
+        doc["packages"]["other@1.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY}});
+        doc["snapshots"]["other@1.0.0"] = json!({});
+    }
+    let before_manifest = json!({"dependencies":{"host":"1.0.0","real":"1.0.0","other":"1.0.0"}});
+    let after_manifest = json!({"dependencies":{"host":"1.0.0","real":"1.0.0","other":"2.0.0"}});
+    let stale_result = converge(
+        &parse(previous.1),
+        &parse(stale.1),
+        &[super::change(".", &before_manifest, &after_manifest)],
+        locksmith::ConvergeOptions {
+            baseline_configuration: Some(&previous.0),
+            configuration: Some(&stale.0),
+            registry: Some(&publication),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(stale_result, Err(LockfileError::ResolutionRequired { .. })),
+        "{stale_result:?}"
+    );
+    for automatic in [false, true] {
+        let mut explicit = [
+            make("host>other", link, "2.0.0", tokens, automatic),
+            make("host>other:prod", link, "2.0.0", tokens, automatic),
+        ];
+        for (_, doc) in &mut explicit {
+            doc["importers"]["."]["dependencies"]["other"] =
+                json!({"specifier":"2.0.0","version":"2.0.0"});
+            doc["importers"]["app"] = doc["importers"]["."].clone();
+        }
+        assert_eq!(
+            run(&explicit[0], &explicit[1], &publication)
+                .unwrap()
+                .project()
+                .unwrap(),
+            &explicit[1].1
+        );
+        for situation in ["inherited", "aliased", "nested", "optional"] {
+            let mut pair = explicit.clone();
+            for (_, doc) in &mut pair {
+                let importer = &mut doc["importers"]["app"];
+                match situation {
+                    "inherited" => {
+                        importer["dependencies"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("other");
+                    }
+                    "aliased" => {
+                        importer["dependencies"]["second-name"] =
+                            json!({"specifier":"npm:other@2.0.0","version":"other@2.0.0"});
+                    }
+                    "nested" => {
+                        let host = importer["dependencies"]["host"]["version"].clone();
+                        importer["dependencies"]["parent"] =
+                            json!({"specifier":"1.0.0","version":"1.0.0"});
+                        doc["packages"]["parent@1.0.0"] =
+                            json!({"resolution":{"integrity":HOST_INTEGRITY}});
+                        doc["snapshots"]["parent@1.0.0"] = json!({"dependencies":{"host":host}});
+                    }
+                    "optional" => {
+                        let provider = importer["dependencies"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("other")
+                            .unwrap();
+                        importer["optionalDependencies"]["other"] = provider;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            reject(&pair[0], &pair[1]);
+        }
+    }
+}
+
+#[test]
+fn a_matching_peer_suffix_cannot_change_the_published_alias_target() {
+    let runner = "12.29.0".parse().unwrap();
+    let before = locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let rules = json!({"host>leaf:prod":"2.0.0"});
+    let after = locksmith::WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner)
+        .unwrap();
+    let peers = json!({"leaf":"npm:actual@^2"});
+    let mut publication = RegistryMetadata::default();
+    publication
+        .insert(
+            &host_manifest(),
+            json!({"name":"host","version":"1.0.0","peerDependencies":peers,"dist":{
+                "integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"
+            }}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+
+    for (target, direct, accepted) in [
+        ("actual", "actual", true),
+        ("other", "actual", false),
+        ("other", "other", true),
+    ] {
+        let pin = format!("{target}@2.0.0");
+        let direct_pin = format!("{direct}@2.0.0");
+        let version = format!("1.0.0({pin})");
+        let mut base = lock(
+            json!({".":{"dependencies":{
+                "host":{"specifier":"1.0.0","version":version},
+                "leaf":{"specifier":format!("npm:{direct_pin}"),"version":direct_pin}
+            }}}),
+            {
+                let mut snapshots =
+                    json!({(format!("host@{version}")):{"dependencies":{"leaf":pin}},(&pin):{}});
+                snapshots[&direct_pin] = json!({});
+                snapshots
+            },
+        )
+        .project()
+        .unwrap()
+        .clone();
+        base["packages"]["host@1.0.0"] =
+            json!({"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":peers});
+        let mut donor = base.clone();
+        donor["overrides"] = rules.clone();
+        let baseline = (before.clone(), parse(base));
+        let candidate = (after.clone(), parse(donor));
+        let result = converge_edge(&baseline, &candidate, Some(&publication));
+        if accepted {
+            assert_eq!(result.unwrap().project(), candidate.1.project());
+        } else {
+            assert!(
+                matches!(
+                    &result,
+                    Err(LockfileError::ResolutionRequired { message, .. })
+                        if message == "recorded peer edge targets a different package than the published peer alias"
+                ),
+                "{result:?}"
+            );
+        }
+    }
+}

@@ -107,6 +107,32 @@ fn registry_endpoint(url: &str) -> Option<Uri> {
     Uri::from_parts(parts).ok()
 }
 
+fn same_registry_endpoint(left: &str, right: &str) -> bool {
+    left.trim_end_matches('/') == right.trim_end_matches('/')
+        || registry_endpoint(left)
+            .zip(registry_endpoint(right))
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// Compare the unscoped routes selected by two runners with the same project rc.
+pub(crate) fn same_default_registry(
+    sources: [(&Value, Option<&node_semver::Version>); 2],
+    rc: Option<&str>,
+) -> Result<bool> {
+    let [before, after] = sources.map(|(settings, version)| {
+        RegistrySettings::load(
+            settings,
+            ProjectRc::Git {
+                settings: rc,
+                credentials: None,
+            },
+            version,
+        )?
+        .registry("pnpm")
+    });
+    Ok(same_registry_endpoint(&before?, &after?))
+}
+
 fn normalize_registry_root(url: &str) -> Result<String> {
     let uri: Uri = url.parse().map_err(|_| "invalid registry URL in _auth")?;
     let authority = uri.authority().ok_or("invalid registry URL in _auth")?;
@@ -386,14 +412,9 @@ impl RegistrySettings {
             .or(scalar)
             .or(conventional);
         let mut routes = [legacy, early_modern, modern].into_iter().flatten();
-        self.ambiguous_default = routes.next().is_some_and(|first| {
-            routes.any(|url| {
-                first.trim_end_matches('/') != url.trim_end_matches('/')
-                    && registry_endpoint(first)
-                        .zip(registry_endpoint(url))
-                        .is_none_or(|(first, other)| first != other)
-            })
-        });
+        self.ambiguous_default = routes
+            .next()
+            .is_some_and(|first| routes.any(|url| !same_registry_endpoint(first, url)));
     }
 
     fn routes(config: &Value) -> Result<Routes> {

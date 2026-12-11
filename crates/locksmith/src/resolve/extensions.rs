@@ -91,6 +91,7 @@ enum Constraint<'a> {
     RetainOnly {
         group: &'static str,
         optional: bool,
+        optional_excluded: bool,
         spec: Option<std::borrow::Cow<'a, str>>,
         shadowed_optional: bool,
         shadowed_range: bool,
@@ -149,6 +150,7 @@ impl Constraint<'_> {
             Self::RetainOnly {
                 group,
                 optional,
+                optional_excluded,
                 spec,
                 shadowed_optional,
                 shadowed_range,
@@ -175,45 +177,51 @@ impl Constraint<'_> {
                 // the original dependency that shadows it. Under the
                 // checked recorded policy a present edge is a retention
                 // witness only; it cannot justify a replacement.
-                let retained = installed.is_none_or(|donor| {
-                    let release = pin::package_key(key);
-                    donor["packages"].get(release) == doc["packages"].get(release)
-                        && donor["snapshots"]
-                            .get(key)
-                            .is_some_and(|body| graph::dependency(body, name) == edge)
-                }) && match (edge, spec.as_deref()) {
-                    (None, None) => true,
-                    (None, Some(_)) => *optional,
-                    (Some(("optionalDependencies", _)), _)
-                        if *shadowed_optional
-                            && (!cfg.runner_semantics().native_resolver() || spec.is_none()) =>
-                    {
-                        true
-                    }
-                    (Some((recorded, _)), _)
-                        if *shadowed_range
-                            && (recorded == *group
-                                || recorded == "optionalDependencies" && *shadowed_optional) =>
-                    {
-                        true
-                    }
-                    (Some((recorded, reference)), Some(spec)) => {
-                        (recorded == *group
-                            || recorded == "optionalDependencies" && *shadowed_optional)
-                            && (snapshot_selector_matches(doc, cfg, name, spec, reference)
-                                || super::published::registry_tag(cfg, name, spec).is_some_and(
-                                    |(target, _)| {
-                                        pin::version_from_pin(
-                                            name,
-                                            target,
-                                            pin::package_key(reference),
-                                        )
-                                        .is_some_and(|v| cfg.valid_version(v))
-                                    },
-                                ))
-                    }
-                    (Some(_), None) => false,
-                };
+                let retains_excluded_edge =
+                    *optional_excluded && matches!(edge, Some(("optionalDependencies", _)));
+                let retained = !retains_excluded_edge
+                    && installed.is_none_or(|donor| {
+                        let release = pin::package_key(key);
+                        donor["packages"].get(release) == doc["packages"].get(release)
+                            && donor["snapshots"]
+                                .get(key)
+                                .is_some_and(|body| graph::dependency(body, name) == edge)
+                    })
+                    && match (edge, spec.as_deref()) {
+                        (None, None) => true,
+                        (None, Some(_)) => *optional,
+                        (Some(("optionalDependencies", _)), _)
+                            if *shadowed_optional
+                                && (!cfg.runner_semantics().native_resolver()
+                                    || spec.is_none()) =>
+                        {
+                            true
+                        }
+                        (Some((recorded, _)), _)
+                            if *shadowed_range
+                                && (recorded == *group
+                                    || recorded == "optionalDependencies"
+                                        && *shadowed_optional) =>
+                        {
+                            true
+                        }
+                        (Some((recorded, reference)), Some(spec)) => {
+                            (recorded == *group
+                                || recorded == "optionalDependencies" && *shadowed_optional)
+                                && (snapshot_selector_matches(doc, cfg, name, spec, reference)
+                                    || super::published::registry_tag(cfg, name, spec).is_some_and(
+                                        |(target, _)| {
+                                            pin::version_from_pin(
+                                                name,
+                                                target,
+                                                pin::package_key(reference),
+                                            )
+                                            .is_some_and(|v| cfg.valid_version(v))
+                                        },
+                                    ))
+                        }
+                        (Some(_), None) => false,
+                    };
                 if !retained {
                     let release = pin::package_key(key);
                     let lookup = if registry.is_some_and(|r| r.manifest_unavailable(release)) {
@@ -293,6 +301,7 @@ fn plan_inner(
             .push((selector.as_str(), body));
     }
     let overrides = manifest::Overrides::new(doc, cfg);
+    let ignores_optional = overrides.optional_exclusion()?;
     let baseline_rules = baseline.map(|(doc, cfg)| manifest::Overrides::new(doc, cfg));
     let mut baseline_publications = super::published::PublicationProjectionCache::default();
     let prior_instances = baseline.map(|(doc, _)| super::published::PriorInstances::new(doc));
@@ -397,6 +406,7 @@ fn plan_inner(
                         },
                         group: retention_group,
                         optional: extension.optional,
+                        optional_excluded: ignores_optional(name),
                         tag_requires_evidence: baseline_rules.as_ref().is_some_and(|previous| {
                             !overrides.same_applicable_rules(previous, name, parent, version)
                         }),
@@ -721,18 +731,42 @@ mod authored_group_contract {
 
     #[test]
     fn checked_repair_preserves_optional_omissions_and_non_promoting_peer_rules() {
-        for (overrides, optional, snapshots) in [
-            (json!({"host>leaf":"2.0.0"}), true, json!({})),
-            (json!({"host>leaf:optional":"-"}), true, json!({})),
+        for (overrides, optional, ignored, snapshots, accepted) in [
+            (json!({"host>leaf":"2.0.0"}), true, true, json!({}), true),
+            (
+                json!({"host>leaf:optional":"-"}),
+                true,
+                true,
+                json!({}),
+                true,
+            ),
             (
                 json!({"host>leaf:optional":"3.0.0"}),
                 true,
+                true,
+                json!({}),
+                true,
+            ),
+            (
+                json!({"host>leaf:optional":"3.0.0"}),
+                true,
+                true,
                 json!({"optionalDependencies":{"leaf":"1.0.0"}}),
+                false,
+            ),
+            (
+                json!({"host>leaf:optional":"3.0.0"}),
+                true,
+                false,
+                json!({"optionalDependencies":{"leaf":"1.0.0"}}),
+                true,
             ),
             (
                 json!({"host>leaf:peer":"^1"}),
                 false,
+                true,
                 json!({"dependencies":{"leaf":"1.0.0"}}),
+                true,
             ),
         ] {
             let mut fields = json!({"dependencies":{"leaf":"^1"}});
@@ -741,7 +775,7 @@ mod authored_group_contract {
             }
             let settings = json!({
                 "overrides":overrides,
-                "ignoredOptionalDependencies":["leaf"],
+                "ignoredOptionalDependencies": if ignored { &["leaf"][..] } else { &[][..] },
                 "packageExtensions":{"host":fields}
             });
             let config =
@@ -756,10 +790,19 @@ mod authored_group_contract {
                 .check_scope(&BTreeSet::from([".".into()]))
                 .unwrap();
             let mut repaired = doc.clone();
-            plan_scoped(&graph, &config, None)
-                .unwrap()
-                .apply(&mut repaired);
-            assert_eq!(repaired, doc, "{settings}");
+            let plan = plan_scoped(&graph, &config, None);
+            if accepted {
+                plan.unwrap().apply(&mut repaired);
+                assert_eq!(repaired, doc, "{settings}");
+            } else {
+                assert!(matches!(
+                    plan,
+                    Err(LockfileError::ResolutionRequired {
+                        request: Some(_),
+                        ..
+                    })
+                ));
+            }
         }
     }
 

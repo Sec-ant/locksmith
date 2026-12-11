@@ -2186,3 +2186,151 @@ fn unchanged_authored_optional_retains_its_compatible_pin_despite_competing_cand
         }
     }
 }
+
+#[test]
+fn optional_url_override_reuses_the_locked_tarball_under_another_alias() {
+    use locksmith::{RegistryMetadata, RegistryRequest, WorkspaceConfig};
+    let host = "host@6.0.0";
+    let url = "https://registry.example/assets/real@1.0.0.tgz";
+    let other = "https://registry.example/assets/other@1.0.0.tgz";
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let configuration = |value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":{"host>leaf:optional":value}}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let old = configuration("-");
+    let final_config = configuration(url);
+    let mut registry = RegistryMetadata::default();
+    registry.insert(
+        &RegistryRequest::Manifest { name: "host".into(), version: "6.0.0".into() },
+        json!({"name":"host","version":"6.0.0","optionalDependencies":{"leaf":"3.0.0"},
+            "dist":{"integrity":integrity,"tarball":"https://registry.example/host/-/host-6.0.0.tgz"}}),
+        "https://registry.example/", false,
+    ).unwrap();
+    for (locator, tarball, available, expected) in [
+        (url, url, true, true),
+        (other, url, true, false),
+        (url, "file:real.tgz", true, false),
+        (url, url, false, false),
+    ] {
+        let key = format!("real-package@{locator}");
+        let mut document = json!({"lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":{"host>leaf:optional":"-"},
+            "importers":{".":{"dependencies":{"host":{"specifier":"6.0.0","version":"6.0.0"}}}},
+            "packages":{host:{"resolution":{"integrity":integrity}}, &key:{
+                "version":"1.0.0","resolution":{"integrity":integrity,"tarball":tarball}}},
+            "snapshots":{host:{}}});
+        let mut manifest = json!({"dependencies":{"host":"6.0.0"}});
+        if available {
+            document["snapshots"][&key] = json!({});
+            manifest["dependencies"]["available"] = json!(locator);
+            document["importers"]["."]["dependencies"]["available"] =
+                json!({"specifier":locator,"version":key});
+        }
+        let lock = Lockfile::parse(&document.to_string()).unwrap();
+        let manifests = BTreeMap::from([(".".into(), manifest)]);
+        let result = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&old; 3],
+                configuration: &final_config,
+                patches: &BTreeMap::new(),
+                registry: Some(&registry),
+            }),
+        );
+        if expected {
+            let output = result.unwrap();
+            assert_eq!(
+                output.project().unwrap()["snapshots"][host]["optionalDependencies"]["leaf"],
+                key
+            );
+        } else {
+            assert!(
+                matches!(result, Err(LockfileError::ResolutionRequired { .. })),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ancestral_artifact_witness_keeps_its_own_package_and_exact_snapshot() {
+    use locksmith::WorkspaceConfig;
+    let host = "host@6.0.0";
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    for (selector, actual) in [
+        ("file:vendor/real@1.tgz", "real-package"),
+        ("file:vendor/real@1.tgz", "leaf"),
+        ("https://registry.example/assets/real@1.tgz", "@scope/real"),
+        ("https://registry.example/assets/real@1.tgz", "leaf"),
+    ] {
+        let key = format!("{actual}@{selector}");
+        let reference = if actual == "leaf" { selector } else { &key };
+        let other = format!("another@{selector}");
+        let rules = |selector| json!({"host>leaf:optional":selector});
+        let mut final_rules = rules(selector);
+        final_rules["unused>child:prod"] = json!("1.0.0");
+        let config = |rules| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":rules}),
+                &"12.29.0".parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let old = config(rules("-"));
+        let witnessed_rules = config(rules(selector));
+        let final_config = config(final_rules);
+        let manifest = json!({"dependencies":{"host":"6.0.0","available":selector}});
+        let manifests = BTreeMap::from([(".".into(), manifest)]);
+        let resolution =
+            json!({"version":"1.0.0","resolution":{"integrity":integrity,"tarball":selector}});
+        let data = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "overrides":rules("-"),"importers":{".":{"dependencies":{
+                "host":{"specifier":"6.0.0","version":"6.0.0"},
+                "available":{"specifier":selector, "version":&key}}}},
+            "packages":{host:{"resolution":{"integrity":integrity}}, &key:resolution, &other:resolution},
+            "snapshots":{host:{}, &key:{}, &other:{}}});
+        let branches = Lockfile::parse(&data.to_string()).unwrap();
+        for available in [true, false] {
+            let mut ancestor = data.clone();
+            ancestor["overrides"] = rules(selector);
+            ancestor["snapshots"][host] = json!({"optionalDependencies":{"leaf":reference}});
+            if !available {
+                ancestor["snapshots"].as_object_mut().unwrap().remove(&key);
+            }
+            let base = Lockfile::parse(&ancestor.to_string()).unwrap();
+            let result = merge(
+                &base,
+                &branches,
+                &branches,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&witnessed_rules, &old, &old],
+                    configuration: &final_config,
+                    patches: &BTreeMap::new(),
+                    registry: None,
+                }),
+            );
+            if available {
+                assert_eq!(
+                    result.unwrap().project().unwrap()["snapshots"][host]["optionalDependencies"]["leaf"],
+                    reference
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(LockfileError::ResolutionRequired { .. })),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}

@@ -345,7 +345,7 @@ impl PinSelector<'_, '_> {
             graph::section(mainline, "snapshots"),
         );
         let locator = old_key.package();
-        let (actual, _) = locator.as_str().rsplit_once('@')?;
+        let (actual, _) = pin::package_parts(locator.as_str())?;
         for &(source, key) in self.sources.candidates().get(actual).into_iter().flatten() {
             if source != side
                 || key.package() != locator
