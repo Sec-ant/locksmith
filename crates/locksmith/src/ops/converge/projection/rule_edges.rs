@@ -206,7 +206,7 @@ impl Projector<'_> {
                     self.config,
                     &self.overrides,
                     new_pkg,
-                    pkg,
+                    next,
                     name,
                     "original dependency declaration is needed to retain the baseline pin",
                 )?;
@@ -312,16 +312,13 @@ impl Projector<'_> {
                     || coverage == OverrideCoverage::Competing);
             let reason =
                 "package declaration is needed to verify a pin outside the extension constraint";
-            if verify_publication && !unpatched {
-                return Err(missing(&["snapshots", next, name], reason));
-            }
             if verify_publication {
                 let evidence = resolve::published::effective_dependency_declaration(
                     self.registry,
                     self.config,
                     &self.overrides,
                     new_pkg,
-                    pkg,
+                    next,
                     name,
                     reason,
                 )?;

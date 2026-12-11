@@ -672,7 +672,7 @@ pub(in crate::ops::converge) fn check_installed_rules(
                     after,
                     &current,
                     new_pkg,
-                    pkg,
+                    key,
                     name,
                     "original dependency declaration is needed to verify the installed competing override",
                 )?;
@@ -1005,6 +1005,16 @@ mod override_transition_contracts {
         assert!(check(&donor, Some(&registry)).is_err());
         donor["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
         check(&donor, Some(&registry)).unwrap();
+        let mut patched_donor = donor.clone();
+        let record = patched_donor["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove("host@1.0.0")
+            .unwrap();
+        patched_donor["snapshots"]["host@1.0.0(patch_hash=abc)"] = record;
+        assert!(matches!(check(&patched_donor, Some(&registry)),
+            Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == ["snapshots", "host@1.0.0(patch_hash=abc)", "leaf"]));
         // Both installed graphs can omit an edge removed by the old rule.
         // A changed role must still be checked with the publication.
         let mut removed = base.clone();

@@ -2,6 +2,24 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn installed_scope_reuses_checked_reachability_and_does_not_clone_unchanged_records() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"leaf":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"leaf@1.0.0":{"resolution":{"integrity":"leaf"}}},"snapshots":{"leaf@1.0.0":{}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut same = Cow::Borrowed(&original);
+    restore_baseline_orphans(&mut same, checked, None).unwrap();
+    assert!(matches!(same, Cow::Borrowed(_)));
+    let candidate =
+        json!({"lockfileVersion":"9.0","importers":{".":{}},"packages":{},"snapshots":{}});
+    let mut removed = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut removed, checked, None).unwrap();
+    assert!(matches!(removed, Cow::Borrowed(_)));
+}
+
+#[test]
 fn scoped_pruning_rejects_missing_or_invalid_preexisting_orphan_packages() {
     // Scoped pruning's contract preserves even package records that had
     // no importer or snapshot reference in the original graph.

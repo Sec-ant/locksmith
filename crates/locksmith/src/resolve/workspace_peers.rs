@@ -233,6 +233,7 @@ fn source_ownership<'a>(
     inputs: [&'a Value; 2],
     targets: &BTreeSet<&str>,
     owners: &mut BTreeMap<String, [BTreeSet<&'a str>; 2]>,
+    indexes: &mut Option<[graph::SourceOwnership<'a>; 2]>,
 ) {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("workspace_peer_source_ownership");
@@ -247,8 +248,9 @@ fn source_ownership<'a>(
     for &key in &missing {
         owners.insert(key.to_owned(), Default::default());
     }
-    for (side, doc) in inputs.into_iter().enumerate() {
-        graph::for_each_snapshot_owner(doc, &missing, |key, id| {
+    let indexes = indexes.get_or_insert_with(|| inputs.map(graph::SourceOwnership::new));
+    for (side, index) in indexes.iter_mut().enumerate() {
+        index.visit(&missing, |key, id| {
             owners.get_mut(key).expect("requested target")[side].insert(id);
         });
     }
@@ -275,6 +277,7 @@ pub(crate) fn reconcile_workspace_peers(
     let mut eligible = BTreeSet::new();
     let mut initial_owners = BTreeMap::<String, BTreeSet<String>>::new();
     let mut source_owners = BTreeMap::new();
+    let mut source_indexes = None;
     let mut retained = None;
     let mut cache = NativeClosureCache::default();
     loop {
@@ -325,7 +328,7 @@ pub(crate) fn reconcile_workspace_peers(
         }
         let docs = [inputs[0], inputs[1], &*current];
         let targets = owners.keys().copied().collect();
-        source_ownership(inputs, &targets, &mut source_owners);
+        source_ownership(inputs, &targets, &mut source_owners, &mut source_indexes);
         graph::for_each_snapshot_owner(&current, &targets, |key, id| {
             owners.get_mut(key).expect("requested target").insert(id);
         });
@@ -1270,9 +1273,20 @@ mod tests {
             }
         });
         let mut owners = BTreeMap::new();
-        source_ownership([&a, &b], &BTreeSet::from([first]), &mut owners);
+        let mut indexes = None;
+        source_ownership(
+            [&a, &b],
+            &BTreeSet::from([first]),
+            &mut owners,
+            &mut indexes,
+        );
         assert_eq!(owners.len(), 1);
-        source_ownership([&a, &b], &BTreeSet::from([first, late]), &mut owners);
+        source_ownership(
+            [&a, &b],
+            &BTreeSet::from([first, late]),
+            &mut owners,
+            &mut indexes,
+        );
         assert_eq!(
             owners[first],
             [BTreeSet::from(["."]), BTreeSet::from(["."])]

@@ -67,6 +67,17 @@ pub(super) fn converge(
             ));
         }
     }
+    if !no_orphans {
+        // Preserve the same baseline-scoped records as the mixed solver.
+        // Copy only if there is an actual difference from the installed graph.
+        let mut project = output
+            .take()
+            .map_or(std::borrow::Cow::Borrowed(donor), std::borrow::Cow::Owned);
+        graph::restore_baseline_orphans(&mut project, checked_base, Some(after))?;
+        if let std::borrow::Cow::Owned(project) = project {
+            output = Some(project);
+        }
+    }
     match output {
         Some(project) => Ok(baseline.converged_project(project, candidate)),
         None if baseline.environment() == candidate.environment() => Ok(candidate.clone()),

@@ -110,30 +110,50 @@ fn for_each_resolved_edge<'doc>(
 fn reverse_owners<'doc, 'target>(
     document: &'doc Value,
     targets: &BTreeSet<&'target str>,
-    mut visit: impl FnMut(&'target str, &'doc str),
+    visit: impl FnMut(&'target str, &'doc str),
 ) {
-    let parents = reverse_edges(document, "snapshots", false);
-    let roots = reverse_edges(document, "importers", true);
-    let mut visited = HashSet::new();
-    let mut pending = Vec::new();
-    let mut emitted = HashSet::new();
-    for &target in targets {
-        visited.clear();
-        emitted.clear();
-        pending.push(target);
-        while let Some(key) = pending.pop() {
-            if !visited.insert(key) {
-                continue;
-            }
-            if let Some(owners) = roots.get(key) {
-                for &id in owners {
-                    if emitted.insert(id) {
-                        visit(target, id);
+    ReverseOwners::new(document).visit(targets, visit);
+}
+
+struct ReverseOwners<'doc> {
+    parents: HashMap<&'doc str, Vec<&'doc str>>,
+    roots: HashMap<&'doc str, Vec<&'doc str>>,
+}
+
+impl<'doc> ReverseOwners<'doc> {
+    fn new(document: &'doc Value) -> Self {
+        Self {
+            parents: reverse_edges(document, "snapshots", false),
+            roots: reverse_edges(document, "importers", true),
+        }
+    }
+
+    fn visit<'target>(
+        &self,
+        targets: &BTreeSet<&'target str>,
+        mut visit: impl FnMut(&'target str, &'doc str),
+    ) {
+        let mut visited = HashSet::new();
+        let mut pending = Vec::new();
+        let mut emitted = HashSet::new();
+        for &target in targets {
+            visited.clear();
+            emitted.clear();
+            pending.push(target);
+            while let Some(key) = pending.pop() {
+                if !visited.insert(key) {
+                    continue;
+                }
+                if let Some(owners) = self.roots.get(key) {
+                    for &id in owners {
+                        if emitted.insert(id) {
+                            visit(target, id);
+                        }
                     }
                 }
-            }
-            if let Some(direct) = parents.get(key) {
-                pending.extend(direct.iter().copied());
+                if let Some(direct) = self.parents.get(key) {
+                    pending.extend(direct.iter().copied());
+                }
             }
         }
     }
@@ -145,49 +165,137 @@ fn reverse_owners<'doc, 'target>(
 fn batched_owners<'doc, 'target>(
     document: &'doc Value,
     targets: &BTreeSet<&'target str>,
-    mut visit: impl FnMut(&'target str, &'doc str),
+    visit: impl FnMut(&'target str, &'doc str),
 ) {
-    let Some(snapshots) = section(document, "snapshots") else {
-        return;
-    };
-    let mut graph = DiGraph::<(), ()>::new();
-    let nodes: HashMap<_, _> = snapshots
-        .keys()
-        .map(|key| (key.as_str(), graph.add_node(())))
-        .collect();
-    for_each_resolved_edge(document, "snapshots", false, |parent, child| {
-        graph.add_edge(nodes[parent], nodes[child], ());
-    });
-    let reachability = CondensedReachability::new(&graph);
-    let mut roots: HashMap<&str, Vec<NodeIndex>> = HashMap::new();
-    for_each_resolved_edge(document, "importers", true, |id, child| {
-        roots.entry(id).or_default().push(nodes[child]);
-    });
-    let roots: Vec<_> = roots.into_iter().collect();
-    let targets: Vec<_> = targets
-        .iter()
-        .filter_map(|&key| {
-            nodes
-                .get(key)
-                .map(|node| (key, reachability.component(*node)))
-        })
-        .collect();
-    let mut masks = reachability.masks();
-    for chunk in roots.chunks(u64::BITS as usize) {
-        masks.fill(0);
-        for (bit, (_, nodes)) in chunk.iter().enumerate() {
-            for node in nodes {
-                masks[reachability.component(*node)] |= 1u64 << bit;
+    BatchedOwners::new(document).visit(targets, visit);
+}
+
+struct BatchedOwners<'doc> {
+    nodes: HashMap<&'doc str, NodeIndex>,
+    reachability: CondensedReachability,
+    roots: Vec<(&'doc str, Vec<NodeIndex>)>,
+}
+
+impl<'doc> BatchedOwners<'doc> {
+    fn new(document: &'doc Value) -> Self {
+        let mut graph = DiGraph::<(), ()>::new();
+        let nodes: HashMap<_, _> = section(document, "snapshots")
+            .into_iter()
+            .flatten()
+            .map(|(key, _)| (key.as_str(), graph.add_node(())))
+            .collect();
+        for_each_resolved_edge(document, "snapshots", false, |parent, child| {
+            graph.add_edge(nodes[parent], nodes[child], ());
+        });
+        let reachability = CondensedReachability::new(&graph);
+        let mut roots: HashMap<&str, Vec<NodeIndex>> = HashMap::new();
+        for_each_resolved_edge(document, "importers", true, |id, child| {
+            roots.entry(id).or_default().push(nodes[child]);
+        });
+        let roots: Vec<_> = roots.into_iter().collect();
+        Self {
+            nodes,
+            reachability,
+            roots,
+        }
+    }
+
+    fn visit<'target>(
+        &self,
+        targets: &BTreeSet<&'target str>,
+        mut visit: impl FnMut(&'target str, &'doc str),
+    ) {
+        let reachability = &self.reachability;
+        let targets: Vec<_> = targets
+            .iter()
+            .filter_map(|&key| {
+                self.nodes
+                    .get(key)
+                    .map(|node| (key, reachability.component(*node)))
+            })
+            .collect();
+        let mut masks = reachability.masks();
+        for chunk in self.roots.chunks(u64::BITS as usize) {
+            masks.fill(0);
+            for (bit, (_, nodes)) in chunk.iter().enumerate() {
+                for node in nodes {
+                    masks[reachability.component(*node)] |= 1u64 << bit;
+                }
+            }
+            reachability.propagate(&mut masks);
+            for &(key, id) in &targets {
+                let mut mask = masks[id];
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    visit(key, chunk[bit].0);
+                    mask &= mask - 1;
+                }
             }
         }
-        reachability.propagate(&mut masks);
-        for &(key, id) in &targets {
-            let mut mask = masks[id];
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                visit(key, chunk[bit].0);
-                mask &= mask - 1;
+    }
+}
+
+/// Immutable sources may be queried repeatedly as adoption exposes new
+/// disputes. Retain only the graph index, not ownership for unseen targets.
+/// The staged graph continues to use the one-shot adaptive walk above.
+pub(crate) struct SourceOwnership<'doc> {
+    document: &'doc Value,
+    index: Option<SourceIndex<'doc>>,
+    dense: Option<bool>,
+    queried: bool,
+}
+
+enum SourceIndex<'doc> {
+    Reverse(ReverseOwners<'doc>),
+    Batched(BatchedOwners<'doc>),
+}
+
+impl<'doc> SourceOwnership<'doc> {
+    pub(crate) fn new(document: &'doc Value) -> Self {
+        Self {
+            document,
+            index: None,
+            dense: None,
+            queried: false,
+        }
+    }
+
+    fn dense_query(document: &Value, targets: usize) -> Option<bool> {
+        let importers = section(document, "importers")?;
+        (targets > importers.len().div_ceil(u64::BITS as usize) + 2)
+            .then(|| prefer_index(document, importers))
+    }
+
+    pub(crate) fn visit<'target>(
+        &mut self,
+        targets: &BTreeSet<&'target str>,
+        visit: impl FnMut(&'target str, &'doc str),
+    ) {
+        // Large workspaces usually discover every disputed target in the
+        // first pass. Preserve the existing transient, adaptive traversal
+        // rather than retaining both source indexes on that common path.
+        // Small workspaces use a reusable reverse index immediately,
+        // avoiding repeated large forward scans through unrelated roots.
+        if !self.queried
+            && section(self.document, "importers").is_some_and(|roots| roots.len() >= 64)
+        {
+            self.queried = true;
+            for_each_snapshot_owner(self.document, targets, visit);
+            return;
+        }
+        self.queried = true;
+        if self.dense.is_none() {
+            self.dense = Self::dense_query(self.document, targets.len());
+            if self.dense == Some(true) {
+                self.index = Some(SourceIndex::Batched(BatchedOwners::new(self.document)));
             }
+        }
+        match self
+            .index
+            .get_or_insert_with(|| SourceIndex::Reverse(ReverseOwners::new(self.document)))
+        {
+            SourceIndex::Reverse(index) => index.visit(targets, visit),
+            SourceIndex::Batched(index) => index.visit(targets, visit),
         }
     }
 }
@@ -266,6 +374,30 @@ mod tests {
                 assert!(actual.entry(key.to_owned()).or_default().insert(id));
             });
             assert_eq!(actual, expected);
+            // An immutable index must answer late disputes with exactly
+            // the same owners, regardless of the original query strategy.
+            actual.clear();
+            let mut index = SourceOwnership::new(document);
+            for &target in &targets {
+                index.visit(&BTreeSet::from([target]), |key, id| {
+                    assert!(actual.entry(key.to_owned()).or_default().insert(id));
+                });
+            }
+            assert_eq!(actual, expected);
+            actual.clear();
+            let mut index = SourceOwnership::new(document);
+            let first = BTreeSet::from(["a@1.0.0"]);
+            index.visit(&first, |key, id| {
+                assert!(actual.entry(key.to_owned()).or_default().insert(id));
+            });
+            assert_eq!(actual, oracle(document, &first));
+            for _ in 0..2 {
+                actual.clear();
+                index.visit(&targets, |key, id| {
+                    assert!(actual.entry(key.to_owned()).or_default().insert(id));
+                });
+                assert_eq!(actual, expected);
+            }
         };
         check(&document, BTreeSet::new());
         check(&document, BTreeSet::from(["a@1.0.0"]));

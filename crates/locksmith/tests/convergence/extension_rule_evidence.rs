@@ -765,6 +765,25 @@ fn competing_overrides_verify_the_published_role_without_trusting_the_installed_
         ),
         "{error}"
     );
+    // A group-qualified change takes the direct publication-role path,
+    // rather than the competing extension verification path above. Both
+    // require the actual instance's declaration, never the unpatched one.
+    let runner: node_semver::Version = "12.25.1".parse().unwrap();
+    let mut group_base = patched_before.clone();
+    group_base.0.pnpm_version = Some(runner.clone());
+    let mut group_candidate = patch(configured_edge(
+        "dependencies",
+        None,
+        "1.0.0",
+        Some(json!({"host>extra:optional":"2.0.0"})),
+        false,
+    ));
+    group_candidate.0.pnpm_version = Some(runner);
+    let error = converge_edge(&group_base, &group_candidate, Some(&raw)).unwrap_err();
+    assert!(
+        matches!(error, LockfileError::ResolutionRequired { request: None, path, .. }
+        if path == ["snapshots", "host@1.0.0(patch_hash=abc)", "extra"])
+    );
 }
 
 #[test]

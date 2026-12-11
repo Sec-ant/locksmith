@@ -1,6 +1,6 @@
 //! Repair ordinary dependencies declared by a package extension when the final
 //! workspace overrides their version independently of the published range.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
     LockfileError, Value, WorkspaceConfig, model::catalog, model::config, model::graph,
@@ -92,9 +92,21 @@ fn plan_inner(
             .push((selector.as_str(), body));
     }
     let overrides = manifest::Overrides::new(doc, cfg);
+    // Publication evidence is demanded only for a release with an instance
+    // this plan is allowed to edit. A package-only record or patched instance
+    // cannot witness a correction, even if its extension selector matches.
+    let eligible = |(key, _): &(&String, &Value)| {
+        reachable.is_none_or(|c| c.snapshots.contains(*key)) && patch::hash_in_key(key).is_none()
+    };
+    let editable: HashSet<_> = graph::section(doc, "snapshots")
+        .into_iter()
+        .flatten()
+        .filter(eligible)
+        .map(|(key, _)| pin::package_key(key))
+        .collect();
     let mut constraints = HashMap::new();
     for (release, pkg) in graph::section(doc, "packages").into_iter().flatten() {
-        if reachable.is_some_and(|c| !c.packages.contains(release)) {
+        if !editable.contains(release.as_str()) {
             continue;
         }
         let Some((parent, version)) = release.rsplit_once('@') else {
@@ -177,16 +189,14 @@ fn plan_inner(
     }
     let peers = peer::Merger::new([Some(doc), installed, None]);
     let mut needed = BTreeSet::new();
-    for (key, body) in graph::section(doc, "snapshots").into_iter().flatten() {
-        if reachable.is_some_and(|c| !c.snapshots.contains(key)) {
-            continue;
-        }
+    for (key, body) in graph::section(doc, "snapshots")
+        .into_iter()
+        .flatten()
+        .filter(eligible)
+    {
         let Some(targets) = constraints.get(pin::package_key(key)) else {
             continue;
         };
-        if patch::hash_in_key(key).is_some() {
-            continue;
-        }
         let mut changes = Vec::new();
         for (name, constraint) in targets {
             let edge = graph::dependency(body, name);
@@ -476,6 +486,25 @@ mod authored_group_contract {
         };
         assert!(matches!(
             plan_for(&doc, None),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+        // Package records without an editable instance cannot require
+        // publication metadata, even when the selector matches exactly.
+        let mut ineligible = doc.clone();
+        let host = ineligible["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove("host@1.0.0")
+            .unwrap();
+        assert!(plan_for(&ineligible, None).unwrap().is_empty());
+        ineligible["snapshots"]["host@1.0.0(patch_hash=abc)"] = host.clone();
+        assert!(plan_for(&ineligible, None).unwrap().is_empty());
+        ineligible["snapshots"]["host@1.0.0"] = host;
+        assert!(matches!(
+            plan_for(&ineligible, None),
             Err(LockfileError::ResolutionRequired {
                 request: Some(_),
                 ..

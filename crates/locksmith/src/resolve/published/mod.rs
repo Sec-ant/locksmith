@@ -396,6 +396,11 @@ pub(crate) fn effective_dependency_declaration(
     name: &str,
     reason: &str,
 ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
+    // Registry metadata describes the unpatched publication, not an
+    // instance whose authored dependency selectors can have been patched.
+    if patch::hash_in_key(key).is_some() {
+        return Err(missing(&["snapshots", key, name], reason));
+    }
     let key = pin::package_key(key);
     let path = ["snapshots", key, name];
     let raw = published_manifest(registry, config, package, key, &path, reason)?;

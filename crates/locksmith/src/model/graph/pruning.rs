@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::{
     DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
-    closure_with_snapshots, section,
+    closure_with_snapshots, reachable_refs, section,
 };
 use crate::{
     DocumentKind, LockfileError, Value,
@@ -278,6 +278,47 @@ pub(crate) fn prune_scoped(
         drop_pkgs.retain(|k| !old_packages.contains(k));
     }
     drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
+}
+
+/// An installed-graph retry starts with a different source of records from a
+/// normal scoped edit. Restore the original unrelated records and their
+/// closure before applying the same scoped completion policy. The selected
+/// installed records remain authoritative at shared identities.
+pub(crate) fn restore_baseline_orphans(
+    document: &mut std::borrow::Cow<'_, Value>,
+    checked: super::CheckedGraph<'_, '_>,
+    config: Option<&crate::WorkspaceConfig>,
+) -> Result<(), LockfileError> {
+    let kind = checked.kind();
+    let baseline = checked.document();
+    // If every original record is already present there is nothing to
+    // restore. Otherwise reuse the checked graph's reference invariants;
+    // discovering old orphans does not require validating every package again.
+    if ["snapshots", "packages"].into_iter().all(|section| {
+        super::section(baseline, section)
+            .into_iter()
+            .flatten()
+            .all(|(key, _)| document[section].get(key).is_some())
+    }) {
+        return Ok(());
+    }
+    let (snaps, pkgs) = reachable_refs(baseline, true);
+    let roots = collect_unreached_set(baseline, "snapshots", &snaps);
+    let mut packages = collect_unreached_set(baseline, "packages", &pkgs);
+    if roots.is_empty() && packages.is_empty() {
+        return Ok(());
+    }
+    let document = document.to_mut();
+    let closure = closure_with_snapshots(baseline, None, kind, &BTreeSet::new(), &roots)?;
+    packages.extend(closure.packages);
+    for (section, records) in [("snapshots", closure.snapshots), ("packages", packages)] {
+        for key in records {
+            if document[section].get(&key).is_none() {
+                document[section][&key] = baseline[section][&key].clone();
+            }
+        }
+    }
+    prune_scoped(document, kind, baseline, config)
 }
 
 fn collect_unreached<K: Eq + std::hash::Hash + std::borrow::Borrow<str>>(

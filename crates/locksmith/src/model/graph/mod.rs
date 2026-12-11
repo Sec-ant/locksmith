@@ -3,11 +3,12 @@ mod condensed;
 pub(crate) use condensed::CondensedReachability;
 mod ownership;
 mod phases;
-pub(crate) use ownership::for_each_snapshot_owner;
+pub(crate) use ownership::{SourceOwnership, for_each_snapshot_owner};
 mod pruning;
 pub(crate) use phases::{CheckedGraph, RawGraph, RepairableGraph, ScopedGraph};
 pub(crate) use pruning::{
     complete, prune, prune_orphans, prune_scoped, refresh_merged_optional, refresh_optional,
+    restore_baseline_orphans,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};

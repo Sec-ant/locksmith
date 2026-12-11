@@ -736,7 +736,13 @@ mod finishing_contracts {
             doc["snapshots"][format!("ordinary@{ordinary}")] = json!({});
             Lockfile::parse(&doc.to_string()).unwrap()
         };
-        let base = graph("1.0.0", "1.0.0");
+        let mut base = graph("1.0.0", "1.0.0");
+        let document = base.document_mut(DocumentKind::Project).unwrap();
+        for release in ["unused@1.0.0", "unused-child@1.0.0", "package-only@1.0.0"] {
+            document["packages"][release] = json!({"resolution":{"integrity":release}});
+        }
+        document["snapshots"]["unused@1.0.0"] = json!({"dependencies":{"unused-child":"1.0.0"}});
+        document["snapshots"]["unused-child@1.0.0"] = json!({"dependencies":{"unused":"1.0.0"}});
         let candidate = graph("2.0.0", "2.0.0");
         let mut mixed = candidate.project().unwrap().clone();
         mixed["importers"]["app"] = base.project().unwrap()["importers"]["app"].clone();
@@ -762,6 +768,7 @@ mod finishing_contracts {
             )
             .is_err()
         );
+        let mut pruned = staged.clone();
         finish_converged_project(&mut staged, &base, &candidate, options, inputs).unwrap();
         let doc = staged.project().unwrap();
         assert_eq!(
@@ -776,7 +783,33 @@ mod finishing_contracts {
             doc["importers"]["."]["dependencies"]["ordinary"]["version"],
             "1.0.0"
         );
+        for (section, keys) in [
+            ("snapshots", vec!["unused@1.0.0", "unused-child@1.0.0"]),
+            (
+                "packages",
+                vec!["unused@1.0.0", "unused-child@1.0.0", "package-only@1.0.0"],
+            ),
+        ] {
+            for key in keys {
+                assert_eq!(doc[section][key], base.project().unwrap()[section][key]);
+            }
+        }
         staged.validate(Default::default()).unwrap();
+        finish_converged_project(
+            &mut pruned,
+            &base,
+            &candidate,
+            ConvergeOptions {
+                no_orphans: true,
+                ..options
+            },
+            inputs,
+        )
+        .unwrap();
+        let pruned = pruned.project().unwrap();
+        assert!(pruned["snapshots"].get("unused@1.0.0").is_none());
+        assert!(pruned["packages"].get("unused-child@1.0.0").is_none());
+        assert!(pruned["packages"].get("package-only@1.0.0").is_none());
     }
 
     #[test]
