@@ -2448,7 +2448,7 @@ fn final_link_witness_preserves_parentheses_in_the_directory_name() {
 fn ordinary_link_replacements_keep_the_exact_directory_and_require_a_selected_target() {
     use locksmith::WorkspaceConfig;
     let host = "host@6.0.0";
-    let merge_link = |from: &str, final_rules: Value, donor: Option<&str>| {
+    let with_donors = |from: &str, final_rules: Value, donors: [Option<&str>; 2]| {
         let original = json!({"host>leaf":from});
         let settings = |rules| {
             WorkspaceConfig::from_pnpm_version(
@@ -2467,25 +2467,26 @@ fn ordinary_link_replacements_keep_the_exact_directory_and_require_a_selected_ta
         };
         let old = settings(original.clone());
         let start = lock(&original, from);
-        let witness_rules = if donor.is_some() {
-            &final_rules
-        } else {
-            &original
-        };
-        let witness_config = settings(witness_rules.clone());
-        let ancestor = lock(witness_rules, donor.unwrap_or(from));
+        let [(base, base_rules), (other, other_rules)] = donors.map(|donor| {
+            let rules = if donor.is_some() {
+                &final_rules
+            } else {
+                &original
+            };
+            (lock(rules, donor.unwrap_or(from)), settings(rules.clone()))
+        });
         let mut combined = final_rules;
         combined["unused>child:prod"] = json!("1.0.0");
         let config = settings(combined);
         let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"6.0.0"}}))]);
         merge(
-            &ancestor,
+            &base,
             &start,
-            &start,
+            &other,
             Some(&MergeContext {
                 target: MergeTarget::Ours,
                 manifests: &manifests,
-                configurations: [&witness_config, &old, &old],
+                configurations: [&base_rules, &old, &other_rules],
                 configuration: &config,
                 patches: &BTreeMap::new(),
                 registry: None,
@@ -2495,6 +2496,7 @@ fn ordinary_link_replacements_keep_the_exact_directory_and_require_a_selected_ta
             merged.project().unwrap()["snapshots"][host]["optionalDependencies"]["leaf"].clone()
         })
     };
+    let merge_link = |from, rules, donor| with_donors(from, rules, [donor, None]);
     let plain = "link:vendor/real";
     for literal in [
         "link:vendor/real(1)",
@@ -2519,6 +2521,17 @@ fn ordinary_link_replacements_keep_the_exact_directory_and_require_a_selected_ta
             merge_link(plain, conditional.clone(), Some(literal)).unwrap(),
             literal
         );
+        let unrelated = Some("link:vendor/unrelated");
+        for donors in [[Some(literal), unrelated], [unrelated, Some(literal)]] {
+            assert_eq!(
+                with_donors(plain, conditional.clone(), donors).unwrap(),
+                literal
+            );
+        }
+        assert!(matches!(
+            with_donors(plain, conditional.clone(), [unrelated, Some(plain)]),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
         for (rules, donor) in [
             (conditional.clone(), None),
             (conditional, Some("link:vendor/unrelated")),

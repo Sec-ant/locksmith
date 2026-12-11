@@ -399,12 +399,35 @@ impl SnapshotRepair<'_, '_> {
         let before = sources.inputs[side]
             .rules
             .relevant(name, parent_name, parent_version);
+        // Changing one local path to another requires evidence for the
+        // specific destination. Competing conditional replacements need
+        // the published declaration to decide which one actually applied.
+        let admits_witness = |locked: &str| {
+            if !locked.starts_with("link:") {
+                return true;
+            }
+            let mut applicable = after
+                .iter()
+                .filter(|rule| !rule.excludes_group(group))
+                .peekable();
+            applicable.peek().is_some()
+                && applicable.all(|rule| {
+                    rule.value
+                        .as_str()
+                        .is_some_and(|target| same_link_target(target, locked))
+                })
+        };
         if sources.inputs[side].rules.same_applicable_rules(
             &sources.final_rules,
             name,
             parent_name,
             parent_version,
-        ) {
+        ) && (!after.iter().any(|rule| {
+            rule.value
+                .as_str()
+                .is_some_and(|spec| spec.starts_with("link:"))
+        }) || admits_witness(reference))
+        {
             return Ok(expected);
         }
         // The same package release in another peer context can
@@ -441,24 +464,7 @@ impl SnapshotRepair<'_, '_> {
                 .get(group)?
                 .get(name)?
                 .as_str()
-        });
-        // Changing one local path to another requires evidence for the
-        // specific destination. Competing conditional replacements need
-        // the published declaration to decide which one actually applied.
-        let locked_reference = locked_reference.filter(|locked| {
-            if !locked.starts_with("link:") {
-                return true;
-            }
-            let mut applicable = after
-                .iter()
-                .filter(|rule| !rule.excludes_group(group))
-                .peekable();
-            applicable.peek().is_some()
-                && applicable.all(|rule| {
-                    rule.value
-                        .as_str()
-                        .is_some_and(|target| same_link_target(target, locked))
-                })
+                .filter(|reference| admits_witness(reference))
         });
         if let Some(reference) = locked_reference {
             let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
