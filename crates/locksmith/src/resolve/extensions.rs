@@ -53,7 +53,7 @@ pub(crate) fn plan_scoped(
 }
 
 enum Constraint<'a> {
-    Exact {
+    Selector {
         authored_group: Option<&'static str>,
         spec: std::borrow::Cow<'a, str>,
     },
@@ -92,6 +92,7 @@ fn plan_inner(
             .push((selector.as_str(), body));
     }
     let overrides = manifest::Overrides::new(doc, cfg);
+    let mut publications = super::published::PublicationProjectionCache::default();
     // Publication evidence is demanded only for a release with an instance
     // this plan is allowed to edit. A package-only record or patched instance
     // cannot witness a correction, even if its extension selector matches.
@@ -140,20 +141,19 @@ fn plan_inner(
                 {
                     Some(Constraint::InstalledWitness(donor))
                 } else {
-                    super::published::effective_ordinary_declaration(
-                        registry,
-                        cfg,
-                        &overrides,
-                        pkg,
-                        release,
-                        name,
-                        "original declaration is needed to repair a group-qualified extension",
-                    )?
-                    .filter(|role| role.overridden)
-                    .map(|role| Constraint::Exact {
-                        authored_group: Some(role.group),
-                        spec: std::borrow::Cow::Owned(role.specifier),
-                    })
+                    publications
+                        .ordinary(
+                            (registry, cfg, &overrides),
+                            pkg,
+                            release,
+                            name,
+                            "original declaration is needed to repair a group-qualified extension",
+                        )?
+                        .filter(|role| role.overridden)
+                        .map(|role| Constraint::Selector {
+                            authored_group: Some(role.group),
+                            spec: std::borrow::Cow::Owned(role.specifier),
+                        })
                 }
             } else if manifest::OverrideTarget::all_unconditional(&relevant) {
                 let Some(declaration) = value.as_str() else {
@@ -161,7 +161,7 @@ fn plan_inner(
                 };
                 overrides
                     .apply(&identity, ".", name, declaration, Some("dependencies"))?
-                    .map(|spec| Constraint::Exact {
+                    .map(|spec| Constraint::Selector {
                         authored_group: None,
                         spec,
                     })
@@ -170,10 +170,14 @@ fn plan_inner(
             };
             if let Some(constraint) = constraint
                 && match &constraint {
-                    Constraint::Exact { spec, .. } => pin::alias(spec)
-                        .map_or(spec.as_ref(), |(_, v)| v)
-                        .parse::<node_semver::Version>()
-                        .is_ok(),
+                    Constraint::Selector {
+                        authored_group,
+                        spec,
+                    } => {
+                        let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
+                        selector.parse::<node_semver::Version>().is_ok()
+                            || authored_group.is_some() && cfg.valid_range(selector)
+                    }
                     Constraint::InstalledWitness(_) => true,
                 }
             {
@@ -201,7 +205,7 @@ fn plan_inner(
         for (name, constraint) in targets {
             let edge = graph::dependency(body, name);
             let (authored_group, spec) = match constraint {
-                Constraint::Exact {
+                Constraint::Selector {
                     authored_group,
                     spec,
                 } => (*authored_group, spec),
@@ -233,6 +237,19 @@ fn plan_inner(
             }
             if edge.is_some_and(|(_, pin)| catalog::accepts_pin(name, spec, pin, doc, cfg)) {
                 continue;
+            }
+            // Publication-backed ranges must be checked even when the
+            // correction planner cannot construct a unique exact pin.
+            // Never silently report success for a contradictory witness.
+            if pin::alias(spec)
+                .map_or(spec.as_ref(), |(_, v)| v)
+                .parse::<node_semver::Version>()
+                .is_err()
+            {
+                return Err(crate::model::error::missing(
+                    &["snapshots", key, name],
+                    format!("recorded dependency does not satisfy the verified selector {spec}"),
+                ));
             }
             let pin = peers
                 .exact_override([key], cfg, name, spec)
@@ -521,6 +538,24 @@ mod authored_group_contract {
             "2.0.0"
         );
         assert!(plan_for(&doc, Some(&registry)).unwrap().is_empty());
+        let ranged = json!({"overrides":{"host>leaf:prod":"^2"},"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+        let ranged_config =
+            WorkspaceConfig::from_pnpm_version(&ranged, &"12.25.1".parse().unwrap()).unwrap();
+        let mut ranged_doc = doc.clone();
+        ranged_doc["overrides"] = ranged["overrides"].clone();
+        let range_plan = |doc: &Value| {
+            super::plan(
+                graph::RawGraph::new(doc, DocumentKind::Project),
+                &ranged_config,
+                None,
+                Some(&registry),
+            )
+        };
+        assert!(range_plan(&ranged_doc).unwrap().is_empty());
+        ranged_doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "1.0.0".into();
+        assert!(
+            matches!(range_plan(&ranged_doc), Err(LockfileError::ResolutionRequired { request:None, path, .. }) if path == ["snapshots","host@1.0.0","leaf"])
+        );
         // The planner must not invent an authored selector from a malformed
         // extension value, even when an unconditional override is present.
         let malformed = json!({"overrides":{"host>leaf":"2.0.0"},

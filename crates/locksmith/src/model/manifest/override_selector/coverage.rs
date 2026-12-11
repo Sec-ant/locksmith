@@ -1,11 +1,55 @@
 //! Strict selector containment compares unions of release intervals and
 //! prerelease intervals for explicitly admitted version cores.
 use super::{Comparator, ComparatorSets, Operator, VersionCore, core};
-use node_semver::Identifier;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 type ReleasePoint = (u64, u64, u128);
-type PrePoint = Vec<Identifier>;
+type PrePoint = Vec<PreIdentifier>;
+
+/// The JS backport compares digit strings as Number (IEEE-754), while
+/// native pnpm's subset implementation parses u64 and otherwise treats a
+/// segment as alphanumeric. Keep each runner's actual ordering, including
+/// numeric-before-alphanumeric and the distinct overflow boundary.
+#[derive(Clone, Copy)]
+pub(super) enum IdentifierPolicy {
+    Js,
+    Native,
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum PreIdentifier {
+    /// Native integers or positive IEEE-754 bit patterns under one policy.
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl PreIdentifier {
+    fn parse(part: &str, policy: IdentifierPolicy) -> Self {
+        if !part.is_empty()
+            && (part == "0" || !part.starts_with('0'))
+            && part.bytes().all(|b| b.is_ascii_digit())
+        {
+            match policy {
+                IdentifierPolicy::Native => {
+                    if let Ok(n) = part.parse::<u64>() {
+                        return Self::Numeric(n);
+                    }
+                }
+                IdentifierPolicy::Js => {
+                    return Self::Numeric(
+                        part.parse::<f64>()
+                            .expect("validated decimal digits")
+                            .to_bits(),
+                    );
+                }
+            }
+        }
+        Self::AlphaNumeric(part.to_owned())
+    }
+}
 
 #[derive(Clone)]
 struct Interval<P> {
@@ -78,7 +122,7 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    pub(super) fn new(sets: &ComparatorSets) -> Self {
+    pub(super) fn new(sets: &ComparatorSets, policy: IdentifierPolicy) -> Self {
         let mut releases = Vec::new();
         let mut prereleases: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for set in sets {
@@ -92,7 +136,7 @@ impl Coverage {
                 .map(|c| core(&c.version))
                 .collect();
             for tuple in admitted {
-                if let Some(interval) = prerelease_interval(tuple, &bounds) {
+                if let Some(interval) = prerelease_interval(tuple, &bounds, policy) {
                     prereleases.entry(tuple).or_default().push(interval);
                 }
             }
@@ -141,10 +185,13 @@ fn release_interval(bounds: &[&Comparator]) -> Option<Interval<ReleasePoint>> {
     result.nonempty().then_some(result)
 }
 
-fn prerelease_interval(tuple: VersionCore, bounds: &[&Comparator]) -> Option<Interval<PrePoint>> {
-    use std::cmp::Ordering;
+fn prerelease_interval(
+    tuple: VersionCore,
+    bounds: &[&Comparator],
+    policy: IdentifierPolicy,
+) -> Option<Interval<PrePoint>> {
     let mut result = Interval {
-        low: vec![Identifier::Numeric(0)],
+        low: vec![PreIdentifier::parse("0", policy)],
         high: None,
     };
     for bound in bounds {
@@ -171,18 +218,10 @@ fn prerelease_interval(tuple: VersionCore, bounds: &[&Comparator]) -> Option<Int
             .pre_release
             .to_string()
             .split('.')
-            .map(|part| {
-                if (part == "0" || !part.starts_with('0'))
-                    && let Ok(n) = part.parse::<u64>()
-                {
-                    Identifier::Numeric(n)
-                } else {
-                    Identifier::AlphaNumeric(part.to_owned())
-                }
-            })
+            .map(|part| PreIdentifier::parse(part, policy))
             .collect();
         let mut next = point.clone();
-        next.push(Identifier::Numeric(0));
+        next.push(PreIdentifier::parse("0", policy));
         match bound.operator {
             Operator::Equal => {
                 result.lower(point);
@@ -203,7 +242,7 @@ mod tests {
     use crate::model::manifest::override_selector::NpmRange;
 
     fn coverage(text: &str) -> Coverage {
-        Coverage::new(&NpmRange::parse(text).unwrap().parsed)
+        Coverage::new(&NpmRange::parse(text).unwrap().parsed, IdentifierPolicy::Js)
     }
 
     #[test]
@@ -259,6 +298,21 @@ mod tests {
             ("1.0.0-alpha.0", ">1.0.0-alpha <=1.0.0-alpha.0", true),
             ("^1", "1.0.0-alpha 2.0.0-alpha", true),
             ("^1", ">=1.0.0-alpha >=2.0.0-alpha <2", true),
+            (
+                ">=1.0.0-18446744073709551616 <1.0.0",
+                ">=1.0.0-0a <1.0.0",
+                true,
+            ),
+            (
+                ">=1.0.0-0a <1.0.0",
+                ">=1.0.0-18446744073709551616 <1.0.0",
+                false,
+            ),
+            (
+                ">=1.0.0-99999999999999999999 <1.0.0",
+                ">=1.0.0-100000000000000000000 <1.0.0",
+                true,
+            ),
         ] {
             assert_eq!(
                 coverage(dom).covers(&coverage(sub)),
@@ -266,5 +320,27 @@ mod tests {
                 "{sub} ⊆ {dom}"
             );
         }
+    }
+
+    #[test]
+    fn prerelease_overflow_matches_each_runners_identifier_domain() {
+        let large = ">=1.0.0-18446744073709551616 <1.0.0";
+        let alpha = ">=1.0.0-0a <1.0.0";
+        let parsed =
+            |text: &str, policy| Coverage::new(&NpmRange::parse(text).unwrap().parsed, policy);
+        assert!(parsed(large, IdentifierPolicy::Js).covers(&parsed(alpha, IdentifierPolicy::Js)));
+        assert!(!parsed(alpha, IdentifierPolicy::Js).covers(&parsed(large, IdentifierPolicy::Js)));
+        assert!(
+            parsed(alpha, IdentifierPolicy::Native)
+                .covers(&parsed(large, IdentifierPolicy::Native))
+        );
+        assert!(
+            !parsed(large, IdentifierPolicy::Native)
+                .covers(&parsed(alpha, IdentifierPolicy::Native))
+        );
+        let lower = ">=1.0.0-99999999999999999999 <1.0.0";
+        let higher = ">=1.0.0-100000000000000000000 <1.0.0";
+        assert!(parsed(lower, IdentifierPolicy::Js).covers(&parsed(higher, IdentifierPolicy::Js)));
+        assert!(parsed(higher, IdentifierPolicy::Js).covers(&parsed(lower, IdentifierPolicy::Js)));
     }
 }

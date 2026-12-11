@@ -2,6 +2,35 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn installed_scope_keeps_existing_reference_identity_when_restoring_other_orphans() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{}},"packages":{
+        "alias@child@1.0.0":{"resolution":{"integrity":"alias"}},
+        "other@1.0.0":{"resolution":{"integrity":"other"}},
+        "parent@1.0.0":{"resolution":{"integrity":"parent"}}},
+        "snapshots":{"alias@child@1.0.0":{},"other@1.0.0":{},
+            "parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"alias":{"specifier":"npm:child@1.0.0","version":"child@1.0.0"},"local":{"specifier":"workspace:*","version":"link:local"}}},"local":{}},
+        "packages":{"child@1.0.0":{"resolution":{"integrity":"child"}}},"snapshots":{"child@1.0.0":{}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None).unwrap();
+    assert_eq!(result["importers"], candidate["importers"]);
+    assert_eq!(
+        schema::snapshot_key("alias", "child@1.0.0", section(&result, "snapshots")),
+        "child@1.0.0"
+    );
+    assert!(result["snapshots"].get("alias@child@1.0.0").is_none());
+    assert!(result["snapshots"].get("parent@1.0.0").is_none());
+    assert_eq!(result["snapshots"]["other@1.0.0"], json!({}));
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}
+
+#[test]
 fn installed_scope_reuses_checked_reachability_and_does_not_clone_unchanged_records() {
     use std::borrow::Cow;
     let original = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"leaf":{"specifier":"1.0.0","version":"1.0.0"}}}},

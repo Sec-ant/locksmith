@@ -201,16 +201,19 @@ impl Projector<'_> {
                 .map(|(group, spec)| (spec, Some(group)))
                 .or((coverage == OverrideCoverage::Fixed).then_some(("*", None)));
             let (mut constraint, mut published_role) = if needs_declaration {
-                let role = resolve::published::effective_dependency_declaration(
-                    self.registry,
-                    self.config,
-                    &self.overrides,
+                PublicationRole::verified_for_instance(
+                    &mut self.publications[1],
+                    (self.registry, self.config, &self.overrides),
                     new_pkg,
-                    next,
-                    name,
-                    "original dependency declaration is needed to retain the baseline pin",
-                )?;
-                PublicationRole::constraint_for_instance(role, next, name, &mut self.peers)?
+                    [
+                        next,
+                        name,
+                        "original dependency declaration is needed to retain the baseline pin",
+                    ],
+                    installed_edge.map(|(_, reference)| reference),
+                    &mut self.peers,
+                )
+                .map(|(spec, role, _)| (spec, role))?
             } else {
                 (
                     match known {
@@ -313,22 +316,16 @@ impl Projector<'_> {
             let reason =
                 "package declaration is needed to verify a pin outside the extension constraint";
             if verify_publication {
-                let evidence = resolve::published::effective_dependency_declaration(
-                    self.registry,
-                    self.config,
-                    &self.overrides,
-                    new_pkg,
-                    next,
-                    name,
-                    reason,
-                )?;
-                let overridden = evidence.overridden;
-                (constraint, published_role) = PublicationRole::constraint_for_instance(
-                    evidence,
-                    next,
-                    name,
-                    &mut self.peers,
-                )?;
+                let (verified_constraint, verified_role, overridden) =
+                    PublicationRole::verified_for_instance(
+                        &mut self.publications[1],
+                        (self.registry, self.config, &self.overrides),
+                        new_pkg,
+                        [next, name, reason],
+                        installed_edge.map(|(_, reference)| reference),
+                        &mut self.peers,
+                    )?;
+                (constraint, published_role) = (verified_constraint, verified_role);
                 if let Some(spec) = constraint.as_deref() {
                     check_pin = overridden || !can_retain(spec);
                 }
@@ -368,12 +365,14 @@ impl Projector<'_> {
                     && has_publication
                     && registry.is_some_and(|r| !r.hook_processed)
                 {
-                    let previous = resolve::published::effective_ordinary_declaration(
-                        self.registry,
-                        self.baseline_overrides.configuration(),
-                        &self.baseline_overrides,
+                    let previous = self.publications[0].ordinary(
+                        (
+                            self.registry,
+                            self.baseline_overrides.configuration(),
+                            &self.baseline_overrides,
+                        ),
                         &base["packages"][pkg],
-                        pkg,
+                        old,
                         name,
                         "original declaration is needed to verify a retained tag",
                     )?;
@@ -528,7 +527,7 @@ impl Projector<'_> {
 }
 
 // An extension declaration can retain the author's relative path spelling.
-fn same_link_target(spec: &str, pin: &str) -> bool {
+pub(super) fn same_link_target(spec: &str, pin: &str) -> bool {
     if workspace_links::same_link_pin(spec, pin) {
         return true;
     }

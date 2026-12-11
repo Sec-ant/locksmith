@@ -743,7 +743,17 @@ fn competing_override_order_matches_local_pnpm_install() {
         ["1.x || 2.x", "1.x", "2.x"],
         ["1.x || 2.x", "2.x", "1.x"],
     ];
-    for (case, ranges) in orders.into_iter().enumerate() {
+    let mut cases: Vec<_> = orders
+        .into_iter()
+        .map(|ranges| (">=1.0.0 <3.0.0", ranges.to_vec()))
+        .collect();
+    let runner = super::pnpm_version();
+    if (runner.major() == 11 && runner >= &(11, 28, 13).into()) || runner >= &(12, 22, 0).into() {
+        let large = ">=1.0.0-18446744073709551616 <1.0.0";
+        let alpha = ">=1.0.0-0a <1.0.0";
+        cases.extend([("*", vec![large, alpha]), ("*", vec![alpha, large])]);
+    }
+    for (case, (declaration, ranges)) in cases.into_iter().enumerate() {
         let dir = root.path().join(case.to_string());
         fs::create_dir_all(&dir).unwrap();
         let overrides = ranges
@@ -752,14 +762,14 @@ fn competing_override_order_matches_local_pnpm_install() {
             .map(|(i, range)| (format!("leaf@{range}"), json!(format!("link:targets/{i}"))))
             .collect::<serde_json::Map<_, _>>();
         let config = json!({"packages":[],"overrides":overrides});
-        let manifest = json!({"name":"consumer","private":true,"dependencies":{"leaf":">=1.0.0 <3.0.0"},"pnpm":{"overrides":overrides}});
+        let manifest = json!({"name":"consumer","private":true,"dependencies":{"leaf":declaration},"pnpm":{"overrides":overrides}});
         fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
         fs::write(
             dir.join("pnpm-workspace.yaml"),
             serde_saphyr::to_string(&config).unwrap(),
         )
         .unwrap();
-        for i in 0..3 {
+        for i in 0..ranges.len() {
             let package = dir.join("targets").join(i.to_string());
             fs::create_dir_all(&package).unwrap();
             fs::write(
@@ -2039,4 +2049,72 @@ fn changed_bound_peer_roles_agree_with_native_publication_projection() {
             }
         },
     );
+}
+#[test]
+#[ignore = "requires PNPM_BIN"]
+fn parentless_group_change_preserves_native_patched_instance_edges() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest, converge};
+    use std::collections::BTreeMap;
+    if super::pnpm_version().major() < 12 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let patch = "diff --git a/locksmith-marker.txt b/locksmith-marker.txt\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/locksmith-marker.txt\n@@ -0,0 +1 @@\n+patched\n";
+    let patches = BTreeMap::from([("host.patch".into(), patch.to_owned())]);
+    let host = json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"1.0.0"}});
+    let leaf = json!({"name":"leaf","version":"2.0.0"});
+    with_registry(vec![host, leaf], root.path(), |registry| {
+        let store = root.path().join("store");
+        let prepare = |id: &str, rule: bool| {
+            let dir = root.path().join(id);
+            fs::create_dir(&dir).unwrap();
+            let mut settings = json!({"packages":[],"minimumReleaseAge":0,"patchedDependencies":{"host@1.0.0":"host.patch"}});
+            if rule {
+                settings["overrides"] = json!({"leaf:optional":"2.0.0"});
+            }
+            let manifest = json!({"name":"fixture","private":true,"dependencies":{"host":"1.0.0"},"pnpm":settings});
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            fs::write(
+                dir.join("pnpm-workspace.yaml"),
+                serde_saphyr::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("host.patch"), patch).unwrap();
+            let lock = native_install(&dir, &store, registry, false);
+            (dir, cfg(&settings), lock)
+        };
+        let before = prepare("before", false);
+        let after = prepare("after", true);
+        let mut evidence = RegistryMetadata::default();
+        if let Some(pkg) = after.2.project().unwrap()["packages"].get("leaf@2.0.0") {
+            evidence.insert(&RegistryRequest::Manifest{name:"leaf".into(),version:"2.0.0".into()},
+                json!({"name":"leaf","version":"2.0.0","dist":{"integrity":pkg["resolution"]["integrity"],"tarball":format!("{registry}/leaf/-/leaf-2.0.0.tgz")}}), &format!("{registry}/"),false).unwrap();
+        }
+        for (base, installed) in [(&before, &after), (&after, &before)] {
+            let result = converge(
+                &base.2,
+                &installed.2,
+                &[],
+                ConvergeOptions {
+                    baseline_configuration: Some(&base.1),
+                    configuration: Some(&installed.1),
+                    patches: Some(&patches),
+                    registry: Some(&evidence),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.project(), installed.2.project());
+            fs::write(
+                installed.0.join("pnpm-lock.yaml"),
+                result.to_yaml(locksmith::FormatOptions::default()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                native_install(&installed.0, &store, registry, true).project(),
+                result.project()
+            );
+        }
+    });
 }

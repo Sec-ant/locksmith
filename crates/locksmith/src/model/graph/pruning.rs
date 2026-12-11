@@ -2,12 +2,12 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::{
-    DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
-    closure_with_snapshots, reachable_refs, section,
+    DEPENDENCIES, Traversal, affected_by, check_importer_rules, check_package_record,
+    closure_all_refs, closure_with_snapshots, for_each_reference, reachable_refs, section,
 };
 use crate::{
     DocumentKind, LockfileError, Value,
-    model::{error::issue, pin},
+    model::{error::issue, pin, schema},
 };
 
 /// Shared completion policy for convergence and merges.
@@ -215,39 +215,64 @@ pub(crate) fn prune_scoped(
     baseline: &Value,
     config: Option<&crate::WorkspaceConfig>,
 ) -> Result<(), LockfileError> {
+    prune_scoped_to(document, kind, OrphanScope::Baseline(baseline), config)
+}
+
+enum OrphanScope<'a> {
+    Baseline(&'a Value),
+    Compatible {
+        snapshots: BTreeSet<String>,
+        packages: BTreeSet<String>,
+    },
+}
+
+fn prune_scoped_to(
+    document: &mut Value,
+    kind: DocumentKind,
+    scope: OrphanScope<'_>,
+    config: Option<&crate::WorkspaceConfig>,
+) -> Result<(), LockfileError> {
     let (reached_snaps, reached_pkgs, saw_optional) = closure_all_refs(document, kind)?;
     let mut drop_snaps = collect_unreached(document, "snapshots", &reached_snaps);
     let mut drop_pkgs = collect_unreached(document, "packages", &reached_pkgs);
     // If nothing in `document` is unreachable and every baseline snapshot/package is
     // already reachable (hence present and validated) in `document`, no baseline
     // orphan can affect pruning or validation.
-    let skip_baseline = drop_snaps.is_empty()
-        && drop_pkgs.is_empty()
-        && section(baseline, "snapshots")
-            .into_iter()
-            .flatten()
-            .all(|(k, _)| reached_snaps.contains(k.as_str()))
-        && section(baseline, "packages")
-            .into_iter()
-            .flatten()
-            .all(|(k, _)| reached_pkgs.contains(k.as_str()));
     let live_snaps: Option<HashSet<String>> = (!drop_snaps.is_empty()).then(|| {
         reached_snaps
             .iter()
             .map(|key| key.into_str().to_owned())
             .collect()
     });
-    let (old_snapshots, old_packages) = if skip_baseline {
-        drop((reached_snaps, reached_pkgs));
-        (BTreeSet::new(), BTreeSet::new())
-    } else {
-        let (before_snaps, before_pkgs, _) = closure_all_refs(baseline, kind)?;
-        let mut old_snaps = collect_unreached_set(baseline, "snapshots", &before_snaps);
-        let old_pkgs = collect_unreached_set(baseline, "packages", &before_pkgs);
-        old_snaps.retain(|key| !reached_snaps.contains(key.as_str()));
-        drop((reached_snaps, reached_pkgs));
-        (old_snaps, old_pkgs)
+    let (mut old_snapshots, old_packages) = match scope {
+        OrphanScope::Compatible {
+            snapshots,
+            packages,
+        } => (snapshots, packages),
+        OrphanScope::Baseline(baseline) => {
+            let skip_baseline = drop_snaps.is_empty()
+                && drop_pkgs.is_empty()
+                && section(baseline, "snapshots")
+                    .into_iter()
+                    .flatten()
+                    .all(|(k, _)| reached_snaps.contains(k.as_str()))
+                && section(baseline, "packages")
+                    .into_iter()
+                    .flatten()
+                    .all(|(k, _)| reached_pkgs.contains(k.as_str()));
+            if skip_baseline {
+                (BTreeSet::new(), BTreeSet::new())
+            } else {
+                let (before_snaps, before_pkgs, _) = closure_all_refs(baseline, kind)?;
+                (
+                    collect_unreached_set(baseline, "snapshots", &before_snaps),
+                    collect_unreached_set(baseline, "packages", &before_pkgs),
+                )
+            }
+        }
     };
+    old_snapshots.retain(|key| !reached_snaps.contains(key.as_str()));
+    drop((reached_snaps, reached_pkgs));
 
     if saw_optional {
         refresh_optional_in(document, live_snaps.as_ref())?;
@@ -303,22 +328,67 @@ pub(crate) fn restore_baseline_orphans(
         return Ok(());
     }
     let (snaps, pkgs) = reachable_refs(baseline, true);
-    let roots = collect_unreached_set(baseline, "snapshots", &snaps);
-    let mut packages = collect_unreached_set(baseline, "packages", &pkgs);
+    let mut roots = collect_unreached_set(baseline, "snapshots", &snaps);
+    let packages = collect_unreached_set(baseline, "packages", &pkgs);
     if roots.is_empty() && packages.is_empty() {
         return Ok(());
     }
+    let mut closure = closure_with_snapshots(baseline, None, kind, &BTreeSet::new(), &roots)?;
+    // Adding a missing named spelling must not change the resolution of
+    // an existing reference. Reject every original orphan root whose
+    // closure would introduce such a spelling, including transitive roots.
+    let mut shadowed = BTreeSet::new();
+    let mut scratch = String::new();
+    let mut issues = Vec::new();
+    for source in ["importers", "snapshots"] {
+        for (key, body) in section(document, source).into_iter().flatten() {
+            for_each_reference(
+                body,
+                kind,
+                source,
+                key,
+                source == "importers",
+                &mut issues,
+                |_, name, reference, _| {
+                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                        let reference = locator.as_str();
+                        schema::write_snapshot_key(&mut scratch, name, reference);
+                        if scratch != reference
+                            && document["snapshots"].get(&scratch).is_none()
+                            && document["snapshots"].get(reference).is_some()
+                            && closure.snapshots.contains(&scratch)
+                        {
+                            shadowed.insert(scratch.clone());
+                        }
+                    }
+                },
+            );
+            issues.clear();
+        }
+    }
+    if !shadowed.is_empty() {
+        let blocked = affected_by(baseline, |key| shadowed.contains(key));
+        roots.retain(|root| !blocked.contains(root));
+        closure = closure_with_snapshots(baseline, None, kind, &BTreeSet::new(), &roots)?;
+    }
     let document = document.to_mut();
-    let closure = closure_with_snapshots(baseline, None, kind, &BTreeSet::new(), &roots)?;
-    packages.extend(closure.packages);
-    for (section, records) in [("snapshots", closure.snapshots), ("packages", packages)] {
+    let all_packages = packages.union(&closure.packages).cloned().collect();
+    for (section, records) in [("snapshots", closure.snapshots), ("packages", all_packages)] {
         for key in records {
             if document[section].get(&key).is_none() {
                 document[section][&key] = baseline[section][&key].clone();
             }
         }
     }
-    prune_scoped(document, kind, baseline, config)
+    prune_scoped_to(
+        document,
+        kind,
+        OrphanScope::Compatible {
+            snapshots: roots,
+            packages,
+        },
+        config,
+    )
 }
 
 fn collect_unreached<K: Eq + std::hash::Hash + std::borrow::Borrow<str>>(

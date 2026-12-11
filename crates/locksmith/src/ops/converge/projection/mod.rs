@@ -19,6 +19,7 @@ pub(super) use rules::{check_installed_rules, override_names};
 /// Combining inputs may require incompatible identities even when each input is valid.
 pub(super) enum ProjectionError {
     MixedPeers,
+    InstalledWitness,
     Input(LockfileError),
 }
 
@@ -188,6 +189,31 @@ pub(super) fn apply(
     } else {
         BTreeSet::new()
     };
+    // A patch may change authored dependency groups, including optional
+    // declarations absent from both recorded edges. Never infer their role
+    // from the unpatched publication. Use the independently checked installed
+    // graph for the complete assignment, retaining only portable old pins.
+    if affected.iter().any(|key| {
+        patch::hash_in_key(key).is_some()
+            && pin::package_key(key)
+                .rsplit_once('@')
+                .is_some_and(|(parent, version)| {
+                    override_edits
+                        .get(pin::package_key(key))
+                        .is_some_and(|names| {
+                            names.iter().any(|name| {
+                                overrides.changed_group_rule(
+                                    &baseline_overrides,
+                                    name,
+                                    parent,
+                                    version,
+                                )
+                            })
+                        })
+                })
+    }) {
+        return Err(ProjectionError::InstalledWitness);
+    }
     let mut output = base.clone();
     let catalog_roots = if catalogs_changed || catalog_evidence.identities_changed() {
         rules::catalogs(&mut output, docs, configs, &affected, &catalog_evidence)?
@@ -231,6 +257,7 @@ pub(super) fn apply(
             overrides,
             override_edits,
             registry,
+            publications: Default::default(),
             packages: BTreeMap::new(),
             affected,
             peers: peer::Merger::new([Some(base), Some(donor), None]),
@@ -407,6 +434,7 @@ struct Projector<'a> {
     overrides: manifest::Overrides<'a>,
     override_edits: BTreeMap<&'a str, BTreeSet<&'a str>>,
     registry: Option<&'a crate::RegistryMetadata>,
+    publications: [crate::resolve::published::PublicationProjectionCache; 2],
     packages: BTreeMap<String, Value>,
     affected: BTreeSet<String>,
     peers: peer::Merger<'a>,

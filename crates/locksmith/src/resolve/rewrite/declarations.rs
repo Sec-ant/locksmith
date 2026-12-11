@@ -1173,6 +1173,44 @@ mod transition_contracts {
     }
 
     #[test]
+    fn override_removal_requires_instance_publication_evidence() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let base = json!({"overrides":{"consumer>leaf":"-"}});
+        let final_doc = json!({"overrides":{}});
+        let before =
+            WorkspaceConfig::from_pnpm_version(&base, &"12.25.1".parse().unwrap()).unwrap();
+        let after =
+            WorkspaceConfig::from_pnpm_version(&final_doc, &"12.25.1".parse().unwrap()).unwrap();
+        let package = json!({"resolution":{"integrity":integrity}});
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"consumer".into(),version:"1.0.0".into()},
+            json!({"name":"consumer","version":"1.0.0","dependencies":{"leaf":"^1"},"dist":{"integrity":integrity,"tarball":"https://example.org/consumer.tgz"}}),"https://example.org/",false).unwrap();
+        let sources = stage_sources(
+            [&base; 4],
+            [&before; 4],
+            &final_doc,
+            &after,
+            Some(&registry),
+        );
+        let plain = published::PublishedRoleTransitions::load(
+            &sources,
+            0,
+            &package,
+            "consumer@1.0.0",
+            "leaf",
+        )
+        .unwrap();
+        assert!(
+            matches!(plain.transition("leaf",None),Some(KnownDependencyRole::Present(ExposedDependency::Ordinary{specifier,..})) if specifier=="^1")
+        );
+        assert!(
+            matches!(published::PublishedRoleTransitions::load(&sources,0,&package,"consumer@1.0.0(patch_hash=abc)","leaf"),
+            Err(LockfileError::ResolutionRequired { request:None,path,.. }) if path==["snapshots","consumer@1.0.0(patch_hash=abc)","leaf"])
+        );
+    }
+
+    #[test]
     fn witness_uses_provider_identity_not_presence_of_any_peer_suffix() {
         let package = json!({"peerDependencies":{"leaf":"^0.5"},"peerDependenciesMeta":{"leaf":{"optional":true}}});
         let body = json!({"dependencies":{"leaf":"replacement@0.5.0"}});

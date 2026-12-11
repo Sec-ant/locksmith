@@ -308,13 +308,14 @@ pub(crate) fn declaration(
     name: &str,
     reason: &str,
 ) -> Result<Option<String>, LockfileError> {
-    let key = pin::package_key(key);
+    let instance = key;
+    let key = pin::package_key(instance);
     let path = if group == "peerDependencies" {
         vec!["packages", key, group, name]
     } else {
         vec!["snapshots", key, name]
     };
-    let raw = published_manifest(registry, config, package, key, &path, reason)?;
+    let raw = published_manifest(registry, config, package, instance, &path, reason)?;
     dependency_declaration(&raw, group, name, &path)
 }
 
@@ -327,18 +328,8 @@ pub(crate) struct EffectiveOrdinaryDeclaration {
 /// Verify a publication and project its ordinary edge independently of the
 /// dependency group a candidate happened to record. A confirmed absent edge
 /// is distinct from missing publication evidence.
-pub(crate) fn effective_ordinary_declaration(
-    registry: Option<&RegistryMetadata>,
-    config: &WorkspaceConfig,
-    rules: &manifest::Overrides<'_>,
-    package: &Value,
-    key: &str,
-    name: &str,
-    reason: &str,
-) -> Result<Option<EffectiveOrdinaryDeclaration>, LockfileError> {
-    let evidence =
-        effective_dependency_declaration(registry, config, rules, package, key, name, reason)?;
-    Ok(match evidence.role {
+fn ordinary_role(evidence: EffectiveDependencyDeclaration) -> Option<EffectiveOrdinaryDeclaration> {
+    match evidence.role {
         KnownDependencyRole::Present(ExposedDependency::Ordinary {
             group, specifier, ..
         }) => Some(EffectiveOrdinaryDeclaration {
@@ -347,7 +338,7 @@ pub(crate) fn effective_ordinary_declaration(
             overridden: evidence.overridden,
         }),
         _ => None,
-    })
+    }
 }
 
 /// Effective role of a declaration, as computed by the same publication
@@ -387,31 +378,70 @@ pub(crate) struct EffectiveDependencyDeclaration {
     pub(crate) overridden: bool,
 }
 
-pub(crate) fn effective_dependency_declaration(
-    registry: Option<&RegistryMetadata>,
-    config: &WorkspaceConfig,
-    rules: &manifest::Overrides<'_>,
-    package: &Value,
-    key: &str,
-    name: &str,
-    reason: &str,
-) -> Result<EffectiveDependencyDeclaration, LockfileError> {
-    // Registry metadata describes the unpatched publication, not an
-    // instance whose authored dependency selectors can have been patched.
-    if patch::hash_in_key(key).is_some() {
-        return Err(missing(&["snapshots", key, name], reason));
+/// Scoped to one immutable registry/rule context. Cache release-level roles,
+/// but recheck each instance identity and locked artifact before using them.
+#[derive(Default)]
+pub(crate) struct PublicationProjectionCache {
+    releases: HashMap<String, (Option<Value>, PublishedDeclarations)>,
+}
+
+pub(crate) type PublicationContext<'a, 'b> = (
+    Option<&'a RegistryMetadata>,
+    &'a WorkspaceConfig,
+    &'a manifest::Overrides<'b>,
+);
+
+impl PublicationProjectionCache {
+    pub(crate) fn dependency(
+        &mut self,
+        (registry, config, rules): PublicationContext<'_, '_>,
+        package: &Value,
+        instance: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
+        let key = pin::package_key(instance);
+        let path = ["snapshots", instance, name];
+        require_unpatched(instance, &path, reason)?;
+        let integrity = package["resolution"].get("integrity");
+        let projected = match self.releases.entry(key.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let (recorded, projected) = entry.into_mut();
+                if recorded.as_ref() != integrity {
+                    return Err(missing(
+                        &path,
+                        "published distribution integrity differs from the locked release",
+                    ));
+                }
+                projected
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let path = ["snapshots", key, name];
+                let raw = published_manifest(registry, config, package, instance, &path, reason)?;
+                let projected = published_declarations(&raw, key, rules, config)?;
+                &mut entry.insert((integrity.cloned(), projected)).1
+            }
+        };
+        Ok(EffectiveDependencyDeclaration {
+            role: projected.role(name).into(),
+            overridden: projected
+                .ordinary
+                .get(name)
+                .is_some_and(|decl| decl.overridden),
+        })
     }
-    let key = pin::package_key(key);
-    let path = ["snapshots", key, name];
-    let raw = published_manifest(registry, config, package, key, &path, reason)?;
-    let projected = published_declarations(&raw, key, rules, config)?;
-    Ok(EffectiveDependencyDeclaration {
-        role: projected.role(name).into(),
-        overridden: projected
-            .ordinary
-            .get(name)
-            .is_some_and(|decl| decl.overridden),
-    })
+
+    pub(crate) fn ordinary(
+        &mut self,
+        context: PublicationContext<'_, '_>,
+        package: &Value,
+        instance: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<Option<EffectiveOrdinaryDeclaration>, LockfileError> {
+        self.dependency(context, package, instance, name, reason)
+            .map(ordinary_role)
+    }
 }
 
 impl PublishedDeclarations {
@@ -438,12 +468,13 @@ pub(super) fn exposed_peer(
     key: &str,
     name: &str,
 ) -> Result<KnownDependencyRole, LockfileError> {
-    let key = pin::package_key(key);
+    let instance = key;
+    let key = pin::package_key(instance);
     let raw = published_manifest(
         sources.registry,
         sources.configuration,
         package,
-        key,
+        instance,
         &["packages", key, "peerDependencies", name],
         "original peer declaration is required after removing an ordinary optional dependency",
     )?;
@@ -472,13 +503,14 @@ impl PublishedRoleTransitions {
         key: &str,
         name: &str,
     ) -> Result<Self, LockfileError> {
-        let key = pin::package_key(key);
-        let path = ["snapshots", key, name];
+        let instance = key;
+        let key = pin::package_key(instance);
+        let path = ["snapshots", instance, name];
         let raw = published_manifest(
             sources.registry,
             sources.configuration,
             package,
-            key,
+            instance,
             &path,
             "original dependency declaration is required after changing the override runner policy",
         )?;
@@ -573,7 +605,7 @@ pub(super) fn external_requirements(
         sources.registry,
         sources.configuration,
         &doc["packages"][release],
-        release,
+        key,
         &["packages", release, "peerDependencies"],
         "published declarations are required to identify external peer requirements",
     )?;
@@ -591,6 +623,8 @@ fn published_manifest<'a>(
     path: &[&str],
     reason: &str,
 ) -> Result<Cow<'a, Value>, LockfileError> {
+    require_unpatched(key, path, reason)?;
+    let key = pin::package_key(key);
     let lookup = if !config.resolution.has_pnpmfile() || registry.is_some_and(|r| r.hook_processed)
     {
         RegistryRequest::manifest(key)
@@ -613,6 +647,13 @@ fn published_manifest<'a>(
         config.extend_manifest(&publication.manifest)?
     };
     Ok(raw)
+}
+
+fn require_unpatched(key: &str, path: &[&str], reason: &str) -> Result<(), LockfileError> {
+    if patch::hash_in_key(key).is_some() {
+        return Err(missing(path, reason));
+    }
+    Ok(())
 }
 
 fn dependency_declaration(
@@ -1112,22 +1153,17 @@ mod declaration_contracts {
                 resolution: package["resolution"].clone(),
             },
         );
+        let mut cache = PublicationProjectionCache::default();
+        let context = (Some(&registry), &config, &rules);
         for (name, group, spec, overridden) in [
             ("leaf", "dependencies", "2.0.0", true),
             ("optional", "optionalDependencies", "3.0.0", true),
             ("other", "dependencies", "1.0.0", false),
         ] {
-            let declared = effective_ordinary_declaration(
-                Some(&registry),
-                &config,
-                &rules,
-                &package,
-                key,
-                name,
-                "test original role",
-            )
-            .unwrap()
-            .unwrap();
+            let declared = cache
+                .ordinary(context, &package, key, name, "test original role")
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 (
                     declared.group,
@@ -1139,19 +1175,36 @@ mod declaration_contracts {
         }
         for name in ["external", "missing"] {
             assert!(
-                effective_ordinary_declaration(
-                    Some(&registry),
-                    &config,
-                    &rules,
-                    &package,
-                    key,
-                    name,
-                    "test original role"
-                )
-                .unwrap()
-                .is_none()
+                cache
+                    .ordinary(context, &package, key, name, "test original role")
+                    .unwrap()
+                    .is_none()
             );
         }
+        assert_eq!(cache.releases.len(), 1);
+        let wrong = json!({"resolution":{"integrity":"different"}});
+        assert!(
+            cache
+                .ordinary(context, &wrong, key, "leaf", "test original role")
+                .is_err()
+        );
+        let patched = "consumer@1.0.0(patch_hash=abc)";
+        assert!(
+            cache
+                .ordinary(context, &package, patched, "leaf", "test original role")
+                .is_err()
+        );
+        assert!(
+            published_manifest(
+                Some(&registry),
+                &config,
+                &package,
+                patched,
+                &["snapshots", patched, "leaf"],
+                "test original role"
+            )
+            .is_err()
+        );
     }
 
     #[test]

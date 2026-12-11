@@ -208,12 +208,17 @@ impl<'a> OverrideRange<'a> {
                 if !self.strict_native {
                     // JS ranking operates on semver.Range.set, which
                     // canonicalizes the union just like the JS membership path.
-                    return self.npm.as_ref().map(|range| Coverage::new(&range.parsed));
+                    return self
+                        .npm
+                        .as_ref()
+                        .map(|range| Coverage::new(&range.parsed, coverage::IdentifierPolicy::Js));
                 }
                 self.native.as_ref()?;
                 // Reuse the validated source branches, retaining any
                 // prerelease arms discarded by canonical membership.
-                self.native_sets.as_ref().map(Coverage::new)
+                self.native_sets
+                    .as_ref()
+                    .map(|sets| Coverage::new(sets, coverage::IdentifierPolicy::Native))
             })
             .as_ref()
     }

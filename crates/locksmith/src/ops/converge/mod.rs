@@ -1,11 +1,13 @@
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
 };
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema,
 };
+
+use graph::affected_by;
 
 mod installed;
 mod manifest_changes;
@@ -430,7 +432,10 @@ fn select(
         ) {
             Ok(plan) => (plan, Some(checked)),
             Err(projection::ProjectionError::Input(error)) => return Err(error),
-            Err(projection::ProjectionError::MixedPeers) => {
+            Err(
+                projection::ProjectionError::MixedPeers
+                | projection::ProjectionError::InstalledWitness,
+            ) => {
                 return installed::converge(
                     &checked,
                     candidate,
@@ -589,57 +594,6 @@ fn importer_dependency<'a>(
     schema::DEPENDENCY_GROUPS
         .into_iter()
         .find_map(|group| importer[group].get(name).map(|dep| (group, dep)))
-}
-
-fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String> {
-    let records: Vec<_> = graph::section(document, "snapshots")
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut visited = vec![false; records.len()];
-    let mut pending = Vec::new();
-    for (id, (key, _)) in records.iter().enumerate() {
-        if seed(key) {
-            visited[id] = true;
-            pending.push(id);
-        }
-    }
-    if pending.is_empty() {
-        return BTreeSet::new();
-    }
-    // Borrow identities and store reverse edges as dense IDs. Long peer suffixes
-    // are not copied for each incoming edge or queue entry.
-    let index: HashMap<_, _> = records
-        .iter()
-        .enumerate()
-        .map(|(id, (key, _))| (key.as_str(), id))
-        .collect();
-    let mut reverse = vec![Vec::new(); records.len()];
-    let mut scratch = String::new();
-    for (id, (_, record)) in records.iter().enumerate() {
-        for (_, name, reference) in graph::dep_edges(record) {
-            if let Some(reference) = reference.as_str() {
-                schema::write_snapshot_key(&mut scratch, name, reference);
-                if let Some(target) = index.get(scratch.as_str()).or_else(|| index.get(reference)) {
-                    reverse[*target].push(id);
-                }
-            }
-        }
-    }
-    while let Some(id) = pending.pop() {
-        for &parent in &reverse[id] {
-            if !visited[parent] {
-                visited[parent] = true;
-                pending.push(parent);
-            }
-        }
-    }
-    records
-        .into_iter()
-        .zip(visited)
-        .filter(|(_, visited)| *visited)
-        .map(|((key, _), _)| key.clone())
-        .collect()
 }
 
 #[cfg(test)]

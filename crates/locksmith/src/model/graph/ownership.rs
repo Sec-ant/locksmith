@@ -246,8 +246,58 @@ pub(crate) struct SourceOwnership<'doc> {
 }
 
 enum SourceIndex<'doc> {
+    Forward(ForwardOwners<'doc>),
     Reverse(ReverseOwners<'doc>),
     Batched(BatchedOwners<'doc>),
+}
+
+/// Preserve the actual first forward traversal, not an index of unreachable
+/// records. Bound retained membership so heavily overlapping roots do not
+/// multiply memory; a later query can use the shared reverse graph instead.
+struct ForwardOwners<'doc>(Vec<(&'doc str, super::SnapshotSet<'doc>)>);
+
+impl<'doc> ForwardOwners<'doc> {
+    fn first<'target>(
+        document: &'doc Value,
+        targets: &BTreeSet<&'target str>,
+        mut visit: impl FnMut(&'target str, &'doc str),
+    ) -> Option<Self> {
+        let mut retained = Some(Vec::new());
+        let budget =
+            section(document, "snapshots").map_or(0, |snapshots| snapshots.len().saturating_mul(4));
+        let mut count = 0usize;
+        for (id, record) in section(document, "importers").into_iter().flatten() {
+            let keys = reachable_snapshots_from(document, [(id, record)]);
+            for key in &keys {
+                if let Some(&target) = targets.get(key.as_str()) {
+                    visit(target, id);
+                }
+            }
+            if let Some(roots) = &mut retained {
+                count = count.saturating_add(keys.len());
+                if count > budget {
+                    retained = None;
+                } else {
+                    roots.push((id.as_str(), keys));
+                }
+            }
+        }
+        retained.map(Self)
+    }
+
+    fn visit<'target>(
+        &self,
+        targets: &BTreeSet<&'target str>,
+        mut visit: impl FnMut(&'target str, &'doc str),
+    ) {
+        for (id, keys) in &self.0 {
+            for &target in targets {
+                if keys.contains(target) {
+                    visit(target, id);
+                }
+            }
+        }
+    }
 }
 
 impl<'doc> SourceOwnership<'doc> {
@@ -274,16 +324,18 @@ impl<'doc> SourceOwnership<'doc> {
         // Large workspaces usually discover every disputed target in the
         // first pass. Preserve the existing transient, adaptive traversal
         // rather than retaining both source indexes on that common path.
-        // Small workspaces use a reusable reverse index immediately,
-        // avoiding repeated large forward scans through unrelated roots.
-        if !self.queried
-            && section(self.document, "importers").is_some_and(|roots| roots.len() >= 64)
-        {
+        // Small workspaces can retain a bounded copy of what the first
+        // forward walk actually reached, without indexing unrelated chains.
+        if !self.queried {
             self.queried = true;
-            for_each_snapshot_owner(self.document, targets, visit);
+            if section(self.document, "importers").is_some_and(|roots| roots.len() >= 64) {
+                for_each_snapshot_owner(self.document, targets, visit);
+            } else {
+                self.index =
+                    ForwardOwners::first(self.document, targets, visit).map(SourceIndex::Forward);
+            }
             return;
         }
-        self.queried = true;
         if self.dense.is_none() {
             self.dense = Self::dense_query(self.document, targets.len());
             if self.dense == Some(true) {
@@ -294,6 +346,7 @@ impl<'doc> SourceOwnership<'doc> {
             .index
             .get_or_insert_with(|| SourceIndex::Reverse(ReverseOwners::new(self.document)))
         {
+            SourceIndex::Forward(index) => index.visit(targets, visit),
             SourceIndex::Reverse(index) => index.visit(targets, visit),
             SourceIndex::Batched(index) => index.visit(targets, visit),
         }
@@ -305,6 +358,38 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn first_source_query_retains_only_bounded_traversal_state() {
+        let mut doc = json!({"importers":{".":{"dependencies":{"a":{"version":"1.0.0"}}}},
+            "snapshots":{"a@1.0.0":{},"unused@1.0.0":{"dependencies":{"unused":"1.0.0"}}}});
+        let mut index = SourceOwnership::new(&doc);
+        let mut actual = BTreeSet::new();
+        index.visit(&BTreeSet::from(["a@1.0.0"]), |_, id| {
+            actual.insert(id);
+        });
+        assert_eq!(actual, BTreeSet::from(["."]));
+        assert!(
+            matches!(&index.index, Some(SourceIndex::Forward(ForwardOwners(roots))) if roots.len()==1 && roots[0].1.len()==1)
+        );
+        for n in 0..10 {
+            doc["importers"][format!("app{n}")] = doc["importers"]["."].clone();
+        }
+        let mut index = SourceOwnership::new(&doc);
+        let mut actual = BTreeSet::new();
+        index.visit(&BTreeSet::from(["a@1.0.0"]), |_, id| {
+            actual.insert(id);
+        });
+        assert_eq!(actual.len(), 11);
+        assert!(index.index.is_none());
+        actual.clear();
+        index.visit(&BTreeSet::from(["a@1.0.0", "unused@1.0.0"]), |key, id| {
+            actual.insert(id);
+            assert_eq!(key, "a@1.0.0");
+        });
+        assert_eq!(actual.len(), 11);
+        assert!(matches!(index.index, Some(SourceIndex::Reverse(_))));
+    }
 
     fn oracle<'a>(doc: &'a Value, targets: &BTreeSet<&str>) -> BTreeMap<String, BTreeSet<&'a str>> {
         let mut result = BTreeMap::<String, BTreeSet<&str>>::new();
@@ -355,6 +440,18 @@ mod tests {
             };
             document["importers"][name] = record;
         }
+        // The reverse closure shares the same record identities, including
+        // references in partially assembled graphs where an unrelated edge
+        // has not acquired a string pin yet.
+        let impacted = super::super::affected_by(&document, |key| key == "b@2.0.0");
+        assert_eq!(
+            impacted,
+            BTreeSet::from([
+                "a@1.0.0".to_owned(),
+                "b@2.0.0".to_owned(),
+                "alias@real@1.0.0".to_owned()
+            ])
+        );
         let importers = section(&document, "importers").unwrap();
         assert!(prefer_index(&document, importers));
         let check = |document: &Value, targets: BTreeSet<&str>| {
