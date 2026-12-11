@@ -808,7 +808,7 @@ fn check_catalogs(
 }
 
 fn check_overrides(
-    overrides: &BTreeMap<&str, &str>,
+    overrides: &BTreeMap<(&str, &str), &str>,
     importer: &Value,
     kind: DocumentKind,
     key: &str,
@@ -819,7 +819,7 @@ fn check_overrides(
     }
     for group in schema::DEPENDENCY_GROUPS {
         for (name, dependency) in section(importer, group).into_iter().flatten() {
-            if let Some(expected) = overrides.get(name.as_str())
+            if let Some(expected) = overrides.get(&(group, name.as_str()))
                 && dependency.get("specifier").and_then(Value::as_str) != Some(*expected)
             {
                 issues.push(issue(

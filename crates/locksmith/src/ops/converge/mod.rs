@@ -268,10 +268,11 @@ fn finish_converged_project(
     if let Some(config) = configuration {
         let project = result.project().expect("converged project");
         config.check_recorded_settings(project)?;
-        let mut plan = crate::resolve::extensions::plan(
+        let mut plan = crate::resolve::extensions::plan_converge(
             graph::RawGraph::new(project, DocumentKind::Project),
             config,
             candidate.project(),
+            (base, options.baseline_configuration.unwrap_or(config)),
             options.registry,
         )?;
         if !plan.is_empty() {
@@ -290,10 +291,11 @@ fn finish_converged_project(
                         "package extension application did not reach a stable graph",
                     ));
                 }
-                plan = crate::resolve::extensions::plan(
+                plan = crate::resolve::extensions::plan_converge(
                     graph::RawGraph::new(project, DocumentKind::Project),
                     config,
                     candidate.project(),
+                    (base, options.baseline_configuration.unwrap_or(config)),
                     options.registry,
                 )?;
             }

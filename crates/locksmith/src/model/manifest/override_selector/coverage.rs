@@ -1,10 +1,7 @@
 //! Strict selector containment compares unions of release intervals and
 //! prerelease intervals for explicitly admitted version cores.
 use super::{Comparator, ComparatorSets, Operator, VersionCore, core};
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{cmp::Ordering, collections::BTreeMap};
 
 type ReleasePoint = (u64, u64, u128);
 type PrePoint = Vec<PreIdentifier>;
@@ -130,13 +127,48 @@ impl Coverage {
             if let Some(interval) = release_interval(&bounds) {
                 releases.push(interval);
             }
-            let admitted: BTreeSet<_> = bounds
-                .iter()
-                .filter(|c| !c.version.pre_release.is_empty())
-                .map(|c| core(&c.version))
-                .collect();
-            for tuple in admitted {
-                if let Some(interval) = prerelease_interval(tuple, &bounds, policy) {
+            // Core constraints are independent of prerelease identifiers.
+            // Summarize them once, then examine only bounds at each admitted
+            // core. The interval evaluator retains the identifier policy.
+            let mut by_core: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            let mut lower = None;
+            let mut upper = None;
+            let mut impossible = false;
+            for bound in &bounds {
+                let tuple = core(&bound.version);
+                let pre = !bound.version.pre_release.is_empty();
+                if pre {
+                    by_core.entry(tuple).or_default().push(*bound);
+                }
+                match bound.operator {
+                    Operator::Equal if !pre => {
+                        impossible = true;
+                        break;
+                    }
+                    Operator::Equal | Operator::Greater | Operator::GreaterEqual => {
+                        let limit = (tuple, !pre);
+                        lower =
+                            Some(lower.map_or(limit, |old: (VersionCore, bool)| old.max(limit)));
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    bound.operator,
+                    Operator::Equal | Operator::Less | Operator::LessEqual
+                ) {
+                    upper = Some(upper.map_or(tuple, |old: VersionCore| old.min(tuple)));
+                }
+            }
+            if impossible {
+                continue;
+            }
+            for (tuple, local) in by_core {
+                if lower.is_some_and(|limit| (tuple, false) < limit)
+                    || upper.is_some_and(|limit| tuple > limit)
+                {
+                    continue;
+                }
+                if let Some(interval) = prerelease_interval(tuple, &local, policy) {
                     prereleases.entry(tuple).or_default().push(interval);
                 }
             }
@@ -243,6 +275,38 @@ mod tests {
 
     fn coverage(text: &str) -> Coverage {
         Coverage::new(&NpmRange::parse(text).unwrap().parsed, IdentifierPolicy::Js)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn summarized_prerelease_bounds_equal_full_conjunction(
+            sets in proptest::collection::vec(proptest::collection::vec(
+                (0usize..5, 0usize..4, 0usize..4), 1..14), 1..5)
+        ) {
+            let ops = ["", ">", ">=", "<", "<="];
+            let pre = ["", "-alpha", "-alpha.1", "-beta"];
+            let text = sets.iter().map(|set| set.iter().map(|(op, patch, suffix)| {
+                format!("{}1.2.{}{}", ops[*op], patch, pre[*suffix])
+            }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" || ");
+            let parsed = NpmRange::parse(&text).unwrap();
+            for policy in [IdentifierPolicy::Js, IdentifierPolicy::Native] {
+                let actual = Coverage::new(&parsed.parsed, policy);
+                let mut releases = Vec::new();
+                let mut prereleases: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                for set in &parsed.parsed {
+                    let bounds: Vec<_> = set.iter().flatten().collect();
+                    releases.extend(release_interval(&bounds));
+                    let admitted: std::collections::BTreeSet<_> = bounds.iter().filter(|bound| !bound.version.pre_release.is_empty()).map(|bound| core(&bound.version)).collect();
+                    for tuple in admitted {
+                        if let Some(interval) = prerelease_interval(tuple, &bounds, policy) {
+                            prereleases.entry(tuple).or_default().push(interval);
+                        }
+                    }
+                }
+                let oracle = Coverage { releases: coalesce(releases), prereleases: prereleases.into_iter().map(|(core, ranges)| (core, coalesce(ranges))).collect() };
+                proptest::prop_assert!(actual.covers(&oracle) && oracle.covers(&actual), "{}", text);
+            }
+        }
     }
 
     #[test]

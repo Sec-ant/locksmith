@@ -354,6 +354,10 @@ pub(crate) fn restore_baseline_orphans(
             baseline
         };
         if !compatible(key)
+            || !super::same_package(
+                &baseline["packages"][pin::package_key(key)],
+                &package_source["packages"][pin::package_key(key)],
+            )
             || (actual.is_some() || candidate.get("patchedDependencies").is_some())
                 && patch::desired_hash_with_index(
                     key,
@@ -367,6 +371,17 @@ pub(crate) fn restore_baseline_orphans(
     }
     // Exclusions based on the final rules determine which records can
     // actually survive. Only those records may participate in alias checks.
+    if !blocked.is_empty() {
+        closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
+        closure = RestorationClosure::walk(candidate, baseline, &roots);
+    }
+    // First exclude roots incompatible with permanent live references.
+    let permanent = super::competing_named_targets(candidate, |key| live.contains(key));
+    blocked.extend(
+        permanent
+            .iter()
+            .filter_map(|name| closure.snapshots.get(name.as_str()).copied()),
+    );
     if !blocked.is_empty() {
         closure.exclude_roots(&mut roots, std::mem::take(&mut blocked));
         closure = RestorationClosure::walk(candidate, baseline, &roots);

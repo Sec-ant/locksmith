@@ -377,7 +377,7 @@ pub(crate) fn parent_matches(selector: &str, name: &str, version: &str) -> bool 
 /// Registry overrides whose effective direct specifier is known without a
 /// manifest. Qualified rules require the original declaration or parent identity,
 /// neither of which is fully represented in an importer.
-pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<&str, &str> {
+pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<(&str, &str), &str> {
     let mut candidates = BTreeMap::new();
     let rules = section(document, "overrides");
     for (rule, value) in rules.into_iter().flatten() {
@@ -389,14 +389,26 @@ pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<&str, &str> 
             && let Some(value) = value.as_str()
             && value.parse::<node_semver::Range>().is_ok()
         {
-            candidates.insert(name, value);
+            for group in DEPENDENCY_GROUPS {
+                candidates.insert((group, name), value);
+            }
         }
     }
     for (rule, _) in rules.into_iter().flatten() {
         let (rule, group) = OverrideGroup::split(rule);
         let (parent, name, range) = override_selector(rule);
         if group.is_some() || parent.is_some() || range.is_some() {
-            candidates.remove(name);
+            for recorded in DEPENDENCY_GROUPS {
+                // Peer declarations may be stored in either ordinary group,
+                // while optional declarations can be promoted to production.
+                if group.is_none_or(|g| {
+                    g.matches(recorded)
+                        || recorded == "dependencies"
+                        || (g == OverrideGroup::Peer && recorded == "optionalDependencies")
+                }) {
+                    candidates.remove(&(recorded, name));
+                }
+            }
         }
     }
     candidates

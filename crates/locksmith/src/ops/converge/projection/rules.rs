@@ -463,53 +463,6 @@ impl PublicationRole {
         hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self), LockfileError> {
         use resolve::published::{ExposedDependency, KnownDependencyRole};
-        let bound = || {
-            let Some(reference) = reference else {
-                return Ok(false);
-            };
-            let (actual, _) = crate::peer::canonical_binding(name, reference);
-            let mismatch = || {
-                missing(
-                    &["snapshots", key, name],
-                    "recorded peer edge differs from the verified binding",
-                )
-            };
-            if let Some(bindings) = crate::peer::explicit_bindings(key) {
-                let binding = bindings
-                    .get_key_value(name)
-                    .or_else(|| bindings.get_key_value(actual));
-                match binding {
-                    None => Ok(false),
-                    Some((&target, &token))
-                        if crate::peer::token_matches(name, reference, target, token) =>
-                    {
-                        Ok(true)
-                    }
-                    Some(_) => Err(mismatch()),
-                }
-            } else {
-                let bindings = hashed_bindings().ok_or_else(|| {
-                    missing(
-                        &["snapshots", key, name],
-                        "cannot verify the effective peer binding",
-                    )
-                })?;
-                match crate::peer::bound_reference(name, reference, |n| {
-                    bindings.get(n).map(String::as_str)
-                }) {
-                    None => Ok(false),
-                    Some(bound) => {
-                        let (actual, pin) = crate::peer::canonical_binding(name, reference);
-                        let (target, expected) = crate::peer::canonical_binding(name, &bound);
-                        if actual == target && crate::peer::same_binding(pin, expected, true) {
-                            Ok(true)
-                        } else {
-                            Err(mismatch())
-                        }
-                    }
-                }
-            }
-        };
         Ok(match declaration.role {
             KnownDependencyRole::Present(ExposedDependency::Ordinary {
                 group,
@@ -520,7 +473,13 @@ impl PublicationRole {
                 // fallback. A peer-qualified instance proves which role
                 // supplied the edge; the snapshot group cannot do so.
                 if let Some((range, _)) = peer_metadata
-                    && bound()?
+                    && resolve::published::verified_ordinary_peer_binding(
+                        key,
+                        name,
+                        &specifier,
+                        reference,
+                        hashed_bindings,
+                    )?
                 {
                     (Some(std::borrow::Cow::Owned(range)), Self::ExternalPeer)
                 } else {
@@ -531,7 +490,14 @@ impl PublicationRole {
                 }
             }
             KnownDependencyRole::Present(ExposedDependency::Peer(specifier, _)) => {
-                if reference.is_some() && !bound()? {
+                if reference.is_some()
+                    && !resolve::published::verified_peer_binding(
+                        key,
+                        name,
+                        reference,
+                        hashed_bindings,
+                    )?
+                {
                     return Err(missing(
                         &["snapshots", key, name],
                         "cannot verify the effective peer binding",
@@ -737,6 +703,20 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
             } else {
                 false
             };
+            let final_rules = current.relevant(name, parent, version);
+            let unconditional_removal = crate::model::manifest::removes_metadata_only_peers(after)
+                && !final_rules.is_empty()
+                && manifest::OverrideTarget::all_unconditional(&final_rules)
+                && final_rules
+                    .iter()
+                    .all(|rule| rule.value.as_str() == Some("-"));
+            if unconditional_removal
+                && pin.is_none()
+                && new_pkg["peerDependencies"].get(name).is_none()
+                && new_pkg["peerDependenciesMeta"].get(name).is_none()
+            {
+                continue;
+            }
             let verify_publication = competing || extension_removed || group_changed;
             if new_pkg["peerDependencies"].get(name).is_some() && !verify_publication {
                 continue;
@@ -903,6 +883,27 @@ mod override_transition_contracts {
     }
 
     #[test]
+    fn installed_fallback_accepts_unconditional_removal_without_publication() {
+        let runner = "12.29.0".parse().unwrap();
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        let settings = json!({"overrides":{"host>leaf":"-"},"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let base = json!({"packages":{"host@1.0.0":{"resolution":{}}},"snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}}}});
+        let mut donor = base.clone();
+        donor["overrides"] = settings["overrides"].clone();
+        donor["snapshots"]["host@1.0.0"] = json!({});
+        let policy = crate::model::config::ResolutionCompatibility::new(&before, &after, &base);
+        check_installed_rules(
+            [&base, &donor],
+            [&before, &after],
+            &policy,
+            &BTreeSet::from(["leaf"]),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn installed_fallback_verifies_a_removed_shadowed_extension() {
         use crate::{RegistryMetadata, RegistryRequest};
         let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
@@ -1020,6 +1021,29 @@ mod override_transition_contracts {
                 PublicationRole::constraint(dual(), key, "leaf", Some("2.0.0"), || context)
                     .is_err()
             );
+        }
+        // A workspace peer has a recorded exact path as well as its suffix token.
+        for (specifier, valid) in [
+            ("link:./packages/leaf", true),
+            ("link:packages/other", false),
+        ] {
+            let declaration = EffectiveDependencyDeclaration {
+                role: KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                    group: "dependencies",
+                    specifier: specifier.into(),
+                    peer_metadata: Some(("*".into(), false)),
+                }),
+                overridden: true,
+                peer_metadata_authoritative: true,
+            };
+            let result = PublicationRole::constraint(
+                declaration,
+                "host@1.0.0(leaf@packages+leaf)",
+                "leaf",
+                Some("link:packages/leaf"),
+                || None,
+            );
+            assert_eq!(result.is_ok(), valid);
         }
         let peer = EffectiveDependencyDeclaration {
             role: KnownDependencyRole::Present(ExposedDependency::Peer("^2".into(), false)),

@@ -186,7 +186,7 @@ pub fn resolve(
                             data.skip_manifest(name, version);
                             ui.clear_progress();
                             ui.warning(format!(
-                                "keeping installed dependency pins for {name}@{version}: {reason}"
+                                "publication manifest unavailable for {name}@{version}: {reason}"
                             ));
                         } else {
                             return Some(reason.to_string());

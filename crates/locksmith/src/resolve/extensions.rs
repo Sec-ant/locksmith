@@ -31,13 +31,33 @@ impl Plan {
 
 /// Find exact, consumer-specific corrections. An installed lock can also
 /// witness records discarded when convergence selected a baseline subtree.
-pub(crate) fn plan(
+#[cfg(test)]
+fn plan(
     graph: graph::RawGraph<'_>,
     cfg: &WorkspaceConfig,
     installed: Option<&Value>,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
-    plan_inner(graph.document(), cfg, installed, None, registry)
+    plan_inner(graph.document(), cfg, installed, None, None, registry)
+}
+
+/// Convergence carries the previously checked source policy and graph into
+/// final extension validation so a retained dist-tag has a stable witness.
+pub(crate) fn plan_converge(
+    graph: graph::RawGraph<'_>,
+    cfg: &WorkspaceConfig,
+    installed: Option<&Value>,
+    baseline: (&Value, &WorkspaceConfig),
+    registry: Option<&crate::RegistryMetadata>,
+) -> Result<Plan, LockfileError> {
+    plan_inner(
+        graph.document(),
+        cfg,
+        installed,
+        None,
+        Some(baseline),
+        registry,
+    )
 }
 
 /// Repair may preserve unrelated stale records. Its verified reachable scope
@@ -47,13 +67,21 @@ pub(crate) fn plan_scoped(
     cfg: &WorkspaceConfig,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
-    plan_inner(graph.document(), cfg, None, Some(graph.closure()), registry)
+    plan_inner(
+        graph.document(),
+        cfg,
+        None,
+        Some(graph.closure()),
+        None,
+        registry,
+    )
 }
 
 enum Constraint<'a> {
     Absent,
     Selector {
         authored_group: Option<&'static str>,
+        peer_metadata: bool,
         spec: std::borrow::Cow<'a, str>,
     },
     InstalledWitness(&'a Value),
@@ -64,6 +92,7 @@ fn plan_inner(
     cfg: &WorkspaceConfig,
     installed: Option<&Value>,
     reachable: Option<&graph::DependencyClosure>,
+    baseline: Option<(&Value, &WorkspaceConfig)>,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
     let mut plan = Plan::default();
@@ -100,6 +129,8 @@ fn plan_inner(
             .push((selector.as_str(), body));
     }
     let overrides = manifest::Overrides::new(doc, cfg);
+    let baseline_rules = baseline.map(|(doc, cfg)| manifest::Overrides::new(doc, cfg));
+    let mut baseline_publications = super::published::PublicationProjectionCache::default();
     let mut publications = super::published::PublicationProjectionCache::default();
     // Publication evidence is demanded only for a release with an instance
     // this plan is allowed to edit. A package-only record or patched instance
@@ -132,14 +163,16 @@ fn plan_inner(
         })?;
         let identity = serde_json::json!({"name":parent,"version":version});
         for (name, value) in &fields[0] {
+            let relevant = overrides.relevant(name, parent, version);
+            let group_qualified = relevant.iter().any(|rule| rule.requires_authored_group());
             if fields[1].contains_key(name)
-                || fields[2].contains_key(name)
-                || pkg["peerDependencies"].get(*name).is_some()
+                || !group_qualified
+                    && (fields[2].contains_key(name)
+                        || pkg["peerDependencies"].get(*name).is_some())
             {
                 continue;
             }
-            let relevant = overrides.relevant(name, parent, version);
-            let constraint = if relevant.iter().any(|rule| rule.requires_authored_group()) {
+            let constraint = if group_qualified {
                 // A real publication can shadow an extension or promote a
                 // peer. A snapshot group cannot establish the authored role.
                 // Convergence alone may retain a checked installed witness
@@ -163,9 +196,10 @@ fn plan_inner(
                         KnownDependencyRole::Present(ExposedDependency::Ordinary {
                             group,
                             specifier,
-                            ..
+                            peer_metadata,
                         }) if declaration.overridden => Some(Constraint::Selector {
                             authored_group: Some(group),
+                            peer_metadata: peer_metadata.is_some(),
                             spec: std::borrow::Cow::Owned(specifier),
                         }),
                         _ => None,
@@ -179,6 +213,7 @@ fn plan_inner(
                     .apply(&identity, ".", name, declaration, Some("dependencies"))?
                     .map(|spec| Constraint::Selector {
                         authored_group: None,
+                        peer_metadata: false,
                         spec,
                     })
             } else {
@@ -189,6 +224,7 @@ fn plan_inner(
                     Constraint::Selector {
                         authored_group,
                         spec,
+                        ..
                     } => {
                         let selector = pin::alias(spec).map_or(spec.as_ref(), |(_, v)| v);
                         authored_group.is_some() || selector.parse::<node_semver::Version>().is_ok()
@@ -206,7 +242,7 @@ fn plan_inner(
     if constraints.is_empty() {
         return Ok(plan);
     }
-    let peers = peer::Merger::new([Some(doc), installed, None]);
+    let mut peers = peer::Merger::new([Some(doc), installed, None]);
     let mut needed = BTreeSet::new();
     for (key, body) in graph::section(doc, "snapshots")
         .into_iter()
@@ -219,11 +255,12 @@ fn plan_inner(
         let mut changes = Vec::new();
         for (name, constraint) in targets {
             let edge = graph::dependency(body, name);
-            let (authored_group, spec) = match constraint {
+            let (authored_group, peer_metadata, spec) = match constraint {
                 Constraint::Selector {
                     authored_group,
+                    peer_metadata,
                     spec,
-                } => (*authored_group, spec),
+                } => (*authored_group, *peer_metadata, spec),
                 Constraint::Absent => {
                     if edge.is_some() {
                         return Err(crate::model::error::missing(
@@ -250,6 +287,17 @@ fn plan_inner(
                     continue;
                 }
             };
+            if peer_metadata
+                && super::published::verified_ordinary_peer_binding(
+                    key,
+                    name,
+                    spec,
+                    edge.map(|(_, pin)| pin),
+                    || peers.binding_context(0, key, &std::collections::BTreeMap::new()),
+                )?
+            {
+                continue;
+            }
             if let Some(group) = authored_group {
                 if edge.is_some_and(|(recorded, _)| recorded != group) {
                     return Err(crate::model::error::missing(
@@ -265,16 +313,41 @@ fn plan_inner(
             }
             // Repair preserves an already locked release of the declared
             // target, even when the registry has since advanced its tag.
-            if preserve_recorded_tags
-                && authored_group.is_some()
-                && super::published::registry_tag(cfg, name, spec).is_some_and(|(target, _)| {
-                    edge.is_some_and(|(_, reference)| {
-                        pin::version_from_pin(name, target, pin::package_key(reference))
-                            .is_some_and(|version| cfg.valid_version(version))
-                    })
+            let tag_target =
+                authored_group.and_then(|_| super::published::registry_tag(cfg, name, spec));
+            if let Some((target, tag)) = tag_target
+                && edge.is_some_and(|(_, reference)| {
+                    pin::version_from_pin(name, target, pin::package_key(reference))
+                        .is_some_and(|version| cfg.valid_version(version))
                 })
             {
-                continue;
+                let unchanged = if let Some(((base, before), previous)) =
+                    baseline.zip(baseline_rules.as_ref())
+                    && super::published::registry_tag(before, name, spec) == Some((target, tag))
+                    && !before.resolution.has_pnpmfile()
+                    && registry.is_some_and(|r| !r.hook_processed)
+                    && base["snapshots"]
+                        .get(key)
+                        .is_some_and(|record| graph::dependency(record, name) == edge)
+                    && graph::same_package(
+                        &base["packages"][pin::package_key(key)],
+                        &doc["packages"][pin::package_key(key)],
+                    ) {
+                    use super::published::{ExposedDependency, KnownDependencyRole};
+                    let declaration = baseline_publications.dependency(
+                        (registry, before, previous),
+                        &base["packages"][pin::package_key(key)],
+                        key,
+                        name,
+                        "original declaration is needed to verify a retained tag",
+                    )?;
+                    matches!(declaration.role, KnownDependencyRole::Present(ExposedDependency::Ordinary { group, specifier, .. }) if Some(group) == authored_group && specifier == spec.as_ref())
+                } else {
+                    false
+                };
+                if preserve_recorded_tags || unchanged {
+                    continue;
+                }
             }
             let exact = if authored_group.is_some() {
                 super::published::selected_tag(
@@ -731,6 +804,99 @@ mod role_evidence_tests {
         ));
     }
     #[test]
+    fn ordinary_extension_pin_is_checked_when_publication_also_has_peer_metadata() {
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let settings = json!({"overrides":{"host>leaf:prod":"2.0.0"},"packageExtensions":{"host":{"dependencies":{"leaf":"^1"}}}});
+        let cfg =
+            WorkspaceConfig::from_pnpm_version(&settings, &"12.29.0".parse().unwrap()).unwrap();
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},
+            json!({"name":"host","version":"1.0.0","dependencies":{"leaf":"^1"},"peerDependencies":{"leaf":"*"},"dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+            "https://example.org/",false).unwrap();
+        let mut doc = json!({"overrides":settings["overrides"],"packages":{
+            key:{"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"*"}},
+            "leaf@1.0.0":{"resolution":{"integrity":integrity}},"leaf@2.0.0":{"resolution":{"integrity":integrity}}
+        },"importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "snapshots":{key:{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+        let proposal = plan(
+            graph::RawGraph::new(&doc, DocumentKind::Project),
+            &cfg,
+            None,
+            Some(&registry),
+        )
+        .unwrap();
+        assert!(!proposal.is_empty());
+        proposal.apply(&mut doc);
+        assert_eq!(doc["snapshots"][key]["dependencies"]["leaf"], "2.0.0");
+        assert!(
+            plan(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                None,
+                Some(&registry)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // An external binding to the original provider is a peer edge rather
+        // than a local fallback, so its identity must not be rewritten.
+        let external = "host@1.0.0(leaf@1.0.0)";
+        doc["snapshots"].as_object_mut().unwrap().remove(key);
+        doc["snapshots"][external] = json!({"dependencies":{"leaf":"1.0.0"}});
+        doc["importers"]["."]["dependencies"]["host"]["version"] = "1.0.0(leaf@1.0.0)".into();
+        assert!(
+            plan(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                None,
+                Some(&registry)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // Use a normal pnpm hashed binding, resolved from the root provider.
+        // Hashed and explicit representations must make the same decision.
+        use crate::model::checksum::{HashStyle, digest};
+        let hash = digest("leaf@1.0.0", HashStyle::Sha256);
+        let hashed = format!("host@1.0.0({hash})");
+        let body = doc["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove(external)
+            .unwrap();
+        doc["snapshots"][&hashed] = body;
+        doc["settings"]["peersSuffixMaxLength"] = 4.into();
+        doc["importers"]["."]["dependencies"]["host"]["version"] = format!("1.0.0({hash})").into();
+        doc["importers"]["."]["dependencies"]["leaf"] =
+            json!({"specifier":"1.0.0","version":"1.0.0"});
+        assert!(
+            plan(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                None,
+                Some(&registry)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // If the installed graph no longer establishes the recorded hashed
+        // binding, stop rather than treating it as an ordinary local edge.
+        doc["snapshots"][&hashed]["dependencies"]["leaf"] = "2.0.0".into();
+        doc["importers"]["."]["dependencies"]["leaf"] =
+            json!({"specifier":"2.0.0","version":"2.0.0"});
+        assert!(matches!(
+            plan(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                None,
+                Some(&registry)
+            ),
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+    }
+
+    #[test]
     fn active_extension_tags_require_selected_release_and_orphans_require_no_publication() {
         let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
         let key = "host@1.0.0";
@@ -777,6 +943,29 @@ mod role_evidence_tests {
             plan_scoped(&scope, &cfg, Some(&registry))
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            plan_converge(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                Some(&doc),
+                (&doc, &cfg),
+                Some(&registry)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let mut changed_base = doc.clone();
+        changed_base["snapshots"][key]["dependencies"]["leaf"] = "replacement@1.0.0".into();
+        assert!(
+            plan_converge(
+                graph::RawGraph::new(&doc, DocumentKind::Project),
+                &cfg,
+                Some(&doc),
+                (&changed_base, &cfg),
+                Some(&registry)
+            )
+            .is_err()
         );
         doc["importers"] = json!({".":{}});
         assert!(

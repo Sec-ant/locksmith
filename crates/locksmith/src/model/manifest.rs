@@ -554,11 +554,7 @@ impl<'a> Overrides<'a> {
             if let Some(cached) = ranges.get(range) {
                 cached.clone()
             } else {
-                let parsed = if self.config.runner_semantics().strict_native_semver_ranges() {
-                    native_strict_range(range)
-                } else {
-                    range.parse::<node_semver::Range>().ok()
-                };
+                let parsed = range.parse::<node_semver::Range>().ok();
                 ranges.insert(range.to_owned(), parsed.clone());
                 parsed
             }
@@ -1138,18 +1134,15 @@ mod override_contracts {
     }
 
     #[test]
-    fn cached_native_membership_respects_the_strict_runner_boundary() {
+    fn cached_registry_membership_uses_resolver_grammar() {
         let doc = json!({});
-        for (runner, matches) in [("12.21.0", false), ("12.22.0", true), ("12.29.0", true)] {
+        for runner in ["12.21.0", "12.22.0", "12.29.0"] {
             let config =
                 WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
             let overrides = Overrides::new(&doc, &config);
             for _ in 0..2 {
-                assert_eq!(
-                    overrides.version_satisfies_range("> =1.0.0", "1.2.0"),
-                    matches
-                );
-                assert!(!overrides.version_satisfies_range("> =1.0.0", "0.9.0"));
+                assert!(overrides.version_satisfies_range("^1 trailing", "1.2.0"));
+                assert!(!overrides.version_satisfies_range("^1 trailing", "2.0.0"));
             }
         }
     }
@@ -1275,6 +1268,15 @@ mod override_contracts {
             &rules.relevant("leaf", "consumer", "1.0.0")
         ));
         assert!(schema::unconditional_overrides(&doc).is_empty());
+    }
+
+    #[test]
+    fn generic_override_evidence_preserves_unaffected_recorded_roles() {
+        let doc = json!({"overrides":{"leaf":"2.0.0","leaf:optional":"3.0.0"}});
+        let overrides = schema::unconditional_overrides(&doc);
+        assert_eq!(overrides.get(&("devDependencies", "leaf")), Some(&"2.0.0"));
+        assert!(!overrides.contains_key(&("optionalDependencies", "leaf")));
+        assert!(!overrides.contains_key(&("dependencies", "leaf")));
     }
 
     #[test]

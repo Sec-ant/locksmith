@@ -109,7 +109,7 @@ fn check_convergence_range(hook: Option<&str>, reads_packages: bool) {
         write(root, "pnpm-lock.yaml", &graph(release, "1.1.0"));
         let result = run(root, CLI, &["converge", "HEAD", "--allow-network"]);
         assert_eq!(
-            String::from_utf8_lossy(&result.stderr).contains("keeping installed dependency pins"),
+            String::from_utf8_lossy(&result.stderr).contains("publication manifest unavailable"),
             missing
         );
         let doc = output(result);

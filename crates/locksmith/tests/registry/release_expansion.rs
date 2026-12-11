@@ -412,6 +412,63 @@ fn auto_dedupe_combines_new_transitive_versions_only_when_the_parent_accepts_the
 }
 
 #[test]
+fn auto_dedupe_preserves_patched_parent_without_instance_specific_witness() {
+    use sha2::{Digest, Sha256};
+    const SRI: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let contents = "ordinary patch\n";
+    let hash = format!("{:x}", Sha256::digest(contents.as_bytes()));
+    let patches = BTreeMap::from([("patches/parent.patch".into(), contents.into())]);
+    let base = json!({"lockfileVersion":"9.0","importers":{".":{}},"patchedDependencies":{"parent":{"path":"patches/parent.patch","hash":hash}}});
+    let side = |name: &str, child: &str, patched: bool| {
+        let mut lock = base.clone();
+        let version = if patched {
+            format!("1.0.0(patch_hash={hash})")
+        } else {
+            "1.0.0".to_owned()
+        };
+        lock["importers"]["."]["dependencies"][name] =
+            json!({"specifier":"1.0.0","version":version});
+        lock["packages"][format!("{name}@1.0.0")] = json!({"resolution":{"integrity":SRI}});
+        lock["packages"][format!("child@{child}")] = json!({"resolution":{"integrity":SRI}});
+        lock["snapshots"][format!("{name}@{version}")] = json!({"dependencies":{"child":child}});
+        lock["snapshots"][format!("child@{child}")] = json!({});
+        Lockfile::parse(&lock.to_string()).unwrap()
+    };
+    let ours = side("parent", "1.0.0", true);
+    let theirs = side("extra", "1.1.0", false);
+    let base = Lockfile::parse(&base.to_string()).unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"parent":"1.0.0","extra":"1.0.0"}}),
+    )]);
+    let cfg = WorkspaceConfig::from_pnpm(
+        &json!({"autoDedupe":true,"patchedDependencies":{"parent":"patches/parent.patch"}}),
+    )
+    .unwrap();
+    let ctx = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&cfg; 3],
+        configuration: &cfg,
+        patches: &patches,
+        registry: None,
+    };
+    let output = merge(&base, &ours, &theirs, Some(&ctx)).unwrap();
+    let doc = output.project().unwrap();
+    assert_eq!(
+        doc["snapshots"][format!("parent@1.0.0(patch_hash={hash})")]["dependencies"]["child"],
+        "1.0.0"
+    );
+    assert_eq!(
+        doc["snapshots"]["extra@1.0.0"]["dependencies"]["child"],
+        "1.1.0"
+    );
+    output
+        .validate(locksmith::ValidateOptions::default())
+        .unwrap();
+}
+
+#[test]
 fn published_optional_peer_rebinds_and_alias_full_keys_survive_expansion() {
     let mut registry = RegistryMetadata::default();
     let request = RegistryRequest::Version {

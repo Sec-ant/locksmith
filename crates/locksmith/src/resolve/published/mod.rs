@@ -405,6 +405,83 @@ pub(crate) struct EffectiveDependencyDeclaration {
     pub(crate) peer_metadata_authoritative: bool,
 }
 
+/// Distinguish ordinary local fallback from a peer supplied by the verified
+/// instance binding. An unavailable opaque context is not evidence of absence.
+pub(crate) fn verified_peer_binding(
+    key: &str,
+    name: &str,
+    reference: Option<&str>,
+    hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
+) -> Result<bool, LockfileError> {
+    let Some(reference) = reference else {
+        return Ok(false);
+    };
+    let (actual, _) = crate::peer::canonical_binding(name, reference);
+    let mismatch = || {
+        missing(
+            &["snapshots", key, name],
+            "recorded peer edge differs from the verified binding",
+        )
+    };
+    if let Some(bindings) = crate::peer::explicit_bindings(key) {
+        let binding = bindings
+            .get_key_value(name)
+            .or_else(|| bindings.get_key_value(actual));
+        match binding {
+            None => Ok(false),
+            Some((&target, &token))
+                if crate::peer::token_matches(name, reference, target, token) =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(mismatch()),
+        }
+    } else {
+        let bindings = hashed_bindings().ok_or_else(|| {
+            missing(
+                &["snapshots", key, name],
+                "cannot verify the effective peer binding",
+            )
+        })?;
+        match crate::peer::bound_reference(name, reference, |n| bindings.get(n).map(String::as_str))
+        {
+            None => Ok(false),
+            Some(bound) => {
+                let (actual, pin) = crate::peer::canonical_binding(name, reference);
+                let (target, expected) = crate::peer::canonical_binding(name, &bound);
+                if actual == target && crate::peer::same_binding(pin, expected, true) {
+                    Ok(true)
+                } else {
+                    Err(mismatch())
+                }
+            }
+        }
+    }
+}
+
+/// A peer-supplied ordinary fallback retains the exact link target: the
+/// suffix token is a derived identity, not the authoritative location.
+pub(crate) fn verified_ordinary_peer_binding(
+    key: &str,
+    name: &str,
+    specifier: &str,
+    reference: Option<&str>,
+    hashed_bindings: impl FnOnce() -> Option<BTreeMap<String, String>>,
+) -> Result<bool, LockfileError> {
+    let bound = verified_peer_binding(key, name, reference, hashed_bindings)?;
+    if bound
+        && specifier.starts_with("link:")
+        && reference
+            .is_some_and(|pin| !crate::model::workspace_links::same_link_target(specifier, pin))
+    {
+        return Err(missing(
+            &["snapshots", key, name],
+            "recorded link differs from the effective ordinary workspace target",
+        ));
+    }
+    Ok(bound)
+}
+
 impl EffectiveDependencyDeclaration {
     pub(crate) fn check_peer_metadata(
         &self,
@@ -445,7 +522,12 @@ impl EffectiveDependencyDeclaration {
                     && old["peerDependenciesMeta"].get(name)
                         == package["peerDependenciesMeta"].get(name)
             });
-        if actual != expected.map(|(range, optional)| (range.as_str(), optional)) && !retained {
+        let metadata_without_peer =
+            expected.is_none() && package["peerDependenciesMeta"].get(name).is_some();
+        if (actual != expected.map(|(range, optional)| (range.as_str(), optional))
+            || metadata_without_peer)
+            && !retained
+        {
             return Err(missing(
                 &["snapshots", instance, name],
                 "recorded peer metadata differs from the verified publication",
@@ -658,6 +740,28 @@ impl PublishedRoleTransitions {
         (before != after || ordinary_peer_role || external_peer_role).then(|| after.into())
     }
 
+    pub(super) fn retains_optional_omission(
+        &self,
+        name: &str,
+        recorded_group: Option<&str>,
+    ) -> bool {
+        recorded_group.is_none()
+            && self.optional.contains(name)
+            && !self.peers.contains(name)
+            && [self.before.role(name), self.after.role(name)]
+                .into_iter()
+                .all(|role| {
+                    matches!(
+                        role,
+                        Some(ExposedDependency::Ordinary {
+                            group: "optionalDependencies",
+                            peer_metadata: None,
+                            ..
+                        })
+                    )
+                })
+    }
+
     /// A promoted ordinary edge with the same authored group and selector
     /// retains its prior pin preference, even if its fallback peer metadata
     /// changes. The resolver still verifies that pin in the final policy.
@@ -693,7 +797,10 @@ pub(super) fn external_requirements(
         sources.registry,
         sources.configuration,
         &doc["packages"][release],
-        key,
+        // This call is restricted to registry-projected records, not a
+        // preexisting patched input. Its recorded declarations originate in
+        // this exact release manifest, irrespective of the instance key.
+        release,
         &["packages", release, "peerDependencies"],
         "published declarations are required to identify external peer requirements",
     )?;
@@ -722,7 +829,13 @@ fn published_manifest<'a>(
     let publication = lookup
         .as_ref()
         .and_then(|_| registry?.releases.get(key))
-        .ok_or_else(|| request(missing(path, reason), lookup))?;
+        .ok_or_else(|| {
+            if registry.is_some_and(|r| r.manifest_unavailable(key)) {
+                missing(path, "required publication manifest is unavailable")
+            } else {
+                request(missing(path, reason), lookup)
+            }
+        })?;
     if package["resolution"].get("integrity") != publication.resolution.get("integrity") {
         return Err(missing(
             path,
@@ -1270,6 +1383,25 @@ mod declaration_contracts {
                 .role,
             KnownDependencyRole::Absent
         ));
+        let declared = cache
+            .dependency(context, &package, key, "leaf", "test original role")
+            .unwrap();
+        assert!(
+            declared
+                .check_peer_metadata(None, &package, key, "leaf")
+                .is_ok()
+        );
+        let with_metadata = json!({"resolution":package["resolution"],"peerDependenciesMeta":{"leaf":{"optional":true}}});
+        assert!(
+            declared
+                .check_peer_metadata(None, &with_metadata, key, "leaf")
+                .is_err()
+        );
+        assert!(
+            declared
+                .check_peer_metadata(Some(&with_metadata), &with_metadata, key, "leaf")
+                .is_ok()
+        );
         assert_eq!(cache.releases.len(), 1);
         let wrong = json!({"resolution":{"integrity":"different"}});
         assert!(
@@ -1426,6 +1558,10 @@ mod declaration_contracts {
                 if specifier=="npm:replacement@0.5.0")
         );
         assert!(early.transition("optional", None).is_none());
+        assert!(early.retains_optional_omission("optional", None));
+        assert!(!early.retains_optional_omission("optional", Some("optionalDependencies")));
+        assert!(!early.retains_optional_omission("both", None));
+        assert!(!early.retains_optional_omission("ordinary", None));
         assert!(early.transition("ordinary", Some("dependencies")).is_none());
 
         // Before 12.17, a peer promotion can supply the optional group.

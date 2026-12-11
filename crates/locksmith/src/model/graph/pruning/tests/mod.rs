@@ -190,3 +190,25 @@ fn shared_orphan_uses_candidate_edges_before_propagating_restoration_conflicts()
         .check(None)
         .unwrap();
 }
+
+#[test]
+fn installed_scope_rebuilds_tentative_closures_after_live_reference_vetoes() {
+    use std::borrow::Cow;
+    let original = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"shared":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"first@child@1.0.0":{"resolution":{}},"second@other@1.0.0":{"resolution":{}},"shared@1.0.0":{"resolution":{}}},
+        "snapshots":{"first@child@1.0.0":{"dependencies":{"shared":"1.0.0"}},"second@other@1.0.0":{},"shared@1.0.0":{}}});
+    let candidate = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"first":{"specifier":"npm:child@1.0.0","version":"child@1.0.0"}}}},
+        "packages":{"child@1.0.0":{"resolution":{}},"shared@1.0.0":{"resolution":{}},"other@1.0.0":{"resolution":{}}},
+        "snapshots":{"child@1.0.0":{},"shared@1.0.0":{"dependencies":{"second":"other@1.0.0"}},"other@1.0.0":{}}});
+    let checked = super::super::RawGraph::new(&original, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+    let mut result = Cow::Borrowed(&candidate);
+    restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
+    assert!(result["snapshots"].get("first@child@1.0.0").is_none());
+    assert!(result["snapshots"].get("shared@1.0.0").is_none());
+    assert_eq!(result["snapshots"]["second@other@1.0.0"], json!({}));
+    super::super::RawGraph::new(&result, DocumentKind::Project)
+        .check(None)
+        .unwrap();
+}

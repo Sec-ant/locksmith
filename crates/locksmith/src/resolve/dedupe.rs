@@ -159,6 +159,9 @@ fn allows(
     if witnessed {
         return Ok(true);
     }
+    if crate::model::patch::hash_in_key(edge.parent).is_some() {
+        return Ok(false);
+    }
     let Some((name, version)) = parent.rsplit_once('@') else {
         return Ok(false);
     };

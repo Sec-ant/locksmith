@@ -58,46 +58,33 @@ fn prefer_index(document: &Value, importers: &serde_json::Map<String, Value>) ->
     visited.saturating_mul(importers.len()) > snapshots.saturating_mul(samples).saturating_mul(4)
 }
 
-/// Use the same raw record and typed locator resolution as forward traversal.
-fn reverse_edges<'doc>(
-    document: &'doc Value,
+/// Resolve exactly the edges reachable from importer roots. The same typed
+/// reference resolution as forward traversal determines graph identities.
+fn record_edges<'doc>(
+    snapshots: Option<&'doc serde_json::Map<String, Value>>,
     source: &str,
-    include_dev: bool,
-) -> HashMap<&'doc str, Vec<&'doc str>> {
-    let mut index: HashMap<&str, Vec<&str>> = HashMap::new();
-    for_each_resolved_edge(document, source, include_dev, |parent, child| {
-        index.entry(child).or_default().push(parent);
-    });
-    index
-}
-
-fn for_each_resolved_edge<'doc>(
-    document: &'doc Value,
-    source: &str,
-    include_dev: bool,
-    mut visit: impl FnMut(&'doc str, &'doc str),
+    key: &'doc str,
+    record: &'doc Value,
+    scratch: &mut String,
+    ignored: &mut Vec<crate::ValidationIssue>,
+    mut visit: impl FnMut(&'doc str),
 ) {
-    let snapshots = section(document, "snapshots");
-    let mut scratch = String::new();
-    let mut ignored = Vec::new();
-    for (key, record) in section(document, source).into_iter().flatten() {
-        for_each_reference(
-            record,
-            DocumentKind::Project,
-            source,
-            key,
-            include_dev,
-            &mut ignored,
-            |_, name, reference, _| {
-                if let Some((child, _)) = SnapshotLocator::from_raw(reference).and_then(|locator| {
-                    resolve_snapshot_record(name, locator, snapshots, &mut scratch)
-                }) {
-                    visit(key, child.into_str());
-                }
-            },
-        );
-        ignored.clear();
-    }
+    for_each_reference(
+        record,
+        DocumentKind::Project,
+        source,
+        key,
+        source == "importers",
+        ignored,
+        |_, name, reference, _| {
+            if let Some((child, _)) = SnapshotLocator::from_raw(reference)
+                .and_then(|locator| resolve_snapshot_record(name, locator, snapshots, scratch))
+            {
+                visit(child.into_str());
+            }
+        },
+    );
+    ignored.clear();
 }
 
 #[cfg(test)]
@@ -113,33 +100,70 @@ struct ReverseOwners<'doc> {
     document: &'doc Value,
     parents: HashMap<&'doc str, Vec<&'doc str>>,
     roots: HashMap<&'doc str, Vec<&'doc str>>,
+    nodes: HashSet<&'doc str>,
+    budget: usize,
 }
 
 impl<'doc> ReverseOwners<'doc> {
     fn new(document: &'doc Value) -> Self {
-        Self {
-            document,
-            parents: reverse_edges(document, "snapshots", false),
-            roots: reverse_edges(document, "importers", true),
+        let snapshots = section(document, "snapshots");
+        let mut roots: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut nodes = HashSet::new();
+        let mut pending = Vec::new();
+        let mut scratch = String::new();
+        let mut ignored = Vec::new();
+        let mut root_edges = 0usize;
+        let mut edges = 0usize;
+        for (id, record) in section(document, "importers").into_iter().flatten() {
+            record_edges(
+                snapshots,
+                "importers",
+                id,
+                record,
+                &mut scratch,
+                &mut ignored,
+                |child| {
+                    roots.entry(child).or_default().push(id);
+                    root_edges = root_edges.saturating_add(1);
+                    if nodes.insert(child) {
+                        pending.push(child);
+                    }
+                },
+            );
         }
-    }
-
-    fn batch_budget(&self) -> usize {
-        let words = section(self.document, "importers")
+        while let Some(key) = pending.pop() {
+            let record = &snapshots.expect("resolved snapshot map")[key];
+            record_edges(
+                snapshots,
+                "snapshots",
+                key,
+                record,
+                &mut scratch,
+                &mut ignored,
+                |child| {
+                    parents.entry(child).or_default().push(key);
+                    edges = edges.saturating_add(1);
+                    if nodes.insert(child) {
+                        pending.push(child);
+                    }
+                },
+            );
+        }
+        let words = section(document, "importers")
             .map_or(0, |roots| roots.len().div_ceil(u64::BITS as usize));
-        let nodes = section(self.document, "snapshots").map_or(0, serde_json::Map::len);
-        let edges = self
-            .parents
-            .values()
-            .fold(0usize, |cost, parents| cost.saturating_add(parents.len()));
-        let roots = self
-            .roots
-            .values()
-            .fold(0usize, |cost, roots| cost.saturating_add(roots.len()));
-        nodes
+        let budget = nodes
+            .len()
             .saturating_add(edges)
             .saturating_mul(words + 2)
-            .saturating_add(roots)
+            .saturating_add(root_edges);
+        Self {
+            document,
+            parents,
+            roots,
+            nodes,
+            budget,
+        }
     }
 
     /// Compare bounded, sampled ancestor work for the actual requested
@@ -154,7 +178,7 @@ impl<'doc> ReverseOwners<'doc> {
         }
         let stride = targets.len().div_ceil(4);
         let samples = targets.len().div_ceil(stride);
-        let budget = self.batch_budget().saturating_mul(samples) / targets.len();
+        let budget = self.budget.saturating_mul(samples) / targets.len();
         let mut work = 0usize;
         let mut visited = HashSet::new();
         let mut pending = Vec::new();
@@ -185,7 +209,7 @@ impl<'doc> ReverseOwners<'doc> {
         targets: &BTreeSet<&'target str>,
         visit: impl FnMut(&'target str, &'doc str),
     ) {
-        self.visit_budgeted(targets, self.batch_budget(), visit);
+        self.visit_budgeted(targets, self.budget, visit);
     }
 
     fn visit_budgeted<'target>(
@@ -249,12 +273,12 @@ struct BatchedOwners<'doc> {
 }
 
 impl<'doc> BatchedOwners<'doc> {
-    fn from_reverse(document: &'doc Value, reverse: &ReverseOwners<'doc>) -> Self {
+    fn from_reverse(_document: &'doc Value, reverse: &ReverseOwners<'doc>) -> Self {
         let mut graph = DiGraph::<(), ()>::new();
-        let nodes: HashMap<_, _> = section(document, "snapshots")
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| (key.as_str(), graph.add_node(())))
+        let nodes: HashMap<_, _> = reverse
+            .nodes
+            .iter()
+            .map(|&key| (key, graph.add_node(())))
             .collect();
         // Reuse the exact typed edges already resolved for the cost
         // estimate instead of traversing and resolving the document again.
@@ -485,6 +509,22 @@ mod tests {
         });
         assert_eq!(actual.len(), 11);
         assert!(matches!(index.index, Some(SourceIndex::Reverse(_))));
+    }
+
+    #[test]
+    fn reverse_graph_contains_only_importer_reachable_records() {
+        let doc = json!({"importers":{".":{"dependencies":{"a":{"version":"1.0.0"}}}},
+            "snapshots":{"a@1.0.0":{"dependencies":{"b":"1.0.0"}},"b@1.0.0":{},
+            "orphan@1.0.0":{"dependencies":{"a":"1.0.0","other":"1.0.0"}},"other@1.0.0":{}}});
+        let index = ReverseOwners::new(&doc);
+        assert_eq!(index.nodes, HashSet::from(["a@1.0.0", "b@1.0.0"]));
+        assert!(!index.parents.contains_key("a@1.0.0"));
+        assert_eq!(index.parents["b@1.0.0"], ["a@1.0.0"]);
+        let mut owners = BTreeSet::new();
+        index.visit(&BTreeSet::from(["b@1.0.0", "orphan@1.0.0"]), |key, root| {
+            owners.insert((key, root));
+        });
+        assert_eq!(owners, BTreeSet::from([("b@1.0.0", ".")]));
     }
 
     fn oracle<'a>(doc: &'a Value, targets: &BTreeSet<&str>) -> BTreeMap<String, BTreeSet<&'a str>> {

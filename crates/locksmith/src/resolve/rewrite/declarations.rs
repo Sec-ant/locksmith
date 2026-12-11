@@ -733,6 +733,14 @@ pub(super) fn extend_dependencies(
             if addition_names.contains(name) {
                 verified_additions.insert(name);
             }
+            // A runner or exclusion-policy transition can make an omitted
+            // optional newly installable; it needs explicit reconstruction.
+            if source.rules.configuration().pnpm_version == sources.configuration.pnpm_version
+                && source_ignores_optional(name) == ignores_optional(name)
+                && projections.retains_optional_omission(name, recorded_group)
+            {
+                continue;
+            }
             let Some(role) = projections.transition(name, recorded_group) else {
                 continue;
             };
@@ -939,7 +947,7 @@ mod transition_contracts {
                 [&before, candidate_config, candidate_config, &before],
                 &final_doc,
                 &after,
-                Some(&registry),
+                (!use_witness).then_some(&registry),
             );
             let mut result = base["snapshots"][key].clone();
             let mut previous = SnapshotProviders {
@@ -959,6 +967,44 @@ mod transition_contracts {
             .unwrap();
             assert!(graph::dependency(&result, "leaf").is_none());
         }
+    }
+
+    #[test]
+    fn changing_optional_selector_does_not_install_an_unmaterialized_edge() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let key = "host@1.0.0";
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let runner = "12.29.0".parse().unwrap();
+        let before_doc = json!({"overrides":{"host>leaf:optional":"^1"},"packages":{key:{"resolution":{"integrity":integrity}}},"snapshots":{key:{}}});
+        let final_doc = json!({"overrides":{"host>leaf:optional":"^2"}});
+        let before = WorkspaceConfig::from_pnpm_version(&before_doc, &runner).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&final_doc, &runner).unwrap();
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&RegistryRequest::Manifest{name:"host".into(),version:"1.0.0".into()},json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},"dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        let sources = stage_sources(
+            [&before_doc; 4],
+            [&before; 4],
+            &final_doc,
+            &after,
+            Some(&registry),
+        );
+        let mut result = before_doc["snapshots"][key].clone();
+        let mut previous = SnapshotProviders {
+            source: None,
+            providers: Default::default(),
+        };
+        let mut peers = peer::Merger::new([Some(&before_doc); 3]);
+        extend_dependencies(
+            key,
+            0,
+            &mut result,
+            &mut previous,
+            &final_doc,
+            &sources,
+            &mut peers,
+        )
+        .unwrap();
+        assert!(graph::dependency(&result, "leaf").is_none());
     }
 
     #[test]
