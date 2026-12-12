@@ -10,6 +10,301 @@ fn normal_merge_collects_the_cleanly_merged_manifest() {
 }
 
 #[test]
+fn a_valid_text_merge_keeps_the_branch_pin_and_unrelated_edits() {
+    let repo = Repo::new();
+    let path = "pnpm-lock.yaml";
+    let base = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    repo.write(path, &format!("# dependencies\n\n{base}\n"));
+    repo.commit("annotate the lockfile");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    repo.write(path, &format!("# managed dependencies\n\n{base}\n"));
+    repo.commit("edit the comment on main");
+    repo.git(&["switch", "topic"]);
+    pin_right(&repo, "1.2.0");
+    let updated = fs::read_to_string(repo.0.path().join(path)).unwrap();
+    repo.write(path, &format!("# dependencies\n\n{updated}\n"));
+    repo.commit("upgrade within the declared range");
+    repo.git(&["switch", "main"]);
+    repo.git(&["merge", "--no-commit", "topic"]);
+    let merged = repo.git(&["show", ":pnpm-lock.yaml"]);
+    assert_eq!(merged, format!("# managed dependencies\n\n{updated}\n"));
+    assert_eq!(
+        graph(merged.as_bytes())["importers"]["apps/web"]["devDependencies"]["right"]["version"],
+        "1.2.0"
+    );
+}
+
+#[test]
+fn clean_text_missing_a_snapshot_is_resolved_from_the_other_branch() {
+    let repo = Repo::new();
+    let baseline = |pin: &str, extra: &str| {
+        format!(
+            "lockfileVersion: '9.0'
+settings: {{autoInstallPeers: true, excludeLinksFromLockfile: false}}
+importers:
+  .: {{}}
+  apps/web:
+    dependencies:
+      left: {{specifier: 1.0.0, version: 1.0.0}}
+    devDependencies:
+      right: {{specifier: ^1.0.0, version: {pin}}}
+packages:
+  left@1.0.0: {{resolution: {{}}}}
+  right@1.0.0: {{resolution: {{}}}}
+  right@1.2.0: {{resolution: {{}}}}
+snapshots:
+  left@1.0.0: {{}}
+  right@1.0.0: {{}}
+{extra}"
+        )
+    };
+    let snapshot = "  right@1.2.0: {}\n";
+    let merge = merge_lockfile_edits(
+        &repo,
+        &baseline("1.0.0", snapshot),
+        &baseline("1.0.0", ""),
+        &baseline("1.2.0", snapshot),
+    );
+    assert!(merge.status.success(), "{}", report(&merge));
+    let merged = graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes());
+    assert!(merged["snapshots"]["right@1.2.0"].is_object());
+    assert_eq!(
+        merged["importers"]["apps/web"]["devDependencies"]["right"]["version"],
+        "1.2.0"
+    );
+}
+
+fn merge_lockfile_edits(repo: &Repo, base: &str, main: &str, topic: &str) -> Output {
+    repo.write("pnpm-lock.yaml", base);
+    repo.commit("record the shared lockfile");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    repo.write("pnpm-lock.yaml", main);
+    repo.commit("edit the lockfile on main");
+    repo.git(&["switch", "topic"]);
+    repo.write("pnpm-lock.yaml", topic);
+    repo.commit("edit the lockfile on topic");
+    repo.cmd("git", &["merge", "--no-commit", "main"])
+}
+
+#[test]
+fn independent_edits_cannot_invent_a_package_record() {
+    let repo = Repo::new();
+    let mut base = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    let id = "right@1.0.0";
+    base["packages"][id]["engines"] = json!({"node":">=18"});
+    let mut main = base.clone();
+    main["packages"][id]["resolution"]["integrity"] = json!("sha512-updated");
+    let mut topic = base.clone();
+    topic["packages"][id]["engines"]["node"] = json!(">=20");
+    let [base_yaml, main_yaml, topic_yaml] =
+        [&base, &main, &topic].map(|v| serde_json::to_string_pretty(v).unwrap());
+    let merge = merge_lockfile_edits(&repo, &base_yaml, &main_yaml, &topic_yaml);
+    assert!(merge.status.success(), "{}", report(&merge));
+    let merged = graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes());
+    let record = &merged["packages"][id];
+    assert!(
+        [&main["packages"][id], &topic["packages"][id]].contains(&record),
+        "{record}"
+    );
+}
+
+#[test]
+fn a_range_link_uses_the_tracked_target_even_outside_the_member_list() {
+    for (version, accepted) in [(Some("1.2.0"), true), (Some("2.0.0"), false), (None, false)] {
+        let repo = Repo::new();
+        repo.write(
+            "package.json",
+            r#"{"packageManager":"pnpm@12.19.0","dependencies":{"lib":"^1"}}"#,
+        );
+        repo.write(
+            "pnpm-workspace.yaml",
+            "packages: []\npmOnFail: ignore\nlinkWorkspacePackages: true\n",
+        );
+        if let Some(version) = version {
+            repo.write(
+                "lib/package.json",
+                &json!({"name":"lib","version":version}).to_string(),
+            );
+        }
+        let lock = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"lib":{"specifier":"^1","version":"link:lib"}}}}});
+        let text = format!("# header\n\n{lock}\n\n# footer\n");
+        let merge = merge_lockfile_edits(
+            &repo,
+            &text,
+            &text.replace("header", "local"),
+            &text.replace("footer", "incoming"),
+        );
+        assert_eq!(
+            merge.status.success(),
+            accepted,
+            "{version:?}: {}",
+            report(&merge)
+        );
+        if accepted {
+            let merged = graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes());
+            assert_eq!(
+                merged["importers"]["."]["dependencies"]["lib"]["version"],
+                "link:lib"
+            );
+        } else {
+            assert!(
+                report(&merge).contains("text merged cleanly"),
+                "{}",
+                report(&merge)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_merge_input_does_not_overwrite_ours() {
+    let repo = Repo::new();
+    let path = "pnpm-lock.yaml";
+    let original = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
+    let result = repo.cmd(CLI, &["driver", "run", "missing-base", path, path, path]);
+    assert_eq!(result.status.code(), Some(2), "{}", report(&result));
+    assert!(
+        report(&result).contains("git merge-file failed"),
+        "{}",
+        report(&result)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.0.path().join(path)).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn setup_rejects_an_external_workspace_root_before_writing_config() {
+    let repo = Repo::new();
+    let original = repo.git(&["config", "merge.locksmith.driver"]);
+    let result = repo.cmd(
+        CLI,
+        &["driver", "setup", "--apply", "--workspace-root", ".."],
+    );
+    assert!(!result.status.success());
+    assert!(
+        report(&result).contains("inside the Git worktree"),
+        "{}",
+        report(&result)
+    );
+    assert_eq!(repo.git(&["config", "merge.locksmith.driver"]), original);
+}
+
+#[test]
+fn the_configured_root_must_also_contain_the_lockfile() {
+    let repo = subspace(false);
+    let setup = repo.cmd(
+        CLI,
+        &[
+            "driver",
+            "setup",
+            "--apply",
+            "--bin",
+            CLI,
+            "--workspace-root",
+            "team %P/apps",
+        ],
+    );
+    assert!(setup.status.success(), "{}", report(&setup));
+    let merge = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+    assert!(!merge.status.success());
+    assert!(
+        report(&merge).contains("outside --workspace-root"),
+        "{}",
+        report(&merge)
+    );
+}
+
+fn subspace(conflict: bool) -> Repo {
+    let repo = Repo::new();
+    repo.write(".gitattributes", "pnpm-lock.yaml merge=locksmith\n");
+    repo.write(
+        "team %P/config/package.json",
+        r#"{"packageManager":"pnpm@10.34.9"}"#,
+    );
+    repo.write(
+        "team %P/config/pnpm-workspace.yaml",
+        "packages: ['../apps/*']\n",
+    );
+    let copy = |repo: &Repo, name: &str| {
+        let read = |file: &str| fs::read_to_string(repo.0.path().join(file)).unwrap();
+        repo.write(
+            "team %P/apps/web/package.json",
+            &read("apps/web/package.json").replace("\"web\"", &format!("\"{name}\"")),
+        );
+        repo.write(
+            "team %P/config/pnpm-lock.yaml",
+            &read("pnpm-lock.yaml").replace("apps/web", "../apps/web"),
+        );
+    };
+    copy(&repo, "web");
+    repo.commit("track a subspace lockfile beside its member directory");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    repo.branches(|repo, side| {
+        copy(repo, if conflict { side } else { "web" });
+        repo.git(&["restore", "pnpm-lock.yaml", "apps/web/package.json"]);
+    });
+    repo
+}
+
+#[test]
+fn configured_workspace_root_allows_a_subspace_to_read_its_siblings() {
+    let repo = subspace(false);
+    let args = ["driver", "setup", "--apply", "--bin", CLI];
+    let merge = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+    assert!(!merge.status.success());
+    assert!(
+        report(&merge).contains("workspace glob escapes"),
+        "{}",
+        report(&merge)
+    );
+    repo.git(&["merge", "--abort"]);
+    let setup = repo.cmd(CLI, &[&args[..], &["--workspace-root", "team %P"]].concat());
+    assert!(setup.status.success(), "{}", report(&setup));
+    repo.git(&["merge", "--no-commit", "topic"]);
+    let lock = graph(
+        repo.git(&["show", ":team %P/config/pnpm-lock.yaml"])
+            .as_bytes(),
+    );
+    let web = &lock["importers"]["../apps/web"];
+    assert_eq!(web["dependencies"]["left"]["version"], "2.0.0");
+    assert_eq!(web["devDependencies"]["right"]["version"], "3.0.0");
+}
+
+#[test]
+fn a_conflicted_sibling_member_blocks_the_subspace_lockfile() {
+    let repo = subspace(true);
+    let setup = repo.cmd(
+        CLI,
+        &[
+            "driver",
+            "setup",
+            "--apply",
+            "--bin",
+            CLI,
+            "--workspace-root",
+            ".",
+        ],
+    );
+    assert!(setup.status.success(), "{}", report(&setup));
+    let merge = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+    assert!(!merge.status.success());
+    assert!(
+        report(&merge)
+            .contains("resolve dependency configuration first:\n  team %P/apps/web/package.json"),
+        "{}",
+        report(&merge)
+    );
+    assert_eq!(
+        repo.git(&["ls-files", "-u", "--", "team %P/config/pnpm-lock.yaml"])
+            .lines()
+            .count(),
+        3
+    );
+}
+
+#[test]
 fn configured_driver_merges_a_workspace_whose_path_starts_with_a_dash() {
     let repo = Repo::new();
     let mirror_workspace = |repo: &Repo| {

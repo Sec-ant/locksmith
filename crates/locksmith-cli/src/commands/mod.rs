@@ -161,11 +161,8 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
             inspect::run(&args.file, args.pnpm_version, json, workspace_root, ui)
         }
         Command::Driver(args) => match args.command {
-            DriverCommand::Setup(setup) => driver::setup(&setup, ui),
-            DriverCommand::Run(run_args) => {
-                let files = [&run_args.base, &run_args.ours, &run_args.theirs];
-                driver::run(files, &run_args.path, run_args.allow_network, ui)
-            }
+            DriverCommand::Setup(setup) => driver::setup(&setup, workspace_root, ui),
+            DriverCommand::Run(args) => driver::run(&args, workspace_root, ui),
         },
         Command::Completions(args) => {
             let mut cmd = Cli::command();

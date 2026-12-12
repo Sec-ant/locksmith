@@ -1,19 +1,21 @@
 //! Non-interactive Git low-level merge driver and setup helper for pnpm lockfiles.
 use std::{
+    borrow::Cow,
+    cell::RefCell,
     collections::BTreeSet,
     env,
-    ffi::OsString,
     io::{self, Write},
     path::Path,
     process::Command,
 };
 
-use locksmith::{Lockfile, MergeContext};
+use locksmith::{Lockfile, LockfileError, MergeContext, ValidateOptions};
 
 use crate::{
-    args::DriverSetupArgs,
+    args::{DriverRunArgs, DriverSetupArgs},
     git,
     lockfiles::{Sources, write_atomic},
+    policy::Policy,
     status::{ExitStatus, Result},
     ui::Ui,
     workspace::{self, Members, Project},
@@ -22,27 +24,25 @@ use crate::{
 fn project_conflicts(
     conflicts: &BTreeSet<Vec<u8>>,
     prefix: &str,
+    depth: usize,
     projects: &[&Project],
 ) -> Result<BTreeSet<String>> {
     let mut inputs = BTreeSet::new();
     for name in workspace::CONFIG_FILES {
-        inputs.insert(name.to_string());
+        inputs.insert(format!("{prefix}{name}"));
     }
     let mut workspaces = Vec::new();
     for project in projects {
-        workspaces
-            .push(Members::new(project).map_err(|e| format!("{prefix}pnpm-workspace.yaml: {e}"))?);
-        inputs.extend(workspace::file_inputs(&project.config)?);
+        workspaces.push(
+            Members::new_with_depth(project, depth, Path::new(prefix))
+                .map_err(|e| format!("{prefix}pnpm-workspace.yaml: {e}"))?,
+        );
+        for file in workspace::file_inputs_with_depth(&project.config, depth)? {
+            inputs.insert(workspace::repo_relative(prefix, &file, depth)?);
+        }
     }
     workspace::check_conflicts(conflicts, |path| {
-        let Some(path) = path.strip_prefix(prefix) else {
-            return false;
-        };
-        inputs.contains(path)
-            || path.rsplit_once('/').is_some_and(|(dir, name)| {
-                workspace::MANIFEST_NAMES.contains(&name)
-                    && workspaces.iter().any(|w| w.contains(dir))
-            })
+        inputs.contains(path) || workspaces.iter().any(|w| w.contains_repo_manifest(path))
     })?;
     Ok(inputs)
 }
@@ -132,7 +132,21 @@ fn detect_local_driver_bin() -> Option<String> {
     installed_here.then(|| full.to_string_lossy().into_owned())
 }
 
-pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
+/// Git runs a low-level driver at the worktree root, even when setup ran in
+/// a subdirectory. Keep the configured path portable across worktrees.
+fn relative_root(root: &Path) -> Result<String> {
+    let top = git::output(&["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(top.strip_suffix('\n').unwrap_or(&top)).canonicalize()?;
+    let relative = root
+        .strip_prefix(top)
+        .map_err(|_| "--workspace-root must be inside the Git worktree")?;
+    Ok(relative
+        .to_str()
+        .ok_or("expected a UTF-8 workspace root")?
+        .replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+pub(super) fn setup(args: &DriverSetupArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
     let bin = match &args.bin {
         Some(bin) => bin.clone(),
         None if !args.global => detect_local_driver_bin().unwrap_or_else(|| "locksmith".into()),
@@ -144,7 +158,17 @@ pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
     } else {
         ""
     };
-    let driver_cmd = format!("{escaped_bin} driver run{network} -- %O %A %B %P");
+    let mut driver_cmd = format!("{escaped_bin} driver run{network}");
+    if let Some(root) = workspace_root {
+        let relative = relative_root(root)?.replace('%', "%%");
+        driver_cmd.push_str(" --workspace-root=");
+        driver_cmd.push_str(&shell_quote_token(if relative.is_empty() {
+            "."
+        } else {
+            &relative
+        }));
+    }
+    driver_cmd.push_str(" -- %O %A %B %P");
     let quoted_pattern = quote_gitattributes_pattern(&args.lockfile);
     let gitattributes_line = format!("{quoted_pattern} merge=locksmith");
     let scope_flag = if args.global { "--global" } else { "--local" };
@@ -199,35 +223,42 @@ pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &Ui) -> Result<()> {
+pub(super) fn run(args: &DriverRunArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
+    let path = &args.path;
     let prefix = path
         .strip_suffix("pnpm-lock.yaml")
         .filter(|p| p.is_empty() || p.ends_with('/'))
         .ok_or("expected the Git path of pnpm-lock.yaml")?;
-    let destination = Path::new(files[1]);
-    match resolve(files, path, prefix, allow_network, ui) {
+    let destination = Path::new(&args.ours);
+    // Keep Git's three inputs intact for revision checks and for the resolver.
+    // On failure the same output is also what the user will see in the worktree.
+    let text = Command::new("git")
+        .args([
+            "merge-file",
+            "-p",
+            "-L",
+            "ours",
+            "-L",
+            "base",
+            "-L",
+            "theirs",
+            "--",
+        ])
+        .args([&args.ours, &args.base, &args.theirs])
+        .output()?;
+    let candidate = if text.status.success() {
+        std::str::from_utf8(&text.stdout).ok()
+    } else {
+        None
+    };
+    match resolve(args, prefix, candidate, workspace_root, ui) {
         Ok(yaml) => {
             write_atomic(destination, yaml.as_bytes())?;
             Ok(())
         }
         Err(reason) => {
             ui.print_error(&*reason);
-            let [base, ours, theirs] = files;
-            let result = Command::new("git")
-                .args([
-                    "merge-file",
-                    "-p",
-                    "-L",
-                    "ours",
-                    "-L",
-                    "base",
-                    "-L",
-                    "theirs",
-                    "--",
-                ])
-                .args([ours, base, theirs])
-                .output()?;
-            let message = match result.status.code() {
+            let message = match text.status.code() {
                 Some(0) => {
                     "text merged cleanly; review the unresolved dependency or configuration before staging"
                 }
@@ -235,12 +266,12 @@ pub(super) fn run(files: [&OsString; 3], path: &str, allow_network: bool, ui: &U
                 _ => {
                     return Err(format!(
                         "git merge-file failed: {}",
-                        String::from_utf8_lossy(&result.stderr).trim()
+                        String::from_utf8_lossy(&text.stderr).trim()
                     )
                     .into());
                 }
             };
-            write_atomic(destination, &result.stdout)?;
+            write_atomic(destination, &text.stdout)?;
             ui.hint(format!("{path}: {message}"));
             Err(Box::new(ExitStatus(1)))
         }
@@ -340,33 +371,97 @@ fn check_hook_declarations(
     Ok(())
 }
 
-fn resolve(
-    files: [&OsString; 3],
-    path: &str,
-    prefix: &str,
-    allow_network: bool,
+/// A clean text merge can still combine parts of two different package
+/// records. Only reuse complete records and pins valid in the merged tree.
+fn verified_text<'a>(
+    (yaml, lock): (&'a str, Lockfile),
+    [_, ours, theirs]: &[Lockfile; 3],
+    context: &MergeContext<'_>,
+    project: &Project,
+    read_linked: impl FnMut(&str) -> Result<serde_json::Value>,
     ui: &Ui,
-) -> Result<String> {
+) -> Option<&'a str> {
+    // Changing the bootstrap graph or executing a hook requires the resolver's
+    // version selection and publication evidence.
+    if context.configuration.resolution.has_pnpmfile()
+        || ours.environment() != theirs.environment()
+        || lock.environment() != ours.environment()
+    {
+        return None;
+    }
+    let (doc, left, right) = (lock.project()?, ours.project()?, theirs.project()?);
+    for section in ["packages", "snapshots"] {
+        for (id, record) in doc[section].as_object().into_iter().flatten() {
+            if left[section].get(id) != Some(record) && right[section].get(id) != Some(record) {
+                return None;
+            }
+        }
+    }
+    let read_linked = RefCell::new(read_linked);
+    if let Err(reason) = lock.validate_workspace(
+        context.manifests,
+        &BTreeSet::new(),
+        context.configuration,
+        context.patches,
+        ValidateOptions::default(),
+        |id| {
+            read_linked.borrow_mut()(id)
+                .map(Some)
+                .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
+        },
+    ) {
+        ui.verbose(format!("Git's text merge needs resolution: {reason}"));
+        return None;
+    }
+    Policy::from_configuration(context.configuration)
+        .check_peers(&project.config, &lock, context.manifests, ui)
+        .ok()?;
+    Some(yaml)
+}
+
+fn resolve<'a>(
+    args: &DriverRunArgs,
+    prefix: &str,
+    candidate: Option<&'a str>,
+    workspace_root: Option<&Path>,
+    ui: &Ui,
+) -> Result<Cow<'a, str>> {
+    let path = args.path.as_str();
+    let files = [&args.base, &args.ours, &args.theirs];
+    let root = workspace_root.map(relative_root).transpose()?;
+    let boundary = root.as_deref().unwrap_or(prefix);
+    let subdir = Path::new(prefix)
+        .strip_prefix(boundary)
+        .map_err(|_| format!("{path} is outside --workspace-root {boundary}"))?;
+    let depth = subdir.components().count();
     let inputs = git::revisions(files, path)?;
     let revisions = &inputs.revisions;
     let (tree, conflicts) = git::merged_tree(&inputs)?;
     let mut blobs = git::Blobs::open(workspace::CONFIG_FILES, &workspace::DEFAULT_HOOK_FILES)?;
     let [base, ours, theirs] = revisions
         .each_ref()
-        .map(|r| Project::read(&mut blobs, r, prefix, None));
+        .map(|r| Project::read_with_depth(&mut blobs, r, prefix, None, depth));
     let mut sources = [base?, ours?, theirs?];
     let root_conflict = workspace::CONFIG_FILES
         .iter()
         .any(|p| conflicts.contains(format!("{prefix}{p}").as_bytes()));
     if root_conflict {
-        project_conflicts(&conflicts, prefix, &sources.each_ref())?;
+        project_conflicts(&conflicts, prefix, depth, &sources.each_ref())?;
     }
     blobs.conflicts = conflicts
         .iter()
         .filter(|p| p.as_slice() != path.as_bytes())
         .cloned()
         .collect();
-    let locks = Sources::read(files)?;
+    // Parse the clean merge alongside the three inputs. It is an independent
+    // candidate and a parse error only disqualifies this candidate.
+    let (locks, candidate) = std::thread::scope(|scope| -> Result<_> {
+        let worker = candidate
+            .map(|yaml| scope.spawn(move || Lockfile::parse(yaml).ok().map(|lock| (yaml, lock))));
+        let locks = Sources::read(files)?;
+        let parsed = worker.and_then(|job| job.join().expect("lockfile parser panicked"));
+        Ok((locks, parsed))
+    })?;
     let target = git::preferred_target(&inputs)?;
     ui.verbose(format!(
         "git merge driver resolving {path} (preferred target: {})",
@@ -378,7 +473,7 @@ fn resolve(
     let mut read = |path: &str, hook: bool| {
         blobs.read_limit(
             &tree,
-            &format!("{prefix}{path}"),
+            &workspace::repo_relative(prefix, path, depth)?,
             if hook {
                 workspace::MAX_HOOK_BYTES
             } else {
@@ -391,8 +486,10 @@ fn resolve(
     let ((project, hooks), config, merge) =
         target.workspace_for_candidate(Some(&root), locks.inputs(), |lock| -> Result<_> {
             let version = lock.and_then(locksmith::Lockfile::recorded_pnpm_version);
-            let mut project = Project::from_manifest(root.clone(), version, &mut read)?;
-            let hooks = crate::hooks::Hooks::git(&mut project, &tree, prefix, 0, &conflicts, ui)?;
+            let mut project =
+                Project::from_manifest_with_depth(root.clone(), version, depth, &mut read)?;
+            let hooks =
+                crate::hooks::Hooks::git(&mut project, &tree, prefix, depth, &conflicts, ui)?;
             let config = crate::resolution::bootstrap_configuration(
                 project.configuration()?,
                 &project.config,
@@ -401,30 +498,62 @@ fn resolve(
             )?;
             Ok(((project, hooks), config))
         })?;
-    let dependency_inputs = project_conflicts(&conflicts, prefix, &[&project])?;
+    let dependency_inputs = project_conflicts(&conflicts, prefix, depth, &[&project])?;
     hooks.prepare()?;
-    let mut manifests = workspace::manifests(&project, &mut blobs, &tree, prefix)?;
+    let mut manifests =
+        workspace::manifests_with_depth(&project, &mut blobs, &tree, prefix, depth)?;
     hooks.manifests(&mut manifests)?;
     if !blobs.conflicts.is_empty() {
         blobs.check_linked_conflicts(
             &tree,
-            dependency_inputs
-                .iter()
-                .filter(|p| {
-                    p.as_str() == root_name || !workspace::MANIFEST_NAMES.contains(&p.as_str())
+            dependency_inputs.into_iter().filter(|p| {
+                p.strip_prefix(prefix).is_none_or(|name| {
+                    name == root_name || !workspace::MANIFEST_NAMES.contains(&name)
                 })
-                .map(|p| format!("{prefix}{p}")),
+            }),
         )?;
     }
     for (source, revision) in sources.iter_mut().zip(revisions) {
-        crate::hooks::Hooks::configure_git(source, revision, prefix, 0, &BTreeSet::new(), ui)?;
+        crate::hooks::Hooks::configure_git(source, revision, prefix, depth, &BTreeSet::new(), ui)?;
     }
     let [base, ours, theirs] = sources.each_ref().map(|p| p.configuration());
     let configurations = [base?, ours?, theirs?];
-    let patches = workspace::patches(&config, prefix, |file| blobs.read(&tree, file))?;
+    let patches =
+        workspace::repo_patches_with_depth(&config, prefix, depth, |file| blobs.read(&tree, file))?;
+    let context = MergeContext {
+        target,
+        manifests: &manifests,
+        configurations: configurations.each_ref(),
+        configuration: &config,
+        patches: &patches,
+        registry: None,
+    };
+    // A range can point at a tracked link outside the workspace member list.
+    // Resolve it against the preview tree, within the same boundary as the globs.
+    let read_linked = |id: &str| {
+        let path = subdir.join(id).join("package.json");
+        let path = path
+            .to_str()
+            .expect("UTF-8 importer path")
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let file = blobs
+            .file_object(&tree, boundary, &path)?
+            .filter(|entry| entry.kind == git::ObjectKind::Blob)
+            .ok_or_else(|| format!("missing linked manifest at {path}"))?;
+        let text = blobs
+            .read_object_limit(&file.id, usize::MAX)?
+            .ok_or("missing manifest blob")?;
+        workspace::parse_manifest(&path, &text)
+    };
+    if let (Some(text), Sources::Parsed(parents)) = (candidate, &locks)
+        && let Some(yaml) = verified_text(text, parents, &context, &project, read_linked, ui)
+    {
+        ui.verbose("using Git's text merge after workspace validation");
+        return Ok(Cow::Borrowed(yaml));
+    }
     let mut settings = None;
     let mut credentials = None;
-    if allow_network {
+    if args.allow_network {
         let path = format!("{prefix}.npmrc");
         settings = blobs.read(&tree, &path)?;
         let side = match target {
@@ -436,20 +565,14 @@ fn resolve(
         credentials = blobs.read(&revisions[side], &path)?;
     }
     drop(blobs);
-    let context = MergeContext {
-        target,
-        manifests: &manifests,
-        configurations: configurations.each_ref(),
-        configuration: &config,
-        patches: &patches,
-        registry: None,
-    };
-    let network = allow_network.then_some(crate::registry::Network::Project(
-        crate::registry::ProjectRc::Git {
-            settings: settings.as_deref(),
-            credentials: credentials.as_deref(),
-        },
-    ));
+    let network = args
+        .allow_network
+        .then_some(crate::registry::Network::Project(
+            crate::registry::ProjectRc::Git {
+                settings: settings.as_deref(),
+                credentials: credentials.as_deref(),
+            },
+        ));
     let result = crate::resolution::merge_with_context(
         &merge,
         &context,
@@ -460,5 +583,7 @@ fn resolve(
     )?;
     check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;
     hooks.check_lock(&result)?;
-    Ok(result.to_yaml(locksmith::FormatOptions::default())?)
+    Ok(Cow::Owned(
+        result.to_yaml(locksmith::FormatOptions::default())?,
+    ))
 }

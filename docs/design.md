@@ -204,7 +204,11 @@ Without final declarations, `merge` performs a path-wise three-way comparison. E
 
 ### The Git driver
 
-Git calls the driver with `%O %A %B %P`: the base lock, ours, theirs, and the lockfile path. The driver reads the merged workspace tree, collects manifests, configuration, and patches, and calls the contextual merge. On success it replaces `OURS` with the merged YAML.
+Git calls the driver with `%O %A %B %P`: the base lock, ours, theirs, and the lockfile path. The driver collects manifests, configuration and patches from Git's preview of the merged tree. It runs `git merge-file -p` without modifying the three inputs.
+
+A clean text merge can keep a one-sided pin even if the mainline lockfile still has the old version. To accept it, the driver checks the merged lockfile against the workspace and peer policy. It also requires an unchanged package-manager bootstrap graph and a complete record from either branch for each package and snapshot. This prevents two independent line edits from inventing a new record.
+
+When Git reports a conflict, the driver cannot verify the text result, or the workspace uses a `pnpmfile`, the driver runs the contextual merge on the original inputs. On success it atomically replaces `OURS` with the chosen YAML.
 
 During a rebase, the driver uses the replayed commit's original parent as the base and the current rebased `HEAD` as ours. It checks that Git's lockfiles match those revisions before using the merged workspace.
 

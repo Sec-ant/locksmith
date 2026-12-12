@@ -585,9 +585,10 @@ mod tests {
                 format!("{export}{{readPackage(p){{p.version='1';return p}}}}"),
             )
             .unwrap();
-            let mut project = Project::from_manifest(
+            let mut project = Project::from_manifest_with_depth(
                 serde_json::json!({"packageManager":"pnpm@10.34.9"}),
                 None,
+                0,
                 |file, _| {
                     Ok(match file {
                         "pnpm-workspace.yaml" => Some(format!("pnpmfile: {name}\n")),
