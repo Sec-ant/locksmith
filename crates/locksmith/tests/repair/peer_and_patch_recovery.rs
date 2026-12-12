@@ -271,8 +271,9 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
 }
 
 #[test]
-fn repair_checks_both_groups_of_a_published_extension_edge() {
+fn repair_checks_snapshot_groups_and_peer_evidence_before_rewriting_extensions() {
     use locksmith::{RegistryMetadata, RegistryRequest};
+    use sha2::{Digest, Sha256};
     let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
     let overrides = json!({"host>leaf:prod":"2.0.0"});
     let cfg = WorkspaceConfig::from_pnpm_version(
@@ -306,12 +307,36 @@ fn repair_checks_both_groups_of_a_published_extension_edge() {
         repair(&doc.to_string(), &context).unwrap().project(),
         Some(&doc)
     );
-    doc["snapshots"]["host@1.0.0"]["optionalDependencies"] = json!({"leaf":"1.0.0"});
+    let mut duplicate = doc.clone();
+    duplicate["snapshots"]["host@1.0.0"]["optionalDependencies"] = json!({"leaf":"1.0.0"});
     assert!(matches!(
-        repair(&doc.to_string(), &context),
+        repair(&duplicate.to_string(), &context),
         Err(LockfileError::ResolutionRequired { request: None, path, .. })
             if path == ["snapshots", "host@1.0.0", "leaf"]
     ));
+    doc["packages"]["leaf@2.0.0"]["resolution"]["integrity"] = integrity.into();
+    doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "1.0.0".into();
+    let repaired = repair(&doc.to_string(), &context).unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+        "2.0.0"
+    );
+    let hash = format!("{:x}", Sha256::digest("leaf@1.0.0"));
+    let version = format!("1.0.0({})", &hash[..32]);
+    let instance = format!("host@{version}");
+    doc["importers"]["."]["dependencies"]["host"]["version"] = version.into();
+    doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"leaf":"*"});
+    doc["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host@1.0.0");
+    doc["snapshots"][&instance] = json!({"dependencies":{"leaf":"1.0.0"}});
+    let result = repair(&doc.to_string(), &context);
+    assert!(
+        matches!(&result, Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == &["snapshots", "host@1.0.0", "leaf"]),
+        "a published ordinary edge cannot change under an unverified peer hash: {result:?}"
+    );
 }
 
 #[test]

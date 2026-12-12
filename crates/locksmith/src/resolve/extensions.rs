@@ -465,7 +465,8 @@ fn plan_inner(
                         name,
                         "original declaration is needed to repair a group-qualified extension",
                     )?;
-                    declaration.check_peer_metadata(Some(pkg), pkg, release, name)?;
+                    let prior = baseline.and_then(|(base, _)| base["packages"].get(release));
+                    declaration.check_peer_metadata(prior, pkg, release, name)?;
                     match declaration.role {
                         KnownDependencyRole::Absent => Some(Constraint::Absent),
                         KnownDependencyRole::Present(ExposedDependency::Ordinary {
@@ -474,7 +475,10 @@ fn plan_inner(
                             peer_metadata,
                         }) if declaration.overridden => Some(Constraint::Published {
                             group,
-                            peer_metadata: peer_metadata.is_some(),
+                            // A peer retained from the baseline still contributes
+                            // to this instance's identity before any rewrite.
+                            peer_metadata: peer_metadata.is_some()
+                                || pkg["peerDependencies"].get(name).is_some(),
                             spec: specifier,
                         }),
                         _ => None,
