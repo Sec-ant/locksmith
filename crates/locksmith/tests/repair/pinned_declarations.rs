@@ -1375,6 +1375,47 @@ fn fixed_link_repair_checks_which_aliases_the_runner_treats_as_peer_providers() 
 }
 
 #[test]
+fn a_peer_named_patch_hash_still_constrains_the_snapshot() {
+    let rules = json!({"host>patch_hash":"link:vendor/patch_hash"});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules,"autoInstallPeers":false}),
+        &"11.28.12".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let consumer = "1.0.0(patch_hash@4.0.0)";
+    for claim in ["4.0.0", "5.0.0"] {
+        let bridge = format!("1.0.0(patch_hash@{claim})");
+        let lock = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},
+                "consumer@1.0.0":{"resolution":{},"peerDependencies":{"patch_hash":"*"}},"patch_hash@4.0.0":{"resolution":{}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"patch_hash":"3.0.0","bridge":bridge}},
+                (format!("bridge@{bridge}")):{"dependencies":{"alias":"patch_hash@4.0.0","consumer":consumer},"transitivePeerDependencies":["patch_hash"]},
+                (format!("consumer@{consumer}")):{"dependencies":{"patch_hash":"4.0.0"}},"patch_hash@4.0.0":{}}});
+        let outcome = repair(&lock.to_string(), &context);
+        if claim == "4.0.0" {
+            let mut expected = lock;
+            expected["snapshots"]["host@1.0.0"]["dependencies"]["patch_hash"] =
+                json!("link:vendor/patch_hash");
+            assert_eq!(outcome.unwrap().project(), Some(&expected));
+        } else {
+            assert!(
+                matches!(outcome, Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+                if path == ["snapshots","host@1.0.0","patch_hash"])
+            );
+        }
+    }
+}
+
+#[test]
 fn fixed_link_repair_requires_evidence_for_an_unrecorded_extension_peer() {
     let link = "link:vendor/leaf";
     let rules = json!({"host>leaf":link});

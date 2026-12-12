@@ -347,25 +347,63 @@ fn sibling_binding_matches(
         }
     }
 
+    // Direct consumers attest their own binding. Only a non-direct instance
+    // that encodes peers can distinguish labels propagating to its parents.
+    let labels_matter = required.iter().any(|state| {
+        !direct.contains(state)
+            && peer::explicit_bindings(state.0)
+                .as_ref()
+                .is_none_or(|tokens| !has_no_binding_claim(tokens, name))
+    });
     let mut merger = None;
-    let mut seen = BTreeSet::new();
     let mut proven = BTreeSet::new();
-    while let Some((state, binding)) = witnesses.pop() {
-        if !seen.insert((state, binding)) {
-            continue;
+    let mut by_binding = BTreeMap::new();
+    for (state, binding) in witnesses {
+        if !instance_admits_binding(doc, &mut merger, state.0, name, binding) {
+            return Some(false);
         }
-        if instance_admits_binding(doc, &mut merger, state.0, name, binding) {
-            proven.insert(state);
-            // A declared peer attests its own edge, independently of its children.
-            witnesses.extend(
+        proven.insert(state);
+        by_binding
+            .entry(labels_matter.then_some(binding))
+            .or_insert_with(Vec::new)
+            .extend(
                 parents[&state]
                     .iter()
                     .filter(|p| !direct.contains(p))
-                    .map(|&p| (p, binding)),
+                    .copied(),
             );
+    }
+
+    // Each label has an independent reverse walk. Retain their union while
+    // releasing the visited states before the next distinct label.
+    let mut seen = BTreeSet::new();
+    for (binding, mut pending) in by_binding {
+        seen.clear();
+        while let Some(state) = pending.pop() {
+            if !seen.insert(state)
+                || binding.is_some_and(|raw| {
+                    !instance_admits_binding(doc, &mut merger, state.0, name, raw)
+                })
+            {
+                continue;
+            }
+            proven.insert(state);
+            pending.extend(
+                parents[&state]
+                    .iter()
+                    .filter(|p| !direct.contains(p))
+                    .copied(),
+            );
+        }
+        if proven.len() == required.len() {
+            break;
         }
     }
     Some(proven.contains(&root) && proven == required)
+}
+
+fn has_no_binding_claim(tokens: &BTreeMap<&str, &str>, name: &str) -> bool {
+    !tokens.contains_key(name) && tokens.keys().all(|token| *token == "patch_hash")
 }
 
 fn instance_admits_binding<'a>(
@@ -379,7 +417,7 @@ fn instance_admits_binding<'a>(
         if let Some(token) = tokens.get(name) {
             return peer::token_matches(name, binding, name, token);
         }
-        if tokens.keys().all(|token| *token == "patch_hash") {
+        if has_no_binding_claim(&tokens, name) {
             return true;
         }
     }
