@@ -1900,3 +1900,31 @@ fn skipped_publication_cannot_transfer_an_edge_between_different_parent_artifact
         Err(LockfileError::ResolutionRequired { .. })
     ));
 }
+
+#[test]
+fn rejects_a_malformed_published_dependency_group_when_deciding_an_extension() {
+    let before = extension_edge("^1", "1.0.0", None);
+    let after = extension_edge("^2", "3.0.0", None);
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &host_manifest(),
+            json!({
+                "name":"host","version":"1.0.0","dependencies":{"extra":"^3"},
+                "optionalDependencies":false,
+                "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"},
+            }),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let result = converge_edge(&before, &after, Some(&registry));
+    assert!(
+        matches!(
+            &result,
+            Err(LockfileError::ResolutionRequired { path, .. })
+                if path == &["host@1.0.0","optionalDependencies"]
+        ),
+        "{result:?}"
+    );
+}
