@@ -1318,7 +1318,7 @@ fn peer_only_snapshot(
     hash: Option<&str>,
 ) -> Option<Value> {
     let mut bindings = crate::peer::explicit_bindings(key)?;
-    if bindings.remove("patch_hash") != hash {
+    if crate::model::patch::checked_hash_in_key(key).ok()? != hash {
         return None;
     }
     let mut result = json!({});

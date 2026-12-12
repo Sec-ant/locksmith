@@ -4,6 +4,7 @@ use crate::{
     LinkedPeerEncoding,
     model::checksum::{HashStyle, digest},
     model::graph,
+    model::patch::{hash_in_key, split_suffix},
     model::pin,
 };
 use std::collections::BTreeMap;
@@ -21,7 +22,11 @@ pub(crate) fn context(key: &str) -> Option<BTreeMap<&str, &str>> {
 }
 
 pub(super) fn context_tokens(key: &str) -> Option<Vec<(&str, &str)>> {
-    suffix_tokens(&key[pin::package_key(key).len()..])
+    suffix_tokens(
+        split_suffix(&key[pin::package_key(key).len()..])
+            .ok()?
+            .peers,
+    )
 }
 
 pub(super) fn suffix_tokens(mut suffix: &str) -> Option<Vec<(&str, &str)>> {
@@ -44,19 +49,14 @@ pub(super) fn suffix_tokens(mut suffix: &str) -> Option<Vec<(&str, &str)>> {
         }
         let end = end?;
         let token = suffix.get(1..end)?;
-        let (name, value) = if let Some(hash) = token.strip_prefix("patch_hash=") {
-            ("patch_hash", hash)
+        let head = token.split('(').next()?;
+        let start = if head.starts_with('@') {
+            head.find('/')? + 1
         } else {
-            let head = token.split('(').next()?;
-            let start = if head.starts_with('@') {
-                head.find('/')? + 1
-            } else {
-                0
-            };
-            let at = start + head[start..].find('@')?;
-            (&token[..at], &token[at + 1..])
+            0
         };
-        result.push((name, value));
+        let at = start + head[start..].find('@')?;
+        result.push((&token[..at], &token[at + 1..]));
         suffix = &suffix[end + 1..];
     }
     Some(result)
@@ -69,7 +69,6 @@ pub(super) fn peer_text(
 ) -> String {
     let mut ids = peers
         .iter()
-        .filter(|(n, _)| n.as_str() != "patch_hash")
         .map(|(n, v)| peer_id(n, v, flat, linked_peer_encoding))
         .collect::<Vec<_>>();
     // pnpm sorts complete identities: `react-dom@…` precedes `react@…`.
@@ -186,7 +185,14 @@ pub(crate) fn matches_bindings(
         .rsplit_once('(')
         .and_then(|(_, tail)| tail.strip_suffix(')'));
     let style = suffix.and_then(HashStyle::recognize);
-    encode(pin::package_key(key), bindings, style, flat, encoding) == key
+    encode(
+        pin::package_key(key),
+        hash_in_key(key),
+        bindings,
+        style,
+        flat,
+        encoding,
+    ) == key
 }
 
 impl super::Merger<'_> {
@@ -213,11 +219,12 @@ impl super::Merger<'_> {
             .get("peersSuffixMaxLength")
             .map_or(Some(1000), |v| v.as_u64())?;
         let package = pin::package_key(keys[0]);
-        let identity = |pins: &BTreeMap<String, String>, encoding| {
+        let identity = |key, pins: &BTreeMap<String, String>, encoding| {
             let flat = config.resolution.lock.dedupe_peers;
             let long = peer_text(pins, flat, encoding).encode_utf16().count() as u64 > limit;
             Some(encode(
                 package,
+                hash_in_key(key),
                 pins,
                 if long { Some(hash?) } else { None },
                 flat,
@@ -236,11 +243,11 @@ impl super::Merger<'_> {
         let mut matching = formats.filter(|format| {
             keys.into_iter()
                 .zip(evidence)
-                .all(|(key, pins)| identity(pins, *format).as_deref() == Some(key))
+                .all(|(key, pins)| identity(key, pins, *format).as_deref() == Some(key))
         });
-        let projected = identity(target, matching.next()?)?;
+        let projected = identity(keys[0], target, matching.next()?)?;
         for format in matching {
-            if identity(target, format)? != projected {
+            if identity(keys[0], target, format)? != projected {
                 return None;
             }
         }
@@ -250,13 +257,14 @@ impl super::Merger<'_> {
 
 pub(super) fn encode(
     package: &str,
+    patch: Option<&str>,
     peers: &BTreeMap<String, String>,
     hash: Option<HashStyle>,
     flat: bool,
     linked_peer_encoding: LinkedPeerEncoding,
 ) -> String {
     let mut key = package.to_owned();
-    if let Some(patch) = peers.get("patch_hash") {
+    if let Some(patch) = patch {
         key.push_str(&format!("(patch_hash={patch})"));
     }
     let text = peer_text(peers, flat, linked_peer_encoding);

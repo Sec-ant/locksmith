@@ -566,10 +566,7 @@ fn resolve_locked_declaration(
         let resolved = peers
             .recontextualize_source(candidate_side, candidate.as_str(), &bindings, previous)
             .and_then(|key| peers.repatch(candidate_side, &key, hash))?;
-        let required = bindings
-            .into_keys()
-            .filter(|name| name != "patch_hash")
-            .collect::<BTreeSet<_>>();
+        let required = bindings.into_keys().collect::<BTreeSet<_>>();
         Some((pin::reference(name, &resolved), required))
     };
     // Recover the exact recorded instance from its own source, rather than

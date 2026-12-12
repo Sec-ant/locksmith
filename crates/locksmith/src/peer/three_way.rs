@@ -164,6 +164,13 @@ impl<'a> Merger<'a> {
             })
             .collect();
         let desired = if let Some(contexts) = contexts {
+            let ThreeWay::Agreed(patch) = choose(
+                hash_in_key(&keys[0]),
+                hash_in_key(&keys[1]),
+                hash_in_key(&keys[2]),
+            ) else {
+                return None;
+            };
             let mut merged = BTreeMap::new();
             let names: BTreeSet<_> = contexts.iter().flat_map(|c| c.peers.keys()).collect();
             for name in names {
@@ -173,10 +180,8 @@ impl<'a> Merger<'a> {
                     .collect();
                 let value = if let ThreeWay::Agreed(v) = choose(values[0], values[1], values[2]) {
                     v.map(str::to_owned)
-                } else if name != "patch_hash" {
-                    Some(self.reference(name, values[0]?, values[1]?, values[2]?)?)
                 } else {
-                    return None;
+                    Some(self.reference(name, values[0]?, values[1]?, values[2]?)?)
                 };
                 if let Some(value) = value {
                     merged.insert(name.clone(), value);
@@ -191,6 +196,7 @@ impl<'a> Merger<'a> {
                 .expect("input contexts");
             let key = encode(
                 package,
+                patch,
                 &merged,
                 style,
                 flat,
@@ -210,12 +216,10 @@ impl<'a> Merger<'a> {
         if packages.iter().any(|p| *p != package)
             || keys.iter().any(|k| hash_in_key(k) != hash_in_key(&keys[0]))
         {
-            let (_, peers) = desired?;
+            let (desired_key, peers) = desired?;
             let mut rebound = None;
             for (side, source) in packages.iter().enumerate() {
-                if *source == package
-                    && hash_in_key(&keys[side]) == peers.get("patch_hash").map(String::as_str)
-                {
+                if *source == package && hash_in_key(&keys[side]) == hash_in_key(&desired_key) {
                     let key = self.rebind(side, &keys[side], &peers, &BTreeMap::new())?;
                     if rebound.as_ref().is_some_and(|previous| *previous != key) {
                         return None;

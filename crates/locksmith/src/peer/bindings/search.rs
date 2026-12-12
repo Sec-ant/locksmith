@@ -86,7 +86,6 @@ pub(super) fn recover(
             // it across the candidate product and materialize only the winner.
             let fixed_ids: Vec<_> = direct
                 .iter()
-                .filter(|(name, _)| name.as_str() != "patch_hash")
                 .map(|(name, value)| Candidate::new(name, value, false, flat))
                 .collect();
             let domains: Vec<Vec<_>> = domains

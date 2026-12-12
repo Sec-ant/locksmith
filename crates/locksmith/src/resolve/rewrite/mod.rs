@@ -53,9 +53,7 @@ impl SnapshotProviders<'_> {
             && let Some(inherited) = peers.binding_context(side, key, &BTreeMap::new())
         {
             for (name, value) in inherited {
-                if name != "patch_hash" {
-                    self.providers.entry(name).or_insert(value);
-                }
+                self.providers.entry(name).or_insert(value);
             }
         }
         &mut self.providers
@@ -805,7 +803,6 @@ impl SnapshotRepair<'_, '_> {
                 providers.entry(name).or_insert(binding);
             }
         }
-        providers.remove("patch_hash");
         let canonical = peer::canonical_providers(&providers);
         let repatch = |peers: &mut peer::Merger<'_>, before_search| {
             if !matches!(mode, ReplacementMode::PatchOnly) {
@@ -887,16 +884,12 @@ impl SnapshotRepair<'_, '_> {
                     };
                     let affected = bindings
                         .iter()
-                        .filter(|(name, value)| {
-                            name.as_str() != "patch_hash" && canonical.get(*name) != Some(*value)
-                        })
+                        .filter(|(name, value)| canonical.get(*name) != Some(*value))
                         .map(|(name, _)| name.clone())
                         .collect();
                     let required = bindings
                         .keys()
-                        .filter(|name| {
-                            name.as_str() != "patch_hash" && !canonical.contains_key(*name)
-                        })
+                        .filter(|name| !canonical.contains_key(*name))
                         .cloned()
                         .collect();
                     let candidate = ReplacementCandidate {
@@ -1050,12 +1043,7 @@ impl SnapshotRepair<'_, '_> {
                 let mut names = peer_names(sources.inputs[child_side].document, &child);
                 let bindings = peers.binding_context(child_side, &child, previous);
                 if let Some(bindings) = &bindings {
-                    names.extend(
-                        bindings
-                            .keys()
-                            .filter(|name| name.as_str() != "patch_hash")
-                            .cloned(),
-                    );
+                    names.extend(bindings.keys().cloned());
                 }
                 for removed in names.intersection(removed) {
                     // Removing a direct peer edge does not remove an enclosing

@@ -34,20 +34,7 @@ impl<'a> Merger<'a> {
             None,
             None,
         )
-        .is_some_and(|context| {
-            if let Some(tokens) = identity::suffix_tokens(suffix) {
-                tokens
-                    .iter()
-                    .filter(|(name, _)| *name == "patch_hash")
-                    .all(|(name, token)| {
-                        context.peers.iter().any(|(edge, reference)| {
-                            identity::token_matches(edge, reference, name, token)
-                        })
-                    })
-            } else {
-                context.peers.keys().any(|name| name != "patch_hash")
-            }
-        })
+        .is_some_and(|context| !context.peers.is_empty())
     }
 
     pub(crate) fn context_identity(
@@ -62,6 +49,7 @@ impl<'a> Merger<'a> {
             source.identity(
                 key,
                 target,
+                hash_in_key(key),
                 self.dedupe_peers,
                 self.linked_peer_encoding
                     .unwrap_or(source.linked_peer_encoding),
@@ -85,7 +73,7 @@ impl<'a> Merger<'a> {
         let Some(after) = context(candidate) else {
             return false;
         };
-        if before.keys().ne(after.keys()) {
+        if hash_in_key(original) != hash_in_key(candidate) || before.keys().ne(after.keys()) {
             return false;
         }
         let Some(doc) = self.documents[side] else {
@@ -300,12 +288,7 @@ impl<'a> Merger<'a> {
                 };
                 let names = dependencies.entry(package).or_default();
                 if let Some(context) = context_tokens(key) {
-                    names.extend(
-                        context
-                            .into_iter()
-                            .filter(|(name, _)| *name != "patch_hash")
-                            .map(|(name, _)| name),
-                    );
+                    names.extend(context.into_iter().map(|(name, _)| name));
                 }
                 names.extend(graph::transitive(snapshot));
                 let own = doc
@@ -469,15 +452,9 @@ fn contextual_bindings(
         };
         peers.insert(name.into(), value.into());
     }
-    if let Some(patch) = hash_in_key(key) {
-        peers.insert("patch_hash".into(), patch.into());
-    }
-    let suffix = &key[pin::package_key(key).len()..];
-    let suffix = if hash_in_key(key).is_some() {
-        suffix.split_once(')')?.1
-    } else {
-        suffix
-    };
+    let suffix = crate::model::patch::split_suffix(&key[pin::package_key(key).len()..])
+        .ok()?
+        .peers;
     let expected = if suffix.is_empty() {
         ""
     } else {

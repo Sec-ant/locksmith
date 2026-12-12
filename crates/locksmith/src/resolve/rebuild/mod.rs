@@ -658,10 +658,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
     }
 
     fn edge_scope(&mut self, scope: &Environment, body: &Value, bindings: &Scope) -> Environment {
-        let inherited = bindings
-            .iter()
-            .filter(|(n, _)| n.as_str() != "patch_hash")
-            .map(|(n, v)| (n.as_str(), v.as_str()));
+        let inherited = bindings.iter().map(|(n, v)| (n.as_str(), v.as_str()));
         if references(body).any(|(_, n, v)| peer::canonical_binding(n, v).0 != n) {
             let local = providers(body);
             self.environments.overlay(

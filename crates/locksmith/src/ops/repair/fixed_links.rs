@@ -240,14 +240,11 @@ fn recorded_artifact<'a>(
         let artifact = catalog::tarball_snapshot_key(name, url, reference)?;
         key.strip_prefix(&artifact)?
     };
-    let peers = if let Some(hash) = patch::checked_hash_in_suffix(suffix).ok()? {
-        if patch::desired_hash(key, original, [original; 4]).ok()? != Some(hash) {
-            return None;
-        }
-        &suffix["(patch_hash=)".len() + hash.len()..]
-    } else {
-        suffix
-    };
+    let patch::SnapshotSuffix { patch_hash, peers } = patch::split_suffix(suffix).ok()?;
+    if patch_hash.is_some() && patch::desired_hash(key, original, [original; 4]).ok()? != patch_hash
+    {
+        return None;
+    }
     (peers.is_empty()
         || peer_evidence
             .get_or_insert_with(|| peer::Merger::new([Some(original), None, None]))
@@ -439,7 +436,7 @@ fn sibling_binding_matches(
         !direct.contains(state)
             && peer::explicit_bindings(state.0)
                 .as_ref()
-                .is_none_or(|tokens| !has_no_binding_claim(tokens, name))
+                .is_none_or(|tokens| !tokens.is_empty())
     });
     let mut merger = None;
     let mut proven = BTreeSet::new();
@@ -488,10 +485,6 @@ fn sibling_binding_matches(
     Some(proven.contains(&root) && proven == required)
 }
 
-fn has_no_binding_claim(tokens: &BTreeMap<&str, &str>, name: &str) -> bool {
-    !tokens.contains_key(name) && tokens.keys().all(|token| *token == "patch_hash")
-}
-
 fn instance_admits_binding<'a>(
     doc: &'a Value,
     merger: &mut Option<peer::Merger<'a>>,
@@ -503,7 +496,7 @@ fn instance_admits_binding<'a>(
         if let Some(token) = tokens.get(name) {
             return peer::token_matches(name, binding, name, token);
         }
-        if has_no_binding_claim(&tokens, name) {
+        if tokens.is_empty() {
             return true;
         }
     }

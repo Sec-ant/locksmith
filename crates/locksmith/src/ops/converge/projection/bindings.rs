@@ -47,7 +47,6 @@ impl Projector<'_> {
         let mut exposed: Interface = self
             .bindings(side, key)?
             .into_iter()
-            .filter(|(n, _)| n != "patch_hash")
             .map(|(n, v)| (n, Binding::Bound(v)))
             .collect();
         for n in transitive(&doc["snapshots"][key]).chain(
@@ -323,12 +322,13 @@ impl Projector<'_> {
                 }
             }
             let verified = |k| {
-                peer::matches_bindings(
-                    k,
-                    &pins,
-                    self.config.resolution.lock.dedupe_peers,
-                    self.config.linked_peer_encoding,
-                )
+                patch::hash_in_key(k) == patch::hash_in_key(old)
+                    && peer::matches_bindings(
+                        k,
+                        &pins,
+                        self.config.resolution.lock.dedupe_peers,
+                        self.config.linked_peer_encoding,
+                    )
             };
             if !verified(old) {
                 key = if verified(next) {

@@ -35,19 +35,27 @@ impl Bindings {
         &self,
         key: &str,
         target: &BTreeMap<String, String>,
+        patch: Option<&str>,
         dedupe: bool,
         encoding: LinkedPeerEncoding,
     ) -> String {
         let package = pin::package_key(key);
         if dedupe || self.hash.is_some() {
-            return encode(package, target, self.hash, dedupe || self.flat, encoding);
+            return encode(
+                package,
+                patch,
+                target,
+                self.hash,
+                dedupe || self.flat,
+                encoding,
+            );
         }
         let Some(tokens) = context_tokens(key) else {
-            return encode(package, target, self.hash, self.flat, encoding);
+            return encode(package, patch, target, self.hash, self.flat, encoding);
         };
         let partially_flat = self.flat && tokens.iter().any(|(_, value)| value.contains('('));
         if self.flat && !partially_flat {
-            return encode(package, target, None, true, encoding);
+            return encode(package, patch, target, None, true, encoding);
         }
         let mut shortened = std::borrow::Cow::Borrowed(target);
         for (name, value) in target {
@@ -79,7 +87,7 @@ impl Bindings {
                     .insert(name.clone(), pin::package_key(value).into());
             }
         }
-        encode(package, &shortened, None, false, encoding)
+        encode(package, patch, &shortened, None, false, encoding)
     }
 }
 
@@ -205,13 +213,9 @@ fn named_context(
     tokens: &[(&str, &str)],
     links: &WorkspaceLinks,
 ) -> Option<Bindings> {
-    if tokens.iter().all(|(name, _)| *name == "patch_hash") {
+    if tokens.is_empty() {
         return Some(Bindings {
-            peers: tokens
-                .iter()
-                .map(|(name, value)| ((*name).into(), (*value).into()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+            peers: Default::default(),
             hash: None,
             flat: false,
             linked_peer_encoding: LinkedPeerEncoding::Filename,
@@ -259,7 +263,7 @@ fn named_context(
         if used {
             continue;
         }
-        if *name != "patch_hash" && !names.is_empty() && !names.contains(name) {
+        if !names.is_empty() && !names.contains(name) {
             return None;
         }
         if peers
@@ -546,24 +550,16 @@ pub(super) fn observed_bindings<'a>(
     doc: &'a Value,
     graph: &mut BindingGraph<'a>,
     key: &str,
-    mut suffix: &str,
+    suffix: &str,
     links: &WorkspaceLinks,
     providers: Option<&BTreeMap<String, String>>,
     reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
 ) -> Option<Bindings> {
+    let suffix = crate::model::patch::split_suffix(suffix).ok()?.peers;
     let tokens = suffix_tokens(suffix);
     let mut peers = BTreeMap::new();
-    if suffix.starts_with("(patch_hash=") {
-        let end = suffix.find(')')?;
-        peers.insert("patch_hash".into(), suffix[12..end].into());
-        suffix = &suffix[end + 1..];
-    }
     let (style, hash) = if let Some(tokens) = &tokens {
-        let mut ids: Vec<_> = tokens
-            .iter()
-            .filter(|(n, _)| *n != "patch_hash")
-            .map(|(n, v)| format!("{n}@{v}"))
-            .collect();
+        let mut ids: Vec<_> = tokens.iter().map(|(n, v)| format!("{n}@{v}")).collect();
         ids.sort_unstable();
         (None, ids.join(")("))
     } else {
@@ -721,9 +717,7 @@ pub(super) fn observed_bindings<'a>(
     if let Some((flat, linked_peer_encoding, alternatives)) = reconstruction {
         let mut peers = direct;
         let own = doc["packages"][pin::package_key(key)].get("peerDependencies");
-        peers.retain(|name, _| {
-            name == "patch_hash" || own.is_some_and(|own| own.get(name).is_some())
-        });
+        peers.retain(|name, _| own.is_some_and(|own| own.get(name).is_some()));
         let mut versions_only = BTreeSet::new();
         for (name, values) in &found {
             let first = values.first()?;
@@ -761,25 +755,17 @@ pub(super) fn observed_bindings<'a>(
     // externally bound names in the opaque identity. Treat those observed
     // references as candidates, not mandatory bindings; keep the patch
     // identity fixed and accept only an exact match of the recorded identity.
-    let mut fixed = BTreeMap::new();
+    if direct.is_empty() {
+        return None;
+    }
     let mut candidates: BTreeMap<&str, BTreeSet<String>> = found.into_iter().collect();
     for (name, value) in &direct {
-        if name == "patch_hash" {
-            fixed.insert(name.clone(), value.clone());
-        } else {
-            candidates
-                .entry(name.as_str())
-                .or_default()
-                .insert(value.clone());
-        }
-    }
-    if fixed.len() == direct.len() {
-        return None;
+        candidates.entry(name).or_default().insert(value.clone());
     }
     let recovered = search::recover(
         doc,
         key,
-        &fixed,
+        &BTreeMap::new(),
         &candidates,
         &hash,
         style,
@@ -806,11 +792,9 @@ fn unambiguous_omissions(
     let mut alternatives = petgraph::graph::DiGraph::<(), ()>::new();
     let mut selected = HashMap::new();
     for (name, value) in recovered.peers.iter() {
-        if name != "patch_hash" {
-            selected
-                .entry(identity(name, value))
-                .or_insert_with(|| alternatives.add_node(()));
-        }
+        selected
+            .entry(identity(name, value))
+            .or_insert_with(|| alternatives.add_node(()));
     }
     for (&name, values) in candidates {
         let assigned = recovered.peers.get(name);
@@ -910,9 +894,6 @@ mod opaque_binding_contracts {
             "snapshots":{(&key):{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},"a@1.0.0":{},"leaf@1.0.0":{}}});
         let mut peers = crate::peer::Merger::new([Some(&doc), None, None]);
         let bindings = peers.binding_context(0, &key, &BTreeMap::new()).unwrap();
-        assert_eq!(
-            bindings,
-            BTreeMap::from([("a".into(), "1.0.0".into()), ("patch_hash".into(), patch)])
-        );
+        assert_eq!(bindings, BTreeMap::from([("a".into(), "1.0.0".into())]));
     }
 }

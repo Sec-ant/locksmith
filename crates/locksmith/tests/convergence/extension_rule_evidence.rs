@@ -2082,3 +2082,110 @@ fn rejects_a_malformed_published_dependency_group_when_deciding_an_extension() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_peer_named_patch_hash_remains_a_peer_in_hashed_and_patched_instances() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let patch = "diff --git a/marker b/marker\nnew file mode 100644\n--- /dev/null\n+++ b/marker\n@@ -0,0 +1 @@\n+marker\n";
+    let files = BTreeMap::from([("host.patch".to_owned(), patch.to_owned())]);
+    let patch_hash = format!("{:x}", Sha256::digest(patch));
+    let peers = json!({"fallback":"*", "left":"*", "patch_hash":"*"});
+    let meta = json!({"fallback":{"optional":true}});
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &host_manifest(),
+            json!({
+                "name":"host","version":"1.0.0","dependencies":{"fallback":"2.0.0"},
+                "peerDependencies":peers, "peerDependenciesMeta":meta,
+                "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}
+            }),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let runner = "12.29.0".parse().unwrap();
+    let rules = json!({"host>fallback:prod":"2.0.0"});
+    for (patched, opaque) in [(false, true), (true, false), (true, true)] {
+        // Both named providers can be aliases of the same published package.
+        let (left, right, left_ref, right_ref, left_spec, right_spec) = if opaque {
+            ("left", "patch_hash", "1.0.0", "2.0.0", "1.0.0", "2.0.0")
+        } else {
+            (
+                "real",
+                "real",
+                "real@1.0.0",
+                "real@2.0.0",
+                "npm:real@1.0.0",
+                "npm:real@2.0.0",
+            )
+        };
+        let mut settings =
+            json!({"autoInstallPeers":false,"peersSuffixMaxLength":if opaque {4} else {1000}});
+        let patch_id = if patched {
+            settings["patchedDependencies"] = json!({"host@1.0.0":"host.patch"});
+            format!("(patch_hash={patch_hash})")
+        } else {
+            String::new()
+        };
+        let before = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        settings["overrides"] = rules.clone();
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            registry: Some(&registry),
+            patches: Some(&files),
+            ..Default::default()
+        };
+        // Explicit pnpm suffixes can describe an enclosing provider distinct
+        // from an ordinary fallback. An opaque digest needs concrete evidence.
+        for (claim, compatible) in [("2.0.0", true)]
+            .into_iter()
+            .chain(opaque.then_some(("3.0.0", false)))
+        {
+            let identity = format!("{left}@1.0.0)({right}@{claim}");
+            let suffix = if opaque {
+                format!("{:x}", Sha256::digest(identity))[..32].to_owned()
+            } else {
+                identity
+            };
+            let version = format!("1.0.0{patch_id}({suffix})");
+            let full = format!("host@{version}");
+            let mut doc = lock(json!({".":{"dependencies":{
+                "host":{"specifier":"1.0.0","version":version},
+                "left":{"specifier":left_spec,"version":left_ref},
+                "patch_hash":{"specifier":right_spec,"version":right_ref}
+            }}}),json!({
+                (full):{"dependencies":{"fallback":"2.0.0","left":left_ref,"patch_hash":right_ref}},
+                (format!("{left}@1.0.0")):{},(format!("{right}@2.0.0")):{},"fallback@2.0.0":{}
+            })).project().unwrap().clone();
+            doc["settings"]["autoInstallPeers"] = false.into();
+            doc["settings"]["peersSuffixMaxLength"] = settings["peersSuffixMaxLength"].clone();
+            doc["packages"]["host@1.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY},
+                "peerDependencies":peers,"peerDependenciesMeta":meta});
+            if patched {
+                doc["patchedDependencies"] = json!({"host@1.0.0":patch_hash});
+            }
+            let baseline = parse(doc.clone());
+            doc["overrides"] = rules.clone();
+            let installed = parse(doc);
+            let outcome = converge(&baseline, &installed, &[], options);
+            if compatible {
+                assert_eq!(
+                    outcome.unwrap().project(),
+                    installed.project(),
+                    "{patched} {opaque}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Err(LockfileError::ResolutionRequired { .. })),
+                    "{patched} {opaque}"
+                );
+            }
+        }
+    }
+}

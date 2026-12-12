@@ -326,15 +326,25 @@ pub(crate) fn hash_in_key(key: &str) -> Option<&str> {
 }
 
 pub(crate) fn checked_hash_in_key(key: &str) -> Result<Option<&str>, &'static str> {
-    checked_hash_in_suffix(&key[pin::package_key(key).len()..])
+    Ok(split_suffix(&key[pin::package_key(key).len()..])?.patch_hash)
 }
 
-pub(crate) fn checked_hash_in_suffix(suffix: &str) -> Result<Option<&str>, &'static str> {
+/// Only the leading `(patch_hash=...)` group is patch metadata.
+/// A peer named `patch_hash` uses the ordinary `name@version` syntax.
+pub(crate) struct SnapshotSuffix<'a> {
+    pub(crate) patch_hash: Option<&'a str>,
+    pub(crate) peers: &'a str,
+}
+
+pub(crate) fn split_suffix(suffix: &str) -> Result<SnapshotSuffix<'_>, &'static str> {
+    let mut parts = SnapshotSuffix {
+        patch_hash: None,
+        peers: suffix,
+    };
     if !suffix.contains("(patch_hash=") {
-        return Ok(None);
+        return Ok(parts);
     }
     let mut depth = 0_usize;
-    let mut hash = None;
     for (offset, byte) in suffix.bytes().enumerate() {
         match byte {
             b'(' => {
@@ -344,11 +354,14 @@ pub(crate) fn checked_hash_in_suffix(suffix: &str) -> Result<Option<&str>, &'sta
                     if offset != 0 {
                         return Err("snapshot patch hash must occur once before peer suffixes");
                     }
-                    let (value, _) = rest
+                    let (value, peers) = rest
                         .split_once(')')
                         .filter(|(v, _)| !v.is_empty() && !v.contains('('))
                         .ok_or("expected a nonempty patch hash followed by ')'")?;
-                    hash = Some(value);
+                    parts = SnapshotSuffix {
+                        patch_hash: Some(value),
+                        peers,
+                    };
                 }
                 depth += 1;
             }
@@ -356,7 +369,7 @@ pub(crate) fn checked_hash_in_suffix(suffix: &str) -> Result<Option<&str>, &'sta
             _ => {}
         }
     }
-    Ok(hash)
+    Ok(parts)
 }
 
 #[derive(Debug, PartialEq, Eq)]

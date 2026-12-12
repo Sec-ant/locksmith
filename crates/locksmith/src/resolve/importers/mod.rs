@@ -558,8 +558,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                 let needs_rebinding = if pin.borrowed {
                     match peers.source_context(pin.side, key.as_str(), &previous_scopes[pin.side]) {
                         Some(bindings) => bindings.iter().any(|(peer, old)| {
-                            peer != "patch_hash"
-                                && provider_bindings.get(peer).is_some_and(|new| new != old)
+                            provider_bindings.get(peer).is_some_and(|new| new != old)
                         }),
                         None => names.iter().any(|peer| changes.contains_key(peer)),
                     }
