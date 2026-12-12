@@ -654,13 +654,9 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
         });
     for (key, body, pkg, new_pkg, parent, version) in packages {
         let old = prior_instances.sources(key).next().map(|(_, body)| body);
-        let expected = if !policy.unchanged(pkg) {
-            policy.effective_extensions(pkg).ok_or_else(|| {
-                missing(&["packageExtensions", pkg], "invalid extension declaration")
-            })?
-        } else {
-            Default::default()
-        };
+        let expected = policy
+            .installed_extensions(parent, version)
+            .ok_or_else(|| missing(&["packageExtensions", pkg], "invalid extension declaration"))?;
         for (index, field) in ["peerDependencies", "peerDependenciesMeta"]
             .into_iter()
             .enumerate()

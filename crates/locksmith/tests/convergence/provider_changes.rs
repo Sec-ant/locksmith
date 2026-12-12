@@ -942,3 +942,71 @@ fn installed_fallback_preserves_the_restored_pins_shared_descendant_identity() {
     assert!(output["snapshots"].get("nested@artifact@1.0.0").is_some());
     assert!(output["snapshots"].get("artifact@1.0.0").is_none());
 }
+
+#[test]
+fn installed_rule_verification_uses_the_version_of_the_adopted_archive() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    use md5::{Digest, Md5};
+
+    let (baseline, candidate, _, _) = shared_peer_installs();
+    let mut donor = candidate.project().unwrap().clone();
+    let extensions = json!({
+        "adapter@1":{"dependencies":{"bridge":"1.0.0"}},
+        "archive@^1":{"peerDependencies":{"host":"*"}},
+    });
+    let after = WorkspaceConfig::from_pnpm(&json!({"packageExtensions":extensions})).unwrap();
+    let before = WorkspaceConfig::default();
+    donor["packageExtensionsChecksum"] =
+        format!("{:x}", Md5::digest(extensions.to_string())).into();
+    let locator = "file:vendor/archive.tgz";
+    let key = "archive@file:vendor/archive.tgz";
+    donor["importers"]["a"]["dependencies"]["archive"] =
+        json!({"specifier":locator,"version":locator});
+    donor["packages"][key] = json!({"version":"1.0.0","resolution":{
+        "integrity":"sha512-test","tarball":locator,
+    }});
+    donor["snapshots"][key] = json!({});
+    let authored = json!({"dependencies":{
+        "parent":"1.0.0","host":"*","stable":"^1","utility":"1.0.0",
+    }});
+    let mut edited = authored.clone();
+    edited["dependencies"]["archive"] = locator.into();
+    let run = |donor| {
+        converge(
+            &baseline,
+            &parse(donor),
+            &[change("a", &authored, &edited)],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                no_orphans: true,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(
+        run(donor.clone()),
+        Err(LockfileError::ResolutionRequired { path, .. })
+           if path == ["packages", key, "peerDependencies", "host"]
+    ));
+
+    let mut other_version = donor.clone();
+    other_version["packages"][key]["version"] = "2.0.0".into();
+    let accepted = run(other_version).unwrap();
+    assert_eq!(
+        accepted.project().unwrap()["packages"][key]["version"],
+        "2.0.0"
+    );
+
+    let bound = format!("{locator}(host@1.1.0)");
+    let snapshot = format!("archive@{bound}");
+    donor["importers"]["a"]["dependencies"]["archive"]["version"] = bound.into();
+    donor["packages"][key]["peerDependencies"] = json!({"host":"*"});
+    donor["snapshots"].as_object_mut().unwrap().remove(key);
+    donor["snapshots"][&snapshot] = json!({"dependencies":{"host":"1.1.0"}});
+    let accepted = run(donor).unwrap();
+    assert_eq!(
+        accepted.project().unwrap()["snapshots"][snapshot]["dependencies"]["host"],
+        "1.1.0"
+    );
+}

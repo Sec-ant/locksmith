@@ -294,6 +294,29 @@ impl<'a> ResolutionCompatibility<'a> {
             pin::package_key(key),
             &self.document["packages"][pin::package_key(key)],
         )?;
+        self.effective_extensions_at(name, version)
+    }
+
+    /// Check changed rules against the installed artifact's recorded identity.
+    pub(crate) fn installed_extensions(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Option<EffectiveExtensions<'a>> {
+        if !self.global {
+            return None;
+        }
+        if self.same_extensions_at(name, version) {
+            return Some(Default::default());
+        }
+        self.effective_extensions_at(name, version)
+    }
+
+    fn effective_extensions_at(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Option<EffectiveExtensions<'a>> {
         let rules = self.extensions.get(name)?;
         Some([
             extension_fields(&rules[0], name, version)?,
@@ -342,6 +365,10 @@ impl<'a> ResolutionCompatibility<'a> {
         ) else {
             return false;
         };
+        self.same_extensions_at(name, version)
+    }
+
+    fn same_extensions_at(&self, name: &str, version: &str) -> bool {
         let Some(rules) = self.extensions.get(name) else {
             return true;
         };
