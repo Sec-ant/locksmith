@@ -16,6 +16,40 @@ use super::{
 };
 
 impl<'a> Merger<'a> {
+    /// Confirm a suffix against dependency records without treating the suffix
+    /// itself as the source of its peer bindings.
+    pub(crate) fn witnesses_recorded_peer_suffix(
+        &mut self,
+        side: usize,
+        key: &str,
+        suffix: &str,
+    ) -> bool {
+        let document = self.documents[side].expect("source of the recorded snapshot");
+        bindings::observed_bindings(
+            document,
+            &mut self.binding_graphs[side],
+            key,
+            suffix,
+            self.index.links(side),
+            None,
+            None,
+        )
+        .is_some_and(|context| {
+            if let Some(tokens) = identity::suffix_tokens(suffix) {
+                tokens
+                    .iter()
+                    .filter(|(name, _)| *name == "patch_hash")
+                    .all(|(name, token)| {
+                        context.peers.iter().any(|(edge, reference)| {
+                            identity::token_matches(edge, reference, name, token)
+                        })
+                    })
+            } else {
+                context.peers.keys().any(|name| name != "patch_hash")
+            }
+        })
+    }
+
     pub(crate) fn context_identity(
         &mut self,
         side: usize,

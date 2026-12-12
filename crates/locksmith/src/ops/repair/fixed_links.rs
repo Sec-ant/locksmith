@@ -2,7 +2,7 @@
 use crate::{
     LockfileError, Value, WorkspaceConfig,
     model::{
-        catalog, config, error::missing, graph, manifest, pin, schema,
+        catalog, config, error::missing, graph, manifest, patch, pin, schema,
         workspace_links::same_link_target,
     },
     peer, resolve,
@@ -11,7 +11,7 @@ use std::{
     borrow::Cow,
     cell::OnceCell,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 pub(super) struct FixedLinks<'a> {
@@ -143,6 +143,8 @@ impl<'a> FixedLinks<'a> {
     ) {
         let snapshots = graph::section(self.original, "snapshots");
         let mut scratch = String::new();
+        let mut peer_evidence = None;
+        let mut checked_tarballs = HashMap::new();
         for link in changed {
             if reachable.contains(&link.parent) || !link.is_selected(doc) {
                 continue;
@@ -154,7 +156,7 @@ impl<'a> FixedLinks<'a> {
             if let Some(locator) = pin::SnapshotLocator::from_raw(raw)
                 && !schema::resolve_snapshot_record(&link.name, locator, snapshots, &mut scratch)
                     .is_some_and(|(key, _)| {
-                        let key = key.as_str();
+                        let key = key.into_str();
                         let Some(package) = self.original["packages"].get(pin::package_key(key))
                         else {
                             return false;
@@ -163,12 +165,17 @@ impl<'a> FixedLinks<'a> {
                         // The recorded download distinguishes URLs sharing that key.
                         pin::package_parts(key).is_none_or(|(name, reference)| {
                             !catalog::is_tarball_url(reference)
-                                || package["resolution"]["tarball"]
-                                    .as_str()
-                                    .is_some_and(|url| {
-                                        catalog::tarball_snapshot_key(name, url, reference)
-                                            .is_some()
-                                    })
+                                || *checked_tarballs.entry(key).or_insert_with(|| {
+                                    recorded_tarball(
+                                        self.original,
+                                        package,
+                                        key,
+                                        name,
+                                        reference,
+                                        &mut peer_evidence,
+                                    )
+                                    .is_some()
+                                })
                         })
                     })
             {
@@ -211,6 +218,34 @@ impl<'a> FixedLinks<'a> {
         }
         Ok(edits)
     }
+}
+
+fn recorded_tarball<'a>(
+    original: &'a Value,
+    package: &Value,
+    key: &str,
+    name: &str,
+    reference: &str,
+    peer_evidence: &mut Option<peer::Merger<'a>>,
+) -> Option<()> {
+    let url = package["resolution"]["tarball"].as_str()?;
+    let artifact = catalog::tarball_snapshot_key(name, url, reference)?;
+    // An exact URL may end with a literal group. Only the part beyond the
+    // recorded download can claim a patch or peer context.
+    let suffix = key.strip_prefix(&artifact)?;
+    let peers = if let Some(hash) = patch::checked_hash_in_suffix(suffix).ok()? {
+        if patch::desired_hash(key, original, [original; 4]).ok()? != Some(hash) {
+            return None;
+        }
+        &suffix["(patch_hash=)".len() + hash.len()..]
+    } else {
+        suffix
+    };
+    (peers.is_empty()
+        || peer_evidence
+            .get_or_insert_with(|| peer::Merger::new([Some(original), None, None]))
+            .witnesses_recorded_peer_suffix(0, key, peers))
+    .then_some(())
 }
 
 type VerifiedBindings<'a> = HashSet<(pin::SnapshotKey<&'a str>, &'a str, &'a str)>;

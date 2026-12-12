@@ -312,7 +312,10 @@ pub(crate) fn hash_in_key(key: &str) -> Option<&str> {
 }
 
 pub(crate) fn checked_hash_in_key(key: &str) -> Result<Option<&str>, &'static str> {
-    let suffix = &key[pin::package_key(key).len()..];
+    checked_hash_in_suffix(&key[pin::package_key(key).len()..])
+}
+
+pub(crate) fn checked_hash_in_suffix(suffix: &str) -> Result<Option<&str>, &'static str> {
     if !suffix.contains("(patch_hash=") {
         return Ok(None);
     }

@@ -1468,6 +1468,8 @@ fn fixed_link_repair_requires_evidence_for_an_unrecorded_extension_peer() {
 
 #[test]
 fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
+    use sha2::{Digest, Sha256};
+
     let link = "link:vendor/leaf";
     let rules = json!({"container>host":"2.0.0","host>leaf":link});
     // These snapshot records occur together in the earlier native install.
@@ -1530,12 +1532,60 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
         // key can therefore hold the metadata of a different downloaded file.
         let url = "https://example.org/assets@scope/previous.tgz(1)";
         let other = "https://example.org/assets@scope/previous.tgz(2)";
+        let bare = "https://example.org/assets@scope/previous.tgz";
+        let literal_peer = format!("{bare}(mate@1.0.0)");
         let peer_instance = format!("{url}(mate@1.0.0)");
-        for (reference, recorded_url, expected) in [
-            (url, Some(url), url),
-            (peer_instance.as_str(), Some(url), peer_instance.as_str()),
-            (url, Some(other), link),
-            (url, None, link),
+        let patch_peer = format!("{url}(patch_hash@1.0.0)");
+        let digest = Sha256::digest("mate@1.0.0");
+        let hashed_peer = format!(
+            "{url}({})",
+            digest[..16]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        for (reference, recorded_url, peer_pin, expected) in [
+            (url, Some(url), None, url),
+            (
+                literal_peer.as_str(),
+                Some(literal_peer.as_str()),
+                None,
+                literal_peer.as_str(),
+            ),
+            (literal_peer.as_str(), Some(bare), None, link),
+            (
+                peer_instance.as_str(),
+                Some(url),
+                Some(("mate", "1.0.0")),
+                peer_instance.as_str(),
+            ),
+            (
+                peer_instance.as_str(),
+                Some(url),
+                Some(("mate", "2.0.0")),
+                link,
+            ),
+            (
+                patch_peer.as_str(),
+                Some(url),
+                Some(("patch_hash", "1.0.0")),
+                patch_peer.as_str(),
+            ),
+            (
+                patch_peer.as_str(),
+                Some(url),
+                Some(("patch_hash", "2.0.0")),
+                link,
+            ),
+            (
+                hashed_peer.as_str(),
+                Some(url),
+                Some(("mate", "1.0.0")),
+                hashed_peer.as_str(),
+            ),
+            (hashed_peer.as_str(), Some(url), None, link),
+            (url, Some(other), None, link),
+            (url, None, None, link),
         ] {
             let mut input = doc.clone();
             let snapshot = format!("leaf@{reference}");
@@ -1546,18 +1596,63 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
             if let Some(recorded_url) = recorded_url {
                 input["packages"][release]["resolution"]["tarball"] = json!(recorded_url);
             }
-            if reference == peer_instance {
-                input["packages"][release]["peerDependencies"] = json!({"mate":"1.0.0"});
-                input["snapshots"][&snapshot]["dependencies"] = json!({"mate":"1.0.0"});
-                input["packages"]["mate@1.0.0"] = json!({"resolution":{}});
-                input["snapshots"]["mate@1.0.0"] = json!({});
+            if let Some((name, peer_pin)) = peer_pin {
+                let peer = format!("{name}@{peer_pin}");
+                input["packages"][release]["peerDependencies"] = json!({ name:"*" });
+                input["snapshots"][&snapshot]["dependencies"] = json!({ name:peer_pin });
+                input["packages"][&peer] = json!({"resolution":{}});
+                input["snapshots"][&peer] = json!({});
             }
             let output = repair(&input.to_string(), &keep).unwrap();
             assert_eq!(
                 output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
-                expected
+                expected,
+                "{runner}: reference {reference}, recorded URL {recorded_url:?}, peer {peer_pin:?}"
             );
         }
+
+        let patch = "diff --git a/index.js b/index.js\n";
+        let hash = format!("{:x}", Sha256::digest(patch));
+        let patch_path = "patches/leaf.patch";
+        let patched = format!("{bare}(patch_hash={hash})");
+        let snapshot = format!("leaf@{patched}");
+        let mut input = doc.clone();
+        input["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(patched);
+        input["packages"][format!("leaf@{bare}")] =
+            json!({"version":"3.2.0","resolution":{"tarball":bare}});
+        input["snapshots"][&snapshot] = json!({});
+        let unverified = repair(&input.to_string(), &keep).unwrap();
+        assert_eq!(
+            unverified.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+            link
+        );
+        let record = if runner == "10.34.9" {
+            json!({"hash":hash,"path":patch_path})
+        } else {
+            json!(hash)
+        };
+        input["patchedDependencies"] = json!({"leaf@3.2.0":record});
+        let patched_config = WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":rules,"autoInstallPeers":false,
+                "packageExtensions":{"container@1":{"dependencies":{"host":"1.0.0"}}},
+                "patchedDependencies":{"leaf@3.2.0":patch_path}}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let patches = BTreeMap::from([(patch_path.into(), patch.into())]);
+        let verified = repair(
+            &input.to_string(),
+            &RepairContext {
+                configuration: &patched_config,
+                patches: &patches,
+                ..keep
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            verified.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+            patched
+        );
 
         for only_record in ["snapshots", "packages"] {
             let mut incomplete = doc.clone();

@@ -1,6 +1,6 @@
 //! Recover a snapshot’s original peer bindings and construct replacements from scoped evidence.
 use super::identity::{
-    context_tokens, encode, link_peer_id, peer_text, token_matches, token_reference,
+    context_tokens, encode, link_peer_id, peer_text, suffix_tokens, token_matches, token_reference,
 };
 use super::{BindingCandidates, WorkspaceLinks, canonical_binding, canonical_providers};
 use crate::{
@@ -532,22 +532,34 @@ pub(super) fn analyze_bindings<'a>(
     providers: Option<&BTreeMap<String, String>>,
     reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
 ) -> Option<Bindings> {
-    let tokens = context_tokens(key);
-    if let Some(tokens) = &tokens
-        && let Some(context) = named_context(doc, key, tokens, links)
+    if let Some(tokens) = context_tokens(key)
+        && let Some(context) = named_context(doc, key, &tokens, links)
     {
         return Some(context);
     }
-    let mut suffix = &key[pin::package_key(key).len()..];
+    let suffix = &key[pin::package_key(key).len()..];
+    observed_bindings(doc, graph, key, suffix, links, providers, reconstruction)
+}
+
+pub(super) fn observed_bindings<'a>(
+    doc: &'a Value,
+    graph: &mut BindingGraph<'a>,
+    key: &str,
+    mut suffix: &str,
+    links: &WorkspaceLinks,
+    providers: Option<&BTreeMap<String, String>>,
+    reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
+) -> Option<Bindings> {
+    let tokens = suffix_tokens(suffix);
     let mut peers = BTreeMap::new();
     if suffix.starts_with("(patch_hash=") {
         let end = suffix.find(')')?;
         peers.insert("patch_hash".into(), suffix[12..end].into());
         suffix = &suffix[end + 1..];
     }
-    let (style, hash) = if let Some(tokens) = tokens {
+    let (style, hash) = if let Some(tokens) = &tokens {
         let mut ids: Vec<_> = tokens
-            .into_iter()
+            .iter()
             .filter(|(n, _)| *n != "patch_hash")
             .map(|(n, v)| format!("{n}@{v}"))
             .collect();
@@ -685,7 +697,7 @@ pub(super) fn analyze_bindings<'a>(
             return None;
         }
     }
-    if let Some(tokens) = context_tokens(key) {
+    if let Some(tokens) = tokens {
         // Explicit identities already identify the participating releases.
         // Optional peers reused only by descendants cannot add candidates to
         // this instance; aliases still need their declared-name mapping.

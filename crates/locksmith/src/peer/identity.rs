@@ -21,8 +21,11 @@ pub(crate) fn context(key: &str) -> Option<BTreeMap<&str, &str>> {
 }
 
 pub(super) fn context_tokens(key: &str) -> Option<Vec<(&str, &str)>> {
+    suffix_tokens(&key[pin::package_key(key).len()..])
+}
+
+pub(super) fn suffix_tokens(mut suffix: &str) -> Option<Vec<(&str, &str)>> {
     let mut result = Vec::new();
-    let mut suffix = &key[pin::package_key(key).len()..];
     while !suffix.is_empty() {
         let mut depth = 0;
         let mut end = None;
