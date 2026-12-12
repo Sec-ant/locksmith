@@ -2,7 +2,7 @@
 use super::{DeclarationRange, Overrides, missing};
 use crate::{
     LockfileError, Value, WorkspaceConfig,
-    model::{graph, pin, schema, workspace_links::same_path_target},
+    model::{graph, pin, schema, workspace_links::same_file_target},
 };
 
 fn file_path(value: &Value) -> Option<&str> {
@@ -29,6 +29,7 @@ fn extension_matches(
     version: &str,
     name: &str,
     locked: &str,
+    roots: Option<crate::FileRoots<'_>>,
 ) -> bool {
     let Some(extensions) = config
         .resolution
@@ -43,13 +44,16 @@ fn extension_matches(
             && ["dependencies", "optionalDependencies", "peerDependencies"]
                 .into_iter()
                 .filter_map(|field| file_path(&fields[field][name]))
-                .any(|path| !escapes_drive_like_directory(path) && same_path_target(path, locked))
+                .any(|path| {
+                    !escapes_drive_like_directory(path) && same_file_target(path, locked, roots)
+                })
     })
 }
 
 pub(crate) fn check_transitive_file_overrides(
     doc: &Value,
     config: &WorkspaceConfig,
+    roots: Option<crate::FileRoots<'_>>,
     declaration: impl Fn(&str, &str, &str) -> Result<Option<String>, LockfileError>,
 ) -> Result<(), LockfileError> {
     if !config.runner_semantics().verifies_transitive_file_paths()
@@ -94,27 +98,31 @@ pub(crate) fn check_transitive_file_overrides(
                     continue;
                 };
                 if escapes_drive_like_directory(path) {
-                    if !rule.target.is_conditional() || same_path_target(path, locked) {
+                    if !rule.target.is_conditional() || same_file_target(path, locked, roots) {
                         ambiguous = Some(path);
                     }
-                } else if same_path_target(path, locked) {
+                } else if same_file_target(path, locked, roots) {
                     let Some(range) = &rule.target.range else {
                         continue 'edge;
                     };
+                    if range.is_wildcard() {
+                        continue 'edge;
+                    }
                     alternatives.push(range);
                 }
             }
             let Some(path) = ambiguous else { continue };
-            if extension_matches(config, parent, version, name, locked) {
+            if extension_matches(config, parent, version, name, locked, roots) {
                 continue;
             }
             if !alternatives.is_empty()
                 && let Some(spec) = declaration(key, group, name)?
             {
+                let spec = config.catalog_specifier(name, &spec).unwrap_or(&spec);
                 let parsed = DeclarationRange::default();
                 if alternatives
                     .iter()
-                    .any(|range| range.intersects(&spec, &parsed))
+                    .any(|range| range.intersects(spec, &parsed))
                 {
                     continue;
                 }

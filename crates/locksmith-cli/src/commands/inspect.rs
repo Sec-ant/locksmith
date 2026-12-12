@@ -26,11 +26,7 @@ pub(super) fn run(
     let lock = Lockfile::try_from(
         fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?,
     )?;
-    let dir = file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
+    let dir = super::lockfile_parent(file).canonicalize()?;
     let depth = workspace::parent_depth(&dir, workspace_root)?;
     let boundary = workspace_root.unwrap_or(&dir);
     let read = |relative: &str| -> Result<Option<String>> {

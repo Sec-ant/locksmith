@@ -53,6 +53,7 @@ pub(super) fn run(
     )?;
     hooks.manifests(&mut manifests)?;
     EffectiveWorkspace {
+        lockfile_dir: std::env::current_dir()?,
         manifests,
         config,
         settings: project.config,
@@ -153,6 +154,11 @@ pub(super) fn from_file(
         _ => Some(Hooks::default()),
     };
     EffectiveWorkspace {
+        lockfile_dir: if standalone {
+            super::lockfile_parent(Path::new(reference)).canonicalize()?
+        } else {
+            std::env::current_dir()?
+        },
         manifests,
         config,
         settings,
@@ -168,6 +174,7 @@ pub(super) fn from_file(
 /// Both adapters supply effective workspace declarations. Only a matching hook
 /// session can process registry publications or check the final lock.
 struct EffectiveWorkspace {
+    lockfile_dir: std::path::PathBuf,
     manifests: BTreeMap<String, Value>,
     config: WorkspaceConfig,
     settings: Value,
@@ -214,6 +221,7 @@ impl EffectiveWorkspace {
             }
             parsed => (parsed?, None),
         };
+        let input = input.with_lockfile_dir(self.lockfile_dir.clone());
         let input = if self.rootless {
             input.allow_rootless()
         } else {
@@ -288,10 +296,10 @@ impl EffectiveWorkspace {
         };
         let rc = match &revision {
             Some((tree, path)) => registry::ProjectRc::Revision { tree, path },
-            None => registry::ProjectRc::Working,
+            None => registry::ProjectRc::Working(Path::new(".")),
         };
         registry::resolve(
-            registry::Lookup::Merge,
+            registry::Lookup::Required,
             hooks,
             Some(if self.explicit_settings {
                 registry::Network::Effective(rc)

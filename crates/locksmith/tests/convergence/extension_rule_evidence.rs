@@ -1478,30 +1478,100 @@ fn frozen_file_overrides_accept_independent_evidence_for_the_same_archive() {
             |_| Ok(None),
         )
     };
-    for (other, target, accepted) in [
-        ("leaf", "file:x.tgz", true),
-        ("leaf", "file:a:/x.tgz", false),
-        ("unrelated>leaf", "file:./x.tgz", false),
-        ("host>leaf@^1", "file:./x.tgz", true),
-        ("host>leaf@^3", "file:./x.tgz", false),
+    for (other, target, offline, accepted) in [
+        ("leaf", "file:x.tgz", true, true),
+        ("leaf", "file:a:/x.tgz", false, false),
+        ("unrelated>leaf", "file:./x.tgz", false, false),
+        ("host>leaf@*", "file:./x.tgz", true, true),
+        ("host@2>leaf@*", "file:./x.tgz", false, false),
+        ("host>leaf@^1", "file:./x.tgz", false, true),
+        ("host>leaf@^3", "file:./x.tgz", false, false),
     ] {
         let rules = json!({"host>leaf:prod":path,other:target});
         doc["overrides"] = rules.clone();
         let cfg = WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner).unwrap();
         let installed = (cfg, parse(doc.clone()));
         let result = converge_edge(&installed, &installed, Some(&evidence));
+        let local = check(&installed.1, &installed.0);
+        let published = installed.1.validate_workspace_with(
+            &locksmith::WorkspaceValidation {
+                manifests: &manifests,
+                external_members: &BTreeSet::new(),
+                patches: &BTreeMap::new(),
+                configuration: &installed.0,
+                lockfile_dir: None,
+                registry: Some(&evidence),
+            },
+            Default::default(),
+            |_| Ok(None),
+        );
+        // The archive version alone cannot prove a selective range.
+        if offline {
+            local.unwrap();
+        } else {
+            assert!(
+                matches!(local, Err(LockfileError::ResolutionRequired { .. })),
+                "{other}"
+            );
+        }
         if accepted {
             EdgeOutcome::Installed.check(other, result, &installed.1);
+            published.unwrap();
         } else {
             EdgeOutcome::Reject.check(other, result, &installed.1);
+            assert!(
+                matches!(published, Err(LockfileError::ResolutionRequired { .. })),
+                "{other}"
+            );
         }
-        // The offline workspace check cannot infer the published range from 7.0.0.
-        if other.contains('@') {
-            assert!(matches!(
-                check(&installed.1, &installed.0),
-                Err(LockfileError::ResolutionRequired { .. })
-            ));
+    }
+    let dir = std::path::Path::new("/work/project");
+    for (archive, accepted) in [
+        ("file:/work/project/x.tgz", true),
+        ("file:/work/other/x.tgz", false),
+    ] {
+        let rules = json!({"host>leaf:prod":path,"leaf":archive});
+        doc["overrides"] = rules.clone();
+        let cfg = WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner).unwrap();
+        let lock = parse(doc.clone());
+        let result = locksmith::converge_in(
+            locksmith::FileRoots {
+                lockfile_dir: dir,
+                home_dir: None,
+            },
+            &lock,
+            &lock,
+            &[],
+            locksmith::ConvergeOptions {
+                baseline_configuration: Some(&cfg),
+                configuration: Some(&cfg),
+                ..Default::default()
+            },
+        );
+        if accepted {
+            EdgeOutcome::Installed.check(archive, result, &lock);
+        } else {
+            EdgeOutcome::Reject.check(archive, result, &lock);
         }
+        let validation = |directory| {
+            lock.validate_workspace_with(
+                &locksmith::WorkspaceValidation {
+                    manifests: &manifests,
+                    external_members: &BTreeSet::new(),
+                    patches: &BTreeMap::new(),
+                    configuration: &cfg,
+                    lockfile_dir: Some(directory),
+                    registry: None,
+                },
+                Default::default(),
+                |_| Ok(None),
+            )
+        };
+        assert_eq!(validation(dir).is_ok(), accepted, "{archive}");
+        assert!(matches!(
+            validation(std::path::Path::new("relative")),
+            Err(LockfileError::InvalidDocument(_))
+        ));
     }
     // The inactive range must not block the other, explicitly selected archive.
     let mut nested = snapshot("file:a:/x.tgz", "8.0.0");
@@ -1522,6 +1592,73 @@ fn frozen_file_overrides_accept_independent_evidence_for_the_same_archive() {
     doc["snapshots"]["sibling@1.0.0"] = json!({});
     doc["snapshots"]["host@1.0.0"]["dependencies"]["sibling"] = "1.0.0".into();
     check(&parse(doc), &config).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn frozen_file_overrides_use_a_recorded_peer_only_without_an_ordinary_declaration() {
+    use EdgeOutcome::{Installed, Reject, Request};
+    let runner = "12.29.0".parse().unwrap();
+    let rules = json!({
+        "host>leaf:prod":"file:a:/../x.tgz",
+        "host>leaf@^1:prod":"file:./x.tgz",
+        "leaf":"file:a:/../x.tgz"
+    });
+    let config =
+        locksmith::WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner)
+            .unwrap();
+    for (peer, ordinary, outcome) in [
+        ("^1", json!({}), Installed),
+        ("^3", json!({}), Reject),
+        ("^1", json!({"leaf":"^2"}), Reject),
+    ] {
+        let lock = parse(json!({
+            "lockfileVersion":"9.0","overrides":rules,
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0(leaf@file:x.tgz)"}}}},
+            "packages":{
+                "host@1.0.0":{"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":{"leaf":peer}},
+                "leaf@file:x.tgz":{"version":"7.0.0","resolution":{"tarball":"file:x.tgz","integrity":HOST_INTEGRITY}}
+            },
+            "snapshots":{
+                "host@1.0.0(leaf@file:x.tgz)":{"dependencies":{"leaf":"file:x.tgz"}},
+                "leaf@file:x.tgz":{}
+            }
+        }));
+        let installed = (config.clone(), lock);
+        let original = json!({
+            "name":"host","version":"1.0.0","dependencies":ordinary,
+            "peerDependencies":{"leaf":peer},
+            "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}
+        });
+        let mut evidence = RegistryMetadata::for_pnpmfile();
+        let mut rewritten = original.clone();
+        rewritten["peerDependencies"]["leaf"] = if peer == "^1" { "^3" } else { "^1" }.into();
+        evidence
+            .insert(&host_manifest(), rewritten, "https://example.org/", false)
+            .unwrap();
+        Reject.check(
+            peer,
+            converge_edge(&installed, &installed, Some(&evidence)),
+            &installed.1,
+        );
+        let mut different = original.clone();
+        different["dist"]["tarball"] = "https://example.org/different.tgz".into();
+        assert!(evidence.record_original(different).is_err());
+        evidence.record_original(original.clone()).unwrap();
+        let mut conflicting = original;
+        conflicting["peerDependencies"]["leaf"] = "^5".into();
+        assert!(evidence.record_original(conflicting).is_err());
+        Request(host_manifest()).check(
+            peer,
+            converge_edge(&installed, &installed, None),
+            &installed.1,
+        );
+        outcome.check(
+            peer,
+            converge_edge(&installed, &installed, Some(&evidence)),
+            &installed.1,
+        );
+    }
 }
 
 #[cfg(unix)]

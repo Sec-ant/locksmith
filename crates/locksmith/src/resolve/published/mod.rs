@@ -428,7 +428,7 @@ pub(super) fn original(
     )
 }
 
-pub(crate) fn declaration(
+fn declaration(
     registry: Option<&RegistryMetadata>,
     config: &WorkspaceConfig,
     package: &Value,
@@ -1163,14 +1163,14 @@ pub(super) fn external_requirements(
     Ok(names)
 }
 
-fn published_manifest<'a>(
+fn verified_publication<'a>(
     registry: Option<&'a RegistryMetadata>,
     config: &WorkspaceConfig,
     package: &Value,
     key: &str,
     path: &[&str],
     reason: &str,
-) -> Result<Cow<'a, Value>, LockfileError> {
+) -> Result<&'a crate::model::registry::Publication, LockfileError> {
     require_unpatched(key, path, reason)?;
     let key = pin::package_key(key);
     let lookup = if !config.resolution.has_pnpmfile() || registry.is_some_and(|r| r.hook_processed)
@@ -1195,6 +1195,41 @@ fn published_manifest<'a>(
             "published distribution integrity differs from the locked release",
         ));
     }
+    Ok(publication)
+}
+
+pub(super) fn frozen_file_declaration(
+    registry: Option<&RegistryMetadata>,
+    config: &WorkspaceConfig,
+    package: &Value,
+    key: &str,
+    group: &str,
+    name: &str,
+) -> Result<Option<String>, LockfileError> {
+    let path = &["snapshots", key, name];
+    let reason = "the original dependency range is needed to check competing local overrides";
+    let publication = verified_publication(registry, config, package, key, path, reason)?;
+    let raw = registry
+        .and_then(|r| r.original_manifest(pin::package_key(key), publication))
+        .ok_or_else(|| missing(path, reason))?;
+    let mut spec = dependency_declaration(raw, group, name, path)?;
+    // A bound peer may appear under snapshot dependencies. Its declaration
+    // is relevant only if the publication has no entry in that group.
+    if spec.is_none() && package["peerDependencies"].get(name).is_some() {
+        spec = dependency_declaration(raw, "peerDependencies", name, path)?;
+    }
+    Ok(spec)
+}
+
+fn published_manifest<'a>(
+    registry: Option<&'a RegistryMetadata>,
+    config: &WorkspaceConfig,
+    package: &Value,
+    key: &str,
+    path: &[&str],
+    reason: &str,
+) -> Result<Cow<'a, Value>, LockfileError> {
+    let publication = verified_publication(registry, config, package, key, path, reason)?;
     let raw = if registry.is_some_and(|r| r.hook_processed) {
         Cow::Borrowed(&publication.manifest)
     } else {

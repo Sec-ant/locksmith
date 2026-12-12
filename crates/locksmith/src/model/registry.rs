@@ -239,6 +239,7 @@ pub(super) fn registry_tarball(registry: &str, name: &str, version: &str) -> Str
 pub struct RegistryMetadata {
     pub(crate) hook_processed: bool,
     unavailable_manifests: BTreeSet<String>,
+    originals: BTreeMap<String, Value>,
     pub(crate) releases: BTreeMap<String, Publication>,
     selections: Selections,
     direct_selections: Option<Selections>,
@@ -260,6 +261,58 @@ impl RegistryMetadata {
         Self {
             hook_processed: true,
             ..Self::default()
+        }
+    }
+
+    /// Attach the published manifest to a release inserted after processing
+    /// [`Self::for_pnpmfile`] hooks. Frozen local overrides use the ranges
+    /// before package extensions and `readPackage` rewrites.
+    ///
+    /// # Errors
+    /// Rejects a different package, distribution, or conflicting publication.
+    pub fn record_original(&mut self, mut original: Value) -> Result<(), LockfileError> {
+        let invalid = || {
+            LockfileError::InvalidDocument(
+                "original manifest does not match the registered publication".into(),
+            )
+        };
+        let name = original["name"].as_str().ok_or_else(invalid)?;
+        let version = original["version"].as_str().ok_or_else(invalid)?;
+        let key = format!("{name}@{version}");
+        let published = self.releases.get(&key).ok_or_else(invalid)?;
+        if !self.hook_processed || published.manifest["dist"] != original["dist"] {
+            return Err(invalid());
+        }
+        // Discard unrelated package metadata once identity is established.
+        original
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .retain(|field, _| {
+                matches!(
+                    field.as_str(),
+                    "dependencies" | "optionalDependencies" | "peerDependencies"
+                )
+            });
+        if self
+            .originals
+            .get(&key)
+            .is_some_and(|previous| previous != &original)
+        {
+            return Err(invalid());
+        }
+        self.originals.insert(key, original);
+        Ok(())
+    }
+
+    pub(crate) fn original_manifest<'a>(
+        &'a self,
+        key: &str,
+        publication: &'a Publication,
+    ) -> Option<&'a Value> {
+        if self.hook_processed {
+            self.originals.get(key)
+        } else {
+            Some(&publication.manifest)
         }
     }
 

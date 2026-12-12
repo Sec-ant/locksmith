@@ -14,7 +14,7 @@ use crate::status::Result;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectRc<'a> {
-    Working,
+    Working(&'a Path),
     Revision {
         tree: &'a str,
         path: &'a str,
@@ -335,8 +335,8 @@ impl RegistrySettings {
         let local;
         let revision;
         let (settings, credentials) = match project {
-            ProjectRc::Working => {
-                local = working_rc()?;
+            ProjectRc::Working(directory) => {
+                local = read(&directory.join(".npmrc"))?;
                 (local.as_deref(), None)
             }
             ProjectRc::Git {
@@ -358,7 +358,7 @@ impl RegistrySettings {
             }
         }
         if let Some(text) = settings {
-            project_rc(&mut rc, text, matches!(project, ProjectRc::Working));
+            project_rc(&mut rc, text, matches!(project, ProjectRc::Working(_)));
         }
         let env_auth_routes = match env_config("pnpm", "_auth") {
             Some(text) => apply_auth(&mut rc, &serde_json::from_str(&text)?)?,

@@ -388,7 +388,7 @@ impl Hooks {
         Ok(raw)
     }
 
-    pub fn publication(&self, raw: Value) -> Result<Value> {
+    pub fn publication(&self, raw: &Value) -> Result<Value> {
         let processed = self
             .manifest(raw.clone())
             .map_err(|e| PublicationError(e.to_string()))?;

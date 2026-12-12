@@ -11,16 +11,26 @@ pub(crate) fn check_transitive_file_overrides(
     doc: &Value,
     config: &WorkspaceConfig,
     registry: Option<&crate::RegistryMetadata>,
+    lockfile_dir: Option<&std::path::Path>,
 ) -> Result<(), LockfileError> {
-    manifest::check_transitive_file_overrides(doc, config, |key, group, name| {
-        super::published::declaration(
+    if lockfile_dir.is_some_and(|dir| !dir.is_absolute()) {
+        return Err(LockfileError::InvalidDocument(
+            "lockfile directory must be absolute".into(),
+        ));
+    }
+    // Runners that check drive-like overrides do not expand transitive ~/ paths.
+    let roots = lockfile_dir.map(|lockfile_dir| crate::FileRoots {
+        lockfile_dir,
+        home_dir: None,
+    });
+    manifest::check_transitive_file_overrides(doc, config, roots, |key, group, name| {
+        super::published::frozen_file_declaration(
             registry,
             config,
             &doc["packages"][pin::package_key(key)],
             key,
             group,
             name,
-            "the original dependency range is needed to check competing local overrides",
         )
     })
 }

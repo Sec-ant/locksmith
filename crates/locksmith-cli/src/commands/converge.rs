@@ -218,7 +218,7 @@ pub(super) fn run(
         crate::registry::Lookup::Converge,
         &work_hooks,
         allow_network.then_some(crate::registry::Network::Project(
-            crate::registry::ProjectRc::Working,
+            crate::registry::ProjectRc::Working(&lockfile_dir),
         )),
         &working.config,
         working.pnpm_version.as_ref(),

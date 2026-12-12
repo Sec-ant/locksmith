@@ -116,6 +116,8 @@ The workspace check reads local files, works outside Git, and never installs pac
 
 On POSIX, write a transitive override such as `file:a:/../x.tgz` as `file:./x.tgz`. Starting with pnpm 11.29 in the 11.x line and 12.23 in the 12.x line, a frozen install can interpret `a:` as a drive and look for a different archive. Locksmith reports the affected dependency when it cannot verify the intended archive.
 
+When a second override points to the same archive, Locksmith can verify an unrestricted selector such as `host>leaf@*` offline. A range such as `host>leaf@^1` can require the original dependency declaration from the published host package. Use `locksmith validate --workspace --allow-network` to fetch that metadata on demand. The host's distribution integrity must match the lockfile. This check uses the published range before package extensions or `readPackage` hooks change it.
+
 Workspace validation, revision repair, convergence, and the Git driver share an embedded QuickJS runtime for `pnpmfile` hooks. See [Hooks and compatibility](/docs/hooks-and-compatibility.md) for sandbox boundaries, `workspace:` link rules, and fresh-vs-frozen pnpm version differences.
 
 ## Inspect peer bindings and package instances
@@ -154,7 +156,7 @@ Each finding includes the requester's declared range, locked bindings, matching 
 
 With a complete Git clone, locksmith works offline by default. In a partial clone, Git may fetch missing objects from its remote.
 
-Contextual `merge`, `converge`, `repair`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
+Contextual `merge`, `converge`, `repair`, `validate --workspace`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
 
 ## Node.js API
 

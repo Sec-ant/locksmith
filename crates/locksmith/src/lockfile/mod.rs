@@ -278,18 +278,7 @@ impl Lockfile {
         self.validate_with_options(None, options)
     }
 
-    /// Check the graph and compare its importers against the complete set of
-    /// workspace manifests and configured patch files, keyed by declared path.
-    /// External members are paths inside the workspace whose symlinks lead outside the root.
-    /// If hooks apply, supply their effective manifests and the hook checksum
-    /// or contents in `config`. For a range pinned to a directory outside the
-    /// member set, `read_linked` supplies its manifest,
-    /// `None` for an absent directory, or an error for unreadable inputs.
-    ///
-    /// # Errors
-    /// Invalid graph records, workspace declarations, settings and patches return errors. Errors from
-    /// `read_linked` are propagated when validation needs a linked manifest.
-    pub fn validate_workspace(
+    pub(crate) fn check_workspace_inputs(
         &self,
         manifests: &BTreeMap<String, Value>,
         external_members: &BTreeSet<String>,
@@ -297,7 +286,7 @@ impl Lockfile {
         patches: &BTreeMap<String, String>,
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
-    ) -> Result<(), LockfileError> {
+    ) -> Result<&Value, LockfileError> {
         let checked = self.checked_project_with_options(Some(config), options)?;
         let document = checked.project().document();
         if !config.matches_config_dependencies(self.environment()) {
@@ -399,12 +388,6 @@ impl Lockfile {
                 "overrides differ",
             ));
         }
-        manifest::check_transitive_file_overrides(document, config, |key, _, name| {
-            Err(crate::model::error::missing(
-                &["snapshots", key, name],
-                "the original dependency range is needed to check competing local overrides",
-            ))
-        })?;
         let overrides = crate::model::manifest::Overrides::for_frozen_workspace(document, config);
         for id in graph::section(document, "importers")
             .into_iter()
@@ -430,7 +413,7 @@ impl Lockfile {
                 crate::model::manifest::ManifestCheck::Frozen(&workspace),
             )?;
         }
-        Ok(())
+        Ok(document)
     }
 
     pub(crate) fn validate_with_config(

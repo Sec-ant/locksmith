@@ -75,7 +75,7 @@ pub(super) fn from_file<P: AsRef<Path>>(
         &context,
         &settings,
         &crate::hooks::Hooks::default(),
-        allow_network.then_some(Network::Effective(ProjectRc::Working)),
+        allow_network.then_some(Network::Effective(ProjectRc::Working(Path::new(".")))),
         ui,
     )?;
     Ok((lock, pnpm_major))

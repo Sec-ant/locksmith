@@ -99,11 +99,11 @@ pub enum Network<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
-    Merge,
+    Required,
     Converge,
 }
 
-pub fn resolve(
+pub fn resolve<T>(
     purpose: Lookup,
     hooks: &crate::hooks::Hooks,
     network: Option<Network<'_>>,
@@ -112,9 +112,8 @@ pub fn resolve(
     ui: &Ui,
     mut solve: impl FnMut(
         Option<&RegistryMetadata>,
-    )
-        -> std::result::Result<locksmith::Lockfile, Vec<locksmith::LockfileError>>,
-) -> Result<locksmith::Lockfile> {
+    ) -> std::result::Result<T, Vec<locksmith::LockfileError>>,
+) -> Result<T> {
     let Some(project) = network else {
         return Ok(
             solve(None).map_err(|errors| errors.into_iter().next().expect("resolution error"))?
@@ -130,7 +129,7 @@ pub fn resolve(
     let mut attempts = BTreeMap::new();
     let outcome = loop {
         let errors = match solve(Some(&data)) {
-            Ok(lock) => break Ok(lock),
+            Ok(value) => break Ok(value),
             Err(errors) => errors,
         };
         let mut progress = false;
@@ -556,13 +555,17 @@ impl Registry {
             .versions
             .get(selected)
             .ok_or_else(|| format!("registry has no release {name}@{selected}"))?;
+        let mut original = None;
         let manifest = if hooks.active() {
             let key = (name.to_owned(), selected.to_owned());
             match effective.entry(key) {
                 std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
-                std::collections::btree_map::Entry::Vacant(e) => e
-                    .insert(hooks.publication(serde_json::from_str(raw.get())?)?)
-                    .clone(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let raw = serde_json::from_str(raw.get())?;
+                    let processed = hooks.publication(&raw)?;
+                    original = Some(raw);
+                    e.insert(processed).clone()
+                }
             }
         } else {
             serde_json::from_str(raw.get())?
@@ -579,6 +582,9 @@ impl Registry {
             direct,
             self.runner_semantics(),
         )?;
+        if let Some(original) = original {
+            data.record_original(original)?;
+        }
         Ok(())
     }
 }

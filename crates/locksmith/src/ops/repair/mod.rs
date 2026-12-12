@@ -58,6 +58,7 @@ type ParentSlots<'a> = RepairContext<'a, Option<Parent<'a>>>;
 pub struct RepairInput {
     lock: Lockfile,
     rootless: bool,
+    lockfile_dir: Option<std::path::PathBuf>,
 }
 
 /// Repair the supplied YAML against the final workspace. A healthy input is
@@ -120,6 +121,7 @@ impl RepairInput {
         Lockfile::parse_for_repair(text, None).map(|lock| Self {
             lock,
             rootless: false,
+            lockfile_dir: None,
         })
     }
 
@@ -135,6 +137,7 @@ impl RepairInput {
         Lockfile::parse_for_repair(text, reference.project()).map(|lock| Self {
             lock,
             rootless: false,
+            lockfile_dir: None,
         })
     }
 
@@ -158,6 +161,14 @@ impl RepairInput {
         }
         let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
         Self::parse_with_snapshot_reference(text, &witness)
+    }
+
+    /// Supply the absolute lockfile directory for comparing local file overrides.
+    /// The comparison is lexical and does not open the referenced files.
+    #[must_use]
+    pub fn with_lockfile_dir(mut self, directory: std::path::PathBuf) -> Self {
+        self.lockfile_dir = Some(directory);
+        self
     }
 
     /// Allow this repair to omit the root importer for a workspace known to have no root manifest.
@@ -395,6 +406,7 @@ impl RepairInput {
             &result,
             context.configuration,
             context.registry,
+            self.lockfile_dir.as_deref(),
         )?;
         drop(evidence);
         let mut repaired = match result {

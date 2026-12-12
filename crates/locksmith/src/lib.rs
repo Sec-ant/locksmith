@@ -59,5 +59,6 @@ pub use ops::inspect::{
 };
 pub use ops::merge::{ContextualMerge, merge};
 pub use ops::repair::{RepairContext, RepairInput, repair};
+pub use ops::validate::WorkspaceValidation;
 pub use peer::range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
 pub use serde_json::{Map, Value};

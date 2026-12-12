@@ -684,3 +684,103 @@ fn repair_can_use_registry_evidence_when_parent_workspace_configuration_is_inval
         "1.0.0"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_override_evidence_is_relative_to_the_lockfile_and_network_is_opt_in() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("app");
+    fs::create_dir(&root).unwrap();
+    let registry = Registry::serve(BTreeMap::from([(
+        "host",
+        json!({"name":"host","versions":{"1.0.0":{"dependencies":{"leaf":"^1"}}}}),
+    )]));
+    for (path, route) in [(dir.path(), "outside"), (root.as_path(), "project")] {
+        fs::write(
+            path.join(".npmrc"),
+            format!("registry={}/{route}/\n", registry.base),
+        )
+        .unwrap();
+    }
+    write(
+        &root,
+        "package.json",
+        &json!({"packageManager":"pnpm@12.29.0","dependencies":{"host":"1.0.0"}}),
+    );
+    let absolute = format!(
+        "file:{}",
+        root.canonicalize().unwrap().join("x.tgz").display()
+    );
+    for (selector, target, offline, online) in [
+        ("host>leaf@^1", "file:./x.tgz", 1, 0),
+        ("host>leaf@^3", "file:./x.tgz", 1, 1),
+        ("host>leaf@*", "file:./x.tgz", 0, 0),
+        ("leaf", absolute.as_str(), 0, 0),
+    ] {
+        let rules = json!({"host>leaf:prod":"file:a:/../x.tgz", selector:target});
+        write(
+            &root,
+            "pnpm-workspace.yaml",
+            &json!({"packages":[],"pmOnFail":"ignore","overrides":rules}),
+        );
+        write(
+            &root,
+            "pnpm-lock.yaml",
+            &json!({
+                "lockfileVersion":"9.0","overrides":rules,
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "packages":{
+                    "host@1.0.0":{"resolution":{"integrity":INTEGRITY}},
+                    "leaf@file:x.tgz":{"version":"7.0.0","resolution":{"tarball":"file:x.tgz","integrity":INTEGRITY}}
+                },
+                "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"file:x.tgz"}},"leaf@file:x.tgz":{}}
+            }),
+        );
+        write(
+            dir.path(),
+            "context.json",
+            &json!({
+                "manifests":{".":{"packageManager":"pnpm@12.29.0","dependencies":{"host":"1.0.0"}}},
+                "configuration":{"pmOnFail":"ignore","overrides":rules}
+            }),
+        );
+        let repair = run(
+            dir.path(),
+            CLI,
+            &["repair", "app/pnpm-lock.yaml", "--context", "context.json"],
+        );
+        assert_eq!(
+            repair.status.code(),
+            Some(offline),
+            "{selector}: {}",
+            String::from_utf8_lossy(&repair.stderr)
+        );
+        if offline == 0 {
+            assert_eq!(
+                repair.stdout,
+                fs::read(root.join("pnpm-lock.yaml")).unwrap()
+            );
+        }
+        let mut args = vec!["validate", "app/pnpm-lock.yaml", "--workspace", "--json"];
+        for expected in [offline, online] {
+            let result = run(dir.path(), CLI, &args);
+            assert_eq!(
+                result.status.code(),
+                Some(expected),
+                "{selector} {args:?}: {}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["ok"], expected == 0);
+            args.push("--allow-network");
+        }
+    }
+    assert_eq!(
+        registry
+            .finish()
+            .into_iter()
+            .map(|r| r.path)
+            .collect::<Vec<_>>(),
+        ["/project/host", "/project/host"]
+    );
+}

@@ -30,7 +30,7 @@ pub(super) fn merge_with_context(
     ui: &Ui,
 ) -> Result<Lockfile> {
     let result = crate::registry::resolve(
-        crate::registry::Lookup::Merge,
+        crate::registry::Lookup::Required,
         hooks,
         network,
         raw,
