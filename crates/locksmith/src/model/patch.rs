@@ -71,7 +71,6 @@ fn manifest_neutral_diff(text: &str) -> bool {
     let mut headers = [false; 2];
     let mut current = [None; 2];
     let mut previous_end: Option<[usize; 2]> = None;
-    let mut adds_or_removes_file = false;
     let mut hunk = [0usize; 2];
     let mut hunk_edited = false;
     let mut marker_allowed = false;
@@ -128,20 +127,23 @@ fn manifest_neutral_diff(text: &str) -> bool {
             edited = false;
             headers = [false; 2];
             previous_end = None;
-            adds_or_removes_file = false;
             current = [Some(paths[0]), Some(paths[1])];
         } else if let Some(path) = line.strip_prefix("--- ") {
             if files == 0 || headers[0] || (path != "/dev/null" && Some(path) != current[0]) {
                 return false;
             }
             headers[0] = true;
-            adds_or_removes_file |= path == "/dev/null";
+            if path == "/dev/null" {
+                current[0] = None;
+            }
         } else if let Some(path) = line.strip_prefix("+++ ") {
             if files == 0 || headers[1] || (path != "/dev/null" && Some(path) != current[1]) {
                 return false;
             }
             headers[1] = true;
-            adds_or_removes_file |= path == "/dev/null";
+            if path == "/dev/null" {
+                current[1] = None;
+            }
         } else if let Some(header) = line.strip_prefix("@@ ") {
             if headers != [true; 2] {
                 return false;
@@ -159,9 +161,12 @@ fn manifest_neutral_diff(text: &str) -> bool {
             else {
                 return false;
             };
-            if previous_end.is_some_and(|[left, right]| {
-                adds_or_removes_file || left_start < left || right_start < right
-            }) {
+            if (current[0].is_none() && left_count != 0)
+                || (current[1].is_none() && right_count != 0)
+                || previous_end.is_some_and(|[left, right]| {
+                    current.contains(&None) || left_start < left || right_start < right
+                })
+            {
                 return false;
             }
             previous_end = Some([left_end, right_end]);
@@ -200,6 +205,15 @@ mod manifest_evidence_tests {
         }
         let single = "diff --git a/docs.txt b/docs.txt\n--- a/docs.txt\n+++ b/docs.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n";
         assert!(manifest_neutral_diff(single));
+        assert!(!manifest_neutral_diff(
+            &single.replace("--- a/docs.txt", "--- /dev/null")
+        ));
+        assert!(!manifest_neutral_diff(
+            &single.replace("+++ b/docs.txt", "+++ /dev/null")
+        ));
+        assert!(manifest_neutral_diff(
+            "diff --git a/docs.txt b/docs.txt\ndeleted file mode 100644\n--- a/docs.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+        ));
         for extra in ["@@ -3 +3 @@\n context\n", "@@ -3,0 +3,0 @@\n"] {
             assert!(!manifest_neutral_diff(&format!("{single}{extra}")));
         }

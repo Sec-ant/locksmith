@@ -164,6 +164,14 @@ impl<'a> FixedLinks<'a> {
                         // pnpm removes even literal trailing groups from the release key.
                         // The recorded download distinguishes URLs sharing that key.
                         pin::package_parts(key).is_none_or(|(name, reference)| {
+                            if reference.starts_with("file:") {
+                                return catalog::file_artifact_matches(
+                                    self.original,
+                                    &link.name,
+                                    pin::package_key(reference),
+                                    raw,
+                                );
+                            }
                             !catalog::is_tarball_url(reference)
                                 || *checked_tarballs.entry(key).or_insert_with(|| {
                                     recorded_tarball(

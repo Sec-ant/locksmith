@@ -1566,6 +1566,41 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
             );
         }
 
+        for (reference, resolution, retained) in [
+            (
+                "file:vendor/old.tgz",
+                json!({"tarball":"file:vendor/old.tgz"}),
+                true,
+            ),
+            (
+                "file:vendor/old.tgz",
+                json!({"tarball":"file:vendor/different.tgz"}),
+                false,
+            ),
+            (
+                "file:vendor/leaf",
+                json!({"type":"directory","directory":"vendor/leaf"}),
+                true,
+            ),
+            (
+                "file:vendor/leaf",
+                json!({"type":"directory","directory":"vendor/other"}),
+                false,
+            ),
+        ] {
+            let mut input = doc.clone();
+            let key = format!("leaf@{reference}");
+            input["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(reference);
+            input["snapshots"][&key] = json!({});
+            input["packages"][&key] = json!({"version":"3.0.0","resolution":resolution});
+            let output = repair(&input.to_string(), &keep).unwrap();
+            assert_eq!(
+                output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+                if retained { reference } else { link },
+                "{runner}: {reference}, {resolution}"
+            );
+        }
+
         // pnpm strips a trailing literal group from the release key. The same
         // key can therefore hold the metadata of a different downloaded file.
         let url = "https://example.org/assets@scope/previous.tgz(1)";

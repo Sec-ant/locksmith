@@ -1147,6 +1147,7 @@ pub(crate) fn effective_overrides(
         // A wildcard version range is not a wildcard package name.
         if (group_selector.is_some()
             && (!semantics.extended_override_selectors() || target.trim().is_empty()))
+            || parent.is_some_and(|p| schema::OverrideGroup::split(p).1.is_some())
             || (wildcard && semantics.extended_override_selectors())
             || (range == Some("") && semantics.convergence_overrides())
         {
@@ -1228,6 +1229,9 @@ mod override_contracts {
             ("12.21.0", "@org/leaf@*", true),
             ("12.21.0", "@org/consumer@*>@org/leaf@*", true),
             ("12.21.0", "leaf:prod", true),
+            ("12.22.0", "consumer>leaf:optional", true),
+            ("12.22.0", "consumer:prod>leaf:optional", false),
+            ("12.22.0", "@org/consumer@^1:peer>leaf", false),
             ("12.16.0", "leaf:prod", false),
             ("12.21.0", "@org/*", false),
             ("12.21.0", "consumer*>leaf", false),
@@ -1246,13 +1250,14 @@ mod override_contracts {
                 "{runner}: {selector}"
             );
         }
-        let doc = json!({"overrides":{"leaf@^1":"1.0.0","leaf@>=1.1 <2":"1.2.0"}});
+        let doc = json!({"overrides":{"leaf@^1":"1.0.0","leaf@>=1.1 <2":"1.2.0",
+            "other@^1":"2.0.0","other@1.x":"3.0.0"}});
         let parent = json!({"name":"consumer","version":"1.0.0"});
-        for (runner, expected) in [
-            ("12.21.0", "1.0.0"),
-            ("12.22.0", "1.2.0"),
-            ("11.28.12", "1.2.0"),
-            ("11.28.13", "1.2.0"),
+        for (runner, expected, equivalent) in [
+            ("12.21.0", "1.0.0", "2.0.0"),
+            ("12.22.0", "1.2.0", "2.0.0"),
+            ("11.28.12", "1.2.0", "3.0.0"),
+            ("11.28.13", "1.2.0", "2.0.0"),
         ] {
             let config =
                 WorkspaceConfig::from_pnpm_version(&doc, &runner.parse().unwrap()).unwrap();
@@ -1260,6 +1265,11 @@ mod override_contracts {
             assert_eq!(
                 rules.select(&parent, "leaf", "1.2.0", None).unwrap(),
                 Some(expected),
+                "{runner}"
+            );
+            assert_eq!(
+                rules.select(&parent, "other", "1.2.0", None).unwrap(),
+                Some(equivalent),
                 "{runner}"
             );
         }
