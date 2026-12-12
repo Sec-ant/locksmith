@@ -65,6 +65,15 @@ fn published_declarations(
     project_declarations(raw, key, rules, config, None)
 }
 
+fn declaration_entries<'a>(
+    entries: &'a serde_json::Map<String, Value>,
+    name: Option<&str>,
+) -> impl Iterator<Item = (&'a String, &'a Value)> + use<'a> {
+    let selected = name.and_then(|name| entries.get_key_value(name));
+    let all = name.is_none().then_some(entries);
+    selected.into_iter().chain(all.into_iter().flatten())
+}
+
 fn project_declarations(
     raw: &Value,
     key: &str,
@@ -88,13 +97,10 @@ fn project_declarations(
         let Some(entries) = raw.get(group) else {
             continue;
         };
-        for (name, value) in entries
+        let entries = entries
             .as_object()
-            .ok_or_else(|| missing(&[key, group], "expected a dependency mapping"))?
-        {
-            if only.is_some_and(|only| only != name) {
-                continue;
-            }
+            .ok_or_else(|| missing(&[key, group], "expected a dependency mapping"))?;
+        for (name, value) in declaration_entries(entries, only) {
             let value = value
                 .as_str()
                 .ok_or_else(|| missing(&[key, group, name], "expected a dependency selector"))?;
@@ -234,11 +240,8 @@ fn project_declarations(
     let fallback = manifest::records_fallback_peers(config);
     for (name, meta) in graph::section(raw, "peerDependenciesMeta")
         .into_iter()
-        .flatten()
+        .flat_map(|entries| declaration_entries(entries, only))
     {
-        if only.is_some_and(|only| only != name) {
-            continue;
-        }
         if meta["optional"] == true {
             declarations.authored_peers.insert(name.clone());
         }
