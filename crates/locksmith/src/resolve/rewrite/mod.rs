@@ -534,7 +534,16 @@ impl SnapshotRepair<'_, '_> {
                 group: recorded,
                 specifier,
                 ..
-            }) if recorded == group => Ok(Some(Cow::Owned(specifier))),
+            }) if recorded == group => {
+                let selected = super::published::selected_tag(
+                    sources.registry,
+                    sources.configuration,
+                    &["snapshots", key, name],
+                    name,
+                    &specifier,
+                )?;
+                Ok(Some(Cow::Owned(selected.unwrap_or(specifier))))
+            }
             // Runner transitions retire the old optional edge before the
             // existing restoration stage exposes its newly effective peer.
             KnownDependencyRole::Present(_)
