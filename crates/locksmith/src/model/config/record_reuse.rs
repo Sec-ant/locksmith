@@ -303,9 +303,7 @@ impl<'a> ResolutionCompatibility<'a> {
         name: &str,
         version: &str,
     ) -> Option<EffectiveExtensions<'a>> {
-        if !self.global {
-            return None;
-        }
+        self.global.then_some(())?;
         if self.same_extensions_at(name, version) {
             return Some(Default::default());
         }

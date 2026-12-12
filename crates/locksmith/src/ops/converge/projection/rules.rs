@@ -657,15 +657,18 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
         let expected = policy
             .installed_extensions(parent, version)
             .ok_or_else(|| missing(&["packageExtensions", pkg], "invalid extension declaration"))?;
+        let previous_package = &base["packages"][pkg];
         for (index, field) in ["peerDependencies", "peerDependenciesMeta"]
             .into_iter()
             .enumerate()
         {
             for (&name, &val) in &expected[1][index + 2] {
                 if expected[0][index + 2].get(name) != Some(&val)
-                    && base["packages"][pkg][field].get(name).is_none()
                     && new_pkg[field].get(name) != Some(val)
                     && current.relevant(name, parent, version).is_empty()
+                    && !(previous_package[field].get(name).is_some()
+                        && previous_package["resolution"] == new_pkg["resolution"]
+                        && pin::manifest_identity(pkg, previous_package) == Some((parent, version)))
                 {
                     return Err(missing(
                         &["packages", pkg, field, name],

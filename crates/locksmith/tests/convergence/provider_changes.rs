@@ -971,24 +971,48 @@ fn installed_rule_verification_uses_the_version_of_the_adopted_archive() {
     }});
     let mut edited = authored.clone();
     edited["dependencies"]["archive"] = locator.into();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        no_orphans: true,
+        ..Default::default()
+    };
     let run = |donor| {
         converge(
             &baseline,
             &parse(donor),
             &[change("a", &authored, &edited)],
-            ConvergeOptions {
-                baseline_configuration: Some(&before),
-                configuration: Some(&after),
-                no_orphans: true,
-                ..Default::default()
-            },
+            options,
         )
     };
-    assert!(matches!(
-        run(donor.clone()),
-        Err(LockfileError::ResolutionRequired { path, .. })
-           if path == ["packages", key, "peerDependencies", "host"]
-    ));
+    let needs_peer = |result| {
+        assert!(matches!(
+            result,
+            Err(LockfileError::ResolutionRequired { path, .. })
+                if path == ["packages", key, "peerDependencies", "host"]
+        ));
+    };
+    needs_peer(run(donor.clone()));
+
+    let record_peer = |mut document: serde_json::Value, provider: &str, range: &str| {
+        let bound = format!("{locator}(host@{provider})");
+        document["importers"]["a"]["dependencies"]["archive"] =
+            json!({"specifier":locator,"version":bound});
+        document["packages"][key]["peerDependencies"] = json!({"host":range});
+        document["snapshots"].as_object_mut().unwrap().remove(key);
+        document["snapshots"][format!("archive@{bound}")] =
+            json!({"dependencies":{"host":provider}});
+        document
+    };
+    let baseline_with_archive = |version: &str, integrity: &str| {
+        let mut document = baseline.project().unwrap().clone();
+        document["packages"][key] = json!({"version":version,"resolution":{
+            "integrity":integrity,"tarball":locator,
+        }});
+        parse(record_peer(document, "1.0.0", "^1"))
+    };
+    let prior = baseline_with_archive("2.0.0", "sha512-old");
+    needs_peer(converge(&prior, &parse(donor.clone()), &[], options));
 
     let mut other_version = donor.clone();
     other_version["packages"][key]["version"] = "2.0.0".into();
@@ -998,13 +1022,37 @@ fn installed_rule_verification_uses_the_version_of_the_adopted_archive() {
         "2.0.0"
     );
 
-    let bound = format!("{locator}(host@1.1.0)");
-    let snapshot = format!("archive@{bound}");
-    donor["importers"]["a"]["dependencies"]["archive"]["version"] = bound.into();
-    donor["packages"][key]["peerDependencies"] = json!({"host":"*"});
-    donor["snapshots"].as_object_mut().unwrap().remove(key);
-    donor["snapshots"][&snapshot] = json!({"dependencies":{"host":"1.1.0"}});
-    let accepted = run(donor).unwrap();
+    let previously_declared = baseline_with_archive("1.0.0", "sha512-test");
+    let candidate = record_peer(donor.clone(), "1.1.0", "^1");
+    let accepted = converge(&previously_declared, &parse(candidate), &[], options).unwrap();
+    assert_eq!(
+        accepted.project().unwrap()["packages"][key]["peerDependencies"]["host"],
+        "^1"
+    );
+
+    let mut invalid_extensions = extensions.clone();
+    invalid_extensions["archive@^1"]["peerDependencies"] = false.into();
+    let invalid_settings =
+        WorkspaceConfig::from_pnpm(&json!({"packageExtensions":invalid_extensions})).unwrap();
+    let mut bad_donor = donor.clone();
+    bad_donor["packageExtensionsChecksum"] =
+        format!("{:x}", Md5::digest(invalid_extensions.to_string())).into();
+    let invalid_result = converge(
+        &baseline,
+        &parse(bad_donor),
+        &[change("a", &authored, &edited)],
+        ConvergeOptions {
+            configuration: Some(&invalid_settings),
+            ..options
+        },
+    );
+    assert!(matches!(
+        invalid_result,
+        Err(LockfileError::ResolutionRequired { path, .. })
+            if path == ["packageExtensions", key]
+    ));
+    let accepted = run(record_peer(donor, "1.1.0", "*")).unwrap();
+    let snapshot = format!("archive@{locator}(host@1.1.0)");
     assert_eq!(
         accepted.project().unwrap()["snapshots"][snapshot]["dependencies"]["host"],
         "1.1.0"
