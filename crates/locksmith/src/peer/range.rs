@@ -21,10 +21,8 @@ pub enum PeerVersionMatching {
     /// Native resolver and install-time peer check.
     Pnpm12,
     /// Native resolver after the strict peer-range validation boundary.
-    #[serde(rename = "pnpm12")]
     Pnpm12Strict,
     /// Native resolver with the updated wildcard comparator bounds.
-    #[serde(rename = "pnpm12")]
     Pnpm12UpdatedWildcards,
     /// Report a definite result when all supported resolvers agree.
     Unspecified,

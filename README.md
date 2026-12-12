@@ -136,6 +136,8 @@ out of range  react-dom@18.3.1 requires react ^18.3.1, bound to react 19.0.0
 
 Inspection runs offline against the lockfile and adjacent workspace settings. It applies peer rules returned by the workspace's `updateConfig` hook and reads linked provider manifests from disk (including linked directories outside workspace members). For a standalone lockfile, pass `--pnpm-version` (for example `--pnpm-version 10.33.2`) to select the peer resolver policy explicitly.
 
+For pnpm 12, JSON reports keep `peerPolicy` set to `pnpm12`. The optional `peerRangePolicy` field distinguishes `pnpm12Strict` (12.22–12.27) from `pnpm12UpdatedWildcards` (12.28 and later in the 12.x line). Earlier versions use the original pnpm 12 rules and omit the field.
+
 Each finding includes the requester's declared range, locked bindings, matching versions already in the lockfile, direct and reachable workspaces, and a shortest example path across dependencies, optional dependencies, and each starting workspace's dev dependencies. The report also flags packages with multiple locked releases or instances, external links outside the workspace graph, exemption rules, and missing evidence for unknown findings.
 
 ## Scripting contract

@@ -489,7 +489,7 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         let actual: BTreeSet<_> = report
             .peers
             .iter()
-            .filter(|group| group.requirement.status == locksmith::PeerStatus::OutOfRange)
+            .filter(|group| group.requirement.disposition == locksmith::Disposition::Rejected)
             .map(|group| group.requirement.requester.split('@').next().unwrap())
             .collect();
         let diagnostics: BTreeSet<_> = report
@@ -500,14 +500,17 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         for (index, wanted) in ranges.iter().enumerate() {
             let name = format!("consumer-{index}");
             assert_eq!(
-                if matches!(wanted.as_str(), "^v*" | "~v*") {
-                    diagnostics.contains(name.as_str())
-                } else {
-                    actual.contains(name.as_str())
-                },
+                actual.contains(name.as_str()),
                 native_bad.contains(name.as_str()),
                 "pnpm {runner}, {version}, {wanted}"
             );
+            if matches!(wanted.as_str(), "^v*" | "~v*") {
+                assert_eq!(
+                    diagnostics.contains(name.as_str()),
+                    native_bad.contains(name.as_str()),
+                    "pnpm {runner}, {version}, {wanted}"
+                );
+            }
         }
     }
 }

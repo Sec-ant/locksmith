@@ -108,6 +108,8 @@ export function dependencyClosure(lock: LockInput, importer: string): Promise<De
 export interface Inspection {
   summary: { workspaces: number; packages: number; snapshots: number; reachableSnapshots: number }
   peerPolicy: 'semver' | 'pnpm9' | 'pnpm10' | 'pnpm11' | 'pnpm12' | 'unspecified'
+  /** More specific range matching rules for pnpm 12.22 and later. */
+  peerRangePolicy?: 'pnpm12Strict' | 'pnpm12UpdatedWildcards'
   peers: Array<{
     status: 'missing' | 'outOfRange' | 'unknown' | 'allowed'
     requester: string

@@ -1936,11 +1936,11 @@ fn optional_removal_does_not_revive_duplicate_production_declarations() {
                 )
                 .unwrap();
                 let lock = native_install(&dir, &root.path().join("store"), registry, false);
-                assert!(
-                    lock.project().unwrap()["importers"]["."]["optionalDependencies"]
-                        .get("leaf")
-                        .is_none()
-                );
+                let importer = &lock.project().unwrap()["importers"]["."];
+                assert!(importer["optionalDependencies"].get("leaf").is_none());
+                if additional.is_none() {
+                    assert!(importer["dependencies"].get("leaf").is_none());
+                }
                 lock.validate_workspace(
                     &BTreeMap::from([(".".into(), manifest)]),
                     &Default::default(),

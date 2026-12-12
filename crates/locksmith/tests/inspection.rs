@@ -491,6 +491,30 @@ fn allowed_exceptions_update_unknown_reasons_and_check_all_scoped_rules() {
 }
 
 #[test]
+fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
+    let input = lock(&binding(">*", "1.0.0", json!({"resolution":{}})));
+    for (version, detail) in [
+        ("12.21.0", None),
+        ("12.22.0", Some("pnpm12Strict")),
+        ("12.27.0", Some("pnpm12Strict")),
+        ("12.28.0", Some("pnpm12UpdatedWildcards")),
+        ("12.29.0", Some("pnpm12UpdatedWildcards")),
+    ] {
+        let rules = PeerRules {
+            version_matching: PeerVersionMatching::for_pnpm(Some(&version.parse().unwrap())),
+            ..Default::default()
+        };
+        let report = serde_json::to_value(inspect(&input, &rules, None).unwrap()).unwrap();
+        assert_eq!(report["peerPolicy"], "pnpm12");
+        assert_eq!(
+            report.get("peerRangePolicy").and_then(Value::as_str),
+            detail,
+            "{version}"
+        );
+    }
+}
+
+#[test]
 fn pnpm12_peer_reports_respect_prerelease_comparator_lower_bounds() {
     let input = lock(&binding("^1", "1.0.0-rc.1", json!({"resolution":{}})));
     for (policy, expected) in [
