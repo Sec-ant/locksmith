@@ -1381,41 +1381,61 @@ fn fixed_link_repair_requires_evidence_for_an_unrecorded_extension_peer() {
 }
 
 #[test]
-fn fixed_link_repair_drops_an_owner_replaced_by_an_extension() {
+fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
     let link = "link:vendor/leaf";
     let rules = json!({"container>host":"2.0.0","host>leaf":link});
-    let config = WorkspaceConfig::from_pnpm_version(
-        &json!({"overrides":rules,"autoInstallPeers":false,"packageExtensions":{"container@1":{"dependencies":{"host":"1.0.0"}}}}),
-        &"10.34.9".parse().unwrap(),
-    ).unwrap();
-    let context = RepairContext {
-        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"container":"1.0.0"}}))]),
-        configuration: &config,
-        patches: &BTreeMap::new(),
-        parents: &[],
-        registry: None,
-        no_orphans: true,
-    };
-    // The final pnpm 10.34.9 install retains only container and host@2. The
-    // earlier host@1 has an incompatible peer which leaves with its owner.
+    // These snapshot records occur together in the earlier native install.
+    // The final container override moves its host to 2.0.0.
     let doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
         "packageExtensionsChecksum":"sha256-9Y2vtrD2PRDDsr16XQ5YgW+tME1mHilIAwQHn7Kkqwc=",
         "importers":{".":{"dependencies":{"container":{"specifier":"1.0.0","version":"1.0.0"}}}},
         "packages":{"container@1.0.0":{"resolution":{}},"host@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}},
             "shared@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@3.0.0":{"resolution":{}}},
         "snapshots":{"container@1.0.0":{"dependencies":{"host":"1.0.0"}},"host@2.0.0":{},"leaf@3.0.0":{},
-            "host@1.0.0":{"dependencies":{"leaf":"3.0.0","shared":"1.0.0(leaf@vendor+leaf)"}},
-            "shared@1.0.0(leaf@vendor+leaf)":{"dependencies":{"leaf":"3.0.0"}}}});
-    let repaired = repair(&doc.to_string(), &context).unwrap();
-    let output = repaired.project().unwrap();
-    assert_eq!(
-        output["snapshots"],
-        json!({"container@1.0.0":{"dependencies":{"host":"2.0.0"}},"host@2.0.0":{}})
-    );
-    assert_eq!(
-        output["packages"],
-        json!({"container@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}}})
-    );
+            "host@1.0.0":{"dependencies":{"leaf":"3.0.0","shared":"1.0.0(leaf@3.0.0)"}},
+            "shared@1.0.0(leaf@3.0.0)":{"dependencies":{"leaf":"3.0.0"}}}});
+    for runner in ["10.34.9", "11.28.12"] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":rules,"autoInstallPeers":false,"packageExtensions":{"container@1":{"dependencies":{"host":"1.0.0"}}}}),
+            &runner.parse().unwrap(),
+        ).unwrap();
+        let manifests =
+            BTreeMap::from([(".".into(), json!({"dependencies":{"container":"1.0.0"}}))]);
+        let context = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        };
+        let repaired = repair(&doc.to_string(), &context).unwrap();
+        let output = repaired.project().unwrap();
+        assert_eq!(
+            output["snapshots"],
+            json!({"container@1.0.0":{"dependencies":{"host":"2.0.0"}},"host@2.0.0":{}})
+        );
+        assert_eq!(
+            output["packages"],
+            json!({"container@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}}})
+        );
+
+        // The same stale host now has an independent importer. Its sibling still
+        // consumes the earlier registry peer and cannot vouch for the fixed link.
+        let mut input = doc.clone();
+        input["importers"]["."]["dependencies"]["archive"] =
+            json!({"specifier":"npm:host@1.0.0","version":"host@1.0.0"});
+        let mut retained_manifests = manifests.clone();
+        retained_manifests.get_mut(".").unwrap()["dependencies"]["archive"] =
+            json!("npm:host@1.0.0");
+        let context = RepairContext {
+            manifests: &retained_manifests,
+            ..context
+        };
+        assert!(matches!(repair(&input.to_string(), &context),
+            Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+            if path == ["snapshots", "host@1.0.0", "leaf"]));
+    }
 }
 
 #[test]

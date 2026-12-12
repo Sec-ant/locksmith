@@ -70,24 +70,6 @@ impl<'a> FixedLinks<'a> {
         Ok(())
     }
 
-    pub(super) fn check_restored_links(
-        &self,
-        doc: &Value,
-        changed: Vec<ReplacedLink>,
-        deferred: &mut Vec<ReplacedLink>,
-    ) -> Result<(), LockfileError> {
-        if self.alias_by_real_name != Some(true) {
-            // Workspace and extension repairs can change which alias names are peers.
-            deferred.extend(changed);
-            return Ok(());
-        }
-        let mut verified = HashSet::new();
-        for link in &changed {
-            link.check_peer_bindings(doc, &mut verified, &|_| Some(true))?;
-        }
-        Ok(())
-    }
-
     pub(super) fn check_final_links(
         &self,
         scope: &graph::ScopedGraph<'_>,
@@ -97,6 +79,9 @@ impl<'a> FixedLinks<'a> {
         let doc = scope.document();
         let evidence = OnceCell::new();
         let admits_alias = |alias: &str| {
+            if self.alias_by_real_name == Some(true) {
+                return Some(true);
+            }
             let (names, possible, all_projects) = evidence
                 .get_or_init(|| {
                     // Older pnpm filters ordinary aliases by the peer names of resolved
@@ -198,7 +183,7 @@ pub(super) struct ReplacedLink {
 }
 
 impl ReplacedLink {
-    // Check surviving siblings after their missing records have been restored.
+    // Check only siblings of a fixed link still selected by the final graph.
     // A fixed path on its own cannot manufacture a new peer instance.
     fn check_peer_bindings<'a>(
         &'a self,

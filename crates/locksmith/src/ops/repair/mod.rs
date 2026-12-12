@@ -306,7 +306,7 @@ impl RepairInput {
         let links = fixed_links::FixedLinks::from_document(doc, context.configuration);
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
-        let mut deferred_links = Vec::new();
+        let mut changed_links = Vec::new();
         loop {
             let scope =
                 match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
@@ -317,7 +317,7 @@ impl RepairInput {
                             Some(&evidence),
                             links.as_ref(),
                             &roots,
-                            &mut deferred_links,
+                            &mut changed_links,
                         )?;
                         graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
                     }
@@ -327,7 +327,7 @@ impl RepairInput {
             {
                 // Replacing an edge with a link only removes snapshot references.
                 // Follow the remaining graph without looking up any new records.
-                visit_reachable(&mut result, None, Some(links), &roots, &mut deferred_links)?;
+                visit_reachable(&mut result, None, Some(links), &roots, &mut changed_links)?;
                 continue;
             }
             let plan = crate::resolve::extensions::plan_scoped(
@@ -351,9 +351,9 @@ impl RepairInput {
             let edits = peer_dependents::affected(&result, &evidence)?;
             if edits.is_empty() {
                 if let Some(links) = &links
-                    && !deferred_links.is_empty()
+                    && !changed_links.is_empty()
                 {
-                    links.check_final_links(&scope, &deferred_links, &roots)?;
+                    links.check_final_links(&scope, &changed_links, &roots)?;
                 }
                 break;
             }
@@ -420,7 +420,7 @@ fn visit_reachable(
     evidence: Option<&Evidence<'_>>,
     links: Option<&fixed_links::FixedLinks<'_>>,
     roots: &BTreeSet<String>,
-    deferred_links: &mut Vec<fixed_links::ReplacedLink>,
+    changed_links: &mut Vec<fixed_links::ReplacedLink>,
 ) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -431,7 +431,6 @@ fn visit_reachable(
         enqueue(doc, "importers", id, importer, &mut pending)?;
     }
     let mut donor: Option<Lockfile> = None;
-    let mut changed_links = Vec::new();
     while !pending.is_empty() {
         let mut deferred = BTreeSet::new();
         while let Some(key) = pending.pop_first() {
@@ -456,7 +455,7 @@ fn visit_reachable(
                     deferred.insert((section, id.to_owned()));
                 }
             }
-            enqueue_snapshot(doc, &key, links, &mut pending, &mut changed_links)?;
+            enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
         }
         if deferred.is_empty() {
             break;
@@ -491,12 +490,9 @@ fn visit_reachable(
             })?;
             doc.to_mut()[section][&key] = record.clone();
             if section == "snapshots" {
-                enqueue_snapshot(doc, &key, links, &mut pending, &mut changed_links)?;
+                enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
             }
         }
-    }
-    if let Some(links) = links {
-        links.check_restored_links(doc, changed_links, deferred_links)?;
     }
     Ok(())
 }
