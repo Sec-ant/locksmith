@@ -376,6 +376,47 @@ fn repair_checks_snapshot_groups_and_peer_evidence_before_rewriting_extensions()
     assert!(
         matches!(&result, Err(LockfileError::ResolutionRequired { request: None, path, .. })
             if path == &["snapshots", "host@1.0.0", "leaf"]),
+        "the lock has peer metadata missing from the publication: {result:?}"
+    );
+
+    // With matching metadata the digest binds leaf@1, even though the
+    // ordinary override would otherwise select leaf@2.
+    let mut peer_registry = RegistryMetadata::default();
+    peer_registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "host".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"host","version":"1.0.0","peerDependencies":{"leaf":"*"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let context = RepairContext {
+        registry: Some(&peer_registry),
+        ..context
+    };
+    assert_eq!(
+        repair(&doc.to_string(), &context).unwrap().project(),
+        Some(&doc)
+    );
+
+    // A digest for a different provider cannot authorize rewriting this edge.
+    let mismatched = format!("{:x}", Sha256::digest("leaf@2.0.0"));
+    let version = format!("1.0.0({})", &mismatched[..32]);
+    let other = format!("host@{version}");
+    doc["importers"]["."]["dependencies"]["host"]["version"] = version.into();
+    doc["snapshots"][&other] = doc["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&instance)
+        .unwrap();
+    let result = repair(&doc.to_string(), &context);
+    assert!(
+        matches!(&result, Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == &["snapshots", other.as_str(), "leaf"]),
         "a published ordinary edge cannot change under an unverified peer hash: {result:?}"
     );
 }
