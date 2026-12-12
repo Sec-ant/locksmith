@@ -884,14 +884,6 @@ fn changed_group_rules_verify_equal_and_absent_installed_pins() {
             },
         )
     };
-    assert!(matches!(
-        check(&baseline, &stale, &before, None),
-        Err(LockfileError::ResolutionRequired {
-            request: Some(_),
-            ..
-        })
-    ));
-    assert!(check(&baseline, &stale, &before, Some(&registry)).is_err());
     let mut removed = baseline.project().unwrap().clone();
     removed["overrides"] = json!({"host>extra:prod":"-"});
     removed["snapshots"]["host@1.0.0"] = json!({});
@@ -901,14 +893,24 @@ fn changed_group_rules_verify_equal_and_absent_installed_pins() {
     donor["snapshots"]["host@1.0.0"] = json!({});
     let removed = parse(removed);
     let missing = parse(donor);
-    assert!(matches!(
-        check(&removed, &missing, &removed_config, None),
-        Err(LockfileError::ResolutionRequired {
-            request: Some(_),
-            ..
-        })
-    ));
-    assert!(check(&removed, &missing, &removed_config, Some(&registry)).is_err());
+    for (case, base, installed, from) in [
+        ("stale pin", &baseline, &stale, &before),
+        ("missing pin", &removed, &missing, &removed_config),
+    ] {
+        EdgeOutcome::Request(host_manifest()).check(
+            case,
+            check(base, installed, from, None),
+            installed,
+        );
+        let error = check(base, installed, from, Some(&registry)).unwrap_err();
+        assert!(
+            matches!(&error,
+                LockfileError::ResolutionRequired { request: None, path, .. }
+                    if path == &["snapshots", "host@1.0.0", "extra"]
+            ),
+            "{case}: {error}"
+        );
+    }
 }
 
 #[test]
