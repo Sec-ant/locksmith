@@ -4,6 +4,44 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn repair_keeps_the_first_incomparable_override_after_discarding_broader_ranges() {
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"leaf":"1.0.0"}}))]);
+    // The right range is narrower than both 1.x selectors, but neither
+    // remaining range contains the other. pnpm keeps their authored order.
+    let left = ("leaf@>=0.5.0 <1.3.0", "3.0.0");
+    let right = ("leaf@>=1.0.0 <1.6.0", "1.0.0");
+    for ((first, pin), (second, other)) in [(left, right), (right, left)] {
+        let overrides = json!({"leaf@^1":"2.0.0","leaf@1.x":"2.0.0",first:pin,second:other});
+        let key = format!("leaf@{pin}");
+        let input = json!({
+            "lockfileVersion":"9.0", "overrides":overrides,
+            "importers":{".":{"dependencies":{"leaf":{"specifier":pin,"version":pin}}}},
+            "packages":{&key:{"resolution":{}}},"snapshots":{&key:{}}
+        });
+        for runner in ["11.28.13", "12.22.0"] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"overrides":overrides}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            let result = repair(
+                &input.to_string(),
+                &RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &BTreeMap::new(),
+                    parents: &[],
+                    registry: None,
+                    no_orphans: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.project().unwrap(), &input, "{runner}: {first}");
+        }
+    }
+}
+
+#[test]
 fn repair_retains_a_prerelease_resolved_under_modern_npm_wildcard_shorthand() {
     let version = "1.0.0-beta.1";
     for (runner, specifier, pin, valid) in [

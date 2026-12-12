@@ -1014,10 +1014,21 @@ impl<'a> Overrides<'a> {
                     .as_ref()
                     .is_none_or(|range| range.covers(narrow.target.range.as_ref()))
             };
+            // A narrower rule often rules out several equivalent selectors.
+            // Recheck it first without changing the order of tied candidates.
+            let mut narrower = None;
             let mut undominated = matches.iter().filter(|(candidate, _)| {
-                !matches
+                let dominates = |other: &OverrideRule<'_>| {
+                    covers(candidate, other) && !covers(other, candidate)
+                };
+                if narrower.is_some_and(dominates) {
+                    return false;
+                }
+                narrower = matches
                     .iter()
-                    .any(|(other, _)| covers(candidate, other) && !covers(other, candidate))
+                    .map(|&(rule, _)| rule)
+                    .find(|other| dominates(other));
+                narrower.is_none()
             });
             return Ok(match self.config.override_tie_break {
                 OverrideTieBreak::Last => undominated.next_back(),
