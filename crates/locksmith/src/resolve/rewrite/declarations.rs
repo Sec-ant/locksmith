@@ -712,6 +712,7 @@ pub(super) fn extend_dependencies(
             &source.rules,
             parent_name,
             parent_version,
+            None,
         ))
         .collect();
     // A locked optional wildcard peer might have been authored solely in

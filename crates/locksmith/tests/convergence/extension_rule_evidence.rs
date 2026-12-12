@@ -893,6 +893,26 @@ fn changed_group_rules_verify_equal_and_absent_installed_pins() {
     donor["snapshots"]["host@1.0.0"] = json!({});
     let removed = parse(removed);
     let missing = parse(donor);
+    // A new production rule cannot restore an edge that was never declared.
+    // There is no old removal to undo and no installed edge to rewrite.
+    let mut unrelated = removed.project().unwrap().clone();
+    unrelated.as_object_mut().unwrap().remove("overrides");
+    let unrelated = parse(unrelated);
+    let mut unavailable = RegistryMetadata::default();
+    unavailable.skip_manifest("host", "1.0.0");
+    for evidence in [None, Some(&unavailable)] {
+        EdgeOutcome::Installed.check(
+            "unrelated package",
+            check(&unrelated, &missing, &before, evidence),
+            &missing,
+        );
+    }
+    // A verified publication can contradict the apparent absence.
+    EdgeOutcome::Reject.check(
+        "required by the publication",
+        check(&unrelated, &missing, &before, Some(&registry)),
+        &missing,
+    );
     for (case, base, installed, from) in [
         ("stale pin", &baseline, &stale, &before),
         ("missing pin", &removed, &missing, &removed_config),

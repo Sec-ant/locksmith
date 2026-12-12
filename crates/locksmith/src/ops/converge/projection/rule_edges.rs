@@ -199,7 +199,8 @@ impl Projector<'_> {
             let coverage = override_coverage(relevant);
             if group_changed
                 && declaration.is_none()
-                && resolve::published::retains_local_optional_omission(
+                && !has_publication
+                && resolve::published::retains_omission(
                     [base, donor],
                     [&self.baseline_overrides, &self.overrides],
                     [old, next],

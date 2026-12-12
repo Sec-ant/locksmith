@@ -448,19 +448,16 @@ pub(crate) fn declaration(
     dependency_declaration(&raw, group, name, &path)
 }
 
-/// A checked native donor can witness retention of an omitted optional
-/// local-artifact edge without claiming to know the absent authored spec.
-/// This is a retention-only contract: both documents must contain the exact
-/// instance and artifact, with no ordinary/peer edge, and every relevant
-/// rule must be optional-only. It cannot justify adding or rewriting an edge.
-pub(crate) fn retains_local_optional_omission(
+/// The same artifact must omit the edge and its peer metadata on both sides.
+/// This can justify retaining an absence, never adding or rewriting an edge.
+pub(crate) fn retains_omission(
     [base, donor]: [&Value; 2],
     [before, after]: [&manifest::Overrides<'_>; 2],
     [old, next]: [&str; 2],
     name: &str,
 ) -> bool {
     let release = pin::package_key(old);
-    let Some((parent, locator)) = release.split_once("@file:") else {
+    let Some((parent, locator)) = pin::package_parts(release) else {
         return false;
     };
     if pin::package_key(next) != release
@@ -481,15 +478,29 @@ pub(crate) fn retains_local_optional_omission(
     }) {
         return false;
     }
-    let version = donor["packages"][release]["version"]
-        .as_str()
-        .unwrap_or(locator);
+    let version = if locator.starts_with("file:") {
+        donor["packages"][release]["version"]
+            .as_str()
+            .unwrap_or(locator)
+    } else {
+        locator
+    };
     let previous = before.relevant(name, parent, version);
     let current = after.relevant(name, parent, version);
-    (!previous.is_empty() || !current.is_empty())
-        && previous.iter().chain(&current).all(|rule| {
-            rule.requires_authored_group() && !rule.excludes_group("optionalDependencies")
-        })
+    if locator.starts_with("file:") {
+        return (!previous.is_empty() || !current.is_empty())
+            && previous.iter().chain(&current).all(|rule| {
+                rule.requires_authored_group() && !rule.excludes_group("optionalDependencies")
+            });
+    }
+    // A new production-only override cannot introduce an undeclared
+    // dependency. An earlier rule could have suppressed a required edge.
+    after.configuration().valid_version(locator)
+        && previous.is_empty()
+        && !current.is_empty()
+        && current
+            .iter()
+            .all(|rule| rule.requires_authored_group() && !rule.excludes_group("dependencies"))
 }
 
 /// Effective role of a declaration, as computed by the same publication
@@ -2185,7 +2196,7 @@ mod declaration_contracts {
         let before_cfg = WorkspaceConfig::from_pnpm_version(&before, &runner).unwrap();
         let check = |donor: &Value, after: &Value, instance: &str| {
             let cfg = WorkspaceConfig::from_pnpm_version(after, &runner).unwrap();
-            retains_local_optional_omission(
+            retains_omission(
                 [&base, donor],
                 [
                     &manifest::Overrides::new(&before, &before_cfg),
@@ -2197,7 +2208,7 @@ mod declaration_contracts {
         };
         assert!(check(&base, &after, key));
         let after_cfg = WorkspaceConfig::from_pnpm_version(&after, &runner).unwrap();
-        assert!(!retains_local_optional_omission(
+        assert!(!retains_omission(
             [&base, &base],
             [
                 &manifest::Overrides::new(&before, &before_cfg),

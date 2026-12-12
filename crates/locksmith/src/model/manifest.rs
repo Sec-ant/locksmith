@@ -765,20 +765,6 @@ impl<'a> Overrides<'a> {
             && !self.same_applicable_rules(previous, name, parent, version)
     }
 
-    fn group_rule_names(&self, previous: &Self, parent: &str) -> BTreeSet<&'a str> {
-        // Parent-qualified exact names (including range-qualified parents)
-        // are indexed separately from generic rules. Apply parent ranges and
-        // full rule ranking only to the matching bucket.
-        [self, previous]
-            .into_iter()
-            .flat_map(|rules| {
-                [None, Some(parent)]
-                    .into_iter()
-                    .flat_map(|key| rules.group_names.get(&key).into_iter().flatten().copied())
-            })
-            .collect()
-    }
-
     /// Group-qualified changes can alter a recorded peer's role even when
     /// the package manager version did not change.
     pub(crate) fn changed_group_overrides(
@@ -786,8 +772,23 @@ impl<'a> Overrides<'a> {
         previous: &Self,
         parent: &str,
         version: &str,
+        changed: Option<&BTreeSet<&'a str>>,
     ) -> Vec<&'a str> {
-        self.group_rule_names(previous, parent)
+        // Convergence knows which names changed. Intersect before evaluating
+        // parent ranges, including rules that left no edge in either graph.
+        // Merge also accounts for changes in the runner's rule semantics.
+        let mut names = BTreeSet::new();
+        for rules in [self, previous] {
+            for key in [None, Some(parent)] {
+                if let Some(bucket) = rules.group_names.get(&key) {
+                    match changed {
+                        Some(changed) => names.extend(bucket.intersection(changed).copied()),
+                        None => names.extend(bucket.iter().copied()),
+                    }
+                }
+            }
+        }
+        names
             .into_iter()
             .filter(|name| self.changed_group_rule(previous, name, parent, version))
             .collect()
@@ -1474,21 +1475,21 @@ mod override_contracts {
         let before = Overrides::new(&old, &config);
         let after = Overrides::new(&new, &config);
         assert_eq!(
-            after.changed_group_overrides(&before, "consumer", "1.0.0"),
+            after.changed_group_overrides(&before, "consumer", "1.0.0", None),
             ["added", "removed"]
         );
         assert_eq!(
-            after.changed_group_overrides(&before, "other", "1.0.0"),
+            after.changed_group_overrides(&before, "other", "1.0.0", None),
             ["unrelated"]
         );
         assert!(
             after
-                .changed_group_overrides(&before, "unrelated", "1.0.0")
+                .changed_group_overrides(&before, "unrelated", "1.0.0", None)
                 .is_empty()
         );
         assert!(
             after
-                .changed_group_overrides(&after, "consumer", "1.0.0")
+                .changed_group_overrides(&after, "consumer", "1.0.0", None)
                 .is_empty()
         );
     }

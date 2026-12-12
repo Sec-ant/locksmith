@@ -679,9 +679,8 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
         }
         let changed_groups = group_edits.entry(pkg).or_insert_with(|| {
             current
-                .changed_group_overrides(&previous, parent, version)
+                .changed_group_overrides(&previous, parent, version, Some(changed))
                 .into_iter()
-                .filter(|name| changed.contains(name))
                 .collect()
         });
         let changed_edges = super::edges(body)
@@ -749,7 +748,8 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
             }
             if group_changed
                 && ext.is_none()
-                && resolve::published::retains_local_optional_omission(
+                && registry.is_none_or(|data| !data.releases.contains_key(pkg))
+                && resolve::published::retains_omission(
                     [base, donor],
                     [&previous, &current],
                     [key, key],

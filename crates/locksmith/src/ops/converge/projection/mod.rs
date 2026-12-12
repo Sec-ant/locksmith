@@ -331,7 +331,7 @@ fn parent_identities<'a>(docs: [&'a Value; 2], pkg: &'a str) -> [Option<(&'a str
 fn changed_override_edges<'a>(
     docs: [&'a Value; 2],
     previous: &manifest::Overrides<'a>,
-    names: &BTreeSet<&str>,
+    names: &BTreeSet<&'a str>,
     overrides: &manifest::Overrides<'a>,
 ) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     let mut override_edits = BTreeMap::<&str, BTreeSet<&str>>::new();
@@ -347,10 +347,7 @@ fn changed_override_edges<'a>(
                 let group_names = group_releases
                     .insert((pkg, version))
                     .then(|| {
-                        overrides
-                            .changed_group_overrides(previous, parent, version)
-                            .into_iter()
-                            .filter(|name| names.contains(name))
+                        overrides.changed_group_overrides(previous, parent, version, Some(names))
                     })
                     .into_iter()
                     .flatten();
