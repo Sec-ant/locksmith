@@ -271,6 +271,47 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
 }
 
 #[test]
+fn an_optional_override_cannot_authorize_a_production_extension_pin() {
+    let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
+    for rule in ["host>leaf:optional", "host>leaf@^1:optional"] {
+        let overrides = json!({rule:"2.0.0"});
+        let cfg = WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":overrides,"packageExtensions":extensions}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let context = RepairContext {
+            manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        // pnpm 12's checksum for the production extension above.
+        let mut doc = json!({
+            "lockfileVersion":"9.0","overrides":overrides,
+            "packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}
+        });
+        assert_eq!(
+            repair(&doc.to_string(), &context).unwrap().project(),
+            Some(&doc)
+        );
+        doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
+        assert!(matches!(
+            repair(&doc.to_string(), &context),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn repair_checks_snapshot_groups_and_peer_evidence_before_rewriting_extensions() {
     use locksmith::{RegistryMetadata, RegistryRequest};
     use sha2::{Digest, Sha256};

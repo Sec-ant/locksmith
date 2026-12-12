@@ -368,10 +368,10 @@ fn plan_inner(
                 // peer. A snapshot group cannot establish the authored role.
                 // Convergence alone may retain a checked installed witness
                 // after the registry has marked this publication unavailable.
-                // Native optional removal clears a duplicate production entry too.
-                // Without a target range the original selector cannot change the
-                // removal. Only a checked omission may be retained under this role.
-                let duplicate_keeps_production_selector = extension_group == "dependencies"
+                // An optional replacement leaves the production selector intact,
+                // even when a duplicate stores that pin in optionalDependencies.
+                // An optional removal can clear both declarations.
+                let optional_keeps_production = extension_group == "dependencies"
                     && relevant.iter().all(|rule| {
                         rule.excludes_group("dependencies")
                             && !rule.excludes_group("optionalDependencies")
@@ -380,14 +380,14 @@ fn plan_inner(
                 let retention_group = if cfg.runner_semantics().native_resolver()
                     && fields[1].get(name).is_some_and(|value| value.is_string())
                     && !fields[3].contains_key(name)
-                    && (duplicate_keeps_production_selector
+                    && (optional_keeps_production
                         || relevant.iter().all(|rule| rule.removes_any_optional()))
                 {
                     "optionalDependencies"
                 } else {
                     extension_group
                 };
-                let selector_group = if duplicate_keeps_production_selector {
+                let selector_group = if optional_keeps_production {
                     extension_group
                 } else {
                     retention_group
@@ -417,11 +417,12 @@ fn plan_inner(
                 } else if (preserve_recorded_tags || (baseline.is_some() && installed.is_some()))
                     && (!has_peer_role || fixed_peer_tag)
                     && registry.is_none_or(|r| !r.releases.contains_key(release))
-                    && manifest::OverrideTarget::compatible_recorded_group(
-                        &relevant,
-                        retention_group,
-                        cfg,
-                    )
+                    && (optional_keeps_production
+                        || manifest::OverrideTarget::compatible_recorded_group(
+                            &relevant,
+                            retention_group,
+                            cfg,
+                        ))
                     && let Some(declaration) = extension.value.as_str()
                 {
                     // Repair has checked the existing configuration and reachable
@@ -449,7 +450,7 @@ fn plan_inner(
                             declaration,
                             Some(selector_group),
                         )?,
-                        shadowed_range: !duplicate_keeps_production_selector
+                        shadowed_range: !optional_keeps_production
                             && relevant.iter().all(|rule| rule.depends_on_authored_range()),
                         shadowed_optional: retention_group == "dependencies"
                             && relevant

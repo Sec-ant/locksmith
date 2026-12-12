@@ -2528,6 +2528,7 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
         |registry| {
             for (case, field, suffix, selector) in [
                 ("prod", "dependencies", "prod", "2.0.0"),
+                ("optional-only-rule", "dependencies", "optional", "2.0.0"),
                 ("peer-range", "dependencies", "prod", "2.0.0"),
                 ("peer-promotion", "dependencies", "prod", "2.0.0"),
                 ("prod-remove", "dependencies", "prod", "-"),
@@ -2604,6 +2605,8 @@ fn healthy_native_group_extensions_repair_offline_without_publication() {
                     assert!(snapshot["optionalDependencies"].get("leaf").is_none());
                 } else if case == "shadow" {
                     assert_eq!(snapshot["optionalDependencies"]["leaf"], "2.0.0");
+                } else if case == "optional-only-rule" {
+                    assert_eq!(snapshot["dependencies"]["leaf"], "1.0.0");
                 } else {
                     let pin = snapshot[field]["leaf"].as_str().unwrap();
                     if matches!(case, "file" | "archive") {
