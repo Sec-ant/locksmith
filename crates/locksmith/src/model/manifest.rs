@@ -745,6 +745,45 @@ impl<'a> Overrides<'a> {
             })
     }
 
+    /// Compare inherited records from the same runner. Only rules for their
+    /// dependencies matter, including those that could have hidden an edge.
+    pub(crate) fn record_compatibility(self, target: &Self) -> impl Fn(&str, &Value) -> bool {
+        let same = self.same_rules(target);
+        let mut omitted = Vec::new();
+        if !same {
+            for (&name, rules) in &self.by_name {
+                if rules.iter().any(|rule| {
+                    rule.target.value.as_str().is_some_and(|value| {
+                        value == "-" || unresolvable_optional_specifier(value, self.config)
+                    })
+                }) {
+                    omitted.push(name);
+                }
+            }
+        }
+        move |key, record| {
+            if same {
+                return true;
+            }
+            let pkg = pin::package_key(key);
+            pin::manifest_identity(pkg, &self.document["packages"][pkg]).is_some_and(
+                |(parent, version)| {
+                    [
+                        "dependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                        "peerDependenciesMeta",
+                    ]
+                    .into_iter()
+                    .flat_map(|group| schema::section(record, group).into_iter().flatten())
+                    .map(|(name, _)| name.as_str())
+                    .chain(omitted.iter().copied())
+                    .all(|name| self.same_applicable_rules(target, name, parent, version))
+                },
+            )
+        }
+    }
+
     /// Test whether an entire parent snapshot has the same rule context.
     /// Inspect names in both configurations, including absent edges: a rule
     /// change may restore a dependency omitted by the source installation.

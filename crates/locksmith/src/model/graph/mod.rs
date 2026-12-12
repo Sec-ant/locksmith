@@ -7,8 +7,8 @@ pub(crate) use ownership::{SourceOwnership, for_each_snapshot_owner};
 mod pruning;
 pub(crate) use phases::{CheckedGraph, RawGraph, RepairableGraph, ScopedGraph};
 pub(crate) use pruning::{
-    complete, prune, prune_orphans, prune_scoped, refresh_merged_optional, refresh_optional,
-    restore_baseline_orphans,
+    complete, optional_flags_match, prune, prune_orphans, prune_scoped, refresh_merged_optional,
+    refresh_optional, restore_baseline_orphans,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

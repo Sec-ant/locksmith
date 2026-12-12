@@ -4,6 +4,47 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn empty_snapshots_account_for_matching_removal_rules() {
+    let mut doc = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "importers":{".":{"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"consumer@1.0.0":{"resolution":{}}},
+        "snapshots":{"consumer@1.0.0":{}}
+    });
+    let candidate = Lockfile::parse(&doc.to_string()).unwrap();
+    let empty = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n").unwrap();
+    let config = cfg(&json!({}));
+    for (selector, value, accepted) in [
+        ("consumer>leaf", "-", false),
+        ("other>leaf", "-", true),
+        ("consumer>leaf", "1.0.0", true),
+    ] {
+        doc["overrides"] = json!({selector:value});
+        let source = Lockfile::parse(&doc.to_string()).unwrap();
+        let before = cfg(&json!({"overrides":doc["overrides"]}));
+        let context = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies":{"consumer":"1.0.0"}}),
+            )]),
+            configurations: [&before, &before, &config],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        assert_eq!(
+            context
+                .accepts_candidate(&candidate, [&source, &empty], |_| Ok(None))
+                .unwrap(),
+            accepted,
+            "{selector}: {value}"
+        );
+    }
+}
+
+#[test]
 fn catalog_overrides_are_written_as_effective_specifiers() {
     let base = lock(1, 1, false);
     let new = lock(2, 1, false);

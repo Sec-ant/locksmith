@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{git::Blobs, status::Result};
 
-pub(crate) use discovery::{Members, manifests, manifests_with_depth};
+pub(crate) use discovery::{Members, manifests_with_depth};
 
 pub const MANIFEST_NAMES: [&str; 3] = ["package.json", "package.json5", "package.yaml"];
 
@@ -141,15 +141,6 @@ impl Project {
         })
     }
 
-    pub fn read(
-        blobs: &mut Blobs,
-        tree: &str,
-        prefix: &str,
-        recorded_version: Option<node_semver::Version>,
-    ) -> Result<Self> {
-        Self::read_with_depth(blobs, tree, prefix, recorded_version, 0)
-    }
-
     pub fn read_with_depth(
         blobs: &mut Blobs,
         tree: &str,
@@ -208,14 +199,6 @@ impl Project {
             return Err("missing root package manifest".into());
         }
         Ok(self)
-    }
-
-    pub fn from_manifest(
-        root: Value,
-        recorded_version: Option<node_semver::Version>,
-        read: impl FnMut(&str, bool) -> Result<Option<String>>,
-    ) -> Result<Self> {
-        Self::from_manifest_with_depth(root, recorded_version, 0, read)
     }
 
     pub fn from_manifest_with_depth(
@@ -428,14 +411,6 @@ pub fn parent_depth(lock_dir: &Path, workspace_root: Option<&Path>) -> Result<us
     Ok(rel.components().count())
 }
 
-pub fn patches(
-    config: &locksmith::WorkspaceConfig,
-    prefix: &str,
-    read: impl FnMut(&str) -> Result<Option<String>>,
-) -> Result<BTreeMap<String, String>> {
-    repo_patches_with_depth(config, prefix, 0, read)
-}
-
 pub fn patches_with_depth(
     config: &locksmith::WorkspaceConfig,
     max_parent_depth: usize,
@@ -501,10 +476,6 @@ fn hook_candidates_with_depth(
 }
 
 pub use locksmith::pnpmfile_paths as hook_paths_with_depth;
-
-pub fn file_inputs(config: &Value) -> Result<Vec<String>> {
-    file_inputs_with_depth(config, 0)
-}
 
 pub fn file_inputs_with_depth(config: &Value, max_parent_depth: usize) -> Result<Vec<String>> {
     let mut paths = hook_paths_with_depth(config, max_parent_depth)?;
