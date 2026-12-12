@@ -76,14 +76,182 @@ snapshots:
 
 fn merge_lockfile_edits(repo: &Repo, base: &str, main: &str, topic: &str) -> Output {
     repo.write("pnpm-lock.yaml", base);
+    merge_workspace_edits(
+        repo,
+        || repo.write("pnpm-lock.yaml", main),
+        || repo.write("pnpm-lock.yaml", topic),
+    )
+}
+
+fn merge_workspace_edits(repo: &Repo, main: impl FnOnce(), topic: impl FnOnce()) -> Output {
     repo.commit("record the shared lockfile");
     repo.git(&["branch", "-f", "topic", "HEAD"]);
-    repo.write("pnpm-lock.yaml", main);
+    main();
     repo.commit("edit the lockfile on main");
     repo.git(&["switch", "topic"]);
-    repo.write("pnpm-lock.yaml", topic);
+    topic();
     repo.commit("edit the lockfile on topic");
     repo.cmd("git", &["merge", "--no-commit", "main"])
+}
+
+#[test]
+fn a_new_override_rebinds_a_consumer_added_on_the_other_branch() {
+    let text = merge_new_consumer(json!({"leaf":"2.0.0"}));
+    let merged = graph(text.as_bytes());
+    assert_eq!(merged["overrides"]["leaf"], "2.0.0");
+    assert_eq!(
+        merged["snapshots"]["consumer@1.0.0"]["dependencies"]["leaf"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn unrelated_overrides_keep_the_other_branch_pin_and_comment() {
+    let text = merge_new_consumer(json!({"unrelated":"2.0.0","other>leaf":"2.0.0"}));
+    assert!(text.contains("# managed dependencies"));
+    let merged = graph(text.as_bytes());
+    assert_eq!(
+        merged["snapshots"]["consumer@1.0.0"]["dependencies"]["leaf"],
+        "1.0.0"
+    );
+}
+
+fn merge_new_consumer(overrides: Value) -> String {
+    let repo = Repo::new();
+    repo.write(
+        "apps/web/package.json",
+        r#"{"dependencies":{"leaf":"2.0.0"}}"#,
+    );
+    let base = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "overrides":{},
+        "importers":{".":{},"apps/web":{"dependencies":{"leaf":{"specifier":"2.0.0","version":"2.0.0"}}}},
+        "packages":{"leaf@2.0.0":{"resolution":{"integrity":"sha512-new"}}},
+        "snapshots":{"leaf@2.0.0":{}}
+    });
+    let write = |lock: &Value| {
+        repo.write(
+            "pnpm-lock.yaml",
+            &format!(
+                "# managed dependencies\n{}",
+                serde_json::to_string_pretty(lock).unwrap()
+            ),
+        )
+    };
+    write(&base);
+    let merge = merge_workspace_edits(
+        &repo,
+        || {
+            repo.write(
+                "pnpm-workspace.yaml",
+                &json!({"packages":["apps/*"], "pmOnFail":"ignore", "overrides":overrides})
+                    .to_string(),
+            );
+            let mut main = base.clone();
+            main["overrides"] = overrides;
+            write(&main);
+        },
+        || {
+            repo.write(
+                "apps/new/package.json",
+                r#"{"dependencies":{"consumer":"1.0.0"}}"#,
+            );
+            let mut topic = base.clone();
+            topic["importers"]["apps/new"] =
+                json!({"dependencies":{"consumer":{"specifier":"1.0.0","version":"1.0.0"}}});
+            topic["packages"]["consumer@1.0.0"] =
+                json!({"resolution":{"integrity":"sha512-consumer"}});
+            topic["packages"]["leaf@1.0.0"] = json!({"resolution":{"integrity":"sha512-old"}});
+            topic["snapshots"]["consumer@1.0.0"] = json!({"dependencies":{"leaf":"1.0.0"}});
+            topic["snapshots"]["leaf@1.0.0"] = json!({});
+            write(&topic);
+        },
+    );
+    assert!(merge.status.success(), "{}", report(&merge));
+    repo.git(&["show", ":pnpm-lock.yaml"])
+}
+
+#[test]
+fn unreachable_snapshots_do_not_force_a_rewrite_of_clean_text() {
+    let repo = Repo::new();
+    let mut lock = graph(repo.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes());
+    lock["packages"]["unused@1.0.0"] = json!({"resolution":{}});
+    lock["snapshots"]["unused@1.0.0"] = json!({});
+    let base = format!("# header\n\n{lock}\n\n# footer\n");
+    let merge = merge_lockfile_edits(
+        &repo,
+        &base,
+        &base.replace("header", "local"),
+        &base.replace("footer", "incoming"),
+    );
+    assert!(merge.status.success(), "{}", report(&merge));
+    assert_eq!(
+        repo.git(&["show", ":pnpm-lock.yaml"]),
+        format!("# local\n\n{lock}\n\n# incoming\n")
+    );
+}
+
+#[test]
+fn a_new_required_path_makes_the_shared_subtree_required() {
+    check_shared_subtree(true);
+}
+
+#[test]
+fn removing_the_last_two_required_paths_makes_the_shared_subtree_optional() {
+    check_shared_subtree(false);
+}
+
+fn check_shared_subtree(add_required: bool) {
+    let repo = Repo::new();
+    repo.write(
+        "apps/web/package.json",
+        r#"{"optionalDependencies":{"shared":"1.0.0"}}"#,
+    );
+    let write = |first: bool, last: bool| {
+        let mut lock = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{},"apps/a":{},"apps/web":{"optionalDependencies":{"shared":{"specifier":"1.0.0","version":"1.0.0"}}},"apps/z":{}},
+            "packages":{"shared@1.0.0":{"resolution":{}},"child@1.0.0":{"resolution":{}}},
+            "snapshots":{"shared@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}}
+        });
+        for (app, required) in [("apps/a", first), ("apps/z", last)] {
+            let manifest = if required {
+                lock["importers"][app] =
+                    json!({"dependencies":{"shared":{"specifier":"1.0.0","version":"1.0.0"}}});
+                r#"{"dependencies":{"shared":"1.0.0"}}"#
+            } else {
+                "{}"
+            };
+            repo.write(&format!("{app}/package.json"), manifest);
+        }
+        if !first && !last {
+            for id in ["shared@1.0.0", "child@1.0.0"] {
+                lock["snapshots"][id]["optional"] = json!(true);
+            }
+        }
+        repo.write(
+            "pnpm-lock.yaml",
+            &serde_json::to_string_pretty(&lock).unwrap(),
+        );
+    };
+    // Main drops its required path. Topic either adds one or drops the other one.
+    write(true, !add_required);
+    let merge = merge_workspace_edits(
+        &repo,
+        || write(false, !add_required),
+        || write(true, add_required),
+    );
+    assert!(merge.status.success(), "{}", report(&merge));
+    let merged = graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes());
+    for id in ["shared@1.0.0", "child@1.0.0"] {
+        assert_eq!(
+            merged["snapshots"][id].get("optional"),
+            (!add_required).then_some(&Value::Bool(true)),
+            "{id}, add_required={add_required}"
+        );
+    }
 }
 
 #[test]

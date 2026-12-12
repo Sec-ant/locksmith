@@ -104,6 +104,55 @@ fn refresh_optional_in(
     let Some(snapshots) = section(document, "snapshots") else {
         return Ok(());
     };
+    let updates: Vec<_> = optional_updates(document, snapshots)?
+        .filter(|(key, _)| live.is_none_or(|keys| keys.contains(*key)))
+        .map(|(key, required)| (key.to_owned(), required))
+        .collect();
+    if !updates.is_empty() {
+        let map = document["snapshots"].as_object_mut().expect("snapshots");
+        for (key, required) in updates {
+            let record = map
+                .get_mut(&key)
+                .expect("snapshot")
+                .as_object_mut()
+                .expect("snapshot");
+            if required {
+                record.remove("optional");
+            } else {
+                record.insert("optional".into(), Value::Bool(true));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check a validated project without rewriting it. A missing flag on an
+/// unreachable snapshot has no effect on installation. Only walk optional
+/// paths if we need to distinguish such an orphan from an optional package.
+pub(crate) fn optional_flags_match(document: &Value) -> Result<bool, LockfileError> {
+    let Some(snapshots) = section(document, "snapshots") else {
+        return Ok(true);
+    };
+    let mut live = None;
+    for (key, required) in optional_updates(document, snapshots)? {
+        if required {
+            return Ok(false);
+        }
+        let reachable = live.get_or_insert_with(|| {
+            let importers = section(document, "importers").into_iter().flatten();
+            super::reachable_snapshots_from_impl(document, importers, true)
+        });
+        if reachable.contains(key) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn optional_updates<'a>(
+    document: &Value,
+    snapshots: &'a serde_json::Map<String, Value>,
+) -> Result<impl Iterator<Item = (&'a str, bool)>, LockfileError> {
     let mut traversal = Traversal {
         snapshots: Some(snapshots),
         ..Traversal::default()
@@ -150,36 +199,11 @@ fn refresh_optional_in(
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));
     }
-    // Collect only keys whose `optional` flag actually needs to change.
-    let mut updates: Vec<(String, bool)> = Vec::new();
-    for (key, record) in snapshots {
-        if live.is_some_and(|keys| !keys.contains(key)) {
-            continue;
-        }
+    Ok(snapshots.iter().filter_map(move |(key, record)| {
         let required = traversal.visited.contains(key.as_str());
-        let has_optional = record.get("optional").is_some();
-        if required && has_optional {
-            updates.push((key.clone(), true));
-        } else if !required && record.get("optional") != Some(&Value::Bool(true)) {
-            updates.push((key.clone(), false));
-        }
-    }
-    if !updates.is_empty() {
-        let map = document["snapshots"].as_object_mut().expect("snapshots");
-        for (key, required) in updates {
-            let record = map
-                .get_mut(&key)
-                .expect("snapshot")
-                .as_object_mut()
-                .expect("snapshot");
-            if required {
-                record.remove("optional");
-            } else {
-                record.insert("optional".into(), Value::Bool(true));
-            }
-        }
-    }
-    Ok(())
+        let expected = (!required).then_some(&Value::Bool(true));
+        (record.get("optional") != expected).then_some((key.as_str(), required))
+    }))
 }
 
 /// When no optional dependency edge exists in the reachable graph, every live

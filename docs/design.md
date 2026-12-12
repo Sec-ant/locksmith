@@ -206,7 +206,9 @@ Without final declarations, `merge` performs a path-wise three-way comparison. E
 
 Git calls the driver with `%O %A %B %P`: the base lock, ours, theirs, and the lockfile path. The driver collects manifests, configuration and patches from Git's preview of the merged tree. It runs `git merge-file -p` without modifying the three inputs.
 
-A clean text merge can keep a one-sided pin even if the mainline lockfile still has the old version. To accept it, the driver checks the merged lockfile against the workspace and peer policy. It also requires an unchanged package-manager bootstrap graph and a complete record from either branch for each package and snapshot. This prevents two independent line edits from inventing a new record.
+A clean text merge can keep a one-sided pin even if the mainline lockfile still has the old version. To accept it, the driver checks the merged lockfile against the workspace and peer policy and requires an unchanged package-manager bootstrap graph. Each package and snapshot must come intact from a branch whose resolution settings and applicable overrides agree with the merged workspace. For example, a new override on one branch can invalidate a transitive pin added on the other.
+
+The driver also checks the `optional` flag on each reachable snapshot. A package is optional only if every path from the workspace to it crosses an optional dependency. A new required path on either branch can therefore change how pnpm installs an entire subtree.
 
 When Git reports a conflict, the driver cannot verify the text result, or the workspace uses a `pnpmfile`, the driver runs the contextual merge on the original inputs. On success it atomically replaces `OURS` with the chosen YAML.
 

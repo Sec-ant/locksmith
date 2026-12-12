@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 
-use locksmith::{Lockfile, LockfileError, MergeContext, ValidateOptions};
+use locksmith::{Lockfile, LockfileError, MergeContext};
 
 use crate::{
     args::{DriverRunArgs, DriverSetupArgs},
@@ -371,8 +371,6 @@ fn check_hook_declarations(
     Ok(())
 }
 
-/// A clean text merge can still combine parts of two different package
-/// records. Only reuse complete records and pins valid in the merged tree.
 fn verified_text<'a>(
     (yaml, lock): (&'a str, Lockfile),
     [_, ours, theirs]: &[Lockfile; 3],
@@ -381,37 +379,18 @@ fn verified_text<'a>(
     read_linked: impl FnMut(&str) -> Result<serde_json::Value>,
     ui: &Ui,
 ) -> Option<&'a str> {
-    // Changing the bootstrap graph or executing a hook requires the resolver's
-    // version selection and publication evidence.
-    if context.configuration.resolution.has_pnpmfile()
-        || ours.environment() != theirs.environment()
-        || lock.environment() != ours.environment()
-    {
-        return None;
-    }
-    let (doc, left, right) = (lock.project()?, ours.project()?, theirs.project()?);
-    for section in ["packages", "snapshots"] {
-        for (id, record) in doc[section].as_object().into_iter().flatten() {
-            if left[section].get(id) != Some(record) && right[section].get(id) != Some(record) {
-                return None;
-            }
-        }
-    }
     let read_linked = RefCell::new(read_linked);
-    if let Err(reason) = lock.validate_workspace(
-        context.manifests,
-        &BTreeSet::new(),
-        context.configuration,
-        context.patches,
-        ValidateOptions::default(),
-        |id| {
-            read_linked.borrow_mut()(id)
-                .map(Some)
-                .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
-        },
-    ) {
-        ui.verbose(format!("Git's text merge needs resolution: {reason}"));
-        return None;
+    match context.accepts_candidate(&lock, [ours, theirs], |id| {
+        read_linked.borrow_mut()(id)
+            .map(Some)
+            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
+    }) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(reason) => {
+            ui.verbose(format!("Git's text merge needs resolution: {reason}"));
+            return None;
+        }
     }
     Policy::from_configuration(context.configuration)
         .check_peers(&project.config, &lock, context.manifests, ui)
