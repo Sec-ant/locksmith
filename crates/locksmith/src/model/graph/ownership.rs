@@ -177,13 +177,14 @@ impl<'doc> ReverseOwners<'doc> {
             return false;
         }
         let stride = targets.len().div_ceil(4);
-        let samples = targets.len().div_ceil(stride);
-        let budget = self.budget.saturating_mul(samples) / targets.len();
-        let mut work = 0usize;
+        let budget = self.budget / targets.len();
+        let mut sampled_dense = false;
         let mut visited = HashSet::new();
         let mut pending = Vec::new();
         for &target in targets.iter().step_by(stride) {
+            let mut work = 0usize;
             visited.clear();
+            pending.clear();
             pending.push(target);
             while let Some(key) = pending.pop() {
                 if !visited.insert(key) {
@@ -196,7 +197,13 @@ impl<'doc> ReverseOwners<'doc> {
                     .saturating_add(parents.len())
                     .saturating_add(owners.len());
                 if work > budget {
-                    return true;
+                    // One deep target can coexist with many independent leaves.
+                    // The actual reverse walk still switches at its total budget.
+                    if sampled_dense {
+                        return true;
+                    }
+                    sampled_dense = true;
+                    break;
                 }
                 pending.extend(parents.iter().copied());
             }
@@ -747,10 +754,11 @@ mod generated {
                 json!({})
             };
         }
-        let sparse: Vec<_> = (0..20).map(|i| format!("leaf{i}@1.0.0")).collect();
+        let sparse: Vec<_> = (0..20).map(|i| format!("zleaf{i}@1.0.0")).collect();
         for (i, key) in sparse.iter().enumerate() {
             doc["snapshots"][key] = json!({});
-            doc["importers"]["w0"]["dependencies"][format!("leaf{i}")] = json!({"version":"1.0.0"});
+            doc["importers"]["w0"]["dependencies"][format!("zleaf{i}")] =
+                json!({"version":"1.0.0"});
         }
         assert!(prefer_index(&doc, section(&doc, "importers").unwrap()));
         let sparse: BTreeSet<_> = sparse.iter().map(String::as_str).collect();
@@ -761,6 +769,15 @@ mod generated {
         assert!(!reverse.prefers_batch(&doc, &sparse));
         assert!(reverse.prefers_batch(&doc, &dense));
         assert!(matches!(&index, SourceIndex::Indexed { batched, .. } if batched.get().is_none()));
+        let mut mixed = sparse.clone();
+        mixed.insert("p499@1.0.0");
+        let mut owners = BTreeSet::new();
+        index.visit(&mixed, |target, owner| {
+            assert!(target == "p499@1.0.0" || owner == "w0");
+            assert!(owners.insert((target, owner)));
+        });
+        assert_eq!(owners.len(), 640 + sparse.len());
+
         for (targets, expected_count) in [(&dense, 50 * 640), (&sparse, 20)] {
             let mut count = 0;
             index.visit(targets, |_, _| count += 1);
