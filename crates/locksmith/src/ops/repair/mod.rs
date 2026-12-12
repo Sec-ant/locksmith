@@ -354,6 +354,10 @@ impl RepairInput {
                     && !changed_links.is_empty()
                 {
                     links.check_final_links(&scope, &changed_links, &roots)?;
+                    if !context.no_orphans {
+                        let reachable = scope.into_closure().snapshots;
+                        links.restore_retired_links(result.to_mut(), &reachable, &changed_links);
+                    }
                 }
                 break;
             }

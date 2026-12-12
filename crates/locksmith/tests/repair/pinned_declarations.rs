@@ -1506,6 +1506,56 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
             json!({"container@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}}})
         );
 
+        let keep = RepairContext {
+            no_orphans: false,
+            ..context
+        };
+        for (previous, retained) in [
+            ("3.0.0", "3.0.0"),
+            ("link:vendor/original", "link:vendor/original"),
+            ("9.0.0", link),
+        ] {
+            let mut input = doc.clone();
+            input["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(previous);
+            let mut expected = input.clone();
+            expected["snapshots"]["container@1.0.0"]["dependencies"]["host"] = json!("2.0.0");
+            expected["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(retained);
+            assert_eq!(
+                repair(&input.to_string(), &keep).unwrap().project(),
+                Some(&expected)
+            );
+        }
+
+        for only_record in ["snapshots", "packages"] {
+            let mut incomplete = doc.clone();
+            incomplete["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!("9.0.0");
+            incomplete[only_record]["leaf@9.0.0"] = json!({});
+            let output = repair(&incomplete.to_string(), &keep).unwrap();
+            assert_eq!(
+                output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+                link
+            );
+        }
+
+        // An owner recovered from a parent did not appear in the original
+        // workspace lock, so it has no recorded edge to restore.
+        let donor = Lockfile::try_from(doc.to_string()).unwrap();
+        let mut missing = doc.clone();
+        missing["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove("host@1.0.0");
+        let parents = [(&donor, &config)];
+        let from_parent = RepairContext {
+            parents: &parents,
+            ..keep
+        };
+        let recovered = repair(&missing.to_string(), &from_parent).unwrap();
+        assert_eq!(
+            recovered.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+            link
+        );
+
         // The same stale host now has an independent importer. Its sibling still
         // consumes the earlier registry peer and cannot vouch for the fixed link.
         let mut input = doc.clone();

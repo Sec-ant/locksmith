@@ -17,7 +17,7 @@ pub(super) struct FixedLinks<'a> {
     names: BTreeSet<&'a str>,
     overrides: manifest::Overrides<'a>,
     alias_by_real_name: Option<bool>,
-    recorded_importers: &'a Value,
+    original: &'a Value,
     extensions: Option<&'a Value>,
 }
 
@@ -35,7 +35,7 @@ impl<'a> FixedLinks<'a> {
             names,
             overrides: manifest::Overrides::new(document, config),
             alias_by_real_name: config.runner_semantics().peer_alias_by_real_name(),
-            recorded_importers: &document["importers"],
+            original: document,
             extensions: config.resolution.package_extensions.as_ref(),
         })
     }
@@ -108,8 +108,7 @@ impl<'a> FixedLinks<'a> {
                             }
                         }
                     }
-                    let all_projects = self
-                        .recorded_importers
+                    let all_projects = self.original["importers"]
                         .as_object()
                         .is_some_and(|map| map.keys().all(|id| roots.contains(id)));
                     Some((names, possible, all_projects))
@@ -128,14 +127,41 @@ impl<'a> FixedLinks<'a> {
         };
         let mut verified = HashSet::new();
         for link in changed {
-            if scope.closure().snapshots.contains(&link.parent)
-                && doc["snapshots"][&link.parent][link.group][&link.name].as_str()
-                    == Some(&link.target)
-            {
+            if scope.closure().snapshots.contains(&link.parent) && link.is_selected(doc) {
                 link.check_peer_bindings(doc, &mut verified, &admits_alias)?;
             }
         }
         Ok(())
+    }
+
+    pub(super) fn restore_retired_links(
+        &self,
+        doc: &mut Value,
+        reachable: &BTreeSet<String>,
+        changed: &[ReplacedLink],
+    ) {
+        let snapshots = graph::section(self.original, "snapshots");
+        let mut scratch = String::new();
+        for link in changed {
+            if reachable.contains(&link.parent) || !link.is_selected(doc) {
+                continue;
+            }
+            let original = &self.original["snapshots"][&link.parent][link.group][&link.name];
+            let Some(raw) = original.as_str() else {
+                continue;
+            };
+            if let Some(locator) = pin::SnapshotLocator::from_raw(raw)
+                && !schema::resolve_snapshot_record(&link.name, locator, snapshots, &mut scratch)
+                    .is_some_and(|(key, _)| {
+                        self.original["packages"]
+                            .get(pin::package_key(key.as_str()))
+                            .is_some()
+                    })
+            {
+                continue;
+            }
+            doc["snapshots"][&link.parent][link.group][&link.name] = original.clone();
+        }
     }
 
     fn replacements(
@@ -183,6 +209,10 @@ pub(super) struct ReplacedLink {
 }
 
 impl ReplacedLink {
+    fn is_selected(&self, doc: &Value) -> bool {
+        doc["snapshots"][&self.parent][self.group][&self.name].as_str() == Some(&self.target)
+    }
+
     // Check only siblings of a fixed link still selected by the final graph.
     // A fixed path on its own cannot manufacture a new peer instance.
     fn check_peer_bindings<'a>(
