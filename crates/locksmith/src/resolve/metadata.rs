@@ -7,6 +7,24 @@ use crate::{
 };
 use serde_json::json;
 
+pub(crate) fn check_transitive_file_overrides(
+    doc: &Value,
+    config: &WorkspaceConfig,
+    registry: Option<&crate::RegistryMetadata>,
+) -> Result<(), LockfileError> {
+    manifest::check_transitive_file_overrides(doc, config, |key, group, name| {
+        super::published::declaration(
+            registry,
+            config,
+            &doc["packages"][pin::package_key(key)],
+            key,
+            group,
+            name,
+            "the original dependency range is needed to check competing local overrides",
+        )
+    })
+}
+
 pub(super) fn check_merge_settings(
     doc: &Value,
     config: &WorkspaceConfig,

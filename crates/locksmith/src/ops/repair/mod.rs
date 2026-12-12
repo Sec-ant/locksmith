@@ -391,6 +391,11 @@ impl RepairInput {
                 }
             }
         }
+        resolve::metadata::check_transitive_file_overrides(
+            &result,
+            context.configuration,
+            context.registry,
+        )?;
         drop(evidence);
         let mut repaired = match result {
             Cow::Borrowed(_) => lock.clone(),

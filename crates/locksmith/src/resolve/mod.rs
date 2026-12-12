@@ -567,6 +567,7 @@ fn finalize_project(
     } else {
         graph::refresh_merged_optional(output, docs)?;
     }
+    metadata::check_transitive_file_overrides(output, context.configuration, context.registry)?;
     let overrides = manifest::Overrides::new(output, context.configuration);
     for (id, value) in context.manifests {
         manifest::check(&overrides, id, Some(value), "merged")?;

@@ -572,7 +572,12 @@ mod tests {
             (
                 "link://server/share/../leaf",
                 "link://server/share/leaf",
-                true,
+                cfg!(windows),
+            ),
+            (
+                "link://server/share/../leaf",
+                "link:/server/leaf",
+                !cfg!(windows),
             ),
             ("link://server/share", "link://server/share/.", true),
             (
@@ -580,7 +585,11 @@ mod tests {
                 "link://server/other/leaf",
                 false,
             ),
-            ("link://server/share/leaf", "link:/server/share/leaf", false),
+            (
+                "link://server/share/leaf",
+                "link:/server/share/leaf",
+                !cfg!(windows),
+            ),
             ("^1", "1.0.0", true),
         ] {
             assert_eq!(

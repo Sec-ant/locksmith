@@ -363,6 +363,13 @@ fn finish_converged_project(
         prune_lockfile_orphans(result, configuration)?;
     }
     let project = result.project().expect("converged project");
+    if let Some(config) = configuration {
+        crate::resolve::metadata::check_transitive_file_overrides(
+            project,
+            config,
+            options.registry,
+        )?;
+    }
     // A reinstall can record timestamps even when every importer stays at its baseline pin.
     let donor =
         if installed.get("time").is_some() && project.get("importers") == base.get("importers") {

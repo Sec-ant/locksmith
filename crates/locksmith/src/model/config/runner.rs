@@ -292,10 +292,13 @@ impl<'a> RunnerSemantics<'a> {
         !self.major(12) || self.at_least((12, 8, 0))
     }
 
-    /// pnpm 11.29 and 12.23 started checking local transitive paths against
-    /// workspace rules. A lockfile-relative path no longer proves a ~/ rule.
+    /// pnpm 11.29 and 12.23 check local transitive paths against workspace rules.
+    pub(crate) fn verifies_transitive_file_paths(self) -> bool {
+        self.backported((11, 29, 0), (12, 23, 0))
+    }
+
     pub(crate) fn supports_transitive_home_files(self) -> bool {
-        self.version.is_some() && !self.backported((11, 29, 0), (12, 23, 0))
+        self.version.is_some() && !self.verifies_transitive_file_paths()
     }
 
     /// Relative catalog workspace links are rooted at the workspace as of 12.18.

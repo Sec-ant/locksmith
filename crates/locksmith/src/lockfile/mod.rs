@@ -399,6 +399,12 @@ impl Lockfile {
                 "overrides differ",
             ));
         }
+        manifest::check_transitive_file_overrides(document, config, |key, _, name| {
+            Err(crate::model::error::missing(
+                &["snapshots", key, name],
+                "the original dependency range is needed to check competing local overrides",
+            ))
+        })?;
         let overrides = crate::model::manifest::Overrides::for_frozen_workspace(document, config);
         for id in graph::section(document, "importers")
             .into_iter()

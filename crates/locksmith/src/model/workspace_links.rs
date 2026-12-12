@@ -35,31 +35,30 @@ pub(crate) enum LocalPathIdentity {
 pub(crate) fn local_path_identity(path: &str) -> LocalPathIdentity {
     let path = path.replace('\\', "/");
     if let Some(below) = path.strip_prefix("~/") {
-        LocalPathIdentity::Home(graph::linked_importer(".", below))
-    } else if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
-        // Keep the POSIX root, drive or UNC share when resolving components.
-        let end = if path.starts_with("//") {
-            path.match_indices('/')
-                .nth(3)
-                .map_or(path.len(), |(i, _)| i)
-        } else if path.starts_with('/') {
-            0
-        } else if path.as_bytes().get(2) == Some(&b'/') {
-            2
-        } else {
-            // A drive-relative path depends on that drive's working directory.
-            return LocalPathIdentity::Absolute(path);
-        };
-        let (root, rest) = path.split_at(end);
-        let normal = graph::linked_importer(".", rest);
-        let below = match normal.trim_start_matches("../") {
-            "." | ".." => "",
-            below => below,
-        };
-        LocalPathIdentity::Absolute(format!("{root}/{below}"))
-    } else {
-        LocalPathIdentity::Workspace(graph::linked_importer(".", &path))
+        return LocalPathIdentity::Home(graph::linked_importer(".", below));
     }
+
+    // Use host path semantics: on POSIX, even "a:" is an ordinary directory.
+    let native = std::path::Path::new(&path);
+    let end = match native.components().next() {
+        Some(std::path::Component::RootDir) => 0,
+        #[cfg(windows)]
+        Some(std::path::Component::Prefix(prefix)) => {
+            if !native.is_absolute() {
+                // Drive-relative paths depend on that drive's working directory.
+                return LocalPathIdentity::Absolute(path);
+            }
+            prefix.as_os_str().len()
+        }
+        _ => return LocalPathIdentity::Workspace(graph::linked_importer(".", &path)),
+    };
+    let (root, rest) = path.split_at(end);
+    let normal = graph::linked_importer(".", rest);
+    let below = match normal.trim_start_matches("../") {
+        "." | ".." => "",
+        below => below,
+    };
+    LocalPathIdentity::Absolute(format!("{root}/{below}"))
 }
 
 pub(crate) fn same_path_target(left: &str, right: &str) -> bool {

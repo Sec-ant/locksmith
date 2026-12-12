@@ -1,6 +1,8 @@
+mod file_overrides;
 mod legacy_order;
 mod override_selector;
 
+pub(crate) use file_overrides::check_transitive_file_overrides;
 use override_selector::{DeclarationRange, OverrideRange};
 pub(crate) use override_selector::{
     NpmRange, OverrideParent, native_strict_range, npm_range_grammar, npm_range_membership,
@@ -465,6 +467,14 @@ struct OverrideRule<'a> {
     target: OverrideTarget<'a>,
 }
 
+impl OverrideRule<'_> {
+    fn applies_to(&self, parent: &str, version: &str) -> bool {
+        self.parent
+            .as_ref()
+            .is_none_or(|p| p.matches(Some(parent), Some(version)))
+    }
+}
+
 // The parent has already matched its actual release in Overrides::relevant.
 // The target still depends on the original child declaration and runner.
 #[derive(PartialEq)]
@@ -669,11 +679,7 @@ impl<'a> Overrides<'a> {
             .get(name)
             .into_iter()
             .flatten()
-            .filter(|rule| {
-                rule.parent
-                    .as_ref()
-                    .is_none_or(|p| p.matches(Some(parent), Some(version)))
-            })
+            .filter(|rule| rule.applies_to(parent, version))
             .collect();
         // An unconditional parent-qualified selector always matches the
         // declaration, so generic selectors can never enter the ranking.
@@ -1087,10 +1093,9 @@ impl<'a> Overrides<'a> {
         }
         for protocol in ["link:", "file:"] {
             if let Some(path) = value.strip_prefix(protocol)
-                && !path.starts_with('/')
-                && path.as_bytes().get(1) != Some(&b':')
+                && let super::workspace_links::LocalPathIdentity::Workspace(path) =
+                    super::workspace_links::local_path_identity(path)
             {
-                let path = schema::linked_importer(".", path);
                 let relative = schema::relative_path(importer, &path).ok_or_else(|| {
                     missing(
                         &["importers", importer, name],

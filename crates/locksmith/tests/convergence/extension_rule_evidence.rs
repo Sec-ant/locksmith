@@ -1407,6 +1407,155 @@ fn file_overrides_match_the_archive_relative_to_the_lockfile_directory() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_drive_like_directory_in_a_file_override_is_relative_on_posix() {
+    use EdgeOutcome::{Installed, Reject};
+    let evidence = host_declaration(json!({"extra":"^1"}));
+    let mut baseline = configured_edge("dependencies", None, "1.0.0", None, false);
+    let path = "file:a:/../x.tgz";
+    for (version, spec, pin, expected) in [
+        ("12.22.0", path, "file:a:/x.tgz", Reject),
+        ("12.22.0", path, "file:x.tgz", Installed),
+        ("11.29.0", path, "file:x.tgz", Reject),
+        ("12.23.0", path, "file:x.tgz", Reject),
+        ("12.23.0", "file:./a:/../x.tgz", "file:x.tgz", Installed),
+        (
+            "12.23.0",
+            "file:a:/sub/../x.tgz",
+            "file:a:/x.tgz",
+            Installed,
+        ),
+    ] {
+        let runner = version.parse().unwrap();
+        baseline.0 = locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        let overrides = json!({"host>extra":spec});
+        let config =
+            locksmith::WorkspaceConfig::from_pnpm_version(&json!({"overrides":overrides}), &runner)
+                .unwrap();
+        let (_, lock) = configured_edge("dependencies", None, pin, Some(overrides), false);
+        let mut doc = lock.project().unwrap().clone();
+        doc["packages"][format!("extra@{pin}")] =
+            json!({"version":"1.0.0","resolution":{"tarball":pin,"integrity":HOST_INTEGRITY}});
+        let installed = (config, parse(doc));
+        expected.check(
+            pin,
+            converge_edge(&baseline, &installed, Some(&evidence)),
+            &installed.1,
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn frozen_file_overrides_accept_independent_evidence_for_the_same_archive() {
+    use locksmith::WorkspaceConfig;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let runner = "12.29.0".parse().unwrap();
+    let path = "file:a:/../x.tgz";
+    let evidence = host_declaration(json!({"leaf":"^1"}));
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]);
+    let snapshot = |pin: &str, version: &str| {
+        json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{
+                "host@1.0.0":{"resolution":{"integrity":HOST_INTEGRITY}},
+                (format!("leaf@{pin}")):{"version":version,"resolution":{"tarball":pin,"integrity":HOST_INTEGRITY}}
+            },
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":pin}},(format!("leaf@{pin}")):{}}
+        })
+    };
+    let mut doc = snapshot("file:x.tgz", "7.0.0");
+    let check = |lock: &Lockfile, cfg: &WorkspaceConfig| {
+        lock.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+    };
+    for (other, target, accepted) in [
+        ("leaf", "file:x.tgz", true),
+        ("leaf", "file:a:/x.tgz", false),
+        ("unrelated>leaf", "file:./x.tgz", false),
+        ("host>leaf@^1", "file:./x.tgz", true),
+        ("host>leaf@^3", "file:./x.tgz", false),
+    ] {
+        let rules = json!({"host>leaf:prod":path,other:target});
+        doc["overrides"] = rules.clone();
+        let cfg = WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner).unwrap();
+        let installed = (cfg, parse(doc.clone()));
+        let result = converge_edge(&installed, &installed, Some(&evidence));
+        if accepted {
+            EdgeOutcome::Installed.check(other, result, &installed.1);
+        } else {
+            EdgeOutcome::Reject.check(other, result, &installed.1);
+        }
+        // The offline workspace check cannot infer the published range from 7.0.0.
+        if other.contains('@') {
+            assert!(matches!(
+                check(&installed.1, &installed.0),
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
+    }
+    // The inactive range must not block the other, explicitly selected archive.
+    let mut nested = snapshot("file:a:/x.tgz", "8.0.0");
+    let rules = json!({"host>leaf@^3":path,"host>leaf":"file:a:/x.tgz"});
+    let cfg = WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &runner).unwrap();
+    nested["overrides"] = rules;
+    check(&parse(nested), &cfg).unwrap();
+
+    // A rule for a different range and a registry sibling provide no file evidence.
+    let rules = json!({"host>leaf":path, "host>leaf@^8":"8.0.0"});
+    let settings = json!({"overrides":rules,"packageExtensions":{"host@*":{"peerDependencies":{"leaf":"file:./x.tgz"}}}});
+    let config = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+    doc["overrides"] = rules;
+    // Recorded by pnpm 12.29.0 for the extension above.
+    doc["packageExtensionsChecksum"] = "sha256-F+NC8vIYytLTPR2+LU4Zo5wRpDL8+LUvRuVAvxzdOeo=".into();
+    doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"leaf":"file:./x.tgz"});
+    doc["packages"]["sibling@1.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY}});
+    doc["snapshots"]["sibling@1.0.0"] = json!({});
+    doc["snapshots"]["host@1.0.0"]["dependencies"]["sibling"] = "1.0.0".into();
+    check(&parse(doc), &config).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_drive_like_file_override_can_be_rebased_for_workspace_members() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let overrides = json!({"leaf":"file:a:/../x.tgz", "unused>leaf":"file:b:/../other.tgz"});
+    let config = locksmith::WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":overrides}),
+        &"11.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let lock = parse(json!({
+        "lockfileVersion":"9.0", "overrides":overrides,
+        "importers":{
+            ".":{"dependencies":{"leaf":{"specifier":"file:x.tgz","version":"file:x.tgz"}}},
+            "sub":{"dependencies":{"leaf":{"specifier":"file:../x.tgz","version":"file:x.tgz"}}}
+        },
+        "packages":{"leaf@file:x.tgz":{"version":"7.0.0","resolution":{"tarball":"file:x.tgz","integrity":HOST_INTEGRITY}}},
+        "snapshots":{"leaf@file:x.tgz":{}}
+    }));
+    let manifests =
+        BTreeMap::from([".", "sub"].map(|id| (id.into(), json!({"dependencies":{"leaf":"^1"}}))));
+    lock.validate_workspace(
+        &manifests,
+        &BTreeSet::new(),
+        &config,
+        &BTreeMap::new(),
+        Default::default(),
+        |_| Ok(None),
+    )
+    .unwrap();
+}
+
 #[test]
 fn ranged_parent_rules_check_the_retained_file_artifact() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};

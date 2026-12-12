@@ -114,6 +114,8 @@ pnpm exec locksmith validate --workspace
 
 The workspace check reads local files, works outside Git, and never installs packages. It exits with `1` on a mismatch and `2` if a hook is unavailable or an input is unsupported. In a merge gate, validate the final candidate lockfile; `pnpm install --frozen-lockfile` still checks package availability and integrity.
 
+On POSIX, write a transitive override such as `file:a:/../x.tgz` as `file:./x.tgz`. Starting with pnpm 11.29 in the 11.x line and 12.23 in the 12.x line, a frozen install can interpret `a:` as a drive and look for a different archive. Locksmith reports the affected dependency when it cannot verify the intended archive.
+
 Workspace validation, revision repair, convergence, and the Git driver share an embedded QuickJS runtime for `pnpmfile` hooks. See [Hooks and compatibility](/docs/hooks-and-compatibility.md) for sandbox boundaries, `workspace:` link rules, and fresh-vs-frozen pnpm version differences.
 
 ## Inspect peer bindings and package instances
