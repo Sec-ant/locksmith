@@ -283,14 +283,22 @@ impl RegistryMetadata {
         if !self.hook_processed || published.manifest["dist"] != original["dist"] {
             return Err(invalid());
         }
-        // Discard unrelated package metadata once identity is established.
+        // Keep the inputs to declaration projection, including the verified
+        // identity used by parent-qualified overrides.
         original
             .as_object_mut()
             .ok_or_else(invalid)?
             .retain(|field, _| {
                 matches!(
                     field.as_str(),
-                    "dependencies" | "optionalDependencies" | "peerDependencies"
+                    "name"
+                        | "version"
+                        | "dependencies"
+                        | "optionalDependencies"
+                        | "peerDependencies"
+                        | "peerDependenciesMeta"
+                        | "bundleDependencies"
+                        | "bundledDependencies"
                 )
             });
         if self

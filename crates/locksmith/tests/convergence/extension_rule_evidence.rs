@@ -1516,40 +1516,102 @@ fn competing_archives_must_match_the_winning_override_for_the_published_group_an
 
 #[cfg(unix)]
 #[test]
-fn frozen_file_overrides_use_the_production_selector_for_a_duplicate_optional_edge() {
-    let rules = json!({"host>leaf:prod":"file:a:/../x.tgz","host>leaf@^1:prod":"file:./a:/x.tgz"});
-    let cfg = locksmith::WorkspaceConfig::from_pnpm_version(
-        &json!({"overrides":rules}),
-        &"12.29.0".parse().unwrap(),
-    )
-    .unwrap();
-    let mut doc = file_snapshot("file:a:/x.tgz", "8.0.0");
-    doc["overrides"] = rules;
-    doc["snapshots"]["host@1.0.0"] = json!({"optionalDependencies":{"leaf":"file:a:/x.tgz"}});
-    doc["snapshots"]["leaf@file:a:/x.tgz"] = json!({"optional":true});
-    let installed = (cfg, parse(doc));
-    for (prod, optional, expected) in [
-        ("^1", "^3", EdgeOutcome::Installed),
-        ("^3", "^1", EdgeOutcome::Reject),
+fn frozen_file_overrides_check_optional_storage_and_the_published_selector() {
+    use EdgeOutcome::{Installed, Reject};
+    let prod = json!({"host>leaf:prod":"file:a:/../x.tgz","host>leaf@^1:prod":"file:./a:/x.tgz"});
+    let optional = json!({"host>leaf:prod":"-","host>leaf:optional":"file:a:/../x.tgz","host>leaf@^1:optional":"file:./a:/x.tgz"});
+    for (rules, required, extra, accepts) in [
+        (&prod, "^1", json!({"leaf":"^3"}), true),
+        (&prod, "^3", json!({"leaf":"^1"}), false),
+        (&prod, "^1", json!({}), false),
+        (&optional, "^3", json!({"leaf":"^1"}), true),
     ] {
-        let mut evidence = RegistryMetadata::default();
-        evidence
-            .insert(
-                &host_manifest(),
-                json!({
-                    "name":"host","version":"1.0.0",
-                    "dependencies":{"leaf":prod},"optionalDependencies":{"leaf":optional},
-                    "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}
-                }),
-                "https://example.org/",
-                false,
-            )
-            .unwrap();
-        expected.check(
-            prod,
-            converge_edge(&installed, &installed, Some(&evidence)),
-            &installed.1,
-        );
+        let cfg = locksmith::WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":rules}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let mut doc = file_snapshot("file:a:/x.tgz", "8.0.0");
+        doc["overrides"] = rules.clone();
+        doc["snapshots"]["host@1.0.0"] = json!({"optionalDependencies":{"leaf":"file:a:/x.tgz"}});
+        doc["snapshots"]["leaf@file:a:/x.tgz"] = json!({"optional":true});
+        let installed = (cfg, parse(doc));
+        let raw = json!({
+            "name":"host","version":"1.0.0",
+            "dependencies":{"leaf":required},"optionalDependencies":extra,
+            "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}
+        });
+        // A no-op readPackage hook must give the same answer as a direct publication.
+        for hooked in [true, false] {
+            let mut evidence = if hooked {
+                RegistryMetadata::for_pnpmfile()
+            } else {
+                RegistryMetadata::default()
+            };
+            evidence
+                .insert(&host_manifest(), raw.clone(), "https://example.org/", false)
+                .unwrap();
+            if hooked {
+                evidence.record_original(raw.clone()).unwrap();
+            }
+            let expected = if accepts { Installed } else { Reject };
+            expected.check(
+                &format!("{rules}, prod={required}, optional={extra}, hooked={hooked}"),
+                converge_edge(&installed, &installed, Some(&evidence)),
+                &installed.1,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_checks_local_archives_after_restoring_a_missing_importer_pin() {
+    use locksmith::{RepairContext, RepairInput, WorkspaceConfig};
+    use std::collections::BTreeMap;
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"host":"1.0.0","added":"2.0.0"}}),
+    )]);
+    for (archive, valid) in [
+        ("file:/work/project/x.tgz", true),
+        ("file:/work/other/x.tgz", false),
+    ] {
+        let rules = json!({"host>leaf:prod":"file:a:/../x.tgz","leaf":archive});
+        let cfg = WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":rules}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let mut doc = file_snapshot("file:x.tgz", "7.0.0");
+        doc["overrides"] = rules;
+        let damaged = RepairInput::parse(&doc.to_string())
+            .unwrap()
+            .with_lockfile_dir("/work/project".into());
+        doc["importers"]["."]["dependencies"]["added"] =
+            json!({"specifier":"2.0.0","version":"2.0.0"});
+        doc["packages"]["added@2.0.0"] = json!({"resolution":{"integrity":HOST_INTEGRITY}});
+        doc["snapshots"]["added@2.0.0"] = json!({});
+        let parent = parse(doc);
+        let output = damaged.apply(&RepairContext {
+            manifests: &manifests,
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &cfg)],
+            registry: None,
+            no_orphans: false,
+        });
+        if valid {
+            assert_eq!(
+                output.unwrap().project().unwrap()["importers"]["."]["dependencies"]["added"]["version"],
+                "2.0.0"
+            );
+        } else {
+            assert!(matches!(
+                output,
+                Err(LockfileError::ResolutionRequired { request: None, .. })
+            ));
+        }
     }
 }
 

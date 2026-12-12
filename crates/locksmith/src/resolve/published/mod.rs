@@ -1217,25 +1217,21 @@ pub(super) fn frozen_file_declaration(
     let raw = registry
         .and_then(|r| r.original_manifest(release, publication))
         .ok_or_else(|| missing(path, reason))?;
-    // pnpm may store a production selector under optionalDependencies.
-    // Use the same projection as resolution to recover its authored group.
-    let group = if group == "optionalDependencies" {
-        project_declarations(raw, release, rules, config, Some(name))?
-            .ordinary
-            .get(name)
-            .map_or(group, |edge| edge.authored_group)
-    } else {
-        group
+    // Storage and selection can differ. In particular, pnpm can store a
+    // production selector under optionalDependencies. A bound peer can also
+    // occupy an ordinary snapshot edge without an ordinary declaration.
+    let projected = project_declarations(raw, release, rules, config, Some(name))?;
+    let authored = match projected.ordinary.get(name) {
+        Some(edge) if edge.group == group => edge.authored_group,
+        None if group == "dependencies"
+            && package["peerDependencies"].get(name).is_some()
+            && projected.peers.contains_key(name) =>
+        {
+            "peerDependencies"
+        }
+        _ => return Ok(None),
     };
-    if let Some(spec) = dependency_declaration(raw, group, name, path)? {
-        return Ok(Some((group, spec)));
-    }
-    // A bound peer can appear in the ordinary snapshot group.
-    if package["peerDependencies"].get(name).is_some() {
-        return Ok(dependency_declaration(raw, "peerDependencies", name, path)?
-            .map(|spec| ("peerDependencies", spec)));
-    }
-    Ok(None)
+    Ok(dependency_declaration(raw, authored, name, path)?.map(|spec| (authored, spec)))
 }
 
 fn published_manifest<'a>(

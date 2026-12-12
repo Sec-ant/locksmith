@@ -577,13 +577,17 @@ fn finalize_project(
     } else {
         graph::refresh_merged_optional(output, docs)?;
     }
-    metadata::check_transitive_file_overrides(
-        output,
-        context.configuration,
-        context.registry,
-        lockfile_dir,
-        Some(context.patches),
-    )?;
+    // Repair uses this project only as evidence. Its final graph is checked
+    // with the lockfile directory after importer edits and pruning.
+    if !sources.repair {
+        metadata::check_transitive_file_overrides(
+            output,
+            context.configuration,
+            context.registry,
+            lockfile_dir,
+            Some(context.patches),
+        )?;
+    }
     let overrides = manifest::Overrides::new(output, context.configuration);
     for (id, value) in context.manifests {
         manifest::check(&overrides, id, Some(value), "merged")?;
