@@ -1526,6 +1526,39 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
             );
         }
 
+        // pnpm strips a trailing literal group from the release key. The same
+        // key can therefore hold the metadata of a different downloaded file.
+        let url = "https://example.org/assets@scope/previous.tgz(1)";
+        let other = "https://example.org/assets@scope/previous.tgz(2)";
+        let peer_instance = format!("{url}(mate@1.0.0)");
+        for (reference, recorded_url, expected) in [
+            (url, Some(url), url),
+            (peer_instance.as_str(), Some(url), peer_instance.as_str()),
+            (url, Some(other), link),
+            (url, None, link),
+        ] {
+            let mut input = doc.clone();
+            let snapshot = format!("leaf@{reference}");
+            let release = "leaf@https://example.org/assets@scope/previous.tgz";
+            input["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(reference);
+            input["snapshots"][&snapshot] = json!({});
+            input["packages"][release] = json!({"version":"3.0.0","resolution":{}});
+            if let Some(recorded_url) = recorded_url {
+                input["packages"][release]["resolution"]["tarball"] = json!(recorded_url);
+            }
+            if reference == peer_instance {
+                input["packages"][release]["peerDependencies"] = json!({"mate":"1.0.0"});
+                input["snapshots"][&snapshot]["dependencies"] = json!({"mate":"1.0.0"});
+                input["packages"]["mate@1.0.0"] = json!({"resolution":{}});
+                input["snapshots"]["mate@1.0.0"] = json!({});
+            }
+            let output = repair(&input.to_string(), &keep).unwrap();
+            assert_eq!(
+                output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+                expected
+            );
+        }
+
         for only_record in ["snapshots", "packages"] {
             let mut incomplete = doc.clone();
             incomplete["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!("9.0.0");

@@ -2,7 +2,8 @@
 use crate::{
     LockfileError, Value, WorkspaceConfig,
     model::{
-        config, error::missing, graph, manifest, pin, schema, workspace_links::same_link_target,
+        catalog, config, error::missing, graph, manifest, pin, schema,
+        workspace_links::same_link_target,
     },
     peer, resolve,
 };
@@ -153,9 +154,22 @@ impl<'a> FixedLinks<'a> {
             if let Some(locator) = pin::SnapshotLocator::from_raw(raw)
                 && !schema::resolve_snapshot_record(&link.name, locator, snapshots, &mut scratch)
                     .is_some_and(|(key, _)| {
-                        self.original["packages"]
-                            .get(pin::package_key(key.as_str()))
-                            .is_some()
+                        let key = key.as_str();
+                        let Some(package) = self.original["packages"].get(pin::package_key(key))
+                        else {
+                            return false;
+                        };
+                        // pnpm removes even literal trailing groups from the release key.
+                        // The recorded download distinguishes URLs sharing that key.
+                        pin::package_parts(key).is_none_or(|(name, reference)| {
+                            !catalog::is_tarball_url(reference)
+                                || package["resolution"]["tarball"]
+                                    .as_str()
+                                    .is_some_and(|url| {
+                                        catalog::tarball_snapshot_key(name, url, reference)
+                                            .is_some()
+                                    })
+                        })
                     })
             {
                 continue;
