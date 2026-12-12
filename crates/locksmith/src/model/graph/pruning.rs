@@ -342,11 +342,28 @@ pub(crate) fn restore_baseline_orphans(
     let (live, live_packages) = reachable_refs(candidate, true);
     let patches = patch::index(candidate);
     let mut blocked = BTreeSet::new();
+    let mut changed_shared = Vec::new();
+    let snapshots = [baseline, candidate].map(|doc| section(doc, "snapshots"));
+    let mut scratch = String::new();
+    let restoring = roots
+        .iter()
+        .any(|key| candidate["snapshots"].get(key).is_none());
 
-    // The assembled graph chooses a record by presence, never borrows
-    // fields from another record, and preserves each source-local identity.
     for &key in &closure.snapshots {
-        if candidate["snapshots"].get(key).is_some() {
+        if let Some(record) = candidate["snapshots"].get(key) {
+            if restoring
+                && (!super::same_package(
+                    &baseline["packages"][pin::package_key(key)],
+                    &candidate["packages"][pin::package_key(key)],
+                ) || !same_resolved_snapshot(
+                    &baseline["snapshots"][key],
+                    record,
+                    snapshots,
+                    &mut scratch,
+                ))
+            {
+                changed_shared.push(key);
+            }
             continue;
         }
         let actual = patch::hash_in_key(key);
@@ -371,6 +388,15 @@ pub(crate) fn restore_baseline_orphans(
             blocked.insert(key);
         }
     }
+    // Candidate-owned subtrees keep their installed records. A baseline-only
+    // ancestor cannot be copied onto a different installed subtree.
+    let mut unwitnessed = BTreeSet::new();
+    closure.block_ancestors(&mut unwitnessed, changed_shared);
+    blocked.extend(
+        unwitnessed
+            .into_iter()
+            .filter(|key| candidate["snapshots"].get(*key).is_none()),
+    );
     // Importers and their reachable candidate graph are permanent.
     // Candidate reference fallback names are forbidden independently of
     // which optional orphan roots can ultimately be retained.
@@ -449,6 +475,24 @@ pub(crate) fn restore_baseline_orphans(
         },
         config,
     )
+}
+
+/// Check each shared snapshot edge in its own source before copying a baseline ancestor.
+fn same_resolved_snapshot(
+    baseline: &Value,
+    installed: &Value,
+    snapshots: [Option<&serde_json::Map<String, Value>>; 2],
+    scratch: &mut String,
+) -> bool {
+    super::matching_snapshot_edges(baseline, installed, |_, name, left, right| {
+        let [Some(a), Some(b)] = [left, right].map(pin::SnapshotLocator::from_raw) else {
+            return left == right;
+        };
+        let [base, donor] = [(a, snapshots[0]), (b, snapshots[1])].map(|(locator, table)| {
+            schema::resolve_snapshot_record(name, locator, table, scratch).map(|(target, _)| target)
+        });
+        base.is_some() && base == donor
+    })
 }
 
 /// Selected-record closure for installed retries: candidate records are

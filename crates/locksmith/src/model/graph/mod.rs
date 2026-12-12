@@ -109,6 +109,41 @@ pub fn same_snapshot(a: &Value, b: &Value) -> bool {
             && differs_only_in(a, b, "optional"))
 }
 
+/// Compare snapshot metadata and dependency groups using each caller's
+/// source-local edge resolution. Reachability determines optionality.
+pub(crate) fn matching_snapshot_edges<'a>(
+    left: &'a Value,
+    right: &Value,
+    mut edge_matches: impl FnMut(&'a str, &'a str, &'a str, &str) -> bool,
+) -> bool {
+    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+        return false;
+    };
+    left.len() - usize::from(left.contains_key("optional"))
+        == right.len() - usize::from(right.contains_key("optional"))
+        && left
+            .iter()
+            .filter(|(field, _)| *field != "optional")
+            .all(|(field, value)| {
+                let Some(other) = right.get(field) else {
+                    return false;
+                };
+                if !matches!(field.as_str(), "dependencies" | "optionalDependencies") {
+                    return value == other;
+                }
+                let (Some(a), Some(b)) = (value.as_object(), other.as_object()) else {
+                    return false;
+                };
+                a.len() == b.len()
+                    && a.iter().all(|(name, reference)| {
+                        reference
+                            .as_str()
+                            .zip(b.get(name).and_then(Value::as_str))
+                            .is_some_and(|(a, b)| edge_matches(field, name, a, b))
+                    })
+            })
+}
+
 fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
     a.get(field) != b.get(field)
         && [a, b].into_iter().all(|doc| {

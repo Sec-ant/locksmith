@@ -1058,3 +1058,75 @@ fn installed_rule_verification_uses_the_version_of_the_adopted_archive() {
         "1.1.0"
     );
 }
+
+#[test]
+fn installed_retry_preserves_only_witnessed_baseline_orphan_subtrees() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let (original, candidate, _, after) = shared_peer_installs();
+    let mut base = original.project().unwrap().clone();
+    let independent = "unrelated@1.0.0";
+    let ancestor = "orphan@1.0.0";
+    let middle = "orphan-middle@1.0.0";
+    let shared = "orphan-shared@1.0.0";
+    let child = "orphan-child@1.0.0";
+    for key in [independent, ancestor, middle, shared, child] {
+        base["packages"][key] = json!({"resolution":{"integrity":format!("sha512-{key}")}});
+        base["snapshots"][key] = json!({});
+    }
+    base["snapshots"][ancestor] = json!({"dependencies":{"orphan-middle":"1.0.0"}});
+    base["snapshots"][middle] = json!({"dependencies":{"orphan-shared":"1.0.0"}});
+    base["snapshots"][shared] =
+        json!({"dependencies":{"orphan-child":"1.0.0","local":"link:local"}});
+    let mut installed = candidate.project().unwrap().clone();
+    for key in [shared, child] {
+        installed["packages"][key] = base["packages"][key].clone();
+        installed["snapshots"][key] = base["snapshots"][key].clone();
+    }
+    let before = WorkspaceConfig::default();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        ..Default::default()
+    };
+    let shared_body = &base["snapshots"][shared];
+    let package = &base["packages"][child];
+    let mut deprecated = package.clone();
+    deprecated["deprecated"] = json!("superseded");
+    let mut changed_integrity = package.clone();
+    changed_integrity["resolution"]["integrity"] = json!("sha512-different");
+    let full_reference = json!({"dependencies":{"orphan-child":child,"local":"link:local"}});
+    let different_link = json!({"dependencies":{"orphan-child":"1.0.0","local":"link:other"}});
+    for (source, record, artifact, keep) in [
+        ("unchanged", shared_body, package, true),
+        ("new deprecation notice", shared_body, &deprecated, true),
+        ("same resolved target", &full_reference, package, true),
+        ("different artifact", shared_body, &changed_integrity, false),
+        ("different dependency edges", &json!({}), package, false),
+        ("different linked target", &different_link, package, false),
+    ] {
+        let mut donor = installed.clone();
+        donor["snapshots"][shared] = record.clone();
+        donor["packages"][child] = artifact.clone();
+        let selected = converge(&parse(base.clone()), &parse(donor.clone()), &[], options).unwrap();
+        let document = selected.project().unwrap();
+        for key in [ancestor, middle] {
+            assert_eq!(
+                document["snapshots"].get(key).is_some(),
+                keep,
+                "{source}: {key}"
+            );
+        }
+        assert_eq!(
+            document["snapshots"][independent], base["snapshots"][independent],
+            "{source}"
+        );
+        assert_eq!(
+            document["snapshots"][shared], donor["snapshots"][shared],
+            "{source}"
+        );
+        assert_eq!(
+            document["packages"][child], donor["packages"][child],
+            "{source}"
+        );
+    }
+}

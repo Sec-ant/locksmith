@@ -194,9 +194,9 @@ fn shared_orphan_uses_candidate_edges_before_propagating_restoration_conflicts()
     use std::borrow::Cow;
     let original = json!({"lockfileVersion":"9.0","importers":{".":{}},
         "packages":{"alias@child@1.0.0":{"resolution":{}},"parent@1.0.0":{"resolution":{}},
-            "other@1.0.0":{"resolution":{}}},
+            "ancestor@1.0.0":{"resolution":{}},"other@1.0.0":{"resolution":{}}},
         "snapshots":{"alias@child@1.0.0":{},"parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}},
-            "other@1.0.0":{}}});
+            "ancestor@1.0.0":{"dependencies":{"parent":"1.0.0"}},"other@1.0.0":{}}});
     let candidate = json!({"lockfileVersion":"9.0","importers":{".":{}},
         "packages":{"child@1.0.0":{"resolution":{}},"parent@1.0.0":{"resolution":{}}},
         "snapshots":{"child@1.0.0":{},"parent@1.0.0":{"dependencies":{"alias":"child@1.0.0"}}}});
@@ -206,6 +206,7 @@ fn shared_orphan_uses_candidate_edges_before_propagating_restoration_conflicts()
     let mut result = Cow::Borrowed(&candidate);
     restore_baseline_orphans(&mut result, checked, None, |_| true).unwrap();
     assert!(result["snapshots"].get("alias@child@1.0.0").is_none());
+    assert!(result["snapshots"].get("ancestor@1.0.0").is_none());
     assert_eq!(
         result["snapshots"]["parent@1.0.0"],
         candidate["snapshots"]["parent@1.0.0"]
