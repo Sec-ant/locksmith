@@ -54,7 +54,12 @@ pub(crate) fn check_transitive_file_overrides(
     doc: &Value,
     config: &WorkspaceConfig,
     roots: Option<crate::FileRoots<'_>>,
-    declaration: impl Fn(&str, &str, &str) -> Result<Option<String>, LockfileError>,
+    declaration: impl Fn(
+        &Overrides<'_>,
+        &str,
+        &'static str,
+        &str,
+    ) -> Result<Option<(&'static str, String)>, LockfileError>,
 ) -> Result<(), LockfileError> {
     if !config.runner_semantics().verifies_transitive_file_paths()
         || !schema::section(doc, "overrides").is_some_and(|rules| {
@@ -83,12 +88,15 @@ pub(crate) fn check_transitive_file_overrides(
         else {
             continue;
         };
-        'edge: for (group, name, reference) in graph::dep_edges(snapshot) {
+        for (group, name, reference) in graph::dep_edges(snapshot) {
             let Some((_, locked)) = reference.as_str().and_then(|p| pin::file_pin(name, p)) else {
                 continue;
             };
-            // A less specific rule can independently permit the same file.
+            // Frozen pnpm accepts a second spelling of the same archive even
+            // across groups. A different archive needs the actual winning rule.
             let mut ambiguous = None;
+            let mut different_targets = false;
+            let mut unrestricted = false;
             let mut alternatives = Vec::new();
             for rule in overrides.by_name.get(name.as_str()).into_iter().flatten() {
                 if !rule.applies_to(parent, version) {
@@ -97,34 +105,44 @@ pub(crate) fn check_transitive_file_overrides(
                 let Some(path) = file_path(rule.target.value) else {
                     continue;
                 };
+                let same = same_file_target(path, locked, roots);
+                different_targets |= !same;
                 if escapes_drive_like_directory(path) {
-                    if !rule.target.is_conditional() || same_file_target(path, locked, roots) {
-                        ambiguous = Some(path);
+                    ambiguous = Some(path);
+                } else if same {
+                    match &rule.target.range {
+                        Some(range) if !range.is_wildcard() => alternatives.push(range),
+                        _ => unrestricted = true,
                     }
-                } else if same_file_target(path, locked, roots) {
-                    let Some(range) = &rule.target.range else {
-                        continue 'edge;
-                    };
-                    if range.is_wildcard() {
-                        continue 'edge;
-                    }
-                    alternatives.push(range);
                 }
             }
             let Some(path) = ambiguous else { continue };
-            if extension_matches(config, parent, version, name, locked, roots) {
+            let independent =
+                unrestricted || extension_matches(config, parent, version, name, locked, roots);
+            if independent && !different_targets {
                 continue;
             }
-            if !alternatives.is_empty()
-                && let Some(spec) = declaration(key, group, name)?
+            if (independent || !alternatives.is_empty())
+                && let Some((role, spec)) = declaration(&overrides, key, group, name)?
             {
                 let spec = config.catalog_specifier(name, &spec).unwrap_or(&spec);
                 let parsed = DeclarationRange::default();
-                if alternatives
-                    .iter()
-                    .any(|range| range.intersects(spec, &parsed))
+                if independent
+                    || alternatives
+                        .iter()
+                        .any(|range| range.intersects(spec, &parsed))
                 {
-                    continue;
+                    if !different_targets {
+                        continue;
+                    }
+                    let host = serde_json::json!({"name":parent,"version":version});
+                    if overrides
+                        .select(&host, name, spec, Some(role))?
+                        .and_then(|value| value.strip_prefix("file:"))
+                        .is_some_and(|target| same_file_target(target, locked, roots))
+                    {
+                        continue;
+                    }
                 }
             }
             return Err(missing(

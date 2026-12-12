@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Write},
@@ -176,7 +177,13 @@ fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<
     #[cfg(feature = "bench-profile")]
     drop(manifests_span);
     hooks.manifests(&mut manifests)?;
+    // A registry lookup can retry validation. A linked package must see the
+    // same effective manifest throughout this hook session.
+    let linked = RefCell::new(BTreeMap::<String, serde_json::Value>::new());
     let read_linked = |id: &str| {
+        if let Some(manifest) = linked.borrow().get(id) {
+            return Ok(Some(manifest.clone()));
+        }
         let directory = canonical_root.join(id);
         let io = |e| LockfileError::WorkspaceInput(format!("{}: {e}", directory.display()));
         let invalid = || {
@@ -202,10 +209,11 @@ fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<
             .ok_or_else(invalid)?;
         let manifest =
             workspace::parse_manifest("package.json", &contents).map_err(|_| invalid())?;
-        hooks
+        let effective = hooks
             .manifest(manifest)
-            .map(Some)
-            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
+            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))?;
+        linked.borrow_mut().insert(id.to_owned(), effective.clone());
+        Ok(Some(effective))
     };
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("validate_workspace_graph");

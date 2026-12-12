@@ -784,3 +784,77 @@ fn file_override_evidence_is_relative_to_the_lockfile_and_network_is_opt_in() {
         ["/project/host", "/project/host"]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_override_lookup_keeps_the_effective_linked_manifest() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "host",
+        json!({"name":"host","versions":{"1.0.0":{"dependencies":{"leaf":"^1"}}}}),
+    )]));
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
+    let hook = r#"let touched = false;
+exports.hooks = { readPackage(pkg) {
+  if (pkg.name === "local") {
+    if (pkg.version === "4.0.0") throw Error("unsupported local version")
+    pkg.version = touched ? "2.0.0" : "1.0.0"
+    touched = true
+  }
+  return pkg
+}}"#;
+    fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
+    let checksum = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+    );
+    write(
+        root,
+        "package.json",
+        &json!({"packageManager":"pnpm@12.29.0","dependencies":{"local":"^1","host":"1.0.0"}}),
+    );
+    fs::create_dir(root.join("local")).unwrap();
+    write(
+        root,
+        "local/package.json",
+        &json!({"name":"local","version":"3.0.0"}),
+    );
+    let rules = json!({"host>leaf:prod":"file:a:/../x.tgz","host>leaf@^1":"file:./x.tgz"});
+    write(
+        root,
+        "pnpm-workspace.yaml",
+        &json!({"packages":[],"pmOnFail":"ignore","linkWorkspacePackages":true,"pnpmfile":".pnpmfile.cjs","overrides":rules}),
+    );
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({
+            "lockfileVersion":"9.0","pnpmfileChecksum":checksum,"overrides":rules,
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"local":{"specifier":"^1","version":"link:local"}}}},
+            "packages":{
+              "host@1.0.0":{"resolution":{"integrity":INTEGRITY}},
+              "leaf@file:x.tgz":{"version":"7.0.0","resolution":{"tarball":"file:x.tgz","integrity":INTEGRITY}}
+            },
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"file:x.tgz"}},"leaf@file:x.tgz":{}}
+        }),
+    );
+    let result = run(root, CLI, &["validate", "--workspace", "--allow-network"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    write(
+        root,
+        "local/package.json",
+        &json!({"name":"local","version":"4.0.0"}),
+    );
+    let failed = run(root, CLI, &["validate", "--workspace", "--allow-network"]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(stderr.contains("unsupported local version"), "{stderr}");
+    assert_eq!(registry.finish().len(), 1);
+}

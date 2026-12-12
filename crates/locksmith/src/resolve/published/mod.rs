@@ -1200,25 +1200,42 @@ fn verified_publication<'a>(
 
 pub(super) fn frozen_file_declaration(
     registry: Option<&RegistryMetadata>,
-    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
     package: &Value,
     key: &str,
-    group: &str,
+    group: &'static str,
     name: &str,
-) -> Result<Option<String>, LockfileError> {
+    neutral_patches: &patch::ManifestNeutralPatches,
+) -> Result<Option<(&'static str, String)>, LockfileError> {
     let path = &["snapshots", key, name];
     let reason = "the original dependency range is needed to check competing local overrides";
-    let publication = verified_publication(registry, config, package, key, path, reason)?;
-    let raw = registry
-        .and_then(|r| r.original_manifest(pin::package_key(key), publication))
+    let config = rules.configuration();
+    let release = neutral_patches
+        .publication_key(key)
         .ok_or_else(|| missing(path, reason))?;
-    let mut spec = dependency_declaration(raw, group, name, path)?;
-    // A bound peer may appear under snapshot dependencies. Its declaration
-    // is relevant only if the publication has no entry in that group.
-    if spec.is_none() && package["peerDependencies"].get(name).is_some() {
-        spec = dependency_declaration(raw, "peerDependencies", name, path)?;
+    let publication = verified_publication(registry, config, package, release, path, reason)?;
+    let raw = registry
+        .and_then(|r| r.original_manifest(release, publication))
+        .ok_or_else(|| missing(path, reason))?;
+    // pnpm may store a production selector under optionalDependencies.
+    // Use the same projection as resolution to recover its authored group.
+    let group = if group == "optionalDependencies" {
+        project_declarations(raw, release, rules, config, Some(name))?
+            .ordinary
+            .get(name)
+            .map_or(group, |edge| edge.authored_group)
+    } else {
+        group
+    };
+    if let Some(spec) = dependency_declaration(raw, group, name, path)? {
+        return Ok(Some((group, spec)));
     }
-    Ok(spec)
+    // A bound peer can appear in the ordinary snapshot group.
+    if package["peerDependencies"].get(name).is_some() {
+        return Ok(dependency_declaration(raw, "peerDependencies", name, path)?
+            .map(|spec| ("peerDependencies", spec)));
+    }
+    Ok(None)
 }
 
 fn published_manifest<'a>(

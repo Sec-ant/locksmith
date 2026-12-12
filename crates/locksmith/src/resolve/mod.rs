@@ -92,7 +92,7 @@ pub(crate) fn resolve(
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::Select(bootstrap), false, None)
+    resolve_sources(locks, context, Bootstrap::Select(bootstrap), None)
 }
 
 pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], LockfileError> {
@@ -108,13 +108,7 @@ pub(crate) fn resolve_project(
     projects: [&Value; 3],
     context: &MergeContext<'_>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(
-        locks,
-        context,
-        Bootstrap::ProjectOnly(projects),
-        false,
-        None,
-    )
+    resolve_sources(locks, context, Bootstrap::ProjectOnly(projects), None)
 }
 
 struct MissingRequests<'a> {
@@ -166,7 +160,6 @@ pub(crate) fn resolve_with_requests(
         locks,
         context,
         Bootstrap::Select(bootstrap),
-        false,
         Some(&mut additional),
     )
     .map_err(|first| {
@@ -189,6 +182,7 @@ pub(crate) fn converge_upgrade(
     baseline: &Lockfile,
     installed: &Lockfile,
     context: &MergeContext<'_>,
+    lockfile_dir: Option<&std::path::Path>,
 ) -> Result<Lockfile, LockfileError> {
     use sha2::{Digest, Sha256};
     let mut current = std::borrow::Cow::Borrowed(installed);
@@ -197,8 +191,7 @@ pub(crate) fn converge_upgrade(
         let next = resolve_sources(
             [baseline, baseline, &current],
             context,
-            Bootstrap::Select(Some(Source::Theirs as usize)),
-            true,
+            Bootstrap::Migration { lockfile_dir },
             None,
         )?;
         if next.documents_equal(&current) {
@@ -220,6 +213,9 @@ pub(crate) fn converge_upgrade(
 
 enum Bootstrap<'a> {
     Select(Option<usize>),
+    Migration {
+        lockfile_dir: Option<&'a std::path::Path>,
+    },
     ProjectOnly([&'a Value; 3]),
 }
 
@@ -240,12 +236,13 @@ fn resolve_sources(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Bootstrap<'_>,
-    prefer_baseline: bool,
     mut additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Lockfile, LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("resolve_sources");
-    if matches!(bootstrap, Bootstrap::Select(_)) && !context.manifests.contains_key(".") {
+    let repair = matches!(bootstrap, Bootstrap::ProjectOnly(_));
+    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration { .. });
+    if !repair && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
             "the root manifest is required",
@@ -257,9 +254,12 @@ fn resolve_sources(
         }
     }
     let original = project_documents(locks)?;
-    let docs = match bootstrap {
-        Bootstrap::Select(_) => original,
-        Bootstrap::ProjectOnly(projects) => projects,
+    let (docs, selected, lockfile_dir) = match bootstrap {
+        Bootstrap::Select(side) => (original, side, None),
+        Bootstrap::Migration { lockfile_dir } => {
+            (original, Some(Source::Theirs as usize), lockfile_dir)
+        }
+        Bootstrap::ProjectOnly(projects) => (projects, None, None),
     };
     let mut order = [
         context.target.index(),
@@ -301,8 +301,10 @@ fn resolve_sources(
     if prefer_baseline {
         metadata::check_repair_configuration(docs[2], &metadata, context.configuration)?;
     }
-    let environment = match bootstrap {
-        Bootstrap::Select(selected) => environment_selection::environment_source(
+    let environment = if repair {
+        None
+    } else {
+        environment_selection::environment_source(
             locks.map(Some),
             context.target,
             context.manifests.get("."),
@@ -313,8 +315,7 @@ fn resolve_sources(
             },
             [&[]; 3],
         )
-        .and_then(environment_selection::EnvironmentChoice::into_complete)?,
-        Bootstrap::ProjectOnly(_) => None,
+        .and_then(environment_selection::EnvironmentChoice::into_complete)?
     };
     #[cfg(feature = "bench-profile")]
     let evidence_span = crate::profile::span("resolve_published_records");
@@ -324,7 +325,7 @@ fn resolve_sources(
         &catalogs,
         docs,
         order,
-        matches!(bootstrap, Bootstrap::ProjectOnly(_)).then_some(docs[target]),
+        repair.then_some(docs[target]),
         additional.as_deref_mut(),
     )?;
     #[cfg(feature = "bench-profile")]
@@ -399,7 +400,7 @@ fn resolve_sources(
     }
     let sources = GraphSources {
         prefer_baseline,
-        repair: matches!(bootstrap, Bootstrap::ProjectOnly(_)),
+        repair,
         sibling_declarations: Default::default(),
         inputs,
         final_rules,
@@ -458,7 +459,15 @@ fn resolve_sources(
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);
         drop(peers);
-        finalize_project(&mut output, context, &sources, docs, branch_order, extended)?;
+        finalize_project(
+            &mut output,
+            context,
+            &sources,
+            docs,
+            branch_order,
+            extended,
+            lockfile_dir,
+        )?;
         let mut documents = BTreeMap::new();
         if let Some(env) = environment.clone() {
             documents.insert(DocumentKind::Environment, env);
@@ -513,6 +522,7 @@ fn finalize_project(
     docs: [&Value; 3],
     branch_order: [usize; 3],
     extended: bool,
+    lockfile_dir: Option<&std::path::Path>,
 ) -> Result<(), LockfileError> {
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
@@ -571,7 +581,8 @@ fn finalize_project(
         output,
         context.configuration,
         context.registry,
-        None,
+        lockfile_dir,
+        Some(context.patches),
     )?;
     let overrides = manifest::Overrides::new(output, context.configuration);
     for (id, value) in context.manifests {

@@ -87,6 +87,7 @@ impl Lockfile {
             workspace.configuration,
             workspace.registry,
             workspace.lockfile_dir,
+            Some(workspace.patches),
         )
     }
 }

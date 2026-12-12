@@ -407,6 +407,7 @@ impl RepairInput {
             context.configuration,
             context.registry,
             self.lockfile_dir.as_deref(),
+            Some(context.patches),
         )?;
         drop(evidence);
         let mut repaired = match result {

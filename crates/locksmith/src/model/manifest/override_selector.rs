@@ -149,7 +149,7 @@ impl<'a> OverrideRange<'a> {
     }
 
     pub(super) fn is_wildcard(&self) -> bool {
-        self.text.is_empty() || self.text == "*"
+        matches!(self.text.trim(), "" | "*")
     }
 
     pub(super) fn intersects(&self, declaration: &str, parsed: &DeclarationRange) -> bool {

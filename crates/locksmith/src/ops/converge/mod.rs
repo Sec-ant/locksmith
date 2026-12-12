@@ -369,6 +369,7 @@ fn finish_converged_project(
             config,
             options.registry,
             inputs.file_roots.map(|roots| roots.lockfile_dir),
+            options.patches,
         )?;
     }
     // A reinstall can record timestamps even when every importer stays at its baseline pin.
@@ -456,6 +457,7 @@ fn converge_migration(
             patches: options.patches.unwrap_or(&empty_patches),
             registry: options.registry,
         },
+        inputs.file_roots.map(|roots| roots.lockfile_dir),
     )
 }
 

@@ -12,6 +12,7 @@ pub(crate) fn check_transitive_file_overrides(
     config: &WorkspaceConfig,
     registry: Option<&crate::RegistryMetadata>,
     lockfile_dir: Option<&std::path::Path>,
+    patches: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(), LockfileError> {
     if lockfile_dir.is_some_and(|dir| !dir.is_absolute()) {
         return Err(LockfileError::InvalidDocument(
@@ -23,14 +24,19 @@ pub(crate) fn check_transitive_file_overrides(
         lockfile_dir,
         home_dir: None,
     });
-    manifest::check_transitive_file_overrides(doc, config, roots, |key, group, name| {
+    // Only competing overrides can require publication evidence. Defer hashing
+    // patch contents until such a declaration is actually needed.
+    let checked = std::cell::OnceCell::new();
+    manifest::check_transitive_file_overrides(doc, config, roots, |rules, key, group, name| {
         super::published::frozen_file_declaration(
             registry,
-            config,
+            rules,
             &doc["packages"][pin::package_key(key)],
             key,
             group,
             name,
+            checked
+                .get_or_init(|| patch::ManifestNeutralPatches::from_recorded(config, patches, doc)),
         )
     })
 }
