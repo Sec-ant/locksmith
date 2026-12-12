@@ -205,6 +205,14 @@ fn replace_entry(output: &mut Value, donor: &Value, section: &str, key: &str) {
     }
 }
 
+// A malformed sibling group can hide a competing role. Keep the checked
+// installed edge instead of using an incomplete declaration to replace it.
+fn malformed_sibling_group(manifest: &Value, group: &str) -> bool {
+    ["dependencies", "optionalDependencies", "peerDependencies"]
+        .into_iter()
+        .any(|field| field != group && manifest.get(field).is_some_and(|map| !map.is_object()))
+}
+
 /// Prefer a previously locked child on an adopted edge. A baseline instance of
 /// the same parent witnesses the old edge. For a new parent release its original
 /// declaration is needed before replacing pnpm's pin.
@@ -294,10 +302,12 @@ fn retain_children(
                         }
                         map
                     });
-                    if options
-                        .registry
-                        .is_some_and(|data| data.manifest_unavailable(parent))
-                    {
+                    if options.registry.is_some_and(|data| {
+                        data.manifest_unavailable(parent)
+                            || data.releases.get(parent).is_some_and(|release| {
+                                malformed_sibling_group(&release.manifest, group)
+                            })
+                    }) {
                         continue;
                     }
                     let Some(choices) = index.get(actual) else {

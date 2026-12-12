@@ -96,6 +96,46 @@ fn changed_dependency_adopts_its_closure_and_retains_unchanged_sibling() {
 }
 
 #[test]
+fn an_unusable_publication_keeps_the_installed_child_of_an_adopted_parent() {
+    use locksmith::{ConvergeOptions, RegistryMetadata, RegistryRequest};
+    let (base, donor, before, after) = fixture();
+    let mut installed = donor.project().unwrap().clone();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    installed["packages"]["foo@2.0.0"]["resolution"]["integrity"] = integrity.into();
+    let installed = parse(installed);
+    for (optional, expected) in [(json!({}), "1.0.0"), (json!(false), "2.0.0")] {
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "foo".into(),
+                    version: "2.0.0".into(),
+                },
+                json!({"name":"foo","version":"2.0.0","dependencies":{"leaf":"^1 || ^2"},
+                "optionalDependencies":optional,
+                "dist":{"integrity":integrity,"tarball":"https://example.org/foo.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let result = converge(
+            &base,
+            &installed,
+            &[change("app", &before, &after)],
+            ConvergeOptions {
+                registry: Some(&registry),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["foo@2.0.0"]["dependencies"]["leaf"],
+            expected
+        );
+    }
+}
+
+#[test]
 fn convergence_preserves_the_original_yaml_for_an_untouched_package() {
     let (_, donor, before, after) = fixture();
     let original =
