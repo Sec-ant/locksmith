@@ -348,6 +348,8 @@ impl Context<'_> {
                     .map(|b| (w, b))
             });
         if let Some((witness, seen)) = &observed
+            && crate::model::patch::hash_in_key(selected)
+                == crate::model::patch::hash_in_key(witness)
             && (target == **seen
                 || peers
                     .context_identity(other, witness, &target, &self.previous[other])

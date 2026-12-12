@@ -1,5 +1,6 @@
 //! Repair an existing lock without preferring an earlier branch's legal pins.
 mod evidence;
+mod fixed_links;
 mod importer_pins;
 mod peer_dependents;
 
@@ -57,6 +58,7 @@ type ParentSlots<'a> = RepairContext<'a, Option<Parent<'a>>>;
 pub struct RepairInput {
     lock: Lockfile,
     rootless: bool,
+    lockfile_dir: Option<std::path::PathBuf>,
 }
 
 /// Repair the supplied YAML against the final workspace. A healthy input is
@@ -119,6 +121,7 @@ impl RepairInput {
         Lockfile::parse_for_repair(text, None).map(|lock| Self {
             lock,
             rootless: false,
+            lockfile_dir: None,
         })
     }
 
@@ -134,6 +137,7 @@ impl RepairInput {
         Lockfile::parse_for_repair(text, reference.project()).map(|lock| Self {
             lock,
             rootless: false,
+            lockfile_dir: None,
         })
     }
 
@@ -157,6 +161,14 @@ impl RepairInput {
         }
         let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
         Self::parse_with_snapshot_reference(text, &witness)
+    }
+
+    /// Supply the absolute lockfile directory for comparing local file overrides.
+    /// The comparison is lexical and does not open the referenced files.
+    #[must_use]
+    pub fn with_lockfile_dir(mut self, directory: std::path::PathBuf) -> Self {
+        self.lockfile_dir = Some(directory);
+        self
     }
 
     /// Allow this repair to omit the root importer for a workspace known to have no root manifest.
@@ -302,18 +314,38 @@ impl RepairInput {
             effective_manifests,
             &mut tarball_pins,
         )?;
+        let links = fixed_links::FixedLinks::from_document(doc, context.configuration);
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
+        let mut changed_links = Vec::new();
         loop {
             let scope =
                 match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
                     Ok(scope) => scope,
                     Err(_) => {
-                        fill_missing(&mut result, &evidence)?;
+                        visit_reachable(
+                            &mut result,
+                            Some(&evidence),
+                            links.as_ref(),
+                            &roots,
+                            &mut changed_links,
+                        )?;
                         graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
                     }
                 };
-            let plan = crate::resolve::extensions::plan_scoped(&scope, context.configuration)?;
+            if let Some(links) = &links
+                && links.needs_repair(&scope)?
+            {
+                // Replacing an edge with a link only removes snapshot references.
+                // Follow the remaining graph without looking up any new records.
+                visit_reachable(&mut result, None, Some(links), &roots, &mut changed_links)?;
+                continue;
+            }
+            let plan = crate::resolve::extensions::plan_scoped(
+                &scope,
+                context.configuration,
+                context.registry,
+            )?;
             if !plan.is_empty() {
                 plan.apply(result.to_mut());
                 if !seen.insert(crate::model::checksum::json_sha256(&result)) {
@@ -329,6 +361,15 @@ impl RepairInput {
             }
             let edits = peer_dependents::affected(&result, &evidence)?;
             if edits.is_empty() {
+                if let Some(links) = &links
+                    && !changed_links.is_empty()
+                {
+                    links.check_final_links(&scope, &changed_links, &roots)?;
+                    if !context.no_orphans {
+                        let reachable = scope.into_closure().snapshots;
+                        links.restore_retired_links(result.to_mut(), &reachable, &changed_links);
+                    }
+                }
                 break;
             }
             for (id, group, name, pin) in edits {
@@ -361,6 +402,13 @@ impl RepairInput {
                 }
             }
         }
+        resolve::metadata::check_transitive_file_overrides(
+            &result,
+            context.configuration,
+            context.registry,
+            self.lockfile_dir.as_deref(),
+            Some(context.patches),
+        )?;
         drop(evidence);
         let mut repaired = match result {
             Cow::Borrowed(_) => lock.clone(),
@@ -389,11 +437,20 @@ fn compatible_hook_extensions(target: &WorkspaceConfig, source: &WorkspaceConfig
     !target.resolution.has_pnpmfile() || target.matches_hook_extensions(source)
 }
 
-fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(), LockfileError> {
+fn visit_reachable(
+    doc: &mut Cow<'_, Value>,
+    evidence: Option<&Evidence<'_>>,
+    links: Option<&fixed_links::FixedLinks<'_>>,
+    roots: &BTreeSet<String>,
+    changed_links: &mut Vec<fixed_links::ReplacedLink>,
+) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
-    for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
-        enqueue(doc, "importers", id, record, &mut pending)?;
+    for (id, importer) in roots
+        .iter()
+        .filter_map(|id| doc["importers"].get(id).map(|importer| (id, importer)))
+    {
+        enqueue(doc, "importers", id, importer, &mut pending)?;
     }
     let mut donor: Option<Lockfile> = None;
     while !pending.is_empty() {
@@ -406,9 +463,9 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
                 ("packages", pin::package_key(&key)),
                 ("snapshots", key.as_str()),
             ] {
-                if doc[section].get(id).is_some() {
+                let Some(evidence) = evidence.filter(|_| doc[section].get(id).is_none()) else {
                     continue;
-                }
+                };
                 if let Some(record) = evidence.record(doc, section, id)? {
                     if donor.as_ref().is_some_and(|d| {
                         d.project().expect("resolved project")[section].get(id) != Some(&record)
@@ -420,13 +477,12 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
                     deferred.insert((section, id.to_owned()));
                 }
             }
-            if let Some(snapshot) = doc["snapshots"].get(&key) {
-                enqueue(doc, "snapshots", &key, snapshot, &mut pending)?;
-            }
+            enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
         }
         if deferred.is_empty() {
             break;
         }
+        let evidence = evidence.expect("deferred records require evidence");
         // Importer repairs already contain the desired pins. They cannot serve
         // as independent evidence for reconstructing those same instances.
         let source = evidence.lock.project().expect("parsed project");
@@ -456,9 +512,25 @@ fn fill_missing(doc: &mut Cow<'_, Value>, evidence: &Evidence<'_>) -> Result<(),
             })?;
             doc.to_mut()[section][&key] = record.clone();
             if section == "snapshots" {
-                enqueue(doc, section, &key, record, &mut pending)?;
+                enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn enqueue_snapshot(
+    doc: &mut Cow<'_, Value>,
+    key: &str,
+    links: Option<&fixed_links::FixedLinks<'_>>,
+    pending: &mut BTreeSet<String>,
+    changed_links: &mut Vec<fixed_links::ReplacedLink>,
+) -> Result<(), LockfileError> {
+    if let Some(links) = links {
+        links.repair_snapshot(doc, key, changed_links)?;
+    }
+    if let Some(snapshot) = doc["snapshots"].get(key) {
+        enqueue(doc, "snapshots", key, snapshot, pending)?;
     }
     Ok(())
 }

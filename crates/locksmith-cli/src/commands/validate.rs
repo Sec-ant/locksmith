@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Write},
@@ -9,24 +10,19 @@ use locksmith::{Lockfile, LockfileError};
 use serde_json::json;
 
 use crate::{
+    args::ValidateArgs,
+    registry::{self, Lookup, Network, ProjectRc},
     status::{ExitStatus, Result},
     ui::Ui,
     workspace::{self, Members, Project},
 };
 
-pub(super) fn run(
-    file: &Path,
-    check_workspace: bool,
-    options: locksmith::ValidateOptions,
-    workspace_root: Option<&Path>,
-    json_output: bool,
-    ui: &Ui,
-) -> Result<()> {
-    let outcome = check(file, check_workspace, options, workspace_root, ui);
-    if !json_output {
+pub(super) fn run(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
+    let outcome = check(args, workspace_root, ui);
+    if !args.is_json() {
         return outcome;
     }
-    let file_str = file.display().to_string();
+    let file_str = args.file.display().to_string();
     let mut out = io::BufWriter::new(io::stdout().lock());
     match outcome {
         Ok(()) => {
@@ -35,7 +31,7 @@ pub(super) fn run(
                 &json!({
                     "ok": true,
                     "file": file_str,
-                    "workspace": check_workspace,
+                    "workspace": args.workspace,
                     "issues": [],
                 }),
             )?;
@@ -49,7 +45,7 @@ pub(super) fn run(
                 Some(LockfileError::InvalidGraph(issues)) => json!({
                     "ok": false,
                     "file": file_str,
-                    "workspace": check_workspace,
+                    "workspace": args.workspace,
                     "issues": issues.iter().map(|issue| json!({
                         "document": issue.document.to_string(),
                         "path": issue.path,
@@ -59,7 +55,7 @@ pub(super) fn run(
                 _ => json!({
                     "ok": false,
                     "file": file_str,
-                    "workspace": check_workspace,
+                    "workspace": args.workspace,
                     "error": error.to_string(),
                     "issues": [],
                 }),
@@ -72,23 +68,20 @@ pub(super) fn run(
     }
 }
 
-fn check(
-    file: &Path,
-    check_workspace: bool,
-    options: locksmith::ValidateOptions,
-    workspace_root: Option<&Path>,
-    ui: &Ui,
-) -> Result<()> {
+fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
+    let file = &args.file;
+    let options = locksmith::ValidateOptions {
+        no_orphans: args.no_orphans,
+        canonical: args.canonical,
+        pnpm_major: args.pnpm_version.as_ref().map(|v| v.major()),
+    };
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let lock = Lockfile::try_from(text)?;
-    if !check_workspace {
+    if !args.workspace {
         return Ok(lock.validate(options)?);
     }
 
-    let root = file
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let root = super::lockfile_parent(file);
     let read = |relative: &str| {
         let path = root.join(relative);
         match fs::read_to_string(&path) {
@@ -184,7 +177,13 @@ fn check(
     #[cfg(feature = "bench-profile")]
     drop(manifests_span);
     hooks.manifests(&mut manifests)?;
+    // A registry lookup can retry validation. A linked package must see the
+    // same effective manifest throughout this hook session.
+    let linked = RefCell::new(BTreeMap::<String, serde_json::Value>::new());
     let read_linked = |id: &str| {
+        if let Some(manifest) = linked.borrow().get(id) {
+            return Ok(Some(manifest.clone()));
+        }
         let directory = canonical_root.join(id);
         let io = |e| LockfileError::WorkspaceInput(format!("{}: {e}", directory.display()));
         let invalid = || {
@@ -210,20 +209,37 @@ fn check(
             .ok_or_else(invalid)?;
         let manifest =
             workspace::parse_manifest("package.json", &contents).map_err(|_| invalid())?;
-        hooks
+        let effective = hooks
             .manifest(manifest)
-            .map(Some)
-            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
+            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))?;
+        linked.borrow_mut().insert(id.to_owned(), effective.clone());
+        Ok(Some(effective))
     };
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("validate_workspace_graph");
-    lock.validate_workspace(
-        &manifests,
-        &external_members,
-        &config,
-        &patches,
-        options,
-        read_linked,
+    registry::resolve(
+        Lookup::Required,
+        &hooks,
+        args.allow_network
+            .then_some(Network::Project(ProjectRc::Working(&canonical_root))),
+        &project.config,
+        project.pnpm_version.as_ref(),
+        ui,
+        |registry| {
+            lock.validate_workspace_with(
+                &locksmith::WorkspaceValidation {
+                    manifests: &manifests,
+                    external_members: &external_members,
+                    configuration: &config,
+                    patches: &patches,
+                    lockfile_dir: Some(&canonical_root),
+                    registry,
+                },
+                options,
+                read_linked,
+            )
+            .map_err(|e| vec![e])
+        },
     )?;
     hooks.check_lock(&lock)
 }

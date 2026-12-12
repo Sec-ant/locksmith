@@ -17,6 +17,7 @@ pub struct Inspection {
     /// Counts for the recorded graph and the part reachable from workspaces.
     pub summary: InspectionSummary,
     /// Matching policy used for peer findings.
+    #[serde(flatten, serialize_with = "serialize_peer_policy")]
     pub peer_policy: crate::PeerVersionMatching,
     /// Peer findings grouped by requirement and outcome.
     pub peers: Vec<PeerGroup>,
@@ -24,6 +25,25 @@ pub struct Inspection {
     pub multiplicity: Vec<PackageInstances>,
     /// Recorded local links whose target has no matching importer.
     pub external_links: BTreeSet<ExternalLink>,
+}
+
+// Keep the published peerPolicy family stable for existing report consumers.
+// Only newer pnpm 12 runners need a more specific comparator policy.
+fn serialize_peer_policy<S: serde::Serializer>(
+    policy: &crate::PeerVersionMatching,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::PeerVersionMatching::{Pnpm12, Pnpm12Strict, Pnpm12UpdatedWildcards};
+    use serde::ser::SerializeMap;
+
+    let mut fields = serializer.serialize_map(None)?;
+    if matches!(policy, Pnpm12Strict | Pnpm12UpdatedWildcards) {
+        fields.serialize_entry("peerPolicy", &Pnpm12)?;
+        fields.serialize_entry("peerRangePolicy", policy)?;
+    } else {
+        fields.serialize_entry("peerPolicy", policy)?;
+    }
+    fields.end()
 }
 
 /// Sizes of the project graph before and after workspace reachability is considered.

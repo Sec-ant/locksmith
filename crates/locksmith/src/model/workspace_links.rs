@@ -12,6 +12,110 @@ pub(crate) fn same_link_pin(left: &str, right: &str) -> bool {
     left == right || matches!((left, right), ("link:", "link:.") | ("link:.", "link:"))
 }
 
+// An extension declaration can retain the author's relative path spelling.
+pub(crate) fn same_link_target(spec: &str, pin: &str) -> bool {
+    if same_link_pin(spec, pin) {
+        return true;
+    }
+    let (Some(left), Some(right)) = (spec.strip_prefix("link:"), pin.strip_prefix("link:")) else {
+        return false;
+    };
+    same_path_target(left, right)
+}
+
+/// Local path evidence has distinct roots. A host-specific absolute path
+/// cannot be re-anchored to a workspace or home directory without more evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LocalPathIdentity {
+    Workspace(String),
+    Home(String),
+    Absolute(String),
+}
+
+pub(crate) fn local_path_identity(path: &str) -> LocalPathIdentity {
+    let path = path.replace('\\', "/");
+    if let Some(below) = path.strip_prefix("~/") {
+        return LocalPathIdentity::Home(graph::linked_importer(".", below));
+    }
+
+    // Use host path semantics: on POSIX, even "a:" is an ordinary directory.
+    let native = std::path::Path::new(&path);
+    let end = match native.components().next() {
+        Some(std::path::Component::RootDir) => 0,
+        #[cfg(windows)]
+        Some(std::path::Component::Prefix(prefix)) => {
+            if !native.is_absolute() {
+                // Drive-relative paths depend on that drive's working directory.
+                return LocalPathIdentity::Absolute(path);
+            }
+            prefix.as_os_str().len()
+        }
+        _ => return LocalPathIdentity::Workspace(graph::linked_importer(".", &path)),
+    };
+    let (root, rest) = path.split_at(end);
+    let normal = graph::linked_importer(".", rest);
+    let below = match normal.trim_start_matches("../") {
+        "." | ".." => "",
+        below => below,
+    };
+    LocalPathIdentity::Absolute(format!("{root}/{below}"))
+}
+
+pub(crate) fn same_path_target(left: &str, right: &str) -> bool {
+    left == right || local_path_identity(left) == local_path_identity(right)
+}
+
+/// Absolute directories used to interpret local file selectors from a workspace.
+/// No files are opened and symlinks are not followed.
+#[derive(Debug, Clone, Copy)]
+pub struct FileRoots<'a> {
+    /// Directory containing pnpm-lock.yaml.
+    pub lockfile_dir: &'a std::path::Path,
+    /// Home directory used by pnpm for `~/` selectors, when known.
+    pub home_dir: Option<&'a std::path::Path>,
+}
+
+impl FileRoots<'_> {
+    fn resolve(self, id: LocalPathIdentity) -> LocalPathIdentity {
+        let (root, relative) = match &id {
+            LocalPathIdentity::Workspace(path) => (self.lockfile_dir, path),
+            LocalPathIdentity::Home(path) if let Some(home) = self.home_dir => (home, path),
+            _ => return id,
+        };
+        root.join(relative)
+            .to_str()
+            .map(local_path_identity)
+            .unwrap_or(id)
+    }
+}
+
+pub(crate) fn same_file_target(left: &str, right: &str, roots: Option<FileRoots<'_>>) -> bool {
+    if left == right {
+        return true;
+    }
+    let (left, right) = (local_path_identity(left), local_path_identity(right));
+    left == right || roots.is_some_and(|roots| roots.resolve(left) == roots.resolve(right))
+}
+
+/// Split a file locator at the recorded path. pnpm can strip literal trailing
+/// parentheses from a package key, including groups that look like peers.
+pub(crate) fn recorded_file<'a>(
+    resolution: &Value,
+    locator: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let path = locator.strip_prefix("file:")?;
+    let recorded = if resolution["type"] == "directory" {
+        resolution["directory"].as_str()?
+    } else {
+        resolution["tarball"].as_str()?.strip_prefix("file:")?
+    };
+    let mut candidate = path;
+    while !same_path_target(recorded, candidate) {
+        candidate = pin::without_last_peer_suffix(candidate)?;
+    }
+    Some(path.split_at(candidate.len()))
+}
+
 pub(crate) fn injected(name: &str, manifest: &Value, configuration: &WorkspaceConfig) -> bool {
     manifest
         .get("dependenciesMeta")
@@ -141,15 +245,20 @@ impl<'a> FrozenWorkspace<'a> {
         let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
             (graph::linked_importer(importer, path), None)
         } else {
-            let (package, path) = pin::file_pin(name, version).ok_or_else(mismatch)?;
-            let resolution = &document["packages"][format!("{package}@file:{path}")]["resolution"];
-            let directory = resolution["directory"].as_str().ok_or_else(mismatch)?;
-            let target = graph::linked_importer(".", path);
-            if resolution["type"] != "directory" || graph::linked_importer(".", directory) != target
-            {
+            let (key, _) = super::schema::resolve_snapshot_record(
+                name,
+                pin::SnapshotLocator::from_raw(version).ok_or_else(mismatch)?,
+                graph::section(document, "snapshots"),
+                &mut String::new(),
+            )
+            .ok_or_else(mismatch)?;
+            let (package, locator) = pin::package_parts(key.into_str()).ok_or_else(mismatch)?;
+            let resolution = &document["packages"][key.package().as_str()]["resolution"];
+            if resolution["type"] != "directory" {
                 return Err(mismatch());
             }
-            (target, Some(package))
+            let (path, _) = recorded_file(resolution, locator).ok_or_else(mismatch)?;
+            (graph::linked_importer(".", path), Some(package))
         };
         let fits = if request.starts_with('.') {
             target == graph::linked_importer(importer, request)

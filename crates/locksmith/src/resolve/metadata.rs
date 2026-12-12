@@ -7,6 +7,40 @@ use crate::{
 };
 use serde_json::json;
 
+pub(crate) fn check_transitive_file_overrides(
+    doc: &Value,
+    config: &WorkspaceConfig,
+    registry: Option<&crate::RegistryMetadata>,
+    lockfile_dir: Option<&std::path::Path>,
+    patches: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(), LockfileError> {
+    if lockfile_dir.is_some_and(|dir| !dir.is_absolute()) {
+        return Err(LockfileError::InvalidDocument(
+            "lockfile directory must be absolute".into(),
+        ));
+    }
+    // Runners that check drive-like overrides do not expand transitive ~/ paths.
+    let roots = lockfile_dir.map(|lockfile_dir| crate::FileRoots {
+        lockfile_dir,
+        home_dir: None,
+    });
+    // Only competing overrides can require publication evidence. Defer hashing
+    // patch contents until such a declaration is actually needed.
+    let checked = std::cell::OnceCell::new();
+    manifest::check_transitive_file_overrides(doc, config, roots, |rules, key, group, name| {
+        super::published::frozen_file_declaration(
+            registry,
+            rules,
+            &doc["packages"][pin::package_key(key)],
+            key,
+            group,
+            name,
+            checked
+                .get_or_init(|| patch::ManifestNeutralPatches::from_recorded(config, patches, doc)),
+        )
+    })
+}
+
 pub(super) fn check_merge_settings(
     doc: &Value,
     config: &WorkspaceConfig,

@@ -1,5 +1,8 @@
+mod coverage;
+
 use super::{WorkspaceConfig, intersects, pin};
 use crate::model::config::NpmRangeSyntax;
+use coverage::Coverage;
 use std::{
     borrow::Cow,
     cell::OnceCell,
@@ -28,6 +31,56 @@ pub(crate) fn npm_range_membership(
     )
 }
 
+/// The native strict parser uses npm's normalized conjunctions, followed by
+/// the native version domain. Keep this separate from loose registry parsing.
+pub(crate) fn native_strict_range(text: &str) -> Option<node_semver::Range> {
+    native_range_from_sets(&parse_branches_in_domain(
+        text,
+        NpmRangeSyntax::OrderedWildcards,
+        ComparatorDomain::Native,
+    )?)
+}
+
+fn native_range_from_sets(sets: &ComparatorSets) -> Option<node_semver::Range> {
+    use node_semver::Range;
+    let mut alternatives = Vec::new();
+    let mut any = false;
+    for set in sets {
+        any |= set == &[None];
+        let mut current = Some(Range::any());
+        for bound in set.iter().flatten() {
+            let prefix = match bound.operator {
+                Operator::Equal => "=",
+                Operator::Greater => ">",
+                Operator::GreaterEqual => ">=",
+                Operator::Less => "<",
+                Operator::LessEqual => "<=",
+            };
+            let version = bound.version.to_string();
+            let term = Range::parse(format!("{prefix}{version}")).ok()?;
+            current = current.and_then(|old| old.intersect(&term));
+        }
+        if let Some(range) = current {
+            alternatives.push(range);
+        }
+    }
+    if any {
+        return Some(Range::any());
+    }
+    match alternatives.len() {
+        0 => Range::parse("<0.0.0-0").ok(),
+        1 => alternatives.pop(),
+        _ => Range::parse(
+            alternatives
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" || "),
+        )
+        .ok(),
+    }
+}
+
 pub(crate) fn npm_version_valid(version: &str) -> bool {
     parse_npm_version(version).is_some()
 }
@@ -38,30 +91,82 @@ pub(crate) fn npm_version_valid(version: &str) -> bool {
 pub(super) struct DeclarationRange {
     version: OnceCell<Option<js_semver::Version>>,
     npm: OnceCell<Option<NpmRange>>,
+    native: OnceCell<Option<node_semver::Range>>,
 }
 
 pub(super) struct OverrideRange<'a> {
     text: &'a str,
     syntax: Option<NpmRangeSyntax>,
     npm: Option<NpmRange>,
+    strict_native: bool,
+    legacy_ranking_bounds: bool,
+    native: Option<node_semver::Range>,
+    native_sets: Option<ComparatorSets>,
+    coverage: OnceCell<Option<Coverage>>,
 }
 
 impl PartialEq for OverrideRange<'_> {
     fn eq(&self, other: &Self) -> bool {
         // Even exact selectors can intersect a runner-specific declaration
         // differently, so the source declaration grammar is part of identity.
-        self.text == other.text && self.syntax == other.syntax
+        self.text == other.text
+            && self.syntax == other.syntax
+            && self.strict_native == other.strict_native
+            && self.legacy_ranking_bounds == other.legacy_ranking_bounds
     }
 }
 
 impl<'a> OverrideRange<'a> {
     pub(super) fn new(text: &'a str, config: &WorkspaceConfig) -> Self {
-        let syntax = config.runner_semantics().npm_range_syntax();
+        let policy = config.runner_semantics();
+        let syntax = policy.npm_range_syntax();
         let npm = syntax.and_then(|syntax| NpmRange::parse_with_syntax(text, syntax));
-        Self { text, syntax, npm }
+        let strict_native = policy.strict_native_semver_ranges();
+        let native_sets = strict_native
+            .then(|| {
+                parse_branches_in_domain(
+                    text,
+                    NpmRangeSyntax::OrderedWildcards,
+                    ComparatorDomain::Native,
+                )
+            })
+            .flatten();
+        let native = native_sets.as_ref().and_then(native_range_from_sets);
+        let legacy_ranking_bounds = strict_native
+            && !policy.updated_native_wildcards()
+            && text.contains(['<', '>'])
+            && text.contains(['*', 'x', 'X']);
+        Self {
+            text,
+            syntax,
+            npm,
+            strict_native,
+            legacy_ranking_bounds,
+            native,
+            native_sets,
+            coverage: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn is_wildcard(&self) -> bool {
+        matches!(self.text.trim(), "" | "*")
     }
 
     pub(super) fn intersects(&self, declaration: &str, parsed: &DeclarationRange) -> bool {
+        if self.strict_native {
+            return self.text.is_empty()
+                || self.text == declaration
+                || self
+                    .native
+                    .as_ref()
+                    .zip(
+                        parsed
+                            .native
+                            .get_or_init(|| native_strict_range(declaration))
+                            .as_ref(),
+                    )
+                    .is_some_and(|(left, right)| left.allows_any(right));
+        }
         let Some(syntax) = self.syntax else {
             return intersects(Some(self.text), declaration);
         };
@@ -84,8 +189,7 @@ impl<'a> OverrideRange<'a> {
             .is_some_and(|other| npm_intersects(range, other))
     }
 
-    /// Use the same grammar for applicability and ranking. Keep the
-    /// asymmetric treatment of an unconditional selector used by pnpm.
+    /// Overlap-based precedence treats an unconditional selector asymmetrically.
     pub(super) fn intersects_selector(&self, other: Option<&Self>) -> bool {
         if self.syntax.is_none() {
             return intersects(Some(self.text), other.map_or("", |r| r.text));
@@ -102,7 +206,58 @@ impl<'a> OverrideRange<'a> {
                 .is_some_and(|(left, right)| npm_intersects(left, right))
     }
 
+    pub(super) fn covers(&self, other: Option<&Self>) -> bool {
+        if self.text.trim().is_empty() {
+            return true;
+        }
+        let Some(other) = other else { return false };
+        if other.text.trim().is_empty() {
+            return false;
+        }
+        match (self.coverage(), other.coverage()) {
+            (Some(dom), Some(sub)) => dom.covers(sub),
+            (None, None) => self.text.trim() == other.text.trim(),
+            _ => false,
+        }
+    }
+
+    fn coverage(&self) -> Option<&Coverage> {
+        self.coverage
+            .get_or_init(|| {
+                if !self.strict_native {
+                    // JS ranking operates on semver.Range.set, which
+                    // canonicalizes the union just like the JS membership path.
+                    return self
+                        .npm
+                        .as_ref()
+                        .map(|range| Coverage::new(&range.parsed, coverage::IdentifierPolicy::Js));
+                }
+                self.native.as_ref()?;
+                if self.legacy_ranking_bounds {
+                    let sets = parse_branches_in_domain(
+                        self.text,
+                        NpmRangeSyntax::OrderedWildcards,
+                        ComparatorDomain::LegacyRanking,
+                    )?;
+                    return Some(Coverage::new(&sets, coverage::IdentifierPolicy::Native));
+                }
+                // Reuse the validated source branches, retaining any
+                // prerelease arms discarded by canonical membership.
+                self.native_sets
+                    .as_ref()
+                    .map(|sets| Coverage::new(sets, coverage::IdentifierPolicy::Native))
+            })
+            .as_ref()
+    }
+
     fn matches_release(&self, version: &str) -> bool {
+        if self.strict_native {
+            return self
+                .native
+                .as_ref()
+                .zip(version.parse::<node_semver::Version>().ok())
+                .is_some_and(|(range, version)| range.satisfies(&version));
+        }
         if self.syntax.is_some() {
             self.npm
                 .as_ref()
@@ -384,17 +539,34 @@ fn null_set(set: &ComparatorSet) -> bool {
         .is_some_and(|c| c.operator == Operator::Less && c.version.to_string() == "0.0.0-0")
 }
 
-fn parse_extended(text: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSets> {
+fn parse_branches(text: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSets> {
+    parse_branches_in_domain(text, syntax, ComparatorDomain::Npm)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComparatorDomain {
+    Npm,
+    Native,
+    LegacyRanking,
+}
+
+fn parse_branches_in_domain(
+    text: &str,
+    syntax: NpmRangeSyntax,
+    domain: ComparatorDomain,
+) -> Option<ComparatorSets> {
     // Rust and js-semver accept NEL as whitespace; ECMAScript does not.
-    if text.contains('\u{0085}') {
+    if text.contains('') {
         return None;
     }
-    // Keep every OR arm. In npm strict mode a malformed arm invalidates the
-    // whole range, even when another arm is ANY or the null set.
-    let mut sets = text
-        .split("||")
-        .map(|arm| parse_arm(arm, syntax))
-        .collect::<Option<Vec<_>>>()?;
+    text.split("||")
+        .map(|arm| parse_arm(arm, syntax, domain))
+        .collect()
+}
+
+fn parse_extended(text: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSets> {
+    // Validate every OR arm before canonicalizing ANY and null sets.
+    let mut sets = parse_branches(text, syntax)?;
     if sets.iter().any(|set| !null_set(set)) {
         sets.retain(|set| !null_set(set));
     } else {
@@ -469,6 +641,42 @@ fn version_build(atom: &str) -> Option<&str> {
         return None;
     }
     Some(version)
+}
+
+/// Validate every strict native operand before the conjunction can
+/// simplify into an empty set, while retaining npm's normalized semantics.
+/// pnpm's strict wrapper already desugars ordered major wildcards to null
+/// from 12.22; the underlying loose native range behavior differs.
+fn parse_domain_atom(
+    atom: &str,
+    syntax: NpmRangeSyntax,
+    domain: ComparatorDomain,
+) -> Option<ComparatorSet> {
+    // Before 12.28 the subset ranker used native ordered wildcard bounds,
+    // while strict applicability already treated an ordered major wildcard as empty.
+    let ordered_wildcard = |body: &str| {
+        matches!(
+            body.trim_start_matches('v').split('.').next(),
+            Some("*" | "x" | "X")
+        )
+    };
+    let parsed = if domain == ComparatorDomain::LegacyRanking
+        && atom.strip_prefix(['>', '<']).is_some_and(ordered_wildcard)
+    {
+        parse_normalized(&atom.parse::<node_semver::Range>().ok()?.to_string())?
+    } else {
+        parse_versioned_atom(atom, syntax)?
+    };
+    if domain != ComparatorDomain::Npm {
+        for bound in parsed.iter().flatten() {
+            bound
+                .version
+                .to_string()
+                .parse::<node_semver::Version>()
+                .ok()?;
+        }
+    }
+    Some(parsed)
 }
 
 fn parse_versioned_atom(atom: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
@@ -573,11 +781,11 @@ fn hyphen_endpoint(endpoint: &str, upper: bool) -> Option<Cow<'_, str>> {
 /// js-semver for every complete comparator expression, preserving AND
 /// rather than treating individual expressions as ranges whose answers
 /// can be unioned.
-fn parse_arm(arm: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
+fn parse_arm(arm: &str, syntax: NpmRangeSyntax, domain: ComparatorDomain) -> Option<ComparatorSet> {
     let arm = arm.trim_matches(npm_whitespace);
     // Common exact, partial, caret, and tilde ranges have one atom.
     if !arm.contains('+') && !arm.chars().any(npm_whitespace) {
-        return parse_versioned_atom(arm, syntax);
+        return parse_domain_atom(arm, syntax, domain);
     }
     // npm collapses whitespace before removing build metadata. A detached
     // build token can therefore leave extra separator whitespace behind.
@@ -637,7 +845,10 @@ fn parse_arm(arm: &str, syntax: NpmRangeSyntax) -> Option<ComparatorSet> {
     let mut seen = BTreeSet::new();
     let mut comparators = Vec::new();
     for atom in atoms {
-        for comparator in parse_versioned_atom(&atom, syntax)?.into_iter().flatten() {
+        for comparator in parse_domain_atom(&atom, syntax, domain)?
+            .into_iter()
+            .flatten()
+        {
             if seen.insert(comparator.clone()) {
                 comparators.push(Some(comparator));
             }
@@ -901,6 +1112,12 @@ impl<'a> OverrideParent<'a> {
         }
     }
 
+    pub(super) fn covers(&self, other: &Self) -> bool {
+        self.range
+            .as_ref()
+            .is_none_or(|range| range.covers(other.range.as_ref()))
+    }
+
     pub(crate) fn matches(&self, name: Option<&str>, version: Option<&str>) -> bool {
         name == Some(self.name)
             && self
@@ -913,6 +1130,77 @@ impl<'a> OverrideParent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_native_range_preserves_validity_and_conjunction() {
+        for (range, version, accepted) in [
+            ("> =1.0.0", "1.2.0", true),
+            ("> =1.0.0", "0.9.0", false),
+            (">1.0.0 <=1.2.0", "1.2.0", true),
+            (">=2.0.0 <1.0.0", "2.1.0", false),
+            (">=2.0.0 <1.0.0 || ^4", "4.1.0", true),
+            ("^1.0.0-alpha", "1.0.0-alpha.1", true),
+            ("^1.0.0", "1.0.0-alpha.1", false),
+            ("*", "3.0.0", true),
+        ] {
+            assert_eq!(
+                native_strict_range(range)
+                    .unwrap()
+                    .satisfies(&version.parse().unwrap()),
+                accepted
+            );
+        }
+        assert!(native_strict_range("latest").is_none());
+        assert!(native_strict_range("1.0.900719925474100").is_none());
+        assert!(native_strict_range("* || 1.0.900719925474100").is_none());
+    }
+
+    #[test]
+    fn strict_native_override_wildcards_keep_union_conjunctions() {
+        for (runner, broad_ranking) in [
+            ("12.22.0", true),
+            ("12.27.0", true),
+            ("12.28.0", false),
+            ("12.29.0", false),
+        ] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &serde_json::json!({}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            let ordered = OverrideRange::new(">*", &config);
+            let stable = OverrideRange::new("^1", &config);
+            assert!(!ordered.matches_release("1.2.0"));
+            assert!(!ordered.matches_release("0.0.0"));
+            assert_eq!(ordered.covers(Some(&stable)), broad_ranking);
+            let union = OverrideRange::new(">* || ^4", &config);
+            assert!(union.matches_release("4.1.0"));
+            assert!(!union.matches_release("1.2.0"));
+        }
+    }
+
+    #[test]
+    fn selector_bound_containment_distinguishes_unconditional_ranges_and_tags() {
+        for runner in ["12.22.0", "11.28.13"] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &serde_json::json!({}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            let any = OverrideRange::new("", &config);
+            let tag = OverrideRange::new("latest", &config);
+            let other_tag = OverrideRange::new("next", &config);
+            let range = OverrideRange::new("^1", &config);
+            assert!(any.covers(None));
+            assert!(any.covers(Some(&tag)));
+            assert!(!range.covers(None));
+            assert!(!range.covers(Some(&any)));
+            assert!(tag.covers(Some(&tag)));
+            assert!(!tag.covers(Some(&other_tag)));
+            assert!(!tag.covers(Some(&range)));
+            assert!(!range.covers(Some(&tag)));
+        }
+    }
 
     #[test]
     fn npm_long_union_retains_all_alternatives_and_wildcard_semantics() {

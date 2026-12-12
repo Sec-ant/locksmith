@@ -40,15 +40,14 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
             })
             .is_some_and(|context| {
                 context.iter().all(|(name, value)| {
-                    name == "patch_hash"
-                        || self.environments.get(scope, name).is_none_or(|actual| {
-                            actual == value
-                                || (self.policy.lock.dedupe_peers
-                                    && !actual.starts_with("link:")
-                                    && !value.starts_with("link:")
-                                    && package_key(actual) == package_key(value)
-                                    && hash_in_key(actual) == hash_in_key(value))
-                        })
+                    self.environments.get(scope, name).is_none_or(|actual| {
+                        actual == value
+                            || (self.policy.lock.dedupe_peers
+                                && !actual.starts_with("link:")
+                                && !value.starts_with("link:")
+                                && package_key(actual) == package_key(value)
+                                && hash_in_key(actual) == hash_in_key(value))
+                    })
                 })
             })
     }

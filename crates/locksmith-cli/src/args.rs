@@ -320,6 +320,10 @@ pub struct ValidateArgs {
     #[arg(long)]
     pub workspace: bool,
 
+    /// Look up missing published dependency ranges for competing local overrides
+    #[arg(long, requires = "workspace")]
+    pub allow_network: bool,
+
     /// Fail if any snapshots or packages are unreachable from importers
     #[arg(long)]
     pub no_orphans: bool,

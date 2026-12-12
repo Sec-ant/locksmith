@@ -1,5 +1,9 @@
 //! Build provider scopes and interpret aliased dependency references.
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crate::{Value, model::graph, model::pin, model::schema};
 
@@ -14,9 +18,43 @@ pub(crate) fn importer_providers(
 }
 
 pub(crate) fn importer_providers_from<'a>(
+    get: impl FnMut(&str) -> Option<&'a Value>,
+    id: &str,
+    inherit_root: bool,
+) -> BTreeMap<String, String> {
+    importer_providers_filtered(get, id, inherit_root, |_, _| true)
+}
+
+// Select only names that participate in a peer constraint, preserving the
+// precedence of direct declarations and aliases, including local shadowing.
+pub(crate) fn peer_provider_subset(
+    importers: &Value,
+    id: &str,
+    inherit_root: bool,
+    names: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let scope = importer_providers_filtered(
+        |path| importers.get(path),
+        id,
+        inherit_root,
+        |name, reference| {
+            names.contains(name)
+                || alias_binding(reference).is_some_and(|(target, _)| names.contains(target))
+        },
+    );
+    let mut canonical = match canonical_providers(&scope) {
+        Cow::Borrowed(_) => scope,
+        Cow::Owned(canonical) => canonical,
+    };
+    canonical.retain(|name, _| names.contains(name));
+    canonical
+}
+
+fn importer_providers_filtered<'a>(
     mut get: impl FnMut(&str) -> Option<&'a Value>,
     id: &str,
     inherit_root: bool,
+    keep: impl Fn(&str, &str) -> bool,
 ) -> BTreeMap<String, String> {
     let mut scope = BTreeMap::new();
     for path in [(inherit_root && id != ".").then_some("."), Some(id)]
@@ -27,7 +65,13 @@ pub(crate) fn importer_providers_from<'a>(
         for group in schema::DEPENDENCY_GROUPS {
             for (name, dep) in graph::section(record, group).into_iter().flatten() {
                 if let Some(pin) = dep["version"].as_str() {
-                    scope.insert(name.clone(), root_provider(path, pin));
+                    if keep(name, pin) {
+                        scope.insert(name.clone(), root_provider(path, pin));
+                    } else {
+                        // A later local declaration may hide a root alias
+                        // that was relevant even though this binding is not.
+                        scope.remove(name);
+                    }
                 }
             }
         }
@@ -46,15 +90,19 @@ pub(crate) fn canonical_providers(
         if providers.contains_key(name) {
             continue;
         }
-        let replace = result.get(name).is_none_or(|old| {
-            matches!((pin::package_key(old).parse::<node_semver::Version>(), pin::package_key(version).parse::<node_semver::Version>()),
-                (Ok(old), Ok(new)) if new > old)
-        });
+        let replace = result
+            .get(name)
+            .is_none_or(|old| alias_version_order(version, old) == Some(Ordering::Greater));
         if replace {
             result.to_mut().insert(name.into(), version.into());
         }
     }
     result
+}
+
+pub(crate) fn alias_version_order(left: &str, right: &str) -> Option<Ordering> {
+    let release = |pin: &str| pin::package_key(pin).parse::<node_semver::Version>().ok();
+    Some(release(left)?.cmp(&release(right)?))
 }
 
 /// A file alias can coexist with a registry peer under its real name. Switching
@@ -103,6 +151,53 @@ fn alias_binding(reference: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::{bound_reference, canonical_providers};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn projected_scope_is_exactly_the_full_canonical_scope_filtered() {
+        use super::{importer_providers, peer_provider_subset};
+        use serde_json::json;
+        use std::collections::BTreeSet;
+        let importers = json!({
+            ".":{"dependencies":{
+                "alias":{"version":"target@1.0.0"},
+                "alt":{"version":"target@2.0.0"},
+                "existing":{"version":"target@3.0.0"},
+                "explicit":{"version":"1.0.0"},
+                "alias-explicit":{"version":"explicit@2.0.0"},
+                "link":{"version":"link:packages/shared"},
+                "ignore":{"version":"1.0.0"}
+            }},
+            "app":{"dependencies":{
+                "alias":{"version":"different@3.0.0"},
+                "alt":{"version":"4.0.0"},
+                "link":{"version":"link:../other"}
+            },"devDependencies":{"existing":{"version":"target@4.0.0"}}}
+        });
+        for id in [".", "app", "missing"] {
+            for inherit in [false, true] {
+                let full = importer_providers(&importers, id, inherit);
+                let canonical = canonical_providers(&full);
+                for names in [
+                    BTreeSet::new(),
+                    ["target"].into_iter().map(str::to_owned).collect(),
+                    ["target", "alias", "explicit", "link", "different"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ] {
+                    let expected: BTreeMap<_, _> = canonical
+                        .iter()
+                        .filter(|(name, _)| names.contains(*name))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    assert_eq!(
+                        peer_provider_subset(&importers, id, inherit, &names),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn file_package_alias_supplies_the_named_peer_even_with_an_at_sign_in_the_path() {

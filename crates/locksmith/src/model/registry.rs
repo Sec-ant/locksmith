@@ -238,7 +238,8 @@ pub(super) fn registry_tarball(registry: &str, name: &str, version: &str) -> Str
 #[derive(Debug, Default, Clone)]
 pub struct RegistryMetadata {
     pub(crate) hook_processed: bool,
-    pub(crate) unavailable_manifests: BTreeSet<String>,
+    unavailable_manifests: BTreeSet<String>,
+    originals: BTreeMap<String, Value>,
     pub(crate) releases: BTreeMap<String, Publication>,
     selections: Selections,
     direct_selections: Option<Selections>,
@@ -263,11 +264,77 @@ impl RegistryMetadata {
         }
     }
 
+    /// Attach the published manifest to a release inserted after processing
+    /// [`Self::for_pnpmfile`] hooks. Frozen local overrides use the ranges
+    /// before package extensions and `readPackage` rewrites.
+    ///
+    /// # Errors
+    /// Rejects a different package, distribution, or conflicting publication.
+    pub fn record_original(&mut self, mut original: Value) -> Result<(), LockfileError> {
+        let invalid = || {
+            LockfileError::InvalidDocument(
+                "original manifest does not match the registered publication".into(),
+            )
+        };
+        let name = original["name"].as_str().ok_or_else(invalid)?;
+        let version = original["version"].as_str().ok_or_else(invalid)?;
+        let key = format!("{name}@{version}");
+        let published = self.releases.get(&key).ok_or_else(invalid)?;
+        if !self.hook_processed || published.manifest["dist"] != original["dist"] {
+            return Err(invalid());
+        }
+        // Keep the inputs to declaration projection, including the verified
+        // identity used by parent-qualified overrides.
+        original
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .retain(|field, _| {
+                matches!(
+                    field.as_str(),
+                    "name"
+                        | "version"
+                        | "dependencies"
+                        | "optionalDependencies"
+                        | "peerDependencies"
+                        | "peerDependenciesMeta"
+                        | "bundleDependencies"
+                        | "bundledDependencies"
+                )
+            });
+        if self
+            .originals
+            .get(&key)
+            .is_some_and(|previous| previous != &original)
+        {
+            return Err(invalid());
+        }
+        self.originals.insert(key, original);
+        Ok(())
+    }
+
+    pub(crate) fn original_manifest<'a>(
+        &'a self,
+        key: &str,
+        publication: &'a Publication,
+    ) -> Option<&'a Value> {
+        if self.hook_processed {
+            self.originals.get(key)
+        } else {
+            Some(&publication.manifest)
+        }
+    }
+
     /// Record an unsuccessful original-manifest lookup during convergence.
     /// The installed edge remains usable, and other packages can still converge.
     pub fn skip_manifest(&mut self, name: &str, version: &str) {
-        self.unavailable_manifests
-            .insert(format!("{name}@{version}"));
+        let key = format!("{name}@{version}");
+        if !self.releases.contains_key(&key) {
+            self.unavailable_manifests.insert(key);
+        }
+    }
+
+    pub(crate) fn manifest_unavailable(&self, key: &str) -> bool {
+        self.unavailable_manifests.contains(key)
     }
 
     pub(crate) fn selected(&self, name: &str, selector: &str) -> Option<&String> {
@@ -448,6 +515,7 @@ impl RegistryMetadata {
                 .or_default()
                 .insert(selector.to_owned(), key.clone());
         }
+        self.unavailable_manifests.remove(&key);
         self.releases.entry(key).or_insert(Publication {
             resolution,
             manifest,

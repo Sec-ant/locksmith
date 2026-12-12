@@ -134,9 +134,20 @@ impl<'a> RunnerSemantics<'a> {
         })
     }
 
+    /// Native workspace, overrides and peer inspection began validating strict
+    /// semver grammar in 12.22, separately from loose registry resolution.
+    pub(crate) fn strict_native_semver_ranges(self) -> bool {
+        self.major_at_least(12) && self.at_least((12, 22, 0))
+    }
+
+    /// pnpm 12.28 updates the native wildcard comparator bounds.
+    pub(crate) fn updated_native_wildcards(self) -> bool {
+        self.major_at_least(12) && self.at_least((12, 28, 0))
+    }
+
     /// Default override tie-breaking rule; explicit API overrides may replace it.
     pub fn override_tie_break(self) -> OverrideTieBreak {
-        if self.major_at_least(12) {
+        if self.major_at_least(12) || self.subset_override_precedence() {
             OverrideTieBreak::First
         } else {
             OverrideTieBreak::Last
@@ -214,6 +225,11 @@ impl<'a> RunnerSemantics<'a> {
         self.major(12)
     }
 
+    /// Whether a nested provider alias can qualify by its published name alone.
+    pub(crate) fn peer_alias_by_real_name(self) -> Option<bool> {
+        self.version.map(|_| self.at_least((11, 8, 0)))
+    }
+
     /// Whether the runner supports per-project optional peer scopes.
     pub fn project_scoped_optional_peers(self) -> bool {
         self.backported((11, 28, 12), (12, 19, 0))
@@ -274,6 +290,15 @@ impl<'a> RunnerSemantics<'a> {
     /// Whether an empty external importer can be omitted.
     pub fn omits_empty_external_importer(self) -> bool {
         !self.major(12) || self.at_least((12, 8, 0))
+    }
+
+    /// pnpm 11.29 and 12.23 check local transitive paths against workspace rules.
+    pub(crate) fn verifies_transitive_file_paths(self) -> bool {
+        self.backported((11, 29, 0), (12, 23, 0))
+    }
+
+    pub(crate) fn supports_transitive_home_files(self) -> bool {
+        self.version.is_some() && !self.verifies_transitive_file_paths()
     }
 
     /// Relative catalog workspace links are rooted at the workspace as of 12.18.
@@ -407,6 +432,11 @@ impl<'a> RunnerSemantics<'a> {
     /// Whether legacy root manifest and project npmrc settings apply.
     pub fn legacy_settings(self) -> bool {
         self.version.is_none_or(|v| v.major() < 11)
+    }
+
+    /// Whether the project workspace YAML can supply the default registry.
+    pub fn workspace_yaml_registry(self) -> bool {
+        self.modern_or_unknown((11, 10, 0))
     }
 
     /// Workspace YAML input policy, with the narrow 10.5 transition.

@@ -269,3 +269,215 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
             .is_some()
     );
 }
+
+#[test]
+fn an_optional_override_cannot_authorize_a_production_extension_pin() {
+    let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
+    for rule in ["host>leaf:optional", "host>leaf@^1:optional"] {
+        let overrides = json!({rule:"2.0.0"});
+        let cfg = WorkspaceConfig::from_pnpm_version(
+            &json!({"overrides":overrides,"packageExtensions":extensions}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let context = RepairContext {
+            manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        // pnpm 12's checksum for the production extension above.
+        let mut doc = json!({
+            "lockfileVersion":"9.0","overrides":overrides,
+            "packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}
+        });
+        assert_eq!(
+            repair(&doc.to_string(), &context).unwrap().project(),
+            Some(&doc)
+        );
+        doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "2.0.0".into();
+        assert!(matches!(
+            repair(&doc.to_string(), &context),
+            Err(LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn repair_checks_snapshot_groups_and_peer_evidence_before_rewriting_extensions() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    use sha2::{Digest, Sha256};
+    let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
+    let overrides = json!({"host>leaf:prod":"2.0.0"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":overrides,"packageExtensions":extensions}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut registry = RegistryMetadata::default();
+    registry.insert(
+        &RegistryRequest::Manifest { name:"host".into(), version:"1.0.0".into() },
+        json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+        "https://example.org/", false,
+    ).unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: Some(&registry),
+        no_orphans: false,
+    };
+    let mut doc = json!({
+        "lockfileVersion":"9.0","overrides":overrides,
+        "packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"host@1.0.0":{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+        "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"2.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}
+    });
+    assert_eq!(
+        repair(&doc.to_string(), &context).unwrap().project(),
+        Some(&doc)
+    );
+    let mut duplicate = doc.clone();
+    duplicate["snapshots"]["host@1.0.0"]["optionalDependencies"] = json!({"leaf":"1.0.0"});
+    assert!(matches!(
+        repair(&duplicate.to_string(), &context),
+        Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == ["snapshots", "host@1.0.0", "leaf"]
+    ));
+    doc["packages"]["leaf@2.0.0"]["resolution"]["integrity"] = integrity.into();
+    doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = "1.0.0".into();
+    let repaired = repair(&doc.to_string(), &context).unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
+        "2.0.0"
+    );
+    let hash = format!("{:x}", Sha256::digest("leaf@1.0.0"));
+    let version = format!("1.0.0({})", &hash[..32]);
+    let instance = format!("host@{version}");
+    doc["importers"]["."]["dependencies"]["host"]["version"] = version.into();
+    doc["packages"]["host@1.0.0"]["peerDependencies"] = json!({"leaf":"*"});
+    doc["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host@1.0.0");
+    doc["snapshots"][&instance] = json!({"dependencies":{"leaf":"1.0.0"}});
+    let result = repair(&doc.to_string(), &context);
+    assert!(
+        matches!(&result, Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == &["snapshots", "host@1.0.0", "leaf"]),
+        "the lock has peer metadata missing from the publication: {result:?}"
+    );
+
+    // With matching metadata the digest binds leaf@1, even though the
+    // ordinary override would otherwise select leaf@2.
+    let mut peer_registry = RegistryMetadata::default();
+    peer_registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "host".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"host","version":"1.0.0","peerDependencies":{"leaf":"*"},
+            "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let context = RepairContext {
+        registry: Some(&peer_registry),
+        ..context
+    };
+    assert_eq!(
+        repair(&doc.to_string(), &context).unwrap().project(),
+        Some(&doc)
+    );
+
+    // A digest for a different provider cannot authorize rewriting this edge.
+    let mismatched = format!("{:x}", Sha256::digest("leaf@2.0.0"));
+    let version = format!("1.0.0({})", &mismatched[..32]);
+    let other = format!("host@{version}");
+    doc["importers"]["."]["dependencies"]["host"]["version"] = version.into();
+    doc["snapshots"][&other] = doc["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&instance)
+        .unwrap();
+    let result = repair(&doc.to_string(), &context);
+    assert!(
+        matches!(&result, Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == &["snapshots", other.as_str(), "leaf"]),
+        "a published ordinary edge cannot change under an unverified peer hash: {result:?}"
+    );
+}
+
+#[test]
+fn repair_retains_a_fixed_ordinary_tag_only_with_its_recorded_peer_binding() {
+    let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
+    let overrides = json!({"host>leaf:prod":"latest"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":overrides,"packageExtensions":extensions,"autoInstallPeers":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    for (host, external) in [
+        ("host@1.0.0(a@1.0.0)", false),
+        ("host@1.0.0(a@1.0.0)(leaf@1.0.0)", true),
+        // pnpm 12.29 encodes the same two provider sets at peersSuffixMaxLength: 4.
+        ("host@1.0.0(d0d44043b0c3a8f48821779854a87e23)", false),
+        ("host@1.0.0(4e45d1a11ef755262dc62c70e6286b4c)", true),
+    ] {
+        let mut dependencies = json!({"a":{"specifier":"1.0.0","version":"1.0.0"},"host":{"specifier":"1.0.0","version":host.strip_prefix("host@").unwrap()}});
+        let mut declared = json!({"host":"1.0.0","a":"1.0.0"});
+        if external {
+            dependencies["leaf"] = json!({"specifier":"1.0.0","version":"1.0.0"});
+            declared["leaf"] = json!("1.0.0");
+        }
+        let context = RepairContext {
+            manifests: &BTreeMap::from([(".".into(), json!({"dependencies":declared}))]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let mut doc = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+            "overrides":overrides,"packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+            "importers":{".":{"dependencies":dependencies}},
+            "packages":{"host@1.0.0":{"resolution":{},"peerDependencies":{"a":"*","leaf":"*"}},"a@1.0.0":{"resolution":{}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+            "snapshots":{host:{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},"a@1.0.0":{},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
+        let source = doc.to_string();
+        assert_eq!(
+            repair(&source, &context)
+                .unwrap()
+                .to_yaml(Default::default())
+                .unwrap(),
+            source
+        );
+        if external {
+            doc["snapshots"][host]["dependencies"]["leaf"] = "2.0.0".into();
+            assert!(matches!(
+                repair(&doc.to_string(), &context),
+                Err(LockfileError::ResolutionRequired { .. })
+            ));
+        }
+        doc["snapshots"][host]["dependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf");
+        assert!(matches!(
+            repair(&doc.to_string(), &context),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+    }
+}

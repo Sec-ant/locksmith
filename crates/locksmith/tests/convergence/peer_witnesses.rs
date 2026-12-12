@@ -415,3 +415,76 @@ fn a_sibling_that_initially_shares_an_importer_pin_keeps_its_own_instance() {
         );
     }
 }
+
+#[test]
+fn required_peer_metadata_needs_the_same_preexisting_entry_on_its_artifact() {
+    use locksmith::{
+        ConvergeOptions, Lockfile, LockfileError, RegistryMetadata, RegistryRequest,
+        WorkspaceConfig, converge,
+    };
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let before = json!({"host>leaf:prod":"2.0.0"});
+    let after = json!({"host>leaf:peer":"^1"});
+    let config = |rules| {
+        WorkspaceConfig::from_pnpm_version(&json!({"overrides":rules}), &"12.29.0".parse().unwrap())
+            .unwrap()
+    };
+    let old_config = config(&before);
+    let new_config = config(&after);
+    let make = |rules: &serde_json::Value, provided: Option<bool>| {
+        let mut pkg =
+            json!({"resolution":{"integrity":integrity},"peerDependencies":{"leaf":"^1"}});
+        if let Some(flag) = provided {
+            pkg["peerDependenciesMeta"]["leaf"] = json!({"optional":flag});
+        }
+        Lockfile::parse(&json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},"overrides":rules,
+            "importers":{".":{"dependencies":{"host":{"specifier":"5.0.0","version":"5.0.0(leaf@1.0.0)"},"leaf":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@5.0.0":pkg,"leaf@1.0.0":{"resolution":{}}},"snapshots":{"host@5.0.0(leaf@1.0.0)":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}}).to_string()).unwrap()
+    };
+    for authored in [None, Some(false), Some(true)] {
+        let mut publication = json!({"name":"host","version":"5.0.0","peerDependencies":{"leaf":"^1"},"dist":{"integrity":integrity,"tarball":"https://registry.example/host/-/host-5.0.0.tgz"}});
+        if let Some(flag) = authored {
+            publication["peerDependenciesMeta"]["leaf"] = json!({"optional":flag});
+        }
+        let mut evidence = RegistryMetadata::default();
+        evidence
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "5.0.0".into(),
+                },
+                publication,
+                "https://registry.example/",
+                false,
+            )
+            .unwrap();
+        let options = ConvergeOptions {
+            configuration: Some(&new_config),
+            baseline_configuration: Some(&old_config),
+            registry: Some(&evidence),
+            ..Default::default()
+        };
+        let native = authored.filter(|flag| *flag);
+        for (prior, current, admits) in [
+            (native, native, true),
+            (None, Some(false), false),
+            (Some(false), Some(false), native.is_none()),
+        ] {
+            let base = make(&before, prior);
+            let candidate = make(&after, current);
+            let merged = converge(&base, &candidate, &[], options);
+            if admits {
+                let result = merged.unwrap();
+                assert_eq!(
+                    result.project().unwrap()["packages"]["host@5.0.0"],
+                    candidate.project().unwrap()["packages"]["host@5.0.0"]
+                );
+            } else {
+                assert!(matches!(
+                    merged,
+                    Err(LockfileError::ResolutionRequired { .. })
+                ));
+            }
+        }
+    }
+}

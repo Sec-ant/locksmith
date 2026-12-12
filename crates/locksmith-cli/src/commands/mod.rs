@@ -23,6 +23,12 @@ mod merge;
 mod repair;
 mod validate;
 
+fn lockfile_parent(file: &Path) -> &Path {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
     match command {
         Command::Merge(args) => match args.into_mode().map_err(UsageError)? {
@@ -149,22 +155,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                 ui,
             )
         }
-        Command::Validate(args) => {
-            let json = args.is_json();
-            let options = locksmith::ValidateOptions {
-                no_orphans: args.no_orphans,
-                canonical: args.canonical,
-                pnpm_major: args.pnpm_version.map(|v| v.major()),
-            };
-            validate::run(
-                &args.file,
-                args.workspace,
-                options,
-                workspace_root,
-                json,
-                ui,
-            )
-        }
+        Command::Validate(args) => validate::run(&args, workspace_root, ui),
         Command::Inspect(args) => {
             let json = args.is_json();
             inspect::run(&args.file, args.pnpm_version, json, workspace_root, ui)

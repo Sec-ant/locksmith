@@ -21,6 +21,18 @@ fn final_patch_contents_select_the_matching_instance_for_an_unversioned_selector
     };
     let old = make("01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee");
     let new = make("7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c");
+    // One side replaces the patch while the other removes it. Their identical
+    // peer pins do not select a compatible artifact without the final workspace.
+    let unpatched = lock(1, 1, false);
+    let Err(locksmith::LockfileError::Conflicts(conflicts)) = merge(&old, &new, &unpatched, None)
+    else {
+        panic!("competing patched and unpatched importer pins must conflict");
+    };
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c.path == ["importers", ".", "dependencies", "lib"])
+    );
     let manifests = BTreeMap::from([(
         ".".into(),
         json!({"dependencies":{"a":"*","b":"*","lib":"1.0.0"}}),
@@ -438,4 +450,211 @@ fn patch_selectors_use_the_release_version_recorded_for_a_tarball() {
         output.project().unwrap()["importers"]["."]["devDependencies"]["project"]["version"],
         reference
     );
+}
+
+const HOST_PATCH: &str =
+    "diff --git a/file.js b/file.js\n--- a/file.js\n+++ b/file.js\n@@ -1 +1 @@\n-old\n+new\n";
+
+fn patched_host_config(rule: &str) -> WorkspaceConfig {
+    WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":{rule:"1.66.0"},"patchedDependencies":{"host@1.69.0":"host.patch"}}),
+        &"10.33.2".parse().unwrap(),
+    )
+    .unwrap()
+}
+
+fn patched_host_document(rule: &str, colors: &[&str], patch_hash: &str) -> serde_json::Value {
+    let mut doc = json!({
+        "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "overrides":{rule:"1.66.0"},"patchedDependencies":{"host@1.69.0":{"path":"host.patch","hash":patch_hash}},
+        "importers":{".":{}},"packages":{},"snapshots":{}
+    });
+    for color in colors {
+        let context = format!("1.69.0(patch_hash={patch_hash})(flavor@{color})(widget@1.66.0)");
+        doc["importers"][format!("apps/{color}")] = json!({"dependencies":{
+            "host":{"specifier":"1.69.0","version":context},
+            "flavor":{"specifier":color,"version":color}}});
+        doc["snapshots"][format!("host@{context}")] =
+            json!({"dependencies":{"flavor":color,"widget":"1.66.0"}});
+        doc["snapshots"][format!("flavor@{color}")] = json!({});
+        doc["snapshots"]["widget@1.66.0"] = json!({});
+        doc["packages"][format!("flavor@{color}")] =
+            json!({"resolution":{"integrity":"sha512-flavor"}});
+        doc["packages"]["widget@1.66.0"] = json!({"resolution":{"integrity":"sha512-widget"}});
+        doc["packages"]["host@1.69.0"] = json!({"resolution":{"integrity":"sha512-host"},"peerDependencies":{"flavor":"*","widget":"1.66.0"}});
+    }
+    doc
+}
+
+#[test]
+fn a_patched_peer_declaration_retains_its_own_consumer_binding() {
+    use sha2::{Digest, Sha256};
+
+    let patch = HOST_PATCH;
+    let hash = format!("{:x}", Sha256::digest(patch));
+    let other_hash = format!("{:x}", Sha256::digest(patch.replace("+new", "+other")));
+    let settings = |rule: &str, colors: &[&str], hash: &str| {
+        Lockfile::parse(&patched_host_document(rule, colors, hash).to_string()).unwrap()
+    };
+    let before = patched_host_config("widget");
+    let after = patched_host_config("widget@1");
+    let base = settings("widget", &["1.0.0"], &hash);
+    let theirs = settings("widget", &["1.0.0", "2.0.0"], &hash);
+    let mut manifests = BTreeMap::from([(".".into(), json!({"private":true}))]);
+    for color in ["1.0.0", "2.0.0"] {
+        manifests.insert(
+            format!("apps/{color}"),
+            json!({"dependencies":{"host":"1.69.0","flavor":color}}),
+        );
+    }
+    let patches = BTreeMap::from([("host.patch".into(), patch.into())]);
+    for witness in [Some(hash.as_str()), None, Some(other_hash.as_str())] {
+        let ours = settings(
+            "widget@1",
+            if witness.is_some() { &["1.0.0"] } else { &[] },
+            witness.unwrap_or(&hash),
+        );
+        let result = merge(
+            &base,
+            &ours,
+            &theirs,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                configuration: &after,
+                configurations: [&before, &after, &before],
+                manifests: &manifests,
+                patches: &patches,
+                registry: None,
+            }),
+        );
+        if witness == Some(hash.as_str()) {
+            let merged = result.unwrap();
+            let snapshot = format!("host@1.69.0(patch_hash={hash})(flavor@2.0.0)(widget@1.66.0)");
+            assert_eq!(
+                merged.project().unwrap()["snapshots"][snapshot]["dependencies"],
+                json!({"flavor":"2.0.0","widget":"1.66.0"})
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(locksmith::LockfileError::ResolutionRequired { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn sibling_declarations_require_agreeing_independent_sources() {
+    use locksmith::{LockfileError, RegistryRequest, RepairInput};
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(HOST_PATCH));
+    let before = patched_host_config("widget");
+    let after = patched_host_config("widget@1");
+    let final_donor = patched_host_document("widget@1", &["1.0.0"], &hash);
+    let ours = Lockfile::parse(&final_donor.to_string()).unwrap();
+    let old = patched_host_document("widget", &["1.0.0", "2.0.0"], &hash);
+    let theirs = Lockfile::parse(&old.to_string()).unwrap();
+    let mut conflicting = final_donor;
+    conflicting["packages"]["host@1.69.0"]["peerDependencies"]["widget"] = json!("2.0.0");
+    let base = Lockfile::parse(&conflicting.to_string()).unwrap();
+    let mut manifests = BTreeMap::from([(".".into(), json!({"private":true}))]);
+    for color in ["1.0.0", "2.0.0"] {
+        manifests.insert(
+            format!("apps/{color}"),
+            json!({"dependencies":{"host":"1.69.0","flavor":color}}),
+        );
+    }
+    let patches = BTreeMap::from([("host.patch".into(), HOST_PATCH.into())]);
+    let original_request = |error: LockfileError| {
+        matches!(error,
+            LockfileError::ResolutionRequired{request:Some(request), ..} if matches!(request.as_ref(),
+                RegistryRequest::Manifest{name,version} if name=="host" && version=="1.69.0"
+            )
+        )
+    };
+    let result = merge(
+        &base,
+        &ours,
+        &theirs,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&after, &after, &before],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        }),
+    );
+    assert!(original_request(result.unwrap_err()));
+
+    // The target parent contains one sibling, but neither independent source
+    // confirms the final declaration needed to disambiguate the damaged lock.
+    let previous = patched_host_document("widget", &["1.0.0"], &hash);
+    let previous = Lockfile::parse(&previous.to_string()).unwrap();
+    let damaged = "lockfileVersion: '9.0'\nsnapshots:\n  flavor@2.0.0: {}\n  flavor@2.0.0: {optional: true}\n";
+    let result = RepairInput::parse_with_merge_witness(
+        damaged,
+        [&previous, &ours, &theirs],
+        &MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&before, &after, &before],
+            configuration: &after,
+            patches: &patches,
+            registry: None,
+        },
+    );
+    assert!(original_request(result.unwrap_err()));
+}
+
+#[test]
+fn an_exact_consumer_resolution_precedes_a_sibling_peer_declaration() {
+    use sha2::{Digest, Sha256};
+
+    let hash = format!("{:x}", Sha256::digest(HOST_PATCH));
+    let make = |rule, installs_host| {
+        let mut doc = patched_host_document(rule, &["2.0.0"], &hash);
+        let donor = &mut doc["importers"]["apps/2.0.0"]["dependencies"];
+        donor["flavor"]["specifier"] = json!("*");
+        let main = if installs_host {
+            donor.clone()
+        } else {
+            doc["packages"]["flavor@1.0.0"] = json!({"resolution":{"integrity":"sha512-one"}});
+            doc["snapshots"]["flavor@1.0.0"] = json!({});
+            json!({"flavor":{"specifier":"*","version":"1.0.0"}})
+        };
+        doc["importers"]["apps/main"] = json!({"dependencies":main});
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let base = make("widget", false);
+    let ours = make("widget@1", false);
+    let theirs = make("widget", true);
+    let before = patched_host_config("widget");
+    let after = patched_host_config("widget@1");
+    let app = json!({"dependencies":{"host":"1.69.0","flavor":"*"}});
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"private":true})),
+        ("apps/2.0.0".into(), app.clone()),
+        ("apps/main".into(), app),
+    ]);
+    let patches = BTreeMap::from([("host.patch".into(), HOST_PATCH.into())]);
+    let result = merge(
+        &base,
+        &ours,
+        &theirs,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            configuration: &after,
+            configurations: [&before, &after, &before],
+            manifests: &manifests,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    // This input already witnessed a complete main consumer with the exact
+    // provider. Another compatible flavor would construct a new host instance.
+    let edges =
+        |lock: &Lockfile| lock.project().unwrap()["importers"]["apps/main"]["dependencies"].clone();
+    assert_eq!(edges(&result), edges(&theirs));
 }

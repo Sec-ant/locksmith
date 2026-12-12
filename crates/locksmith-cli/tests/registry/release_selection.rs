@@ -1,5 +1,362 @@
 use super::*;
 
+fn commit_registry_fixture(root: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "Registry fixture",
+        ],
+    ] {
+        assert!(run(root, "git", args).status.success());
+    }
+}
+
+#[test]
+fn revision_repair_uses_the_installed_runners_default_registry_sources() {
+    let doc = json!({"name":"leaf","dist-tags":{"latest":"1.0.0"},
+        "time":{"1.0.0":"2020-01-01T00:00:00Z"},"versions":{"1.0.0":{}}});
+    let registry = Registry::serve(BTreeMap::from([("leaf", doc)]));
+    let cases = [
+        ("10.33.2", None, "npmrc"),
+        ("10.33.2", Some("npm_config_registry"), "env"),
+        ("10.33.2", Some("pnpm_config_registry"), "npmrc"),
+        ("11.9.0", None, "npmrc"),
+        ("11.10.0", None, "workspace"),
+        ("12.29.0", Some("npm_config_registry"), "workspace"),
+        ("12.29.0", Some("pnpm_config_registry"), "env"),
+    ];
+    for (runner, variable, _) in cases {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            &json!({"packageManager":format!("pnpm@{runner}"),"dependencies":{"leaf":"1.0.0"}}),
+        );
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            &json!({"packages":[],"registry":format!("{}/workspace/",registry.base),"minimumReleaseAge":0,"pmOnFail":"ignore"}),
+        );
+        fs::write(
+            root.join(".npmrc"),
+            format!("registry={}/npmrc/\n", registry.base),
+        )
+        .unwrap();
+        write(
+            root,
+            "pnpm-lock.yaml",
+            &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+        );
+        commit_registry_fixture(root);
+        let mut cmd = command(root, CLI);
+        if let Some(variable) = variable {
+            cmd.env(variable, format!("{}/env/", registry.base));
+        }
+        let result = cmd.args(["repair", "--allow-network"]).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{runner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let routes = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        routes,
+        cases.map(|(_, _, wanted)| format!("/{wanted}/leaf"))
+    );
+}
+
+#[test]
+fn an_unversioned_project_requests_a_registry_decision_only_for_ambiguous_lookups() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({
+            "name":"leaf","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}}
+        }),
+    )]));
+    let manifest = json!({"private":true,"dependencies":{"leaf":"1.0.0"}});
+    let settings = json!({"packages":[],"registry":format!("{}/workspace/",registry.base),"minimumReleaseAge":0});
+    write(root, "package.json", &manifest);
+    write(root, "pnpm-workspace.yaml", &settings);
+    fs::write(
+        root.join(".npmrc"),
+        format!("registry={}/project/\n", registry.base),
+    )
+    .unwrap();
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    commit_registry_fixture(root);
+    let automatic = run(root, CLI, &["repair", "--allow-network"]);
+    assert!(!automatic.status.success());
+    assert!(automatic.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&automatic.stderr)
+            .contains("pnpm version is required to choose the default registry")
+    );
+    write(
+        root,
+        "context.json",
+        &json!({"configuration":settings,"manifests":{".":manifest}}),
+    );
+    let args = [
+        "repair",
+        "pnpm-lock.yaml",
+        "--context",
+        "context.json",
+        "--allow-network",
+    ];
+    let explicit = run(root, CLI, &args);
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    for configuration in [
+        settings,
+        json!({"registries":{"default":format!("{}/workspace/", registry.base)},"minimumReleaseAge":0}),
+    ] {
+        write(
+            root,
+            "context.json",
+            &json!({"configuration": configuration,"manifests":{".":manifest}}),
+        );
+        let environment = command(root, CLI)
+            .args(args)
+            .env(
+                "pnpm_config_registry",
+                format!("{}/environment/", registry.base),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            environment.status.success(),
+            "{}",
+            String::from_utf8_lossy(&environment.stderr)
+        );
+    }
+    fs::write(root.join("pnpm-lock.yaml"), &explicit.stdout).unwrap();
+    assert!(
+        run(
+            root,
+            "git",
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qam",
+                "Complete lock"
+            ]
+        )
+        .status
+        .success()
+    );
+    let healthy = run(root, CLI, &["repair", "--allow-network"]);
+    assert!(healthy.status.success());
+    assert_eq!(healthy.stdout, explicit.stdout);
+    let paths: Vec<_> = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        paths,
+        ["/workspace/leaf", "/environment/leaf", "/environment/leaf"]
+    );
+}
+
+#[test]
+fn unversioned_revision_repair_uses_the_inherited_default_registry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({"name":"leaf",
+        "dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}}}),
+    )]));
+    write(
+        root,
+        "package.json",
+        &json!({"private":true,"dependencies":{"leaf":"1.0.0"}}),
+    );
+    write(
+        root,
+        "pnpm-workspace.yaml",
+        &json!({"packages":[],"minimumReleaseAge":0}),
+    );
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    commit_registry_fixture(root);
+    let global = root.join("global");
+    fs::create_dir_all(global.join("pnpm")).unwrap();
+    for settings in [
+        json!({"registry":format!("{}/scalar/",registry.base)}),
+        json!({"registries":{"default":format!("{}/mapped/",registry.base)}}),
+    ] {
+        write(&global, "pnpm/config.yaml", &settings);
+        let result = command(root, CLI)
+            .env("XDG_CONFIG_HOME", &global)
+            .args(["repair", "--allow-network"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let routes: Vec<_> = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(routes, ["/scalar/leaf", "/mapped/leaf"]);
+}
+
+#[test]
+fn conflicting_global_and_workspace_registries_require_the_runner_version() {
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({"name":"leaf","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}}}),
+    )]));
+    for runner in [None, Some("11.9.0"), Some("11.10.0")] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let global = root.join("global");
+        fs::create_dir_all(global.join("pnpm")).unwrap();
+        write(
+            &global,
+            "pnpm/config.yaml",
+            &json!({"registry":format!("{}/global/",registry.base)}),
+        );
+        let mut manifest = json!({"private":true,"dependencies":{"leaf":"1.0.0"}});
+        if let Some(runner) = runner {
+            manifest["packageManager"] = json!(format!("pnpm@{runner}"));
+        }
+        write(root, "package.json", &manifest);
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            &json!({"packages":[],"registry":format!("{}/workspace/",registry.base),"minimumReleaseAge":0,"pmOnFail":"ignore"}),
+        );
+        write(
+            root,
+            "pnpm-lock.yaml",
+            &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+        );
+        commit_registry_fixture(root);
+        let result = command(root, CLI)
+            .env("XDG_CONFIG_HOME", &global)
+            .args(["repair", "--allow-network"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.status.success(),
+            runner.is_some(),
+            "{runner:?}: {stderr}"
+        );
+        if runner.is_none() {
+            assert!(stderr.contains("pnpm version is required"), "{stderr}");
+        }
+    }
+    let paths: Vec<_> = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(paths, ["/global/leaf", "/workspace/leaf"]);
+}
+
+#[test]
+fn equivalent_default_registry_urls_keep_the_unversioned_project_usable() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "leaf",
+        json!({"name":"leaf",
+        "dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}}}),
+    )]));
+    write(
+        root,
+        "package.json",
+        &json!({"private":true,"dependencies":{"leaf":"1.0.0"}}),
+    );
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let endpoint = registry.base.replace("127.0.0.1", "localhost");
+    for (project, workspace, succeeds) in [
+        (
+            format!("{endpoint}/Case"),
+            format!("{}/Case/", endpoint.to_ascii_uppercase()),
+            true,
+        ),
+        (
+            format!("{endpoint}/Case"),
+            format!("{endpoint}/case"),
+            false,
+        ),
+        (
+            "http://127.0.0.1:80/Case".into(),
+            "https://127.0.0.1:443/Case".into(),
+            false,
+        ),
+    ] {
+        fs::write(root.join(".npmrc"), format!("registry={project}\n")).unwrap();
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            &json!({"packages":[],"registry":workspace,"minimumReleaseAge":0}),
+        );
+        commit_registry_fixture(root);
+        let result = command(root, CLI)
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .args(["repair", "--allow-network"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            succeeds,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if !succeeds {
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("pnpm version is required"));
+        }
+    }
+    let paths: Vec<_> = registry
+        .finish()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(paths, ["/Case/leaf"]);
+}
+
 #[test]
 fn registry_selection_uses_scope_auth_release_age_and_a_single_metadata_request() {
     let dir = tempdir().unwrap();
@@ -28,6 +385,10 @@ fn registry_selection_uses_scope_auth_release_age_and_a_single_metadata_request(
     let graph = output(
         command(root, CLI)
             .args(args)
+            .env(
+                "pnpm_config_registry",
+                format!("{}/environment/", registry.base),
+            )
             .env("PNPM_CONFIG_NPMRC_AUTH_FILE", "ci-auth.ini")
             .env("CI_REGISTRY_TOKEN", "scoped")
             .output()

@@ -10,11 +10,12 @@ cd "$LOCKSMITH_BENCH_DIR/worktree"
 case "$1" in
   merge) set -- merge ../base.yaml ../ours.yaml ../theirs.yaml ;;
   merge-context) set -- merge ../base.yaml ../ours.yaml ../theirs.yaml --context ../context.json ;;
-  merge-peer-shared|merge-peer-disjoint)
+  merge-peer-shared|merge-peer-disjoint|merge-peer-many|merge-peer-closure)
     graph="../${1#merge-}"
     set -- merge "$graph/base.yaml" "$graph/base.yaml" "$graph/theirs.yaml" --context "$graph/context.json" ;;
   validate-workspace) set -- validate --workspace ;;
   converge) set -- converge HEAD ;;
+  converge-migration-retries) cd "$LOCKSMITH_BENCH_DIR/migration/repository"; set -- converge HEAD ;;
   repair) set -- repair missing-snapshot ;;
   inspect) set -- inspect --json ../inspect.yaml ;;
   inspect-deep) set -- inspect --json ../inspect-deep.yaml ;;

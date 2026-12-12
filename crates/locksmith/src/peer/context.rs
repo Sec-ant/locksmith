@@ -16,6 +16,27 @@ use super::{
 };
 
 impl<'a> Merger<'a> {
+    /// Confirm a suffix against dependency records without treating the suffix
+    /// itself as the source of its peer bindings.
+    pub(crate) fn witnesses_recorded_peer_suffix(
+        &mut self,
+        side: usize,
+        key: &str,
+        suffix: &str,
+    ) -> bool {
+        let document = self.documents[side].expect("source of the recorded snapshot");
+        bindings::observed_bindings(
+            document,
+            &mut self.binding_graphs[side],
+            key,
+            suffix,
+            self.index.links(side),
+            None,
+            None,
+        )
+        .is_some_and(|context| !context.peers.is_empty())
+    }
+
     pub(crate) fn context_identity(
         &mut self,
         side: usize,
@@ -28,6 +49,7 @@ impl<'a> Merger<'a> {
             source.identity(
                 key,
                 target,
+                hash_in_key(key),
                 self.dedupe_peers,
                 self.linked_peer_encoding
                     .unwrap_or(source.linked_peer_encoding),
@@ -51,7 +73,7 @@ impl<'a> Merger<'a> {
         let Some(after) = context(candidate) else {
             return false;
         };
-        if before.keys().ne(after.keys()) {
+        if hash_in_key(original) != hash_in_key(candidate) || before.keys().ne(after.keys()) {
             return false;
         }
         let Some(doc) = self.documents[side] else {
@@ -108,6 +130,71 @@ impl<'a> Merger<'a> {
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<BTreeMap<String, String>> {
         self.binding_context_with(side, key, || Cow::Borrowed(previous_providers))
+    }
+
+    /// A local file alias and a registry peer can have the same package name.
+    /// Return bindings for this declaration, preserving canonical-name lookup
+    /// unless the consuming importers independently separate their roles.
+    pub(crate) fn publication_bindings(
+        &mut self,
+        side: usize,
+        key: &str,
+        name: &str,
+        inherit_root: bool,
+    ) -> Option<BTreeMap<String, String>> {
+        let mut bindings = self.binding_context(side, key, &BTreeMap::new())?;
+        let doc = self.documents[side]?;
+        let snapshot = &doc["snapshots"][key];
+        if !bindings.contains_key(name)
+            && doc["settings"]["autoInstallPeers"] == false
+            && doc["packages"][pin::package_key(key)]["peerDependencies"]
+                .get(name)
+                .is_some()
+            && let Some(("dependencies", edge)) = graph::dependency(snapshot, name)
+            && let Some((target, _)) = pin::file_pin(name, edge)
+            && target != name
+            && let Some(bound) = bindings.get(target)
+            && graph::dependency(snapshot, target).is_some_and(|(_, edge)| edge == bound)
+            && !self.origins.contains_key(key)
+            && self.binding_graphs[side]
+                .verified_direct_omissions
+                .contains(key)
+            && self.binding_graphs[side].direct_importers_separate_file_alias(
+                doc,
+                key,
+                name,
+                target,
+                bound,
+                inherit_root,
+            )
+        {
+            bindings.remove(target);
+        }
+        Some(bindings)
+    }
+
+    /// Every direct consumer pins this release, or automatic installation
+    /// supplies it in a scope without a named provider or competing alias.
+    pub(crate) fn importers_admit_registry_peer(
+        &mut self,
+        side: usize,
+        key: &str,
+        name: &str,
+        version: &str,
+        automatic: bool,
+        inherit_root: bool,
+    ) -> bool {
+        self.documents[side].is_some_and(|doc| {
+            !self.origins.contains_key(key)
+                && self.binding_graphs[side].direct_importers_admit_registry_peer(
+                    doc,
+                    key,
+                    name,
+                    version,
+                    automatic,
+                    inherit_root,
+                )
+        })
     }
 
     pub(crate) fn binding_context_with<'p>(
@@ -201,12 +288,7 @@ impl<'a> Merger<'a> {
                 };
                 let names = dependencies.entry(package).or_default();
                 if let Some(context) = context_tokens(key) {
-                    names.extend(
-                        context
-                            .into_iter()
-                            .filter(|(name, _)| *name != "patch_hash")
-                            .map(|(name, _)| name),
-                    );
+                    names.extend(context.into_iter().map(|(name, _)| name));
                 }
                 names.extend(graph::transitive(snapshot));
                 let own = doc
@@ -370,15 +452,9 @@ fn contextual_bindings(
         };
         peers.insert(name.into(), value.into());
     }
-    if let Some(patch) = hash_in_key(key) {
-        peers.insert("patch_hash".into(), patch.into());
-    }
-    let suffix = &key[pin::package_key(key).len()..];
-    let suffix = if hash_in_key(key).is_some() {
-        suffix.split_once(')')?.1
-    } else {
-        suffix
-    };
+    let suffix = crate::model::patch::split_suffix(&key[pin::package_key(key).len()..])
+        .ok()?
+        .peers;
     let expected = if suffix.is_empty() {
         ""
     } else {

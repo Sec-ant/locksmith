@@ -1,11 +1,13 @@
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
 };
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::graph, model::manifest, model::schema,
 };
+
+use graph::affected_by;
 
 mod installed;
 mod manifest_changes;
@@ -52,6 +54,7 @@ pub struct ConvergeOptions<'a> {
 struct ChangeSet<'a> {
     manifests: &'a [ManifestChange<'a>],
     recorded: &'a BTreeSet<String>,
+    file_roots: Option<crate::FileRoots<'a>>,
 }
 
 impl ChangeSet<'_> {
@@ -104,10 +107,53 @@ pub fn converge(
     changes: &[ManifestChange<'_>],
     options: ConvergeOptions<'_>,
 ) -> Result<Lockfile, LockfileError> {
+    converge_project(baseline, candidate, changes, options, None)
+}
+
+/// Use the project's [`FileRoots`](crate::FileRoots) to compare `file:`
+/// selectors with pnpm's lockfile-relative artifact references during
+/// [`converge`]. This comparison is lexical and performs no filesystem I/O.
+/// Transitive `~/` selectors can be matched against the supplied home with
+/// pnpm 9–10, 11 before 11.29, and 12 before 12.23.
+///
+/// # Errors
+/// Returns the same errors as [`converge`], or an invalid document error
+/// if a supplied directory is relative.
+pub fn converge_in(
+    mut file_roots: crate::FileRoots<'_>,
+    baseline: &Lockfile,
+    candidate: &Lockfile,
+    changes: &[ManifestChange<'_>],
+    options: ConvergeOptions<'_>,
+) -> Result<Lockfile, LockfileError> {
+    if !file_roots.lockfile_dir.is_absolute()
+        || file_roots.home_dir.is_some_and(|home| !home.is_absolute())
+    {
+        return Err(LockfileError::InvalidDocument(
+            "file roots must be absolute".into(),
+        ));
+    }
+    if options
+        .configuration
+        .is_none_or(|cfg| !cfg.runner_semantics().supports_transitive_home_files())
+    {
+        file_roots.home_dir = None;
+    }
+    converge_project(baseline, candidate, changes, options, Some(file_roots))
+}
+
+fn converge_project(
+    baseline: &Lockfile,
+    candidate: &Lockfile,
+    changes: &[ManifestChange<'_>],
+    options: ConvergeOptions<'_>,
+    file_roots: Option<crate::FileRoots<'_>>,
+) -> Result<Lockfile, LockfileError> {
     let empty_recorded = BTreeSet::new();
     let inputs = ChangeSet {
         manifests: changes,
         recorded: options.recorded_baselines.unwrap_or(&empty_recorded),
+        file_roots,
     };
     let root = changes
         .iter()
@@ -164,8 +210,12 @@ pub fn converge(
     } else {
         baseline
     };
+    #[cfg(feature = "bench-profile")]
+    let selection_span = crate::profile::span("converge_selection");
     let mut result = select(baseline, candidate, inputs, options)?;
-    finish_converged_project(&mut result, baseline, candidate, options, root)?;
+    #[cfg(feature = "bench-profile")]
+    drop(selection_span);
+    finish_converged_project(&mut result, baseline, candidate, options, inputs)?;
     Ok(result)
 }
 
@@ -174,8 +224,13 @@ fn finish_converged_project(
     baseline: &Lockfile,
     candidate: &Lockfile,
     options: ConvergeOptions<'_>,
-    root: Option<&Value>,
+    inputs: ChangeSet<'_>,
 ) -> Result<(), LockfileError> {
+    let root = inputs
+        .manifests
+        .iter()
+        .find(|change| change.importer == ".")
+        .and_then(|change| change.after);
     let configuration = options.configuration;
     let no_orphans = options.no_orphans;
     let base = baseline.project().expect("baseline project");
@@ -184,7 +239,7 @@ fn finish_converged_project(
     // An unchanged baseline already has the preferred edge for every consumer.
     // Read each input under its own root peer resolution policy.
     let reconciled = if std::ptr::eq(project, base) {
-        None
+        Ok(None)
     } else {
         let default = crate::WorkspaceConfig::default();
         let final_config = configuration.unwrap_or(&default);
@@ -198,7 +253,7 @@ fn finish_converged_project(
             project,
             [base, installed],
             inherit,
-            |side, key, _| {
+            &|side, key, _| {
                 if side == 1 {
                     return true;
                 }
@@ -214,13 +269,40 @@ fn finish_converged_project(
                 }) else {
                     return false;
                 };
-                crate::model::pin::package_key(key)
-                    .rsplit_once('@')
-                    .is_some_and(|(parent, version)| {
-                        previous.same_parent_rules(current, parent, version)
-                    })
+                crate::model::pin::manifest_identity(
+                    crate::model::pin::package_key(key),
+                    &base["packages"][crate::model::pin::package_key(key)],
+                )
+                .is_some_and(|(parent, version)| {
+                    previous.same_parent_rules(current, parent, version)
+                })
             },
-        )?
+        )
+    };
+    // The mixed graph may be impossible even though the installed graph has
+    // a complete assignment. Use the existing checked installed convergence
+    // path, which retains only independently portable baseline closures.
+    // No change to merge's strict reconciliation or to final validation.
+    let reconciled = match reconciled {
+        Ok(reconciled) => reconciled,
+        Err(error) => {
+            let Some(after) = configuration else {
+                return Err(error.into());
+            };
+            let checked = baseline.checked_project_with_config(Some(
+                options.baseline_configuration.unwrap_or(after),
+            ))?;
+            *result = installed::converge(
+                &checked,
+                candidate,
+                inputs,
+                after,
+                no_orphans,
+                options.registry,
+                options.patches,
+            )?;
+            None
+        }
     };
     if let Some(reconciled) = reconciled {
         let project = result
@@ -232,10 +314,13 @@ fn finish_converged_project(
     if let Some(config) = configuration {
         let project = result.project().expect("converged project");
         config.check_recorded_settings(project)?;
-        let mut plan = crate::resolve::extensions::plan(
+        let mut plan = crate::resolve::extensions::plan_converge(
             graph::RawGraph::new(project, DocumentKind::Project),
             config,
             candidate.project(),
+            (base, options.baseline_configuration.unwrap_or(config)),
+            inputs.file_roots,
+            options.registry,
         )?;
         if !plan.is_empty() {
             let project = result
@@ -244,7 +329,8 @@ fn finish_converged_project(
             projection::checked_checksum(project, config)?;
             projection::checked_overrides(project, config, root)?;
             let mut seen = BTreeSet::new();
-            while plan.apply(project) {
+            while !plan.is_empty() {
+                plan.apply(project);
                 let digest = crate::model::checksum::json_sha256(project);
                 if !seen.insert(digest) {
                     return Err(crate::model::error::missing(
@@ -252,10 +338,13 @@ fn finish_converged_project(
                         "package extension application did not reach a stable graph",
                     ));
                 }
-                plan = crate::resolve::extensions::plan(
+                plan = crate::resolve::extensions::plan_converge(
                     graph::RawGraph::new(project, DocumentKind::Project),
                     config,
                     candidate.project(),
+                    (base, options.baseline_configuration.unwrap_or(config)),
+                    inputs.file_roots,
+                    options.registry,
                 )?;
             }
             if no_orphans {
@@ -274,6 +363,15 @@ fn finish_converged_project(
         prune_lockfile_orphans(result, configuration)?;
     }
     let project = result.project().expect("converged project");
+    if let Some(config) = configuration {
+        crate::resolve::metadata::check_transitive_file_overrides(
+            project,
+            config,
+            options.registry,
+            inputs.file_roots.map(|roots| roots.lockfile_dir),
+            options.patches,
+        )?;
+    }
     // A reinstall can record timestamps even when every importer stays at its baseline pin.
     let donor =
         if installed.get("time").is_some() && project.get("importers") == base.get("importers") {
@@ -359,6 +457,7 @@ fn converge_migration(
             patches: options.patches.unwrap_or(&empty_patches),
             registry: options.registry,
         },
+        inputs.file_roots.map(|roots| roots.lockfile_dir),
     )
 }
 
@@ -391,6 +490,7 @@ fn select(
             after,
             inputs,
             options.registry,
+            options.patches,
             inferred,
         ) {
             Ok(plan) => (plan, Some(checked)),
@@ -403,6 +503,7 @@ fn select(
                     after,
                     options.no_orphans,
                     options.registry,
+                    options.patches,
                 );
             }
         }
@@ -438,6 +539,7 @@ fn select(
                 options.configuration.unwrap(),
                 options.no_orphans,
                 options.registry,
+                options.patches,
             );
         }
         result => result?,
@@ -556,57 +658,6 @@ fn importer_dependency<'a>(
         .find_map(|group| importer[group].get(name).map(|dep| (group, dep)))
 }
 
-fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String> {
-    let records: Vec<_> = graph::section(document, "snapshots")
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut visited = vec![false; records.len()];
-    let mut pending = Vec::new();
-    for (id, (key, _)) in records.iter().enumerate() {
-        if seed(key) {
-            visited[id] = true;
-            pending.push(id);
-        }
-    }
-    if pending.is_empty() {
-        return BTreeSet::new();
-    }
-    // Borrow identities and store reverse edges as dense IDs. Long peer suffixes
-    // are not copied for each incoming edge or queue entry.
-    let index: HashMap<_, _> = records
-        .iter()
-        .enumerate()
-        .map(|(id, (key, _))| (key.as_str(), id))
-        .collect();
-    let mut reverse = vec![Vec::new(); records.len()];
-    let mut scratch = String::new();
-    for (id, (_, record)) in records.iter().enumerate() {
-        for (_, name, reference) in graph::dep_edges(record) {
-            if let Some(reference) = reference.as_str() {
-                schema::write_snapshot_key(&mut scratch, name, reference);
-                if let Some(target) = index.get(scratch.as_str()).or_else(|| index.get(reference)) {
-                    reverse[*target].push(id);
-                }
-            }
-        }
-    }
-    while let Some(id) = pending.pop() {
-        for &parent in &reverse[id] {
-            if !visited[parent] {
-                visited[parent] = true;
-                pending.push(parent);
-            }
-        }
-    }
-    records
-        .into_iter()
-        .zip(visited)
-        .filter(|(_, visited)| *visited)
-        .map(|((key, _), _)| key.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod finishing_contracts {
     use super::*;
@@ -677,10 +728,106 @@ mod finishing_contracts {
                 configuration: Some(&final_config),
                 ..Default::default()
             },
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+                file_roots: None,
+            },
         )
         .unwrap();
         assert_eq!(staged.project(), candidate.project());
+    }
+
+    #[test]
+    fn mixed_peer_failure_restarts_from_checked_install_and_keeps_portable_pins() {
+        let graph = |host: &str, ordinary: &str| {
+            let mut doc = peer_layout(host, host, json!({}))
+                .project()
+                .unwrap()
+                .clone();
+            doc["importers"]["app"] = doc["importers"]["."].clone();
+            doc["importers"]["."]["dependencies"]["ordinary"] =
+                json!({"specifier":"*", "version":ordinary});
+            doc["packages"][format!("ordinary@{ordinary}")] =
+                json!({"resolution":{"integrity":format!("ordinary-{ordinary}")}});
+            doc["snapshots"][format!("ordinary@{ordinary}")] = json!({});
+            Lockfile::parse(&doc.to_string()).unwrap()
+        };
+        let mut base = graph("1.0.0", "1.0.0");
+        let document = base.document_mut(DocumentKind::Project).unwrap();
+        for release in ["unused@1.0.0", "unused-child@1.0.0", "package-only@1.0.0"] {
+            document["packages"][release] = json!({"resolution":{"integrity":release}});
+        }
+        document["snapshots"]["unused@1.0.0"] = json!({"dependencies":{"unused-child":"1.0.0"}});
+        document["snapshots"]["unused-child@1.0.0"] = json!({"dependencies":{"unused":"1.0.0"}});
+        let candidate = graph("2.0.0", "2.0.0");
+        let mut mixed = candidate.project().unwrap().clone();
+        mixed["importers"]["app"] = base.project().unwrap()["importers"]["app"].clone();
+        mixed["packages"]["host@1.0.0"] = base.project().unwrap()["packages"]["host@1.0.0"].clone();
+        mixed["snapshots"]["host@1.0.0"] = json!({});
+        let mut staged = Lockfile::parse(&mixed.to_string()).unwrap();
+        let config = crate::WorkspaceConfig::default();
+        let options = ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        };
+        let inputs = ChangeSet {
+            manifests: &[],
+            recorded: &BTreeSet::new(),
+            file_roots: None,
+        };
+        // Independently prove the original mixed assignment has no common witness.
+        assert!(
+            crate::resolve::reconcile_workspace_peers(
+                &mixed,
+                [base.project().unwrap(), candidate.project().unwrap()],
+                [true; 3],
+                &|_, _, _| true
+            )
+            .is_err()
+        );
+        let mut pruned = staged.clone();
+        finish_converged_project(&mut staged, &base, &candidate, options, inputs).unwrap();
+        let doc = staged.project().unwrap();
+        assert_eq!(
+            doc["snapshots"]["plugin@1.0.0(partner@1.0.0)"]["dependencies"]["partner"],
+            "1.0.0(host@2.0.0)"
+        );
+        assert_eq!(
+            doc["importers"]["app"]["dependencies"]["host"]["version"],
+            "2.0.0"
+        );
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["ordinary"]["version"],
+            "1.0.0"
+        );
+        for (section, keys) in [
+            ("snapshots", vec!["unused@1.0.0", "unused-child@1.0.0"]),
+            (
+                "packages",
+                vec!["unused@1.0.0", "unused-child@1.0.0", "package-only@1.0.0"],
+            ),
+        ] {
+            for key in keys {
+                assert_eq!(doc[section][key], base.project().unwrap()[section][key]);
+            }
+        }
+        staged.validate(Default::default()).unwrap();
+        finish_converged_project(
+            &mut pruned,
+            &base,
+            &candidate,
+            ConvergeOptions {
+                no_orphans: true,
+                ..options
+            },
+            inputs,
+        )
+        .unwrap();
+        let pruned = pruned.project().unwrap();
+        assert!(pruned["snapshots"].get("unused@1.0.0").is_none());
+        assert!(pruned["packages"].get("unused-child@1.0.0").is_none());
+        assert!(pruned["packages"].get("package-only@1.0.0").is_none());
     }
 
     #[test]
@@ -699,7 +846,11 @@ mod finishing_contracts {
                 configuration: Some(&config),
                 ..Default::default()
             },
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+                file_roots: None,
+            },
         )
         .unwrap();
         let project = staged.project().unwrap();
@@ -728,7 +879,11 @@ mod finishing_contracts {
                 &before,
                 &incompatible,
                 ConvergeOptions::default(),
-                None,
+                ChangeSet {
+                    manifests: &[],
+                    recorded: &BTreeSet::new(),
+                    file_roots: None,
+                },
             )
             .unwrap();
             assert_eq!(staged.project(), incompatible.project());
@@ -751,7 +906,11 @@ mod finishing_contracts {
                 configuration: Some(&final_config),
                 ..Default::default()
             },
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+                file_roots: None,
+            },
         )
         .unwrap();
         assert_eq!(staged.project(), installed.project());
@@ -772,7 +931,11 @@ mod finishing_contracts {
             &before,
             &incompatible,
             ConvergeOptions::default(),
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+                file_roots: None,
+            },
         )
         .unwrap_err();
         assert!(matches!(
@@ -797,7 +960,11 @@ mod finishing_contracts {
             &before,
             &candidate,
             ConvergeOptions::default(),
-            None,
+            ChangeSet {
+                manifests: &[],
+                recorded: &BTreeSet::new(),
+                file_roots: None,
+            },
         )
         .unwrap();
         let project = staged.project().unwrap();

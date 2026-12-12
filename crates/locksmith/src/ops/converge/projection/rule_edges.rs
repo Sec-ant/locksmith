@@ -12,7 +12,7 @@ use crate::{
         catalog, config,
         error::missing,
         graph::{self, dependency},
-        manifest, patch, pin, workspace_links,
+        manifest, pin, workspace_links,
     },
     resolve,
 };
@@ -148,110 +148,134 @@ impl Projector<'_> {
         let new_pkg = &donor["packages"][pkg];
         let previous = &base["snapshots"][old];
         let installed = &donor["snapshots"][next];
-        let (parent_name, version) = pkg
-            .rsplit_once('@')
+        let (parent_name, version) = pin::manifest_identity(pkg, new_pkg)
             .ok_or_else(|| missing(&["packages", pkg], "expected a package identity"))?;
         let parent = serde_json::json!({"name":parent_name,"version":version});
-        let unpatched = patch::hash_in_key(old).is_none();
+        let verified_manifest = self.publications[1].publication_key(next).is_some();
         let registry = self.registry.filter(|r| {
-            unpatched
+            verified_manifest
                 && (r.hook_processed
                     || !self.config.resolution.has_pnpmfile()
                         && base.get("pnpmfileChecksum").is_none())
         });
         let has_publication = registry.is_some_and(|r| r.releases.contains_key(pkg));
         for name in changed {
-            let declaration = rules[1]
-                .get(name)
-                .or_else(|| rules[0].get(name))
-                .map(|value| {
-                    value.as_str().ok_or_else(|| {
-                        missing(
-                            &["packageExtensions", pkg, name],
-                            "expected a dependency specifier",
-                        )
-                    })
+            let extension = self.config.ordinary_extension(rules, name);
+            let required = extension.is_some_and(|field| !field.optional);
+            let declaration = extension
+                .map(|field| {
+                    field
+                        .value
+                        .as_str()
+                        .map(|spec| (field.authored_group, spec))
+                        .ok_or_else(|| {
+                            missing(
+                                &["packageExtensions", pkg, name],
+                                "expected a dependency specifier",
+                            )
+                        })
                 })
                 .transpose()?;
             let old_edge = dependency(previous, name);
             let installed_edge = dependency(installed, name);
-            let coverage = override_coverage(self.overrides.relevant(name, parent_name, version));
             // A pin records the selected release, not the authored selector.
             // Equal installed edges witness no change for noncompeting rules
             // if that parent has no publication; unrelated cached manifests
             // must not force a lookup. Check actual publication evidence and
             // competing outcomes even when the two pins agree.
-            let needs_declaration = declaration.is_none()
-                && coverage != OverrideCoverage::Fixed
-                && old_edge.is_some()
-                && (coverage == OverrideCoverage::Competing
-                    || (overridden.contains(name)
-                        && (has_publication
-                            || (old_edge != installed_edge
-                                && registry
-                                    .is_some_and(|r| !r.unavailable_manifests.contains(pkg))))));
+            let group_changed = self.overrides.changed_group_rule(
+                &self.baseline_overrides,
+                name,
+                parent_name,
+                version,
+            );
+            let relevant = self.overrides.relevant(name, parent_name, version);
+            let may_retain_link = group_changed
+                && has_publication
+                && old == next
+                && relevant
+                    .iter()
+                    .any(|rule| rule.value.as_str().is_some_and(|v| v.starts_with("link:")));
+            let coverage = override_coverage(relevant);
+            if group_changed
+                && declaration.is_none()
+                && !has_publication
+                && resolve::published::retains_omission(
+                    [base, donor],
+                    [&self.baseline_overrides, &self.overrides],
+                    [old, next],
+                    (parent_name, version),
+                    name,
+                )
+            {
+                continue;
+            }
+            if may_retain_link
+                && let Some(("dependencies", reference)) = old_edge
+                && self.retains_registry_peer_over_link(next, name, reference)
+            {
+                continue;
+            }
+            let needs_declaration = group_changed
+                || (declaration.is_none()
+                    && coverage != OverrideCoverage::Fixed
+                    && old_edge.is_some()
+                    && (coverage == OverrideCoverage::Competing
+                        || (overridden.contains(name)
+                            && (has_publication
+                                || (old_edge != installed_edge
+                                    && registry.is_some_and(|r| !r.manifest_unavailable(pkg)))))));
             let ordinary = !peer_names.contains(name);
-            let published = if needs_declaration && !ordinary {
-                let group = installed_edge.or(old_edge).unwrap().0;
-                resolve::published::declaration(
-                    self.registry,
-                    self.config,
-                    new_pkg,
-                    pkg,
-                    group,
-                    name,
-                    "original dependency declaration is needed to retain the baseline pin",
-                )?
-            } else {
-                None
-            };
             let known = declaration
-                .or(published.as_deref())
-                .or((coverage == OverrideCoverage::Fixed).then_some("*"));
-            let (mut constraint, mut published_role) = if needs_declaration && ordinary {
-                let role = resolve::published::effective_ordinary_declaration(
-                    self.registry,
-                    self.config,
-                    &self.overrides,
-                    new_pkg,
-                    pkg,
-                    name,
-                    "original dependency declaration is needed to retain the baseline pin",
-                )?;
-                PublicationRole::constraint(role)
+                .map(|(group, spec)| (spec, Some(group)))
+                .or((coverage == OverrideCoverage::Fixed).then_some(("*", None)));
+            let (mut constraint, mut published_role) = if needs_declaration {
+                PublicationRole::verified_for_instance(
+                    &mut self.publications[1],
+                    (self.registry, self.config, &self.overrides),
+                    (base["packages"].get(pkg), new_pkg),
+                    [
+                        next,
+                        name,
+                        "original dependency declaration is needed to verify the override",
+                    ],
+                    installed_edge.map(|(_, reference)| reference),
+                    &mut self.peers,
+                )
+                .map(|(spec, role, _)| (spec, role))?
             } else {
                 (
                     match known {
-                        Some(spec) => self.overrides.apply(&parent, ".", name, spec)?,
+                        Some((spec, group)) => {
+                            self.overrides.apply(&parent, ".", name, spec, group)?
+                        }
                         None => None,
                     },
                     PublicationRole::NotChecked,
                 )
             };
             let fits = |spec: &str, pin: &str, doc: &Value, config| {
-                if spec.starts_with("link:") {
-                    same_link_target(spec, pin)
-                } else {
-                    catalog::accepts_pin(name, spec, pin, doc, config)
-                }
+                catalog::snapshot_selector_matches(doc, config, name, spec, pin, self.file_roots)
             };
             let can_retain = |spec: &str| {
                 !peer_names.contains(name)
                     && old_edge.is_some_and(|(_, old_pin)| fits(spec, old_pin, base, self.config))
             };
-            let checkable = |spec: &str| {
+            let checkable = |spec: &str, role: PublicationRole| {
                 spec.starts_with("link:")
-                    || ordinary && checkable_registry_selector(self.config, spec)
+                    || role.ordinary(ordinary)
+                        && (spec.starts_with("file:")
+                            || catalog::is_tarball_url(spec)
+                            || checkable_registry_selector(self.config, spec))
             };
             let mut check_pin = old_edge.is_none()
                 || coverage == OverrideCoverage::Fixed
-                || published.is_some()
                 || published_role != PublicationRole::NotChecked;
             let before = &self.baseline_overrides;
             let previous_replacements = || before.relevant(name, parent_name, version);
             let fixed_before = || {
                 if override_coverage(previous_replacements()) == OverrideCoverage::Fixed {
-                    before.apply(&parent, ".", name, "*")
+                    before.apply(&parent, ".", name, "*", None)
                 } else {
                     Ok(None)
                 }
@@ -261,12 +285,17 @@ impl Projector<'_> {
                     fits(spec, old_pin, base, before.configuration())
                         || pin::recorded_tag_alias(name, spec, old_pin)
                 };
-                if let Some(spec) = previous_rules[1]
-                    .get(name)
-                    .or_else(|| previous_rules[0].get(name))
-                    .and_then(|value| value.as_str())
+                if let Some((group, spec)) = before
+                    .configuration()
+                    .ordinary_extension(previous_rules, name)
+                    .and_then(|field| {
+                        field
+                            .value
+                            .as_str()
+                            .map(|spec| (field.authored_group, spec))
+                    })
                     && before
-                        .apply(&parent, ".", name, spec)?
+                        .apply(&parent, ".", name, spec, Some(group))?
                         .as_deref()
                         .is_some_and(admitted)
                 {
@@ -297,64 +326,44 @@ impl Projector<'_> {
                 (Some((_, old_pin)), Some((_, pin)), Some(spec))
                     if !check_pin
                         && declaration.is_some()
-                        && checkable(spec)
+                        && checkable(spec, published_role)
                         && !fits(spec, pin, donor, self.config)
                         && !can_retain(spec) =>
                 {
                     old_pin != pin || previously_admitted(old_pin)?
                 }
+                // A declaration supplied by an extension may be shadowed
+                // by the publication. A surviving installed edge therefore
+                // requires publication evidence even if the extension is removed.
+                (_, Some(_), None)
+                    if declaration.is_some() && coverage != OverrideCoverage::Fixed =>
+                {
+                    true
+                }
                 _ => false,
             };
-            let verify_group = if declaration.is_some()
+            let verify_publication = !needs_declaration
+                && declaration.is_some()
                 && coverage != OverrideCoverage::Fixed
-                && (has_publication || needs_publication || coverage == OverrideCoverage::Competing)
-            {
-                installed_edge.or(old_edge).map(|(group, _)| group)
-            } else {
-                None
-            };
+                && (has_publication
+                    || needs_publication
+                    || coverage == OverrideCoverage::Competing);
             let reason =
                 "package declaration is needed to verify a pin outside the extension constraint";
-            if verify_group.is_some() && !unpatched {
-                return Err(missing(&["snapshots", next, name], reason));
-            }
-            if ordinary && verify_group.is_some() {
-                let role = resolve::published::effective_ordinary_declaration(
-                    self.registry,
-                    self.config,
-                    &self.overrides,
-                    new_pkg,
-                    pkg,
-                    name,
-                    reason,
-                )?;
-                if let Some(role) = &role {
-                    check_pin = role.overridden || !can_retain(&role.specifier);
+            if verify_publication {
+                let (verified_constraint, verified_role, overridden) =
+                    PublicationRole::verified_for_instance(
+                        &mut self.publications[1],
+                        (self.registry, self.config, &self.overrides),
+                        (base["packages"].get(pkg), new_pkg),
+                        [next, name, reason],
+                        installed_edge.map(|(_, reference)| reference),
+                        &mut self.peers,
+                    )?;
+                (constraint, published_role) = (verified_constraint, verified_role);
+                if let Some(spec) = constraint.as_deref() {
+                    check_pin = overridden || !can_retain(spec);
                 }
-                (constraint, published_role) = PublicationRole::constraint(role);
-            }
-            let verified;
-            if !ordinary && let Some(group) = verify_group {
-                verified = resolve::published::declaration(
-                    self.registry,
-                    self.config,
-                    new_pkg,
-                    pkg,
-                    group,
-                    name,
-                    reason,
-                )?;
-                constraint = if let Some(spec) = verified.as_deref() {
-                    if let Some(replacement) = self.overrides.select(&parent, name, spec)? {
-                        check_pin = true;
-                        self.overrides.resolve(".", name, replacement)?
-                    } else {
-                        check_pin = !can_retain(spec);
-                        Some(spec.into())
-                    }
-                } else {
-                    None
-                };
             }
             if let Some(expected) = published_role.group()
                 && installed_edge.is_some_and(|(actual, _)| actual != expected)
@@ -366,15 +375,14 @@ impl Projector<'_> {
             }
             // Snapshot edges carry the selected version, not the distribution tag.
             if check_pin
-                && !peer_names.contains(name)
+                && published_role.ordinary(ordinary)
                 && let (Some(spec), Some((group, installed_pin))) =
                     (constraint.as_deref(), installed_edge)
-                && let Some((target, selector)) = pin::alias(spec)
-                && pin::is_dist_tag(selector)
-                && !self.config.valid_range(selector)
-                && !self.config.valid_version(selector)
+                && let Some((target, _)) = resolve::published::registry_tag(self.config, name, spec)
             {
-                if !pin::recorded_tag_alias(name, spec, installed_pin) {
+                if !pin::version_from_pin(name, target, pin::package_key(installed_pin))
+                    .is_some_and(|v| self.config.valid_version(v))
+                {
                     return Err(missing(
                         &["snapshots", next, name],
                         format!(
@@ -387,40 +395,35 @@ impl Projector<'_> {
                 if old_edge == installed_edge && fixed_before()?.as_deref() == Some(spec) {
                     continue;
                 }
-                if old_edge == installed_edge
-                    && has_publication
-                    && registry.is_some_and(|r| !r.hook_processed)
-                {
-                    let previous = resolve::published::effective_ordinary_declaration(
-                        self.registry,
-                        self.baseline_overrides.configuration(),
-                        &self.baseline_overrides,
-                        &base["packages"][pkg],
-                        pkg,
-                        name,
-                        "original declaration is needed to verify a retained tag",
-                    )?;
-                    if previous
-                        .as_ref()
-                        .is_some_and(|role| role.group == group && role.specifier == spec)
-                    {
-                        continue;
-                    }
-                }
-                let selected = self
-                    .registry
-                    .and_then(|r| r.selected(target, selector))
-                    .ok_or_else(|| {
-                        resolve::published::need_version(
-                            &["snapshots", next, name],
-                            name,
-                            spec,
-                            self.config,
+                if has_publication
+                    && self.publications[0].retains_tag(
+                        (
                             self.registry,
-                            format!("registry selection is needed to verify {spec}"),
-                        )
-                    })?;
-                constraint = Some(format!("npm:{selected}").into());
+                            self.baseline_overrides.configuration(),
+                            &self.baseline_overrides,
+                        ),
+                        self.config,
+                        (&base["packages"][pkg], new_pkg),
+                        resolve::published::TagHistory {
+                            path: [old, name, group, spec],
+                            edges: [old_edge, installed_edge],
+                        },
+                        || {
+                            self.peers
+                                .binding_context(0, old, &std::collections::BTreeMap::new())
+                        },
+                    )
+                {
+                    continue;
+                }
+                constraint = resolve::published::selected_tag(
+                    self.registry,
+                    self.config,
+                    &["snapshots", next, name],
+                    name,
+                    spec,
+                )?
+                .map(Into::into);
             }
             if (known.is_some() || published_role != PublicationRole::NotChecked)
                 && constraint.is_none()
@@ -434,23 +437,20 @@ impl Projector<'_> {
             let mut installed_edge = installed_edge;
             let recovered;
             if let Some(spec) = constraint.as_deref() {
-                let required_missing = installed_edge.is_none()
-                    && !published_role.permits_omission(|| {
-                        !rules[0].contains_key(name) || rules[1].contains_key(name)
-                    });
+                let required_missing =
+                    installed_edge.is_none() && !published_role.permits_omission(|| !required);
                 let wrong_pin = check_pin
-                    && checkable(spec)
+                    && checkable(spec, published_role)
                     && installed_edge.is_some_and(|(_, pin)| !fits(spec, pin, donor, self.config));
                 if required_missing || wrong_pin {
                     if old_edge.is_none()
-                        && unpatched
-                        && declaration.is_some_and(|d| d != spec)
-                        && rules[0].contains_key(name)
-                        && !rules[1].contains_key(name)
+                        && verified_manifest
+                        && declaration.is_some_and(|(_, d)| d != spec)
+                        && required
                         && new_pkg["peerDependencies"].get(name).is_none()
                         && let Some(pin) =
                             self.peers
-                                .exact_override([old, next], self.config, name, spec)
+                                .exact_override(&[old, next], self.config, name, spec)
                         && (!self.config.resolution.has_pnpmfile()
                             || resolve::published::hook_requires_dependency(
                                 self.registry,
@@ -463,7 +463,8 @@ impl Projector<'_> {
                             )?)
                     {
                         recovered = pin;
-                        installed_edge = Some(("dependencies", recovered.as_str()));
+                        let group = published_role.group().unwrap_or("dependencies");
+                        installed_edge = Some((group, recovered.as_str()));
                     } else {
                         let reason = match installed_edge {
                             Some((_, pin)) => format!(
@@ -548,22 +549,93 @@ impl Projector<'_> {
         }
         Ok(())
     }
-}
 
-// An extension declaration can retain the author's relative path spelling.
-fn same_link_target(spec: &str, pin: &str) -> bool {
-    if workspace_links::same_link_pin(spec, pin) {
-        return true;
+    // A registry peer can replace its ordinary local fallback. Retain it when
+    // both sources verify the same link and peer. Each direct importer must
+    // supply that release or leave the peer available for automatic installation.
+    fn retains_registry_peer_over_link(&mut self, key: &str, name: &str, reference: &str) -> bool {
+        use resolve::published::{ExposedDependency, KnownDependencyRole};
+        let [base, donor] = self.docs;
+        let rules = [&self.baseline_overrides, &self.overrides];
+        let parent = pin::package_key(key);
+        if !self.config.valid_version(reference)
+            || self.registry.is_none_or(|registry| registry.hook_processed)
+            || base["settings"]["autoInstallPeers"] != donor["settings"]["autoInstallPeers"]
+            || base["packages"][parent] != donor["packages"][parent]
+            || base["snapshots"][key] != donor["snapshots"][key]
+            || self.docs.into_iter().zip(rules).any(|(doc, rules)| {
+                let config = rules.configuration();
+                doc["settings"]["autoInstallPeers"] != config.resolution.lock.auto_install_peers
+                    || config.resolution.has_pnpmfile()
+                    || doc.get("pnpmfileChecksum").is_some()
+            })
+        {
+            return false;
+        }
+        // A plain registry release has its own snapshot and distribution
+        // integrity. A similarly named file or tarball cannot witness it.
+        let child = format!("{name}@{reference}");
+        let resolution = &donor["packages"][&child]["resolution"];
+        if base["snapshots"].get(&child).is_none()
+            || base["snapshots"][&child] != donor["snapshots"][&child]
+            || base["packages"][&child] != donor["packages"][&child]
+            || !resolution
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1)
+            || !catalog::content_digest(resolution)
+        {
+            return false;
+        }
+        let [old, next] = [0, 1].map(|side| {
+            let rules = rules[side];
+            let doc = self.docs[side];
+            let config = rules.configuration();
+            let automatic = config.resolution.lock.auto_install_peers;
+            let declaration = self.publications[side]
+                .dependency(
+                    (self.registry, config, rules),
+                    &doc["packages"][parent],
+                    key,
+                    name,
+                    "publication is needed to retain the installed peer over its local fallback",
+                )
+                .ok()?;
+            declaration
+                .check_peer_metadata(None, &doc["packages"][parent], key, name)
+                .ok()?;
+            let KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: "dependencies",
+                specifier,
+                peer_metadata: Some((range, false)),
+            }) = declaration.role
+            else {
+                return None;
+            };
+            (declaration.peer_metadata_authoritative
+                && specifier.starts_with("link:")
+                && config.version_matches(&range, Some(reference))
+                && resolve::published::verified_peer_binding(key, name, Some(reference), || {
+                    self.peers.publication_bindings(
+                        side,
+                        key,
+                        name,
+                        config.resolution.workspace_root_peers,
+                    )
+                })
+                .is_ok_and(|bound| bound)
+                && self.peers.importers_admit_registry_peer(
+                    side,
+                    key,
+                    name,
+                    reference,
+                    automatic,
+                    config.resolution.workspace_root_peers,
+                ))
+            .then_some(specifier)
+        });
+        old.zip(next)
+            .is_some_and(|(a, b)| workspace_links::same_link_target(&a, &b))
     }
-    let (Some(left), Some(right)) = (spec.strip_prefix("link:"), pin.strip_prefix("link:")) else {
-        return false;
-    };
-    let relative = |path: &str| {
-        !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !path.starts_with('\\')
-    };
-    relative(left)
-        && relative(right)
-        && graph::linked_importer(".", left) == graph::linked_importer(".", right)
 }
 
 #[derive(PartialEq, Eq)]
@@ -577,25 +649,27 @@ enum OverrideCoverage {
 // A ranged rule only makes the result depend on the declaration if it can
 // choose a different replacement.
 fn override_coverage(mut relevant: Vec<&manifest::OverrideTarget>) -> OverrideCoverage {
-    let parent_fallback = relevant
-        .iter()
-        .any(|rule| !rule.is_ranged() && manifest::override_selector(rule.selector).0.is_some());
+    let requires_group = relevant.iter().any(|rule| rule.requires_authored_group());
+    let parent_fallback = relevant.iter().any(|rule| {
+        !rule.is_conditional() && manifest::override_selector(rule.selector).0.is_some()
+    });
     if parent_fallback {
         relevant.retain(|rule| manifest::override_selector(rule.selector).0.is_some());
     }
-    let has_fallback = relevant.iter().any(|rule| !rule.is_ranged());
+    let has_fallback = relevant.iter().any(|rule| !rule.is_conditional());
     if !has_fallback {
         return OverrideCoverage::Conditional;
     }
-    let competing = relevant.iter().any(|rule| rule.is_ranged())
-        && relevant.windows(2).any(|pair| {
-            let (left, right) = (pair[0].value, pair[1].value);
-            left != right
-                && !left
-                    .as_str()
-                    .zip(right.as_str())
-                    .is_some_and(|(a, b)| same_link_target(a, b))
-        });
+    let competing = requires_group
+        || relevant.iter().any(|rule| rule.is_conditional())
+            && relevant.windows(2).any(|pair| {
+                let (left, right) = (pair[0].value, pair[1].value);
+                left != right
+                    && !left
+                        .as_str()
+                        .zip(right.as_str())
+                        .is_some_and(|(a, b)| workspace_links::same_link_target(a, b))
+            });
     if competing {
         OverrideCoverage::Competing
     } else {
@@ -630,6 +704,15 @@ mod coverage_contracts {
                 OverrideCoverage::Conditional,
             ),
             (json!({"leaf":"2.0.0"}), OverrideCoverage::Fixed),
+            (json!({"leaf:prod":"2.0.0"}), OverrideCoverage::Conditional),
+            (
+                json!({"leaf":"2.0.0","leaf:prod":"2.0.0"}),
+                OverrideCoverage::Competing,
+            ),
+            (
+                json!({"consumer>leaf":"2.0.0","leaf:peer":"2.0.0"}),
+                OverrideCoverage::Fixed,
+            ),
             (
                 json!({"leaf":"2.0.0","leaf@^1":"2.0.0"}),
                 OverrideCoverage::Fixed,

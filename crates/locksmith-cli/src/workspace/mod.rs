@@ -365,6 +365,9 @@ pub fn settings(
             if semantics.masks_yaml_overrides() {
                 settings.remove("overrides");
             }
+            if !semantics.workspace_yaml_registry() {
+                settings.remove("registry");
+            }
             config.as_object_mut().unwrap().extend(settings);
         }
     }

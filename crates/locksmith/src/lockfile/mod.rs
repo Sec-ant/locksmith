@@ -22,6 +22,7 @@ pub struct ValidateOptions {
     pub no_orphans: bool,
     /// Fail if key ordering or YAML formatting diverges from pnpm 9–12 canonical output
     /// (preserving `overrides` internal key order).
+    /// The exact two-document separator from older Locksmith releases is also accepted.
     pub canonical: bool,
     /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
     /// key order; `None` uses the workspace/bootstrap version or defaults to pnpm 10–12).
@@ -277,18 +278,7 @@ impl Lockfile {
         self.validate_with_options(None, options)
     }
 
-    /// Check the graph and compare its importers against the complete set of
-    /// workspace manifests and configured patch files, keyed by declared path.
-    /// External members are paths inside the workspace whose symlinks lead outside the root.
-    /// If hooks apply, supply their effective manifests and the hook checksum
-    /// or contents in `config`. For a range pinned to a directory outside the
-    /// member set, `read_linked` supplies its manifest,
-    /// `None` for an absent directory, or an error for unreadable inputs.
-    ///
-    /// # Errors
-    /// Invalid graph records, workspace declarations, settings and patches return errors. Errors from
-    /// `read_linked` are propagated when validation needs a linked manifest.
-    pub fn validate_workspace(
+    pub(crate) fn check_workspace_inputs(
         &self,
         manifests: &BTreeMap<String, Value>,
         external_members: &BTreeSet<String>,
@@ -296,7 +286,7 @@ impl Lockfile {
         patches: &BTreeMap<String, String>,
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
-    ) -> Result<(), LockfileError> {
+    ) -> Result<&Value, LockfileError> {
         let checked = self.checked_project_with_options(Some(config), options)?;
         let document = checked.project().document();
         if !config.matches_config_dependencies(self.environment()) {
@@ -423,7 +413,7 @@ impl Lockfile {
                 crate::model::manifest::ManifestCheck::Frozen(&workspace),
             )?;
         }
-        Ok(())
+        Ok(document)
     }
 
     pub(crate) fn validate_with_config(
@@ -503,11 +493,13 @@ impl Lockfile {
             let order_kinds: BTreeSet<_> = order_issues.iter().map(|i| i.document).collect();
             issues.extend(order_issues);
             let current = self.to_yaml(FormatOptions::default())?;
-            let canonical = self.to_yaml(FormatOptions {
-                canonical: true,
-                pnpm_major,
-            })?;
-            if current != canonical {
+            let (canonical, separator) = self.render_canonical(pnpm9)?;
+            // Older releases omitted this one presentation newline between documents.
+            if current != canonical
+                && !separator.is_some_and(|at| {
+                    current.strip_prefix(&canonical[..at]) == Some(&canonical[at + 1..])
+                })
+            {
                 let current_ranges = crate::yaml::document_ranges(&current);
                 let canonical_ranges = crate::yaml::document_ranges(&canonical);
                 let mut attributed = false;
@@ -576,6 +568,28 @@ impl Lockfile {
         }
     }
 
+    fn render_canonical(&self, pnpm9: bool) -> Result<(String, Option<usize>), LockfileError> {
+        let mut output = String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
+        let mut separator = None;
+        for (&kind, document) in &self.documents {
+            if kind == DocumentKind::Environment || !output.is_empty() {
+                output.push_str("---\n");
+            }
+            let start = output.len();
+            crate::yaml::format::render_document(document, &mut output, pnpm9);
+            if kind == DocumentKind::Environment
+                && self.project().is_some()
+                && !output.ends_with("\n\n")
+            {
+                separator = Some(output.len());
+                output.push('\n');
+            }
+            // A trailing keep-chomp scalar owns its newlines at this boundary.
+            crate::yaml::verify::verify(&output[start..], document)?;
+        }
+        Ok((output, separator))
+    }
+
     /// Render YAML, reusing unchanged pnpm sections and individual entry blocks
     /// by default, or emitting pnpm 9–12 canonical output when
     /// [`FormatOptions::canonical`] is set.
@@ -592,17 +606,7 @@ impl Lockfile {
                 .pnpm_major
                 .or_else(|| self.recorded_pnpm_version().map(|v| v.major()))
                 == Some(9);
-            let mut output =
-                String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
-            for (&kind, document) in &self.documents {
-                if kind == DocumentKind::Environment || !output.is_empty() {
-                    output.push_str("---\n");
-                }
-                let start = output.len();
-                crate::yaml::format::render_document(document, &mut output, pnpm9);
-                crate::yaml::verify::verify(&output[start..], document)?;
-            }
-            return Ok(output);
+            return self.render_canonical(pnpm9).map(|(output, _)| output);
         }
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()

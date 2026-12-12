@@ -46,7 +46,8 @@ pub(super) fn run(
     let (tree, prefix) = (tree.as_str(), prefix.as_str());
     #[cfg(feature = "bench-profile")]
     drop(revision_span);
-    let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
+    let lockfile_dir = std::env::current_dir()?;
+    let max_depth = workspace::parent_depth(&lockfile_dir, workspace_root)?;
     let mut project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
     let mut working = Project::from_files_with_depth(None, max_depth, |p, hook| {
         if hook {
@@ -86,7 +87,23 @@ pub(super) fn run(
     {
         let a = project.config.get(key);
         let b = working.config.get(key);
+        if a == b {
+            continue;
+        }
         let supported = match key.as_str() {
+            "registry"
+                if upgrade
+                    && base_config.runner_semantics().workspace_yaml_registry()
+                        != config.runner_semantics().workspace_yaml_registry() =>
+            {
+                crate::registry::same_default_registry(
+                    [
+                        (&project.config, project.pnpm_version.as_ref()),
+                        (&working.config, working.pnpm_version.as_ref()),
+                    ],
+                    working_file(".npmrc")?.as_deref(),
+                )?
+            }
             "catalog" | "catalogs" | "overrides" | "packageExtensions" | "configDependencies" => {
                 true
             }
@@ -102,7 +119,7 @@ pub(super) fn run(
             | "pnpmfileChecksum" => upgrade,
             _ => false,
         };
-        if a != b && !supported {
+        if !supported {
             return Err(format!("changed workspace setting {key} in pnpm-workspace.yaml or package.json requires resolution").into());
         }
     }
@@ -164,7 +181,12 @@ pub(super) fn run(
         })?;
     #[cfg(feature = "bench-profile")]
     drop(inputs_span);
-    let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate) {
+    let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate)
+        || config
+            .patches
+            .as_ref()
+            .is_some_and(|rules| !rules.is_empty())
+    {
         workspace::patches_with_depth(&config, max_depth, working_file)?
     } else {
         BTreeMap::new()
@@ -191,15 +213,22 @@ pub(super) fn run(
             after: after.get(id),
         })
         .collect();
+    let home = std::env::home_dir().filter(|path| path.is_absolute());
     let result = crate::registry::resolve(
         crate::registry::Lookup::Converge,
         &work_hooks,
-        allow_network.then_some(crate::registry::ProjectRc::Working),
+        allow_network.then_some(crate::registry::Network::Project(
+            crate::registry::ProjectRc::Working(&lockfile_dir),
+        )),
         &working.config,
         working.pnpm_version.as_ref(),
         ui,
         |registry| {
-            let result = locksmith::converge(
+            let result = locksmith::converge_in(
+                locksmith::FileRoots {
+                    lockfile_dir: &lockfile_dir,
+                    home_dir: home.as_deref(),
+                },
                 &baseline,
                 &candidate,
                 &changes,

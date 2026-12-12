@@ -109,7 +109,7 @@ fn check_convergence_range(hook: Option<&str>, reads_packages: bool) {
         write(root, "pnpm-lock.yaml", &graph(release, "1.1.0"));
         let result = run(root, CLI, &["converge", "HEAD", "--allow-network"]);
         assert_eq!(
-            String::from_utf8_lossy(&result.stderr).contains("keeping installed dependency pins"),
+            String::from_utf8_lossy(&result.stderr).contains("publication manifest unavailable"),
             missing
         );
         let doc = output(result);
@@ -147,12 +147,12 @@ fn repair_resolves_missing_catalog_entries_in_lowest_direct_mode() {
         "package.json",
         &json!({"packageManager": "pnpm@10.34.9", "dependencies": {"dep": "catalog:"}}),
     );
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
     write(
         root,
         "pnpm-workspace.yaml",
         &json!({
             "catalog": {"dep": "^1"},
-            "registry": registry.base,
             "minimumReleaseAge": 0,
             "resolutionMode": "lowest-direct"
         }),
@@ -211,10 +211,11 @@ fn repair_fetches_the_locked_manifest_under_time_based_resolution() {
         "package.json",
         &json!({"packageManager":"pnpm@10.34.9","dependencies":{"widget":"^1"}}),
     );
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
     write(
         root,
         "pnpm-workspace.yaml",
-        &json!({"registry":registry.base,"resolutionMode":"time-based"}),
+        &json!({"resolutionMode":"time-based"}),
     );
     write(
         root,
@@ -314,21 +315,8 @@ fn repair_matches_native_pnpm_workspace_and_publication_hook_edges() {
     let manifest = json!({"name":"app","packageManager":format!("pnpm@{}",version.trim())});
     let mut settings = json!({"packages":[],"registry":registry.base,"minimumReleaseAge":0,"pnpmfile":".pnpmfile.cjs","pmOnFail":"ignore"});
     write(root, "package.json", &manifest);
-    // pnpm 9/10 read the registry from .npmrc, whereas later runners
-    // accept general settings in workspace YAML. Keep the registry route
-    // in the native configuration source so discovery and repair agree.
-    let legacy = matches!(version.trim().split('.').next(), Some("9" | "10"));
-    let mut workspace_settings = settings.clone();
-    if legacy {
-        workspace_settings
-            .as_object_mut()
-            .unwrap()
-            .remove("registry");
-        fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
-    } else {
-        fs::write(root.join(".npmrc"), "").unwrap();
-    }
-    write(root, "pnpm-workspace.yaml", &workspace_settings);
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
+    write(root, "pnpm-workspace.yaml", &settings);
     write(
         root,
         "policy.json",
@@ -502,12 +490,13 @@ fn repair_executes_read_package_on_original_registry_declarations() {
         "package.json",
         &json!({"name":"app","packageManager":"pnpm@10.34.9","dependencies":{"widget":"1.0.0"}}),
     );
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
     fs::create_dir(root.join("member")).unwrap();
     write(root, "member/package.json", &json!({"name":"member"}));
     write(
         root,
         "pnpm-workspace.yaml",
-        &json!({"packages":["member"],"pnpmfile":"hooks/../.pnpmfile.cjs","registry":registry.base,"minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
+        &json!({"packages":["member"],"pnpmfile":"hooks/../.pnpmfile.cjs","minimumReleaseAge":0,"packageExtensions":{"widget":{"dependencies":{"fromExtension":"1.0.0"}}}}),
     );
     write(
         root,
@@ -694,4 +683,178 @@ fn repair_can_use_registry_evidence_when_parent_workspace_configuration_is_inval
         output(result)["importers"]["."]["dependencies"]["dep"]["version"],
         "1.0.0"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_override_evidence_is_relative_to_the_lockfile_and_network_is_opt_in() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("app");
+    fs::create_dir(&root).unwrap();
+    let registry = Registry::serve(BTreeMap::from([(
+        "host",
+        json!({"name":"host","versions":{"1.0.0":{"dependencies":{"leaf":"^1"}}}}),
+    )]));
+    for (path, route) in [(dir.path(), "outside"), (root.as_path(), "project")] {
+        fs::write(
+            path.join(".npmrc"),
+            format!("registry={}/{route}/\n", registry.base),
+        )
+        .unwrap();
+    }
+    write(
+        &root,
+        "package.json",
+        &json!({"packageManager":"pnpm@12.29.0","dependencies":{"host":"1.0.0"}}),
+    );
+    let absolute = format!(
+        "file:{}",
+        root.canonicalize().unwrap().join("x.tgz").display()
+    );
+    for (selector, target, offline, online) in [
+        ("host>leaf@^1", "file:./x.tgz", 1, 0),
+        ("host>leaf@^3", "file:./x.tgz", 1, 1),
+        ("host>leaf@*", "file:./x.tgz", 0, 0),
+        ("leaf", absolute.as_str(), 0, 0),
+    ] {
+        let rules = json!({"host>leaf:prod":"file:a:/../x.tgz", selector:target});
+        write(
+            &root,
+            "pnpm-workspace.yaml",
+            &json!({"packages":[],"pmOnFail":"ignore","overrides":rules}),
+        );
+        write(
+            &root,
+            "pnpm-lock.yaml",
+            &json!({
+                "lockfileVersion":"9.0","overrides":rules,
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "packages":{
+                    "host@1.0.0":{"resolution":{"integrity":INTEGRITY}},
+                    "leaf@file:x.tgz":{"version":"7.0.0","resolution":{"tarball":"file:x.tgz","integrity":INTEGRITY}}
+                },
+                "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"file:x.tgz"}},"leaf@file:x.tgz":{}}
+            }),
+        );
+        write(
+            dir.path(),
+            "context.json",
+            &json!({
+                "manifests":{".":{"packageManager":"pnpm@12.29.0","dependencies":{"host":"1.0.0"}}},
+                "configuration":{"pmOnFail":"ignore","overrides":rules}
+            }),
+        );
+        let repair = run(
+            dir.path(),
+            CLI,
+            &["repair", "app/pnpm-lock.yaml", "--context", "context.json"],
+        );
+        assert_eq!(
+            repair.status.code(),
+            Some(offline),
+            "{selector}: {}",
+            String::from_utf8_lossy(&repair.stderr)
+        );
+        if offline == 0 {
+            assert_eq!(
+                repair.stdout,
+                fs::read(root.join("pnpm-lock.yaml")).unwrap()
+            );
+        }
+        let mut args = vec!["validate", "app/pnpm-lock.yaml", "--workspace", "--json"];
+        for expected in [offline, online] {
+            let result = run(dir.path(), CLI, &args);
+            assert_eq!(
+                result.status.code(),
+                Some(expected),
+                "{selector} {args:?}: {}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["ok"], expected == 0);
+            args.push("--allow-network");
+        }
+    }
+    assert_eq!(
+        registry
+            .finish()
+            .into_iter()
+            .map(|r| r.path)
+            .collect::<Vec<_>>(),
+        ["/project/host", "/project/host"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_override_lookup_keeps_the_effective_linked_manifest() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "host",
+        json!({"name":"host","versions":{"1.0.0":{"dependencies":{"leaf":"^1"}}}}),
+    )]));
+    fs::write(root.join(".npmrc"), format!("registry={}\n", registry.base)).unwrap();
+    let hook = r#"let touched = false;
+exports.hooks = { readPackage(pkg) {
+  if (pkg.name === "local") {
+    if (pkg.version === "4.0.0") throw Error("unsupported local version")
+    pkg.version = touched ? "2.0.0" : "1.0.0"
+    touched = true
+  }
+  return pkg
+}}"#;
+    fs::write(root.join(".pnpmfile.cjs"), hook).unwrap();
+    let checksum = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(hook))
+    );
+    write(
+        root,
+        "package.json",
+        &json!({"packageManager":"pnpm@12.29.0","dependencies":{"local":"^1","host":"1.0.0"}}),
+    );
+    fs::create_dir(root.join("local")).unwrap();
+    write(
+        root,
+        "local/package.json",
+        &json!({"name":"local","version":"3.0.0"}),
+    );
+    let rules = json!({"host>leaf:prod":"file:a:/../x.tgz","host>leaf@^1":"file:./x.tgz"});
+    write(
+        root,
+        "pnpm-workspace.yaml",
+        &json!({"packages":[],"pmOnFail":"ignore","linkWorkspacePackages":true,"pnpmfile":".pnpmfile.cjs","overrides":rules}),
+    );
+    write(
+        root,
+        "pnpm-lock.yaml",
+        &json!({
+            "lockfileVersion":"9.0","pnpmfileChecksum":checksum,"overrides":rules,
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"local":{"specifier":"^1","version":"link:local"}}}},
+            "packages":{
+              "host@1.0.0":{"resolution":{"integrity":INTEGRITY}},
+              "leaf@file:x.tgz":{"version":"7.0.0","resolution":{"tarball":"file:x.tgz","integrity":INTEGRITY}}
+            },
+            "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"file:x.tgz"}},"leaf@file:x.tgz":{}}
+        }),
+    );
+    let result = run(root, CLI, &["validate", "--workspace", "--allow-network"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    write(
+        root,
+        "local/package.json",
+        &json!({"name":"local","version":"4.0.0"}),
+    );
+    let failed = run(root, CLI, &["validate", "--workspace", "--allow-network"]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(stderr.contains("unsupported local version"), "{stderr}");
+    assert_eq!(registry.finish().len(), 1);
 }

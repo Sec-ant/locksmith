@@ -92,7 +92,7 @@ pub(crate) fn resolve(
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::Select(bootstrap), false, None)
+    resolve_sources(locks, context, Bootstrap::Select(bootstrap), None)
 }
 
 pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], LockfileError> {
@@ -108,13 +108,7 @@ pub(crate) fn resolve_project(
     projects: [&Value; 3],
     context: &MergeContext<'_>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(
-        locks,
-        context,
-        Bootstrap::ProjectOnly(projects),
-        false,
-        None,
-    )
+    resolve_sources(locks, context, Bootstrap::ProjectOnly(projects), None)
 }
 
 struct MissingRequests<'a> {
@@ -166,7 +160,6 @@ pub(crate) fn resolve_with_requests(
         locks,
         context,
         Bootstrap::Select(bootstrap),
-        false,
         Some(&mut additional),
     )
     .map_err(|first| {
@@ -189,6 +182,7 @@ pub(crate) fn converge_upgrade(
     baseline: &Lockfile,
     installed: &Lockfile,
     context: &MergeContext<'_>,
+    lockfile_dir: Option<&std::path::Path>,
 ) -> Result<Lockfile, LockfileError> {
     use sha2::{Digest, Sha256};
     let mut current = std::borrow::Cow::Borrowed(installed);
@@ -197,8 +191,7 @@ pub(crate) fn converge_upgrade(
         let next = resolve_sources(
             [baseline, baseline, &current],
             context,
-            Bootstrap::Select(Some(Source::Theirs as usize)),
-            true,
+            Bootstrap::Migration { lockfile_dir },
             None,
         )?;
         if next.documents_equal(&current) {
@@ -220,6 +213,9 @@ pub(crate) fn converge_upgrade(
 
 enum Bootstrap<'a> {
     Select(Option<usize>),
+    Migration {
+        lockfile_dir: Option<&'a std::path::Path>,
+    },
     ProjectOnly([&'a Value; 3]),
 }
 
@@ -240,10 +236,13 @@ fn resolve_sources(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Bootstrap<'_>,
-    prefer_baseline: bool,
     mut additional: Option<&mut Vec<LockfileError>>,
 ) -> Result<Lockfile, LockfileError> {
-    if matches!(bootstrap, Bootstrap::Select(_)) && !context.manifests.contains_key(".") {
+    #[cfg(feature = "bench-profile")]
+    let _span = crate::profile::span("resolve_sources");
+    let repair = matches!(bootstrap, Bootstrap::ProjectOnly(_));
+    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration { .. });
+    if !repair && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
             "the root manifest is required",
@@ -255,9 +254,12 @@ fn resolve_sources(
         }
     }
     let original = project_documents(locks)?;
-    let docs = match bootstrap {
-        Bootstrap::Select(_) => original,
-        Bootstrap::ProjectOnly(projects) => projects,
+    let (docs, selected, lockfile_dir) = match bootstrap {
+        Bootstrap::Select(side) => (original, side, None),
+        Bootstrap::Migration { lockfile_dir } => {
+            (original, Some(Source::Theirs as usize), lockfile_dir)
+        }
+        Bootstrap::ProjectOnly(projects) => (projects, None, None),
     };
     let mut order = [
         context.target.index(),
@@ -299,8 +301,10 @@ fn resolve_sources(
     if prefer_baseline {
         metadata::check_repair_configuration(docs[2], &metadata, context.configuration)?;
     }
-    let environment = match bootstrap {
-        Bootstrap::Select(selected) => environment_selection::environment_source(
+    let environment = if repair {
+        None
+    } else {
+        environment_selection::environment_source(
             locks.map(Some),
             context.target,
             context.manifests.get("."),
@@ -311,18 +315,21 @@ fn resolve_sources(
             },
             [&[]; 3],
         )
-        .and_then(environment_selection::EnvironmentChoice::into_complete)?,
-        Bootstrap::ProjectOnly(_) => None,
+        .and_then(environment_selection::EnvironmentChoice::into_complete)?
     };
+    #[cfg(feature = "bench-profile")]
+    let evidence_span = crate::profile::span("resolve_published_records");
     let evidence = published::records(
         context,
         &metadata,
         &catalogs,
         docs,
         order,
-        matches!(bootstrap, Bootstrap::ProjectOnly(_)).then_some(docs[target]),
+        repair.then_some(docs[target]),
         additional.as_deref_mut(),
     )?;
+    #[cfg(feature = "bench-profile")]
+    drop(evidence_span);
     let branch_order = order;
     // Migration convergence keeps admissible baseline pins. Headers and the
     // bootstrap graph still come from the final package manager.
@@ -372,25 +379,45 @@ fn resolve_sources(
     let unqualified: Map<_, _> = graph::section(&metadata, "overrides")
         .into_iter()
         .flatten()
-        .filter(|(rule, _)| manifest::override_selector(rule).2.is_none())
+        .filter(|(rule, _)| {
+            manifest::override_selector(rule).2.is_none()
+                && crate::model::schema::OverrideGroup::split(rule).1.is_none()
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let unqualified = json!({"overrides": unqualified});
+    let mut neutral_patches = patch::ManifestNeutralPatches::from_recorded(
+        context.configuration,
+        Some(context.patches),
+        &metadata,
+    );
+    for (doc, config) in docs.into_iter().zip(context.configurations) {
+        neutral_patches.extend(patch::ManifestNeutralPatches::from_recorded(
+            config,
+            Some(context.patches),
+            doc,
+        ));
+    }
     let sources = GraphSources {
         prefer_baseline,
-        repair: matches!(bootstrap, Bootstrap::ProjectOnly(_)),
+        repair,
+        sibling_declarations: Default::default(),
         inputs,
         final_rules,
         unqualified_rules: manifest::Overrides::new(&unqualified, context.configuration),
         order,
         candidates: std::cell::OnceCell::new(),
+        artifact_candidates: std::cell::OnceCell::new(),
+        final_publications: std::cell::RefCell::new(
+            published::PublicationProjectionCache::with_patches(neutral_patches.clone()),
+        ),
+        neutral_patches,
         catalogs,
         registry: context.registry,
         configuration: context.configuration,
         override_tie_break: context.configuration.override_tie_break,
     };
-    // All attempts use the same input indexes and final configuration. A retry
-    // changes only the preferences and the graph assembled from them.
+    // All attempts use the same input indexes and final configuration.
     let peer_index = peer::PeerIndex::new(
         sources
             .documents()
@@ -405,6 +432,8 @@ fn resolve_sources(
             context.configuration.resolution.lock.dedupe_peers,
             context.configuration.linked_peer_encoding,
         );
+        #[cfg(feature = "bench-profile")]
+        let importer_span = crate::profile::span("resolve_importers");
         let selected = importers::select(
             context,
             &output,
@@ -413,7 +442,11 @@ fn resolve_sources(
             preferences,
             additional,
         )?;
+        #[cfg(feature = "bench-profile")]
+        drop(importer_span);
         output["importers"] = Value::Object(selected.records);
+        #[cfg(feature = "bench-profile")]
+        let assembly_span = crate::profile::span("resolve_assembly");
         let extended = assembly::assemble(
             &mut output,
             &sources,
@@ -423,8 +456,18 @@ fn resolve_sources(
             preferences,
             context.target.other_index(),
         )?;
+        #[cfg(feature = "bench-profile")]
+        drop(assembly_span);
         drop(peers);
-        finalize_project(&mut output, context, &sources, docs, branch_order, extended)?;
+        finalize_project(
+            &mut output,
+            context,
+            &sources,
+            docs,
+            branch_order,
+            extended,
+            lockfile_dir,
+        )?;
         let mut documents = BTreeMap::new();
         if let Some(env) = environment.clone() {
             documents.insert(DocumentKind::Environment, env);
@@ -441,6 +484,7 @@ fn resolve_sources(
         Ok(result)
     };
     let mut preferences = preference::Preferences::default();
+    let retry_indices = std::cell::OnceCell::new();
     let branches = docs;
     loop {
         if let Some(errors) = additional.as_deref_mut() {
@@ -450,9 +494,21 @@ fn resolve_sources(
             Ok(lock) => return Ok(lock),
             Err(AttemptError::ConflictingAliases(error)) => return Err(error.into()),
             Err(AttemptError::MayRetry(error)) => {
-                if !preferences.extend(&error, branches, context) {
-                    return Err(error);
+                if preferences.extend(&error, branches, context, &retry_indices) {
+                    continue;
                 }
+                if matches!(error, LockfileError::ResolutionRequired { .. })
+                    && sources.sibling_declarations.get() == SiblingDeclarations::Available
+                {
+                    // Preserve any complete graph supported by exact instances before
+                    // letting a sibling release witness a previously unresolved declaration.
+                    sources
+                        .sibling_declarations
+                        .set(SiblingDeclarations::Enabled);
+                    preferences = preference::Preferences::default();
+                    continue;
+                }
+                return Err(error);
             }
         }
     }
@@ -466,6 +522,7 @@ fn finalize_project(
     docs: [&Value; 3],
     branch_order: [usize; 3],
     extended: bool,
+    lockfile_dir: Option<&std::path::Path>,
 ) -> Result<(), LockfileError> {
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
@@ -483,7 +540,7 @@ fn finalize_project(
             output,
             [docs[preferred], docs[other]],
             inherit,
-            |side, key, metadata| {
+            &|side, key, metadata| {
                 let source = [preferred, other][side];
                 let input = &sources.inputs[source];
                 input.compatibility.unchanged(key)
@@ -520,6 +577,17 @@ fn finalize_project(
     } else {
         graph::refresh_merged_optional(output, docs)?;
     }
+    // Repair uses this project only as evidence. Its final graph is checked
+    // with the lockfile directory after importer edits and pruning.
+    if !sources.repair {
+        metadata::check_transitive_file_overrides(
+            output,
+            context.configuration,
+            context.registry,
+            lockfile_dir,
+            Some(context.patches),
+        )?;
+    }
     let overrides = manifest::Overrides::new(output, context.configuration);
     for (id, value) in context.manifests {
         manifest::check(&overrides, id, Some(value), "merged")?;
@@ -542,7 +610,25 @@ pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
     .collect()
 }
 
-type PackageCandidates<'a> = HashMap<&'a str, Vec<(usize, pin::SnapshotKey<&'a str>)>>;
+type CandidateEntries<'a> = Vec<(usize, pin::SnapshotKey<&'a str>)>;
+type PackageCandidates<'a> = HashMap<&'a str, CandidateEntries<'a>>;
+#[derive(Eq, Hash, PartialEq)]
+enum ArtifactLocator {
+    File(crate::model::workspace_links::LocalPathIdentity),
+    Tarball(String),
+}
+
+impl ArtifactLocator {
+    fn from_specifier(specifier: &str) -> Option<Self> {
+        if let Some(path) = specifier.strip_prefix("file:") {
+            return Some(Self::File(
+                crate::model::workspace_links::local_path_identity(path),
+            ));
+        }
+        crate::model::catalog::is_tarball_url(specifier)
+            .then(|| Self::Tarball(crate::model::catalog::tarball_index_key(specifier)))
+    }
+}
 
 struct GraphSource<'a> {
     document: &'a Value,
@@ -556,8 +642,17 @@ struct GraphSource<'a> {
     tie_break: crate::OverrideTieBreak,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum SiblingDeclarations {
+    #[default]
+    Unseen,
+    Available,
+    Enabled,
+}
+
 struct GraphSources<'a> {
     repair: bool,
+    sibling_declarations: std::cell::Cell<SiblingDeclarations>,
     prefer_baseline: bool,
     registry: Option<&'a crate::RegistryMetadata>,
     inputs: [GraphSource<'a>; 4],
@@ -565,6 +660,9 @@ struct GraphSources<'a> {
     unqualified_rules: manifest::Overrides<'a>,
     order: [usize; 4],
     candidates: std::cell::OnceCell<PackageCandidates<'a>>,
+    artifact_candidates: std::cell::OnceCell<HashMap<ArtifactLocator, CandidateEntries<'a>>>,
+    neutral_patches: patch::ManifestNeutralPatches,
+    final_publications: std::cell::RefCell<published::PublicationProjectionCache>,
     catalogs: metadata::CatalogInterpretations<'a>,
     configuration: &'a crate::WorkspaceConfig,
     override_tie_break: crate::OverrideTieBreak,
@@ -587,6 +685,50 @@ impl<'a> GraphSources<'a> {
             source,
             self.configuration,
         )
+    }
+
+    fn snapshot_accepts_pin_from(
+        &self,
+        name: &str,
+        specifier: &str,
+        reference: &str,
+        metadata: &Value,
+        source: &Value,
+    ) -> bool {
+        crate::model::catalog::direct_snapshot_artifact_matches(
+            source, name, specifier, reference, None,
+        )
+        .unwrap_or_else(|| self.accepts_pin_from(name, specifier, reference, metadata, source))
+    }
+
+    fn artifact_candidates(&self, specifier: &str) -> &[(usize, pin::SnapshotKey<&'a str>)] {
+        let Some(locator) = ArtifactLocator::from_specifier(specifier) else {
+            return &[];
+        };
+        self.artifact_candidates
+            .get_or_init(|| {
+                let mut index = HashMap::<_, Vec<_>>::new();
+                for &(side, key) in self.candidates().values().flatten() {
+                    if let Some((_, specifier)) = pin::package_parts(key.package().into_str())
+                        && let Some(locator) = ArtifactLocator::from_specifier(specifier)
+                    {
+                        index.entry(locator).or_default().push((side, key));
+                    }
+                }
+                for entries in index.values_mut() {
+                    entries.sort_by_key(|(side, key)| {
+                        (
+                            *side == PUBLISHED,
+                            !self.inputs[*side].compatibility.unchanged(key.as_str()),
+                            self.order.iter().position(|n| n == side),
+                            key.into_str(),
+                        )
+                    });
+                }
+                index
+            })
+            .get(&locator)
+            .map_or(&[], Vec::as_slice)
     }
 
     fn registry_target<'b>(
@@ -631,7 +773,7 @@ impl<'a> GraphSources<'a> {
                         continue;
                     }
                     let key = pin::SnapshotKey::from_record(key);
-                    if let Some((name, _)) = key.package().into_str().rsplit_once('@') {
+                    if let Some((name, _)) = pin::package_parts(key.package().into_str()) {
                         candidates.entry(name).or_default().push((side, key));
                     }
                 }

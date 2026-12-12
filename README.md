@@ -64,7 +64,7 @@ Then register the driver once per clone (requires Git 2.38+):
 pnpm exec locksmith driver setup --apply
 ```
 
-`driver setup --apply` writes `merge.locksmith.name` and `merge.locksmith.driver` to the repository's local Git config. It uses the project's `./node_modules/.bin/locksmith` when present and otherwise records the bare name `locksmith`. With `--global`, it writes to your user-wide Git config and defaults to the bare name even when the project has a local executable. Git resolves that name through `PATH` when the driver runs. Use `--bin <PATH>` to select the executable in either scope.
+`driver setup --apply` writes `merge.locksmith.name` and `merge.locksmith.driver` to the repository's local Git config. It uses `node_modules/.bin/locksmith` in the current directory or in the nearest pnpm project within the same Git worktree. When no matching local executable is available, it records the bare name `locksmith`. With `--global`, it writes to your user-wide Git config and defaults to the bare name even when the project has a local executable. Git resolves that name through `PATH` when the driver runs. Use `--bin <PATH>` to select the executable in either scope.
 
 Omit `--apply` to preview the Git commands. Use `--allow-network` to enable registry lookups during a merge. For a nested lockfile, `--lockfile <PATTERN>` prints the matching `.gitattributes` entry. If its first directory starts with a hyphen, rerun `driver setup --apply` with the original scope, executable (`--bin`) and network setting (`--allow-network`) to refresh an existing driver configuration.
 
@@ -114,6 +114,12 @@ pnpm exec locksmith validate --workspace
 
 The workspace check reads local files, works outside Git, and never installs packages. It exits with `1` on a mismatch and `2` if a hook is unavailable or an input is unsupported. In a merge gate, validate the final candidate lockfile; `pnpm install --frozen-lockfile` still checks package availability and integrity.
 
+On POSIX, write a transitive override such as `file:a:/../x.tgz` as `file:./x.tgz`. Starting with pnpm 11.29 in the 11.x line and 12.23 in the 12.x line, a frozen install can interpret `a:` as a drive and look for a different archive. Locksmith reports the affected dependency when it cannot verify the intended archive.
+
+When the competing overrides point to the same archive, an unrestricted selector such as `host>leaf@*` can verify it offline. If the rules point to different archives or depend on a range such as `host>leaf@^1`, Locksmith may need the original dependency group and range to check which archive a clean install would select.
+
+Use `locksmith validate --workspace --allow-network` to fetch that declaration on demand. The published distribution must match the lockfile integrity. Locksmith uses the declaration before package extensions or `readPackage` hooks change it. For a patched host, Locksmith also verifies that the patch leaves its `package.json` unchanged.
+
 Workspace validation, revision repair, convergence, and the Git driver share an embedded QuickJS runtime for `pnpmfile` hooks. See [Hooks and compatibility](/docs/hooks-and-compatibility.md) for sandbox boundaries, `workspace:` link rules, and fresh-vs-frozen pnpm version differences.
 
 ## Inspect peer bindings and package instances
@@ -136,6 +142,8 @@ out of range  react-dom@18.3.1 requires react ^18.3.1, bound to react 19.0.0
 
 Inspection runs offline against the lockfile and adjacent workspace settings. It applies peer rules returned by the workspace's `updateConfig` hook and reads linked provider manifests from disk (including linked directories outside workspace members). For a standalone lockfile, pass `--pnpm-version` (for example `--pnpm-version 10.33.2`) to select the peer resolver policy explicitly.
 
+For pnpm 12, JSON reports keep `peerPolicy` set to `pnpm12`. The optional `peerRangePolicy` field distinguishes `pnpm12Strict` (12.22–12.27) from `pnpm12UpdatedWildcards` (12.28 and later in the 12.x line). Earlier versions use the original pnpm 12 rules and omit the field.
+
 Each finding includes the requester's declared range, locked bindings, matching versions already in the lockfile, direct and reachable workspaces, and a shortest example path across dependencies, optional dependencies, and each starting workspace's dev dependencies. The report also flags packages with multiple locked releases or instances, external links outside the workspace graph, exemption rules, and missing evidence for unknown findings.
 
 ## Scripting contract
@@ -150,7 +158,7 @@ Each finding includes the requester's declared range, locked bindings, matching 
 
 With a complete Git clone, locksmith works offline by default. In a partial clone, Git may fetch missing objects from its remote.
 
-Contextual `merge`, `converge`, `repair`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
+Contextual `merge`, `converge`, `repair`, `validate --workspace`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
 
 ## Node.js API
 
@@ -173,6 +181,8 @@ Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expo
 Add the library with `cargo add es-locksmith` and import it as `locksmith` ([crates.io](https://crates.io/crates/es-locksmith)).
 
 Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
+
+Use `converge_in` with `FileRoots` to compare absolute `file:` selectors with pins relative to the lockfile directory. Providing the home directory also allows matching transitive `~/` selectors on pnpm 9–10, 11.x before 11.29, and 12.x before 12.23. The CLI supplies these directories automatically.
 
 ```rust
 use locksmith::{Lockfile, LockfileError, merge};
@@ -197,6 +207,6 @@ Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API do
 - Supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. Experimental lockfile formats are rejected by their format version.
 - locksmith never installs packages. Run `pnpm install` for that.
 - The library performs no I/O. The CLI reads project files, Git, and the registry.
-- Registry access is opt-in with `--allow-network`.
+- Registry access is opt-in with `--allow-network`. For project-backed lookups, the CLI follows the selected pnpm release's registry settings. If the release is unknown and competing default registries would route a needed lookup differently, declare `packageManager` or make the configured default URLs agree. With `merge --context` or `repair --context`, the applicable registry environment variable takes precedence over the supplied default registry. A configured scope route takes precedence over that default.
 - Git-backed commands (`converge`, revision-based `repair`, and the Git driver) require Git 2.38 or later.
 - Writing commands finish assembling and checking their result before writing YAML. Use `validate` to check every record in a lockfile, including records outside repair scope.

@@ -1,0 +1,47 @@
+name: Public repository replay
+
+on:
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-replay-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+      - run: cargo build --locked --release -p locksmith-cli
+      - name: Install exact native pnpm releases
+        shell: bash
+        run: |
+          for version in 12.4.1 12.16.1 12.18.0 12.23.0 12.25.1 12.28.0 12.29.0; do
+            dir="$RUNNER_TEMP/pnpm-runners/$version"
+            mkdir -p "$dir"
+            npm install --ignore-scripts --no-audit --no-fund --prefix "$dir" "@pnpm/exe.linux-x64@$version"
+            ln -s "$dir/node_modules/@pnpm/exe.linux-x64/pnpm" "$dir/pnpm"
+            test "$("$dir/pnpm" --version)" = "$version"
+          done
+      - name: Compare generated peer ranges with exact native runners
+        shell: bash
+        run: |
+          for version in 12.4.1 12.16.1 12.18.0 12.23.0 12.25.1 12.28.0 12.29.0; do
+            PNPM_BIN="$RUNNER_TEMP/pnpm-runners/$version/pnpm" cargo test --locked -p es-locksmith --test pnpm peer_inspection_neutral_wildcards_match_native_peer_check -- --ignored
+          done
+      - name: Replay public lockfiles and compare with native pnpm
+        run: node scripts/replay-public.mjs target/release/locksmith "$RUNNER_TEMP/pnpm-runners" --workspace "$RUNNER_TEMP"

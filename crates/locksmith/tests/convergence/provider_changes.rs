@@ -886,3 +886,271 @@ fn a_separate_provider_instance_cannot_witness_the_shared_snapshot() {
         );
     }
 }
+
+#[test]
+fn installed_fallback_preserves_the_restored_pins_shared_descendant_identity() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let (baseline, candidate, _, after) = shared_peer_installs();
+    let mut base = baseline.project().unwrap().clone();
+    let mut installed = candidate.project().unwrap().clone();
+    for (doc, version, child) in [
+        (&mut base, "1.0.0", "nested@artifact@1.0.0"),
+        (&mut installed, "1.1.0", "artifact@1.0.0"),
+    ] {
+        doc["importers"]["a"]["dependencies"]["ordinary"] =
+            json!({"specifier":"^1","version":version});
+        let key = format!("ordinary@{version}");
+        doc["snapshots"][&key] = if version == "1.0.0" {
+            json!({"dependencies":{"shared":"1.0.0"}})
+        } else {
+            json!({})
+        };
+        doc["snapshots"]["shared@1.0.0"] = json!({"dependencies":{"nested":"artifact@1.0.0"}});
+        doc["snapshots"][child] = json!({});
+        for release in [&key, "shared@1.0.0", child] {
+            doc["packages"][release] = json!({"resolution":{"integrity":"sha512-test"}});
+        }
+    }
+
+    let base = parse(base);
+    let before = WorkspaceConfig::default();
+    let run = |installed| {
+        converge(
+            &base,
+            &parse(installed),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                no_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let result = run(installed);
+    let output = result.project().unwrap();
+    assert_eq!(
+        output["importers"]["a"]["dependencies"]["ordinary"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        output["snapshots"]["shared@1.0.0"]["dependencies"]["nested"],
+        "artifact@1.0.0"
+    );
+    assert!(output["snapshots"].get("nested@artifact@1.0.0").is_some());
+    assert!(output["snapshots"].get("artifact@1.0.0").is_none());
+}
+
+#[test]
+fn installed_rule_verification_uses_the_version_of_the_adopted_archive() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    use md5::{Digest, Md5};
+
+    let (baseline, candidate, _, _) = shared_peer_installs();
+    let mut donor = candidate.project().unwrap().clone();
+    let extensions = json!({
+        "adapter@1":{"dependencies":{"bridge":"1.0.0"}},
+        "archive@^1":{"peerDependencies":{"host":"*"}},
+    });
+    let after = WorkspaceConfig::from_pnpm(&json!({"packageExtensions":extensions})).unwrap();
+    let before = WorkspaceConfig::default();
+    donor["packageExtensionsChecksum"] =
+        format!("{:x}", Md5::digest(extensions.to_string())).into();
+    let locator = "file:vendor/archive.tgz";
+    let key = "archive@file:vendor/archive.tgz";
+    donor["importers"]["a"]["dependencies"]["archive"] =
+        json!({"specifier":locator,"version":locator});
+    donor["packages"][key] = json!({"version":"1.0.0","resolution":{
+        "integrity":"sha512-test","tarball":locator,
+    }});
+    donor["snapshots"][key] = json!({});
+    let authored = json!({"dependencies":{
+        "parent":"1.0.0","host":"*","stable":"^1","utility":"1.0.0",
+    }});
+    let mut edited = authored.clone();
+    edited["dependencies"]["archive"] = locator.into();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        no_orphans: true,
+        ..Default::default()
+    };
+    let run = |donor| {
+        converge(
+            &baseline,
+            &parse(donor),
+            &[change("a", &authored, &edited)],
+            options,
+        )
+    };
+    let needs_peer = |result| {
+        assert!(matches!(
+            result,
+            Err(LockfileError::ResolutionRequired { path, .. })
+                if path == ["packages", key, "peerDependencies", "host"]
+        ));
+    };
+    needs_peer(run(donor.clone()));
+
+    let record_peer = |mut document: serde_json::Value, provider: &str, range: &str| {
+        let bound = format!("{locator}(host@{provider})");
+        document["importers"]["a"]["dependencies"]["archive"] =
+            json!({"specifier":locator,"version":bound});
+        document["packages"][key]["peerDependencies"] = json!({"host":range});
+        document["snapshots"].as_object_mut().unwrap().remove(key);
+        document["snapshots"][format!("archive@{bound}")] =
+            json!({"dependencies":{"host":provider}});
+        document
+    };
+    let baseline_with_archive = |version: &str, integrity: &str| {
+        let mut document = baseline.project().unwrap().clone();
+        document["packages"][key] = json!({"version":version,"resolution":{
+            "integrity":integrity,"tarball":locator,
+        }});
+        parse(record_peer(document, "1.0.0", "^1"))
+    };
+    let prior = baseline_with_archive("2.0.0", "sha512-old");
+    needs_peer(converge(&prior, &parse(donor.clone()), &[], options));
+
+    let mut other_version = donor.clone();
+    other_version["packages"][key]["version"] = "2.0.0".into();
+    let accepted = run(other_version).unwrap();
+    assert_eq!(
+        accepted.project().unwrap()["packages"][key]["version"],
+        "2.0.0"
+    );
+
+    let previously_declared = baseline_with_archive("1.0.0", "sha512-test");
+    let candidate = record_peer(donor.clone(), "1.1.0", "^1");
+    let accepted = converge(&previously_declared, &parse(candidate), &[], options).unwrap();
+    assert_eq!(
+        accepted.project().unwrap()["packages"][key]["peerDependencies"]["host"],
+        "^1"
+    );
+
+    let mut invalid_extensions = extensions.clone();
+    invalid_extensions["archive@^1"]["peerDependencies"] = false.into();
+    let invalid_settings =
+        WorkspaceConfig::from_pnpm(&json!({"packageExtensions":invalid_extensions})).unwrap();
+    let mut bad_donor = donor.clone();
+    bad_donor["packageExtensionsChecksum"] =
+        format!("{:x}", Md5::digest(invalid_extensions.to_string())).into();
+    let invalid_result = converge(
+        &baseline,
+        &parse(bad_donor),
+        &[change("a", &authored, &edited)],
+        ConvergeOptions {
+            configuration: Some(&invalid_settings),
+            ..options
+        },
+    );
+    assert!(matches!(
+        invalid_result,
+        Err(LockfileError::ResolutionRequired { path, .. })
+            if path == ["packageExtensions", key]
+    ));
+    let accepted = run(record_peer(donor, "1.1.0", "*")).unwrap();
+    let snapshot = format!("archive@{locator}(host@1.1.0)");
+    assert_eq!(
+        accepted.project().unwrap()["snapshots"][snapshot]["dependencies"]["host"],
+        "1.1.0"
+    );
+}
+
+#[test]
+fn installed_retry_preserves_only_witnessed_baseline_orphan_subtrees() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let (original, candidate, _, after) = shared_peer_installs();
+    let mut base = original.project().unwrap().clone();
+    let independent = "unrelated@1.0.0";
+    let ancestor = "orphan@1.0.0";
+    let middle = "orphan-middle@1.0.0";
+    let shared = "orphan-shared@1.0.0";
+    let child = "orphan-child@1.0.0";
+    for key in [independent, ancestor, middle, shared, child] {
+        base["packages"][key] = json!({"resolution":{"integrity":format!("sha512-{key}")}});
+        base["snapshots"][key] = json!({});
+    }
+    base["snapshots"][ancestor] = json!({"dependencies":{"orphan-middle":"1.0.0"}});
+    base["snapshots"][middle] = json!({"dependencies":{"orphan-shared":"1.0.0"}});
+    base["snapshots"][shared] =
+        json!({"dependencies":{"orphan-child":"1.0.0","local":"link:local"}});
+    base["snapshots"][shared]["transitivePeerDependencies"] = json!(["local"]);
+    base["packages"][child]["peerDependencies"] = json!({"local":"*", "other":"*"});
+    base["packages"][child]["peerDependenciesMeta"] =
+        json!({"local":{"optional":true}, "other":{"optional":true}});
+    let mut installed = candidate.project().unwrap().clone();
+    for key in [shared, child] {
+        installed["packages"][key] = base["packages"][key].clone();
+        installed["snapshots"][key] = base["snapshots"][key].clone();
+    }
+    let before = WorkspaceConfig::default();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        ..Default::default()
+    };
+    let shared_body = &base["snapshots"][shared];
+    let package = &base["packages"][child];
+    let mut deprecated = package.clone();
+    deprecated["deprecated"] = json!("superseded");
+    let mut changed_integrity = package.clone();
+    changed_integrity["resolution"]["integrity"] = json!("sha512-different");
+    let mut full_reference = shared_body.clone();
+    full_reference["dependencies"]["orphan-child"] = child.into();
+    let mut different_link = shared_body.clone();
+    different_link["dependencies"]["local"] = "link:other".into();
+    let mut changed_transitive = shared_body.clone();
+    changed_transitive["transitivePeerDependencies"] = json!(["other"]);
+    let optional_group = json!({
+        "optionalDependencies": shared_body["dependencies"],
+        "transitivePeerDependencies": shared_body["transitivePeerDependencies"]
+    });
+    for (source, record, artifact, keep) in [
+        ("unchanged", shared_body, package, true),
+        ("new deprecation notice", shared_body, &deprecated, true),
+        ("same resolved target", &full_reference, package, true),
+        ("different artifact", shared_body, &changed_integrity, false),
+        ("different dependency edges", &json!({}), package, false),
+        ("different linked target", &different_link, package, false),
+        (
+            "changed transitive peer",
+            &changed_transitive,
+            package,
+            false,
+        ),
+        (
+            "different dependency group",
+            &optional_group,
+            package,
+            false,
+        ),
+    ] {
+        let mut donor = installed.clone();
+        donor["snapshots"][shared] = record.clone();
+        donor["packages"][child] = artifact.clone();
+        let selected = converge(&parse(base.clone()), &parse(donor.clone()), &[], options).unwrap();
+        let document = selected.project().unwrap();
+        for key in [ancestor, middle] {
+            assert_eq!(
+                document["snapshots"].get(key).is_some(),
+                keep,
+                "{source}: {key}"
+            );
+        }
+        assert_eq!(
+            document["snapshots"][independent], base["snapshots"][independent],
+            "{source}"
+        );
+        assert_eq!(
+            document["snapshots"][shared], donor["snapshots"][shared],
+            "{source}"
+        );
+        assert_eq!(
+            document["packages"][child], donor["packages"][child],
+            "{source}"
+        );
+    }
+}

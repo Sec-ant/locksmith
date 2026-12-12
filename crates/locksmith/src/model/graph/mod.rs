@@ -1,14 +1,17 @@
 //! Validate and traverse the package graph of a pnpm lockfile.
+mod condensed;
+pub(crate) use condensed::CondensedReachability;
 mod ownership;
 mod phases;
-pub(crate) use ownership::for_each_snapshot_owner;
+pub(crate) use ownership::{SourceOwnership, for_each_snapshot_owner};
 mod pruning;
 pub(crate) use phases::{CheckedGraph, RawGraph, RepairableGraph, ScopedGraph};
 pub(crate) use pruning::{
     complete, prune, prune_orphans, prune_scoped, refresh_merged_optional, refresh_optional,
+    restore_baseline_orphans,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::Map;
 
@@ -104,6 +107,45 @@ pub fn same_snapshot(a: &Value, b: &Value) -> bool {
         || (a.get("optional").is_none_or(Value::is_boolean)
             && b.get("optional").is_none_or(Value::is_boolean)
             && differs_only_in(a, b, "optional"))
+}
+
+/// Compare snapshot metadata and dependency groups using each caller's
+/// source-local edge resolution. Reachability determines optionality.
+pub(crate) fn matching_snapshot_edges<'a>(
+    left: &'a Value,
+    right: &Value,
+    mut edge_matches: impl FnMut(&'a str, &'a str, &'a str, &str) -> bool,
+) -> bool {
+    let mut same_group = |field: &'a str, value: &'a Value, other: &Value| {
+        value
+            .as_object()
+            .zip(other.as_object())
+            .is_some_and(|(a, b)| {
+                a.len() == b.len()
+                    && a.iter().all(|(name, reference)| {
+                        reference
+                            .as_str()
+                            .zip(b.get(name).and_then(Value::as_str))
+                            .is_some_and(|(a, b)| edge_matches(field, name, a, b))
+                    })
+            })
+    };
+    left.as_object()
+        .zip(right.as_object())
+        .is_some_and(|(a, b)| {
+            a.len() - usize::from(a.contains_key("optional"))
+                == b.len() - usize::from(b.contains_key("optional"))
+                && a.iter()
+                    .filter(|(key, _)| *key != "optional")
+                    .all(|(field, value)| {
+                        b.get(field).is_some_and(|other| match field.as_str() {
+                            "dependencies" | "optionalDependencies" => {
+                                same_group(field, value, other)
+                            }
+                            _ => value == other,
+                        })
+                    })
+        })
 }
 
 fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
@@ -805,7 +847,7 @@ fn check_catalogs(
 }
 
 fn check_overrides(
-    overrides: &BTreeMap<&str, &str>,
+    overrides: &BTreeMap<(&str, &str), &str>,
     importer: &Value,
     kind: DocumentKind,
     key: &str,
@@ -816,7 +858,7 @@ fn check_overrides(
     }
     for group in schema::DEPENDENCY_GROUPS {
         for (name, dependency) in section(importer, group).into_iter().flatten() {
-            if let Some(expected) = overrides.get(name.as_str())
+            if let Some(expected) = overrides.get(&(group, name.as_str()))
                 && dependency.get("specifier").and_then(Value::as_str) != Some(*expected)
             {
                 issues.push(issue(
@@ -976,6 +1018,96 @@ fn check_references(
             }
         },
     );
+}
+
+/// Names that are absent from a source graph but whose insertion would change
+/// how an existing checked reference resolves. Retained references are stable
+/// across graph restoration only if these names remain absent.
+pub(crate) fn competing_named_targets(
+    document: &Value,
+    retained: impl Fn(&str) -> bool,
+) -> HashSet<String> {
+    let mut competing = HashSet::new();
+    let mut scratch = String::new();
+    let snapshots = section(document, "snapshots");
+    for source in ["importers", "snapshots"] {
+        for (key, body) in section(document, source).into_iter().flatten() {
+            if source == "snapshots" && !retained(key) {
+                continue;
+            }
+            for_each_checked_reference(
+                body,
+                source,
+                source == "importers",
+                |_, name, reference| {
+                    if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                        let raw = locator.as_str();
+                        schema::write_snapshot_key(&mut scratch, name, raw);
+                        if scratch != raw
+                            && snapshots.is_some_and(|records| {
+                                !records.contains_key(&scratch) && records.contains_key(raw)
+                            })
+                        {
+                            competing.insert(scratch.clone());
+                        }
+                    }
+                },
+            );
+        }
+    }
+    competing
+}
+
+pub(crate) fn affected_by(document: &Value, seed: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    let records: Vec<_> = section(document, "snapshots")
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut visited = vec![false; records.len()];
+    let mut pending = Vec::new();
+    for (id, (key, _)) in records.iter().enumerate() {
+        if seed(key) {
+            visited[id] = true;
+            pending.push(id);
+        }
+    }
+    if pending.is_empty() {
+        return BTreeSet::new();
+    }
+    // Borrow identities and store reverse edges as dense IDs. Long peer suffixes
+    // are not copied for each incoming edge or queue entry.
+    let index: HashMap<_, _> = records
+        .iter()
+        .enumerate()
+        .map(|(id, (key, _))| (key.as_str(), id))
+        .collect();
+    let mut reverse = vec![Vec::new(); records.len()];
+    let mut scratch = String::new();
+    for (id, (_, record)) in records.iter().enumerate() {
+        for (_, name, reference) in dep_edges(record) {
+            if let Some(locator) = reference.as_str().and_then(pin::SnapshotLocator::from_raw) {
+                let reference = locator.as_str();
+                schema::write_snapshot_key(&mut scratch, name, reference);
+                if let Some(target) = index.get(scratch.as_str()).or_else(|| index.get(reference)) {
+                    reverse[*target].push(id);
+                }
+            }
+        }
+    }
+    while let Some(id) = pending.pop() {
+        for &parent in &reverse[id] {
+            if !visited[parent] {
+                visited[parent] = true;
+                pending.push(parent);
+            }
+        }
+    }
+    records
+        .into_iter()
+        .zip(visited)
+        .filter(|(_, visited)| *visited)
+        .map(|((key, _), _)| key.clone())
+        .collect()
 }
 
 /// Zero-allocation non-failing reachability from all `importers` keys.

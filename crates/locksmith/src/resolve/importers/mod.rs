@@ -558,8 +558,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                 let needs_rebinding = if pin.borrowed {
                     match peers.source_context(pin.side, key.as_str(), &previous_scopes[pin.side]) {
                         Some(bindings) => bindings.iter().any(|(peer, old)| {
-                            peer != "patch_hash"
-                                && provider_bindings.get(peer).is_some_and(|new| new != old)
+                            provider_bindings.get(peer).is_some_and(|new| new != old)
                         }),
                         None => names.iter().any(|peer| changes.contains_key(peer)),
                     }
@@ -885,6 +884,7 @@ mod witness_contracts {
     fn sources<'a>(docs: [&'a Value; 4], config: &'a WorkspaceConfig) -> GraphSources<'a> {
         GraphSources {
             repair: false,
+            sibling_declarations: Default::default(),
             prefer_baseline: false,
             registry: None,
             inputs: docs.map(|document| GraphSource {
@@ -901,6 +901,9 @@ mod witness_contracts {
             unqualified_rules: manifest::Overrides::new(&Value::Null, config),
             order: [0, 1, 2, 3],
             candidates: Default::default(),
+            artifact_candidates: Default::default(),
+            neutral_patches: Default::default(),
+            final_publications: Default::default(),
             catalogs: Default::default(),
             configuration: config,
             override_tie_break: config.override_tie_break,

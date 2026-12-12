@@ -28,7 +28,7 @@ use ureq::Agent;
 use crate::{status::Result, ui::Ui};
 mod selection;
 mod settings;
-pub(super) use settings::{ProjectRc, working_rc};
+pub(super) use settings::{ProjectRc, same_default_registry, working_rc};
 use settings::{RegistrySettings, apply_registry_config, env_config};
 
 #[derive(Deserialize)]
@@ -57,6 +57,7 @@ struct Registry {
 pub fn bootstrap_registries(
     workspace: &Value,
     lock: Option<locksmith::MergeInput<'_>>,
+    pnpm_version: Option<&node_semver::Version>,
     read_project_rc: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<BTreeMap<String, String>> {
     let mut routes = BTreeMap::new();
@@ -78,6 +79,7 @@ pub fn bootstrap_registries(
                 settings: rc.as_deref(),
                 credentials: None,
             },
+            pnpm_version,
         )?;
         for name in names {
             let scope = name.split_once('/').map_or("default", |(scope, _)| scope);
@@ -89,24 +91,29 @@ pub fn bootstrap_registries(
     Ok(routes)
 }
 
+#[derive(Clone, Copy)]
+pub enum Network<'a> {
+    Project(ProjectRc<'a>),
+    Effective(ProjectRc<'a>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
-    Merge,
+    Required,
     Converge,
 }
 
-pub fn resolve(
+pub fn resolve<T>(
     purpose: Lookup,
     hooks: &crate::hooks::Hooks,
-    network: Option<ProjectRc<'_>>,
+    network: Option<Network<'_>>,
     config: &Value,
     pnpm_version: Option<&node_semver::Version>,
     ui: &Ui,
     mut solve: impl FnMut(
         Option<&RegistryMetadata>,
-    )
-        -> std::result::Result<locksmith::Lockfile, Vec<locksmith::LockfileError>>,
-) -> Result<locksmith::Lockfile> {
+    ) -> std::result::Result<T, Vec<locksmith::LockfileError>>,
+) -> Result<T> {
     let Some(project) = network else {
         return Ok(
             solve(None).map_err(|errors| errors.into_iter().next().expect("resolution error"))?
@@ -122,7 +129,7 @@ pub fn resolve(
     let mut attempts = BTreeMap::new();
     let outcome = loop {
         let errors = match solve(Some(&data)) {
-            Ok(lock) => break Ok(lock),
+            Ok(value) => break Ok(value),
             Err(errors) => errors,
         };
         let mut progress = false;
@@ -186,7 +193,7 @@ pub fn resolve(
                             data.skip_manifest(name, version);
                             ui.clear_progress();
                             ui.warning(format!(
-                                "keeping installed dependency pins for {name}@{version}: {reason}"
+                                "publication manifest unavailable for {name}@{version}: {reason}"
                             ));
                         } else {
                             return Some(reason.to_string());
@@ -219,11 +226,17 @@ impl Registry {
     fn new(
         workspace: &Value,
         pnpm_version: Option<&node_semver::Version>,
-        project: ProjectRc<'_>,
+        network: Network<'_>,
         reads_packages: bool,
         ui: &Ui,
     ) -> Result<Self> {
-        let mut settings = RegistrySettings::load(workspace, project)?;
+        let project = match network {
+            Network::Project(rc) | Network::Effective(rc) => rc,
+        };
+        let mut settings = RegistrySettings::load(workspace, project, pnpm_version)?;
+        if pnpm_version.is_none() && matches!(network, Network::Project(_)) {
+            settings.check_unversioned_registry(workspace);
+        }
         let min_age =
             apply_registry_config(&mut settings.config, &settings.rc, pnpm_version, |key| {
                 env_config("pnpm", key).or_else(|| env_config("npm", key))
@@ -542,13 +555,17 @@ impl Registry {
             .versions
             .get(selected)
             .ok_or_else(|| format!("registry has no release {name}@{selected}"))?;
+        let mut original = None;
         let manifest = if hooks.active() {
             let key = (name.to_owned(), selected.to_owned());
             match effective.entry(key) {
                 std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
-                std::collections::btree_map::Entry::Vacant(e) => e
-                    .insert(hooks.publication(serde_json::from_str(raw.get())?)?)
-                    .clone(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let raw = serde_json::from_str(raw.get())?;
+                    let processed = hooks.publication(&raw)?;
+                    original = Some(raw);
+                    e.insert(processed).clone()
+                }
             }
         } else {
             serde_json::from_str(raw.get())?
@@ -565,6 +582,9 @@ impl Registry {
             direct,
             self.runner_semantics(),
         )?;
+        if let Some(original) = original {
+            data.record_original(original)?;
+        }
         Ok(())
     }
 }

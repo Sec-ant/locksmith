@@ -109,10 +109,13 @@ fn main() -> io::Result<ExitCode> {
         "merge-context",
         "merge-peer-shared",
         "merge-peer-disjoint",
+        "merge-peer-many",
+        "merge-peer-closure",
         "validate-workspace",
         "registry-64",
         "registry-512",
         "converge",
+        "converge-migration-retries",
         "repair",
     ] {
         regressed |= compare(command, [base, head])?;

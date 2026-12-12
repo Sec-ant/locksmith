@@ -4,11 +4,41 @@ use super::{
     GraphSources, PeerChanges, PeerRequirements, RepairedSnapshot, peer_names,
     unresolvable_optional_release,
 };
-use crate::{LockfileError, Value, model::error::missing, model::graph, model::pin, peer};
+use crate::{
+    LockfileError, Value, model::error::missing, model::graph, model::pin,
+    model::workspace_links::same_link_target, peer,
+};
 use declarations::{extend_dependencies, repair_peer_declarations};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{borrow::Cow, cell::OnceCell};
+
+/// pnpm strips literal trailing URL groups from packages keys. When an
+/// identity would lose part of the URL during rebinding, only the exact
+/// peer-free, unpatched instance can be retained. Other URLs use normal
+/// peer and patch resolution.
+fn literal_url_reusable(
+    name: &str,
+    desired: &str,
+    key: &str,
+    source: &Value,
+    unpatched: bool,
+) -> Option<bool> {
+    if !key.ends_with(')') || !crate::model::catalog::is_tarball_url(desired) {
+        return None;
+    }
+    let base = crate::model::catalog::tarball_snapshot_key(name, desired, key)?;
+    (pin::package_key(&base) != base).then(|| {
+        key == base
+            && unpatched
+            && peer_names(source, key).is_empty()
+            && graph::snapshot_key(
+                name,
+                &pin::reference(name, key),
+                graph::section(source, "snapshots"),
+            ) == key
+    })
+}
 
 struct SnapshotProviders<'a> {
     source: Option<(usize, &'a str)>,
@@ -23,9 +53,7 @@ impl SnapshotProviders<'_> {
             && let Some(inherited) = peers.binding_context(side, key, &BTreeMap::new())
         {
             for (name, value) in inherited {
-                if name != "patch_hash" {
-                    self.providers.entry(name).or_insert(value);
-                }
+                self.providers.entry(name).or_insert(value);
             }
         }
         &mut self.providers
@@ -47,11 +75,15 @@ pub(super) fn repair_snapshot(
         peers: PeerChanges::default(),
         extended: false,
     };
-    if snapshot_materialized(side, body, sources, peers) {
+    if snapshot_materialized(side, body, sources, peers)
+        || materialized_migration_witness(key, side, body, package, sources, peers)
+    {
         return Ok(unchanged(package.clone()));
     }
     let mut previous = snapshot_providers(key, side, body)?;
-    let Some((parent_name, parent_version)) = pin::package_key(key).rsplit_once('@') else {
+    let Some((parent_name, parent_version)) =
+        pin::manifest_identity(pin::package_key(key), package)
+    else {
         return Ok(unchanged(package.clone()));
     };
     let mut result = body.clone();
@@ -72,14 +104,8 @@ pub(super) fn repair_snapshot(
         sources,
         peers,
     )?;
-    let (mut package, mut changed_peers) = repair_peer_declarations(
-        pin::package_key(key),
-        side,
-        package,
-        body,
-        &reconciled_peers,
-        sources,
-    )?;
+    let (mut package, mut changed_peers) =
+        repair_peer_declarations(key, side, package, body, &reconciled_peers, sources)?;
     for name in suppressed_peers {
         for group in ["peerDependencies", "peerDependenciesMeta"] {
             graph::remove_from_section(&mut package, group, &name);
@@ -171,6 +197,30 @@ pub(super) fn repair_snapshot(
 }
 
 const SNAPSHOT_DEPENDENCIES: [&str; 2] = ["dependencies", "optionalDependencies"];
+
+// During migration, the preferred baseline can contain the exact snapshot
+// and package already installed under the final configuration. Reuse that
+// independent witness without reinterpreting an unchanged pair of records.
+fn materialized_migration_witness(
+    key: &str,
+    side: usize,
+    body: &Value,
+    package: &Value,
+    sources: &GraphSources<'_>,
+    peers: &peer::Merger<'_>,
+) -> bool {
+    sources.prefer_baseline
+        && sources.order.into_iter().any(|candidate| {
+            let input = &sources.inputs[candidate];
+            candidate != side
+                && input.matches_configuration
+                && input.unchanged_rules
+                && input.compatibility.unchanged(key)
+                && input.document["snapshots"].get(key) == Some(body)
+                && input.document["packages"].get(pin::package_key(key)) == Some(package)
+                && snapshot_materialized(candidate, body, sources, peers)
+        })
+}
 
 fn snapshot_materialized(
     side: usize,
@@ -308,34 +358,77 @@ impl SnapshotRepair<'_, '_> {
             name,
             reference,
         } = edge;
+        let after = sources
+            .final_rules
+            .relevant(name, parent_name, parent_version);
+        let needs_group = after.iter().any(|rule| rule.requires_authored_group());
         let expected = if peer_changed {
             Some(Cow::Borrowed(
                 package["peerDependencies"][name]
                     .as_str()
                     .expect("peer declaration"),
             ))
-        } else if own_peer {
-            Some(Cow::Borrowed(pin::package_key(reference)))
+        } else if own_peer || needs_group {
+            Some(Cow::Borrowed(pin::package_or_link(reference)))
         } else {
-            sources
-                .unqualified_rules
-                .apply(&self.parent, ".", name, pin::package_key(reference))?
+            sources.unqualified_rules.apply(
+                &self.parent,
+                ".",
+                name,
+                pin::package_or_link(reference),
+                None,
+            )?
         };
         if own_peer {
             return Ok(expected);
         }
+        // A fixed replacement of a local path is independent of both its old
+        // spelling and a donor snapshot's recorded edge.
+        if (reference.starts_with("link:")
+            || expected
+                .as_deref()
+                .is_some_and(|target| target.starts_with("link:")))
+            && crate::model::manifest::OverrideTarget::all_unconditional(&after)
+        {
+            return sources
+                .final_rules
+                .apply(&self.parent, ".", name, reference, Some(group));
+        }
         let before = sources.inputs[side]
             .rules
             .relevant(name, parent_name, parent_version);
-        let after = sources
-            .final_rules
-            .relevant(name, parent_name, parent_version);
+        // Changing one local path to another requires evidence for the
+        // specific destination. Competing conditional replacements need
+        // the published declaration to decide which one actually applied.
+        let admits_witness = |locked: &str| {
+            if !locked.starts_with("link:") {
+                return true;
+            }
+            let mut applicable = after
+                .iter()
+                .filter(|rule| !rule.excludes_group(group))
+                .peekable();
+            applicable.peek().is_some()
+                && applicable.all(|rule| {
+                    rule.value
+                        .as_str()
+                        .is_some_and(|target| same_link_target(target, locked))
+                })
+        };
         if sources.inputs[side].rules.same_applicable_rules(
             &sources.final_rules,
             name,
             parent_name,
             parent_version,
-        ) {
+        ) && (admits_witness(reference)
+            || !after.iter().any(|rule| {
+                !rule.excludes_group(group)
+                    && rule
+                        .value
+                        .as_str()
+                        .is_some_and(|spec| spec.starts_with("link:"))
+            }))
+        {
             return Ok(expected);
         }
         // The same package release in another peer context can
@@ -372,9 +465,13 @@ impl SnapshotRepair<'_, '_> {
                 .get(group)?
                 .get(name)?
                 .as_str()
+                .filter(|reference| admits_witness(reference))
         });
         if let Some(reference) = locked_reference {
-            let version = pin::package_key(reference);
+            let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
+                return Ok(Some(Cow::Borrowed(reference)));
+            };
+            let version = pin::package_key(locator.as_str());
             return Ok(Some(if version.rsplit_once('@').is_some() {
                 Cow::Owned(format!("npm:{version}"))
             } else {
@@ -406,9 +503,13 @@ impl SnapshotRepair<'_, '_> {
             // this dependency itself. Existing locked edges win.
             return sources
                 .final_rules
-                .apply(&self.parent, ".", name, declaration);
+                .apply(&self.parent, ".", name, declaration, Some(group));
         }
-        let reason = if before.iter().chain(&after).any(|rule| rule.is_ranged()) {
+        let reason = if before
+            .iter()
+            .chain(&after)
+            .any(|rule| rule.is_conditional())
+        {
             "original dependency declaration is required to evaluate a changed qualified override"
         } else if !before.is_empty() && after.is_empty() {
             "original dependency declaration is required after removing an override"
@@ -416,19 +517,90 @@ impl SnapshotRepair<'_, '_> {
             // Every relevant target selector is unconditional here. Use
             // the complete final rule context, including parent-qualified
             // rules, rather than the provisional unqualified replacement.
-            return sources
+            return sources.final_rules.apply(
+                &self.parent,
+                ".",
+                name,
+                pin::package_or_link(reference),
+                None,
+            );
+        };
+        use super::published::{ExposedDependency, KnownDependencyRole};
+        match super::published::effective_role(sources, package, key, name, reason)? {
+            KnownDependencyRole::Absent => Ok(None),
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: recorded,
+                specifier,
+                ..
+            }) if recorded == group => {
+                let selected = super::published::selected_tag(
+                    sources.registry,
+                    sources.configuration,
+                    &["snapshots", key, name],
+                    name,
+                    &specifier,
+                )?;
+                Ok(Some(Cow::Owned(selected.unwrap_or(specifier))))
+            }
+            // Runner transitions retire the old optional edge before the
+            // existing restoration stage exposes its newly effective peer.
+            KnownDependencyRole::Present(_)
+                if group == "optionalDependencies"
+                    && sources
+                        .final_rules
+                        .unrecorded_runner_overrides(
+                            &sources.inputs[side].rules,
+                            parent_name,
+                            parent_version,
+                            &Value::Null,
+                        )
+                        .contains(&name) =>
+            {
+                Ok(None)
+            }
+            _ => Err(missing(
+                &["snapshots", key, name],
+                "effective dependency role differs from the selected snapshot group",
+            )),
+        }
+    }
+
+    fn ordinary_link_proven(
+        &self,
+        edge: SnapshotEdge<'_>,
+        target: &str,
+    ) -> Result<bool, LockfileError> {
+        let SnapshotEdge {
+            group,
+            name,
+            reference,
+        } = edge;
+        if reference.starts_with("link:")
+            || self
+                .sources
                 .final_rules
-                .apply(&self.parent, ".", name, pin::package_key(reference));
-        };
-        let Some(declared) =
-            super::published::original(sources, package, key, group, name, reason)?
-        else {
-            return Ok(None);
-        };
-        let effective = sources
-            .final_rules
-            .apply(&self.parent, ".", name, &declared)?;
-        Ok(effective.map(|value| Cow::Owned(value.into_owned())))
+                .fixed_link_target(self.parent_name, self.parent_version, name)?
+                .as_deref()
+                .is_some_and(|fixed| same_link_target(fixed, target))
+        {
+            return Ok(true);
+        }
+        use super::published::{ExposedDependency, KnownDependencyRole};
+        let role = super::published::effective_role(
+            self.sources,
+            self.package,
+            self.key,
+            name,
+            "the published dependency role is required to install a projected workspace link",
+        )?;
+        Ok(matches!(
+            role,
+            KnownDependencyRole::Present(ExposedDependency::Ordinary {
+                group: recorded,
+                specifier,
+                peer_metadata: None,
+            }) if recorded == group && same_link_target(&specifier, target)
+        ))
     }
 
     fn update_edge(
@@ -452,7 +624,6 @@ impl SnapshotRepair<'_, '_> {
             name,
             reference,
         } = edge;
-        let old_key = peers.snapshot_key(name, reference);
         let own_peer = package
             .get("peerDependencies")
             .and_then(|v| v.get(name))
@@ -473,9 +644,22 @@ impl SnapshotRepair<'_, '_> {
             expected = None;
             changes.omitted_optional.insert(name.to_owned());
         }
+        if !own_peer
+            && let Some(target) = expected
+                .as_deref()
+                .filter(|target| target.starts_with("link:"))
+            && self.ordinary_link_proven(edge, target)?
+        {
+            if !same_link_target(reference, target) {
+                result[group][name] = Value::String(target.to_owned());
+                changes.changed.insert(name.into());
+            }
+            return Ok(());
+        }
+        let old_key = peers.snapshot_key(name, reference);
         let mut needs_override = expected.as_ref().is_none_or(|range| {
-            range.as_ref() != pin::package_key(reference)
-                && !sources.accepts_pin_from(
+            range.as_ref() != pin::package_or_link(reference)
+                && !sources.snapshot_accepts_pin_from(
                     name,
                     range,
                     reference,
@@ -501,21 +685,19 @@ impl SnapshotRepair<'_, '_> {
             );
         if own_peer
             && needs_configuration
-            && !pin::package_key(&old_key)
-                .rsplit_once('@')
-                .is_some_and(|(name, _)| {
-                    sources
-                        .candidates()
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .any(|(_, candidate)| {
-                            candidate.package().as_str() == pin::package_key(&old_key)
-                                && sources.authorized_patch(candidate.as_str(), metadata)
-                        })
-                })
+            && !pin::package_parts(pin::package_key(&old_key)).is_some_and(|(name, _)| {
+                sources
+                    .candidates()
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, candidate)| {
+                        candidate.package().as_str() == pin::package_key(&old_key)
+                            && sources.authorized_patch(candidate.as_str(), metadata)
+                    })
+            })
             && let Some(declaration) = package["peerDependencies"][name].as_str()
-            && !sources.accepts_pin_from(
+            && !sources.snapshot_accepts_pin_from(
                 name,
                 declaration,
                 reference,
@@ -535,8 +717,7 @@ impl SnapshotRepair<'_, '_> {
             changes.removed.insert(name.into());
             return Ok(());
         };
-        let (old_name, old_version) = pin::package_key(&old_key)
-            .rsplit_once('@')
+        let (old_name, old_version) = pin::package_parts(pin::package_key(&old_key))
             .ok_or_else(|| missing(&["snapshots", key, name], "missing package identity"))?;
         let desired = if needs_override {
             expected.as_ref()
@@ -622,7 +803,6 @@ impl SnapshotRepair<'_, '_> {
                 providers.entry(name).or_insert(binding);
             }
         }
-        providers.remove("patch_hash");
         let canonical = peer::canonical_providers(&providers);
         let repatch = |peers: &mut peer::Merger<'_>, before_search| {
             if !matches!(mode, ReplacementMode::PatchOnly) {
@@ -648,9 +828,22 @@ impl SnapshotRepair<'_, '_> {
                     return Some(selected);
                 }
                 let mut deferred = Vec::new();
-                for &(side, key) in sources.candidates().get(actual_name).into_iter().flatten() {
+                let candidates = match mode {
+                    ReplacementMode::Override(desired)
+                        if desired.starts_with("file:")
+                            || crate::model::catalog::is_tarball_url(desired) =>
+                    {
+                        sources.artifact_candidates(desired)
+                    }
+                    _ => sources
+                        .candidates()
+                        .get(actual_name)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                };
+                for &(side, key) in candidates {
                     let matches = match mode {
-                        ReplacementMode::Override(desired) => sources.accepts_pin_from(
+                        ReplacementMode::Override(desired) => sources.snapshot_accepts_pin_from(
                             name,
                             desired,
                             &pin::reference(name, key.as_str()),
@@ -672,21 +865,31 @@ impl SnapshotRepair<'_, '_> {
                     if (hash == crate::model::patch::hash_in_key(key.as_str())) != existing_patch {
                         continue;
                     }
+                    if let ReplacementMode::Override(desired) = mode
+                        && let Some(reusable) = literal_url_reusable(
+                            name,
+                            desired,
+                            key.as_str(),
+                            sources.inputs[side].document,
+                            existing_patch && hash.is_none(),
+                        )
+                    {
+                        if reusable {
+                            return Some(pin::reference(name, key.as_str()));
+                        }
+                        continue;
+                    }
                     let Some(bindings) = peers.source_context(side, key.as_str(), previous) else {
                         continue;
                     };
                     let affected = bindings
                         .iter()
-                        .filter(|(name, value)| {
-                            name.as_str() != "patch_hash" && canonical.get(*name) != Some(*value)
-                        })
+                        .filter(|(name, value)| canonical.get(*name) != Some(*value))
                         .map(|(name, _)| name.clone())
                         .collect();
                     let required = bindings
                         .keys()
-                        .filter(|name| {
-                            name.as_str() != "patch_hash" && !canonical.contains_key(*name)
-                        })
+                        .filter(|name| !canonical.contains_key(*name))
                         .cloned()
                         .collect();
                     let candidate = ReplacementCandidate {
@@ -840,12 +1043,7 @@ impl SnapshotRepair<'_, '_> {
                 let mut names = peer_names(sources.inputs[child_side].document, &child);
                 let bindings = peers.binding_context(child_side, &child, previous);
                 if let Some(bindings) = &bindings {
-                    names.extend(
-                        bindings
-                            .keys()
-                            .filter(|name| name.as_str() != "patch_hash")
-                            .cloned(),
-                    );
+                    names.extend(bindings.keys().cloned());
                 }
                 for removed in names.intersection(removed) {
                     // Removing a direct peer edge does not remove an enclosing
@@ -949,6 +1147,189 @@ mod optional_resolution_contracts {
                         expected,
                         "{runner} {group} {specifier}"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pin_only_override_contracts {
+    use super::super::GraphSource;
+    use super::*;
+    use crate::{
+        OverrideTieBreak, WorkspaceConfig,
+        model::{config::ResolutionCompatibility, manifest::Overrides},
+    };
+
+    #[test]
+    fn selected_snapshot_group_cannot_override_the_verified_publication_role() {
+        use crate::{RegistryMetadata, RegistryRequest};
+        let version = "12.29.0".parse().unwrap();
+        let key = "host@1.0.0";
+        let metadata = json!({"overrides":{"host>leaf:optional":"2.0.0"}});
+        let config = WorkspaceConfig::from_pnpm_version(&metadata, &version).unwrap();
+        let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSUFU=";
+        let package = json!({"resolution":{"integrity":integrity}});
+        let local = "local-leaf@file:vendor/leaf";
+        let old = json!({"packages":{key:package,
+            "leaf@1.0.0":{"resolution":{}},
+            (local):{"version":"2.0.0","resolution":{"type":"directory","directory":"vendor/leaf"}}},
+            "snapshots":{key:{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{},(local):{}}});
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Manifest {
+                    name: "host".into(),
+                    version: "1.0.0".into(),
+                },
+                json!({"name":"host","version":"1.0.0","optionalDependencies":{"leaf":"^1"},
+                "dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        let sources = GraphSources {
+            repair: false,
+            sibling_declarations: Default::default(),
+            prefer_baseline: false,
+            registry: Some(&registry),
+            inputs: std::array::from_fn(|_| GraphSource {
+                document: &old,
+                previous_importers: &Value::Null,
+                rules: Overrides::new(&old, &config),
+                compatibility: ResolutionCompatibility::new(&config, &config, &old),
+                same_overrides: false,
+                matches_configuration: false,
+                unchanged_rules: false,
+                tie_break: OverrideTieBreak::Last,
+            }),
+            final_rules: Overrides::new(&metadata, &config),
+            unqualified_rules: Overrides::new(&metadata, &config),
+            configuration: &config,
+            override_tie_break: OverrideTieBreak::Last,
+            order: [0, 1, 2, 3],
+            candidates: Default::default(),
+            artifact_candidates: Default::default(),
+            neutral_patches: Default::default(),
+            final_publications: Default::default(),
+            catalogs: Default::default(),
+        };
+        let repair = SnapshotRepair {
+            key,
+            side: 0,
+            package: &package,
+            metadata: &metadata,
+            sources: &sources,
+            parent_name: "host",
+            parent_version: "1.0.0",
+            parent: json!({"name":"host","version":"1.0.0"}),
+        };
+        let result = repair.expected(
+            SnapshotEdge {
+                group: "dependencies",
+                name: "leaf",
+                reference: "1.0.0",
+            },
+            false,
+            false,
+            &|_| false,
+        );
+        assert!(matches!(
+            result,
+            Err(LockfileError::ResolutionRequired { request: None, .. })
+        ));
+        let result = repair.expected(
+            SnapshotEdge {
+                group: "optionalDependencies",
+                name: "leaf",
+                reference: "1.0.0",
+            },
+            false,
+            false,
+            &|_| false,
+        );
+        assert_eq!(result.unwrap().as_deref(), Some("2.0.0"));
+        // A direct file override searches the artifact index, not the
+        // registry alias name. A different local path cannot be reused.
+        let mut peers = peer::Merger::new([Some(&old); 3]);
+        for (selector, expected) in [
+            ("file:./vendor/leaf", Some(local)),
+            ("file:vendor/other", None),
+        ] {
+            let selected = repair.select_replacement(
+                "leaf",
+                "leaf@1.0.0",
+                "leaf",
+                ReplacementMode::Override(selector),
+                &BTreeMap::new(),
+                &mut DependencyChanges::default(),
+                &mut peers,
+            );
+            assert_eq!(selected.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn a_generic_override_cannot_replace_a_pin_witnessed_by_a_group_rule() {
+        let version = "12.21.0".parse().unwrap();
+        let config = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+        let target = json!({"overrides":{"leaf":"2.0.0","host>leaf:optional":"1.0.0"}});
+        let provisional = json!({"overrides":{"leaf":"2.0.0"}});
+        let previous = json!({"overrides":{"leaf":"2.0.0","host>leaf:optional":"3.0.0"}});
+        let metadata = json!({});
+        let package = json!({});
+        for (old, unchanged) in [(&target, true), (&previous, false)] {
+            let sources = GraphSources {
+                repair: true,
+                sibling_declarations: Default::default(),
+                prefer_baseline: false,
+                registry: None,
+                inputs: std::array::from_fn(|_| GraphSource {
+                    document: old,
+                    previous_importers: &Value::Null,
+                    rules: Overrides::new(old, &config),
+                    compatibility: ResolutionCompatibility::new(&config, &config, old),
+                    same_overrides: unchanged,
+                    matches_configuration: true,
+                    unchanged_rules: unchanged,
+                    tie_break: OverrideTieBreak::Last,
+                }),
+                final_rules: Overrides::new(&target, &config),
+                unqualified_rules: Overrides::new(&provisional, &config),
+                configuration: &config,
+                override_tie_break: OverrideTieBreak::Last,
+                order: [0, 1, 2, 3],
+                candidates: Default::default(),
+                artifact_candidates: Default::default(),
+                neutral_patches: Default::default(),
+                final_publications: Default::default(),
+                catalogs: Default::default(),
+            };
+            let repair = SnapshotRepair {
+                key: "host@1.0.0",
+                side: 0,
+                package: &package,
+                metadata: &metadata,
+                sources: &sources,
+                parent_name: "host",
+                parent_version: "1.0.0",
+                parent: json!({"name":"host","version":"1.0.0"}),
+            };
+            for group in ["dependencies", "optionalDependencies"] {
+                let edge = SnapshotEdge {
+                    group,
+                    name: "leaf",
+                    reference: "1.0.0",
+                };
+                let result = repair.expected(edge, false, false, &|_| false);
+                if unchanged {
+                    assert_eq!(result.unwrap().as_deref(), Some("1.0.0"));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(LockfileError::ResolutionRequired { .. })
+                    ));
                 }
             }
         }

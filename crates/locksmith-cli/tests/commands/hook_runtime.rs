@@ -782,3 +782,86 @@ fn caught_environment_access_cannot_supply_hook_configuration() {
         );
     }
 }
+
+#[test]
+fn a_thrown_proxy_keeps_its_hook_diagnostic() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let repo = Repo::new();
+    let source = "exports.hooks = {afterAllResolved() { throw new Proxy(new Error('policy rejection'), {getPrototypeOf() {throw Error('secondary')}}) }}";
+    repo.write(".pnpmfile.cjs", source);
+    record_hook_checksum(
+        &repo,
+        &format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source))
+        ),
+    );
+    repo.commit("record the hook");
+    let result = repo.cmd(CLI, &["repair", "HEAD"]);
+    let diagnostic = report(&result);
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("afterAllResolved: policy rejection"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn unavailable_fs_calls_identify_the_read_only_hook_boundary() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let repo = Repo::new();
+    for (body, success, identifies_write) in [
+        ("fs.writeFileSync('diagnostic.txt', 'written')", false, true),
+        (
+            "if (typeof fs.writeFileSync === 'function') fs.writeFileSync('diagnostic.txt', 'written')",
+            true,
+            false,
+        ),
+        (
+            "try { fs.writeFileSync('diagnostic.txt', 'written') } catch {}",
+            true,
+            false,
+        ),
+        (
+            "void fs.writeFileSync\nconst wrong = undefined\nwrong()",
+            false,
+            false,
+        ),
+        (
+            "fs.writeFileSync('diagnostic.txt', fs.otherUnavailable)",
+            false,
+            false,
+        ),
+    ] {
+        let source = format!(
+            "const fs=require('node:fs');exports.hooks={{afterAllResolved(lock){{\n{body}\nreturn lock}}}}"
+        );
+        repo.write(".pnpmfile.cjs", &source);
+        record_hook_checksum(
+            &repo,
+            &format!(
+                "sha256-{}",
+                base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&source))
+            ),
+        );
+        repo.commit("record the hook");
+        let result = repo.cmd(CLI, &["repair", "HEAD"]);
+        assert_eq!(result.status.success(), success, "{}", report(&result));
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            diagnostic.contains("fs.writeFileSync"),
+            identifies_write,
+            "{diagnostic}"
+        );
+        if identifies_write {
+            assert!(diagnostic.contains("read-only"), "{diagnostic}");
+        }
+        assert!(!repo.0.path().join("diagnostic.txt").exists());
+    }
+}

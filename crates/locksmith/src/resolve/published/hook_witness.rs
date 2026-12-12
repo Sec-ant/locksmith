@@ -145,7 +145,7 @@ pub(crate) fn hook_requires_dependency(
         return Ok(false);
     };
     let Some(publication) = data.releases.get(parent) else {
-        if data.unavailable_manifests.contains(parent) {
+        if data.manifest_unavailable(parent) {
             return Ok(false);
         }
         return Err(request(
@@ -190,7 +190,7 @@ fn verify_hook_record(
         return Err(unresolved());
     }
     let publication = registry.releases.get(key).ok_or_else(|| {
-        if registry.unavailable_manifests.contains(key) {
+        if registry.manifest_unavailable(key) {
             unresolved()
         } else {
             request(unresolved(), RegistryRequest::manifest(key))
@@ -281,7 +281,8 @@ fn verify_hook_edges(
             continue;
         }
         let (target, selector) = config.registry_request(name, spec);
-        if selector != "*" && (!pin::is_dist_tag(selector) || config.valid_range(selector)) {
+        if selector != "*" && (!pin::is_dist_tag(selector) || config.valid_registry_range(selector))
+        {
             return Err(unresolved());
         }
         let version = pin::version_from_pin(name, target, pin::package_key(locked))
@@ -298,4 +299,31 @@ fn verify_hook_edges(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod availability_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_unavailable_processed_publication_cannot_establish_a_dependency() {
+        let mut registry = RegistryMetadata::for_pnpmfile();
+        registry.skip_manifest("host", "1.0.0");
+        let config = WorkspaceConfig::default();
+        let doc = json!({"packages":{"host@1.0.0":{"resolution":{}}}});
+        let rules = manifest::Overrides::new(&doc, &config);
+        assert!(
+            !hook_requires_dependency(
+                Some(&registry),
+                &config,
+                &rules,
+                &doc,
+                "host@1.0.0",
+                "leaf",
+                "^1"
+            )
+            .unwrap()
+        );
+    }
 }

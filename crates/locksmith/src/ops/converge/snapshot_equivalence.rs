@@ -53,42 +53,9 @@ pub(super) fn same_record(
     if left_side == right_side && same_snapshot(left, right) {
         return true;
     }
-    matching_edges(left, right, |_, name, a, b| {
+    graph::matching_snapshot_edges(left, right, |_, name, a, b| {
         same_reference(name, (a, left_side), (b, right_side), snapshots, false)
     })
-}
-
-fn matching_edges<'a>(
-    left: &'a Value,
-    right: &Value,
-    mut edge_matches: impl FnMut(&'a str, &'a str, &'a str, &str) -> bool,
-) -> bool {
-    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-        return false;
-    };
-    left.len() - usize::from(left.contains_key("optional"))
-        == right.len() - usize::from(right.contains_key("optional"))
-        && left
-            .iter()
-            .filter(|(field, _)| *field != "optional")
-            .all(|(field, value)| {
-                let Some(other) = right.get(field) else {
-                    return false;
-                };
-                if !matches!(field.as_str(), "dependencies" | "optionalDependencies") {
-                    return value == other;
-                }
-                let (Some(a), Some(b)) = (value.as_object(), other.as_object()) else {
-                    return false;
-                };
-                a.len() == b.len()
-                    && a.iter().all(|(name, reference)| {
-                        reference
-                            .as_str()
-                            .zip(b.get(name).and_then(Value::as_str))
-                            .is_some_and(|(a, b)| edge_matches(field, name, a, b))
-                    })
-            })
 }
 
 /// A flattened peer in a shared key names only its release. Keep the concrete
@@ -127,15 +94,19 @@ pub(super) fn installed_peer_edges<'a>(
         .then_some(witness)
     };
     let mut bindings = Vec::new();
-    let compatible = matching_edges(&base["snapshots"][key], rebound, |group, name, old, new| {
-        if same_reference(name, (old, 0), (new, source), snapshots, false) {
-            return true;
-        }
-        if let Some(witness) = installed_binding(group, name, old, new) {
-            bindings.push((group, name, witness));
-            return true;
-        }
-        false
-    });
+    let compatible = graph::matching_snapshot_edges(
+        &base["snapshots"][key],
+        rebound,
+        |group, name, old, new| {
+            if same_reference(name, (old, 0), (new, source), snapshots, false) {
+                return true;
+            }
+            if let Some(witness) = installed_binding(group, name, old, new) {
+                bindings.push((group, name, witness));
+                return true;
+            }
+            false
+        },
+    );
     compatible.then_some(bindings)
 }

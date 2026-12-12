@@ -293,28 +293,39 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
         PeerVersionMatching::Pnpm10,
         PeerVersionMatching::Pnpm11,
         PeerVersionMatching::Pnpm12,
+        PeerVersionMatching::Pnpm12Strict,
+        PeerVersionMatching::Pnpm12UpdatedWildcards,
         PeerVersionMatching::Unspecified,
     ] {
         let rules = PeerRules {
             version_matching: policy,
             ..PeerRules::default()
         };
-        for (wanted, version, satisfies) in [
-            ("^4.0.0-rc.7", "4.0.0-rc.6", false),
-            ("^4.0.0-rc.7", "4.0.0-rc.7", true),
-            (">1.0.0-rc.1", "1.0.0-rc.1", false),
-            (">1.0.0-rc.1", "1.0.0-alpha.1", false),
-            (">1.0.0-rc.1", "1.0.0-rc.2", true),
-            (">=2.0.0 <1.0.0", "0.8.0", false),
-            (">=2.0.0 <1.0.0", "2.1.0", false),
-            (">=2.0.0 <3.0.0", "2.1.0", true),
-            (">= 2.0.0 < 1.0.0 || ^4", "2.1.0", false),
-            (">=2.0.0 <1.0.0 || ^4", "4.1.0", true),
-            (">*", "2.1.0", false),
-            ("*", "2.1.0", true),
-            (">1", "2.1.0", true),
-            ("1.0.0 - 3.0.0", "2.1.0", true),
+        // The real pnpm peers-check oracle exercises these same disjoint
+        // ranges. Native sets retain disjoint comparator bounds; npm sets
+        // intersect them. The 12.28 boundary also changes ordered wildcard bounds.
+        for (wanted, version, expected) in [
+            ("^4.0.0-rc.7", "4.0.0-rc.6", [false; 3]),
+            ("^4.0.0-rc.7", "4.0.0-rc.7", [true; 3]),
+            (">1.0.0-rc.1", "1.0.0-rc.1", [false; 3]),
+            (">1.0.0-rc.1", "1.0.0-alpha.1", [false; 3]),
+            (">1.0.0-rc.1", "1.0.0-rc.2", [true; 3]),
+            (">=2.0.0 <1.0.0", "0.8.0", [false, true, true]),
+            (">=2.0.0 <1.0.0", "2.1.0", [false, true, true]),
+            (">=2.0.0 <3.0.0", "2.1.0", [true; 3]),
+            (">= 2.0.0 < 1.0.0 || ^4", "2.1.0", [false, true, true]),
+            (">=2.0.0 <1.0.0 || ^4", "4.1.0", [true; 3]),
+            (">*", "2.1.0", [false, true, false]),
+            ("*", "2.1.0", [true; 3]),
+            (">1", "2.1.0", [true; 3]),
+            ("1.0.0 - 3.0.0", "2.1.0", [true; 3]),
         ] {
+            let satisfies = match policy {
+                PeerVersionMatching::Pnpm12 | PeerVersionMatching::Pnpm12Strict => expected[1],
+                PeerVersionMatching::Pnpm12UpdatedWildcards => expected[2],
+                PeerVersionMatching::Unspecified => expected.iter().all(|value| *value),
+                _ => expected[0],
+            };
             let report = inspect(
                 &lock(&binding(wanted, version, json!({"resolution":{}}))),
                 &rules,
@@ -328,8 +339,24 @@ fn comparator_intersections_wildcards_and_prerelease_bounds_hold_in_every_policy
             );
             if !satisfies {
                 let g = &report.peers[0];
-                assert_eq!(g.requirement.status, PeerStatus::OutOfRange);
-                assert_eq!(g.requirement.disposition, Disposition::Rejected);
+                let ambiguous = policy == PeerVersionMatching::Unspecified
+                    && expected.iter().any(|value| *value != expected[0]);
+                assert_eq!(
+                    g.requirement.status,
+                    if ambiguous {
+                        PeerStatus::Unknown
+                    } else {
+                        PeerStatus::OutOfRange
+                    }
+                );
+                assert_eq!(
+                    g.requirement.disposition,
+                    if ambiguous {
+                        Disposition::Unknown
+                    } else {
+                        Disposition::Rejected
+                    }
+                );
                 assert!(g.matching_versions_in_lock.is_empty());
             }
         }
@@ -461,6 +488,30 @@ fn allowed_exceptions_update_unknown_reasons_and_check_all_scoped_rules() {
         matched.peers[0].requirement.disposition,
         Disposition::Accepted
     );
+}
+
+#[test]
+fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
+    let input = lock(&binding(">*", "1.0.0", json!({"resolution":{}})));
+    for (version, detail) in [
+        ("12.21.0", None),
+        ("12.22.0", Some("pnpm12Strict")),
+        ("12.27.0", Some("pnpm12Strict")),
+        ("12.28.0", Some("pnpm12UpdatedWildcards")),
+        ("12.29.0", Some("pnpm12UpdatedWildcards")),
+    ] {
+        let rules = PeerRules {
+            version_matching: PeerVersionMatching::for_pnpm(Some(&version.parse().unwrap())),
+            ..Default::default()
+        };
+        let report = serde_json::to_value(inspect(&input, &rules, None).unwrap()).unwrap();
+        assert_eq!(report["peerPolicy"], "pnpm12");
+        assert_eq!(
+            report.get("peerRangePolicy").and_then(Value::as_str),
+            detail,
+            "{version}"
+        );
+    }
 }
 
 #[test]

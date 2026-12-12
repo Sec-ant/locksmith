@@ -106,11 +106,22 @@ fn quote_gitattributes_pattern(pattern: &str) -> String {
 
 fn detect_local_driver_bin() -> Option<String> {
     let local = Path::new("node_modules/.bin/locksmith");
-    if !local.exists() {
-        return None;
-    }
     let cwd = env::current_dir().ok()?.canonicalize().ok()?;
-    let full = cwd.join(local);
+    let mut full = cwd.join(local);
+    let installed_here = full.exists();
+    if !installed_here {
+        // pnpm exposes the workspace binary to members. An independent nested
+        // project or Git checkout has its own installation boundary.
+        let project = cwd.ancestors().find(|dir| {
+            dir.join("pnpm-workspace.yaml").is_file()
+                || dir.join("pnpm-lock.yaml").is_file()
+                || dir.join(".git").exists()
+        })?;
+        full = project.join(local);
+        if !full.is_file() {
+            return None;
+        }
+    }
     if let Ok(top) = git::output(&["rev-parse", "--show-toplevel"])
         && let Ok(top_canon) = Path::new(top.trim()).canonicalize()
         && let Ok(rel) = full.strip_prefix(&top_canon)
@@ -118,7 +129,7 @@ fn detect_local_driver_bin() -> Option<String> {
         let rel = rel.to_string_lossy().replace('\\', "/");
         return Some(format!("./{rel}"));
     }
-    Some(full.to_string_lossy().into_owned())
+    installed_here.then(|| full.to_string_lossy().into_owned())
 }
 
 pub(super) fn setup(args: &DriverSetupArgs, ui: &Ui) -> Result<()> {
@@ -433,10 +444,12 @@ fn resolve(
         patches: &patches,
         registry: None,
     };
-    let network = allow_network.then_some(crate::registry::ProjectRc::Git {
-        settings: settings.as_deref(),
-        credentials: credentials.as_deref(),
-    });
+    let network = allow_network.then_some(crate::registry::Network::Project(
+        crate::registry::ProjectRc::Git {
+            settings: settings.as_deref(),
+            credentials: credentials.as_deref(),
+        },
+    ));
     let result = crate::resolution::merge_with_context(
         &merge,
         &context,

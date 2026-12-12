@@ -19,12 +19,14 @@ mod three_way;
 pub(crate) use bindings::optional_requirement;
 use bindings::{BindingGraph, Bindings, ConstructedBindings};
 pub(crate) use exact::same_binding;
-pub(crate) use identity::{context as explicit_bindings, matches_bindings, root_provider};
+pub(crate) use identity::{
+    context as explicit_bindings, matches_bindings, root_provider, token_matches,
+};
 pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
-    bound_reference, canonical_binding, canonical_providers, file_alias_needs_witness,
-    importer_providers, importer_providers_from,
+    alias_version_order, bound_reference, canonical_binding, canonical_providers,
+    file_alias_needs_witness, importer_providers, importer_providers_from, peer_provider_subset,
 };
 pub(crate) use rebind::{needs_joint_projection, same_releases};
 

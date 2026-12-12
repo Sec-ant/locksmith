@@ -193,6 +193,55 @@ fn children_match(
     true
 }
 
+/// Retry inputs are immutable within a resolution pass. Build the reverse
+/// release graph once on demand instead of rescanning every snapshot per retry.
+#[derive(Default)]
+pub(super) struct ConsumerIndex<'a> {
+    present: HashSet<&'a str>,
+    incoming: HashMap<&'a str, Vec<&'a str>>,
+    roots: Vec<(String, &'a str, &'a str)>,
+}
+
+impl<'a> ConsumerIndex<'a> {
+    fn new(doc: &'a Value) -> Self {
+        let mut result = Self::default();
+        let Some(records) = graph::section(doc, "snapshots") else {
+            return result;
+        };
+        for (parent, body) in records {
+            let parent = pin::package_key(parent);
+            result.present.insert(parent);
+            for group in ["dependencies", "optionalDependencies"] {
+                for (name, dep) in graph::section(body, group).into_iter().flatten() {
+                    if let Some(version) = dep.as_str().filter(|v| !v.starts_with("link:")) {
+                        let child = graph::snapshot_key(name, version, Some(records));
+                        if let Some((child, _)) = records.get_key_value(&child) {
+                            result
+                                .incoming
+                                .entry(pin::package_key(child))
+                                .or_default()
+                                .push(parent);
+                        }
+                    }
+                }
+            }
+        }
+        for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
+            for group in schema::DEPENDENCY_GROUPS {
+                for (name, dep) in graph::section(importer, group).into_iter().flatten() {
+                    if let Some(version) = dep["version"].as_str() {
+                        let key = graph::snapshot_key(name, version, Some(records));
+                        result
+                            .roots
+                            .push((pin::package_key(&key).to_owned(), id, name));
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
 impl Preferences {
     pub(super) fn contains(&self, id: &str, name: &str) -> bool {
         self.importers
@@ -205,72 +254,42 @@ impl Preferences {
     }
 
     // Trace the failed release back to the importer edges that selected it.
-    // Allocate the reverse edges only after an unsuccessful merge.
     fn consumers(
         &mut self,
         key: &str,
-        docs: [&Value; 3],
-        target: usize,
-        other: usize,
+        indices: &[ConsumerIndex<'_>; 2],
     ) -> (Vec<(String, String)>, bool) {
         let mut roots = Vec::new();
         let mut changed = false;
-        for doc in [docs[target], docs[other]] {
-            let Some(records) = graph::section(doc, "snapshots") else {
+        for index in indices {
+            let Some(&package) = index.present.get(pin::package_key(key)) else {
                 continue;
             };
-            let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
-            let mut queue = Vec::new();
-            for (parent, body) in records {
-                let parent = pin::package_key(parent);
-                if parent == pin::package_key(key) {
-                    queue.push(parent);
-                }
-                for group in ["dependencies", "optionalDependencies"] {
-                    for (name, dep) in graph::section(body, group).into_iter().flatten() {
-                        if let Some(version) = dep.as_str().filter(|v| !v.starts_with("link:")) {
-                            let child = graph::snapshot_key(name, version, Some(records));
-                            if let Some((child, _)) = records.get_key_value(&child) {
-                                incoming
-                                    .entry(pin::package_key(child))
-                                    .or_default()
-                                    .push(parent);
-                            }
-                        }
-                    }
-                }
-            }
+            let mut queue = vec![package];
             let mut seen = HashSet::new();
             while let Some(package) = queue.pop() {
                 if seen.insert(package) {
-                    queue.extend(incoming.get(package).into_iter().flatten().copied());
+                    queue.extend(index.incoming.get(package).into_iter().flatten().copied());
                     changed |= self.snapshots.insert(package.into());
                 }
             }
-            for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
-                for group in schema::DEPENDENCY_GROUPS {
-                    for (name, dep) in graph::section(importer, group).into_iter().flatten() {
-                        if let Some(version) = dep["version"].as_str()
-                            && seen.contains(pin::package_key(&graph::snapshot_key(
-                                name,
-                                version,
-                                Some(records),
-                            )))
-                        {
-                            roots.push((id.clone(), name.clone()));
-                        }
-                    }
-                }
-            }
+            roots.extend(
+                index
+                    .roots
+                    .iter()
+                    .filter(|(package, _, _)| seen.contains(package.as_str()))
+                    .map(|(_, id, name)| ((*id).to_owned(), (*name).to_owned())),
+            );
         }
         (roots, changed)
     }
 
-    pub(super) fn extend(
+    pub(super) fn extend<'a>(
         &mut self,
         error: &LockfileError,
-        docs: [&Value; 3],
+        docs: [&'a Value; 3],
         ctx: &MergeContext<'_>,
+        retry_indices: &std::cell::OnceCell<[ConsumerIndex<'a>; 2]>,
     ) -> bool {
         let LockfileError::ResolutionRequired { path, .. } = error else {
             return false;
@@ -280,9 +299,11 @@ impl Preferences {
         if docs[target] == docs[other] && ctx.configurations[target] == ctx.configurations[other] {
             return false;
         }
+        let indices =
+            || retry_indices.get_or_init(|| [docs[target], docs[other]].map(ConsumerIndex::new));
         let (mut pending, mut changed) = match path.as_slice() {
             [section, id, name, sub, key, ..] if section == "importers" && sub == "snapshots" => {
-                let (mut roots, changed) = self.consumers(key, docs, target, other);
+                let (mut roots, changed) = self.consumers(key, indices());
                 roots.push((id.clone(), name.clone()));
                 (roots, changed)
             }
@@ -311,7 +332,7 @@ impl Preferences {
                 {
                     return true;
                 }
-                self.consumers(key, docs, target, other)
+                self.consumers(key, indices())
             }
             _ => return false,
         };
@@ -361,5 +382,52 @@ impl Preferences {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod consumer_index_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cached_reverse_release_index_preserves_cycles_and_root_order() {
+        let left = json!({
+            "snapshots":{
+                "a@1.0.0":{"dependencies":{"b":"1.0.0"}},
+                "b@1.0.0":{"optionalDependencies":{"c":"1.0.0"}},
+                "c@1.0.0":{"dependencies":{"a":"1.0.0"}},
+                "d@1.0.0":{"dependencies":{"c":"2.0.0"}},
+                "other@1.0.0":{}
+            },
+            "importers":{
+                ".":{"dependencies":{"a":{"version":"1.0.0"},"other":{"version":"1.0.0"}}},
+                "app":{"devDependencies":{"alias":{"version":"b@1.0.0"},"d":{"version":"1.0.0"},"incomplete":{"specifier":"*"}}}
+            }
+        });
+        let right = json!({
+            "snapshots":{"c@1.0.0":{},"e@1.0.0":{"dependencies":{"c":"1.0.0"}}},
+            "importers":{"app":{"optionalDependencies":{"e":{"version":"1.0.0"}}}}
+        });
+        let indices = [ConsumerIndex::new(&left), ConsumerIndex::new(&right)];
+        let mut preferences = Preferences::default();
+        let expected = [(".", "a"), ("app", "alias"), ("app", "e")]
+            .map(|(id, name)| (id.to_owned(), name.to_owned()));
+        for changed in [true, false] {
+            let (roots, actual) = preferences.consumers("c@1.0.0", &indices);
+            assert_eq!(roots, expected);
+            assert_eq!(actual, changed);
+            assert!(
+                ["a@1.0.0", "b@1.0.0", "c@1.0.0", "e@1.0.0"]
+                    .into_iter()
+                    .all(|key| preferences.snapshot(key))
+            );
+            assert!(!preferences.snapshot("d@1.0.0"));
+        }
+        assert_eq!(
+            preferences.consumers("missing@1.0.0", &indices),
+            (Vec::new(), false)
+        );
+        assert!(ConsumerIndex::new(&Value::Null).present.is_empty());
     }
 }

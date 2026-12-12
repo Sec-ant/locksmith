@@ -1,6 +1,6 @@
 //! Recover a snapshot’s original peer bindings and construct replacements from scoped evidence.
 use super::identity::{
-    context_tokens, encode, link_peer_id, peer_text, token_matches, token_reference,
+    context_tokens, encode, link_peer_id, peer_text, suffix_tokens, token_matches, token_reference,
 };
 use super::{BindingCandidates, WorkspaceLinks, canonical_binding, canonical_providers};
 use crate::{
@@ -35,19 +35,29 @@ impl Bindings {
         &self,
         key: &str,
         target: &BTreeMap<String, String>,
+        patch: Option<&str>,
         dedupe: bool,
         encoding: LinkedPeerEncoding,
     ) -> String {
         let package = pin::package_key(key);
-        if dedupe || self.hash.is_some() {
-            return encode(package, target, self.hash, dedupe || self.flat, encoding);
-        }
-        let Some(tokens) = context_tokens(key) else {
-            return encode(package, target, self.hash, self.flat, encoding);
+        let tokens = if dedupe || self.hash.is_some() {
+            None
+        } else {
+            context_tokens(key)
+        };
+        let Some(tokens) = tokens else {
+            return encode(
+                package,
+                patch,
+                target,
+                self.hash,
+                dedupe || self.flat,
+                encoding,
+            );
         };
         let partially_flat = self.flat && tokens.iter().any(|(_, value)| value.contains('('));
         if self.flat && !partially_flat {
-            return encode(package, target, None, true, encoding);
+            return encode(package, patch, target, None, true, encoding);
         }
         let mut shortened = std::borrow::Cow::Borrowed(target);
         for (name, value) in target {
@@ -79,7 +89,7 @@ impl Bindings {
                     .insert(name.clone(), pin::package_key(value).into());
             }
         }
-        encode(package, &shortened, None, false, encoding)
+        encode(package, patch, &shortened, None, false, encoding)
     }
 }
 
@@ -205,13 +215,9 @@ fn named_context(
     tokens: &[(&str, &str)],
     links: &WorkspaceLinks,
 ) -> Option<Bindings> {
-    if tokens.iter().all(|(name, _)| *name == "patch_hash") {
+    if tokens.is_empty() {
         return Some(Bindings {
-            peers: tokens
-                .iter()
-                .map(|(name, value)| ((*name).into(), (*value).into()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+            peers: Default::default(),
             hash: None,
             flat: false,
             linked_peer_encoding: LinkedPeerEncoding::Filename,
@@ -259,7 +265,7 @@ fn named_context(
         if used {
             continue;
         }
-        if *name != "patch_hash" && !names.is_empty() && !names.contains(name) {
+        if !names.is_empty() && !names.contains(name) {
             return None;
         }
         if peers
@@ -313,10 +319,155 @@ pub(super) fn matching_encoding(
 #[derive(Default)]
 pub(super) struct BindingGraph<'a> {
     snapshots: Option<SnapshotGraph<'a>>,
+    direct_importers: DirectImporters<'a>,
+    pub(super) verified_direct_omissions: HashSet<&'a str>,
     parallelism: std::cell::OnceCell<usize>,
     inherited: HashMap<&'a str, BTreeMap<&'a str, BTreeSet<String>>>,
 }
 
+#[derive(Default)]
+struct DirectImporters<'a> {
+    owners: std::cell::OnceCell<HashMap<usize, Vec<&'a str>>>,
+    scopes: HashMap<(&'a str, bool), ImporterProviders>,
+}
+
+struct ImporterProviders {
+    local: BTreeMap<String, String>,
+    names: HashSet<String>,
+    alias_targets: HashSet<String>,
+    files: HashSet<String>,
+}
+
+impl<'a> BindingGraph<'a> {
+    pub(super) fn direct_importers_separate_file_alias(
+        &mut self,
+        doc: &'a Value,
+        key: &str,
+        alias: &str,
+        target: &str,
+        bound: &str,
+        inherit_root: bool,
+    ) -> bool {
+        self.direct_importers_match(doc, key, inherit_root, |_, scope| {
+            scope.local.get(target).map(String::as_str) == Some(bound)
+                && !scope.names.contains(alias)
+                && !scope.alias_targets.contains(alias)
+                && !scope.files.contains(target)
+        })
+    }
+
+    pub(super) fn direct_importers_admit_registry_peer(
+        &mut self,
+        doc: &'a Value,
+        key: &str,
+        name: &str,
+        reference: &str,
+        automatic: bool,
+        inherit_root: bool,
+    ) -> bool {
+        let (target, version) = canonical_binding(name, reference);
+        self.direct_importers_match(doc, key, inherit_root, |record, scope| {
+            if scope.alias_targets.contains(name) || scope.files.contains(name) {
+                return false;
+            }
+            if automatic && target == name && !scope.names.contains(name) {
+                return true;
+            }
+            let provider = &record["dependencies"][name];
+            let specifier = provider["specifier"].as_str();
+            let directly_pinned = if target == name {
+                specifier == Some(version)
+            } else {
+                specifier.and_then(pin::alias) == Some((target, version))
+            };
+            directly_pinned
+                && provider["version"].as_str() == Some(reference)
+                && record["devDependencies"].get(name).is_none()
+                && record["optionalDependencies"].get(name).is_none()
+        })
+    }
+
+    fn direct_importers_match(
+        &mut self,
+        doc: &'a Value,
+        key: &str,
+        inherit_root: bool,
+        witness: impl Fn(&Value, &ImporterProviders) -> bool,
+    ) -> bool {
+        let graph = self
+            .snapshots
+            .get_or_insert_with(|| SnapshotGraph::new(doc));
+        let importers = &doc["importers"];
+        let owners = self.direct_importers.owners.get_or_init(|| {
+            let mut owners = HashMap::<usize, Vec<&str>>::new();
+            let mut named = String::new();
+            for (id, record) in graph::section(doc, "importers").into_iter().flatten() {
+                let edges = crate::model::schema::DEPENDENCY_GROUPS
+                    .into_iter()
+                    .flat_map(|group| graph::section(record, group).into_iter().flatten())
+                    .filter_map(|(name, record)| {
+                        pin::ImporterReference::from_record(record).map(|pin| (name, pin.as_str()))
+                    });
+                for (name, edge) in edges {
+                    pin::write_snapshot_key(&mut named, name, edge);
+                    if let Some((_, node)) =
+                        pin::find_snapshot(&named, edge, |k| graph.index.get(k))
+                    {
+                        let ids = owners.entry(*node).or_default();
+                        if ids.last().copied() != Some(id.as_str()) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+            // A nested consumer can shadow any importer provider.
+            for (node, _) in &graph.edges {
+                owners.remove(node);
+            }
+            owners
+        });
+        let Some(ids) = graph.index.get(key).and_then(|node| owners.get(node)) else {
+            return false;
+        };
+        ids.iter().all(|&id| {
+            let scope = self
+                .direct_importers
+                .scopes
+                .entry((id, inherit_root))
+                .or_insert_with(|| {
+                    let local = super::importer_providers(importers, id, false);
+                    let inherited;
+                    let all = if inherit_root && id != "." {
+                        inherited = super::importer_providers(importers, id, true);
+                        &inherited
+                    } else {
+                        &local
+                    };
+                    let names = all.keys().cloned().collect();
+                    let alias_targets = all
+                        .iter()
+                        .filter_map(|(name, edge)| {
+                            let (target, _) = canonical_binding(name, edge);
+                            (target != name).then(|| target.to_owned())
+                        })
+                        .collect();
+                    let files = all
+                        .iter()
+                        .filter_map(|(name, edge)| {
+                            pin::file_pin(name, edge).map(|(name, _)| name.to_owned())
+                        })
+                        .collect();
+                    ImporterProviders {
+                        local,
+                        names,
+                        alias_targets,
+                        files,
+                    }
+                });
+            witness(&importers[id], scope)
+        })
+    }
+}
 struct SnapshotGraph<'a> {
     index: HashMap<&'a str, usize>,
     nodes: Vec<SnapshotNode<'a>>,
@@ -388,25 +539,29 @@ pub(super) fn analyze_bindings<'a>(
     providers: Option<&BTreeMap<String, String>>,
     reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
 ) -> Option<Bindings> {
-    let tokens = context_tokens(key);
-    if let Some(tokens) = &tokens
-        && let Some(context) = named_context(doc, key, tokens, links)
+    if let Some(tokens) = context_tokens(key)
+        && let Some(context) = named_context(doc, key, &tokens, links)
     {
         return Some(context);
     }
-    let mut suffix = &key[pin::package_key(key).len()..];
+    let suffix = &key[pin::package_key(key).len()..];
+    observed_bindings(doc, graph, key, suffix, links, providers, reconstruction)
+}
+
+pub(super) fn observed_bindings<'a>(
+    doc: &'a Value,
+    graph: &mut BindingGraph<'a>,
+    key: &str,
+    suffix: &str,
+    links: &WorkspaceLinks,
+    providers: Option<&BTreeMap<String, String>>,
+    reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
+) -> Option<Bindings> {
+    let suffix = crate::model::patch::split_suffix(suffix).ok()?.peers;
+    let tokens = suffix_tokens(suffix);
     let mut peers = BTreeMap::new();
-    if suffix.starts_with("(patch_hash=") {
-        let end = suffix.find(')')?;
-        peers.insert("patch_hash".into(), suffix[12..end].into());
-        suffix = &suffix[end + 1..];
-    }
-    let (style, hash) = if let Some(tokens) = tokens {
-        let mut ids: Vec<_> = tokens
-            .into_iter()
-            .filter(|(n, _)| *n != "patch_hash")
-            .map(|(n, v)| format!("{n}@{v}"))
-            .collect();
+    let (style, hash) = if let Some(tokens) = &tokens {
+        let mut ids: Vec<_> = tokens.iter().map(|(n, v)| format!("{n}@{v}")).collect();
         ids.sort_unstable();
         (None, ids.join(")("))
     } else {
@@ -414,7 +569,7 @@ pub(super) fn analyze_bindings<'a>(
         let style = HashStyle::recognize(hash)?;
         (Some(style), hash.to_owned())
     };
-    let snapshot = doc.get("snapshots")?.get(key)?;
+    let (instance, snapshot) = graph::section(doc, "snapshots")?.get_key_value(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
     let names = super::peer_names(package, snapshot);
     let binding = |record: &Value, name: &str| {
@@ -541,7 +696,7 @@ pub(super) fn analyze_bindings<'a>(
             return None;
         }
     }
-    if let Some(tokens) = context_tokens(key) {
+    if let Some(tokens) = tokens {
         // Explicit identities already identify the participating releases.
         // Optional peers reused only by descendants cannot add candidates to
         // this instance; aliases still need their declared-name mapping.
@@ -564,9 +719,7 @@ pub(super) fn analyze_bindings<'a>(
     if let Some((flat, linked_peer_encoding, alternatives)) = reconstruction {
         let mut peers = direct;
         let own = doc["packages"][pin::package_key(key)].get("peerDependencies");
-        peers.retain(|name, _| {
-            name == "patch_hash" || own.is_some_and(|own| own.get(name).is_some())
-        });
+        peers.retain(|name, _| own.is_some_and(|own| own.get(name).is_some()));
         let mut versions_only = BTreeSet::new();
         for (name, values) in &found {
             let first = values.first()?;
@@ -594,7 +747,76 @@ pub(super) fn analyze_bindings<'a>(
             versions_only,
         });
     }
-    search::recover(doc, key, &direct, &found, &hash, style, &graph.parallelism)
+    if let Some(context) =
+        search::recover(doc, key, &direct, &found, &hash, style, &graph.parallelism)
+    {
+        return Some(context);
+    }
+    // A direct snapshot edge whose name also occurs in peerDependencies can
+    // be the package's own ordinary fallback. Native pnpm includes only the
+    // externally bound names in the opaque identity. Treat those observed
+    // references as candidates, not mandatory bindings; keep the patch
+    // identity fixed and accept only an exact match of the recorded identity.
+    if direct.is_empty() {
+        return None;
+    }
+    let mut candidates: BTreeMap<&str, BTreeSet<String>> = found.into_iter().collect();
+    for (name, value) in &direct {
+        candidates.entry(name).or_default().insert(value.clone());
+    }
+    let recovered = search::recover(
+        doc,
+        key,
+        &BTreeMap::new(),
+        &candidates,
+        &hash,
+        style,
+        &graph.parallelism,
+    )?;
+    if !unambiguous_omissions(&recovered, &candidates) {
+        return None;
+    }
+    graph.verified_direct_omissions.insert(instance);
+    Some(recovered)
+}
+
+// The digest records a sorted multiset of provider identities. An omitted
+// declaration can replace any identical provider. Among present declarations
+// a second assignment exists exactly when alternative choices form a cycle.
+fn unambiguous_omissions(
+    recovered: &Bindings,
+    candidates: &BTreeMap<&str, BTreeSet<String>>,
+) -> bool {
+    let flat = recovered.flat || recovered.peers.values().all(|v| pin::package_key(v) == v);
+    let identity = |name: &str, value: &str| {
+        super::identity::peer_id(name, value, flat, recovered.linked_peer_encoding)
+    };
+    let mut alternatives = petgraph::graph::DiGraph::<(), ()>::new();
+    let mut selected = HashMap::new();
+    for (name, value) in recovered.peers.iter() {
+        selected
+            .entry(identity(name, value))
+            .or_insert_with(|| alternatives.add_node(()));
+    }
+    for (&name, values) in candidates {
+        let assigned = recovered.peers.get(name);
+        for value in values {
+            if assigned == Some(value) {
+                continue;
+            }
+            let Some(&other) = selected.get(&identity(name, value)) else {
+                continue;
+            };
+            let Some(current) = assigned else {
+                return false;
+            };
+            let node = selected[&identity(name, current)];
+            if node != other {
+                alternatives.add_edge(node, other, ());
+            }
+        }
+    }
+    !petgraph::algo::is_cyclic_directed(&alternatives)
 }
 
 fn transitive_aliases(
@@ -648,4 +870,32 @@ fn transitive_aliases(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod opaque_binding_contracts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn opaque_identity_cannot_choose_between_two_alias_declarations() {
+        let hash = digest("real@1.0.0", HashStyle::Sha256);
+        let key = format!("host@1.0.0({hash})");
+        let doc = json!({"packages":{"host@1.0.0":{"peerDependencies":{"alias-a":"*","alias-b":"*"}},"real@1.0.0":{}},
+            "snapshots":{(&key):{"dependencies":{"alias-a":"real@1.0.0","alias-b":"real@1.0.0"}},"real@1.0.0":{}}});
+        let mut peers = crate::peer::Merger::new([Some(&doc), None, None]);
+        assert!(peers.binding_context(0, &key, &BTreeMap::new()).is_none());
+    }
+
+    #[test]
+    fn ordinary_fallback_does_not_change_a_patched_peer_identity() {
+        let hash = digest("a@1.0.0", HashStyle::Sha256);
+        let patch = digest("ordinary local patch", HashStyle::Sha256);
+        let key = format!("host@1.0.0(patch_hash={patch})({hash})");
+        let doc = json!({"packages":{"host@1.0.0":{"peerDependencies":{"a":"*","leaf":"*"}},"a@1.0.0":{},"leaf@1.0.0":{}},
+            "snapshots":{(&key):{"dependencies":{"a":"1.0.0","leaf":"1.0.0"}},"a@1.0.0":{},"leaf@1.0.0":{}}});
+        let mut peers = crate::peer::Merger::new([Some(&doc), None, None]);
+        let bindings = peers.binding_context(0, &key, &BTreeMap::new()).unwrap();
+        assert_eq!(bindings, BTreeMap::from([("a".into(), "1.0.0".into())]));
+    }
 }

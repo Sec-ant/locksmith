@@ -15,12 +15,7 @@ pub(in crate::ops::converge) fn binding_names(doc: &Value, key: &str) -> BTreeSe
     if key.contains('(')
         && let Some(bindings) = peer::explicit_bindings(key)
     {
-        names.extend(
-            bindings
-                .into_keys()
-                .filter(|n| *n != "patch_hash")
-                .map(str::to_owned),
-        );
+        names.extend(bindings.into_keys().map(str::to_owned));
     }
     names
 }

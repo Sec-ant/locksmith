@@ -57,6 +57,7 @@ jobs:
         if: ${{ !endsWith(matrix.platform, '-musl') }}
         shell: bash
         run: |
+          node --test npm/test/publish.test.mjs
           npm --prefix npm run build
           npm --prefix npm test
       - name: Run the CLI and addon on glibc 2.28

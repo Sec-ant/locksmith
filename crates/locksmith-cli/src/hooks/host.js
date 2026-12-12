@@ -32,7 +32,9 @@
   Object.freeze(foreign)
   Object.freeze(path)
   globalThis.__hookPath = path
-  const fs = Object.freeze({
+  let missingFs
+  const sourceLine = frame => frame?.replace(/:\d+\)$/, ')')
+  const fs = new Proxy(Object.freeze({
     readFileSync(file, options) {
       const encoding = typeof options === 'object' ? options?.encoding : options
       if (encoding !== 'utf8' && encoding !== 'utf-8') {
@@ -41,6 +43,18 @@
       return __read(file, false)
     },
     existsSync: file => __exists(file),
+  }), {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver)
+      if (value === undefined && typeof key === 'string') {
+        if (missingFs === undefined) {
+          missingFs = {key, line: sourceLine(new Error().stack?.split('\n')[1])}
+        } else if (missingFs && missingFs.key !== key) {
+          missingFs = null
+        }
+      }
+      return value
+    }
   })
   globalThis.__hookFS = fs
   const log = (...args) => __log(args.map(String).join(' '))
@@ -174,8 +188,16 @@
   }
   async function invoke(h, phase, ...args) {
     const fn = h.exported[phase]
+    missingFs = undefined
     try { return await fn(...args) }
-    catch (error) { throw Error(h.file + ' ' + phase + ': ' + (error?.message ?? error)) }
+    catch (error) {
+      let message = error?.message ?? error
+      if (message === 'not a function' && missingFs?.key && missingFs.line &&
+          error instanceof TypeError && sourceLine(error.stack?.split('\n')[0]) === missingFs.line) {
+        message += '; the hook accessed unavailable fs.' + missingFs.key + ' on this line (workspace filesystem is read-only)'
+      }
+      throw Error(h.file + ' ' + phase + ': ' + message)
+    }
   }
   // pnpm passes its complete install options. An unknown option could be a
   // pnpm default, so a hook that branches on it needs the native context.

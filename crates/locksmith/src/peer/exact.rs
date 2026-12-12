@@ -9,9 +9,9 @@ use crate::{
 impl Merger<'_> {
     /// An exact override can repair an ordinary edge when all consumer scopes
     /// witness every concrete peer of one already locked artifact.
-    pub(crate) fn exact_override<const N: usize>(
+    pub(crate) fn exact_override(
         &self,
-        parents: [&str; N],
+        parents: &[&str],
         config: &WorkspaceConfig,
         name: &str,
         spec: &str,
@@ -35,7 +35,10 @@ impl Merger<'_> {
         {
             return None;
         }
-        let scopes = parents.map(explicit_bindings);
+        let mut scopes = self.documents.map(|_| None);
+        for (scope, &parent) in scopes.iter_mut().zip(parents) {
+            *scope = explicit_bindings(parent);
+        }
         let mut chosen = None;
         for key in self.locked_instances_typed(donor_side, release_key) {
             let body = &donor["snapshots"][key.as_str()];
@@ -136,7 +139,7 @@ mod tests {
         let config = WorkspaceConfig::from_pnpm(&json!({"dedupePeers":true})).unwrap();
         let parents = [parent; 3];
         let exact = |docs: [Option<&Value>; 3]| {
-            Merger::new(docs).exact_override(parents, &config, "target", "2.0.0")
+            Merger::new(docs).exact_override(&parents, &config, "target", "2.0.0")
         };
         assert_eq!(
             exact([Some(&document); 3]).as_deref(),

@@ -345,7 +345,7 @@ impl PinSelector<'_, '_> {
             graph::section(mainline, "snapshots"),
         );
         let locator = old_key.package();
-        let (actual, _) = locator.as_str().rsplit_once('@')?;
+        let (actual, _) = pin::package_parts(locator.as_str())?;
         for &(source, key) in self.sources.candidates().get(actual).into_iter().flatten() {
             if source != side
                 || key.package() != locator
@@ -365,10 +365,13 @@ impl PinSelector<'_, '_> {
                 continue;
             }
             let version = reference(name, key.as_str());
-            if self
-                .sources
-                .accepts_pin_from(name, specifier, &version, self.output, docs[side])
-            {
+            if self.sources.snapshot_accepts_pin_from(
+                name,
+                specifier,
+                &version,
+                self.output,
+                docs[side],
+            ) {
                 return Some(Pin::snapshot(side, key.to_owned(), version, true));
             }
         }

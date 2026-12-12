@@ -112,7 +112,8 @@ fn cfg(value: &Value) -> WorkspaceConfig {
 }
 
 fn override_tie_break() -> locksmith::OverrideTieBreak {
-    if pnpm_version().major() >= 12 {
+    let runner = pnpm_version();
+    if runner.major() >= 12 || runner >= &(11, 28, 13).into() {
         locksmith::OverrideTieBreak::First
     } else {
         locksmith::OverrideTieBreak::Last

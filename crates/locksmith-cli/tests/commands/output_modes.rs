@@ -342,6 +342,58 @@ snapshots: {}
 }
 
 #[test]
+fn local_driver_registration_uses_the_members_workspace_installation() {
+    let repo = Repo::new();
+    repo.write("node_modules/.bin/locksmith", "");
+    repo.write("nested/pnpm-workspace.yaml", "packages: ['apps/*']\n");
+    repo.write("nested/apps/web/package.json", "{}");
+
+    let register = |member: &str| {
+        let result = repo.cmd(CLI, &["-C", member, "driver", "setup", "--apply"]);
+        assert!(result.status.success(), "{}", report(&result));
+        repo.git(&["config", "--local", "merge.locksmith.driver"])
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(
+        register("apps/web"),
+        "./node_modules/.bin/locksmith driver run -- %O %A %B %P"
+    );
+    assert_eq!(
+        register("nested/apps/web"),
+        "locksmith driver run -- %O %A %B %P"
+    );
+    repo.write("nested/node_modules/.bin/locksmith", "");
+    assert_eq!(
+        register("nested/apps/web"),
+        "./nested/node_modules/.bin/locksmith driver run -- %O %A %B %P"
+    );
+}
+
+#[test]
+fn driver_setup_previews_the_installed_executable_outside_git() {
+    let dir = tempfile::tempdir().unwrap();
+    write_input(dir.path(), "node_modules/.bin/locksmith", "#!/bin/sh\n");
+    let result = Command::new(CLI)
+        .current_dir(dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .args(["driver", "setup"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", report(&result));
+    let installed = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("node_modules/.bin/locksmith");
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains(installed.to_str().unwrap())
+    );
+}
+
+#[test]
 fn driver_setup_quotes_paths_patterns_and_resolves_subdirectory_bins() {
     let repo = Repo::new();
 

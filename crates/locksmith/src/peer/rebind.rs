@@ -33,6 +33,7 @@ impl<'a> Merger<'a> {
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
         let source = self.resolution_bindings(side, key, previous_providers)?;
+        let patch = hash_in_key(key);
         let origin = self
             .origins
             .get(key)
@@ -44,6 +45,7 @@ impl<'a> Merger<'a> {
             side,
             key,
             source,
+            patch,
             &canonical_providers(providers),
             previous_providers,
         )
@@ -61,6 +63,7 @@ impl<'a> Merger<'a> {
             side,
             key,
             source,
+            hash_in_key(key),
             &canonical_providers(providers),
             previous_providers,
         )
@@ -88,7 +91,14 @@ impl<'a> Merger<'a> {
                 changes.to_mut().remove(name);
             }
         }
-        self.recontextualize_bindings(side, key, source, &changes, previous_providers)
+        self.recontextualize_bindings(
+            side,
+            key,
+            source,
+            hash_in_key(key),
+            &changes,
+            previous_providers,
+        )
     }
 
     fn recontextualize_bindings(
@@ -96,19 +106,19 @@ impl<'a> Merger<'a> {
         side: usize,
         key: &str,
         source: Bindings,
+        patch: Option<&str>,
         providers: &BTreeMap<String, String>,
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
         let mut target = std::rc::Rc::unwrap_or_clone(source.peers);
         for (name, binding) in &mut target {
-            if name != "patch_hash"
-                && let Some(provider) = providers.get(name)
+            if let Some(provider) = providers.get(name)
                 && !(source.versions_only.contains(name) && pin::package_key(provider) == binding)
             {
                 *binding = provider.clone();
             }
         }
-        self.rebind(side, key, &target, previous_providers)
+        self.rebind_to_patch(side, key, &target, previous_providers, patch)
     }
 
     // Only the settled importer pass owns generated records. Intermediate
@@ -149,19 +159,11 @@ impl<'a> Merger<'a> {
         if hash_in_key(key) == hash {
             return Some(key.into());
         }
-        let mut bindings = self.binding_context(side, key, &BTreeMap::new())?;
-        if let Some(hash) = hash {
-            bindings.insert("patch_hash".into(), hash.into());
-        } else {
-            bindings.remove("patch_hash");
-        }
+        let bindings = self.binding_context(side, key, &BTreeMap::new())?;
         let package = pin::package_key(key);
-        let suffix = &key[package.len()..];
-        let suffix = if let Some(patched) = suffix.strip_prefix("(patch_hash=") {
-            patched.split_once(')')?.1
-        } else {
-            suffix
-        };
+        let suffix = crate::model::patch::split_suffix(&key[package.len()..])
+            .ok()?
+            .peers;
         let desired = match hash {
             Some(hash) => format!("{package}(patch_hash={hash}){suffix}"),
             None => format!("{package}{suffix}"),
@@ -207,6 +209,17 @@ impl<'a> Merger<'a> {
         target: &BTreeMap<String, String>,
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
+        self.rebind_to_patch(side, key, target, previous_providers, hash_in_key(key))
+    }
+
+    fn rebind_to_patch(
+        &mut self,
+        side: usize,
+        key: &str,
+        target: &BTreeMap<String, String>,
+        previous_providers: &BTreeMap<String, String>,
+        patch: Option<&str>,
+    ) -> Option<String> {
         let source = self.original_bindings(side, key, previous_providers)?;
         let verified = self
             .bindings
@@ -215,11 +228,11 @@ impl<'a> Merger<'a> {
         let encoding = self
             .linked_peer_encoding
             .unwrap_or(source.linked_peer_encoding);
-        if verified && source.peers.as_ref() == target {
+        if verified && hash_in_key(key) == patch && source.peers.as_ref() == target {
             let desired = if encoding != source.linked_peer_encoding
                 && target.values().any(|value| value.starts_with("link:"))
             {
-                source.identity(key, target, self.dedupe_peers, encoding)
+                source.identity(key, target, patch, self.dedupe_peers, encoding)
             } else {
                 key.into()
             };
@@ -227,15 +240,10 @@ impl<'a> Merger<'a> {
             self.save_rebound(side, key, target, &desired, body.clone())?;
             return Some(desired);
         }
-        if source
-            .peers
-            .keys()
-            .filter(|name| name.as_str() != "patch_hash")
-            .ne(target.keys().filter(|name| name.as_str() != "patch_hash"))
-        {
+        if source.peers.keys().ne(target.keys()) {
             return None;
         }
-        let desired = source.identity(key, target, self.dedupe_peers, encoding);
+        let desired = source.identity(key, target, patch, self.dedupe_peers, encoding);
         if !self.rebinding.insert(desired.clone()) {
             // The identity is determined before traversing the body. A back
             // edge can reference it while the owning frame finishes the node.
@@ -278,9 +286,7 @@ impl<'a> Merger<'a> {
             .and_then(Value::as_object);
         let changed: BTreeSet<&str> = source
             .iter()
-            .filter(|(name, value)| {
-                name.as_str() != "patch_hash" && target.get(*name) != Some(*value)
-            })
+            .filter(|(name, value)| target.get(*name) != Some(*value))
             .map(|(name, _)| name.as_str())
             .collect();
         for group in ["dependencies", "optionalDependencies"] {
@@ -329,8 +335,7 @@ impl<'a> Merger<'a> {
                     let old = self.source_context(side, &child, scope)?;
                     let mut next = old.clone();
                     for (peer, binding) in &mut next {
-                        if peer != "patch_hash"
-                            && changed.contains(peer.as_str())
+                        if changed.contains(peer.as_str())
                             && source
                                 .get(peer)
                                 .is_some_and(|v| v == binding || v == pin::package_key(binding))
@@ -378,7 +383,6 @@ impl<'a> Merger<'a> {
         let (old_name, old_version) = canonical_binding(name, original);
         let old_key = format!("{old_name}@{old_version}");
         let mut scope = self.resolution_context(side, &old_key, providers)?;
-        scope.remove("patch_hash");
         scope.extend(
             providers
                 .iter()

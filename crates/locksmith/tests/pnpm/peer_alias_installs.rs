@@ -325,3 +325,192 @@ fn check_contextual_peer_prereleases(root: &std::path::Path, registry: &str) {
         "19.0.0-rc.1"
     );
 }
+
+#[test]
+#[ignore = "requires PNPM_BIN"]
+fn peer_inspection_neutral_wildcards_match_native_peer_check() {
+    use std::collections::BTreeSet;
+
+    let runner = super::pnpm_version();
+    if runner.major() != 12 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    // Generate composed comparator sets, including disjoint bounds, from
+    // ordinary valid ranges. The native runner itself decides acceptance.
+    let mut terms = vec![
+        "*", "x", ">*", "<*", "<=*", ">=*", "0.x", "1.x", "^1", "~1", ">=1", "<1", ">=2", "<2",
+        "1.2.3", ">1.2", "<=1.2",
+    ];
+    if runner >= &node_semver::Version::from((12, 28, 0)) {
+        terms.push("^*");
+    }
+    let mut ranges: BTreeSet<String> = terms.iter().map(|term| (*term).to_owned()).collect();
+    for first in &terms {
+        for second in &terms {
+            ranges.insert(format!("{first} {second}"));
+        }
+    }
+    ranges.extend(
+        [
+            "X",
+            "*.*",
+            "*.0",
+            "x.1.2",
+            ">x.1.2",
+            "<x.1.2",
+            "workspace:*",
+            "^2 || *",
+            "* <1.0.0",
+            "* 0 - 1",
+            "*.* - 1",
+            "*.0 - 1",
+            "x.1.2 - 1",
+            ">=0.0.0-0",
+            "^0.0.0",
+            ">=0.0.0",
+            "* >=0.0.0",
+            "* ^0",
+            "* ^0.0",
+            "* ^0.x",
+            "* ^0.X.0",
+            "* ~0",
+            ">x",
+            ">X",
+            ">*.*",
+            "> *",
+            ">* || ^1",
+            "<=x",
+            "<= *",
+            "1.0.0 - 2.0.0",
+            ">=2.0.0 <1.0.0",
+            ">= 2.0.0 < 1.0.0 || ^4",
+            ">=2.0.0 <1.0.0 || ^4",
+        ]
+        .map(str::to_owned),
+    );
+    if runner >= &node_semver::Version::from((12, 28, 0)) {
+        ranges.extend(["^v*", "~v*"].map(str::to_owned));
+        for prefix in ["^", "~"] {
+            for major in ["0", "1", "2"] {
+                for wildcard in ["x", "X", "*"] {
+                    let term = format!("{prefix}{major}.{wildcard}.3");
+                    ranges.insert(term.clone());
+                    ranges.insert(format!("* {term}"));
+                }
+            }
+        }
+    }
+    let ranges: Vec<_> = ranges.into_iter().collect();
+    for version in [
+        "0.0.0-alpha.1",
+        "0.0.0",
+        "0.1.0-beta.1",
+        "0.1.0",
+        "0.8.0",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "1.2.3-rc.0",
+        "1.2.3",
+        "1.3.0-alpha.1",
+        "2.0.0-beta.1",
+        "2.0.0",
+        "2.1.0",
+        "4.1.0",
+    ] {
+        let host = format!("host@{version}");
+        let mut manifest = json!({"private":true,"name":"fixture","dependencies":{"host":version}});
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"host":{"specifier":version,"version":version}}}},
+            "packages":{(&host):{"resolution":{"integrity":"sha512-x"}}},
+            "snapshots":{(&host):{}}
+        });
+        for (index, wanted) in ranges.iter().enumerate() {
+            let name = format!("consumer-{index}");
+            let reference = format!("1.0.0(host@{version})");
+            manifest["dependencies"][&name] = "1.0.0".into();
+            doc["importers"]["."]["dependencies"][&name] =
+                json!({"specifier":"1.0.0","version":reference});
+            doc["packages"][format!("{name}@1.0.0")] =
+                json!({"resolution":{"integrity":"sha512-x"},"peerDependencies":{"host":wanted}});
+            doc["snapshots"][format!("{name}@{reference}")] =
+                json!({"dependencies":{"host":version}});
+        }
+        fs::write(root.path().join("package.json"), manifest.to_string()).unwrap();
+        let lock = Lockfile::parse(&doc.to_string()).unwrap();
+        fs::write(
+            root.path().join("pnpm-lock.yaml"),
+            lock.to_yaml(Default::default()).unwrap(),
+        )
+        .unwrap();
+        let output = Command::new(env::var_os("PNPM_BIN").unwrap())
+            .current_dir(root.path())
+            .env("CI", "true")
+            .args(["peers", "check", "--json"])
+            .output()
+            .unwrap();
+        let native: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+            panic!(
+                "invalid native peer report: {err}, {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{version}: {native}"
+        );
+        assert!(native.get("error").is_none(), "{version}: {native}");
+        let mut native_bad = BTreeSet::new();
+        for member in native.as_object().unwrap().values() {
+            if let Some(findings) = member["bad"].get("host") {
+                for issue in findings.as_array().unwrap() {
+                    let name = issue["parents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|parent| parent["name"].as_str())
+                        .find(|name| name.starts_with("consumer-"))
+                        .expect("native requester");
+                    native_bad.insert(name);
+                }
+            }
+        }
+        let report = locksmith::inspect(
+            &lock,
+            &PeerRules {
+                version_matching: PeerVersionMatching::for_pnpm(Some(runner)),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let actual: BTreeSet<_> = report
+            .peers
+            .iter()
+            .filter(|group| group.requirement.disposition == locksmith::Disposition::Rejected)
+            .map(|group| group.requirement.requester.split('@').next().unwrap())
+            .collect();
+        let diagnostics: BTreeSet<_> = report
+            .peers
+            .iter()
+            .map(|group| group.requirement.requester.split('@').next().unwrap())
+            .collect();
+        for (index, wanted) in ranges.iter().enumerate() {
+            let name = format!("consumer-{index}");
+            assert_eq!(
+                actual.contains(name.as_str()),
+                native_bad.contains(name.as_str()),
+                "pnpm {runner}, {version}, {wanted}"
+            );
+            if matches!(wanted.as_str(), "^v*" | "~v*") {
+                assert_eq!(
+                    diagnostics.contains(name.as_str()),
+                    native_bad.contains(name.as_str()),
+                    "pnpm {runner}, {version}, {wanted}"
+                );
+            }
+        }
+    }
+}

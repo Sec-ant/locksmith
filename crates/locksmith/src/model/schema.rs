@@ -3,7 +3,10 @@ mod workspace_paths;
 
 pub(crate) use workspace_paths::{linked_importer, relative_path};
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde_json::Map;
 
@@ -314,6 +317,39 @@ fn legacy_pnpm(manifest: &Value) -> Option<(&str, node_semver::Version)> {
     (version.to_string() == specifier).then_some((specifier, version))
 }
 
+/// Authored dependency group of a pnpm extended override selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverrideGroup {
+    Production,
+    Optional,
+    Peer,
+}
+
+impl OverrideGroup {
+    pub(crate) fn split(rule: &str) -> (&str, Option<Self>) {
+        let rule = rule.trim();
+        for (suffix, group) in [
+            (":prod", Self::Production),
+            (":optional", Self::Optional),
+            (":peer", Self::Peer),
+        ] {
+            if let Some(selector) = rule.strip_suffix(suffix) {
+                return (selector, Some(group));
+            }
+        }
+        (rule, None)
+    }
+
+    pub(crate) fn matches(self, field: &str) -> bool {
+        matches!(
+            (self, field),
+            (Self::Production, "dependencies")
+                | (Self::Optional, "optionalDependencies")
+                | (Self::Peer, "peerDependencies")
+        )
+    }
+}
+
 pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>) {
     pin::split_override(rule, |after| {
         let mut probe = String::with_capacity(after.len() + 1);
@@ -324,7 +360,7 @@ pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>
 }
 
 pub(crate) fn override_scope(rule: &str) -> (&str, Option<&str>) {
-    let (parent, name, _) = override_selector(rule);
+    let (parent, name, _) = override_selector(OverrideGroup::split(rule).0);
     (name, parent.map(|parent| pin::selector(parent).0))
 }
 
@@ -344,25 +380,46 @@ pub(crate) fn parent_matches(selector: &str, name: &str, version: &str) -> bool 
 /// Registry overrides whose effective direct specifier is known without a
 /// manifest. Qualified rules require the original declaration or parent identity,
 /// neither of which is fully represented in an importer.
-pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<&str, &str> {
+pub(crate) fn unconditional_overrides(document: &Value) -> BTreeMap<(&str, &str), &str> {
     let mut candidates = BTreeMap::new();
+    let mut generic_names = BTreeSet::new();
+    let mut ambiguous_names = BTreeSet::new();
     let rules = section(document, "overrides");
     for (rule, value) in rules.into_iter().flatten() {
+        let (rule, group) = OverrideGroup::split(rule);
         let (parent, name, range) = override_selector(rule);
-        if parent.is_none()
+        if group.is_none() && parent.is_none() && range.is_none() && !generic_names.insert(name) {
+            ambiguous_names.insert(name);
+        }
+        if group.is_none()
+            && parent.is_none()
             && range.is_none()
             && let Some(value) = value.as_str()
             && value.parse::<node_semver::Range>().is_ok()
         {
-            candidates.insert(name, value);
+            for group in DEPENDENCY_GROUPS {
+                candidates.insert((group, name), value);
+            }
         }
     }
     for (rule, _) in rules.into_iter().flatten() {
+        let (rule, group) = OverrideGroup::split(rule);
         let (parent, name, range) = override_selector(rule);
-        if parent.is_some() || range.is_some() {
-            candidates.remove(name);
+        if group.is_some() || parent.is_some() || range.is_some() {
+            for recorded in DEPENDENCY_GROUPS {
+                // Peer declarations may be stored in either ordinary group,
+                // while optional declarations can be promoted to production.
+                if group.is_none_or(|g| {
+                    g.matches(recorded)
+                        || recorded == "dependencies"
+                        || (g == OverrideGroup::Peer && recorded == "optionalDependencies")
+                }) {
+                    candidates.remove(&(recorded, name));
+                }
+            }
         }
     }
+    candidates.retain(|(_, name), _| !ambiguous_names.contains(name));
     candidates
 }
 

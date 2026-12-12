@@ -90,7 +90,11 @@ operations should consume the typed result rather than normalize the original st
   shorthand only for unknown runners; conflicting evidence needs an explicit policy.
   Validation, repair, merge and convergence share the interpretation.
 - **Publication role:** a recorded ordinary declaration carries its actual origin
-  (authored versus promoted peer). `KnownDependencyRole` distinguishes established
+  (authored versus promoted peer). Authored selector provenance and recorded
+  storage group are separate: native transitive prod/optional duplicates use
+  the production selector with optional storage after applying rules to each
+  authored group; importer declaration precedence is independent.
+  `KnownDependencyRole` distinguishes established
   absence from present roles; absence of a decision still means evidence is unavailable,
   not that an edge should be deleted.
 
@@ -158,7 +162,7 @@ snapshots:
 
 The root project selects `a@3.0.0`, `b@2.0.0`, and one instance of `lib@1.0.0`. The `lib` release declares `a` and `b` as peers; the snapshot records that this instance receives `a@3.0.0` and `b@2.0.0`. Another project could use the same `lib@1.0.0` release with `a@2.0.0` and get a second snapshot.
 
-Reachability matters. Only importers are entry points. A package or snapshot that no importer can reach is dead weight, and a missing record on a reachable path makes the lockfile invalid. Merge prunes records that no importer reaches. By default, scoped convergence preserves unrelated orphans from the baseline and repair leaves unreachable records in place; passing `--no-orphans` (`no_orphans: true`) prunes all unreachable `snapshots` and `packages` from both project and environment documents. The standalone validator checks references in every record and rejects unreachable records when `--no-orphans` is set.
+Reachability matters. Only importers are entry points. A package or snapshot that no importer can reach is dead weight, and a missing record on a reachable path makes the lockfile invalid. Merge prunes records that no importer reaches. By default, scoped convergence preserves unrelated orphans from the baseline and repair leaves unreachable records in place; passing `--no-orphans` (`no_orphans: true`) prunes all unreachable `snapshots` and `packages` from both project and environment documents. When a checked installed graph is used instead of the mixed graph, compatible baseline orphan closures are restored without changing the resolved identity of retained references. Live candidate records are permanent. The restoration step selects a deterministic maximal compatible set of complete closures: existing candidate roots first, then baseline-only roots in lexical order. Only accepted closures contribute reference conflicts; a rejected tentative root does not veto independent orphans. The standalone validator checks references in every record and rejects unreachable records when `--no-orphans` is set.
 
 A local directory and a registry release can supply different artifacts with the same package name and version. For example, an importer can declare `compat` as a file alias for `@org/real`, while a plugin asks for `@org/real` as a peer. When the alias changes, contextual merge and convergence use the locked binding for that same plugin artifact in the selected provider scope. Merge first checks the importer’s own declaration across the input locks in preference order. If only other dependency names in that importer provide evidence, their compatible snapshots must agree. An updated deprecation notice preserves the artifact identity of an otherwise identical, integrity-checked package. A plugin already bound to the directory can follow the directory change. If the plugin previously used a registry release and the inputs do not establish its new binding, the operation returns `ResolutionRequired`.
 
@@ -259,6 +263,7 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
 4. Rebind peers per consumer. A change in provider can give the consumer a new snapshot identity. All incoming references must identify the instance that the consumer actually uses.
    - An installed instance of the same artifact can witness a peer binding. Convergence keeps the retained ordinary graph. A refreshed pin for a peer-free registry child can therefore coexist with the new binding. Reusing an entire snapshot in a merge still requires matching ordinary child targets.
    - A locally supplied peer shadows the enclosing provider. An unbound optional peer remains in the transitive declarations of every retained ancestor that exposes it. Shared subgraphs reuse a projection when their descendants observe the same inherited bindings.
+   - A snapshot dependency whose name appears in peer metadata can be an ordinary local fallback rather than an external binding. Opaque peer suffixes therefore use verified binding candidates, bounded by the peer-evidence search budget; only the exact recorded identity establishes participation, and the patch identity remains fixed.
    - With no explicit workspace configuration, a mixed identity involving a linked peer must agree with the encoding evidenced by the input instances. If the evidence permits different output keys, convergence reports `ResolutionRequired`. The lockfile format version alone does not distinguish these encodings.
    - Unrelated consumers keep their baseline bindings. If a cycle or shared instance requires incompatible bindings, convergence keeps the installed peer assignments on those paths and can still restore unrelated child pins.
 5. For workspace rule edits, identify the projects affected by each catalog, override, or package-extension change. Keep the installed edges where the new rule requires them and restore the rest. For an unchanged parent release with matching patch and peers, a locked instance is evidence for its child pins; for an upgraded parent, published dependency ranges can justify reusing an earlier child after integrity and override checks.
@@ -267,6 +272,8 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
 ### Comparison with pnpm
 
 `pnpm install --lockfile-only` resolves the graph from the manifests. Ranges are re-evaluated, so unrelated records can move. `converge` accepts the installed graph only where the edit requires it. The result is a valid lockfile with the smallest set of changes that the edit justifies.
+
+Instance-specific evidence matters for group-qualified overrides on patched packages. An unpatched registry manifest cannot prove a declaration removed by a patch. For merge, repair and convergence, publication evidence is applicable to a patched artifact only when the exact recorded patch hash is verified from the available patch bytes and the diff establishes that the manifest was unchanged. Otherwise an authored-role change requires native resolution rather than reconstructing the role from an unpatched cached publication.
 
 ### Worked example
 
@@ -355,7 +362,9 @@ The [runner semantics model](../crates/locksmith/src/model/config/runner.rs) tra
 
 When two releases can produce different graphs, compare the relevant source and destination policies before reusing source evidence. A change in one policy should affect only the graph contracts it governs. Add a boundary test on each side of the release and, when possible, a native installation or frozen-lockfile witness.
 
-Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. The CLI rejects unresolved configuration includes; Rust and Node callers supply effective configuration with includes already resolved. Dependency-group or wildcard-name overrides, convergence override selectors, and selection requiring the newer strict-subset ranking currently produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
+Compatibility includes the documented v9 lockfile conventions and supported workspace rule families. The CLI rejects unresolved configuration includes; Rust and Node callers supply effective configuration with includes already resolved. Dependency-group overrides are interpreted against the authored dependency group on pnpm 12.17 and later. Override selection requires an explicit role argument at every call site; pin-only resolution cannot silently discard a role. Where only a post-resolution edge is available, reconstruction requires the original declaration or an applicable installed witness. The native differential tests exercise both static importer declarations and transitions through published manifests and extension roles, including changes that remove an installed peer. The 11.28.13/12.22 strict-subset ranking selects the first undominated Cartesian parent/target range constraint (after dependency-group specificity on native pnpm), using coalesced release and prerelease intervals. The native 12.22 range grammar is strict for workspace and override selection, distinct from loose registry resolution. For pnpm 12.22 through 12.27, the subset ranker uses the earlier bounds for ordered major wildcards in applicable unions. pnpm 12.28 aligns those ranking bounds with strict applicability. Wildcard-name overrides and convergence override selectors still produce an explicit unsupported-input diagnostic where they require interpretation; old syntax and graph evidence remain usable. The experimental v13 format is a separate compatibility surface.
+
+For pnpm 9–11 releases that use JavaScript array sorting for overlapping overrides, locksmith follows the Node runtime pinned in this repository. The same pnpm release can select a different pin on another Node major when multiple ranges overlap. Use non-overlapping selectors when the lock must agree across runtimes.
 
 ### Failure contract
 
@@ -410,3 +419,7 @@ version spellings from the document, parsing versions and allocating report reco
 for reported multiplicity or peer recommendations.
 
 Ordinary YAML reads and duplicate-snapshot recovery share document boundaries, parsing budgets, and directive and tag rules. Recovery passes duplicate keys through to its visitor to collect alternatives and rejects YAML merge keys. The graph model keeps per-importer traversal separate from whole-workspace orphan detection. Every importer is already a root for the latter, so local links cannot add another root. Inside the resolution engine, `rebuild/importer_scopes.rs` prepares importer scopes. Convergence applies rule-driven edge changes in `projection/rule_edges.rs`.
+
+### Public repository replay
+
+For a network-backed release check, run `node scripts/replay-public.mjs <locksmith-binary> <pnpm-runners>`. The runner directory holds native binaries at `<version>/pnpm` for the exact versions declared in the script. It uses disposable shallow checkouts at the pinned commits, checks frozen lockfile-only install byte stability and convergence idempotence, and never writes to an existing checkout. The nightly public replay runs on main; ordinary PR CI uses the smaller deterministic contracts and native fixture matrix.

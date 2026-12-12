@@ -1,5 +1,5 @@
 //! Match catalog declarations and resolved pins against dependency references.
-use crate::{Value, WorkspaceConfig, model::pin};
+use crate::{Value, WorkspaceConfig, model::graph, model::pin};
 
 /// A catalog declaration paired with the effective registry interpretation.
 /// Construct once from the runner or observed importer evidence; downstream
@@ -317,6 +317,81 @@ pub(crate) fn accepts_pin_from(
         || pin::exact_legacy_release_matches(name, specifier, reference, configuration)
 }
 
+/// A locked local directory or archive must identify the same path in the
+/// snapshot key and its package record. This does not consult the filesystem.
+fn file_artifact_matches(
+    document: &Value,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    file_roots: Option<crate::FileRoots<'_>>,
+) -> bool {
+    let Some(path) = specifier.strip_prefix("file:") else {
+        return false;
+    };
+    let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
+    if document["snapshots"].get(&key).is_none() {
+        return false;
+    }
+    let resolution = &document["packages"][pin::package_key(&key)]["resolution"];
+    pin::package_parts(&key)
+        .and_then(|(_, locator)| super::workspace_links::recorded_file(resolution, locator))
+        .is_some_and(|(recorded, _)| {
+            super::workspace_links::same_file_target(path, recorded, file_roots)
+        })
+}
+
+/// Non-registry artifact selectors require positive evidence for their
+/// precise target. None means the selector is not a direct artifact selector.
+pub(crate) fn direct_snapshot_artifact_matches(
+    document: &Value,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    file_roots: Option<crate::FileRoots<'_>>,
+) -> Option<bool> {
+    if specifier.starts_with("link:") {
+        return Some(super::workspace_links::same_link_target(
+            specifier, reference,
+        ));
+    }
+    if specifier.starts_with("file:") {
+        return Some(file_artifact_matches(
+            document, name, specifier, reference, file_roots,
+        ));
+    }
+    if is_tarball_url(specifier) {
+        let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
+        if document["snapshots"].get(&key).is_none() {
+            return Some(false);
+        }
+        return Some(
+            tarball_snapshot_key(name, specifier, reference)
+                .and_then(|key| document["packages"].get(pin::package_key(&key)))
+                .and_then(|record| record["version"].as_str())
+                .is_some_and(|version| {
+                    tarball_record_matches(document, name, specifier, reference, version)
+                        == Some(true)
+                }),
+        );
+    }
+    None
+}
+
+/// Check the actual locked artifact for non-registry selectors, rather than
+/// interpreting an opaque spelling as a registry range.
+pub(crate) fn snapshot_selector_matches(
+    document: &Value,
+    configuration: &WorkspaceConfig,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    file_roots: Option<crate::FileRoots<'_>>,
+) -> bool {
+    direct_snapshot_artifact_matches(document, name, specifier, reference, file_roots)
+        .unwrap_or_else(|| accepts_pin(name, specifier, reference, document, configuration))
+}
+
 pub(crate) fn is_tarball_url(spec: &str) -> bool {
     spec.starts_with("https://") || spec.starts_with("http://")
 }
@@ -329,20 +404,27 @@ fn http_url(text: &str) -> Option<url::Url> {
         .flatten()
 }
 
+fn unescaped_url(url: &url::Url) -> String {
+    url.as_str().replace("%28", "(").replace("%29", ")")
+}
+
+/// Pool equivalent URL spellings even when a literal trailing group is
+/// stripped from pnpm's package key. Exact URL and snapshot checks follow.
+pub(crate) fn tarball_index_key(locator: &str) -> String {
+    let normalized = http_url(locator).map(|url| unescaped_url(&url));
+    pin::package_key(normalized.as_deref().unwrap_or(locator)).to_owned()
+}
+
 pub(crate) fn same_url(actual: &str, declared: &str) -> bool {
     actual == declared
         || http_url(actual)
             .zip(http_url(declared))
-            .is_some_and(|(a, b)| {
-                a == b
-                    || a.as_str().replace("%28", "(").replace("%29", ")")
-                        == b.as_str().replace("%28", "(").replace("%29", ")")
-            })
+            .is_some_and(|(a, b)| a == b || unescaped_url(&a) == unescaped_url(&b))
 }
 
 // An immutable redirect may point at another HTTP origin. The lock binds that
 // download to the declared package key with its recorded content digest.
-fn content_digest(resolution: &Value) -> bool {
+pub(crate) fn content_digest(resolution: &Value) -> bool {
     resolution["integrity"].as_str().is_some_and(|s| {
         s.split_ascii_whitespace()
             .any(super::registry::valid_digest)
@@ -457,6 +539,125 @@ pub(crate) fn tarball_record_matches(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn artifact_scope_and_protocol_are_part_of_snapshot_evidence() {
+        let cfg = WorkspaceConfig::default();
+        let doc = json!({"snapshots":{"leaf@file:vendor/leaf.tgz":{},"leaf@https://example.org/leaf.tgz":{},"leaf@1.0.0":{}},"packages":{
+            "leaf@file:vendor/leaf.tgz":{"resolution":{"tarball":"file:vendor/leaf.tgz"},"version":"1.0.0"},
+            "leaf@https://example.org/leaf.tgz":{"resolution":{"tarball":"https://example.org/leaf.tgz"},"version":"1.0.0"},
+            "leaf@1.0.0":{"resolution":{}}}});
+        for (spec, pin, expected) in [
+            ("file:vendor\\leaf.tgz", "file:vendor/leaf.tgz", true),
+            ("file:./vendor/leaf.tgz", "file:vendor/leaf.tgz", true),
+            ("file:~/vendor/leaf.tgz", "file:vendor/leaf.tgz", false),
+            ("file:/vendor/leaf.tgz", "file:vendor/leaf.tgz", false),
+            (
+                "https://example.org/leaf.tgz",
+                "https://example.org/leaf.tgz",
+                true,
+            ),
+            ("https://example.org/leaf.tgz", "1.0.0", false),
+            (
+                "https://example.org/elsewhere.tgz",
+                "https://example.org/leaf.tgz",
+                false,
+            ),
+            ("link:./vendor/leaf", "link:vendor/leaf", true),
+            ("link:/../vendor/leaf", "link:/vendor/leaf", true),
+            ("link:/vendor/..", "link:/", true),
+            ("link:C:/vendor/./leaf", "link:C:/vendor/leaf", true),
+            ("link:C:/vendor/leaf", "link:D:/vendor/leaf", false),
+            ("link:C:vendor/leaf", "link:C:/vendor/leaf", false),
+            (
+                "link://server/share/../leaf",
+                "link://server/share/leaf",
+                cfg!(windows),
+            ),
+            (
+                "link://server/share/../leaf",
+                "link:/server/leaf",
+                !cfg!(windows),
+            ),
+            ("link://server/share", "link://server/share/.", true),
+            (
+                "link://server/share/leaf",
+                "link://server/other/leaf",
+                false,
+            ),
+            (
+                "link://server/share/leaf",
+                "link:/server/share/leaf",
+                !cfg!(windows),
+            ),
+            ("^1", "1.0.0", true),
+        ] {
+            assert_eq!(
+                snapshot_selector_matches(&doc, &cfg, "leaf", spec, pin, None),
+                expected,
+                "{spec} {pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_artifact_evidence_requires_the_selected_peer_instance() {
+        let url = "https://example.org/leaf.tgz";
+        let release = format!("leaf@{url}");
+        let selected = format!("{release}(peer@1.0.0)");
+        let mut doc = json!({"packages":{&release:{"resolution":{"tarball":url},"version":"1.0.0"}},
+            "snapshots":{&release:{},format!("{release}(peer@2.0.0)"): {}}});
+        for (name, pin) in [
+            ("leaf", format!("{url}(peer@1.0.0)")),
+            ("alias", selected.clone()),
+        ] {
+            assert_eq!(
+                direct_snapshot_artifact_matches(&doc, name, url, &pin, None),
+                Some(false)
+            );
+            doc["snapshots"][&selected] = json!({});
+            assert_eq!(
+                direct_snapshot_artifact_matches(&doc, name, url, &pin, None),
+                Some(true)
+            );
+            doc["snapshots"].as_object_mut().unwrap().remove(&selected);
+        }
+    }
+
+    #[test]
+    fn local_artifact_evidence_requires_the_selected_snapshot() {
+        let doc = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{}});
+        assert!(!file_artifact_matches(
+            &doc,
+            "leaf",
+            "file:vendor/leaf",
+            "1.0.0",
+            None
+        ));
+        assert!(!file_artifact_matches(
+            &doc,
+            "leaf",
+            "file:vendor/leaf",
+            "file:vendor/leaf",
+            None
+        ));
+        assert!(!file_artifact_matches(
+            &doc,
+            "leaf",
+            "^1",
+            "file:vendor/leaf",
+            None
+        ));
+        let mut complete = doc;
+        complete["snapshots"]["leaf@file:vendor/leaf"] = json!({});
+        assert!(file_artifact_matches(
+            &complete,
+            "leaf",
+            "file:vendor/leaf",
+            "file:vendor/leaf",
+            None
+        ));
+    }
 
     #[test]
     fn shared_catalog_interpretation_requires_consistent_evidence() {

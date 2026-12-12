@@ -6,6 +6,27 @@ use crate::{LockfileError, Value, model::pin};
 use super::{INCLUDE_RESOLUTION_SETTINGS, ResolutionSettings, WorkspaceConfig};
 
 impl WorkspaceConfig {
+    pub(crate) fn ordinary_extension<'a>(
+        &self,
+        fields: &ExtensionFields<'a>,
+        name: &str,
+    ) -> Option<OrdinaryExtension<'a>> {
+        let production = fields[0].get(name).map(|&value| ("dependencies", value));
+        let optional = fields[1]
+            .get(name)
+            .map(|&value| ("optionalDependencies", value));
+        let (authored_group, value) = if self.runner_semantics().native_resolver() {
+            production.or(optional)
+        } else {
+            optional.or(production)
+        }?;
+        Some(OrdinaryExtension {
+            authored_group,
+            value,
+            optional: optional.is_some(),
+        })
+    }
+
     pub(crate) fn matches_optional_header_for_repair(
         &self,
         document: &Value,
@@ -119,6 +140,14 @@ pub(crate) const EXTENSION_GROUPS: [&str; 4] = [
     "peerDependenciesMeta",
 ];
 pub(crate) type ExtensionFields<'a> = [BTreeMap<&'a str, &'a Value>; 4];
+/// The selector's authored role and the storage role of its snapshot edge.
+#[derive(Clone, Copy)]
+pub(crate) struct OrdinaryExtension<'a> {
+    pub authored_group: &'static str,
+    pub value: &'a Value,
+    pub optional: bool,
+}
+
 type EffectiveExtensions<'a> = [ExtensionFields<'a>; 2];
 type ExtensionRules<'a> = Vec<(&'a str, &'a Value)>;
 
@@ -151,6 +180,7 @@ pub(crate) struct ExtensionAddition<'a> {
 /// Compare global settings once and index changed extensions by package name.
 /// An extension for one package does not invalidate unrelated locked packages.
 pub(crate) struct ResolutionCompatibility<'a> {
+    document: &'a Value,
     global: bool,
     extensions: BTreeMap<&'a str, [ExtensionRules<'a>; 2]>,
     additions: BTreeMap<&'a str, Vec<ExtensionAddition<'a>>>,
@@ -207,6 +237,7 @@ impl<'a> ResolutionCompatibility<'a> {
                 .filter(affects_resolution)
                 .eq(target.parameters.iter().filter(affects_resolution));
         let mut result = Self {
+            document,
             global,
             extensions: BTreeMap::new(),
             additions: BTreeMap::new(),
@@ -259,7 +290,31 @@ impl<'a> ResolutionCompatibility<'a> {
         if !self.global {
             return None;
         }
-        let (name, version) = pin::package_key(key).rsplit_once('@')?;
+        let (name, version) = pin::manifest_identity(
+            pin::package_key(key),
+            &self.document["packages"][pin::package_key(key)],
+        )?;
+        self.effective_extensions_at(name, version)
+    }
+
+    /// Check changed rules against the installed artifact's recorded identity.
+    pub(crate) fn installed_extensions(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Option<EffectiveExtensions<'a>> {
+        self.global.then_some(())?;
+        if self.same_extensions_at(name, version) {
+            return Some(Default::default());
+        }
+        self.effective_extensions_at(name, version)
+    }
+
+    fn effective_extensions_at(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Option<EffectiveExtensions<'a>> {
         let rules = self.extensions.get(name)?;
         Some([
             extension_fields(&rules[0], name, version)?,
@@ -302,9 +357,16 @@ impl<'a> ResolutionCompatibility<'a> {
         if self.extensions.is_empty() || key.starts_with("link:") {
             return true;
         }
-        let Some((name, version)) = pin::package_key(key).rsplit_once('@') else {
+        let Some((name, version)) = pin::manifest_identity(
+            pin::package_key(key),
+            &self.document["packages"][pin::package_key(key)],
+        ) else {
             return false;
         };
+        self.same_extensions_at(name, version)
+    }
+
+    fn same_extensions_at(&self, name: &str, version: &str) -> bool {
         let Some(rules) = self.extensions.get(name) else {
             return true;
         };

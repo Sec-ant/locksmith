@@ -50,13 +50,15 @@ pub use model::merge_context::{MergeContext, MergeTarget};
 pub use model::pin::package_key;
 pub use model::registry::{DependencyRange, DependencyVersion, RegistryMetadata, RegistryRequest};
 pub use model::schema::DocumentKind;
+pub use model::workspace_links::FileRoots;
 pub use node_semver::Version;
-pub use ops::converge::{ConvergeOptions, ManifestChange, converge};
+pub use ops::converge::{ConvergeOptions, ManifestChange, converge, converge_in};
 pub use ops::inspect::{
     ExternalLink, Inspection, InspectionSummary, LinkSource, LockedRelease, PackageInstances,
     PeerBinding, PeerGroup, PeerRequirement, PeerRules, inspect, inspect_peers,
 };
 pub use ops::merge::{ContextualMerge, merge};
 pub use ops::repair::{RepairContext, RepairInput, repair};
+pub use ops::validate::WorkspaceValidation;
 pub use peer::range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
 pub use serde_json::{Map, Value};

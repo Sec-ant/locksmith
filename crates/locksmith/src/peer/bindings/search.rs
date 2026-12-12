@@ -86,7 +86,6 @@ pub(super) fn recover(
             // it across the candidate product and materialize only the winner.
             let fixed_ids: Vec<_> = direct
                 .iter()
-                .filter(|(name, _)| name.as_str() != "patch_hash")
                 .map(|(name, value)| Candidate::new(name, value, false, flat))
                 .collect();
             let domains: Vec<Vec<_>> = domains
@@ -135,10 +134,25 @@ pub(super) fn recover(
                     } else {
                         (attempt % count, attempt / count)
                     };
-                    let size = if allow_omissions {
-                        fixed_size.unwrap_or(offset + 1)
-                    } else {
+                    let size = if !allow_omissions {
                         0
+                    } else if release_first && names == inherited && names.len() > 2 {
+                        // With all-optional peers the broader group is skipped.
+                        // Try a single omission and a single retained provider
+                        // before spending the budget on intermediate subsets.
+                        match offset {
+                            0 => 1,
+                            1 => names.len() - 1,
+                            n if n == names.len() - 1 => names.len(),
+                            n => n,
+                        }
+                    } else if !release_first && fixed.is_none() && offset == 0 && names.len() > 2 {
+                        // Every single omission was covered by the optional and
+                        // fixed-name groups. Spend the same number of probes on
+                        // single retained bindings for packages with many fallbacks.
+                        names.len() - 1
+                    } else {
+                        fixed_size.unwrap_or(offset + 1)
                     };
                     let limit = combinations(names.len(), size, budget);
                     plans.push(Probe {
@@ -398,7 +412,7 @@ fn match_candidates(
                 text.clear();
                 for (_, id) in ids
                     .iter()
-                    .filter(|(index, _)| index.is_none_or(|i| !indices.contains(&i)))
+                    .filter(|(index, _)| index.is_none_or(|i| indices.binary_search(&i).is_err()))
                 {
                     if !text.is_empty() {
                         text.push_str(")(");

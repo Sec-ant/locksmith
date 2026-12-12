@@ -14,7 +14,7 @@ use crate::status::Result;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectRc<'a> {
-    Working,
+    Working(&'a Path),
     Revision {
         tree: &'a str,
         path: &'a str,
@@ -25,15 +25,19 @@ pub(crate) enum ProjectRc<'a> {
     },
 }
 
+const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
+
 type Routes = BTreeMap<String, (String, bool)>;
 
 pub(super) struct RegistrySettings {
     pub(super) rc: BTreeMap<String, String>,
     pub(super) config: Value,
     routes: std::result::Result<Routes, String>,
+    global_registry: Option<String>,
     global_auth_routes: BTreeMap<String, String>,
     env_auth_routes: BTreeMap<String, String>,
     env_registry: Option<String>,
+    ambiguous_default: bool,
 }
 
 pub(crate) fn working_rc() -> Result<Option<String>> {
@@ -86,6 +90,47 @@ fn normalize_authority(
         Some(port) if default_port != Some(port) => format!("{host}:{port}"),
         _ => host,
     }
+}
+
+// Compare HTTP origins as the transport does while preserving case-sensitive paths.
+fn registry_endpoint(url: &str) -> Option<Uri> {
+    let mut parts = url.trim_end_matches('/').parse::<Uri>().ok()?.into_parts();
+    let authority = parts.authority.as_ref()?;
+    if !authority.as_str().contains('@')
+        && matches!(
+            (parts.scheme.as_ref()?.as_str(), authority.port_u16()),
+            ("http", Some(80)) | ("https", Some(443))
+        )
+    {
+        parts.authority = Some(authority.host().parse().ok()?);
+    }
+    Uri::from_parts(parts).ok()
+}
+
+fn same_registry_endpoint(left: &str, right: &str) -> bool {
+    left.trim_end_matches('/') == right.trim_end_matches('/')
+        || registry_endpoint(left)
+            .zip(registry_endpoint(right))
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// Compare the unscoped routes selected by two runners with the same project rc.
+pub(crate) fn same_default_registry(
+    sources: [(&Value, Option<&node_semver::Version>); 2],
+    rc: Option<&str>,
+) -> Result<bool> {
+    let [before, after] = sources.map(|(settings, version)| {
+        RegistrySettings::load(
+            settings,
+            ProjectRc::Git {
+                settings: rc,
+                credentials: None,
+            },
+            version,
+        )?
+        .registry("pnpm")
+    });
+    Ok(same_registry_endpoint(&before?, &after?))
 }
 
 fn normalize_registry_root(url: &str) -> Result<String> {
@@ -230,7 +275,11 @@ fn apply_auth(rc: &mut BTreeMap<String, String>, auth: &Value) -> Result<BTreeMa
 }
 
 impl RegistrySettings {
-    pub(super) fn load(workspace: &Value, project: ProjectRc<'_>) -> Result<Self> {
+    pub(super) fn load(
+        workspace: &Value,
+        project: ProjectRc<'_>,
+        pnpm_version: Option<&node_semver::Version>,
+    ) -> Result<Self> {
         let mut rc = BTreeMap::new();
         let home = env::var_os("HOME").map(PathBuf::from);
         let user = env::var_os("PNPM_CONFIG_NPMRC_AUTH_FILE")
@@ -277,6 +326,7 @@ impl RegistrySettings {
                 }
             }
         }
+        let global_registry = config["registry"].as_str().map(str::to_owned);
         copy_settings(&mut config, workspace);
         // A fixed reference time belongs to the project, not global config.yaml.
         if let Some(time) = workspace.get("referenceTime") {
@@ -285,8 +335,8 @@ impl RegistrySettings {
         let local;
         let revision;
         let (settings, credentials) = match project {
-            ProjectRc::Working => {
-                local = working_rc()?;
+            ProjectRc::Working(directory) => {
+                local = read(&directory.join(".npmrc"))?;
                 (local.as_deref(), None)
             }
             ProjectRc::Git {
@@ -308,20 +358,63 @@ impl RegistrySettings {
             }
         }
         if let Some(text) = settings {
-            project_rc(&mut rc, text, matches!(project, ProjectRc::Working));
+            project_rc(&mut rc, text, matches!(project, ProjectRc::Working(_)));
         }
         let env_auth_routes = match env_config("pnpm", "_auth") {
             Some(text) => apply_auth(&mut rc, &serde_json::from_str(&text)?)?,
             None => BTreeMap::new(),
         };
+        let env_registry = match pnpm_version {
+            Some(version) => {
+                let prefix =
+                    if locksmith::RunnerSemantics::for_version(Some(version)).legacy_settings() {
+                        "npm"
+                    } else {
+                        "pnpm"
+                    };
+                env_config(prefix, "registry")
+            }
+            None => env_config("pnpm", "registry").or_else(|| env_config("npm", "registry")),
+        };
         Ok(Self {
             routes: Self::routes(&config).map_err(|error| error.to_string()),
             rc,
             config,
+            global_registry,
             global_auth_routes,
             env_auth_routes,
-            env_registry: env_config("pnpm", "registry").or_else(|| env_config("npm", "registry")),
+            env_registry,
+            ambiguous_default: false,
         })
+    }
+
+    pub(super) fn check_unversioned_registry(&mut self, workspace: &Value) {
+        let npm_env = env_config("npm", "registry");
+        let pnpm_env = env_config("pnpm", "registry");
+        let configured = self
+            .routes
+            .as_ref()
+            .ok()
+            .and_then(|routes| routes.get("default"))
+            .map(|(url, _)| url.as_str());
+        let scalar = workspace.get("registry").and_then(Value::as_str);
+        let conventional = configured
+            .or(self.global_registry.as_deref())
+            .or_else(|| self.rc.get("registry").map(String::as_str))
+            .or_else(|| self.global_auth_routes.get("default").map(String::as_str));
+        // Preserve an unversioned caller's single explicit endpoint. Two native
+        // generations choosing different configured endpoints need a decision.
+        let legacy = npm_env.as_deref().or(conventional);
+        let early_modern = pnpm_env.as_deref().or(conventional);
+        let modern = pnpm_env
+            .as_deref()
+            .or(configured)
+            .or(scalar)
+            .or(conventional);
+        let mut routes = [legacy, early_modern, modern].into_iter().flatten();
+        self.ambiguous_default = routes
+            .next()
+            .is_some_and(|first| routes.any(|url| !same_registry_endpoint(first, url)));
     }
 
     fn routes(config: &Value) -> Result<Routes> {
@@ -377,14 +470,18 @@ impl RegistrySettings {
         let environment_route = scope
             .and_then(|scope| self.env_auth_routes.get(scope))
             .or_else(|| self.env_auth_routes.get("default"));
-        let (base, qualified) = environment_route
+        let scoped_route = environment_route
             .map(|v| (v.as_str(), false))
             .or(scoped)
             .or_else(|| {
                 scope
                     .and_then(|s| self.global_auth_routes.get(s))
                     .map(|v| (v.as_str(), false))
-            })
+            });
+        if scoped_route.is_none() && self.ambiguous_default {
+            return Err(format!("pnpm version is required to choose the default registry for {name} from competing settings; set packageManager or make the configured default registry URLs agree").into());
+        }
+        let (base, qualified) = scoped_route
             .or_else(|| self.env_registry.as_deref().map(|v| (v, false)))
             .or_else(|| route("default"))
             .or_else(|| self.config["registry"].as_str().map(|v| (v, false)))
@@ -394,7 +491,7 @@ impl RegistrySettings {
                     .get("default")
                     .map(|v| (v.as_str(), false))
             })
-            .unwrap_or(("https://registry.npmjs.org/", false));
+            .unwrap_or((DEFAULT_REGISTRY, false));
         if qualified {
             return Err(format!("registry-qualified lock identity required for {name}").into());
         }
