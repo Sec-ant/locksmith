@@ -1379,3 +1379,83 @@ fn fixed_link_repair_requires_evidence_for_an_unrecorded_extension_peer() {
         }
     }
 }
+
+#[test]
+fn fixed_link_repair_drops_an_owner_replaced_by_an_extension() {
+    let link = "link:vendor/leaf";
+    let rules = json!({"container>host":"2.0.0","host>leaf":link});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules,"autoInstallPeers":false,"packageExtensions":{"container@1":{"dependencies":{"host":"1.0.0"}}}}),
+        &"10.34.9".parse().unwrap(),
+    ).unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"container":"1.0.0"}}))]),
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: true,
+    };
+    // The final pnpm 10.34.9 install retains only container and host@2. The
+    // earlier host@1 has an incompatible peer which leaves with its owner.
+    let doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+        "packageExtensionsChecksum":"sha256-9Y2vtrD2PRDDsr16XQ5YgW+tME1mHilIAwQHn7Kkqwc=",
+        "importers":{".":{"dependencies":{"container":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"container@1.0.0":{"resolution":{}},"host@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}},
+            "shared@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@3.0.0":{"resolution":{}}},
+        "snapshots":{"container@1.0.0":{"dependencies":{"host":"1.0.0"}},"host@2.0.0":{},"leaf@3.0.0":{},
+            "host@1.0.0":{"dependencies":{"leaf":"3.0.0","shared":"1.0.0(leaf@vendor+leaf)"}},
+            "shared@1.0.0(leaf@vendor+leaf)":{"dependencies":{"leaf":"3.0.0"}}}});
+    let repaired = repair(&doc.to_string(), &context).unwrap();
+    let output = repaired.project().unwrap();
+    assert_eq!(
+        output["snapshots"],
+        json!({"container@1.0.0":{"dependencies":{"host":"2.0.0"}},"host@2.0.0":{}})
+    );
+    assert_eq!(
+        output["packages"],
+        json!({"container@1.0.0":{"resolution":{}},"host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}}})
+    );
+}
+
+#[test]
+fn fixed_link_repair_rejects_malformed_evidence_from_a_patched_release() {
+    use md5::Md5;
+    use sha2::{Digest, Sha256};
+
+    let rules = json!({"host>leaf":"link:vendor/leaf"});
+    let extensions = json!({"holder@1":{"dependencies":"malformed"}});
+    let cfg = WorkspaceConfig::from_pnpm(&json!({
+        "overrides":rules,"autoInstallPeers":false,"packageExtensions":extensions,
+        "patchedDependencies":{"holder":"patches/holder.patch"}
+    }))
+    .unwrap();
+    let patch = "diff --git a/index.js b/index.js\n";
+    let hash = format!("{:x}", Sha256::digest(patch));
+    let holder = format!("1.0.0(patch_hash={hash})");
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"host":"1.0.0","holder":"1.0.0"}}),
+        )]),
+        configuration: &cfg,
+        patches: &BTreeMap::from([("patches/holder.patch".into(), patch.into())]),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let consumer = "1.0.0(leaf@5.0.0)";
+    let doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+        "packageExtensionsChecksum":format!("{:x}",Md5::digest(extensions.to_string())),
+        "patchedDependencies":{"holder":{"hash":hash,"path":"patches/holder.patch"}},
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"holder":{"specifier":"1.0.0","version":holder}}}},
+        "packages":{"host@1.0.0":{"resolution":{}},"holder@1.0.0":{"resolution":{},"peerDependencies":{"left":"*","right":"*"}},
+            "bridge@1.0.0":{"resolution":{}},"shared@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},
+            "leaf@4.0.0":{"resolution":{}},"leaf@5.0.0":{"resolution":{}}},
+        "snapshots":{(format!("holder@{holder}")):{},"host@1.0.0":{"dependencies":{"leaf":"3.0.0","bridge":consumer}},
+            (format!("bridge@{consumer}")):{"transitivePeerDependencies":["leaf"],"dependencies":{"left":"leaf@4.0.0","right":"leaf@5.0.0","shared":consumer}},
+            (format!("shared@{consumer}")):{"dependencies":{"leaf":"5.0.0"}},"leaf@4.0.0":{},"leaf@5.0.0":{}}});
+    assert!(
+        matches!(repair(&doc.to_string(),&context), Err(locksmith::LockfileError::ResolutionRequired {path,request:None,..}) if path==["snapshots","host@1.0.0","leaf"])
+    );
+}
