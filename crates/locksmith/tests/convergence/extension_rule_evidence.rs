@@ -1521,25 +1521,49 @@ fn opaque_aliased_releases_need_an_unambiguous_declaration_assignment() {
     registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","dependencies":{"fallback":"2.0.0"},
         "peerDependencies":{"fallback":"*"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),
         "https://example.org/",false).unwrap();
-    for ambiguous in [false, true] {
+    for (case, additional, expected) in [
+        ("forced assignment", &[][..], EdgeOutcome::Installed),
+        (
+            "swappable releases",
+            &[("alias-b", "1.0.0", None)][..],
+            EdgeOutcome::Reject,
+        ),
+        (
+            "same release in two contexts",
+            &[
+                ("alias-a", "1.0.0", Some("1.0.0")),
+                ("alias-a", "1.0.0", Some("2.0.0")),
+            ][..],
+            EdgeOutcome::Installed,
+        ),
+        (
+            "omitted alias matches after flattening",
+            &[("alias-c", "1.0.0", Some("1.0.0"))][..],
+            EdgeOutcome::Reject,
+        ),
+    ] {
         let mut dependencies = json!({"fallback":"2.0.0"});
         let mut snapshots = json!({"fallback@2.0.0":{}, "real@1.0.0":{}, "real@2.0.0":{}});
-        for (child, alias, major) in [
-            ("a", "alias-a", 1),
-            ("b", "alias-b", 2),
-            ("c", "alias-a", 2),
-            ("d", "alias-b", 1),
-        ] {
-            if child == "d" && !ambiguous {
-                continue;
+        let mut names = std::collections::BTreeSet::new();
+        let offers = [
+            ("alias-a", "1.0.0", None),
+            ("alias-b", "2.0.0", None),
+            ("alias-a", "2.0.0", None),
+        ];
+        for (index, &(alias, release, context)) in offers.iter().chain(additional).enumerate() {
+            names.insert(alias);
+            let child = format!("child-{index}");
+            let pin = format!("1.0.0(real@{release})");
+            let mut provider = format!("real@{release}");
+            if let Some(context) = context {
+                provider = format!("{provider}(other@{context})");
+                snapshots[&provider] = json!({"dependencies":{"other":context}});
+                snapshots[format!("other@{context}")] = json!({});
             }
-            let pin = format!("1.0.0(real@{major}.0.0)");
-            dependencies[child] = json!(pin);
-            snapshots[format!("{child}@{pin}")] =
-                json!({"dependencies":{(alias):format!("real@{major}.0.0")}});
+            dependencies[&child] = json!(pin);
+            snapshots[format!("{child}@{pin}")] = json!({"dependencies":{(alias):provider}});
         }
-        snapshots[&host] =
-            json!({"dependencies":dependencies,"transitivePeerDependencies":["alias-a","alias-b"]});
+        snapshots[&host] = json!({"dependencies":dependencies,"transitivePeerDependencies":names});
         let mut doc = lock(
             json!({".":{"dependencies":{"host":{"specifier":"1","version":version}}}}),
             snapshots,
@@ -1554,13 +1578,8 @@ fn opaque_aliased_releases_need_an_unambiguous_declaration_assignment() {
         let base = (before.clone(), parse(doc.clone()));
         doc["overrides"] = rules.clone();
         let donor = (after.clone(), parse(doc));
-        let expected = if ambiguous {
-            EdgeOutcome::Reject
-        } else {
-            EdgeOutcome::Installed
-        };
         expected.check(
-            "aliased providers",
+            case,
             converge_edge(&base, &donor, Some(&registry)),
             &donor.1,
         );

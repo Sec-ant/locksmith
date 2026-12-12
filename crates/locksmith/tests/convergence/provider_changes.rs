@@ -1077,6 +1077,10 @@ fn installed_retry_preserves_only_witnessed_baseline_orphan_subtrees() {
     base["snapshots"][middle] = json!({"dependencies":{"orphan-shared":"1.0.0"}});
     base["snapshots"][shared] =
         json!({"dependencies":{"orphan-child":"1.0.0","local":"link:local"}});
+    base["snapshots"][shared]["transitivePeerDependencies"] = json!(["local"]);
+    base["packages"][child]["peerDependencies"] = json!({"local":"*", "other":"*"});
+    base["packages"][child]["peerDependenciesMeta"] =
+        json!({"local":{"optional":true}, "other":{"optional":true}});
     let mut installed = candidate.project().unwrap().clone();
     for key in [shared, child] {
         installed["packages"][key] = base["packages"][key].clone();
@@ -1094,8 +1098,16 @@ fn installed_retry_preserves_only_witnessed_baseline_orphan_subtrees() {
     deprecated["deprecated"] = json!("superseded");
     let mut changed_integrity = package.clone();
     changed_integrity["resolution"]["integrity"] = json!("sha512-different");
-    let full_reference = json!({"dependencies":{"orphan-child":child,"local":"link:local"}});
-    let different_link = json!({"dependencies":{"orphan-child":"1.0.0","local":"link:other"}});
+    let mut full_reference = shared_body.clone();
+    full_reference["dependencies"]["orphan-child"] = child.into();
+    let mut different_link = shared_body.clone();
+    different_link["dependencies"]["local"] = "link:other".into();
+    let mut changed_transitive = shared_body.clone();
+    changed_transitive["transitivePeerDependencies"] = json!(["other"]);
+    let optional_group = json!({
+        "optionalDependencies": shared_body["dependencies"],
+        "transitivePeerDependencies": shared_body["transitivePeerDependencies"]
+    });
     for (source, record, artifact, keep) in [
         ("unchanged", shared_body, package, true),
         ("new deprecation notice", shared_body, &deprecated, true),
@@ -1103,6 +1115,18 @@ fn installed_retry_preserves_only_witnessed_baseline_orphan_subtrees() {
         ("different artifact", shared_body, &changed_integrity, false),
         ("different dependency edges", &json!({}), package, false),
         ("different linked target", &different_link, package, false),
+        (
+            "changed transitive peer",
+            &changed_transitive,
+            package,
+            false,
+        ),
+        (
+            "different dependency group",
+            &optional_group,
+            package,
+            false,
+        ),
     ] {
         let mut donor = installed.clone();
         donor["snapshots"][shared] = record.clone();

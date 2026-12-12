@@ -116,24 +116,11 @@ pub(crate) fn matching_snapshot_edges<'a>(
     right: &Value,
     mut edge_matches: impl FnMut(&'a str, &'a str, &'a str, &str) -> bool,
 ) -> bool {
-    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-        return false;
-    };
-    left.len() - usize::from(left.contains_key("optional"))
-        == right.len() - usize::from(right.contains_key("optional"))
-        && left
-            .iter()
-            .filter(|(field, _)| *field != "optional")
-            .all(|(field, value)| {
-                let Some(other) = right.get(field) else {
-                    return false;
-                };
-                if !matches!(field.as_str(), "dependencies" | "optionalDependencies") {
-                    return value == other;
-                }
-                let (Some(a), Some(b)) = (value.as_object(), other.as_object()) else {
-                    return false;
-                };
+    let mut same_group = |field: &'a str, value: &'a Value, other: &Value| {
+        value
+            .as_object()
+            .zip(other.as_object())
+            .is_some_and(|(a, b)| {
                 a.len() == b.len()
                     && a.iter().all(|(name, reference)| {
                         reference
@@ -142,6 +129,23 @@ pub(crate) fn matching_snapshot_edges<'a>(
                             .is_some_and(|(a, b)| edge_matches(field, name, a, b))
                     })
             })
+    };
+    left.as_object()
+        .zip(right.as_object())
+        .is_some_and(|(a, b)| {
+            a.len() - usize::from(a.contains_key("optional"))
+                == b.len() - usize::from(b.contains_key("optional"))
+                && a.iter()
+                    .filter(|(key, _)| *key != "optional")
+                    .all(|(field, value)| {
+                        b.get(field).is_some_and(|other| match field.as_str() {
+                            "dependencies" | "optionalDependencies" => {
+                                same_group(field, value, other)
+                            }
+                            _ => value == other,
+                        })
+                    })
+        })
 }
 
 fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
