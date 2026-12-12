@@ -546,7 +546,7 @@ impl PublicationRole {
         declaration.check_peer_metadata(baseline, package, key, name)?;
         let overridden = declaration.overridden;
         let (specifier, role) = Self::constraint(declaration, key, name, reference, || {
-            peers.publication_bindings(1, key, name)
+            peers.publication_bindings(1, key, name, context.1.resolution.workspace_root_peers)
         })?;
         if role == Self::ExternalPeer
             && let Some(reference) = reference
@@ -697,7 +697,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
             .collect::<BTreeSet<_>>();
         for name in changed_edges {
             let group_changed = changed_groups.contains(&name);
-            let extension = crate::model::config::ordinary_extension(&expected[1], name, after);
+            let extension = after.ordinary_extension(&expected[1], name);
             let required = extension.is_some_and(|field| !field.optional);
             let ext = extension.and_then(|field| {
                 field

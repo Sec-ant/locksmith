@@ -6,6 +6,27 @@ use crate::{LockfileError, Value, model::pin};
 use super::{INCLUDE_RESOLUTION_SETTINGS, ResolutionSettings, WorkspaceConfig};
 
 impl WorkspaceConfig {
+    pub(crate) fn ordinary_extension<'a>(
+        &self,
+        fields: &ExtensionFields<'a>,
+        name: &str,
+    ) -> Option<OrdinaryExtension<'a>> {
+        let production = fields[0].get(name).map(|&value| ("dependencies", value));
+        let optional = fields[1]
+            .get(name)
+            .map(|&value| ("optionalDependencies", value));
+        let (authored_group, value) = if self.runner_semantics().native_resolver() {
+            production.or(optional)
+        } else {
+            optional.or(production)
+        }?;
+        Some(OrdinaryExtension {
+            authored_group,
+            value,
+            optional: optional.is_some(),
+        })
+    }
+
     pub(crate) fn matches_optional_header_for_repair(
         &self,
         document: &Value,
@@ -125,27 +146,6 @@ pub(crate) struct OrdinaryExtension<'a> {
     pub authored_group: &'static str,
     pub value: &'a Value,
     pub optional: bool,
-}
-
-pub(crate) fn ordinary_extension<'a>(
-    fields: &ExtensionFields<'a>,
-    name: &str,
-    config: &WorkspaceConfig,
-) -> Option<OrdinaryExtension<'a>> {
-    let production = fields[0].get(name).map(|&value| ("dependencies", value));
-    let optional = fields[1]
-        .get(name)
-        .map(|&value| ("optionalDependencies", value));
-    let (authored_group, value) = if config.runner_semantics().native_resolver() {
-        production.or(optional)
-    } else {
-        optional.or(production)
-    }?;
-    Some(OrdinaryExtension {
-        authored_group,
-        value,
-        optional: optional.is_some(),
-    })
 }
 
 type EffectiveExtensions<'a> = [ExtensionFields<'a>; 2];

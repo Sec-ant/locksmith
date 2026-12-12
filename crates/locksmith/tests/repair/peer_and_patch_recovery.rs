@@ -271,6 +271,50 @@ fn repair_recovers_patched_snapshot_with_normalized_patch_path() {
 }
 
 #[test]
+fn repair_checks_both_groups_of_a_published_extension_edge() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
+    let overrides = json!({"host>leaf:prod":"2.0.0"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":overrides,"packageExtensions":extensions}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let mut registry = RegistryMetadata::default();
+    registry.insert(
+        &RegistryRequest::Manifest { name:"host".into(), version:"1.0.0".into() },
+        json!({"name":"host","version":"1.0.0","dist":{"integrity":integrity,"tarball":"https://example.org/host.tgz"}}),
+        "https://example.org/", false,
+    ).unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"host":"1.0.0"}}))]),
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: Some(&registry),
+        no_orphans: false,
+    };
+    let mut doc = json!({
+        "lockfileVersion":"9.0","overrides":overrides,
+        "packageExtensionsChecksum":"sha256-7h3c0FNBcVHnmglI5rGAy7PIOvJQqh6Zn0p0D/V1ynw=",
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"host@1.0.0":{"resolution":{"integrity":integrity}},"leaf@1.0.0":{"resolution":{}},"leaf@2.0.0":{"resolution":{}}},
+        "snapshots":{"host@1.0.0":{"dependencies":{"leaf":"2.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}
+    });
+    assert_eq!(
+        repair(&doc.to_string(), &context).unwrap().project(),
+        Some(&doc)
+    );
+    doc["snapshots"]["host@1.0.0"]["optionalDependencies"] = json!({"leaf":"1.0.0"});
+    assert!(matches!(
+        repair(&doc.to_string(), &context),
+        Err(LockfileError::ResolutionRequired { request: None, path, .. })
+            if path == ["snapshots", "host@1.0.0", "leaf"]
+    ));
+}
+
+#[test]
 fn repair_retains_a_fixed_ordinary_tag_only_with_its_recorded_peer_binding() {
     let extensions = json!({"host":{"dependencies":{"leaf":"^1"}}});
     let overrides = json!({"host>leaf:prod":"latest"});

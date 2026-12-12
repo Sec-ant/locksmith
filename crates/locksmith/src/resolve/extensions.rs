@@ -351,8 +351,9 @@ fn plan_inner(
         let identity = serde_json::json!({"name":parent,"version":version});
         let names: BTreeSet<_> = fields[0].keys().chain(fields[1].keys()).copied().collect();
         for name in names {
-            let extension =
-                config::ordinary_extension(&fields, name, cfg).expect("ordinary extension name");
+            let extension = cfg
+                .ordinary_extension(&fields, name)
+                .expect("ordinary extension name");
             let extension_group = extension.authored_group;
             let relevant = overrides.relevant(name, parent, version);
             let group_qualified = relevant.iter().any(|rule| rule.requires_authored_group());
@@ -529,7 +530,14 @@ fn plan_inner(
                     key,
                     name,
                     edge.map(|(_, pin)| pin),
-                    || peers.publication_bindings(0, key, name),
+                    || {
+                        peers.publication_bindings(
+                            0,
+                            key,
+                            name,
+                            cfg.resolution.workspace_root_peers,
+                        )
+                    },
                 )?;
             }
             let Some(RewriteSelector {
@@ -540,13 +548,30 @@ fn plan_inner(
             else {
                 continue;
             };
+            if authored_group.is_some()
+                && graph::SNAPSHOT_GROUPS
+                    .into_iter()
+                    .all(|group| body[group].get(name).is_some())
+            {
+                return Err(crate::model::error::missing(
+                    &["snapshots", key, name],
+                    "dependency is recorded in both production and optional groups",
+                ));
+            }
             if peer_metadata
                 && super::published::verified_ordinary_peer_binding(
                     key,
                     name,
                     spec,
                     edge.map(|(_, pin)| pin),
-                    || peers.publication_bindings(0, key, name),
+                    || {
+                        peers.publication_bindings(
+                            0,
+                            key,
+                            name,
+                            cfg.resolution.workspace_root_peers,
+                        )
+                    },
                 )?
             {
                 continue;

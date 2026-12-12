@@ -651,14 +651,17 @@ impl EffectiveDependencyDeclaration {
                 KnownDependencyRole::Present(ExposedDependency::Ordinary { .. })
             )
             && same_recorded_peer();
-        // pnpm omits metadata for a required peer, including an explicit
-        // optional:false in its publication. An unchanged entry can still
-        // be retained from the identical recorded artifact.
-        let unexpected_metadata = package["peerDependenciesMeta"].get(name).is_some()
-            && match expected {
+        // pnpm records only optional:true, omitting metadata for required
+        // peers. Keep other fields only when the same artifact witnesses them.
+        let unexpected_metadata = package["peerDependenciesMeta"]
+            .get(name)
+            .is_some_and(|entry| match expected {
                 None => true,
-                Some((_, optional)) => !optional && !same_recorded_peer(),
-            };
+                Some((_, optional)) => {
+                    (!optional || entry.as_object().is_none_or(|m| m.len() != 1))
+                        && !same_recorded_peer()
+                }
+            });
         if (actual != expected.map(|(range, optional)| (range.as_str(), optional))
             || unexpected_metadata)
             && !retained

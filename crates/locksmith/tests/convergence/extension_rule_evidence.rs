@@ -974,6 +974,13 @@ fn changed_group_override_keeps_an_unbound_optional_peer_role() {
             Err(LockfileError::ResolutionRequired { request: None, .. })
         ));
     }
+    let mut drift = after.1.project().unwrap().clone();
+    drift["packages"]["host@1.0.0"]["peerDependenciesMeta"]["extra"]["extra"] = true.into();
+    EdgeOutcome::Reject.check(
+        "new peer metadata outside the verified optional flag",
+        converge_edge(&before, &(after.0.clone(), parse(drift)), Some(&registry)),
+        &after.1,
+    );
     let before = lockfile("^1", true);
     let after = lockfile("^2", true);
     let mut registry = RegistryMetadata::default();
@@ -1299,6 +1306,51 @@ fn changed_optional_file_selector_preserves_the_matching_local_artifact() {
 }
 
 #[test]
+fn ranged_parent_rules_check_the_retained_file_artifact() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let runner = "12.29.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let key = "archive@file:vendor/archive.tgz";
+    let base = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{"archive":{"specifier":"file:vendor/archive.tgz","version":"file:vendor/archive.tgz"}}}},
+        "packages":{(key):{"version":"1.0.0","resolution":{"integrity":HOST_INTEGRITY,"tarball":"file:vendor/archive.tgz"}},
+            "leaf@1.0.0":{"resolution":{}}},
+        "snapshots":{(key):{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{}}
+    });
+    for major in [1, 2, 3] {
+        let settings = json!({"overrides":{(format!("archive@^{major}>leaf:prod")):"2.0.0"}});
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let mut installed = base.clone();
+        installed["packages"][key]["version"] = "2.0.0".into();
+        installed["overrides"] = settings["overrides"].clone();
+        let result = converge(
+            &parse(base.clone()),
+            &parse(installed),
+            &[],
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                ..Default::default()
+            },
+        );
+        if major == 3 {
+            let mut expected = base.clone();
+            expected["overrides"] = settings["overrides"].clone();
+            assert_eq!(result.unwrap().project(), Some(&expected));
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(LockfileError::ResolutionRequired { request: None, .. })
+                ),
+                "archive@^{major}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unchanged_local_artifact_witnesses_only_the_omitted_optional_edge() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
     let runner = "12.29.0".parse().unwrap();
@@ -1380,7 +1432,7 @@ fn sparse_and_dense_opaque_peer_assignments_preserve_ordinary_fallbacks() {
     new_settings["overrides"] = json!({"host>p00:prod":"2.0.0"});
     let before = WorkspaceConfig::from_pnpm_version(&old_settings, &runner).unwrap();
     let after = WorkspaceConfig::from_pnpm_version(&new_settings, &runner).unwrap();
-    for first_external in [1, 14] {
+    for (first_external, optional) in [(1, false), (14, false), (1, true), (14, true)] {
         let mut dependencies = json!({});
         let mut peers = json!({});
         let mut edges = json!({});
@@ -1411,9 +1463,19 @@ fn sparse_and_dense_opaque_peer_assignments_preserve_ordinary_fallbacks() {
         doc["settings"]["peersSuffixMaxLength"] = 4.into();
         doc["packages"]["host@1.0.0"] =
             json!({"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":peers});
+        let mut publication = json!({"name":"host","version":"1.0.0","dependencies":dependencies,"peerDependencies":peers,
+            "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}});
+        if optional {
+            for name in peers.as_object().unwrap().keys() {
+                publication["peerDependenciesMeta"][name] = json!({"optional":true});
+            }
+            doc["packages"]["host@1.0.0"]["peerDependenciesMeta"] =
+                publication["peerDependenciesMeta"].clone();
+        }
         let mut evidence = RegistryMetadata::default();
-        evidence.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","dependencies":dependencies,"peerDependencies":peers,
-            "dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),"https://example.org/",false).unwrap();
+        evidence
+            .insert(&host_manifest(), publication, "https://example.org/", false)
+            .unwrap();
         let baseline = (before.clone(), parse(doc.clone()));
         doc["overrides"] = new_settings["overrides"].clone();
         let installed = (after.clone(), parse(doc.clone()));
@@ -1441,6 +1503,71 @@ fn sparse_and_dense_opaque_peer_assignments_preserve_ordinary_fallbacks() {
 }
 
 #[test]
+fn opaque_aliased_releases_need_an_unambiguous_declaration_assignment() {
+    use locksmith::WorkspaceConfig;
+    use sha2::{Digest, Sha256};
+
+    let runner = "12.29.0".parse().unwrap();
+    let settings = json!({"peersSuffixMaxLength":4,"autoInstallPeers":false});
+    let before = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+    let rules = json!({"host>fallback:prod":"2.0.0"});
+    let mut updated = settings;
+    updated["overrides"] = rules.clone();
+    let after = WorkspaceConfig::from_pnpm_version(&updated, &runner).unwrap();
+    let digest = format!("{:x}", Sha256::digest("real@1.0.0)(real@2.0.0"));
+    let version = format!("1.0.0({})", &digest[..32]);
+    let host = format!("host@{version}");
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&host_manifest(),json!({"name":"host","version":"1.0.0","dependencies":{"fallback":"2.0.0"},
+        "peerDependencies":{"fallback":"*"},"dist":{"integrity":HOST_INTEGRITY,"tarball":"https://example.org/host.tgz"}}),
+        "https://example.org/",false).unwrap();
+    for ambiguous in [false, true] {
+        let mut dependencies = json!({"fallback":"2.0.0"});
+        let mut snapshots = json!({"fallback@2.0.0":{}, "real@1.0.0":{}, "real@2.0.0":{}});
+        for (child, alias, major) in [
+            ("a", "alias-a", 1),
+            ("b", "alias-b", 2),
+            ("c", "alias-a", 2),
+            ("d", "alias-b", 1),
+        ] {
+            if child == "d" && !ambiguous {
+                continue;
+            }
+            let pin = format!("1.0.0(real@{major}.0.0)");
+            dependencies[child] = json!(pin);
+            snapshots[format!("{child}@{pin}")] =
+                json!({"dependencies":{(alias):format!("real@{major}.0.0")}});
+        }
+        snapshots[&host] =
+            json!({"dependencies":dependencies,"transitivePeerDependencies":["alias-a","alias-b"]});
+        let mut doc = lock(
+            json!({".":{"dependencies":{"host":{"specifier":"1","version":version}}}}),
+            snapshots,
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["settings"]["peersSuffixMaxLength"] = 4.into();
+        doc["settings"]["autoInstallPeers"] = false.into();
+        doc["packages"]["host@1.0.0"] =
+            json!({"resolution":{"integrity":HOST_INTEGRITY},"peerDependencies":{"fallback":"*"}});
+        let base = (before.clone(), parse(doc.clone()));
+        doc["overrides"] = rules.clone();
+        let donor = (after.clone(), parse(doc));
+        let expected = if ambiguous {
+            EdgeOutcome::Reject
+        } else {
+            EdgeOutcome::Installed
+        };
+        expected.check(
+            "aliased providers",
+            converge_edge(&base, &donor, Some(&registry)),
+            &donor.1,
+        );
+    }
+}
+
+#[test]
 fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fallback() {
     use locksmith::WorkspaceConfig;
     use sha2::{Digest, Sha256};
@@ -1448,9 +1575,10 @@ fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fall
     let runner = "12.29.0".parse().unwrap();
     let file = "file:vendor/real.tgz";
     let archive = format!("real@{file}");
-    let configure = |rule: &str, auto: bool| {
+    let configure = |rule: &str, auto: bool, inherit: bool| {
         WorkspaceConfig::from_pnpm_version(
-            &json!({"autoInstallPeers":auto,"peersSuffixMaxLength":4,"overrides":{(rule):file}}),
+            &json!({"autoInstallPeers":auto,"resolvePeersFromWorkspaceRoot":inherit,
+                    "peersSuffixMaxLength":4,"overrides":{(rule):file}}),
             &runner,
         )
         .unwrap()
@@ -1469,6 +1597,7 @@ fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fall
         "unrelated importer",
         "other file provider",
         "inherited alias",
+        "root alias outside scope",
         "optional edge",
         "automatic peers",
     ] {
@@ -1512,7 +1641,7 @@ fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fall
                 doc["importers"]["."]["dependencies"]["another"] =
                     json!({"specifier":file,"version":archive});
             }
-            "inherited alias" => {
+            "inherited alias" | "root alias outside scope" => {
                 doc["importers"]["app"] = doc["importers"]["."].clone();
                 doc["importers"]["."]["dependencies"]
                     .as_object_mut()
@@ -1544,11 +1673,15 @@ fn a_local_file_alias_needs_an_independent_consumer_scope_to_be_an_ordinary_fall
         let mut baseline = doc.clone();
         baseline["overrides"] = json!({"host>other":file});
         doc["overrides"] = json!({"host>other:prod":file});
-        let original = (configure("host>other", auto), parse(baseline));
-        let donor = (configure("host>other:prod", auto), parse(doc));
+        let inherit = scenario != "root alias outside scope";
+        let original = (configure("host>other", auto, inherit), parse(baseline));
+        let donor = (configure("host>other:prod", auto, inherit), parse(doc));
         let expected = if matches!(
             scenario,
-            "direct" | "unrelated importer" | "duplicate consumers with a workspace link"
+            "direct"
+                | "unrelated importer"
+                | "duplicate consumers with a workspace link"
+                | "root alias outside scope"
         ) {
             EdgeOutcome::Installed
         } else {

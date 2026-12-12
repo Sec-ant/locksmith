@@ -137,6 +137,16 @@ pub(super) fn recover(
                     };
                     let size = if !allow_omissions {
                         0
+                    } else if release_first && names == inherited && names.len() > 2 {
+                        // With all-optional peers the broader group is skipped.
+                        // Try a single omission and a single retained provider
+                        // before spending the budget on intermediate subsets.
+                        match offset {
+                            0 => 1,
+                            1 => names.len() - 1,
+                            n if n == names.len() - 1 => names.len(),
+                            n => n,
+                        }
                     } else if !release_first && fixed.is_none() && offset == 0 && names.len() > 2 {
                         // Every single omission was covered by the optional and
                         // fixed-name groups. Spend the same number of probes on

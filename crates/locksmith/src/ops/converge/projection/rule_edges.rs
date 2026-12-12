@@ -160,7 +160,7 @@ impl Projector<'_> {
         });
         let has_publication = registry.is_some_and(|r| r.releases.contains_key(pkg));
         for name in changed {
-            let extension = config::ordinary_extension(rules, name, self.config);
+            let extension = self.config.ordinary_extension(rules, name);
             let required = extension.is_some_and(|field| !field.optional);
             let declaration = extension
                 .map(|field| {
@@ -283,14 +283,15 @@ impl Projector<'_> {
                     fits(spec, old_pin, base, before.configuration())
                         || pin::recorded_tag_alias(name, spec, old_pin)
                 };
-                if let Some((group, spec)) =
-                    config::ordinary_extension(previous_rules, name, before.configuration())
-                        .and_then(|field| {
-                            field
-                                .value
-                                .as_str()
-                                .map(|spec| (field.authored_group, spec))
-                        })
+                if let Some((group, spec)) = before
+                    .configuration()
+                    .ordinary_extension(previous_rules, name)
+                    .and_then(|field| {
+                        field
+                            .value
+                            .as_str()
+                            .map(|spec| (field.authored_group, spec))
+                    })
                     && before
                         .apply(&parent, ".", name, spec, Some(group))?
                         .as_deref()
@@ -612,7 +613,12 @@ impl Projector<'_> {
                 && specifier.starts_with("link:")
                 && config.version_matches(&range, Some(reference))
                 && resolve::published::verified_peer_binding(key, name, Some(reference), || {
-                    self.peers.publication_bindings(side, key, name)
+                    self.peers.publication_bindings(
+                        side,
+                        key,
+                        name,
+                        config.resolution.workspace_root_peers,
+                    )
                 })
                 .is_ok_and(|bound| bound)
                 && self.peers.importers_admit_registry_peer(

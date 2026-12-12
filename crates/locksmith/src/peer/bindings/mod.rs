@@ -340,8 +340,9 @@ impl<'a> BindingGraph<'a> {
         alias: &str,
         target: &str,
         bound: &str,
+        inherit_root: bool,
     ) -> bool {
-        self.direct_importers_match(doc, key, true, |_, scope| {
+        self.direct_importers_match(doc, key, inherit_root, |_, scope| {
             scope.local.get(target).map(String::as_str) == Some(bound)
                 && !scope.names.contains(alias)
                 && !scope.alias_targets.contains(alias)
@@ -784,28 +785,52 @@ pub(super) fn observed_bindings<'a>(
         style,
         &graph.parallelism,
     )?;
-    // A suffix attests canonical provider identities, not alias declaration
-    // names. If an omitted name could supply the same selected identity,
-    // the recorded digest alone cannot decide the declaration role.
-    let identity = |name: &str, value: &str| {
-        super::identity::peer_id(name, value, recovered.flat, recovered.linked_peer_encoding)
-    };
-    let selected: HashSet<_> = recovered
-        .peers
-        .iter()
-        .filter(|(name, _)| name.as_str() != "patch_hash")
-        .map(|(name, value)| identity(name, value))
-        .collect();
-    if candidates.iter().any(|(name, values)| {
-        !recovered.peers.contains_key(*name)
-            && values
-                .iter()
-                .any(|value| selected.contains(&identity(name, value)))
-    }) {
+    if !unambiguous_omissions(&recovered, &candidates) {
         return None;
     }
     graph.verified_direct_omissions.insert(instance);
     Some(recovered)
+}
+
+// The digest records a sorted multiset of provider identities. An omitted
+// declaration can replace any identical provider. Among present declarations
+// a second assignment exists exactly when alternative choices form a cycle.
+fn unambiguous_omissions(
+    recovered: &Bindings,
+    candidates: &BTreeMap<&str, BTreeSet<String>>,
+) -> bool {
+    let flat = recovered.flat || recovered.peers.values().all(|v| pin::package_key(v) == v);
+    let identity = |name: &str, value: &str| {
+        super::identity::peer_id(name, value, flat, recovered.linked_peer_encoding)
+    };
+    let mut alternatives = petgraph::graph::DiGraph::<(), ()>::new();
+    let mut selected = HashMap::new();
+    for (name, value) in recovered.peers.iter() {
+        if name != "patch_hash" {
+            selected
+                .entry(identity(name, value))
+                .or_insert_with(|| alternatives.add_node(()));
+        }
+    }
+    for (&name, values) in candidates {
+        let assigned = recovered.peers.get(name);
+        for value in values {
+            if assigned == Some(value) {
+                continue;
+            }
+            let Some(&other) = selected.get(&identity(name, value)) else {
+                continue;
+            };
+            let Some(current) = assigned else {
+                return false;
+            };
+            let node = selected[&identity(name, current)];
+            if node != other {
+                alternatives.add_edge(node, other, ());
+            }
+        }
+    }
+    !petgraph::algo::is_cyclic_directed(&alternatives)
 }
 
 fn transitive_aliases(

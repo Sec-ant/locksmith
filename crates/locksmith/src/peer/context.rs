@@ -152,6 +152,7 @@ impl<'a> Merger<'a> {
         side: usize,
         key: &str,
         name: &str,
+        inherit_root: bool,
     ) -> Option<BTreeMap<String, String>> {
         let mut bindings = self.binding_context(side, key, &BTreeMap::new())?;
         let doc = self.documents[side]?;
@@ -170,8 +171,14 @@ impl<'a> Merger<'a> {
             && self.binding_graphs[side]
                 .verified_direct_omissions
                 .contains(key)
-            && self.binding_graphs[side]
-                .direct_importers_separate_file_alias(doc, key, name, target, bound)
+            && self.binding_graphs[side].direct_importers_separate_file_alias(
+                doc,
+                key,
+                name,
+                target,
+                bound,
+                inherit_root,
+            )
         {
             bindings.remove(target);
         }

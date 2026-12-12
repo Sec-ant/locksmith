@@ -18,7 +18,7 @@ pub use runner::{
 pub(crate) use bootstrap::locked_config_resolution;
 pub(crate) use record_reuse::{
     EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
-    extension_fields, matches_patterns, optional_patterns, ordinary_extension,
+    extension_fields, matches_patterns, optional_patterns,
 };
 pub(crate) use runner::NpmRangeSyntax;
 
