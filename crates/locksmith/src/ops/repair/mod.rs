@@ -306,12 +306,19 @@ impl RepairInput {
         let links = fixed_links::FixedLinks::from_document(doc, context.configuration);
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
+        let mut deferred_links = Vec::new();
         loop {
             let scope =
                 match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
                     Ok(scope) => scope,
                     Err(_) => {
-                        visit_reachable(&mut result, Some(&evidence), links.as_ref(), &roots)?;
+                        visit_reachable(
+                            &mut result,
+                            Some(&evidence),
+                            links.as_ref(),
+                            &roots,
+                            &mut deferred_links,
+                        )?;
                         graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
                     }
                 };
@@ -320,7 +327,7 @@ impl RepairInput {
             {
                 // Replacing an edge with a link only removes snapshot references.
                 // Follow the remaining graph without looking up any new records.
-                visit_reachable(&mut result, None, Some(links), &roots)?;
+                visit_reachable(&mut result, None, Some(links), &roots, &mut deferred_links)?;
                 continue;
             }
             let plan = crate::resolve::extensions::plan_scoped(
@@ -343,6 +350,11 @@ impl RepairInput {
             }
             let edits = peer_dependents::affected(&result, &evidence)?;
             if edits.is_empty() {
+                if let Some(links) = &links
+                    && !deferred_links.is_empty()
+                {
+                    links.check_final_links(&scope, &deferred_links, &roots)?;
+                }
                 break;
             }
             for (id, group, name, pin) in edits {
@@ -408,6 +420,7 @@ fn visit_reachable(
     evidence: Option<&Evidence<'_>>,
     links: Option<&fixed_links::FixedLinks<'_>>,
     roots: &BTreeSet<String>,
+    deferred_links: &mut Vec<fixed_links::ReplacedLink>,
 ) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -482,10 +495,8 @@ fn visit_reachable(
             }
         }
     }
-    // Share the checks while the restored graph is immutable.
-    let mut verified = std::collections::HashSet::new();
-    for link in &changed_links {
-        link.check_peer_bindings(doc, &mut verified)?;
+    if let Some(links) = links {
+        links.check_restored_links(doc, changed_links, deferred_links)?;
     }
     Ok(())
 }

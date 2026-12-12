@@ -1,11 +1,14 @@
 //! Apply fixed local overrides before following a stale dependency into the registry.
 use crate::{
     LockfileError, Value, WorkspaceConfig,
-    model::{error::missing, graph, manifest, pin, schema, workspace_links::same_link_target},
-    peer,
+    model::{
+        config, error::missing, graph, manifest, pin, schema, workspace_links::same_link_target,
+    },
+    peer, resolve,
 };
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashSet},
 };
@@ -13,6 +16,9 @@ use std::{
 pub(super) struct FixedLinks<'a> {
     names: BTreeSet<&'a str>,
     overrides: manifest::Overrides<'a>,
+    alias_by_real_name: Option<bool>,
+    recorded_importers: &'a Value,
+    extensions: Option<&'a Value>,
 }
 
 impl<'a> FixedLinks<'a> {
@@ -28,6 +34,9 @@ impl<'a> FixedLinks<'a> {
         (!names.is_empty()).then(|| Self {
             names,
             overrides: manifest::Overrides::new(document, config),
+            alias_by_real_name: config.runner_semantics().peer_alias_by_real_name(),
+            recorded_importers: &document["importers"],
+            extensions: config.resolution.package_extensions.as_ref(),
         })
     }
 
@@ -50,12 +59,96 @@ impl<'a> FixedLinks<'a> {
         changed: &mut Vec<ReplacedLink>,
     ) -> Result<(), LockfileError> {
         for (group, name, target) in self.replacements(doc, key)? {
-            doc.to_mut()["snapshots"][key][group][&name] = Value::String(target);
+            doc.to_mut()["snapshots"][key][group][&name] = Value::String(target.clone());
             changed.push(ReplacedLink {
                 parent: key.to_owned(),
                 group,
                 name,
+                target,
             });
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_restored_links(
+        &self,
+        doc: &Value,
+        changed: Vec<ReplacedLink>,
+        deferred: &mut Vec<ReplacedLink>,
+    ) -> Result<(), LockfileError> {
+        if self.alias_by_real_name != Some(true) {
+            // Workspace and extension repairs can change which alias names are peers.
+            deferred.extend(changed);
+            return Ok(());
+        }
+        let mut verified = HashSet::new();
+        for link in &changed {
+            link.check_peer_bindings(doc, &mut verified, &|_| Some(true))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_final_links(
+        &self,
+        scope: &graph::ScopedGraph<'_>,
+        changed: &[ReplacedLink],
+        roots: &BTreeSet<String>,
+    ) -> Result<(), LockfileError> {
+        let doc = scope.document();
+        let evidence = OnceCell::new();
+        let admits_alias = |alias: &str| {
+            let (names, possible, all_projects) = evidence
+                .get_or_init(|| {
+                    // Older pnpm filters ordinary aliases by the peer names of resolved
+                    // packages. This includes names present only in peer metadata.
+                    let rules = self
+                        .extensions
+                        .and_then(Value::as_object)
+                        .map(resolve::extensions::rules_by_package)
+                        .unwrap_or_default();
+                    let mut names = HashSet::new();
+                    let mut possible = HashSet::new();
+                    for key in &scope.closure().packages {
+                        let package = &doc["packages"][key];
+                        if !rules.is_empty()
+                            && let Some((name, version)) = pin::manifest_identity(key, package)
+                            && let Some(rules) = rules.get(name)
+                        {
+                            let fields = config::extension_fields(rules, name, version)?;
+                            possible.extend(fields[2].keys().chain(fields[3].keys()).copied());
+                        }
+                        for field in ["peerDependencies", "peerDependenciesMeta"] {
+                            if let Some(fields) = graph::section(package, field) {
+                                names.extend(fields.keys().map(String::as_str));
+                            }
+                        }
+                    }
+                    let all_projects = self
+                        .recorded_importers
+                        .as_object()
+                        .is_some_and(|map| map.keys().all(|id| roots.contains(id)));
+                    Some((names, possible, all_projects))
+                })
+                .as_ref()?;
+            if names.contains(alias) {
+                Some(true)
+            } else {
+                // A missing claim may still come from an unchecked project or
+                // from a matching extension without an independently recorded peer.
+                (self.alias_by_real_name == Some(false)
+                    && *all_projects
+                    && !possible.contains(alias))
+                .then_some(false)
+            }
+        };
+        let mut verified = HashSet::new();
+        for link in changed {
+            if scope.closure().snapshots.contains(&link.parent)
+                && doc["snapshots"][&link.parent][link.group][&link.name].as_str()
+                    == Some(&link.target)
+            {
+                link.check_peer_bindings(doc, &mut verified, &admits_alias)?;
+            }
         }
         Ok(())
     }
@@ -101,15 +194,17 @@ pub(super) struct ReplacedLink {
     parent: String,
     group: &'static str,
     name: String,
+    target: String,
 }
 
 impl ReplacedLink {
     // Check surviving siblings after their missing records have been restored.
     // A fixed path on its own cannot manufacture a new peer instance.
-    pub(super) fn check_peer_bindings<'a>(
+    fn check_peer_bindings<'a>(
         &'a self,
         doc: &'a Value,
         verified: &mut VerifiedBindings<'a>,
+        admits_alias: &impl Fn(&str) -> Option<bool>,
     ) -> Result<(), LockfileError> {
         let snapshots = graph::section(doc, "snapshots");
         let mut scratch = String::new();
@@ -130,8 +225,14 @@ impl ReplacedLink {
                         if verified.contains(&verification) {
                             return true;
                         }
-                        if sibling_binding_matches(doc, key, record, &self.name, target)
-                            != Some(true)
+                        if sibling_binding_matches(
+                            doc,
+                            key,
+                            record,
+                            &self.name,
+                            target,
+                            admits_alias,
+                        ) != Some(true)
                         {
                             return false;
                         }
@@ -155,6 +256,7 @@ fn sibling_binding_matches(
     body: &Value,
     name: &str,
     target: &str,
+    admits_alias: &impl Fn(&str) -> Option<bool>,
 ) -> Option<bool> {
     let snapshots = graph::section(doc, "snapshots");
     let mut scratch = String::new();
@@ -208,6 +310,9 @@ fn sibling_binding_matches(
             )
             .is_some_and(|(key, _)| key.as_str() == raw)
             {
+                continue;
+            }
+            if !admits_alias(alias)? {
                 continue;
             }
             if let Some(other) = local_alias

@@ -264,6 +264,20 @@ impl Constraint<'_> {
     }
 }
 
+pub(crate) fn rules_by_package(
+    extensions: &serde_json::Map<String, Value>,
+) -> HashMap<&str, Vec<(&str, &Value)>> {
+    let mut rules: HashMap<_, Vec<_>> = HashMap::new();
+    for (selector, body) in extensions {
+        let (_, name, _) = crate::model::schema::override_selector(selector);
+        rules
+            .entry(name)
+            .or_default()
+            .push((selector.as_str(), body));
+    }
+    rules
+}
+
 fn plan_inner(
     doc: &Value,
     cfg: &WorkspaceConfig,
@@ -297,14 +311,7 @@ fn plan_inner(
             &computed
         }
     };
-    let mut rules: HashMap<_, Vec<_>> = HashMap::new();
-    for (selector, body) in extensions {
-        let (_, name, _) = crate::model::schema::override_selector(selector);
-        rules
-            .entry(name)
-            .or_default()
-            .push((selector.as_str(), body));
-    }
+    let rules = rules_by_package(extensions);
     let overrides = manifest::Overrides::new(doc, cfg);
     let ignores_optional = overrides.optional_exclusion()?;
     let baseline_rules = baseline.map(|(doc, cfg)| manifest::Overrides::new(doc, cfg));

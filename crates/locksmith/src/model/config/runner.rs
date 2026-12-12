@@ -225,6 +225,11 @@ impl<'a> RunnerSemantics<'a> {
         self.major(12)
     }
 
+    /// Whether a nested provider alias can qualify by its published name alone.
+    pub(crate) fn peer_alias_by_real_name(self) -> Option<bool> {
+        self.version.map(|_| self.at_least((11, 8, 0)))
+    }
+
     /// Whether the runner supports per-project optional peer scopes.
     pub fn project_scoped_optional_peers(self) -> bool {
         self.backported((11, 28, 12), (12, 19, 0))

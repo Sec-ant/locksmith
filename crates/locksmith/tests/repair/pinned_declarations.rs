@@ -1242,3 +1242,140 @@ fn fixed_link_repair_selects_the_highest_local_registry_alias() {
         ));
     }
 }
+
+#[test]
+fn fixed_link_repair_checks_which_aliases_the_runner_treats_as_peer_providers() {
+    let link = "link:vendor/leaf";
+    let rules = json!({"host>leaf":link});
+    let settings = json!({"overrides":rules,"autoInstallPeers":false});
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"host":"1.0.0","holder":"1.0.0"}}),
+    )]);
+    for (runner, peers, metadata, partial, accepted) in [
+        (Some("9.15.9"), json!({}), json!({}), false, Some(link)),
+        (
+            Some("10.34.9"),
+            json!({"left":"*"}),
+            json!({}),
+            false,
+            Some("4.0.0"),
+        ),
+        (
+            Some("11.7.0"),
+            json!({}),
+            json!({"right":{"optional":true}}),
+            false,
+            Some("5.0.0"),
+        ),
+        (Some("11.8.0"), json!({}), json!({}), false, Some("5.0.0")),
+        (Some("12.0.0"), json!({}), json!({}), false, Some("5.0.0")),
+        (Some("10.34.9"), json!({"left":"*"}), json!({}), true, None),
+        (None, json!({}), json!({}), false, None),
+        (
+            None,
+            json!({"left":"*","right":"*"}),
+            json!({}),
+            true,
+            Some("5.0.0"),
+        ),
+    ] {
+        let config = runner
+            .map_or_else(
+                || WorkspaceConfig::from_pnpm(&settings),
+                |v| WorkspaceConfig::from_pnpm_version(&settings, &v.parse().unwrap()),
+            )
+            .unwrap();
+        let context = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        for pin in [link, "4.0.0", "5.0.0"] {
+            let token = if pin == link { "vendor+leaf" } else { pin };
+            let selected = format!("1.0.0(leaf@{token})");
+            let mut doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+                "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"holder":{"specifier":"1.0.0","version":"1.0.0"}}}},
+                "packages":{"host@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},
+                    "holder@1.0.0":{"resolution":{},"peerDependencies":peers,"peerDependenciesMeta":metadata},
+                    "inactive@1.0.0":{"resolution":{},"peerDependencies":{"right":"*"}},
+                    "shared@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},
+                    "leaf@4.0.0":{"resolution":{}},"leaf@5.0.0":{"resolution":{}}},
+                "snapshots":{"host@1.0.0":{"dependencies":{"bridge":selected,"leaf":"3.0.0"}},
+                    (format!("bridge@{selected}")):{"dependencies":{"left":"leaf@4.0.0","right":"leaf@5.0.0","shared":selected},"transitivePeerDependencies":["leaf"]},
+                    (format!("shared@{selected}")):{"dependencies":{"leaf":pin}},"leaf@4.0.0":{},"leaf@5.0.0":{},"holder@1.0.0":{},"inactive@1.0.0":{}}});
+            // The retained orphan cannot activate right. A second project can
+            // activate it only when that project belongs to the checked scope.
+            if partial {
+                doc["importers"]["other"] =
+                    json!({"dependencies":{"inactive":{"specifier":"1.0.0","version":"1.0.0"}}});
+            }
+            let output = repair(&doc.to_string(), &context);
+            if accepted == Some(pin) {
+                doc["importers"].as_object_mut().unwrap().remove("other");
+                doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(link);
+                assert_eq!(output.unwrap().project(), Some(&doc));
+            } else {
+                assert!(
+                    matches!(output, Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+                    if path == ["snapshots","host@1.0.0","leaf"]),
+                    "{runner:?} {pin}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_link_repair_requires_evidence_for_an_unrecorded_extension_peer() {
+    let link = "link:vendor/leaf";
+    let rules = json!({"host>leaf":link});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules,"autoInstallPeers":false,"packageExtensions":{"holder@1":{"peerDependencies":{"left":"*"}}}}),
+        &"10.34.9".parse().unwrap(),
+    ).unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"host":"1.0.0","holder":"1.0.0"}}),
+        )]),
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    for (token, pin, recorded) in [
+        ("4.0.0", "4.0.0", true),
+        ("4.0.0", "4.0.0", false),
+        ("vendor+leaf", link, false),
+    ] {
+        let selected = format!("1.0.0(leaf@{token})");
+        // pnpm 10.34.9 records this checksum for the extension above. Its
+        // scope can use left only when the matching declaration is recorded.
+        let mut doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+            "packageExtensionsChecksum":"sha256-ZQB8Skw7py4kWeAmmb+CmFB3Sb8mT5moMGywbJhRJVk=",
+            "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":"1.0.0"},"holder":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"host@1.0.0":{"resolution":{}},"holder@1.0.0":{"resolution":{}},"bridge@1.0.0":{"resolution":{}},
+                "shared@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},"leaf@4.0.0":{"resolution":{}},"leaf@5.0.0":{"resolution":{}}},
+            "snapshots":{"host@1.0.0":{"dependencies":{"bridge":selected,"leaf":"3.0.0"}},"holder@1.0.0":{},
+                (format!("bridge@{selected}")):{"dependencies":{"left":"leaf@4.0.0","right":"leaf@5.0.0","shared":selected},"transitivePeerDependencies":["leaf"]},
+                (format!("shared@{selected}")):{"dependencies":{"leaf":pin}},"leaf@4.0.0":{},"leaf@5.0.0":{}}});
+        if recorded {
+            doc["packages"]["holder@1.0.0"]["peerDependencies"] = json!({"left":"*"});
+        }
+        let output = repair(&doc.to_string(), &context);
+        if recorded {
+            doc["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(link);
+            assert_eq!(output.unwrap().project(), Some(&doc));
+        } else {
+            assert!(
+                matches!(output, Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+                if path == ["snapshots","host@1.0.0","leaf"])
+            );
+        }
+    }
+}
