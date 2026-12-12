@@ -40,7 +40,12 @@ impl Bindings {
         encoding: LinkedPeerEncoding,
     ) -> String {
         let package = pin::package_key(key);
-        if dedupe || self.hash.is_some() {
+        let tokens = if dedupe || self.hash.is_some() {
+            None
+        } else {
+            context_tokens(key)
+        };
+        let Some(tokens) = tokens else {
             return encode(
                 package,
                 patch,
@@ -49,9 +54,6 @@ impl Bindings {
                 dedupe || self.flat,
                 encoding,
             );
-        }
-        let Some(tokens) = context_tokens(key) else {
-            return encode(package, patch, target, self.hash, self.flat, encoding);
         };
         let partially_flat = self.flat && tokens.iter().any(|(_, value)| value.contains('('));
         if self.flat && !partially_flat {

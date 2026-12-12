@@ -21,6 +21,18 @@ fn final_patch_contents_select_the_matching_instance_for_an_unversioned_selector
     };
     let old = make("01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee");
     let new = make("7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c");
+    // One side replaces the patch while the other removes it. Their identical
+    // peer pins do not select a compatible artifact without the final workspace.
+    let unpatched = lock(1, 1, false);
+    let Err(locksmith::LockfileError::Conflicts(conflicts)) = merge(&old, &new, &unpatched, None)
+    else {
+        panic!("competing patched and unpatched importer pins must conflict");
+    };
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c.path == ["importers", ".", "dependencies", "lib"])
+    );
     let manifests = BTreeMap::from([(
         ".".into(),
         json!({"dependencies":{"a":"*","b":"*","lib":"1.0.0"}}),
