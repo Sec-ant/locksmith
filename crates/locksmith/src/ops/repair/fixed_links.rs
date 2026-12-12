@@ -2,8 +2,10 @@
 use crate::{
     LockfileError, Value, WorkspaceConfig,
     model::{
-        catalog, config, error::missing, graph, manifest, patch, pin, schema,
-        workspace_links::same_link_target,
+        catalog, config,
+        error::missing,
+        graph, manifest, patch, pin, schema,
+        workspace_links::{recorded_file, same_link_target},
     },
     peer, resolve,
 };
@@ -144,7 +146,7 @@ impl<'a> FixedLinks<'a> {
         let snapshots = graph::section(self.original, "snapshots");
         let mut scratch = String::new();
         let mut peer_evidence = None;
-        let mut checked_tarballs = HashMap::new();
+        let mut checked_artifacts = HashMap::new();
         for link in changed {
             if reachable.contains(&link.parent) || !link.is_selected(doc) {
                 continue;
@@ -153,41 +155,34 @@ impl<'a> FixedLinks<'a> {
             let Some(raw) = original.as_str() else {
                 continue;
             };
-            if let Some(locator) = pin::SnapshotLocator::from_raw(raw)
-                && !schema::resolve_snapshot_record(&link.name, locator, snapshots, &mut scratch)
-                    .is_some_and(|(key, _)| {
-                        let key = key.into_str();
-                        let Some(package) = self.original["packages"].get(pin::package_key(key))
-                        else {
-                            return false;
-                        };
-                        // pnpm removes even literal trailing groups from the release key.
-                        // The recorded download distinguishes URLs sharing that key.
-                        pin::package_parts(key).is_none_or(|(name, reference)| {
-                            if reference.starts_with("file:") {
-                                return catalog::file_artifact_matches(
-                                    self.original,
-                                    &link.name,
-                                    pin::package_key(reference),
-                                    raw,
-                                );
-                            }
-                            !catalog::is_tarball_url(reference)
-                                || *checked_tarballs.entry(key).or_insert_with(|| {
-                                    recorded_tarball(
-                                        self.original,
-                                        package,
-                                        key,
-                                        name,
-                                        reference,
-                                        &mut peer_evidence,
-                                    )
-                                    .is_some()
-                                })
-                        })
+            if let Some(locator) = pin::SnapshotLocator::from_raw(raw) {
+                let Some((key, _)) =
+                    schema::resolve_snapshot_record(&link.name, locator, snapshots, &mut scratch)
+                else {
+                    continue;
+                };
+                let Some(package) = self.original["packages"].get(key.package().as_str()) else {
+                    continue;
+                };
+                // Literal path groups can disappear from the release key.
+                // Use the recorded artifact before checking the suffix.
+                let key = key.into_str();
+                if let Some((name, reference)) = pin::package_parts(key)
+                    && (reference.starts_with("file:") || catalog::is_tarball_url(reference))
+                    && !*checked_artifacts.entry(key).or_insert_with(|| {
+                        recorded_artifact(
+                            self.original,
+                            package,
+                            key,
+                            name,
+                            reference,
+                            &mut peer_evidence,
+                        )
+                        .is_some()
                     })
-            {
-                continue;
+                {
+                    continue;
+                }
             }
             doc["snapshots"][&link.parent][link.group][&link.name] = original.clone();
         }
@@ -228,7 +223,7 @@ impl<'a> FixedLinks<'a> {
     }
 }
 
-fn recorded_tarball<'a>(
+fn recorded_artifact<'a>(
     original: &'a Value,
     package: &Value,
     key: &str,
@@ -236,11 +231,15 @@ fn recorded_tarball<'a>(
     reference: &str,
     peer_evidence: &mut Option<peer::Merger<'a>>,
 ) -> Option<()> {
-    let url = package["resolution"]["tarball"].as_str()?;
-    let artifact = catalog::tarball_snapshot_key(name, url, reference)?;
-    // An exact URL may end with a literal group. Only the part beyond the
-    // recorded download can claim a patch or peer context.
-    let suffix = key.strip_prefix(&artifact)?;
+    let resolution = &package["resolution"];
+    let suffix = if reference.starts_with("file:") {
+        let (_, suffix) = recorded_file(resolution, reference)?;
+        suffix
+    } else {
+        let url = resolution["tarball"].as_str()?;
+        let artifact = catalog::tarball_snapshot_key(name, url, reference)?;
+        key.strip_prefix(&artifact)?
+    };
     let peers = if let Some(hash) = patch::checked_hash_in_suffix(suffix).ok()? {
         if patch::desired_hash(key, original, [original; 4]).ok()? != Some(hash) {
             return None;

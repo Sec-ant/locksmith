@@ -444,6 +444,51 @@ fn validates_each_package_record_under_its_own_key() {
 }
 
 #[test]
+fn injected_workspace_paths_keep_literal_parentheses_before_the_peer_suffix() {
+    let path = "vendor/leaf(1)";
+    let meta = json!({"alias":{"injected":true}});
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"alias":"workspace:leaf@*", "host":"1.0.0"},"dependenciesMeta":meta}),
+        ),
+        (path.into(), json!({"name":"leaf","version":"1.0.0"})),
+    ]);
+    let config =
+        locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &"11.28.12".parse().unwrap())
+            .unwrap();
+    let key = "leaf@file:vendor/leaf(1)(host@1.0.0)";
+    for directory in [path, "vendor/leaf", "vendor/leaf(2)"] {
+        let input = lock(json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependenciesMeta":meta,"dependencies":{
+                "alias":{"specifier":"workspace:leaf@*","version":key},
+                "host":{"specifier":"1.0.0","version":"1.0.0"}
+            }},(path):{}},
+            "packages":{"leaf@file:vendor/leaf":{"version":"1.0.0","peerDependencies":{"host":"*"},
+                "resolution":{"type":"directory","directory":directory}},"host@1.0.0":{"resolution":{}}},
+            "snapshots":{(key):{"dependencies":{"host":"1.0.0"}},"host@1.0.0":{}}
+        }));
+        let result = input.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        );
+        if directory == path {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(LockfileError::ManifestMismatch { .. })
+            ));
+        }
+    }
+}
+
+#[test]
 fn native_override_ranking_and_applicability_have_distinct_wildcard_bounds() {
     for (version, selected) in [
         ("12.22.0", "3.0.0"),

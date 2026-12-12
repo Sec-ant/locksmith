@@ -319,35 +319,18 @@ pub(crate) fn accepts_pin_from(
 
 /// A locked local directory or archive must identify the same path in the
 /// snapshot key and its package record. This does not consult the filesystem.
-pub(crate) fn file_artifact_matches(
-    document: &Value,
-    name: &str,
-    specifier: &str,
-    reference: &str,
-) -> bool {
+fn file_artifact_matches(document: &Value, name: &str, specifier: &str, reference: &str) -> bool {
     let Some(path) = specifier.strip_prefix("file:") else {
         return false;
     };
-    let Some((_, recorded)) = pin::file_pin(name, reference) else {
-        return false;
-    };
-    let same = |candidate: &str| super::workspace_links::same_path_target(path, candidate);
-    if !same(recorded) {
-        return false;
-    }
     let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
     if document["snapshots"].get(&key).is_none() {
         return false;
     }
     let resolution = &document["packages"][pin::package_key(&key)]["resolution"];
-    if resolution["type"] == "directory" {
-        resolution["directory"].as_str().is_some_and(same)
-    } else {
-        resolution["tarball"]
-            .as_str()
-            .and_then(|url| url.strip_prefix("file:"))
-            .is_some_and(same)
-    }
+    pin::package_parts(&key)
+        .and_then(|(_, locator)| super::workspace_links::recorded_file(resolution, locator))
+        .is_some_and(|(recorded, _)| super::workspace_links::same_path_target(path, recorded))
 }
 
 /// Non-registry artifact selectors require positive evidence for their

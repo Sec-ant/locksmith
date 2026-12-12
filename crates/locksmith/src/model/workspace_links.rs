@@ -66,6 +66,25 @@ pub(crate) fn same_path_target(left: &str, right: &str) -> bool {
     left == right || local_path_identity(left) == local_path_identity(right)
 }
 
+/// Split a file locator at the recorded path. pnpm can strip literal trailing
+/// parentheses from a package key, including groups that look like peers.
+pub(crate) fn recorded_file<'a>(
+    resolution: &Value,
+    locator: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let path = locator.strip_prefix("file:")?;
+    let recorded = if resolution["type"] == "directory" {
+        resolution["directory"].as_str()?
+    } else {
+        resolution["tarball"].as_str()?.strip_prefix("file:")?
+    };
+    let mut candidate = path;
+    while !same_path_target(recorded, candidate) {
+        candidate = pin::without_last_peer_suffix(candidate)?;
+    }
+    Some(path.split_at(candidate.len()))
+}
+
 pub(crate) fn injected(name: &str, manifest: &Value, configuration: &WorkspaceConfig) -> bool {
     manifest
         .get("dependenciesMeta")
@@ -195,15 +214,20 @@ impl<'a> FrozenWorkspace<'a> {
         let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
             (graph::linked_importer(importer, path), None)
         } else {
-            let (package, path) = pin::file_pin(name, version).ok_or_else(mismatch)?;
-            let resolution = &document["packages"][format!("{package}@file:{path}")]["resolution"];
-            let directory = resolution["directory"].as_str().ok_or_else(mismatch)?;
-            let target = graph::linked_importer(".", path);
-            if resolution["type"] != "directory" || graph::linked_importer(".", directory) != target
-            {
+            let (key, _) = super::schema::resolve_snapshot_record(
+                name,
+                pin::SnapshotLocator::from_raw(version).ok_or_else(mismatch)?,
+                graph::section(document, "snapshots"),
+                &mut String::new(),
+            )
+            .ok_or_else(mismatch)?;
+            let (package, locator) = pin::package_parts(key.into_str()).ok_or_else(mismatch)?;
+            let resolution = &document["packages"][key.package().as_str()]["resolution"];
+            if resolution["type"] != "directory" {
                 return Err(mismatch());
             }
-            (target, Some(package))
+            let (path, _) = recorded_file(resolution, locator).ok_or_else(mismatch)?;
+            (graph::linked_importer(".", path), Some(package))
         };
         let fits = if request.starts_with('.') {
             target == graph::linked_importer(importer, request)

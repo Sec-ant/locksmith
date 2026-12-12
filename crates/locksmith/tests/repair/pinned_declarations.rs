@@ -1566,25 +1566,57 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
             );
         }
 
-        for (reference, resolution, retained) in [
+        let directory = "leaf@file:vendor/leaf";
+        let archive = "leaf@file:vendor/old.tgz";
+        for (reference, release, resolution, retained) in [
             (
                 "file:vendor/old.tgz",
+                archive,
                 json!({"tarball":"file:vendor/old.tgz"}),
                 true,
             ),
             (
                 "file:vendor/old.tgz",
+                archive,
                 json!({"tarball":"file:vendor/different.tgz"}),
                 false,
             ),
             (
                 "file:vendor/leaf",
+                directory,
                 json!({"type":"directory","directory":"vendor/leaf"}),
                 true,
             ),
             (
                 "file:vendor/leaf",
+                directory,
                 json!({"type":"directory","directory":"vendor/other"}),
+                false,
+            ),
+            // pnpm 10 and 11 omit trailing groups from the package key,
+            // including parentheses that are part of the directory name.
+            (
+                "file:vendor/leaf(1)",
+                directory,
+                json!({"type":"directory","directory":"vendor/leaf(1)"}),
+                true,
+            ),
+            (
+                "file:vendor/leaf(1)",
+                directory,
+                json!({"type":"directory","directory":"vendor/leaf"}),
+                false,
+            ),
+            (
+                "file:vendor/leaf(mate@1.0.0)",
+                directory,
+                json!({"type":"directory","directory":"vendor/leaf(mate@1.0.0)"}),
+                true,
+            ),
+            (
+                "file:vendor/leaf(mate@1.0.0)",
+                directory,
+                json!({"type":"directory","directory":"vendor/leaf"}),
                 false,
             ),
         ] {
@@ -1592,7 +1624,7 @@ fn fixed_link_repair_validates_only_owners_retained_after_extensions() {
             let key = format!("leaf@{reference}");
             input["snapshots"]["host@1.0.0"]["dependencies"]["leaf"] = json!(reference);
             input["snapshots"][&key] = json!({});
-            input["packages"][&key] = json!({"version":"3.0.0","resolution":resolution});
+            input["packages"][release] = json!({"version":"3.0.0","resolution":resolution});
             let output = repair(&input.to_string(), &keep).unwrap();
             assert_eq!(
                 output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["leaf"],
