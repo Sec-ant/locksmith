@@ -1244,6 +1244,51 @@ fn fixed_link_repair_selects_the_highest_local_registry_alias() {
 }
 
 #[test]
+fn fixed_link_repair_preserves_unused_aliases_of_different_peer_instances() {
+    let link = "link:vendor/leaf";
+    let rules = json!({"host>leaf":link,"sibling>leaf:prod":link,"sibling>leaf:peer":link});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":rules,"autoInstallPeers":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"host":"1.0.0","mate":"1.0.0"}}),
+        )]),
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let parent = "1.0.0(mate@1.0.0)";
+    let host = format!("host@{parent}");
+    let sibling = format!("sibling@{parent}");
+    let left = "leaf@5.0.0(mate@1.0.0)";
+    let right = "leaf@5.0.0(mate@2.0.0)";
+    let mut doc = json!({"lockfileVersion":"9.0","overrides":rules,"settings":{"autoInstallPeers":false},
+        "importers":{".":{"dependencies":{"host":{"specifier":"1.0.0","version":parent},"mate":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"host@1.0.0":{"resolution":{}},"sibling@1.0.0":{"resolution":{},"peerDependencies":{"leaf":"*"}},
+            "leaf@5.0.0":{"resolution":{},"peerDependencies":{"mate":"*"}},"mate@1.0.0":{"resolution":{}},"mate@2.0.0":{"resolution":{}}},
+        "snapshots":{(&host):{"dependencies":{"sibling":parent,"leaf":link},"transitivePeerDependencies":["mate"]},
+            (&sibling):{"dependencies":{"leaf":link,"left":left,"right":right},"transitivePeerDependencies":["mate"]},
+            (left):{"dependencies":{"mate":"1.0.0"}},(right):{"dependencies":{"mate":"2.0.0"}},"mate@1.0.0":{},"mate@2.0.0":{}}});
+    let expected = doc.clone();
+    doc["snapshots"][&host]["dependencies"]["leaf"] = json!("3.0.0");
+    assert_eq!(
+        repair(&doc.to_string(), &context).unwrap().project(),
+        Some(&expected)
+    );
+
+    doc["snapshots"][&sibling]["dependencies"]["leaf"] = json!("5.0.0(mate@1.0.0)");
+    assert!(matches!(repair(&doc.to_string(), &context),
+        Err(locksmith::LockfileError::ResolutionRequired { path, request: None, .. })
+        if path == ["snapshots", &host, "leaf"]));
+}
+
+#[test]
 fn fixed_link_repair_checks_which_aliases_the_runner_treats_as_peer_providers() {
     let link = "link:vendor/leaf";
     let rules = json!({"host>leaf":link});

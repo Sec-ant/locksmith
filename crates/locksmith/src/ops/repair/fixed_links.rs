@@ -279,46 +279,49 @@ fn sibling_binding_matches(
             continue;
         }
         required.insert(state);
-        let mut local_alias = None;
-        let mut tied = false;
-        for (_, alias, reference) in graph::dep_edges(body) {
-            let raw = reference.as_str()?;
-            let (release, version) = peer::canonical_binding(alias, raw);
-            if own.get(alias).is_some() || release != name {
-                continue;
-            }
-            if !schema::resolve_snapshot_record(
-                alias,
-                pin::SnapshotLocator::from_raw(raw)?,
-                snapshots,
-                &mut scratch,
-            )
-            .is_some_and(|(key, _)| key.as_str() == raw)
-            {
-                continue;
-            }
-            if !admits_alias(alias)? {
-                continue;
-            }
-            if let Some(other) = local_alias
-                && other != raw
-            {
-                match peer::alias_version_order(version, peer::canonical_binding(name, other).1)? {
-                    Ordering::Greater => tied = false,
-                    Ordering::Less => continue,
-                    Ordering::Equal => {
-                        tied = true;
-                        continue;
+        let child_scope = OnceCell::new();
+        let select_child_scope = |scratch: &mut String| {
+            let mut local_alias = None;
+            let mut tied = false;
+            for (_, alias, reference) in graph::dep_edges(body) {
+                let raw = reference.as_str()?;
+                let (release, version) = peer::canonical_binding(alias, raw);
+                if own.get(alias).is_some() || release != name {
+                    continue;
+                }
+                if !schema::resolve_snapshot_record(
+                    alias,
+                    pin::SnapshotLocator::from_raw(raw)?,
+                    snapshots,
+                    scratch,
+                )
+                .is_some_and(|(key, _)| key.as_str() == raw)
+                {
+                    continue;
+                }
+                if !admits_alias(alias)? {
+                    continue;
+                }
+                if let Some(other) = local_alias
+                    && other != raw
+                {
+                    match peer::alias_version_order(
+                        version,
+                        peer::canonical_binding(name, other).1,
+                    )? {
+                        Ordering::Greater => tied = false,
+                        Ordering::Less => continue,
+                        Ordering::Equal => {
+                            tied = true;
+                            continue;
+                        }
                     }
                 }
+                local_alias = Some(raw);
             }
-            local_alias = Some(raw);
-        }
-        // A release tie cannot establish which physical instance pnpm installed.
-        if tied {
-            return Some(false);
-        }
-        let scope = local_alias.or(inherited_alias);
+            // A tie cannot establish the physical provider for a consuming child.
+            (!tied).then_some(local_alias.or(inherited_alias))
+        };
         for (_, dependency, reference) in graph::dep_edges(body) {
             if own.get(dependency).is_some() {
                 continue;
@@ -332,6 +335,7 @@ fn sibling_binding_matches(
             if peers.get(name).is_none() && !graph::transitive(child).any(|peer| peer == name) {
                 continue;
             }
+            let scope = (*child_scope.get_or_init(|| select_child_scope(&mut scratch)))?;
             let child_state = (key.into_str(), scope);
             parents
                 .entry(child_state)
