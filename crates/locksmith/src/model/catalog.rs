@@ -319,7 +319,13 @@ pub(crate) fn accepts_pin_from(
 
 /// A locked local directory or archive must identify the same path in the
 /// snapshot key and its package record. This does not consult the filesystem.
-fn file_artifact_matches(document: &Value, name: &str, specifier: &str, reference: &str) -> bool {
+fn file_artifact_matches(
+    document: &Value,
+    name: &str,
+    specifier: &str,
+    reference: &str,
+    file_roots: Option<crate::FileRoots<'_>>,
+) -> bool {
     let Some(path) = specifier.strip_prefix("file:") else {
         return false;
     };
@@ -330,7 +336,9 @@ fn file_artifact_matches(document: &Value, name: &str, specifier: &str, referenc
     let resolution = &document["packages"][pin::package_key(&key)]["resolution"];
     pin::package_parts(&key)
         .and_then(|(_, locator)| super::workspace_links::recorded_file(resolution, locator))
-        .is_some_and(|(recorded, _)| super::workspace_links::same_path_target(path, recorded))
+        .is_some_and(|(recorded, _)| {
+            super::workspace_links::same_file_target(path, recorded, file_roots)
+        })
 }
 
 /// Non-registry artifact selectors require positive evidence for their
@@ -340,6 +348,7 @@ pub(crate) fn direct_snapshot_artifact_matches(
     name: &str,
     specifier: &str,
     reference: &str,
+    file_roots: Option<crate::FileRoots<'_>>,
 ) -> Option<bool> {
     if specifier.starts_with("link:") {
         return Some(super::workspace_links::same_link_target(
@@ -347,7 +356,9 @@ pub(crate) fn direct_snapshot_artifact_matches(
         ));
     }
     if specifier.starts_with("file:") {
-        return Some(file_artifact_matches(document, name, specifier, reference));
+        return Some(file_artifact_matches(
+            document, name, specifier, reference, file_roots,
+        ));
     }
     if is_tarball_url(specifier) {
         let key = graph::snapshot_key(name, reference, graph::section(document, "snapshots"));
@@ -375,8 +386,9 @@ pub(crate) fn snapshot_selector_matches(
     name: &str,
     specifier: &str,
     reference: &str,
+    file_roots: Option<crate::FileRoots<'_>>,
 ) -> bool {
-    direct_snapshot_artifact_matches(document, name, specifier, reference)
+    direct_snapshot_artifact_matches(document, name, specifier, reference, file_roots)
         .unwrap_or_else(|| accepts_pin(name, specifier, reference, document, configuration))
 }
 
@@ -572,7 +584,7 @@ mod tests {
             ("^1", "1.0.0", true),
         ] {
             assert_eq!(
-                snapshot_selector_matches(&doc, &cfg, "leaf", spec, pin),
+                snapshot_selector_matches(&doc, &cfg, "leaf", spec, pin, None),
                 expected,
                 "{spec} {pin}"
             );
@@ -591,12 +603,12 @@ mod tests {
             ("alias", selected.clone()),
         ] {
             assert_eq!(
-                direct_snapshot_artifact_matches(&doc, name, url, &pin),
+                direct_snapshot_artifact_matches(&doc, name, url, &pin, None),
                 Some(false)
             );
             doc["snapshots"][&selected] = json!({});
             assert_eq!(
-                direct_snapshot_artifact_matches(&doc, name, url, &pin),
+                direct_snapshot_artifact_matches(&doc, name, url, &pin, None),
                 Some(true)
             );
             doc["snapshots"].as_object_mut().unwrap().remove(&selected);
@@ -610,19 +622,22 @@ mod tests {
             &doc,
             "leaf",
             "file:vendor/leaf",
-            "1.0.0"
+            "1.0.0",
+            None
         ));
         assert!(!file_artifact_matches(
             &doc,
             "leaf",
             "file:vendor/leaf",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
         assert!(!file_artifact_matches(
             &doc,
             "leaf",
             "^1",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
         let mut complete = doc;
         complete["snapshots"]["leaf@file:vendor/leaf"] = json!({});
@@ -630,7 +645,8 @@ mod tests {
             &complete,
             "leaf",
             "file:vendor/leaf",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
     }
 

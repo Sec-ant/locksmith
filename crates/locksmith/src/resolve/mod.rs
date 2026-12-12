@@ -674,8 +674,10 @@ impl<'a> GraphSources<'a> {
         metadata: &Value,
         source: &Value,
     ) -> bool {
-        crate::model::catalog::direct_snapshot_artifact_matches(source, name, specifier, reference)
-            .unwrap_or_else(|| self.accepts_pin_from(name, specifier, reference, metadata, source))
+        crate::model::catalog::direct_snapshot_artifact_matches(
+            source, name, specifier, reference, None,
+        )
+        .unwrap_or_else(|| self.accepts_pin_from(name, specifier, reference, metadata, source))
     }
 
     fn artifact_candidates(&self, specifier: &str) -> &[(usize, pin::SnapshotKey<&'a str>)] {

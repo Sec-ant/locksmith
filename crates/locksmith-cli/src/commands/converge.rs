@@ -46,7 +46,8 @@ pub(super) fn run(
     let (tree, prefix) = (tree.as_str(), prefix.as_str());
     #[cfg(feature = "bench-profile")]
     drop(revision_span);
-    let max_depth = workspace::parent_depth(&std::env::current_dir()?, workspace_root)?;
+    let lockfile_dir = std::env::current_dir()?;
+    let max_depth = workspace::parent_depth(&lockfile_dir, workspace_root)?;
     let mut project = Project::read_with_depth(&mut blobs, tree, prefix, None, max_depth)?;
     let mut working = Project::from_files_with_depth(None, max_depth, |p, hook| {
         if hook {
@@ -212,6 +213,7 @@ pub(super) fn run(
             after: after.get(id),
         })
         .collect();
+    let home = std::env::home_dir().filter(|path| path.is_absolute());
     let result = crate::registry::resolve(
         crate::registry::Lookup::Converge,
         &work_hooks,
@@ -222,7 +224,11 @@ pub(super) fn run(
         working.pnpm_version.as_ref(),
         ui,
         |registry| {
-            let result = locksmith::converge(
+            let result = locksmith::converge_in(
+                locksmith::FileRoots {
+                    lockfile_dir: &lockfile_dir,
+                    home_dir: home.as_deref(),
+                },
                 &baseline,
                 &candidate,
                 &changes,

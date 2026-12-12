@@ -36,6 +36,7 @@ pub(super) fn converge(
         &overrides,
         registry,
         patch::ManifestNeutralPatches::from_recorded(after, patches, donor),
+        inputs.file_roots,
     )?;
 
     let mut output: Option<Value> = None;

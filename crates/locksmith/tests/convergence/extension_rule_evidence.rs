@@ -1326,6 +1326,88 @@ fn changed_optional_file_selector_preserves_the_matching_local_artifact() {
 }
 
 #[test]
+fn file_overrides_match_the_archive_relative_to_the_lockfile_directory() {
+    use locksmith::{ConvergeOptions, FileRoots, WorkspaceConfig, converge_in};
+    let parent = std::env::temp_dir();
+    let home = parent.join("user-home");
+    let root = parent.join("project");
+    let roots = FileRoots {
+        lockfile_dir: &root,
+        home_dir: Some(&home),
+    };
+    let absolute = format!("file:{}/vendor/leaf.tgz", home.display());
+    let evidence = host_declaration(json!({"extra":"^1"}));
+    let (_, baseline) = configured_edge("dependencies", None, "1.0.0", None, false);
+    for invalid in [
+        FileRoots {
+            lockfile_dir: std::path::Path::new("project"),
+            ..roots
+        },
+        FileRoots {
+            home_dir: Some(std::path::Path::new("user-home")),
+            ..roots
+        },
+    ] {
+        assert!(matches!(
+            converge_in(invalid, &baseline, &baseline, &[], Default::default()),
+            Err(LockfileError::InvalidDocument(_))
+        ));
+    }
+    for (version, selector, spec, accepted) in [
+        ("12.29.0", "host>extra:prod", absolute.as_str(), true),
+        ("11.28.13", "host>extra", "file:~/vendor/leaf.tgz", true),
+        ("11.29.0", "host>extra", "file:~/vendor/leaf.tgz", false),
+        ("12.22.0", "host>extra:prod", "file:~/vendor/leaf.tgz", true),
+        (
+            "12.23.0",
+            "host>extra:prod",
+            "file:~/vendor/leaf.tgz",
+            false,
+        ),
+    ] {
+        let runner = version.parse().unwrap();
+        let settings = json!({"overrides":{selector:spec}});
+        let before = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+        let after = WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            registry: Some(&evidence),
+            ..Default::default()
+        };
+        for (pin, correct) in [
+            ("file:../user-home/vendor/leaf.tgz", true),
+            ("file:vendor/leaf.tgz", false),
+        ] {
+            let (_, installed) = configured_edge(
+                "dependencies",
+                None,
+                pin,
+                Some(settings["overrides"].clone()),
+                false,
+            );
+            let mut doc = installed.project().unwrap().clone();
+            doc["packages"][format!("extra@{pin}")] =
+                json!({"version":"1.0.0","resolution":{"tarball":pin,"integrity":HOST_INTEGRITY}});
+            let installed = parse(doc);
+            assert!(converge(&baseline, &installed, &[], options).is_err());
+            let result = converge_in(roots, &baseline, &installed, &[], options);
+            assert_eq!(
+                result.is_ok(),
+                accepted && correct,
+                "{version} {spec} {pin}: {result:?}"
+            );
+            if let Ok(output) = result {
+                assert_eq!(
+                    output.project().unwrap()["snapshots"]["host@1.0.0"]["dependencies"]["extra"],
+                    pin
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn ranged_parent_rules_check_the_retained_file_artifact() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
     let runner = "12.29.0".parse().unwrap();

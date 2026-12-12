@@ -254,7 +254,7 @@ impl Projector<'_> {
                 )
             };
             let fits = |spec: &str, pin: &str, doc: &Value, config| {
-                catalog::snapshot_selector_matches(doc, config, name, spec, pin)
+                catalog::snapshot_selector_matches(doc, config, name, spec, pin, self.file_roots)
             };
             let can_retain = |spec: &str| {
                 !peer_names.contains(name)

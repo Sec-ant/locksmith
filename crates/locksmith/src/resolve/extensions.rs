@@ -38,7 +38,7 @@ fn plan(
     installed: Option<&Value>,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
-    plan_inner(graph.document(), cfg, installed, None, None, registry)
+    plan_inner(graph.document(), cfg, installed, None, None, registry, None)
 }
 
 /// Convergence carries the previously checked source policy and graph into
@@ -48,6 +48,7 @@ pub(crate) fn plan_converge(
     cfg: &WorkspaceConfig,
     installed: Option<&Value>,
     baseline: (&Value, &WorkspaceConfig),
+    file_roots: Option<crate::FileRoots<'_>>,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<Plan, LockfileError> {
     plan_inner(
@@ -57,6 +58,7 @@ pub(crate) fn plan_converge(
         None,
         Some(baseline),
         registry,
+        file_roots,
     )
 }
 
@@ -74,6 +76,7 @@ pub(crate) fn plan_scoped(
         Some(graph.closure()),
         None,
         registry,
+        None,
     )
 }
 
@@ -112,7 +115,7 @@ impl Constraint<'_> {
     /// Authorize a selector rewrite or verify a retention-only witness.
     fn rewrite_selector(
         &self,
-        doc: &Value,
+        (doc, file_roots): (&Value, Option<crate::FileRoots<'_>>),
         cfg: &WorkspaceConfig,
         registry: Option<&crate::RegistryMetadata>,
         key: &str,
@@ -168,7 +171,7 @@ impl Constraint<'_> {
                         name,
                         spec,
                     )?
-                    && !snapshot_selector_matches(doc, cfg, name, &selected, pin)
+                    && !snapshot_selector_matches(doc, cfg, name, &selected, pin, file_roots)
                 {
                     return Err(crate::model::error::missing(
                         &["snapshots", key, name],
@@ -210,17 +213,17 @@ impl Constraint<'_> {
                         (Some((recorded, reference)), Some(spec)) => {
                             (recorded == *group
                                 || recorded == "optionalDependencies" && *shadowed_optional)
-                                && (snapshot_selector_matches(doc, cfg, name, spec, reference)
-                                    || super::published::registry_tag(cfg, name, spec).is_some_and(
-                                        |(target, _)| {
-                                            pin::version_from_pin(
-                                                name,
-                                                target,
-                                                pin::package_key(reference),
-                                            )
-                                            .is_some_and(|v| cfg.valid_version(v))
-                                        },
-                                    ))
+                                && (snapshot_selector_matches(
+                                    doc, cfg, name, spec, reference, file_roots,
+                                ) || super::published::registry_tag(cfg, name, spec)
+                                    .is_some_and(|(target, _)| {
+                                        pin::version_from_pin(
+                                            name,
+                                            target,
+                                            pin::package_key(reference),
+                                        )
+                                        .is_some_and(|v| cfg.valid_version(v))
+                                    }))
                         }
                         (Some(_), None) => false,
                     };
@@ -285,6 +288,7 @@ fn plan_inner(
     reachable: Option<&graph::DependencyClosure>,
     baseline: Option<(&Value, &WorkspaceConfig)>,
     registry: Option<&crate::RegistryMetadata>,
+    file_roots: Option<crate::FileRoots<'_>>,
 ) -> Result<Plan, LockfileError> {
     let mut plan = Plan::default();
     let Some(extensions) = cfg
@@ -549,7 +553,7 @@ fn plan_inner(
                 authored_group,
                 peer_metadata,
                 spec,
-            }) = constraint.rewrite_selector(doc, cfg, registry, key, name, edge)?
+            }) = constraint.rewrite_selector((doc, file_roots), cfg, registry, key, name, edge)?
             else {
                 continue;
             };
@@ -638,7 +642,9 @@ fn plan_inner(
                 None
             };
             let spec = exact.as_deref().unwrap_or(spec);
-            if edge.is_some_and(|(_, pin)| snapshot_selector_matches(doc, cfg, name, spec, pin)) {
+            if edge.is_some_and(|(_, pin)| {
+                snapshot_selector_matches(doc, cfg, name, spec, pin, file_roots)
+            }) {
                 continue;
             }
             // Publication-backed ranges must be checked even when the
@@ -904,6 +910,7 @@ mod authored_group_contract {
                 Some(&donor),
                 (&base, &before),
                 None,
+                None,
             );
             if tag == "stable" {
                 assert!(result.unwrap().is_empty());
@@ -939,6 +946,7 @@ mod authored_group_contract {
                 &after,
                 Some(&donor),
                 (&base, &before),
+                None,
                 Some(&registry),
             );
             assert_eq!(result.is_ok(), accepted, "{version}");
@@ -1394,6 +1402,7 @@ mod role_evidence_tests {
                 Some(donor),
                 (&doc, &cfg),
                 None,
+                None,
             )
         };
         assert!(check(&doc, &doc).unwrap().is_empty());
@@ -1427,21 +1436,24 @@ mod role_evidence_tests {
             &cfg,
             "leaf",
             "file:./vendor/leaf",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
         assert!(!snapshot_selector_matches(
             &doc,
             &cfg,
             "leaf",
             "file:vendor/other",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
         assert!(!snapshot_selector_matches(
             &doc,
             &cfg,
             "leaf",
             "file:vendor/leaf",
-            "1.0.0"
+            "1.0.0",
+            None
         ));
         doc["packages"]["leaf@file:vendor/leaf"]["resolution"]["directory"] = "vendor/other".into();
         assert!(!snapshot_selector_matches(
@@ -1449,7 +1461,8 @@ mod role_evidence_tests {
             &cfg,
             "leaf",
             "file:vendor/leaf",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
         let directory = json!({"packages":{"leaf@file:vendor/leaf":{"resolution":{"type":"directory","directory":"vendor/leaf"}}},"snapshots":{"leaf@file:vendor/leaf":{}}});
         assert!(!snapshot_selector_matches(
@@ -1457,7 +1470,8 @@ mod role_evidence_tests {
             &cfg,
             "leaf",
             "file:/vendor/leaf",
-            "file:vendor/leaf"
+            "file:vendor/leaf",
+            None
         ));
         let archive = json!({"packages":{"leaf@file:vendor/leaf.tgz":{"resolution":{"tarball":"file:vendor/leaf.tgz"}}},"snapshots":{"leaf@file:vendor/leaf.tgz":{}}});
         assert!(snapshot_selector_matches(
@@ -1465,14 +1479,16 @@ mod role_evidence_tests {
             &cfg,
             "leaf",
             "file:./vendor/leaf.tgz",
-            "file:vendor/leaf.tgz"
+            "file:vendor/leaf.tgz",
+            None
         ));
         assert!(!snapshot_selector_matches(
             &archive,
             &cfg,
             "leaf",
             "file:vendor/other.tgz",
-            "file:vendor/leaf.tgz"
+            "file:vendor/leaf.tgz",
+            None
         ));
     }
 
@@ -1590,6 +1606,7 @@ mod role_evidence_tests {
                 &cfg,
                 Some(&doc),
                 (&doc, &cfg),
+                None,
                 Some(&registry)
             )
             .unwrap()
@@ -1616,6 +1633,7 @@ mod role_evidence_tests {
                 &cfg,
                 Some(&next),
                 (&doc, &cfg),
+                None,
                 Some(&registry)
             )
             .unwrap()
@@ -1678,6 +1696,7 @@ mod role_evidence_tests {
                 &cfg,
                 Some(&doc),
                 (&doc, &cfg),
+                None,
                 Some(&registry)
             )
             .unwrap()
@@ -1691,6 +1710,7 @@ mod role_evidence_tests {
                 &cfg,
                 Some(&doc),
                 (&changed_base, &cfg),
+                None,
                 Some(&registry)
             )
             .is_err()
@@ -1702,6 +1722,7 @@ mod role_evidence_tests {
                 &cfg,
                 Some(&doc),
                 (&changed_base, &cfg),
+                None,
                 Some(&registry)
             )
             .is_err()

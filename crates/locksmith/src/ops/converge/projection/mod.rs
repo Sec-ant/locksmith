@@ -229,6 +229,7 @@ pub(super) fn apply(
     let mut unprojected = BTreeSet::new();
     if !affected.is_empty() {
         let mut walk = Projector {
+            file_roots: inputs.file_roots,
             docs: [base, donor],
             policy,
             config: after,
@@ -426,6 +427,7 @@ impl SnapshotEdit {
 }
 
 struct Projector<'a> {
+    file_roots: Option<crate::FileRoots<'a>>,
     docs: [&'a Value; 2],
     policy: config::ResolutionCompatibility<'a>,
     config: &'a WorkspaceConfig,

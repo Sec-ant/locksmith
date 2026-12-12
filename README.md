@@ -176,6 +176,8 @@ Add the library with `cargo add es-locksmith` and import it as `locksmith` ([cra
 
 Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
 
+Use `converge_in` with `FileRoots` to compare absolute `file:` selectors with pins relative to the lockfile directory. Providing the home directory also allows matching transitive `~/` selectors on pnpm 9–10, 11.x before 11.29, and 12.x before 12.23. The CLI supplies these directories automatically.
+
 ```rust
 use locksmith::{Lockfile, LockfileError, merge};
 

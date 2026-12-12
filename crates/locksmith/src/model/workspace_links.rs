@@ -66,6 +66,38 @@ pub(crate) fn same_path_target(left: &str, right: &str) -> bool {
     left == right || local_path_identity(left) == local_path_identity(right)
 }
 
+/// Absolute directories used to interpret local file selectors from a workspace.
+/// No files are opened and symlinks are not followed.
+#[derive(Debug, Clone, Copy)]
+pub struct FileRoots<'a> {
+    /// Directory containing pnpm-lock.yaml.
+    pub lockfile_dir: &'a std::path::Path,
+    /// Home directory used by pnpm for `~/` selectors, when known.
+    pub home_dir: Option<&'a std::path::Path>,
+}
+
+impl FileRoots<'_> {
+    fn resolve(self, id: LocalPathIdentity) -> LocalPathIdentity {
+        let (root, relative) = match &id {
+            LocalPathIdentity::Workspace(path) => (self.lockfile_dir, path),
+            LocalPathIdentity::Home(path) if let Some(home) = self.home_dir => (home, path),
+            _ => return id,
+        };
+        root.join(relative)
+            .to_str()
+            .map(local_path_identity)
+            .unwrap_or(id)
+    }
+}
+
+pub(crate) fn same_file_target(left: &str, right: &str, roots: Option<FileRoots<'_>>) -> bool {
+    if left == right {
+        return true;
+    }
+    let (left, right) = (local_path_identity(left), local_path_identity(right));
+    left == right || roots.is_some_and(|roots| roots.resolve(left) == roots.resolve(right))
+}
+
 /// Split a file locator at the recorded path. pnpm can strip literal trailing
 /// parentheses from a package key, including groups that look like peers.
 pub(crate) fn recorded_file<'a>(

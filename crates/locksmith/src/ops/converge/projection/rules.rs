@@ -632,6 +632,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
     changed: &BTreeSet<&str>,
     registry: Option<&crate::RegistryMetadata>,
     neutral_patches: patch::ManifestNeutralPatches,
+    file_roots: Option<crate::FileRoots<'_>>,
 ) -> Result<(), LockfileError> {
     let previous = manifest::Overrides::new(base, before);
     let current = manifest::Overrides::new(donor, after);
@@ -832,11 +833,13 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                         .group()
                         .is_none_or(|expected| expected == group)
                         && (!published_group.ordinary(true)
-                            || catalog::direct_snapshot_artifact_matches(donor, name, s, p)
-                                .unwrap_or_else(|| {
-                                    !checkable_registry_selector(after, s)
-                                        || catalog::accepts_pin(name, s, p, donor, after)
-                                }))
+                            || catalog::direct_snapshot_artifact_matches(
+                                donor, name, s, p, file_roots,
+                            )
+                            .unwrap_or_else(|| {
+                                !checkable_registry_selector(after, s)
+                                    || catalog::accepts_pin(name, s, p, donor, after)
+                            }))
                 }
                 _ => true,
             };
@@ -859,7 +862,15 @@ fn check_installed_rules(
     changed: &BTreeSet<&str>,
     registry: Option<&crate::RegistryMetadata>,
 ) -> Result<(), LockfileError> {
-    check_installed_rules_with_patches(docs, configs, policy, changed, registry, Default::default())
+    check_installed_rules_with_patches(
+        docs,
+        configs,
+        policy,
+        changed,
+        registry,
+        Default::default(),
+        None,
+    )
 }
 
 #[cfg(test)]

@@ -54,6 +54,7 @@ pub struct ConvergeOptions<'a> {
 struct ChangeSet<'a> {
     manifests: &'a [ManifestChange<'a>],
     recorded: &'a BTreeSet<String>,
+    file_roots: Option<crate::FileRoots<'a>>,
 }
 
 impl ChangeSet<'_> {
@@ -106,10 +107,53 @@ pub fn converge(
     changes: &[ManifestChange<'_>],
     options: ConvergeOptions<'_>,
 ) -> Result<Lockfile, LockfileError> {
+    converge_project(baseline, candidate, changes, options, None)
+}
+
+/// Use the project's [`FileRoots`](crate::FileRoots) to compare `file:`
+/// selectors with pnpm's lockfile-relative artifact references during
+/// [`converge`]. This comparison is lexical and performs no filesystem I/O.
+/// Transitive `~/` selectors can be matched against the supplied home with
+/// pnpm 9–10, 11 before 11.29, and 12 before 12.23.
+///
+/// # Errors
+/// Returns the same errors as [`converge`], or an invalid document error
+/// if a supplied directory is relative.
+pub fn converge_in(
+    mut file_roots: crate::FileRoots<'_>,
+    baseline: &Lockfile,
+    candidate: &Lockfile,
+    changes: &[ManifestChange<'_>],
+    options: ConvergeOptions<'_>,
+) -> Result<Lockfile, LockfileError> {
+    if !file_roots.lockfile_dir.is_absolute()
+        || file_roots.home_dir.is_some_and(|home| !home.is_absolute())
+    {
+        return Err(LockfileError::InvalidDocument(
+            "file roots must be absolute".into(),
+        ));
+    }
+    if options
+        .configuration
+        .is_none_or(|cfg| !cfg.runner_semantics().supports_transitive_home_files())
+    {
+        file_roots.home_dir = None;
+    }
+    converge_project(baseline, candidate, changes, options, Some(file_roots))
+}
+
+fn converge_project(
+    baseline: &Lockfile,
+    candidate: &Lockfile,
+    changes: &[ManifestChange<'_>],
+    options: ConvergeOptions<'_>,
+    file_roots: Option<crate::FileRoots<'_>>,
+) -> Result<Lockfile, LockfileError> {
     let empty_recorded = BTreeSet::new();
     let inputs = ChangeSet {
         manifests: changes,
         recorded: options.recorded_baselines.unwrap_or(&empty_recorded),
+        file_roots,
     };
     let root = changes
         .iter()
@@ -275,6 +319,7 @@ fn finish_converged_project(
             config,
             candidate.project(),
             (base, options.baseline_configuration.unwrap_or(config)),
+            inputs.file_roots,
             options.registry,
         )?;
         if !plan.is_empty() {
@@ -298,6 +343,7 @@ fn finish_converged_project(
                     config,
                     candidate.project(),
                     (base, options.baseline_configuration.unwrap_or(config)),
+                    inputs.file_roots,
                     options.registry,
                 )?;
             }
@@ -675,6 +721,7 @@ mod finishing_contracts {
             ChangeSet {
                 manifests: &[],
                 recorded: &BTreeSet::new(),
+                file_roots: None,
             },
         )
         .unwrap();
@@ -717,6 +764,7 @@ mod finishing_contracts {
         let inputs = ChangeSet {
             manifests: &[],
             recorded: &BTreeSet::new(),
+            file_roots: None,
         };
         // Independently prove the original mixed assignment has no common witness.
         assert!(
@@ -791,6 +839,7 @@ mod finishing_contracts {
             ChangeSet {
                 manifests: &[],
                 recorded: &BTreeSet::new(),
+                file_roots: None,
             },
         )
         .unwrap();
@@ -823,6 +872,7 @@ mod finishing_contracts {
                 ChangeSet {
                     manifests: &[],
                     recorded: &BTreeSet::new(),
+                    file_roots: None,
                 },
             )
             .unwrap();
@@ -849,6 +899,7 @@ mod finishing_contracts {
             ChangeSet {
                 manifests: &[],
                 recorded: &BTreeSet::new(),
+                file_roots: None,
             },
         )
         .unwrap();
@@ -873,6 +924,7 @@ mod finishing_contracts {
             ChangeSet {
                 manifests: &[],
                 recorded: &BTreeSet::new(),
+                file_roots: None,
             },
         )
         .unwrap_err();
@@ -901,6 +953,7 @@ mod finishing_contracts {
             ChangeSet {
                 manifests: &[],
                 recorded: &BTreeSet::new(),
+                file_roots: None,
             },
         )
         .unwrap();
