@@ -754,6 +754,7 @@ pub(in crate::ops::converge) fn check_installed_rules_with_patches(
                     [base, donor],
                     [&previous, &current],
                     [key, key],
+                    (parent, version),
                     name,
                 )
             {

@@ -454,12 +454,10 @@ pub(crate) fn retains_omission(
     [base, donor]: [&Value; 2],
     [before, after]: [&manifest::Overrides<'_>; 2],
     [old, next]: [&str; 2],
+    (parent, version): (&str, &str),
     name: &str,
 ) -> bool {
     let release = pin::package_key(old);
-    let Some((parent, locator)) = pin::package_parts(release) else {
-        return false;
-    };
     if pin::package_key(next) != release
         || patch::hash_in_key(old) != patch::hash_in_key(next)
         || base["packages"][release]["resolution"] != donor["packages"][release]["resolution"]
@@ -478,16 +476,12 @@ pub(crate) fn retains_omission(
     }) {
         return false;
     }
-    let version = if locator.starts_with("file:") {
-        donor["packages"][release]["version"]
-            .as_str()
-            .unwrap_or(locator)
-    } else {
-        locator
-    };
+    let locator = release
+        .strip_prefix(parent)
+        .and_then(|tail| tail.strip_prefix('@'));
     let previous = before.relevant(name, parent, version);
     let current = after.relevant(name, parent, version);
-    if locator.starts_with("file:") {
+    if locator.is_some_and(|spec| spec.starts_with("file:")) {
         return (!previous.is_empty() || !current.is_empty())
             && previous.iter().chain(&current).all(|rule| {
                 rule.requires_authored_group() && !rule.excludes_group("optionalDependencies")
@@ -495,7 +489,8 @@ pub(crate) fn retains_omission(
     }
     // A new production-only override cannot introduce an undeclared
     // dependency. An earlier rule could have suppressed a required edge.
-    after.configuration().valid_version(locator)
+    locator == Some(version)
+        && after.configuration().valid_version(version)
         && previous.is_empty()
         && !current.is_empty()
         && current
@@ -2203,6 +2198,7 @@ mod declaration_contracts {
                     &manifest::Overrides::new(after, &cfg),
                 ],
                 [key, instance],
+                ("local", "1.0.0"),
                 "leaf",
             )
         };
@@ -2215,6 +2211,7 @@ mod declaration_contracts {
                 &manifest::Overrides::new(&after, &after_cfg)
             ],
             ["local@1.0.0", "local@1.0.0"],
+            ("local", "1.0.0"),
             "leaf",
         ));
         assert!(!check(

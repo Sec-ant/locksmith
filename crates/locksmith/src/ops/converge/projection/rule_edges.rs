@@ -204,6 +204,7 @@ impl Projector<'_> {
                     [base, donor],
                     [&self.baseline_overrides, &self.overrides],
                     [old, next],
+                    (parent_name, version),
                     name,
                 )
             {
