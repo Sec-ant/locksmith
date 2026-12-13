@@ -57,15 +57,6 @@ fn manifest_batches_bound_retained_raw_bytes() {
     assert_eq!(manifest_batches(&[]).count(), 0);
 }
 
-pub fn manifests(
-    project: &Project,
-    blobs: &mut Blobs,
-    tree: &str,
-    prefix: &str,
-) -> Result<BTreeMap<String, Value>> {
-    manifests_with_depth(project, blobs, tree, prefix, 0)
-}
-
 pub fn manifests_with_depth(
     project: &Project,
     blobs: &mut Blobs,
@@ -185,10 +176,6 @@ pub struct Members {
     has_globstar: bool,
 }
 impl Members {
-    pub fn new(project: &Project) -> Result<Self> {
-        Self::new_with_depth(project, 0, Path::new(""))
-    }
-
     pub fn new_with_depth(project: &Project, max_parent_depth: usize, root: &Path) -> Result<Self> {
         let semantics = locksmith::RunnerSemantics::for_version(project.pnpm_version.as_ref());
         let walker = match semantics.workspace_glob() {
@@ -704,6 +691,27 @@ impl Members {
             }
         }
         descend.iter().any(|p| p.matches_with(path, GLOB_OPTIONS)) || self.contains(path)
+    }
+
+    /// Match conflict paths from Git against the same parent-relative glob
+    /// roots used by committed_paths, even when a manifest was deleted.
+    pub fn contains_repo_manifest(&self, path: &str) -> bool {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        MANIFEST_NAMES.contains(&name)
+            && self.descend.keys().any(|alias| {
+                let alias = Path::new(alias);
+                self.root
+                    .ancestors()
+                    .nth(alias.components().count())
+                    .and_then(|root| Path::new(dir).strip_prefix(root).ok())
+                    .is_some_and(|relative| {
+                        let logical = alias.join(relative);
+                        let path = logical
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/");
+                        self.contains(path.trim_end_matches('/'))
+                    })
+            })
     }
 
     pub fn contains(&self, dir: &str) -> bool {

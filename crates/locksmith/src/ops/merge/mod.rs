@@ -8,7 +8,7 @@ use serde_json::{Map, json};
 
 use crate::{
     Conflict, ConflictKind, DocumentKind, Lockfile, LockfileError, MergeContext, MergeInput, Value,
-    model::graph, model::schema,
+    model::{config::ResolutionCompatibility, graph, manifest, schema},
 };
 
 /// The three inputs of a contextual merge, including the bootstrap graph selected
@@ -56,6 +56,67 @@ impl ContextualMerge<'_> {
 }
 
 impl MergeContext<'_> {
+    /// Check a text merge against the final workspace and its parsed parents
+    /// (ours, theirs). The caller still applies peer policy. A rejected candidate
+    /// needs resolution from the original inputs.
+    ///
+    /// # Errors
+    /// Returns a validation error for invalid project data or an unreadable linked manifest.
+    pub fn accepts_candidate(
+        &self,
+        candidate: &Lockfile,
+        [ours, theirs]: [&Lockfile; 2],
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+    ) -> Result<bool, LockfileError> {
+        if self.configuration.resolution.has_pnpmfile()
+            || ours.environment() != theirs.environment()
+            || candidate.environment() != ours.environment()
+        {
+            return Ok(false);
+        }
+        let [doc, left, right] = crate::resolve::project_documents([candidate, ours, theirs])?;
+        if !self.inherited_records(doc, left, right) {
+            return Ok(false);
+        }
+        candidate.validate_workspace(
+            self.manifests,
+            &BTreeSet::new(),
+            self.configuration,
+            self.patches,
+            crate::ValidateOptions::default(),
+            read_linked,
+        )?;
+        // Required paths can appear or disappear even when neither parent
+        // changed the snapshot itself.
+        graph::optional_flags_match(doc)
+    }
+
+    // A whole record can still carry an old pin. Check the rules of the
+    // branch that supplied it, without invalidating unrelated dependencies.
+    fn inherited_records(&self, doc: &Value, left: &Value, right: &Value) -> bool {
+        let [_, ours, theirs] = self.configurations;
+        let config = self.configuration;
+        let final_rules = &manifest::Overrides::new(doc, config);
+        let parents = [(left, ours), (right, theirs)].map(|(source, settings)| {
+            let same_runner = !settings.changes_pnpm_version(config);
+            let policy = ResolutionCompatibility::new(settings, config, source);
+            let compatible =
+                manifest::Overrides::new(source, settings).record_compatibility(final_rules);
+            move |section: &str, key: &str, record: &Value| {
+                same_runner
+                    && source[section].get(key) == Some(record)
+                    && policy.unchanged(key)
+                    && compatible(key, record)
+            }
+        });
+        ["packages", "snapshots"].into_iter().all(|section| {
+            graph::section(doc, section)
+                .into_iter()
+                .flatten()
+                .all(|(key, record)| parents.iter().any(|accepts| accepts(section, key, record)))
+        })
+    }
+
     /// Merge parsed locks and report independent registry requests from the same resolution phase together.
     /// The caller can supply the requested registry metadata in one pass. A workspace loaded
     /// by [`crate::MergeTarget`] can reuse its bootstrap selection through [`crate::ContextualMerge::merge_with_requests`].

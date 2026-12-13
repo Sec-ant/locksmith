@@ -94,7 +94,7 @@ pub struct Cli {
     )]
     pub directory: Option<PathBuf>,
 
-    /// Allow parent workspace paths in converge, revision repair, inspect, and validate --workspace
+    /// Allow parent workspace paths in driver, converge, revision repair, inspect, and validate --workspace
     #[arg(
         long = "workspace-root",
         value_name = "DIR",
