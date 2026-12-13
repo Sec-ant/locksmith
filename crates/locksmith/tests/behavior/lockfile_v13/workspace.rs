@@ -554,3 +554,80 @@ fn separate_project_metadata_survives_opted_in_resolution_settings() {
             .unwrap();
     }
 }
+
+#[test]
+fn an_override_updates_both_the_workspace_pin_and_its_injected_directory() {
+    for runner in ["12.19.0", "12.29.0"] {
+        let config = |version: &str| {
+            let settings = json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false,"overrides":{"leaf":version}});
+            WorkspaceConfig::from_pnpm_version(&settings, &runner.parse().unwrap()).unwrap()
+        };
+        let settings = |version: &str| {
+            if runner == "12.19.0" {
+                return json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false,"overrides":{"leaf":version}});
+            }
+            json!({
+                "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
+                "dedupePeerDependents":true,"excludeLinksFromLockfile":false,
+                "linkWorkspacePackages":false,"overrides":{"leaf":version}
+            })
+        };
+        let old = config("1.0.0");
+        let new = config("^2");
+        // Each installation can keep a different valid release of a sibling.
+        let sibling = if runner == "12.19.0" {
+            json!("3.0.0")
+        } else {
+            json!({"specifier":"^3","version":"3.0.0"})
+        };
+        let original = lock(json!({
+            "lockfileVersion":"13.0","settings":settings("1.0.0"),
+            "projects":{".":{"dependencies":{"lib":{"specifier":"workspace:*","injected":true}}},
+                "lib":{"dependencies":{"leaf":"1.0.0","stable":"1.0.0","sibling":{"specifier":"^3","version":"3.1.0"}}}},
+            "packages":{"lib@file:lib":{"dependencies":{"leaf":"1.0.0","stable":"1.0.0","sibling":sibling}},
+                "stable@1.0.0":{"integrity":"sha512-stable"},
+                "sibling@3.0.0":{"integrity":"sha512-three"},
+                "sibling@3.1.0":{"integrity":"sha512-newer"},
+                "leaf@1.0.0":{"integrity":"sha512-one"}}
+        }));
+        let upgraded = lock(json!({
+            "lockfileVersion":"13.0","settings":settings("^2"),
+            "projects":{".":{"dependencies":{"leaf":{"specifier":"^2","version":"2.0.0"}}}},
+            "packages":{"leaf@2.0.0":{"integrity":"sha512-two"}}
+        }));
+        let manifests = BTreeMap::from([
+            (
+                ".".into(),
+                json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}}),
+            ),
+            (
+                "lib".into(),
+                json!({"name":"lib","version":"1.0.0","dependencies":{"leaf":"1.0.0","stable":"1.0.0","sibling":"^3"}}),
+            ),
+        ]);
+        let ctx = locksmith::MergeContext {
+            target: locksmith::MergeTarget::Theirs,
+            manifests: &manifests,
+            configurations: [&old, &new, &old],
+            configuration: &new,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let output = locksmith::merge(&original, &upgraded, &original, Some(&ctx)).unwrap();
+        let installed = Lockfile::parse(&roundtrip(&output)).unwrap();
+        installed
+            .validate_workspace(
+                &manifests,
+                &BTreeSet::new(),
+                &new,
+                &BTreeMap::new(),
+                Default::default(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(
+            installed.project().unwrap()["snapshots"]["lib@file:lib"]["dependencies"],
+            json!({"leaf":"2.0.0","stable":"1.0.0","sibling":"3.0.0"})
+        );
+    }
+}

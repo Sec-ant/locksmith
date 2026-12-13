@@ -32,6 +32,36 @@ fn same_direct_peer_context(
         })
 }
 
+// An injected workspace member is both a project and a directory package.
+// A changed override may replace a child while the directory still comes
+// from the other branch. Carry the project's effective request only when
+// the directory selected the same release (peer contexts may differ).
+fn sync_directory_specifiers(specs: &mut Value, body: &Value, project: &Value, pins_only: bool) {
+    for group in ["dependencies", "optionalDependencies"] {
+        for (name, spec) in specs
+            .get_mut(group)
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flatten()
+        {
+            let dep = &project[group][name];
+            if let Some((child, version)) = body[group][name].as_str().zip(dep["version"].as_str())
+                && pin::package_or_link(child) == pin::package_or_link(version)
+                && let Some(request) = dep["specifier"].as_str()
+            {
+                let effective = if pins_only {
+                    pin::package_or_link(child)
+                } else {
+                    request
+                };
+                if spec != effective {
+                    *spec = effective.into();
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn assemble(
     output: &mut Value,
     sources: &GraphSources<'_>,
@@ -267,6 +297,17 @@ pub(super) fn assemble(
                         pending.push(peers.typed_snapshot_key(name, locator));
                     }
                 }
+            }
+            if schema::is_v13(output)
+                && let Some(path) = package["resolution"]["directory"].as_str()
+                && let Some(project) = output["importers"].get(graph::linked_importer(".", path))
+                && let Some(specs) = package.get_mut("specifiers")
+            {
+                let pins_only = sources
+                    .configuration
+                    .runner_semantics()
+                    .v13_directory_pins_only();
+                sync_directory_specifiers(specs, &body, project, pins_only);
             }
             output["snapshots"][&key] = body;
             // All peer instances of a release share one package record.
