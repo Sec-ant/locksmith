@@ -202,6 +202,7 @@ pub(super) fn recover<'a>(
                     }
                     if let Some((omitted, linked_peer_encoding)) = match_candidates(
                         &selected,
+                        crate::model::schema::is_v13(doc),
                         plan.names,
                         plan.size,
                         |text| fingerprint.matches(text, &mut prefix),
@@ -389,6 +390,7 @@ fn combinations(n: usize, k: usize, limit: usize) -> usize {
 
 fn match_candidates(
     selected: &[&Candidate<'_>],
+    v13: bool,
     names: &[&str],
     size: usize,
     mut matches: impl FnMut(&str) -> bool,
@@ -398,7 +400,13 @@ fn match_candidates(
     let has_links = selected.iter().any(|choice| choice.path.is_some());
     let encodings: Vec<_> = [LinkedPeerEncoding::Filename, LinkedPeerEncoding::Path]
         .into_iter()
-        .take(if has_links { 2 } else { 1 })
+        .filter(|encoding| {
+            if v13 {
+                *encoding == LinkedPeerEncoding::Path
+            } else {
+                has_links || *encoding == LinkedPeerEncoding::Filename
+            }
+        })
         .map(|encoding| {
             let mut ids: Vec<_> = selected
                 .iter()
@@ -408,7 +416,11 @@ fn match_candidates(
                     } else {
                         &choice.filename
                     };
-                    (names.binary_search(&choice.name).ok(), id)
+                    (
+                        names.binary_search(&choice.name).ok(),
+                        id,
+                        v13 && pin::V13Peers::needs_framing(choice.value),
+                    )
                 })
                 .collect();
             ids.sort_unstable_by(|a, b| a.1.cmp(b.1));
@@ -420,11 +432,16 @@ fn match_candidates(
         if ordinal >= probes.start {
             for (encoding, ids) in &encodings {
                 text.clear();
-                for (_, id) in ids
-                    .iter()
-                    .filter(|(index, _)| index.is_none_or(|i| indices.binary_search(&i).is_err()))
-                {
-                    if !text.is_empty() {
+                // Only the retained candidates determine whether v13 needs
+                // NUL delimiters. An omitted inherited link cannot force them.
+                let retained = ids.iter().filter(|(index, _, _)| {
+                    index.is_none_or(|i| indices.binary_search(&i).is_err())
+                });
+                let framed = retained.clone().any(|(_, _, frame)| *frame);
+                for (_, id, _) in retained {
+                    if framed {
+                        text.push('\0');
+                    } else if !text.is_empty() {
                         text.push_str(")(");
                     }
                     text.push_str(id);

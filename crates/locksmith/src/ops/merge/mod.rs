@@ -224,7 +224,7 @@ fn three_way(
                     });
                 }
             }
-            for (key, value) in context.peers.into_generated() {
+            for (key, value) in context.peers.take_generated() {
                 let snapshots = document
                     .as_object_mut()
                     .expect("document mapping")
@@ -247,6 +247,9 @@ fn three_way(
                     snapshots.insert(key, value);
                 }
             }
+            if schema::is_v13(&document) {
+                context.peers.close_cycles(&mut document);
+            }
             graph::complete(&mut document, kind, None, None, &mut context.conflicts)?;
             if kind == DocumentKind::Project && context.conflicts.is_empty() {
                 graph::refresh_merged_optional(
@@ -266,7 +269,9 @@ fn three_way(
             "merge deleted all lockfile documents".into(),
         ));
     }
-    Ok(Lockfile::with_documents(documents, &[ours, theirs, base]))
+    let mut merged = Lockfile::with_documents(documents, &[ours, theirs, base]);
+    merged.rekey_merged_v13()?;
+    Ok(merged)
 }
 
 struct Context<'a> {

@@ -107,6 +107,10 @@ impl<'a> Merger<'a> {
         ))
     }
 
+    pub(crate) fn take_generated(&mut self) -> BTreeMap<String, Value> {
+        std::mem::take(&mut self.generated)
+    }
+
     pub(crate) fn into_generated(self) -> BTreeMap<String, Value> {
         self.generated
     }

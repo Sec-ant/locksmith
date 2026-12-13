@@ -44,26 +44,8 @@ impl<'a> PeerIndex<'a> {
     }
 
     pub(super) fn cyclic(&self, side: usize, key: &str, name: &str, provider: &str) -> bool {
-        if self.cyclic[side].name(self.documents[side].expect("peer source"), name) {
-            return true;
-        }
-        // A provider can come from a different input than its consumer.
-        let exact = self
-            .documents
-            .iter()
-            .flatten()
-            .any(|doc| doc["snapshots"].get(provider).is_some());
-        let selected = if exact {
-            provider
-        } else {
-            pin::package_key(provider)
-        };
-        self.documents.iter().enumerate().any(|(i, doc)| {
-            doc.is_some_and(|d| {
-                d["packages"].get(pin::package_key(provider)).is_some()
-                    && self.cyclic[i].binding(d, key, name, selected)
-            })
-        })
+        let doc = self.documents[side].expect("peer source");
+        self.cyclic[side].flattens(doc, key, name, provider)
     }
 
     pub(super) fn links(&self, side: usize) -> &WorkspaceLinks {

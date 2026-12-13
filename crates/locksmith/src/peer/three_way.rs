@@ -3,7 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Value, model::graph, model::patch::hash_in_key, model::pin, model::pin::reference};
 
-use super::{Merger, bindings::bindings, identity::encode};
+use super::{
+    Merger,
+    bindings::bindings,
+    identity::{encode, v13_identity},
+};
 
 enum ThreeWay<T> {
     Agreed(T),
@@ -202,40 +206,32 @@ impl<'a> Merger<'a> {
                     merged.insert(name.clone(), value);
                 }
             }
-            // v13 derives the identity from the selected peers. A changed
-            // link path or suffix length can switch between plain and hashed
-            // output even when all three inputs have the same release.
-            let policy = |side: usize| {
-                self.documents[side]
-                    .filter(|doc| crate::model::schema::is_v13(doc))
-                    .map(|doc| {
-                        (
-                            &doc["settings"]["peersSuffixMaxLength"],
-                            &doc["settings"]["dedupePeers"],
-                        )
-                    })
+            let key = if self.documents[..3]
+                .iter()
+                .flatten()
+                .all(|doc| crate::model::schema::is_v13(doc))
+            {
+                // Preserve provider variants until pruning has determined the
+                // final cycles. The v13 reader's key builder applies both
+                // settings from the merged document to the surviving graph.
+                v13_identity(package, patch, &merged, 1000, |_, _| false)
+            } else {
+                let style = contexts.iter().filter_map(|c| c.hash).max();
+                let flat = contexts.iter().any(|c| c.flat);
+                let encoding = contexts
+                    .iter()
+                    .map(|c| c.linked_peer_encoding)
+                    .max()
+                    .expect("input contexts");
+                encode(
+                    package,
+                    patch,
+                    &merged,
+                    style,
+                    flat,
+                    self.linked_peer_encoding.unwrap_or(encoding),
+                )
             };
-            let key =
-                if let ThreeWay::Agreed(Some(selected)) = choose(policy(0), policy(1), policy(2)) {
-                    let side = (0..3).find(|&i| policy(i) == Some(selected))?;
-                    self.rebound_identity(side, package, &contexts[side], &merged, patch)
-                } else {
-                    let style = contexts.iter().filter_map(|c| c.hash).max();
-                    let flat = contexts.iter().any(|c| c.flat);
-                    let encoding = contexts
-                        .iter()
-                        .map(|c| c.linked_peer_encoding)
-                        .max()
-                        .expect("input contexts");
-                    encode(
-                        package,
-                        patch,
-                        &merged,
-                        style,
-                        flat,
-                        self.linked_peer_encoding.unwrap_or(encoding),
-                    )
-                };
             Some((key, merged))
         } else {
             None
@@ -292,6 +288,74 @@ impl<'a> Merger<'a> {
                 return None;
             }
             Some(matches.first()?.as_str().to_owned())
+        }
+    }
+
+    // A cyclic provider may keep its short key while its return edge still
+    // points to a parent from one branch. Redirect only witnessed replacements
+    // of that exact parent when all owners of the provider agree.
+    pub(crate) fn close_cycles(&self, doc: &mut Value) {
+        let mut replacements = BTreeMap::<_, BTreeSet<_>>::new();
+        for ((b, o, t), target) in &self.cache {
+            if let Some(target) = target {
+                for previous in [b, o, t] {
+                    if previous != target && pin::package_key(previous) == pin::package_key(target)
+                    {
+                        replacements
+                            .entry(previous.as_str())
+                            .or_default()
+                            .insert(target.as_str());
+                    }
+                }
+            }
+        }
+        if replacements.is_empty() {
+            return;
+        }
+        let cycles = graph::PeerCycles::default();
+        let snapshots = graph::section(doc, "snapshots");
+        let mut pending = BTreeMap::<_, Vec<_>>::new();
+        for (key, record) in snapshots.into_iter().flatten() {
+            for (group, name, value) in graph::dep_edges(record) {
+                let Some(raw) = value.as_str().filter(|r| r.contains('(')) else {
+                    continue;
+                };
+                let previous = graph::snapshot_key(name, raw, snapshots);
+                if let Some(targets) = replacements.get(previous.as_str())
+                    && cycles.binding(doc, key, name, &previous)
+                {
+                    pending
+                        .entry(key.as_str())
+                        .or_default()
+                        .push((group, name, targets));
+                }
+            }
+        }
+        let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
+        graph::for_each_snapshot_owner(doc, &pending.keys().copied().collect(), |key, id| {
+            owners.entry(key).or_default().insert(id);
+        });
+        let mut updates = Vec::new();
+        for (key, ids) in owners {
+            for &(group, name, targets) in &pending[key] {
+                let selected = ids
+                    .iter()
+                    .map(|id| {
+                        graph::DEPENDENCIES
+                            .into_iter()
+                            .find_map(|g| doc["importers"][id][g][name]["version"].as_str())
+                    })
+                    .collect::<BTreeSet<_>>();
+                if let Some(Some(raw)) = selected.first()
+                    && selected.len() == 1
+                    && targets.contains(graph::snapshot_key(name, raw, snapshots).as_str())
+                {
+                    updates.push((key.to_owned(), group, name.clone(), (*raw).to_owned()));
+                }
+            }
+        }
+        for (key, group, name, raw) in updates {
+            doc["snapshots"][key][group][name] = raw.into();
         }
     }
 

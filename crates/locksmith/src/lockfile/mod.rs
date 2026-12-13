@@ -769,6 +769,15 @@ impl Lockfile {
         result
     }
 
+    pub(crate) fn rekey_merged_v13(&mut self) -> Result<(), LockfileError> {
+        for (&kind, doc) in &mut self.documents {
+            if schema::is_v13(doc) && doc.get("snapshots").is_some() {
+                v13::rekey(Arc::make_mut(doc), kind, &self.sources)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_documents(
         documents: BTreeMap<DocumentKind, Arc<Value>>,
         inputs: &[&Self],

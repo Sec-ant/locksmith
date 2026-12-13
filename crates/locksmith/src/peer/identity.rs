@@ -156,6 +156,21 @@ pub(super) fn v13_peers(
     peers
 }
 
+pub(super) fn v13_identity(
+    package: &str,
+    patch: Option<&str>,
+    target: &BTreeMap<String, String>,
+    limit: u64,
+    flatten: impl Fn(&str, &str) -> bool,
+) -> String {
+    let mut result = package.to_owned();
+    if let Some(hash) = patch {
+        result.push_str(&format!("(patch_hash={hash})"));
+    }
+    v13_peers(target, flatten).append_to(&mut result, limit);
+    result
+}
+
 impl super::Merger<'_> {
     pub(super) fn rebound_identity(
         &self,
@@ -166,31 +181,31 @@ impl super::Merger<'_> {
         patch: Option<&str>,
     ) -> String {
         if let Some(doc) = self.documents[side].filter(|doc| crate::model::schema::is_v13(doc)) {
-            let mut result = pin::package_key(key).to_owned();
-            if let Some(hash) = patch {
-                result.push_str(&format!("(patch_hash={hash})"));
-            }
-            let peers = v13_peers(target, |name, provider| {
-                self.dedupe_peers
-                    || doc["settings"]["dedupePeers"] == true
-                    || (provider.contains('(')
-                        && (self.index.cyclic(side, key, name, provider)
-                            || self
-                                .previous_bindings
-                                .get(provider)
-                                .is_some_and(|bindings| {
-                                    bindings.iter().any(|(n, v)| {
-                                        let (target, version) = canonical_binding(n, v);
-                                        pin::package_parts(pin::package_key(key))
-                                            == Some((target, pin::package_key(version)))
-                                    })
-                                })))
-            });
             let limit = doc["settings"]["peersSuffixMaxLength"]
                 .as_u64()
                 .unwrap_or(1000);
-            peers.append_to(&mut result, limit);
-            result
+            v13_identity(
+                pin::package_key(key),
+                patch,
+                target,
+                limit,
+                |name, provider| {
+                    self.dedupe_peers
+                        || doc["settings"]["dedupePeers"] == true
+                        || (provider.contains('(')
+                            && (self.index.cyclic(side, key, name, provider)
+                                || self
+                                    .previous_bindings
+                                    .get(provider)
+                                    .is_some_and(|bindings| {
+                                        bindings.iter().any(|(n, v)| {
+                                            let (target, version) = canonical_binding(n, v);
+                                            pin::package_parts(pin::package_key(key))
+                                                == Some((target, pin::package_key(version)))
+                                        })
+                                    })))
+                },
+            )
         } else {
             source.identity(
                 key,

@@ -463,18 +463,11 @@ impl Instances {
     }
 }
 
-pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
+fn instances<'a>(
+    doc: &'a Value,
+    sources: &[&Hints],
+) -> Result<(Instances, HashMap<&'a str, usize>)> {
     let cycles = PeerCycles::default();
-    // Snapshot values move into the instance table. Keep the source keys
-    // borrowed for the duration of the pass, without cloning the section.
-    let mut root = doc
-        .as_object()
-        .expect("document mapping")
-        .iter()
-        .filter(|(key, _)| key.as_str() != "snapshots")
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    let mut metadata = take_map(&mut root, "packages")?;
     let mut groups: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
     for (key, snapshot) in entries(doc, "snapshots") {
         let package = pin::package_key(key);
@@ -502,6 +495,39 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
             .collect();
         graph.add_package(package, package, data);
     }
+    Ok((graph, index))
+}
+
+// A new name cycle or a changed setting can alter keys even in a subgraph
+// adopted verbatim from a parent. Keep the exact chosen edges; never infer
+// the targets again from bare versions.
+pub(super) fn rekey(doc: &mut Value, sources: &[&Hints]) -> Result<()> {
+    let (mut graph, index) = instances(doc, sources)?;
+    graph.add_projects(
+        schema::section(doc, "importers")
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let wanted = graph.shorten(&index)?;
+    let keys = graph.keys(doc, &wanted.providers)?;
+    if index.iter().any(|(&old, &i)| old != keys[i]) {
+        graph.materialize(doc.as_object_mut().expect("document mapping"), wanted, keys)?;
+    }
+    Ok(())
+}
+
+pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
+    // Snapshot values move into the instance table. Keep the source keys
+    // borrowed for the duration of the pass, without cloning the section.
+    let mut root = doc
+        .as_object()
+        .expect("document mapping")
+        .iter()
+        .filter(|(key, _)| key.as_str() != "snapshots")
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut metadata = take_map(&mut root, "packages")?;
+    let (mut graph, index) = instances(doc, sources)?;
     graph.add_projects(take_map(&mut root, "importers")?);
     let wanted = graph.shorten(&index)?;
     graph.disambiguate(doc, &index, &wanted)?;

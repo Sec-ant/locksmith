@@ -98,11 +98,16 @@ pub(crate) struct V13Peers<'a> {
 }
 
 impl<'a> V13Peers<'a> {
+    pub(crate) fn needs_framing(reference: &str) -> bool {
+        reference
+            .strip_prefix("link:")
+            .or_else(|| pin::file_pin("", reference).map(|(_, path)| path))
+            .is_some_and(|path| path.contains(['(', ')']))
+    }
+
     pub(crate) fn push(&mut self, id: impl Into<std::borrow::Cow<'a, str>>) {
         let id = id.into();
-        self.framed |= pin::package_parts(pin::package_key(&id))
-            .and_then(|(_, v)| v.strip_prefix("file:"))
-            .is_some_and(|path| path.contains(['(', ')']));
+        self.framed |= Self::needs_framing(&id);
         self.segments.push(id);
     }
 

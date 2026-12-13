@@ -16,6 +16,14 @@ pub(crate) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSe
         .flatten()
         .map(|(n, _)| n.as_str())
         .collect();
+    // A bound optional peer may have only an optional flag, no range.
+    names.extend(
+        schema::section(package, "peerDependenciesMeta")
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| graph::dependency(snapshot, name).is_some()),
+    );
     names.extend(super::transitive(snapshot));
     names
 }
@@ -40,15 +48,7 @@ impl<'a> Cycles<'a> {
             let from = pin::package_parts(package).map_or(package, |p| p.0);
             let tokens = pin::context_tokens(key);
             let metadata = &doc["packages"][package];
-            let mut peers = peer_names(metadata, record);
-            // A bound optional peer may have only an optional flag, no range.
-            peers.extend(
-                schema::section(metadata, "peerDependenciesMeta")
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, _)| name.as_str())
-                    .filter(|name| graph::dependency(record, name).is_some()),
-            );
+            let peers = peer_names(metadata, record);
             for name in peers {
                 let provider = graph::dependency(record, name)
                     .and_then(|(_, value)| pin::SnapshotLocator::from_raw(value))
@@ -68,24 +68,20 @@ impl<'a> Cycles<'a> {
                 }
             }
         }
+        let names = pin::peer_cycles(names.into_iter());
         let mut bindings = HashSet::new();
-        if has_alias {
+        if has_alias || !names.is_empty() {
             let components = pin::peer_cycles(edges.iter().map(|&(from, _, to)| (from, to)));
             for (from, name, to) in edges {
                 if components
                     .get(from)
                     .is_some_and(|id| Some(id) == components.get(to))
                 {
-                    let consumer = pin::package_key(from);
-                    bindings.insert((consumer, name, to));
-                    bindings.insert((consumer, name, pin::package_key(to)));
+                    bindings.insert((from, name, to));
                 }
             }
         }
-        Self {
-            names: pin::peer_cycles(names.into_iter()),
-            bindings,
-        }
+        Self { names, bindings }
     }
 }
 
@@ -101,11 +97,10 @@ impl<'a> PeerCycles<'a> {
     }
 
     pub(crate) fn binding(&self, doc: &'a Value, key: &str, name: &str, provider: &str) -> bool {
-        self.0.get_or_init(|| Cycles::new(doc)).bindings.contains(&(
-            pin::package_key(key),
-            name,
-            provider,
-        ))
+        self.0
+            .get_or_init(|| Cycles::new(doc))
+            .bindings
+            .contains(&(key, name, provider))
     }
 
     pub(crate) fn flattens(&self, doc: &'a Value, key: &str, name: &str, provider: &str) -> bool {

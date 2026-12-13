@@ -152,16 +152,30 @@ fn unique_paths(pairs: impl Iterator<Item = (String, String)>) -> BTreeMap<Strin
         .collect()
 }
 
+fn hints(
+    kind: crate::DocumentKind,
+    sources: &[std::sync::Arc<super::source::Source>],
+) -> Vec<&Hints> {
+    sources
+        .iter()
+        .filter_map(|source| source.v13.get(&kind))
+        .collect()
+}
+
+pub(crate) fn rekey(
+    doc: &mut Value,
+    kind: crate::DocumentKind,
+    sources: &[std::sync::Arc<super::source::Source>],
+) -> Result<()> {
+    write::rekey(doc, &hints(kind, sources))
+}
+
 pub(crate) fn render(
     doc: &Value,
     kind: crate::DocumentKind,
     sources: &[std::sync::Arc<super::source::Source>],
     out: &mut String,
 ) -> Result<()> {
-    let hints = sources
-        .iter()
-        .filter_map(|source| source.v13.get(&kind))
-        .collect::<Vec<_>>();
-    flow::render(write::encode(doc, &hints)?, out);
+    flow::render(write::encode(doc, &hints(kind, sources))?, out);
     Ok(())
 }

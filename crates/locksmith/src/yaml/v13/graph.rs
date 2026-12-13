@@ -268,11 +268,20 @@ impl Instances {
     }
 
     pub(super) fn restore(self, root: &mut Object) -> Result<BTreeMap<String, super::PeerHints>> {
-        let mut bindings = BTreeMap::new();
         let selection = self.resolve()?;
         let doc = Value::Object(std::mem::take(root));
         let keys = self.keys(&doc, &selection.providers)?;
         *root = super::object(doc, "document")?;
+        self.materialize(root, selection, keys)
+    }
+
+    pub(super) fn materialize(
+        self,
+        root: &mut Object,
+        selection: Selection,
+        keys: Vec<String>,
+    ) -> Result<BTreeMap<String, super::PeerHints>> {
+        let mut bindings = BTreeMap::new();
         let packages = root.get("packages").unwrap_or(&Value::Null);
         let unbound = self.unbound(&selection.children, packages);
         let mut snapshots = Object::new();
