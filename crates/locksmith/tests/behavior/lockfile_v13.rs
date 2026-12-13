@@ -237,31 +237,38 @@ fn canonical_flow_escapes_yaml_control_characters() {
 fn pruning_only_the_bootstrap_keeps_the_project_source() {
     let project =
         "# workspace pins\n{\n\t\"lockfileVersion\": \"13.0\",\n\t\"projects\": {\".\": {}},\n}\n";
-    let source = format!(
-        "---\nlockfileVersion: '9.0'\nimporters: {{.: {{configDependencies: {{}}}}}}\npackages:\n  stale@1.0.0:\n    resolution: {{integrity: sha512-stale}}\nsnapshots:\n  stale@1.0.0: {{}}\n--- # project\n{project}"
-    );
-    let config =
-        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap()).unwrap();
-    let repaired = locksmith::repair(
-        &source,
-        &locksmith::RepairContext {
-            manifests: &BTreeMap::from([(".".into(), json!({}))]),
-            configuration: &config,
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: true,
-        },
-    )
-    .unwrap();
-    let text = repaired.to_yaml(Default::default()).unwrap();
-    assert!(
-        text.ends_with(&format!("--- # project\n{project}")),
-        "{text}"
-    );
-    assert!(!text.contains("stale@"));
-    let parsed = Lockfile::parse(&text).unwrap();
-    assert_eq!(parsed.project(), repaired.project());
+    for (marker, ending) in [
+        ("--- # project", "\n"),
+        ("---", "\n"),
+        ("---  ", "\r\n"),
+        ("--- # project", "\r"),
+        ("---", "\r\n"),
+    ] {
+        let original = format!("{marker}\n{project}").replace('\n', ending);
+        let source = format!(
+            "---\nlockfileVersion: '9.0'\nimporters: {{.: {{configDependencies: {{}}}}}}\npackages:\n  stale@1.0.0:\n    resolution: {{integrity: sha512-stale}}\nsnapshots:\n  stale@1.0.0: {{}}\n{original}"
+        );
+        let config =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap()).unwrap();
+        let repaired = locksmith::repair(
+            &source,
+            &locksmith::RepairContext {
+                manifests: &BTreeMap::from([(".".into(), json!({}))]),
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        let text = repaired.to_yaml(Default::default()).unwrap();
+        assert!(text.ends_with(&original), "{text:?}");
+        assert_eq!(text.matches("---").count(), 2);
+        assert!(!text.contains("stale@"));
+        let parsed = Lockfile::parse(&text).unwrap();
+        assert_eq!(parsed.project(), repaired.project());
+    }
 }
 
 #[test]
@@ -400,4 +407,18 @@ fn shared_snapshot_expansion_is_bounded_across_packages() {
        "packages":{"a@1.0.0":record,"b@1.0.0":record}});
     let error = Lockfile::parse(&input.to_string()).unwrap_err();
     assert!(error.to_string().contains("expansion"), "{error}");
+}
+
+#[test]
+fn a_revision_can_be_the_only_recorded_resolution_field() {
+    let input = lock(
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"a":"1.0.0"}}},
+            "packages":{"a@1.0.0":{"resolution":{"revision":"abc"}}}
+        }),
+    );
+    let output = Lockfile::parse(&roundtrip(&input)).unwrap();
+    assert_eq!(
+        output.project().unwrap()["packages"]["a@1.0.0"]["resolution"],
+        json!({"revision":"abc"})
+    );
 }

@@ -220,8 +220,9 @@ pub(super) fn split(
                 field.as_str(),
                 "dependencies" | "optionalDependencies" | PEERS
             ) {
-                let mut edges = take_map(&mut record, &field)?;
-                edges.extend(object(value, &field)?);
+                // NextSnapshotEntry::over adds shared bindings last.
+                let mut edges = object(value, &field)?;
+                edges.extend(take_map(&mut record, &field)?);
                 put(&mut record, &field, edges);
             } else {
                 if !matches!(
@@ -230,7 +231,9 @@ pub(super) fn split(
                 ) {
                     return Err(invalid(format!("unexpected snapshot field {key}/{field}")));
                 }
-                record.insert(field, value);
+                if field != "optional" || record.get("optional").is_none_or(|v| v != true) {
+                    record.insert(field, value);
+                }
             }
         }
         records.push(record.into());
@@ -246,6 +249,10 @@ fn compact_resolution(key: &str, package: &mut Object) -> Result<()> {
         || resolution["type"] == "crate"
     {
         for field in ["integrity", "revision"] {
+            // A revision alone cannot reconstruct a registry resolution.
+            if field == "revision" && resolution.len() == 1 && !package.contains_key("integrity") {
+                break;
+            }
             if let Some(value) = resolution.remove(field) {
                 package.insert(field.into(), value);
             }
@@ -390,7 +397,12 @@ pub(super) fn join(
         metadata.insert("snapshots".into(), variants.into());
         shared
     };
-    if !separate_specifiers
+    let legacy = metadata.get("specifiers").is_some_and(|specs| {
+        specs.get("manifestSource").is_some()
+            || specs.get("dependenciesMeta").is_some()
+            || (separate_specifiers && specs.get("injected").is_none())
+    });
+    if !legacy
         && metadata
             .get("resolution")
             .is_some_and(|r| r["type"] == "directory")

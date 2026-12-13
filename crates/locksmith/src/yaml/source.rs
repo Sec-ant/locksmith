@@ -196,15 +196,33 @@ impl Source {
             };
             let (kind, hints) = document_kind(&mut value, &documents)?;
             if value["lockfileVersion"] == "13.0" {
-                // Parsing splits off standalone separators. A comment on the
-                // marker belongs to the following document when reused whole.
-                if let Some(before) = normalized[..layout.range.start].strip_suffix('\n')
-                    && let Some(marker) = before.lines().next_back()
-                    && marker
+                // v13 reuses only complete documents. Include a separator
+                // removed by document_ranges and restore original byte offsets.
+                let prefix = &normalized[..layout.range.start];
+                let before = prefix.strip_suffix('\n').unwrap_or(prefix);
+                if let Some(last) = before.lines().next_back()
+                    && last
                         .strip_prefix("---")
-                        .is_some_and(|rest| rest.trim_start().starts_with('#'))
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
                 {
-                    layout.range.start -= marker.len() + 1;
+                    layout.range.start = before.len() - last.len();
+                }
+                if !Arc::ptr_eq(&text, &normalized) {
+                    let offset = |n: usize| {
+                        let mut pos = n + (text.len() - text.trim_start_matches('\u{feff}').len());
+                        for (cr, _) in text.match_indices("\r\n") {
+                            if cr >= pos {
+                                break;
+                            }
+                            pos += 1;
+                        }
+                        pos
+                    };
+                    layout = Layout {
+                        text: Arc::clone(&text),
+                        range: offset(layout.range.start)..offset(layout.range.end),
+                        ..Layout::default()
+                    };
                 }
                 v13.insert(kind, hints);
             }
@@ -411,7 +429,9 @@ pub(crate) fn render<'out>(
             output.push_str("---\n");
         }
         output.push_str(raw);
-        if !output.ends_with('\n') {
+        if !output.ends_with('\n')
+            && (kind == DocumentKind::Environment || !schema::is_v13(document))
+        {
             output.push('\n');
         }
         return Ok(&output[start..]);

@@ -53,7 +53,7 @@ pub(super) fn is_document_end(line: &str) -> bool {
 
 pub(super) fn has_document_prefix(part: &str) -> bool {
     part.strip_prefix("---")
-        .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        .is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n']))
         || begins_with_directives(part)
 }
 
