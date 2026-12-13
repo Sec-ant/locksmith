@@ -3,7 +3,6 @@ use crate::{
     DocumentKind, Lockfile, LockfileError, MergeContext, MergeInput, Value,
     lockfile::MAX_COMBINATIONS,
 };
-use std::collections::BTreeMap;
 
 /// Merge YAML using final workspace intent, recovering duplicated snapshots.
 ///
@@ -79,7 +78,7 @@ pub(super) fn resolve(
         }
         combinations *= choice.values.len();
     }
-    let mut reference = BTreeMap::<DocumentKind, String>::new();
+    let mut reference = String::new();
     loop {
         let result = crate::resolve::resolve([&locks[0], &locks[1], &locks[2]], context, bootstrap)
             .map_err(|error| {
@@ -118,14 +117,7 @@ pub(super) fn resolve(
     // Its text is valid and can now be reused byte-for-byte by normal operations.
     drop(locks);
     drop(choices);
-    let mut output = String::new();
-    for (kind, text) in reference {
-        if kind == DocumentKind::Environment || !output.is_empty() {
-            output.push_str("---\n");
-        }
-        output.push_str(&text);
-    }
-    Lockfile::parse(&output)
+    Lockfile::parse(&reference)
 }
 
 struct Choice {

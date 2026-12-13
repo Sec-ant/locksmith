@@ -105,9 +105,10 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     let mut graph = Instances::default();
     let mut packages = Object::new();
     let mut separate_specifiers = BTreeSet::new();
+    let mut remaining = 64 * 1024 * 1024;
     for (key, record) in take_map(root, "packages")? {
         let separate = record.get("specifiers").is_some();
-        let (metadata, variants) = packages::split(&key, object(record, &key)?)?;
+        let (metadata, variants) = packages::split(&key, object(record, &key)?, &mut remaining)?;
         // Match pnpm's file_directory ID. A terminal parenthesis in a
         // directory name must not become a peer suffix in the shared graph.
         let terminated = (key.ends_with(['(', ')'])

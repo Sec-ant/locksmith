@@ -173,7 +173,7 @@ impl Source {
         let mut layouts = BTreeMap::new();
         let mut v13 = BTreeMap::new();
         for range in document_ranges(&normalized) {
-            let (mut value, layout) = if let Some((value, layout)) =
+            let (mut value, mut layout) = if let Some((value, layout)) =
                 super::fast::parse_document(&normalized, range.clone())
             {
                 (value, layout)
@@ -196,6 +196,16 @@ impl Source {
             };
             let (kind, hints) = document_kind(&mut value, &documents)?;
             if value["lockfileVersion"] == "13.0" {
+                // Parsing splits off standalone separators. A comment on the
+                // marker belongs to the following document when reused whole.
+                if let Some(before) = normalized[..layout.range.start].strip_suffix('\n')
+                    && let Some(marker) = before.lines().next_back()
+                    && marker
+                        .strip_prefix("---")
+                        .is_some_and(|rest| rest.trim_start().starts_with('#'))
+                {
+                    layout.range.start -= marker.len() + 1;
+                }
                 v13.insert(kind, hints);
             }
             crate::model::schema::check_document_declarations(kind, &value)?;

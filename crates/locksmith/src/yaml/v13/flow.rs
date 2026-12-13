@@ -125,7 +125,9 @@ fn quoted(out: &mut String, text: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => {
+                write!(out, "\\u{:04x}", c as u32).unwrap()
+            }
             c => out.push(c),
         }
     }

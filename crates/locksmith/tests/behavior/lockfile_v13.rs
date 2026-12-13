@@ -81,6 +81,10 @@ fn rejects_malformed_compact_records_instead_of_dropping_information() {
         json!({"projects":{".":{"dependenciesMeta":false}}}),
         json!({"projects":{".":{"peerDependencies":{}}}}),
         json!({"projects":{".":{"dependencies":[]}}}),
+        json!({"projects":{".":{"dependencies":{"a":"1.0.0"},"optionalDependencies":{"a":"2.0.0"}}},
+            "packages":{"a@1.0.0":{"integrity":"sha512-a"},"a@2.0.0":{"integrity":"sha512-b"}}}),
+        json!({"projects":{".":{"dependencies":{"a":"link:lib"},"devDependencies":{"a":"2.0.0"}}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","dependencies":{"b":"1.0.0"},"optionalDependencies":{"b":"2.0.0"}}}}),
         json!({"projects":{".":{"dependencies":{"x":{"version":"1.0.0"}}}}}),
         json!({"projects":{".":{"dependencies":{"x":{"specifier":"*","version":false}}}}}),
         json!({"projects":{".":{"dependencies":{"x":{"specifier":"*","injected":"yes"}}}}}),
@@ -220,11 +224,13 @@ fn an_unknown_project_pin_field_cannot_be_silently_discarded_by_formatting() {
 #[test]
 fn canonical_flow_escapes_yaml_control_characters() {
     let input = Lockfile::parse(
-        r#"{"lockfileVersion":"13.0","projects":{".":{}},"note":"\u007f\u0080\u0085\u009f"}"#,
+        r#"{"lockfileVersion":"13.0","projects":{".":{}},"note":"\u007f\u0080\u0085\u009f\ufffe\uffff"}"#,
     )
     .unwrap();
     let text = roundtrip(&input);
-    assert!(!text.contains(['\u{7f}', '\u{80}', '\u{85}', '\u{9f}']));
+    assert!(!text.contains([
+        '\u{7f}', '\u{80}', '\u{85}', '\u{9f}', '\u{fffe}', '\u{ffff}'
+    ]));
 }
 
 #[test]
@@ -232,7 +238,7 @@ fn pruning_only_the_bootstrap_keeps_the_project_source() {
     let project =
         "# workspace pins\n{\n\t\"lockfileVersion\": \"13.0\",\n\t\"projects\": {\".\": {}},\n}\n";
     let source = format!(
-        "---\nlockfileVersion: '9.0'\nimporters: {{.: {{configDependencies: {{}}}}}}\npackages:\n  stale@1.0.0:\n    resolution: {{integrity: sha512-stale}}\nsnapshots:\n  stale@1.0.0: {{}}\n---\n{project}"
+        "---\nlockfileVersion: '9.0'\nimporters: {{.: {{configDependencies: {{}}}}}}\npackages:\n  stale@1.0.0:\n    resolution: {{integrity: sha512-stale}}\nsnapshots:\n  stale@1.0.0: {{}}\n--- # project\n{project}"
     );
     let config =
         WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap()).unwrap();
@@ -249,7 +255,10 @@ fn pruning_only_the_bootstrap_keeps_the_project_source() {
     )
     .unwrap();
     let text = repaired.to_yaml(Default::default()).unwrap();
-    assert!(text.ends_with(project), "{text}");
+    assert!(
+        text.ends_with(&format!("--- # project\n{project}")),
+        "{text}"
+    );
     assert!(!text.contains("stale@"));
     let parsed = Lockfile::parse(&text).unwrap();
     assert_eq!(parsed.project(), repaired.project());
@@ -325,4 +334,70 @@ fn composing_a_project_with_directives_ends_the_preceding_document() {
             1
         );
     }
+}
+
+#[test]
+fn duplicate_bootstrap_recovery_preserves_a_directive_led_project() {
+    let clean = "---\nlockfileVersion: '9.0'\nimporters: {.: {configDependencies: {}}}\npackages:\n  a@1.0.0: {resolution: {integrity: sha512-a}}\nsnapshots:\n  a@1.0.0: {}\n...\n%YAML 1.2\n--- # project\nlockfileVersion: '13.0'\nsettings: {autoInstallPeers: true, excludeLinksFromLockfile: false}\nprojects: {.: {}}\n";
+    let duplicate = clean.replace(
+        "  a@1.0.0: {}\n",
+        "  a@1.0.0: {}\n  a@1.0.0: {optional: true}\n",
+    );
+    assert!(Lockfile::parse(&duplicate).is_err());
+    let config = WorkspaceConfig::default();
+    let result = merge(
+        duplicate.as_str(),
+        clean,
+        clean,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &BTreeMap::from([(".".into(), json!({}))]),
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let rendered = result.to_yaml(Default::default()).unwrap();
+    assert_eq!(
+        rendered.lines().filter(|l| l.starts_with("---")).count(),
+        2,
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("%YAML 1.2\n--- # project\n"),
+        "{rendered}"
+    );
+    let restored = Lockfile::parse(&rendered).unwrap();
+    assert_eq!(restored.environment(), result.environment());
+    assert_eq!(restored.project(), result.project());
+}
+
+#[test]
+fn compact_resolutions_keep_fields_that_are_not_implied_by_the_locator() {
+    let input = lock(
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"lib":"file:lib"}}},
+       "packages":{"lib@file:lib":{"resolution":{"type":"directory","directory":"lib","integrity":"sha512-local"}}}}),
+    );
+    let text = roundtrip(&input);
+    let result = Lockfile::parse(&text).unwrap();
+    assert_eq!(
+        result.project().unwrap()["packages"]["lib@file:lib"]["resolution"]["integrity"],
+        "sha512-local"
+    );
+}
+
+#[test]
+fn shared_snapshot_expansion_is_bounded_across_packages() {
+    let shared = "x".repeat(35 * 1024);
+    let variants: Vec<_> = (0..1024)
+        .map(|i| json!({"peerDependencies":{"host":{"version":format!("1.0.{i}")}}}))
+        .collect();
+    let record = json!({"integrity":"sha512-local","dependencies":{"child":"1.0.0"},"id":shared,
+       "peerDependencies":{"host":"*"},"snapshots":variants});
+    let input = json!({"lockfileVersion":"13.0","projects":{".":{}},
+       "packages":{"a@1.0.0":record,"b@1.0.0":record}});
+    let error = Lockfile::parse(&input.to_string()).unwrap_err();
+    assert!(error.to_string().contains("expansion"), "{error}");
 }

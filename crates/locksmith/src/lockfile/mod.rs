@@ -670,6 +670,10 @@ impl Lockfile {
                 return Ok(source.text.to_string());
             }
         }
+        self.render_verified_documents()
+    }
+
+    pub(crate) fn render_verified_documents(&self) -> Result<String, LockfileError> {
         let mut output = String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
         for (&kind, document) in &self.documents {
             let rendered = crate::yaml::source::render(
@@ -739,30 +743,16 @@ impl Lockfile {
         ranges.first().map(|range| &text[range.clone()])
     }
 
-    pub(crate) fn render_verified_documents(
-        &self,
-    ) -> Result<BTreeMap<DocumentKind, String>, LockfileError> {
-        let mut rendered = BTreeMap::new();
-        for (&kind, document) in &self.documents {
-            let mut text = String::new();
-            let slice =
-                crate::yaml::source::render(kind, document, &self.sources, false, &mut text)?;
-            crate::yaml::verify::verify(slice, document)?;
-            rendered.insert(kind, text);
-        }
-        Ok(rendered)
-    }
-
-    pub(crate) fn matches_rendered_documents(
-        &self,
-        reference: &BTreeMap<DocumentKind, String>,
-    ) -> bool {
-        self.documents.len() == reference.len()
-            && self.documents.iter().all(|(kind, document)| {
-                reference
-                    .get(kind)
-                    .is_some_and(|text| crate::yaml::verify::verify(text, document).is_ok())
-            })
+    pub(crate) fn matches_rendered_documents(&self, text: &str) -> bool {
+        let ranges = crate::yaml::document_ranges(text);
+        self.documents.len() == ranges.len()
+            && self
+                .documents
+                .values()
+                .zip(ranges)
+                .all(|(document, range)| {
+                    crate::yaml::verify::verify(&text[range], document).is_ok()
+                })
     }
 
     pub(crate) fn set_snapshot_alternative(&mut self, kind: DocumentKind, key: &str, value: Value) {

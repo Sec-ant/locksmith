@@ -201,10 +201,22 @@ impl Instances {
 
     pub(super) fn resolve(&self) -> Result<Selection> {
         let mut chosen = vec![BTreeMap::new(); self.nodes.len()];
-        for (i, (_, data)) in self.nodes.iter().enumerate() {
-            for (name, dep) in children(data) {
-                if let Some(child) = self.select(i, name, dep, None)? {
-                    chosen[i].insert(name.clone(), child);
+        for (i, (id, data)) in self.nodes.iter().enumerate() {
+            // pnpm resolves children by alias. A manifest can repeat a name,
+            // but a lockfile must record only the effective group for that name.
+            for (index, group) in GROUPS.into_iter().enumerate() {
+                for (name, dep) in entries(data, group) {
+                    if let Some(previous) = GROUPS[..index]
+                        .iter()
+                        .find(|&&g| data[g].get(name).is_some())
+                    {
+                        return Err(invalid(format!(
+                            "duplicate dependency {id}/{name} in {previous} and {group}"
+                        )));
+                    }
+                    if let Some(child) = self.select(i, name, dep, None)? {
+                        chosen[i].insert(name.clone(), child);
+                    }
                 }
             }
         }

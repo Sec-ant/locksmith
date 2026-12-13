@@ -149,7 +149,29 @@ fn valid_specifiers(specs: &Value) -> bool {
     })
 }
 
-pub(super) fn split(key: &str, mut package: Object) -> Result<(Object, Vec<Value>)> {
+// Charge the owned payload of additional copies. A compact input can
+// otherwise multiply a shared map by thousands of snapshot variants.
+fn map_bytes(map: &Object) -> usize {
+    map.iter()
+        .map(|(k, v)| size_of::<String>() + k.len() + value_bytes(v))
+        .sum()
+}
+
+fn value_bytes(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::Array(list) => list.iter().map(value_bytes).sum(),
+            Value::Object(map) => map_bytes(map),
+            Value::String(s) => s.len(),
+            _ => 0,
+        }
+}
+
+pub(super) fn split(
+    key: &str,
+    mut package: Object,
+    remaining: &mut usize,
+) -> Result<(Object, Vec<Value>)> {
     let directory = expand_resolution(key, &mut package)?;
     if package.contains_key("peerDependenciesMeta") {
         return Err(invalid(format!("unexpected peerDependenciesMeta in {key}")));
@@ -179,9 +201,20 @@ pub(super) fn split(key: &str, mut package: Object) -> Result<(Object, Vec<Value
     if variants.is_empty() {
         return Err(invalid(format!("no snapshots for {key}")));
     }
+    let copies = variants.len() - 1;
+    if copies > 0 {
+        let cost = (key.len() + map_bytes(&shared)).saturating_mul(copies);
+        *remaining = remaining
+            .checked_sub(cost)
+            .ok_or_else(|| invalid("shared snapshot expansion exceeds 64 MiB"))?;
+    }
     let mut records = Vec::with_capacity(variants.len());
-    for variant in variants {
-        let mut record = shared.clone();
+    for (index, variant) in variants.into_iter().enumerate() {
+        let mut record = if index == copies {
+            std::mem::take(&mut shared)
+        } else {
+            shared.clone()
+        };
         for (field, value) in object(variant, key)? {
             if matches!(
                 field.as_str(),
@@ -220,10 +253,14 @@ fn compact_resolution(key: &str, package: &mut Object) -> Result<()> {
     }
     let implied = resolution.get("type").is_some_and(|kind| {
         (kind == "directory"
+            && resolution.len() == 2
             && locator
                 .strip_prefix("file:")
-                .is_some_and(|p| resolution["directory"] == p))
-            || (kind == "crate" && locator.starts_with("crate:"))
+                .is_some_and(|path| resolution.get("directory").is_some_and(|v| v == path)))
+            || (kind == "crate"
+                && resolution.len() == 1
+                && locator.starts_with("crate:")
+                && package.contains_key("integrity"))
     });
     if !implied {
         put(package, "resolution", resolution);
