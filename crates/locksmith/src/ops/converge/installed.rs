@@ -27,7 +27,7 @@ pub(super) fn converge(
         .expect("baseline checked against workspace configuration");
     let baseline = baseline.lockfile();
     check_manifests([base, donor], inputs, before, after)?;
-    let policy = config::ResolutionCompatibility::new(before, after, base);
+    let policy = config::ResolutionCompatibility::for_documents(before, after, base, donor);
     let overrides = super::projection::override_names([base, donor]);
     super::projection::check_installed_rules_with_patches(
         [base, donor],

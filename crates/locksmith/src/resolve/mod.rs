@@ -340,8 +340,7 @@ fn resolve_sources(
     }
     let [first, second, third] = order;
     let order = [first, second, third, PUBLISHED];
-    let final_override_document = json!({"overrides":metadata.get("overrides")});
-    let final_rules = manifest::Overrides::new(&final_override_document, context.configuration);
+    let final_rules = manifest::Overrides::new(&metadata, context.configuration);
     let inputs = Source::ALL.map(|id| {
         let (doc, config, matches_configuration) = match id {
             Source::Published => (&evidence, context.configuration, true),
@@ -363,10 +362,11 @@ fn resolve_sources(
                 .map_or(&Value::Null, |source| &source["importers"]),
             rules,
             same_overrides,
-            compatibility: crate::model::config::ResolutionCompatibility::new(
+            compatibility: crate::model::config::ResolutionCompatibility::for_documents(
                 config,
                 context.configuration,
                 doc,
+                &metadata,
             ),
             matches_configuration,
             unchanged_rules: same_overrides

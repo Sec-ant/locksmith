@@ -158,7 +158,13 @@ fn allows(
     if witnessed {
         return Ok(true);
     }
-    if crate::model::patch::hash_in_key(edge.parent).is_some() {
+    // v13 can enable autoDedupe implicitly. Offline, keep both valid
+    // versions when no locked edge witnesses the proposed replacement.
+    if sources.registry.map_or_else(
+        || schema::is_v13(output),
+        |registry| registry.manifest_unavailable(parent),
+    ) || crate::model::patch::hash_in_key(edge.parent).is_some()
+    {
         return Ok(false);
     }
     let Some((_, version)) = parent.rsplit_once('@') else {

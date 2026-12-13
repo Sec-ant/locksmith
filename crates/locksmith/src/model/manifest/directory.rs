@@ -51,7 +51,13 @@ fn specifiers(
     for group in ["optionalDependencies", "dependencies"] {
         for (name, value) in schema::section(manifest, group).into_iter().flatten() {
             let optional = manifest["optionalDependencies"].get(name).is_some();
-            if optional && ignores_optional(name) {
+            // Process optional declarations first. Only a surviving duplicate
+            // can take its production specifier.
+            if optional
+                && (ignores_optional(name)
+                    || group == "dependencies"
+                        && declared["optionalDependencies"].get(name).is_none())
+            {
                 continue;
             }
             if bundled.is_some_and(|list| {

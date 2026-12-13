@@ -99,7 +99,7 @@ impl MergeContext<'_> {
         let final_rules = &manifest::Overrides::new(doc, config);
         let parents = [(left, ours), (right, theirs)].map(|(source, settings)| {
             let same_runner = !settings.changes_pnpm_version(config);
-            let policy = ResolutionCompatibility::new(settings, config, source);
+            let policy = ResolutionCompatibility::for_documents(settings, config, source, doc);
             let compatible =
                 manifest::Overrides::new(source, settings).record_compatibility(final_rules);
             move |section: &str, key: &str, record: &Value| {

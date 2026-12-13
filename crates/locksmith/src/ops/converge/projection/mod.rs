@@ -149,7 +149,7 @@ pub(super) fn apply(
     let baseline_overrides = manifest::Overrides::new(base, before);
     let overrides = manifest::Overrides::new(donor, after);
     let override_edits = changed_override_edges(docs, &baseline_overrides, &names, &overrides);
-    let policy = config::ResolutionCompatibility::new(before, after, base);
+    let policy = config::ResolutionCompatibility::for_documents(before, after, base, donor);
     let override_rules = &overrides;
     let before_rules = &baseline_overrides;
     let declaration_sensitive: HashSet<_> = override_edits

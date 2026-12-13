@@ -186,11 +186,24 @@ pub(crate) struct ResolutionCompatibility<'a> {
 }
 
 impl<'a> ResolutionCompatibility<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         source: &'a WorkspaceConfig,
         target: &'a WorkspaceConfig,
         document: &'a Value,
     ) -> Self {
+        Self::for_documents(source, target, document, document)
+    }
+
+    pub(crate) fn for_documents(
+        source: &'a WorkspaceConfig,
+        target: &'a WorkspaceConfig,
+        document: &'a Value,
+        output: &Value,
+    ) -> Self {
+        // The same unpinned configuration can have different defaults across formats.
+        let same_exclusions =
+            source.optional_exclusions_for(document) == target.optional_exclusions_for(output);
         let recorded = document.get("pnpmfileChecksum");
         let source_hook_matches = source.matches_pnpmfile(recorded);
         let source = &source.resolution;
@@ -228,7 +241,7 @@ impl<'a> ResolutionCompatibility<'a> {
             && source.optional_peer_scope == target.optional_peer_scope
             && source.workspace_root_peers == target.workspace_root_peers
             && source.inject_workspace_packages == target.inject_workspace_packages
-            && source.ignored_optional_dependencies == target.ignored_optional_dependencies
+            && same_exclusions
             && source_hook_matches
             && hook_paths_match
             && hook_contents_match

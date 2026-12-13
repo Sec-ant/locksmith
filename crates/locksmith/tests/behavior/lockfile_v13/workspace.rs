@@ -631,3 +631,123 @@ fn an_override_updates_both_the_workspace_pin_and_its_injected_directory() {
         );
     }
 }
+
+#[test]
+fn migration_rechecks_optional_exclusions_when_an_unpinned_runner_changes_defaults() {
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    let before = lock(json!({
+        "lockfileVersion":"9.0","ignoredOptionalDependencies":["opt"],
+        "importers":{".":{"dependencies":{"a":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"a@1.0.0":{"resolution":{"integrity":"sha512-a"}}},"snapshots":{"a@1.0.0":{}}
+    }));
+    let after = lock(json!({
+        "lockfileVersion":"13.0","settings":{"autoDedupe":true,"addMissingPeerTypes":true,"autoInstallPeers":true,
+        "dedupeInjectedDeps":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":{"dependencies":{"a":"1.0.0"}}},
+        "packages":{"a@1.0.0":{"integrity":"sha512-a","optionalDependencies":{"opt":"1.0.0"}},
+            "opt@1.0.0":{"integrity":"sha512-opt","optional":true}}
+    }));
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"ignoredOptionalDependencies":["opt"]})).unwrap();
+    let manifest = json!({"dependencies":{"a":"1.0.0"}});
+    let changes = [ManifestChange {
+        importer: ".",
+        before: Some(&manifest),
+        after: Some(&manifest),
+    }];
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&config),
+        configuration: Some(&config),
+        no_orphans: true,
+        ..Default::default()
+    };
+    for (baseline, candidate) in [(&before, &after), (&after, &before)] {
+        let result = converge(baseline, candidate, &changes, options).unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"],
+            candidate.project().unwrap()["snapshots"]
+        );
+        roundtrip(&result);
+    }
+}
+
+#[test]
+fn directory_optional_removal_cannot_restore_a_shadowed_production_pin() {
+    let manifest =
+        json!({"name":"lib","dependencies":{"a":"2.0.0"},"optionalDependencies":{"a":"1.0.0"}});
+    for (rule, retained) in [
+        ("a:optional", None),
+        ("a@1:optional", None),
+        ("a:prod", Some("1.0.0")),
+        ("a@2:optional", Some("2.0.0")),
+    ] {
+        let overrides = json!({rule:"-"});
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"overrides":overrides}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let mut doc = json!({"lockfileVersion":"13.0","settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
+            "excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":overrides},
+            "projects":{".":{"dependencies":{"lib":"file:lib"}}},"packages":{"lib@file:lib":{}}
+        });
+        if let Some(pin) = retained {
+            doc["packages"]["lib@file:lib"]["optionalDependencies"] = json!({"a":pin});
+            doc["packages"][format!("a@{pin}")] = json!({"integrity":"sha512-a","optional":true});
+        }
+        lock(doc)
+            .validate_workspace(
+                &BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"file:lib"}}))]),
+                &BTreeSet::new(),
+                &config,
+                &BTreeMap::new(),
+                Default::default(),
+                |_| Ok(Some(manifest.clone())),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn offline_merge_with_default_auto_dedupe_keeps_unwitnessed_versions() {
+    let cfg = WorkspaceConfig::default();
+    let header = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":true,"addMissingPeerTypes":true,
+        "autoInstallPeers":true,"dedupeInjectedDeps":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":{}}});
+    let branch = |name: &str, version: &str| {
+        let mut doc = header.clone();
+        doc["projects"]["."]["dependencies"] = json!({name:"1.0.0"});
+        doc["packages"] = json!({
+            format!("{name}@1.0.0"):{"integrity":format!("sha512-{name}"),"dependencies":{"b":version}},
+            format!("b@{version}"):{"integrity":format!("sha512-b{version}")}
+        });
+        lock(doc)
+    };
+    let ctx = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"a":"1.0.0","c":"1.0.0"}}),
+        )]),
+        configurations: [&cfg; 3],
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let mut unavailable = locksmith::RegistryMetadata::default();
+    unavailable.skip_manifest("a", "1.0.0");
+    for registry in [None, Some(&unavailable)] {
+        let result = locksmith::merge(
+            &lock(header.clone()),
+            &branch("a", "1.0.0"),
+            &branch("c", "1.1.0"),
+            Some(&locksmith::MergeContext { registry, ..ctx }),
+        )
+        .unwrap();
+        let records = &result.project().unwrap()["snapshots"];
+        assert_eq!(records["a@1.0.0"]["dependencies"]["b"], "1.0.0");
+        assert_eq!(records["c@1.0.0"]["dependencies"]["b"], "1.1.0");
+        roundtrip(&result);
+    }
+}
