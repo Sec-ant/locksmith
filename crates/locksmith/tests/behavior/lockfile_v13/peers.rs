@@ -1555,3 +1555,71 @@ fn dropping_independent_optional_peers_can_remove_the_last_qualification() {
         assert_eq!(roundtrip(&result), roundtrip(&branch(&[])));
     }
 }
+
+#[test]
+fn sharing_a_consumer_requires_compatible_selections_on_every_path() {
+    for limit in [0, 1000] {
+        let branch = |shared: bool, hosts: [&str; 2]| {
+            let mut doc = flat_document(hosts[0]);
+            doc["settings"]["peersSuffixMaxLength"] = limit.into();
+            doc["projects"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+            let mut variants = Vec::new();
+            for (i, id) in ["one", "two"].into_iter().enumerate() {
+                let x = if shared || i == 0 { "1.0.0" } else { "2.0.0" };
+                doc["projects"][id] = json!({"dependencies":{"consumer":"1.0.0","x":x}});
+                doc["packages"][format!("x@{x}")] = json!({"integrity":format!("sha512-{x}")});
+                if !shared || i == 0 {
+                    variants.push(json!({"peerDependencies":{
+                        "x":{"version":x},"engine":{"version":"1.0.0","below":true,"with":{"host":hosts[i]}}
+                    }}));
+                }
+            }
+            doc["packages"]["consumer@1.0.0"] = json!({"integrity":"sha512-consumer",
+                    "peerDependencies":{"x":"*"},"snapshots":variants});
+            lock(doc)
+        };
+        let one = "1.0.0";
+        let two = "2.0.0";
+        let base = branch(false, [one, one]);
+        let shared = branch(true, [one, one]);
+        for targets in [[one, two], [two, one]] {
+            let changed = branch(false, targets);
+            for (left, right) in [(&changed, &shared), (&shared, &changed)] {
+                assert!(matches!(merge(&base,left,right,None),
+                    Err(locksmith::LockfileError::Conflicts(errors)) if errors.iter().any(|c|c.path.last().is_some_and(|n|n=="engine"))));
+            }
+        }
+        let changed = branch(false, [two, two]);
+        let merged = merge(&base, &shared, &changed, None).unwrap();
+        let wire: Value = serde_saphyr::from_str(&roundtrip(&merged)).unwrap();
+        assert_eq!(
+            wire["packages"]["consumer@1.0.0"]["peerDependencies"]["engine"]["with"]["host"],
+            two
+        );
+    }
+}
+
+#[test]
+fn upgrading_a_release_preserves_the_independently_rebound_below_peer() {
+    let branch = |v: &str, host: &str| {
+        lock(json!({
+            "lockfileVersion":"13.0","projects":{".":{"dependencies":{"wrapper":v,"host":host}}},
+            "packages":{
+                format!("wrapper@{v}"):{"integrity":format!("sha512-{v}"),
+                    "peerDependencies":{"host":{"version":host,"below":true}}},
+                format!("host@{host}"):{"integrity":format!("sha512-host-{host}")}
+            }
+        }))
+    };
+    let result = merge(
+        &branch("1.0.0", "1.0.0"),
+        &branch("2.0.0", "1.0.0"),
+        &branch("1.0.0", "2.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(roundtrip(&result), roundtrip(&branch("2.0.0", "2.0.0")));
+}

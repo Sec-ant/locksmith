@@ -11,8 +11,9 @@ use crate::{
         pin, schema,
     },
 };
+use indexmap::IndexSet;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -93,85 +94,109 @@ impl Bindings {
     ) -> Result<()> {
         let output = self.0.entry(kind).or_default();
         let tables = inputs.map(|(_, peers)| peers.table(kind));
-        let aligned = inputs.map(|(original, bindings)| {
-            original
-                .filter(|_| bindings.table(kind).is_some_and(|t| !t.is_empty()))
-                .map(|original| origins(doc, original))
-                .unwrap_or_default()
-        });
-        for (key, _) in entries(doc, "snapshots") {
+        if tables.iter().flatten().all(|t| t.is_empty()) {
+            return Ok(());
+        }
+        let sources = inputs.map(|(source, _)| source);
+        let mut selected_keys = HashSet::new();
+        let paths = origins(doc, sources);
+        let detached = entries(doc, "snapshots").map(|(key, _)| (key.as_str(), None));
+        for (key, path) in paths.into_iter().map(|(k, p)| (k, Some(p))).chain(detached) {
+            if path.is_none() && selected_keys.contains(key) {
+                continue;
+            }
+            let path = path.unwrap_or_default();
             let source_keys = std::array::from_fn::<_, 3, _>(|i| {
-                let source = inputs[i].0?;
-                let candidate = aligned[i]
-                    .get(key.as_str())
-                    .copied()
-                    .flatten()
+                let candidate = path[i]
                     .filter(|prior| pin::package_key(prior) == pin::package_key(key))
                     .unwrap_or(key);
-                source["snapshots"].get(candidate).map(|_| candidate)
+                sources[i]?["snapshots"].get(candidate).map(|_| candidate)
             });
             let [base, ours, theirs] = source_keys.map(|k| k.is_some());
             if !ours || !theirs {
                 continue;
             }
+            let seen = !selected_keys.insert(key);
             let records = std::array::from_fn::<_, 3, _>(|i| tables[i]?.get(source_keys[i]?));
-            if records[1] == records[2] && output.get(key) == records[1] {
+            let previous = output.get(key);
+            if records[1] == records[2] && previous == records[1] {
                 continue;
             }
             let names = records
                 .iter()
                 .flatten()
+                .copied()
+                .chain(previous)
                 .flat_map(|p| p.keys())
                 .collect::<BTreeSet<_>>();
             let mut merged = Peers::new();
             for name in names {
                 let [b, o, t] = records.map(|p| p.and_then(|p| p.get(name)));
-                // Distinguish a new consumer from an existing one with an
-                // unbound peer. Two additions must agree on every binding.
-                match choose(base.then_some(b), Some(o), Some(t)) {
-                    ThreeWay::Agreed(Some(Some(binding))) => {
-                        merged.insert(name.clone(), binding.clone());
-                    }
-                    ThreeWay::Agreed(_) => {}
-                    ThreeWay::Conflict => {
-                        let value = |binding: &Binding| match binding {
-                            Binding::Direct => Value::String("direct".into()),
-                            Binding::Below(pin) => serde_json::json!({"below":true,"version":pin}),
-                        };
-                        return Err(LockfileError::Conflicts(vec![Conflict {
-                            document: kind,
-                            path: vec![
-                                "snapshots".into(),
-                                key.clone(),
-                                "peerDependencies".into(),
-                                name.clone(),
-                            ],
-                            kind: ConflictKind::BothChanged,
-                            base: b.map(value),
-                            ours: o.map(value),
-                            theirs: t.map(value),
-                        }]));
-                    }
+                // Missing consumer and present consumer with an unbound
+                // peer must differ when both sides add the consumer.
+                let decision = choose(base.then_some(b), Some(o), Some(t));
+                let selected = match decision {
+                    ThreeWay::Agreed(x) => x.flatten(),
+                    ThreeWay::Conflict => return Err(disagreement(kind, key, name, [b, o, t])),
+                };
+                let old = previous.and_then(|p| p.get(name));
+                if seen && old != selected {
+                    return Err(disagreement(kind, key, name, [b, old, selected]));
+                }
+                if let Some(binding) = selected {
+                    merged.insert(name.clone(), binding.clone());
                 }
             }
             if merged.is_empty() {
-                Arc::make_mut(output).remove(key);
-            } else if output.get(key) != Some(&merged) {
-                Arc::make_mut(output).insert(key.clone(), merged);
+                if previous.is_some() {
+                    Arc::make_mut(output).remove(key);
+                }
+            } else if previous != Some(&merged) {
+                Arc::make_mut(output).insert(key.into(), merged);
             }
         }
         Ok(())
     }
 }
 
-// A peer edit can change the key of its consumer. Match instances by
-// importer and dependency alias through the two graphs, including cycles.
-// A shared instance reached from different original keys loses its unique
-// origin. Propagate that loss once instead of expanding every possible path.
-fn origins<'a>(doc: &'a Value, original: &'a Value) -> HashMap<&'a str, Option<&'a str>> {
-    let mut origins = HashMap::<&str, Option<&str>>::new();
+fn disagreement(
+    kind: DocumentKind,
+    key: &str,
+    name: &str,
+    alternatives: [Option<&Binding>; 3],
+) -> LockfileError {
+    let [base, ours, theirs] = alternatives.map(|p| {
+        p.map(|binding| match binding {
+            Binding::Direct => Value::String("direct".into()),
+            Binding::Below(pin) => serde_json::json!({"below":true,"version":pin}),
+        })
+    });
+    LockfileError::Conflicts(vec![Conflict {
+        document: kind,
+        path: vec![
+            "snapshots".into(),
+            key.into(),
+            "peerDependencies".into(),
+            name.into(),
+        ],
+        kind: ConflictKind::BothChanged,
+        base,
+        ours,
+        theirs,
+    }])
+}
+
+type Origins<'a> = [Option<&'a str>; 3];
+
+// A peer edit can change the key of its consumer. Walk importer and
+// dependency aliases in lockstep, keeping all distinct combinations of
+// origins for each result. Memoizing these tuples also terminates cycles.
+fn origins<'a>(
+    doc: &'a Value,
+    sources: [Option<&'a Value>; 3],
+) -> IndexSet<(&'a str, Origins<'a>)> {
+    let mut paths = IndexSet::new();
     let mut scratch = String::new();
-    let mut work = Vec::new();
     let mut target = |source: &'a Value, alias: &str, raw: &str| {
         let locator = pin::SnapshotLocator::from_raw(raw)?;
         let (key, _) = schema::resolve_snapshot_record(
@@ -183,43 +208,38 @@ fn origins<'a>(doc: &'a Value, original: &'a Value) -> HashMap<&'a str, Option<&
         Some(key.into_str())
     };
     for (id, project) in entries(doc, "importers") {
-        let previous = &original["importers"][id];
         for group in graph::DEPENDENCIES {
             for (name, pin) in entries(project, group) {
-                let Some(key) = pin["version"]
+                if let Some(key) = pin["version"]
                     .as_str()
                     .and_then(|raw| target(doc, name, raw))
-                else {
-                    continue;
-                };
-                if let Some(from) = graph::DEPENDENCIES
-                    .iter()
-                    .find_map(|&g| previous[g][name]["version"].as_str())
-                    .and_then(|raw| target(original, name, raw))
                 {
-                    work.push((key, Some(from)));
+                    let prior = sources.map(|original| {
+                        let original = original?;
+                        let p = &original["importers"][id];
+                        let raw = graph::DEPENDENCIES
+                            .iter()
+                            .find_map(|&g| p[g][name]["version"].as_str())?;
+                        target(original, name, raw)
+                    });
+                    paths.insert((key, prior));
                 }
             }
         }
     }
-    while let Some((key, mut from)) = work.pop() {
-        if let Some(&seen) = origins.get(key) {
-            if seen == from || seen.is_none() {
-                continue;
-            }
-            from = None;
-        }
-        origins.insert(key, from);
+    let mut cursor = 0;
+    while let Some(&(key, from)) = paths.get_index(cursor) {
+        cursor += 1;
         for (_, name, version) in graph::dep_edges(&doc["snapshots"][key]) {
             if let Some(child) = version.as_str().and_then(|raw| target(doc, name, raw)) {
-                let prior = from
-                    .and_then(|k| graph::dependency(&original["snapshots"][k], name))
-                    .and_then(|(_, raw)| target(original, name, raw));
-                if from.is_none() || prior.is_some() {
-                    work.push((child, prior));
-                }
+                let prior = std::array::from_fn(|i| {
+                    let original = sources[i]?;
+                    let (_, raw) = graph::dependency(&original["snapshots"][from[i]?], name)?;
+                    target(original, name, raw)
+                });
+                paths.insert((child, prior));
             }
         }
     }
-    origins
+    paths
 }

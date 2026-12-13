@@ -385,10 +385,8 @@ impl<'a> Merger<'a> {
                 .map(|s| Value::String(s.into()))
                 .collect();
             // Compact snapshots omit groups when their last peer disappears.
-            if selected.is_empty() && self.v13_inputs() {
-                return Some(None);
-            }
-            return Some(Some(Value::Array(selected)));
+            let omit = selected.is_empty() && self.v13_inputs();
+            return Some((!omit).then_some(Value::Array(selected)));
         }
         if let (Some(o), Some(t)) = (o.and_then(Value::as_object), t.and_then(Value::as_object)) {
             let b = b.and_then(Value::as_object);

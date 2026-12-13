@@ -883,6 +883,30 @@ mod opaque_binding_contracts {
     use serde_json::json;
 
     #[test]
+    fn graph_only_repair_recovers_a_qualified_peer_through_a_framed_link() {
+        // Fixed links and convergence can have a normalized graph without
+        // the original wire selectors. An unbound peer is not a cycle.
+        let lock = crate::Lockfile::parse(&json!({
+            "lockfileVersion":"13.0",
+            "projects":{".":{"dependencies":{"wrapper":"1.0.0","host":"link:host)","p":"1.0.0","q":"1.0.0"}}},
+            "packages":{
+                "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"child":"1.0.0"},
+                    "peerDependencies":{"host":{"specifier":"*","version":"link:host)"},"p":{"below":true,"version":"1.0.0"}}},
+                "child@1.0.0":{"integrity":"sha512-child","peerDependencies":{"p":{"specifier":"*","version":"1.0.0"}}},
+                "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"q":{"specifier":"*","version":"1.0.0"}}},
+                "q@1.0.0":{"integrity":"sha512-q","unboundPeerDependencies":["p"]}
+            }
+        }).to_string()).unwrap();
+        let doc = lock.project().unwrap();
+        let deps = &doc["importers"]["."]["dependencies"];
+        let key = format!("wrapper@{}", deps["wrapper"]["version"].as_str().unwrap());
+        let mut peers = crate::peer::Merger::new([Some(doc), None, None]);
+        let bindings = peers.binding_context(0, &key, &BTreeMap::new()).unwrap();
+        assert_eq!(bindings["p"], "1.0.0(q@1.0.0)");
+        assert_eq!(bindings["host"], "link:host)");
+    }
+
+    #[test]
     fn opaque_identity_cannot_choose_between_two_alias_declarations() {
         let hash = digest("real@1.0.0", HashStyle::Sha256);
         let key = format!("host@1.0.0({hash})");
