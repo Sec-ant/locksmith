@@ -300,21 +300,27 @@ fn recorded_declarations<'a>(
 // Project flags follow the final dependency set after overrides, exclusions
 // and workspace link elision. Keep standalone maps for older writers.
 pub(crate) fn dependencies_meta<'a>(
+    id: &str,
     manifest: &'a Value,
     record: &Value,
     declarations: &Declarations<'_>,
     overrides: &Overrides<'_>,
-) -> Option<Cow<'a, Value>> {
-    let meta = manifest.get("dependenciesMeta")?;
+) -> Result<Option<Cow<'a, Value>>, LockfileError> {
+    let Some(meta) = manifest.get("dependenciesMeta") else {
+        return Ok(None);
+    };
+    let fields = meta
+        .as_object()
+        .ok_or_else(|| LockfileError::InvalidManifest(id.into()))?;
     let config = overrides.config;
     if !schema::is_v13(overrides.document)
         || config.runner_semantics().separate_v13_metadata()
         || (config.pnpm_version.is_none() && !schema::can_inline_meta(record))
     {
-        return Some(Cow::Borrowed(meta));
+        return Ok(Some(Cow::Borrowed(meta)));
     }
     let mut recorded = serde_json::Map::new();
-    for (name, flags) in meta.as_object()? {
+    for (name, flags) in fields {
         if !declarations.contains_key(name.as_str()) {
             continue;
         }
@@ -327,7 +333,7 @@ pub(crate) fn dependencies_meta<'a>(
             recorded.insert(name.clone(), flags.into());
         }
     }
-    (!recorded.is_empty()).then(|| Cow::Owned(recorded.into()))
+    Ok((!recorded.is_empty()).then(|| Cow::Owned(recorded.into())))
 }
 
 pub(crate) fn check_manifest(
@@ -470,7 +476,7 @@ pub(crate) fn check_manifest(
         ));
     }
     let empty = serde_json::json!({});
-    if dependencies_meta(manifest, record, &expected, overrides)
+    if dependencies_meta(importer, manifest, record, &expected, overrides)?
         .as_deref()
         .unwrap_or(&empty)
         != record.get("dependenciesMeta").unwrap_or(&empty)

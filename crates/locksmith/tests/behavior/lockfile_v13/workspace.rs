@@ -558,18 +558,20 @@ fn separate_project_metadata_survives_opted_in_resolution_settings() {
 #[test]
 fn an_override_updates_both_the_workspace_pin_and_its_injected_directory() {
     for runner in ["12.19.0", "12.29.0"] {
+        let rules =
+            |leaf: &str| json!({"leaf":leaf, "sibling":if leaf=="1.0.0" {"^3.0.0"} else {"^3"}});
         let config = |version: &str| {
-            let settings = json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false,"overrides":{"leaf":version}});
+            let settings = json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false,"overrides":rules(version)});
             WorkspaceConfig::from_pnpm_version(&settings, &runner.parse().unwrap()).unwrap()
         };
         let settings = |version: &str| {
             if runner == "12.19.0" {
-                return json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false,"overrides":{"leaf":version}});
+                return json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false,"overrides":rules(version)});
             }
             json!({
                 "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
                 "dedupePeerDependents":true,"excludeLinksFromLockfile":false,
-                "linkWorkspacePackages":false,"overrides":{"leaf":version}
+                "linkWorkspacePackages":false,"overrides":rules(version)
             })
         };
         let old = config("1.0.0");
@@ -578,12 +580,12 @@ fn an_override_updates_both_the_workspace_pin_and_its_injected_directory() {
         let sibling = if runner == "12.19.0" {
             json!("3.0.0")
         } else {
-            json!({"specifier":"^3","version":"3.0.0"})
+            json!({"specifier":"^3.0.0","version":"3.0.0"})
         };
         let original = lock(json!({
             "lockfileVersion":"13.0","settings":settings("1.0.0"),
             "projects":{".":{"dependencies":{"lib":{"specifier":"workspace:*","injected":true}}},
-                "lib":{"dependencies":{"leaf":"1.0.0","stable":"1.0.0","sibling":{"specifier":"^3","version":"3.1.0"}}}},
+                "lib":{"dependencies":{"leaf":"1.0.0","stable":"1.0.0","sibling":{"specifier":"^3.0.0","version":"3.1.0"}}}},
             "packages":{"lib@file:lib":{"dependencies":{"leaf":"1.0.0","stable":"1.0.0","sibling":sibling}},
                 "stable@1.0.0":{"integrity":"sha512-stable"},
                 "sibling@3.0.0":{"integrity":"sha512-three"},
@@ -625,6 +627,10 @@ fn an_override_updates_both_the_workspace_pin_and_its_injected_directory() {
                 |_| unreachable!(),
             )
             .unwrap();
+        assert_eq!(
+            installed.project().unwrap()["importers"]["lib"]["dependencies"]["sibling"]["version"],
+            "3.1.0"
+        );
         assert_eq!(
             installed.project().unwrap()["snapshots"]["lib@file:lib"]["dependencies"],
             json!({"leaf":"2.0.0","stable":"1.0.0","sibling":"3.0.0"})
@@ -750,4 +756,97 @@ fn offline_merge_with_default_auto_dedupe_keeps_unwitnessed_versions() {
         assert_eq!(records["c@1.0.0"]["dependencies"]["b"], "1.1.0");
         roundtrip(&result);
     }
+}
+
+#[test]
+fn malformed_manifest_sections_cannot_disappear_from_an_empty_importer_or_directory() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let input = lock(json!({"lockfileVersion":"13.0","settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
+            "excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+            "projects":{".":{"dependencies":{"lib":"file:lib"}}},"packages":{"lib@file:lib":{}}
+    }));
+    let root = json!({"dependencies":{"lib":"file:lib"}});
+    let validate = |project: Value, directory: Value| {
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(), project)]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(Some(directory.clone())),
+        )
+    };
+    validate(root.clone(), json!({})).unwrap();
+    for field in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "dependenciesMeta",
+        "peerDependenciesMeta",
+    ] {
+        assert!(
+            validate(root.clone(), json!({field:42})).is_err(),
+            "{field}"
+        );
+    }
+    let mut bad = root;
+    bad["dependenciesMeta"] = 42.into();
+    assert!(validate(bad, json!({})).is_err());
+}
+
+#[test]
+fn a_removed_optional_directory_dependency_stops_shadowing_a_peer() {
+    let overrides = json!({"a:optional":"-"});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"overrides":overrides}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let input = lock(json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
+        "excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":overrides},
+        "projects":{".":{"dependencies":{"lib":"file:lib"}}},"packages":{
+        "lib@file:lib":{"peerDependencies":{"a":{"specifier":"^2","version":"2.0.0"}}},
+        "a@2.0.0":{"integrity":"sha512-a"}}
+    }));
+    input.validate_workspace(
+        &BTreeMap::from([(".".into(),json!({"dependencies":{"lib":"file:lib"}}))]),
+        &BTreeSet::new(), &config, &BTreeMap::new(), Default::default(),
+        |_| Ok(Some(json!({"name":"lib","optionalDependencies":{"a":"1.0.0"},"peerDependencies":{"a":"^2"}}))),
+    ).unwrap();
+}
+
+#[test]
+fn published_pins_use_the_effective_exclusions_of_the_target_format() {
+    use locksmith::{RegistryMetadata, RegistryRequest};
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoDedupe":true,"addMissingPeerTypes":true,"autoInstallPeers":true,
+        "dedupeInjectedDeps":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},"projects":{".":{}}}),
+    );
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"ignoredOptionalDependencies":["opt"]})).unwrap();
+    let mut registry = RegistryMetadata::default();
+    registry.insert(
+        &RegistryRequest::Version{name:"leaf".into(),selector:"1.0.0".into()},
+        json!({"name":"leaf","version":"1.0.0","dist":{"integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","tarball":"https://example.org/leaf/-/leaf-1.0.0.tgz"}}),
+        "https://example.org/",false).unwrap();
+    let ctx = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"leaf":"1.0.0"}}))]),
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: Some(&registry),
+    };
+    let result = locksmith::merge(&input, &input, &input, Some(&ctx)).unwrap();
+    assert_eq!(
+        result.project().unwrap()["importers"]["."]["dependencies"]["leaf"]["version"],
+        "1.0.0"
+    );
+    roundtrip(&result);
 }

@@ -11,8 +11,23 @@ pub(crate) fn check_directory(
     overrides: &Overrides<'_>,
     lockfile_dir: Option<&std::path::Path>,
 ) -> Result<(), LockfileError> {
+    for group in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "dependenciesMeta",
+        "peerDependenciesMeta",
+    ] {
+        if manifest
+            .get(group)
+            .is_some_and(|section| !section.is_object())
+        {
+            return Err(LockfileError::InvalidManifest(id.into()));
+        }
+    }
     let declared = specifiers(id, manifest, package, overrides, lockfile_dir)?;
-    let (peers, meta) = peer_declarations(id, manifest, overrides)?;
+    let (peers, meta) =
+        peer_declarations(id, manifest, &declared["optionalDependencies"], overrides)?;
     let empty = json!({});
     for (field, expected) in [
         ("specifiers", declared),
@@ -160,6 +175,7 @@ fn specifiers(
 fn peer_declarations(
     id: &str,
     manifest: &Value,
+    effective_optional: &Value,
     overrides: &Overrides<'_>,
 ) -> Result<(Value, Value), LockfileError> {
     let mut peers = json!({});
@@ -198,7 +214,7 @@ fn peer_declarations(
         .map(|n| (n, false))
         .chain(generated.iter().map(|n| (n, true)))
     {
-        if manifest["name"] == *name || manifest["optionalDependencies"].get(name).is_some() {
+        if manifest["name"] == *name || effective_optional.get(name).is_some() {
             continue;
         }
         let optional = is_generated || manifest["peerDependenciesMeta"][name]["optional"] == true;

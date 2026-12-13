@@ -61,7 +61,7 @@ pub(super) fn repair<'a>(
             return Err(missing(&["importers", id], "expected an importer mapping"));
         }
         let desired = manifest::declarations(manifest, &overrides, id)?;
-        let meta = manifest::dependencies_meta(manifest, old, &desired, &overrides);
+        let meta = manifest::dependencies_meta(id, manifest, old, &desired, &overrides)?;
         let mut next = Cow::Borrowed(old);
         for group in schema::DEPENDENCY_GROUPS {
             for key in graph::section(old, group)

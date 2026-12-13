@@ -1581,7 +1581,15 @@ pub(super) fn records(
             .then_some(value)
         })
     };
-    for field in ["overrides", "patchedDependencies", "pnpmfileChecksum"] {
+    // Published snapshots are resolved for this output. Its header and
+    // settings determine effective defaults such as optional exclusions.
+    for field in [
+        "lockfileVersion",
+        "settings",
+        "overrides",
+        "patchedDependencies",
+        "pnpmfileChecksum",
+    ] {
         if let Some(value) = metadata.get(field) {
             output[field] = value.clone();
         }

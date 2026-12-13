@@ -221,7 +221,7 @@ fn importer_metadata(
         .find_map(|side| docs[*side].get("importers")?.get(id))
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let meta = manifest::dependencies_meta(package, &record, declarations, overrides);
+    let meta = manifest::dependencies_meta(id, package, &record, declarations, overrides)?;
     for group in schema::DEPENDENCY_GROUPS {
         record
             .as_object_mut()
