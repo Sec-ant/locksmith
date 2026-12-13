@@ -9,19 +9,14 @@ use super::{
 };
 use crate::{
     LockfileError, Value,
-    model::{
-        error::missing,
-        graph,
-        pin::{package_key, reference},
-        schema::DEPENDENCY_GROUPS,
-    },
+    model::{error::missing, graph, pin::reference, schema::DEPENDENCY_GROUPS},
     peer,
 };
 
 pub(super) fn installed_snapshots(
     roots: impl Iterator<Item = (String, String)>,
     snapshots: &Map<String, Value>,
-    packages: &Map<String, Value>,
+    roles: &super::PeerRoles<'_>,
 ) -> BTreeSet<String> {
     let mut pending: Vec<_> = roots
         .filter(|(_, value)| !value.starts_with("link:"))
@@ -33,9 +28,8 @@ pub(super) fn installed_snapshots(
             continue;
         }
         let body = snapshots.get(&key).expect("assembled dependency snapshot");
-        let own = packages[package_key(&key)].get("peerDependencies");
         for (_, name, value) in references(body) {
-            if !value.starts_with("link:") && own.is_none_or(|peers| peers.get(name).is_none()) {
+            if !value.starts_with("link:") && !roles.direct(&key, name) {
                 pending.push(graph::snapshot_key(name, value, Some(snapshots)));
             }
         }
@@ -83,7 +77,7 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
                         .chain(workspace_root.into_iter().flatten())
                         .cloned(),
                     self.snapshots,
-                    self.packages,
+                    self.roles,
                 );
             }
             let roots: Vec<_> = DEPENDENCY_GROUPS

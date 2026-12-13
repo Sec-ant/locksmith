@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::{LinkedPeerEncoding, Value};
+use crate::{LinkedPeerEncoding, Value, model::graph};
 
 mod bindings;
 mod context;
@@ -29,7 +29,26 @@ pub(crate) use providers::{
     file_alias_needs_witness, importer_providers, importer_providers_from, importer_scope,
     peer_provider_subset,
 };
-pub(crate) use rebind::{needs_joint_projection, same_releases};
+pub(crate) use rebind::same_releases;
+
+// A v13 declaration can coexist with an ordinary fallback of the same name.
+// The role belongs to the selected instance, even when it has no bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedPeers<'a> {
+    snapshot: &'a Value,
+    bindings: Option<&'a graph::InstancePeers>,
+}
+
+impl SelectedPeers<'_> {
+    pub(crate) fn direct(self, name: &str) -> Option<bool> {
+        if let Some(peers) = self.bindings
+            && let Some(binding) = peers.get(name)
+        {
+            return Some(matches!(binding, graph::PeerBinding::Direct));
+        }
+        graph::dependency(self.snapshot, name).map(|_| false)
+    }
+}
 
 struct Origin {
     side: usize,
@@ -108,6 +127,14 @@ impl<'a> Merger<'a> {
         for (graph, table) in self.binding_graphs.iter_mut().zip(tables) {
             graph.selections = table;
         }
+    }
+
+    pub(crate) fn selected_peers(&self, side: usize, key: &str) -> Option<SelectedPeers<'a>> {
+        let table = self.binding_graphs[side].selections?;
+        Some(SelectedPeers {
+            snapshot: self.documents[side]?["snapshots"].get(key)?,
+            bindings: table.get(key),
+        })
     }
 
     pub(crate) fn origin_side(&self, key: &str) -> Option<usize> {

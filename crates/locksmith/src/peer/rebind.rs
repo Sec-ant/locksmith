@@ -273,6 +273,17 @@ impl<'a> Merger<'a> {
         result.map(|()| desired)
     }
 
+    fn source_peer_edges(&self, side: usize, key: &str) -> impl Fn(&str) -> bool + 'a + use<'a> {
+        let doc = self.documents[side].expect("retained source");
+        let metadata = &doc["packages"][pin::package_key(key)];
+        let selected = self.selected_peers(side, key);
+        move |name| {
+            selected
+                .and_then(|peers| peers.direct(name))
+                .unwrap_or_else(|| graph::declares_peer(doc, metadata, name))
+        }
+    }
+
     fn rebind_body(
         &mut self,
         side: usize,
@@ -290,7 +301,7 @@ impl<'a> Merger<'a> {
         let mut target = Cow::Borrowed(target);
         let mut child_scope = None;
         let package = pin::package_key(key);
-        let metadata = doc.get("packages")?.get(package)?;
+        let direct = self.source_peer_edges(side, key);
         let changed: BTreeSet<&str> = source
             .iter()
             .filter(|(name, value)| target.get(*name) != Some(*value))
@@ -299,7 +310,7 @@ impl<'a> Merger<'a> {
         for group in ["dependencies", "optionalDependencies"] {
             if let Some(deps) = body.get_mut(group).and_then(Value::as_object_mut) {
                 for (name, value) in deps {
-                    if graph::declares_peer(doc, metadata, name) {
+                    if direct(name) {
                         if let Some(mut binding) = bound_reference(name, value.as_str()?, |name| {
                             target.get(name).map(String::as_str)
                         }) {
@@ -611,54 +622,58 @@ pub(crate) fn same_releases(a: &Value, b: &Value) -> bool {
             })
 }
 
-/// The local rebinder can change each ordinary child's inherited scope.
-/// When one of those children also supplies a sibling's peer, convergence
-/// can use its installed witness to assign the coupled identities together.
-pub(crate) fn needs_joint_projection(
-    doc: &Value,
-    root: &str,
-    original: &BTreeMap<String, String>,
-    desired: &BTreeMap<String, String>,
-) -> bool {
-    let changed = original
-        .iter()
-        .filter(|(name, pin)| desired.get(*name) != Some(*pin))
-        .map(|(name, _)| name.as_str())
-        .collect();
-
-    let snapshots = graph::section(doc, "snapshots");
-    let mut seen = BTreeSet::from([root.to_owned()]);
-    let mut pending = vec![root.to_owned()];
-    while let Some(key) = pending.pop() {
-        let record = &doc["snapshots"][&key];
-        let metadata = &doc["packages"][pin::package_key(&key)];
-        let children: Vec<_> = graph::dep_edges(record)
-            .filter_map(|(_, name, pin)| {
-                let pin = pin.as_str()?;
-                (!graph::declares_peer(doc, metadata, name) && !pin.starts_with("link:"))
-                    .then(|| (name.as_str(), graph::snapshot_key(name, pin, snapshots)))
-            })
-            .collect();
-        let moving: BTreeSet<_> = children
+impl Merger<'_> {
+    /// The local rebinder can change each ordinary child's inherited scope.
+    /// When one of those children also supplies a sibling's peer, convergence
+    /// can use its installed witness to assign the coupled identities together.
+    pub(crate) fn needs_joint_projection(
+        &self,
+        side: usize,
+        root: &str,
+        original: &BTreeMap<String, String>,
+        desired: &BTreeMap<String, String>,
+    ) -> bool {
+        let doc = self.documents[side].expect("retained source");
+        let changed = original
             .iter()
-            .filter(|(_, key)| affected_by(doc, key, &changed))
-            .map(|&(name, _)| name)
+            .filter(|(name, pin)| desired.get(*name) != Some(*pin))
+            .map(|(name, _)| name.as_str())
             .collect();
-        if !moving.is_empty()
-            && children
+
+        let snapshots = graph::section(doc, "snapshots");
+        let mut seen = BTreeSet::from([root.to_owned()]);
+        let mut pending = vec![root.to_owned()];
+        while let Some(key) = pending.pop() {
+            let record = &doc["snapshots"][&key];
+            let direct = self.source_peer_edges(side, &key);
+            let children: Vec<_> = graph::dep_edges(record)
+                .filter_map(|(_, name, pin)| {
+                    let pin = pin.as_str()?;
+                    (!direct(name) && !pin.starts_with("link:"))
+                        .then(|| (name.as_str(), graph::snapshot_key(name, pin, snapshots)))
+                })
+                .collect();
+            let moving: BTreeSet<_> = children
                 .iter()
-                .any(|(_, key)| affected_by(doc, key, &moving))
-        {
-            return true;
+                .filter(|(_, key)| affected_by(doc, key, &changed))
+                .map(|&(name, _)| name)
+                .collect();
+            if !moving.is_empty()
+                && children
+                    .iter()
+                    .any(|(_, key)| affected_by(doc, key, &moving))
+            {
+                return true;
+            }
+            pending.extend(
+                children
+                    .into_iter()
+                    .filter(|(name, key)| moving.contains(name) && seen.insert(key.clone()))
+                    .map(|(_, key)| key),
+            );
         }
-        pending.extend(
-            children
-                .into_iter()
-                .filter(|(name, key)| moving.contains(name) && seen.insert(key.clone()))
-                .map(|(_, key)| key),
-        );
+        false
     }
-    false
 }
 
 fn affected_by(doc: &Value, key: &str, changed: &BTreeSet<&str>) -> bool {

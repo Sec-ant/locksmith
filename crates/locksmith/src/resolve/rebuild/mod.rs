@@ -21,6 +21,26 @@ use crate::{
     model::graph, model::patch::hash_in_key, model::pin::package_key, peer,
 };
 
+struct PeerRoles<'a> {
+    packages: &'a Map<String, Value>,
+    selected: HashMap<&'a str, peer::SelectedPeers<'a>>,
+}
+
+impl PeerRoles<'_> {
+    fn direct(&self, key: &str, name: &str) -> bool {
+        // A new edge has no selection yet. Its role follows the final
+        // declaration, as it does in formats without per-instance bindings.
+        self.selected
+            .get(key)
+            .and_then(|peers| peers.direct(name))
+            .unwrap_or_else(|| {
+                self.packages[package_key(key)]["peerDependencies"]
+                    .get(name)
+                    .is_some()
+            })
+    }
+}
+
 pub(super) fn rebuild(
     document: &mut Value,
     peers: &mut peer::Merger<'_>,
@@ -41,6 +61,21 @@ pub(super) fn rebuild(
     let packages = document["packages"]
         .as_object()
         .expect("assembled packages");
+    let selected = if crate::model::schema::is_v13(document) {
+        snapshots
+            .keys()
+            .filter_map(|key| {
+                peers
+                    .origin_side(key)
+                    .or_else(|| source(key))
+                    .and_then(|side| peers.selected_peers(side, peers.origin_key(key)))
+                    .map(|bindings| (key.as_str(), bindings))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let roles = PeerRoles { packages, selected };
     let original_roots: BTreeMap<_, _> = importers
         .iter()
         .map(|(id, record)| (id.clone(), importer_scopes::root_pins(record)))
@@ -48,13 +83,13 @@ pub(super) fn rebuild(
     let global = importer_scopes::installed_snapshots(
         original_roots.values().flatten().cloned(),
         &snapshots,
-        packages,
+        &roles,
     );
     let Propagation {
         required,
         affected,
         retired,
-    } = propagate(changes, &snapshots, document, peers, &source)?;
+    } = propagate(changes, &snapshots, document, peers, &source, &roles)?;
     let mut instances: HashMap<&str, Vec<&str>> = HashMap::new();
     for key in snapshots.keys() {
         instances.entry(package_key(key)).or_default().push(key);
@@ -80,7 +115,6 @@ pub(super) fn rebuild(
         let Some(original) = snapshots.get(key) else {
             continue;
         };
-        let own = graph::section(&packages[package_key(key)], "peerDependencies");
         let edges = references(original)
             .map(|(group, name, reference)| {
                 let child = graph::snapshot_key(name, reference, Some(&snapshots));
@@ -96,7 +130,7 @@ pub(super) fn rebuild(
                     reference,
                     child,
                     unchanged,
-                    peer: own.is_some_and(|own| own.contains_key(name)),
+                    peer: roles.direct(key, name),
                     can_be_full_key: peers.has_release(package_key(reference)),
                 }
             })
@@ -106,7 +140,6 @@ pub(super) fn rebuild(
             InputSnapshot {
                 names,
                 original,
-                own,
                 observed,
                 edges,
             },
@@ -115,7 +148,7 @@ pub(super) fn rebuild(
     let mut resolver = Resolver {
         snapshots: &snapshots,
         instances,
-        packages,
+        roles: &roles,
         required: &required,
         affected: &affected,
         retired: &retired,
@@ -190,7 +223,6 @@ pub(super) fn rebuild(
 struct InputSnapshot<'a> {
     names: &'a BTreeSet<String>,
     original: &'a Value,
-    own: Option<&'a Map<String, Value>>,
     observed: Vec<Symbol>,
     edges: Vec<InputEdge<'a>>,
 }
@@ -260,7 +292,7 @@ impl Traversal {
 struct Resolver<'a, 'm, 'd, F> {
     snapshots: &'a Map<String, Value>,
     instances: HashMap<&'a str, Vec<&'a str>>,
-    packages: &'a Map<String, Value>,
+    roles: &'a PeerRoles<'a>,
     required: &'a Requirements,
     affected: &'a PeerRequirements,
     retired: &'a PeerRequirements,
@@ -296,7 +328,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                 .get(key)
                 .into_iter()
                 .flatten()
-                .filter(|(name, _)| input.own.is_none_or(|m| !m.contains_key(*name)))
+                .filter(|(name, _)| !self.roles.direct(key, name))
                 .map(|(name, _)| name.as_str()),
         );
         if let Some(retired) = self.retired.get(key) {
@@ -625,7 +657,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
         for (name, requirement) in self.required.get(key).into_iter().flatten() {
             // A donor can have an unbound optional peer which the new scope
             // supplies. Only direct peer declarations need a dependency edge.
-            if input.own.is_some_and(|peers| peers.contains_key(name))
+            if self.roles.direct(key, name)
                 && let Some(binding) = bindings.get(name)
                 && EDGES.iter().all(|group| body[*group].get(name).is_none())
             {
@@ -738,7 +770,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                     child = if (!unchanged_input || can_be_full_key)
                         && (self.written.contains_key(chosen)
                             || self.peers.origin_side(chosen).is_some()
-                            || self.packages.contains_key(package_key(chosen))
+                            || self.roles.packages.contains_key(package_key(chosen))
                             || self.peers.has_release(package_key(chosen)))
                     {
                         Cow::Borrowed(chosen)

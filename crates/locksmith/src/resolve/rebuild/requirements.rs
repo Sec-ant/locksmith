@@ -141,7 +141,7 @@ pub(super) fn select_provider(
     name: &str,
     candidates: &[ProviderBinding],
     snapshots: &Map<String, Value>,
-    packages: &Map<String, Value>,
+    roles: &super::PeerRoles<'_>,
     required: &Requirements,
     mode: PeerVersionMatching,
 ) -> Option<ProviderBinding> {
@@ -152,34 +152,30 @@ pub(super) fn select_provider(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let package = &packages[package_key(&key)];
-        let own = package.get("peerDependencies");
-        if let Some(range) = own
-            .and_then(|peers| peers.get(name))
-            .and_then(Value::as_str)
+        let package = &roles.packages[package_key(&key)];
+        if roles.direct(&key, name)
+            && let Some(range) = package
+                .get("peerDependencies")
+                .and_then(|peers| peers.get(name))
+                .and_then(Value::as_str)
         {
             ranges.insert(range);
         }
         let body = &snapshots[&key];
         if references(body).any(|(_, edge, value)| {
-            peer::canonical_binding(edge, value).0 == name
-                && own.is_none_or(|peers| peers.get(edge).is_none())
+            peer::canonical_binding(edge, value).0 == name && !roles.direct(&key, edge)
         }) {
             continue;
         }
         for (_, dependency, reference) in references(body) {
-            if reference.starts_with("link:")
-                || own.is_some_and(|peers| peers.get(dependency).is_some())
-            {
+            if reference.starts_with("link:") || roles.direct(&key, dependency) {
                 continue;
             }
             let child = graph::snapshot_key(dependency, reference, Some(snapshots));
             if required
                 .get(&child)
                 .is_some_and(|needs| needs.contains_key(name))
-                || packages[package_key(&child)]["peerDependencies"]
-                    .get(name)
-                    .is_some()
+                || roles.direct(&child, name)
                 || snapshots[&child]["transitivePeerDependencies"]
                     .as_array()
                     .is_some_and(|names| names.iter().any(|n| n == name))
@@ -207,7 +203,7 @@ pub(super) fn select_provider(
 fn retired_requirements(
     supplied: &PeerRequirements,
     snapshots: &Map<String, Value>,
-    packages: &Map<String, Value>,
+    roles: &super::PeerRoles<'_>,
     parents: &HashMap<String, Vec<(&str, &str)>>,
 ) -> PeerRequirements {
     let names: BTreeSet<_> = supplied.values().flatten().collect();
@@ -217,20 +213,13 @@ fn retired_requirements(
         // propagation stops at an ordinary local provider or the package itself.
         let mut required: BTreeSet<&str> = snapshots
             .keys()
-            .filter(|key| {
-                packages[package_key(key)]
-                    .get("peerDependencies")
-                    .is_some_and(|own| own.get(name).is_some())
-            })
+            .filter(|key| roles.direct(key, name))
             .map(String::as_str)
             .collect();
         let mut pending: Vec<_> = required.iter().copied().collect();
         while let Some(child) = pending.pop() {
             for (parent, dependency) in parents.get(child).into_iter().flatten() {
-                let package = &packages[package_key(parent)];
-                if package
-                    .get("peerDependencies")
-                    .is_some_and(|own| own.get(*dependency).is_some())
+                if roles.direct(parent, dependency)
                     || package_key(parent)
                         .rsplit_once('@')
                         .is_some_and(|(own, _)| own == name)
@@ -256,10 +245,7 @@ fn retired_requirements(
             }
             retired.entry(key.into()).or_default().insert(name.clone());
             for (parent, dependency) in parents.get(key).into_iter().flatten() {
-                if packages[package_key(parent)]
-                    .get("peerDependencies")
-                    .is_none_or(|own| own.get(*dependency).is_none())
-                {
+                if !roles.direct(parent, dependency) {
                     pending.push(parent);
                 }
             }
@@ -281,18 +267,16 @@ fn initial_requirements(
     doc: &Value,
     peers: &mut peer::Merger<'_>,
     source: &impl Fn(&str) -> Option<usize>,
+    roles: &super::PeerRoles<'_>,
 ) -> Result<Requirements, LockfileError> {
-    let packages = graph::section(doc, "packages").expect("assembled packages");
     let mut required = Requirements::new();
     for (key, names) in additions {
         let side = peers
             .origin_side(key)
             .or_else(|| source(key))
             .ok_or_else(|| missing(&["snapshots", key], "missing deferred peer origin"))?;
-        let own = packages[package_key(key)].get("peerDependencies");
         let bindings = if names.iter().all(|name| {
-            own.is_some_and(|own| own.get(name).is_some())
-                && references(&snapshots[key]).any(|(_, edge, _)| edge == name)
+            roles.direct(key, name) && references(&snapshots[key]).any(|(_, edge, _)| edge == name)
         }) {
             BTreeMap::new()
         } else {
@@ -312,11 +296,9 @@ fn initial_requirements(
                 // unresolved transitive peer from the borrowed snapshot.
                 continue;
             };
-            let repaired = packages[package_key(key)]
-                .get("peerDependencies")
-                .and_then(|own| own.get(name))
-                .and_then(|_| references(&snapshots[key]).find(|(_, edge, _)| *edge == name))
-                .map(|(_, _, reference)| reference);
+            let repaired = graph::dependency(&snapshots[key], name)
+                .filter(|_| roles.direct(key, name))
+                .map(|(_, reference)| reference);
             entries.insert(
                 name.clone(),
                 Requirement {
@@ -344,6 +326,7 @@ pub(super) fn propagate(
     doc: &Value,
     peers: &mut peer::Merger<'_>,
     source: &impl Fn(&str) -> Option<usize>,
+    roles: &super::PeerRoles<'_>,
 ) -> Result<Propagation, LockfileError> {
     let PeerChanges {
         required: additions,
@@ -351,9 +334,15 @@ pub(super) fn propagate(
         unresolved,
         supplied,
     } = changes;
-    let packages = graph::section(doc, "packages").expect("assembled packages");
-    let mut required =
-        initial_requirements(&additions, &unresolved, snapshots, doc, peers, source)?;
+    let mut required = initial_requirements(
+        &additions,
+        &unresolved,
+        snapshots,
+        doc,
+        peers,
+        source,
+        roles,
+    )?;
     let mut parents: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     for (key, body) in snapshots {
         for (_, name, value) in references(body).filter(|(_, _, value)| !value.starts_with("link:"))
@@ -376,8 +365,7 @@ pub(super) fn propagate(
         for (parent, dependency) in parents.get(&child).into_iter().flatten() {
             let body = &snapshots[*parent];
             let local = (!needs.is_empty()).then(|| providers(body));
-            let own = packages[package_key(parent)].get("peerDependencies");
-            let inherited = own.is_none_or(|m| m.get(*dependency).is_none());
+            let inherited = !roles.direct(parent, dependency);
             let node = required.entry((*parent).into()).or_default();
             let mut changed = false;
             for (name, evidence) in needs.iter().filter(|(name, _)| {
@@ -407,7 +395,7 @@ pub(super) fn propagate(
             }
         }
     }
-    let retired = retired_requirements(&supplied, snapshots, packages, &parents);
+    let retired = retired_requirements(&supplied, snapshots, roles, &parents);
     for (key, names) in &retired {
         affected
             .entry(key.clone())
@@ -428,12 +416,11 @@ pub(super) fn propagate(
             references(&snapshots[&parent]).filter(|(_, _, value)| !value.starts_with("link:"))
         {
             let child = graph::snapshot_key(name, value, Some(snapshots));
-            let own = packages[package_key(&child)].get("peerDependencies");
             let transitive = snapshots[&child]["transitivePeerDependencies"].as_array();
             let mut inherited = context
                 .iter()
                 .filter(|name| {
-                    own.is_some_and(|peers| peers.get(*name).is_some())
+                    roles.direct(&child, name)
                         || transitive
                             .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name)))
                 })

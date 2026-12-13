@@ -1847,3 +1847,92 @@ fn an_adopted_project_rebinds_its_peer_to_the_retained_root() {
     assert_eq!(result.project(), expected.project());
     assert_eq!(roundtrip(&result), roundtrip(&expected));
 }
+
+#[test]
+fn rebinding_an_inherited_host_traverses_an_ordinary_peer_fallback() {
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    let app = json!({"dependencies":{"wrapper":"1.0.0"}});
+    let changes = [ManifestChange {
+        importer: "app",
+        before: None,
+        after: Some(&app),
+    }];
+    for fallback in [
+        json!({"optional":true}),
+        json!({"optional":true,"specifier":"*"}),
+    ] {
+        let project = |host: &str, add: bool| {
+            let mut doc = json!({"lockfileVersion":"13.0",
+                "projects":{".":{"dependencies":{"host":{"specifier":"*","version":host}}}},
+                "packages":{format!("host@{host}"):{"integrity":format!("sha512-host-{host}")}}
+            });
+            if add {
+                doc["projects"]["app"] = app.clone();
+                doc["packages"]["wrapper@1.0.0"] = json!({"integrity":"sha512-wrapper",
+                    "dependencies":{"child":"1.0.0"},
+                    "peerDependencies":{"child":fallback,"host":{"version":host,"below":true}}});
+                doc["packages"]["child@1.0.0"] = json!({"integrity":"sha512-child",
+                    "peerDependencies":{"host":{"specifier":"*","version":host}}});
+            }
+            lock(doc)
+        };
+        let result = converge(
+            &project("1.0.0", false),
+            &project("2.0.0", true),
+            &changes,
+            ConvergeOptions {
+                no_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = project("1.0.0", true);
+        assert_eq!(result.project(), expected.project());
+        assert_eq!(roundtrip(&result), roundtrip(&expected));
+    }
+}
+
+#[test]
+fn overriding_a_sibling_rebinds_a_selected_optional_peer_without_a_range() {
+    let manifest = json!({"dependencies":{"parent":"1.0.0"}});
+    let config = |rules: Value| {
+        WorkspaceConfig::from_pnpm(&json!({"lockfile":{"format":"v13"},"overrides":rules})).unwrap()
+    };
+    let before = config(json!({}));
+    let after = config(json!({"parent@1>host":"2.0.0"}));
+    let base = lock(json!({"lockfileVersion":"13.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":manifest},
+        "packages":{"parent@1.0.0":{"integrity":"sha512-parent","dependencies":{"host":"1.0.0","plugin":"1.0.0"}},
+            "plugin@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"host":{"optional":true,"version":"1.0.0"}}},
+            "host@1.0.0":{"integrity":"sha512-host1"}}
+    }));
+    let donor = lock(json!({"lockfileVersion":"13.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":{"dependencies":{"host":"2.0.0"}}},
+        "packages":{"host@2.0.0":{"integrity":"sha512-host2"}}
+    }));
+    let result = merge(
+        &base,
+        &donor,
+        &base,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Theirs,
+            manifests: &BTreeMap::from([(".".into(), manifest)]),
+            configuration: &after,
+            configurations: [&before; 3],
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let snapshots = &result.project().unwrap()["snapshots"];
+    let parent = &snapshots["parent@1.0.0"]["dependencies"];
+    assert_eq!(parent["host"], "2.0.0");
+    assert_eq!(parent["plugin"], "1.0.0(host@2.0.0)");
+    assert_eq!(
+        snapshots["plugin@1.0.0(host@2.0.0)"]["optionalDependencies"]["host"],
+        "2.0.0"
+    );
+    roundtrip(&result);
+}
