@@ -120,9 +120,9 @@ pub(crate) fn directory_specifiers(
                         && let LocalPathIdentity::Workspace(relative) = local_path_identity(path)
                     {
                         let target = super::super::graph::linked_importer(id, &relative);
-                        let mut absolute = root.to_path_buf();
-                        for part in target.split('/').filter(|part| *part != ".") {
-                            if part == ".." {
+                        let mut absolute = std::path::PathBuf::new();
+                        for part in root.join(target).components() {
+                            if part == std::path::Component::ParentDir {
                                 absolute.pop();
                             } else {
                                 absolute.push(part);

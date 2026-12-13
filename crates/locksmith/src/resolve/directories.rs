@@ -58,7 +58,6 @@ pub(crate) struct Inputs<'a> {
 
 struct Project<'a> {
     owner: String,
-    path: &'a str,
     manifest: Cow<'a, Value>,
     declared: Value,
     effective_peers: Value,
@@ -86,81 +85,94 @@ pub(crate) fn reconcile<'a>(
     let workspace = std::cell::LazyCell::new(|| {
         FrozenWorkspace::new(manifests, config, document, &external, read_linked)
     });
-    let live = std::cell::LazyCell::new(|| graph::reachable(document));
-    let mut inputs = BTreeMap::new();
-    for (key, package) in graph::section(document, "packages").into_iter().flatten() {
-        let Some(path) = package["resolution"]["directory"].as_str() else {
-            continue;
-        };
-        if package.get("specifiers").is_none() {
-            continue;
-        }
-        let id = workspace.directory_project(path);
-        let member = manifests.get(&id);
-        // Repair has a scoped graph already. During merge only an external
-        // read requires computing reachability ahead of the final prune.
-        let scope = scope.or_else(|| (member.is_none() && read_linked.is_some()).then(|| &*live));
-        if scope.is_some_and(|closure| !closure.packages.contains(key)) {
-            continue;
-        }
-        let member =
-            if let Some(member) = member {
-                Cow::Borrowed(member)
-            } else {
-                let Some(read) = read_linked else { continue };
-                Cow::Owned(read(&id)?.ok_or_else(|| {
-                    missing(&["packages", key], "missing directory package manifest")
-                })?)
-            };
-        let declared =
-            manifest::directory_specifiers(path, &member, package, rules, lockfile_dir, early)?;
-        let (peers, meta) =
-            manifest::peer_declarations(path, &member, &declared["optionalDependencies"], rules)?;
-        if matches!(member, Cow::Owned(_)) {
-            let empty = serde_json::json!({});
-            if package.get("peerDependencies").unwrap_or(&empty) != &peers
-                || package.get("peerDependenciesMeta").unwrap_or(&empty) != &meta
-            {
-                return Err(missing(
-                    &["packages", key],
-                    "changed directory peers need a resolved snapshot",
-                ));
-            }
-        }
-        let effective_peers =
-            serde_json::json!({"peerDependencies": peers, "peerDependenciesMeta": meta});
-        inputs.insert(
-            key.as_str(),
-            Project {
-                owner: id,
-                path,
-                manifest: member,
-                declared,
-                effective_peers,
-                common: None,
-            },
-        );
-    }
-    if inputs.is_empty() {
+    let directories = graph::section(document, "packages")
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, package)| {
+            let path = package["resolution"]["directory"].as_str()?;
+            package.get("specifiers")?;
+            Some((key.as_str(), path))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if directories.is_empty() {
         return Ok(changes);
     }
-    for (key, original) in graph::section(document, "snapshots").into_iter().flatten() {
+    let mut inputs = BTreeMap::new();
+    let importers = graph::section(document, "importers")
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| scope.is_none_or(|live| live.importers.contains(*id)));
+    // Follow each instance only after reconciling its parent. Removed edges
+    // cannot require a deleted manifest, but any surviving path still can.
+    let mut traversal = graph::Traversal::from_importers(document, importers, false);
+    while let Some((key, original)) = traversal.pop() {
         let package_key = pin::package_key(key);
-        let Some(Project {
+        let Some(&path) = directories.get(package_key) else {
+            traversal.follow_snapshot(key, original, false);
+            continue;
+        };
+        let package = &document["packages"][package_key];
+        let project = match inputs.entry(package_key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let id = workspace.directory_project(path);
+                let member = if let Some(member) = manifests.get(&id) {
+                    Cow::Borrowed(member)
+                } else {
+                    let Some(read) = read_linked else {
+                        traversal.follow_snapshot(key, original, false);
+                        continue;
+                    };
+                    Cow::Owned(read(&id)?.ok_or_else(|| {
+                        missing(
+                            &["packages", package_key],
+                            "missing directory package manifest",
+                        )
+                    })?)
+                };
+                let declared = manifest::directory_specifiers(
+                    path,
+                    &member,
+                    package,
+                    rules,
+                    lockfile_dir,
+                    early,
+                )?;
+                let (peers, meta) = manifest::peer_declarations(
+                    path,
+                    &member,
+                    &declared["optionalDependencies"],
+                    rules,
+                )?;
+                if matches!(member, Cow::Owned(_)) {
+                    let empty = serde_json::json!({});
+                    if package.get("peerDependencies").unwrap_or(&empty) != &peers
+                        || package.get("peerDependenciesMeta").unwrap_or(&empty) != &meta
+                    {
+                        return Err(missing(
+                            &["packages", package_key],
+                            "changed directory peers need a resolved snapshot",
+                        ));
+                    }
+                }
+                let effective_peers =
+                    serde_json::json!({"peerDependencies": peers, "peerDependenciesMeta": meta});
+                entry.insert(Project {
+                    owner: id,
+                    manifest: member,
+                    declared,
+                    effective_peers,
+                    common: None,
+                })
+            }
+        };
+        let Project {
             owner: id,
-            path,
             manifest,
             declared: after,
             effective_peers,
             common,
-        }) = inputs.get_mut(package_key)
-        else {
-            continue;
-        };
-        if scope.is_some_and(|live| !live.snapshots.contains(key)) {
-            continue;
-        }
-        let package = &document["packages"][package_key];
+        } = project;
         let before = &package["specifiers"];
         let directory = Directory {
             document,
@@ -268,10 +280,11 @@ pub(crate) fn reconcile<'a>(
                 *common = Some(shared);
             }
         }
+        traversal.follow_snapshot(key, &body, false);
         if let Cow::Owned(updated) = body
             && updated != *original
         {
-            changes.bodies.push((key.clone(), updated));
+            changes.bodies.push((key.to_owned(), updated));
         }
     }
     for (

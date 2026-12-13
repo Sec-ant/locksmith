@@ -191,7 +191,7 @@ fn old_v13_dependency_flags_and_optional_resolution_settings_remain_installable(
 #[test]
 fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs() {
     let workspace = std::env::current_dir().unwrap();
-    let project = workspace.join("project");
+    let project = workspace.join("scratch/../project");
     let shared = format!("link:{}", workspace.join("shared").display());
     let overrides = json!({"b":"2.0.0","gone":"-","host":"npm:b@2.0.0","@org/ui":"^2","linked":"link:../shared","removed":"-","@types/host":"19.0.0","@types/org__ui":"-"});
     let cfg = WorkspaceConfig::from_pnpm_version(
@@ -1821,7 +1821,8 @@ fn recorded_directory_url_can_pin_an_ordinary_registry_version() {
 
 #[test]
 fn a_published_directory_uses_the_root_override_and_lockfile_relative_pin() {
-    let root = std::env::current_dir().unwrap();
+    let base = std::env::current_dir().unwrap();
+    let root = base.join("missing/../.");
     let overrides = json!({"a":"link:vendor"});
     let config = WorkspaceConfig::from_pnpm_version(
         &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false,"overrides":overrides}),
@@ -1869,7 +1870,7 @@ fn a_published_directory_uses_the_root_override_and_lockfile_relative_pin() {
     let doc = output.project().unwrap();
     assert_eq!(
         doc["packages"]["lib@file:lib/dist"]["specifiers"]["dependencies"]["a"],
-        format!("link:{}", root.join("vendor").display())
+        format!("link:{}", base.join("vendor").display())
     );
     assert_eq!(
         doc["snapshots"]["lib@file:lib/dist"]["dependencies"]["a"],
@@ -2117,5 +2118,84 @@ fn duplicate_bootstrap_recovery_preserves_a_linked_manifest_error() {
             matches!(errors.as_slice(),[LockfileError::WorkspaceInput(id)] if id=="vendor"),
             "{errors:?}"
         );
+    }
+}
+
+#[test]
+fn directory_reads_follow_only_the_remaining_dependencies() {
+    use locksmith::{MergeContext, MergeTarget, RepairContext, RepairInput};
+    let settings = json!({"lockfile":{"format":"v13"}});
+    for shared in [false, true] {
+        let mut root = json!({"dependencies":{"z":"file:vendor"}});
+        if shared {
+            root["dependencies"]["a"] = "file:vendor/old".into();
+        }
+        let manifests = BTreeMap::from([(".".into(), root.clone())]);
+        let doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "projects":{".":root},"packages":{
+                "z@file:vendor":{"dependencies":{"a":{"specifier":"file:old","version":"file:vendor/old"}}},
+                "a@file:vendor/old":{"dependencies":{"b":{"specifier":"file:child","version":"file:vendor/old/child"}}},
+                "b@file:vendor/old/child":{}}});
+        let text = doc.to_string();
+        let (configs, config, merge) = MergeTarget::Ours
+            .workspace_configurations(
+                Some(&root),
+                [text.as_str().into(); 3],
+                [&settings; 3],
+                &settings,
+            )
+            .unwrap();
+        let patches = BTreeMap::new();
+        let repair = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        };
+        let context = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: configs.each_ref(),
+            configuration: &config,
+            patches: &patches,
+            registry: None,
+        };
+        let read = |id: &str| Ok((id == "vendor").then(|| json!({"name":"z","version":"1.0.0"})));
+        let repaired = RepairInput::parse(&text)
+            .unwrap()
+            .apply_with_linked_manifests(&repair, read);
+        let merged =
+            merge.merge_with_linked_manifests(&context, &std::env::current_dir().unwrap(), read);
+        if shared {
+            let missing_child = |err: &locksmith::LockfileError| {
+                matches!(err, locksmith::LockfileError::ResolutionRequired { path, .. }
+                    if path == &["packages", "a@file:vendor/old"])
+            };
+            assert!(missing_child(&repaired.unwrap_err()));
+            assert!(merged.unwrap_err().iter().any(missing_child));
+            continue;
+        }
+        for lock in [repaired.unwrap(), merged.unwrap()] {
+            let result = Lockfile::parse(&roundtrip(&lock)).unwrap();
+            result
+                .validate_workspace(
+                    &manifests,
+                    &BTreeSet::new(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    read,
+                )
+                .unwrap();
+            assert_eq!(
+                result.project().unwrap()["packages"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 }
