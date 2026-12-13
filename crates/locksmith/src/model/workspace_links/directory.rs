@@ -9,13 +9,13 @@ use std::{collections::BTreeMap, path::Path};
 
 const GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
 
-struct Directory<'a> {
-    document: &'a Value,
-    package: &'a Value,
-    manifest: &'a Value,
-    id: &'a str,
-    root: Option<&'a Path>,
-    pins_only: bool,
+pub(crate) struct Directory<'a> {
+    pub(crate) document: &'a Value,
+    pub(crate) package: &'a Value,
+    pub(crate) manifest: &'a Value,
+    pub(crate) id: &'a str,
+    pub(crate) root: Option<&'a Path>,
+    pub(crate) pins_only: bool,
 }
 
 impl FrozenWorkspace<'_> {
@@ -120,7 +120,7 @@ impl Directory<'_> {
                 format!("{name}: directory snapshot differs from the manifest"),
             )
         };
-        let is_peer = |name: &str| self.package["peerDependencies"].get(name).is_some();
+        let is_peer = |name: &str| graph::declares_peer(self.document, self.package, name);
         for group in GROUPS {
             if self.pins_only {
                 for (name, _) in graph::section(snapshot, group).into_iter().flatten() {
@@ -152,10 +152,7 @@ impl Directory<'_> {
                         group == "optionalDependencies"
                             && snapshot["dependencies"].get(name).is_none()
                     }
-                    Some(pin) => {
-                        let injected = self.manifest["dependenciesMeta"][name]["injected"] == true;
-                        self.matches(workspace, name, spec, pin, injected)?
-                    }
+                    Some(pin) => self.matches(workspace, name, spec, pin, Some(spec))?,
                 };
                 if !fits {
                     return Err(error(name));
@@ -165,19 +162,30 @@ impl Directory<'_> {
         Ok(())
     }
 
-    fn matches(
+    pub(crate) fn matches(
         &self,
         workspace: &FrozenWorkspace<'_>,
         name: &str,
         specifier: &str,
         version: &str,
-        injected: bool,
+        recorded: Option<&str>,
     ) -> Result<bool, LockfileError> {
         let config = workspace.links.config;
         let spec = workspace.links.catalog_specifier(name, specifier)?;
+        // pnpm's directory_deps/children.rs combines the local flag and
+        // the global setting with OR, even for an explicit local false.
+        let injected = self.manifest["dependenciesMeta"][name]["injected"] == true;
+        let workspace_file = injected || config.resolution.inject_workspace_packages;
+        let check_mode = !self.pins_only && config.runner_semantics().checks_directory_injection();
         if spec.starts_with("workspace:") {
-            workspace.check_pin(self.document, self.id, name, spec, version, ".")?;
-            return Ok(true);
+            if check_mode && workspace_file == version.starts_with("link:") {
+                return Ok(false);
+            }
+            return match workspace.check_pin(self.document, self.id, name, spec, version, ".") {
+                Ok(()) => Ok(true),
+                Err(LockfileError::ManifestMismatch { .. }) => Ok(false),
+                Err(error) => Err(error),
+            };
         }
         // Declarations start in the package; snapshot locators start at the lockfile.
         let link = version.strip_prefix("link:");
@@ -192,7 +200,9 @@ impl Directory<'_> {
                     spec.get(spec.len().saturating_sub(s.len())..)
                         .is_some_and(|end| end.eq_ignore_ascii_case(s))
                 });
-                if (injected || tarball) == link.is_some() {
+                if (tarball && link.is_some())
+                    || (!tarball && check_mode && injected == link.is_some())
+                {
                     return Ok(false);
                 }
             }
@@ -223,9 +233,9 @@ impl Directory<'_> {
         let (target, range) = config.registry_request(name, spec);
         let tag = !config.valid_registry_range(range) && pin::is_dist_tag(range);
         if let Some(path) = link.or_else(|| file.map(|(_, path)| path)) {
-            let injected = injected || config.resolution.inject_workspace_packages;
-            if !self.pins_only
-                && (injected == link.is_some() || file.is_some_and(|(n, _)| n != target))
+            if (check_mode && workspace_file == link.is_some())
+                || (!check_mode && link.is_some())
+                || file.is_some_and(|(n, _)| n != target)
             {
                 return Ok(false);
             }
@@ -233,10 +243,16 @@ impl Directory<'_> {
             return workspace.range_link_matches(&id, target, if tag { "*" } else { range });
         }
         if tag {
-            return Ok(
-                pin::version_from_pin(name, target, pin::package_key(version))
-                    .is_some_and(|v| config.valid_version(v)),
-            );
+            return Ok((self.pins_only || recorded == Some(specifier))
+                && pin::version_from_pin(name, target, pin::package_key(version))
+                    .is_some_and(|v| config.valid_version(v)));
+        }
+        // pnpm can reduce a tarball URL to a plain registry version.
+        // An opaque selector then needs the matching declaration as evidence.
+        if !self.pins_only && specifier == spec {
+            return Ok(pin::retains_declared_release(
+                name, specifier, spec, version, recorded, config,
+            ));
         }
         Ok(crate::model::catalog::accepts_pin(
             name,

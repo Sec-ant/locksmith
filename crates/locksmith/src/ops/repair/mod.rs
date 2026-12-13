@@ -371,17 +371,6 @@ impl RepairInput {
                     continue;
                 }
             }
-            let directory_links = crate::model::workspace_links::misplaced_directory_links(
-                &result,
-                context.configuration,
-                &scope.closure().snapshots,
-            );
-            if !directory_links.is_empty() {
-                for edit in directory_links {
-                    edit.apply(result.to_mut());
-                }
-                continue;
-            }
             if matches!(result, Cow::Borrowed(_)) {
                 break;
             }

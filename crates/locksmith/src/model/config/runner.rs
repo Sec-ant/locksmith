@@ -320,6 +320,12 @@ impl<'a> RunnerSemantics<'a> {
         self.major(12) && self.before((12, 22, 0))
     }
 
+    // pnpm 12.23 started checking the injection mode of directory children
+    // and accepting implicit range links in addition to file references.
+    pub(crate) fn checks_directory_injection(self) -> bool {
+        self.modern_or_unknown((12, 23, 0))
+    }
+
     pub(crate) fn records_v13_settings(self) -> bool {
         self.modern_or_unknown((12, 23, 0))
     }

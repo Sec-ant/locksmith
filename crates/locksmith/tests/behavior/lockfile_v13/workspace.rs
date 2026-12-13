@@ -1235,7 +1235,12 @@ fn early_directory_children_are_checked_on_each_reachable_snapshot() {
     }});
     let check = |doc: &Value| {
         lock(doc.clone()).validate_workspace(
-            &BTreeMap::from([(".".into(), root.clone())]),
+            &doc["projects"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(id, p)| (id.clone(), p.clone()))
+                .collect(),
             &BTreeSet::new(),
             &config,
             &BTreeMap::new(),
@@ -1244,6 +1249,12 @@ fn early_directory_children_are_checked_on_each_reachable_snapshot() {
         )
     };
     check(&doc).unwrap();
+    doc["projects"]["other"] = json!({"dependencies":{"lib":"file:lib","host":"2.0.0"}});
+    doc["packages"]["lib@file:lib"]["snapshots"][1]["dependencies"]["a"] = "1.0.0".into();
+    check(&doc).unwrap();
+    doc["packages"]["lib@file:lib"]["snapshots"][1]["dependencies"]["a"] = "2.0.0".into();
+    assert!(check(&doc).is_err());
+    doc["packages"]["lib@file:lib"]["snapshots"][1]["dependencies"]["a"] = "1.0.0".into();
     doc["packages"]["lib@file:lib"]["snapshots"][0]["dependencies"]["a"] = "2.0.0".into();
     assert!(check(&doc).is_err());
     // A shared child is restored over any variant-specific entry.
@@ -1571,4 +1582,133 @@ fn repair_preserves_a_migrated_directory_without_recorded_declarations() {
         wire["packages"]["lib@file:lib"]["dependencies"]["a"],
         json!({"version":"1.0.0"})
     );
+}
+
+#[test]
+fn directory_edits_use_compatible_pins_in_snapshot_coordinates() {
+    let root =
+        json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+    for runner in ["12.19.0", "12.29.0"] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let mut settings = json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false});
+        let early = runner == "12.19.0";
+        if !early {
+            settings = json!({"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
+                "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false});
+        }
+        for injected in [true, false] {
+            let lib = json!({"name":"lib","version":"1.0.0",
+                "dependencies":{"a":"^2","b":"^1","outside":"link:../vendor","widget":"workspace:*"},
+                "dependenciesMeta":{"widget":{"injected":injected}}});
+            let manifests = BTreeMap::from([
+                (".".into(), root.clone()),
+                ("lib".into(), lib),
+                ("widget".into(), json!({"name":"widget","version":"1.0.0"})),
+            ]);
+            let project = if injected {
+                "file:widget"
+            } else {
+                "link:../widget"
+            };
+            let old = if injected {
+                "link:widget"
+            } else {
+                "file:widget"
+            };
+            let expected = if injected {
+                "file:widget"
+            } else {
+                "link:widget"
+            };
+            let deps = if early {
+                json!({"a":"1.0.0","b":"1.0.0","widget":old})
+            } else {
+                json!({
+                    "a":{"specifier":"^2","version":"1.0.0"},"b":{"specifier":"^1","version":"1.0.0"},
+                    "widget":{"specifier":"workspace:*","version":old,"injected":!injected}
+                })
+            };
+            let doc = json!({"lockfileVersion":"13.0","settings":settings,
+                "projects":{".":root,"widget":{},"lib":{"dependencies":{
+                "a":{"specifier":"^2","version":"2.0.0"},"b":{"specifier":"^1","version":"1.1.0"},
+                "widget":{"specifier":"workspace:*","version":project},
+                "outside":"link:../vendor"},"dependenciesMeta":{"widget":{"injected":injected}}}},
+                "packages":{"lib@file:lib":{"dependencies":deps},"widget@file:widget":{},
+                "a@1.0.0":{"integrity":"sha512-old"},"a@2.0.0":{"integrity":"sha512-new"},
+                "b@1.0.0":{"integrity":"sha512-retained"},"b@1.1.0":{"integrity":"sha512-drift"}}});
+            let merge = locksmith::MergeContext {
+                target: locksmith::MergeTarget::Ours,
+                manifests: &manifests,
+                configuration: &config,
+                configurations: [&config; 3],
+                patches: &BTreeMap::new(),
+                registry: None,
+            };
+            let repair = locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                registry: None,
+                parents: &[],
+                no_orphans: true,
+            };
+            let input = lock(doc.clone());
+            for result in [
+                locksmith::repair(&doc.to_string(), &repair),
+                locksmith::merge(&input, &input, &input, Some(&merge)),
+            ] {
+                let result = result.unwrap();
+                let project = result.project().unwrap();
+                assert_eq!(
+                    project["snapshots"]["lib@file:lib"]["dependencies"],
+                    json!({"a":"2.0.0","b":"1.0.0","outside":"link:vendor","widget":expected}),
+                    "{runner} {injected}"
+                );
+                assert_eq!(
+                    project["importers"]["lib"]["dependencies"]["outside"]["version"],
+                    "link:../vendor"
+                );
+                result
+                    .validate_workspace(
+                        &manifests,
+                        &BTreeSet::new(),
+                        &config,
+                        &BTreeMap::new(),
+                        Default::default(),
+                        |_| Ok(None),
+                    )
+                    .unwrap();
+                roundtrip(&result);
+            }
+        }
+    }
+}
+
+#[test]
+fn recorded_directory_url_can_pin_an_ordinary_registry_version() {
+    // A URL matching the registry tarball can have a plain version and
+    // integrity. Only the recorded declaration then identifies the URL.
+    let url = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+    let root = json!({"dependencies":{"lib":"file:lib"}});
+    let lib = json!({"name":"lib","dependencies":{"a":url}});
+    let dep = json!({"specifier":url,"version":"1.0.0"});
+    let doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":root,"lib":{"dependencies":{"a":dep}}},
+        "packages":{"lib@file:lib":{"dependencies":{"a":dep}},"a@1.0.0":{"integrity":"sha512-a"}}});
+    let config = WorkspaceConfig::from_pnpm(&json!({"lockfile":{"format":"v13"}})).unwrap();
+    let manifests = BTreeMap::from([(".".into(), root), ("lib".into(), lib)]);
+    let repair = locksmith::RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+        parents: &[],
+        no_orphans: true,
+    };
+    let repaired = locksmith::repair(&doc.to_string(), &repair).unwrap();
+    assert_eq!(roundtrip(&repaired), roundtrip(&lock(doc)));
 }

@@ -580,18 +580,6 @@ fn finalize_project(
     )?
     .apply(output);
     graph::prune(output, DocumentKind::Project, None)?;
-    if schema::is_v13(output) {
-        let snapshots = graph::section(output, "snapshots")
-            .into_iter()
-            .flat_map(|map| map.keys());
-        for edit in crate::model::workspace_links::misplaced_directory_links(
-            output,
-            context.configuration,
-            snapshots,
-        ) {
-            edit.apply(output);
-        }
-    }
     if let Some(times) = metadata::publication_times(
         output,
         branch_order.map(|i| docs[i]),

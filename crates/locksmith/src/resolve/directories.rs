@@ -3,9 +3,27 @@
 //! original peer scope, consulting the importer only for a new selection.
 use crate::{
     LockfileError, Value,
-    model::{catalog, error::missing, graph, manifest, pin, schema},
+    model::{
+        error::missing,
+        graph, manifest, pin, schema,
+        workspace_links::{Directory, FrozenWorkspace, LocalPathIdentity, local_path_identity},
+    },
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+// A project link starts at its importer. A snapshot link starts at the lockfile.
+fn snapshot_pin<'a>(id: &str, version: &'a str) -> Cow<'a, str> {
+    if let Some(path) = version.strip_prefix("link:")
+        && let LocalPathIdentity::Workspace(relative) = local_path_identity(path)
+    {
+        return Cow::Owned(format!("link:{}", graph::linked_importer(id, &relative)));
+    }
+    Cow::Borrowed(version)
+}
 
 #[derive(Default)]
 pub(crate) struct Changes {
@@ -53,22 +71,22 @@ pub(crate) fn reconcile(
         let Some(path) = package["resolution"]["directory"].as_str() else {
             continue;
         };
-        let Some(before) = package.get("specifiers") else {
+        if package.get("specifiers").is_none() {
             continue;
-        };
+        }
         let id = graph::linked_importer(".", path);
         let Some(member) = manifests.get(&id) else {
             continue;
         };
         let after =
             manifest::directory_specifiers(&id, member, package, rules, lockfile_dir, early)?;
-        if early || &after != before {
-            inputs.insert(key.as_str(), (id, after, None::<Value>));
-        }
+        inputs.insert(key.as_str(), (id, after, None::<Value>));
     }
     if inputs.is_empty() {
         return Ok(changes);
     }
+    let external = BTreeSet::new();
+    let workspace = FrozenWorkspace::new(manifests, config, document, &external, &|_| Ok(None));
     for (key, original) in graph::section(document, "snapshots").into_iter().flatten() {
         let package_key = pin::package_key(key);
         let Some((id, after, common)) = inputs.get_mut(package_key) else {
@@ -79,11 +97,16 @@ pub(crate) fn reconcile(
         }
         let package = &document["packages"][package_key];
         let before = &package["specifiers"];
-        let peer = |name: &str| {
-            package["peerDependencies"].get(name).is_some()
-                || package["peerDependenciesMeta"].get(name).is_some()
+        let directory = Directory {
+            document,
+            package,
+            manifest: &manifests[id.as_str()],
+            id,
+            root: lockfile_dir,
+            pins_only: early,
         };
-        let mut body = std::borrow::Cow::Borrowed(original);
+        let peer = |name: &str| graph::declares_peer(document, package, name);
+        let mut body = Cow::Borrowed(original);
         for (group, name, _) in graph::dep_edges(original) {
             if !peer(name)
                 && (early || before[group].get(name).is_some())
@@ -93,28 +116,48 @@ pub(crate) fn reconcile(
             }
         }
         for (group, name, request) in graph::dep_edges(after) {
-            if peer(name)
-                || (early && original[group].get(name).is_some())
-                || (!early && before[group].get(name) == Some(request))
-            {
+            if peer(name) {
                 continue;
             }
             let spec = request.as_str().expect("effective directory selector");
             let previous = graph::dependency(original, name);
+            if previous.is_none()
+                && group == "optionalDependencies"
+                && !early
+                && before[group].get(name) == Some(request)
+            {
+                continue;
+            }
             let current = &document["importers"][id.as_str()][group][name];
-            let retained = previous.filter(|(old, version)| {
-                before[*old].get(name) == Some(request)
-                    || catalog::accepts_pin(name, spec, version, document, config)
-            });
-            let selected = retained.map(|(_, version)| version).or_else(|| {
-                current["version"]
-                    .as_str()
-                    .filter(|_| current["specifier"] == *request)
-            });
-            if let Some(version) = selected {
-                if original[group][name] != version {
-                    body.to_mut()[group][name] = version.into();
+            let candidate = current["version"]
+                .as_str()
+                .filter(|_| current["specifier"] == *request);
+            if let Some((old, version)) = previous {
+                // Early runners accepted both encodings for a workspace request.
+                // A final project switching modes still supersedes the old edge.
+                let switching = spec.starts_with("workspace:")
+                    && candidate.is_some_and(|pin| {
+                        pin.starts_with("link:") != version.starts_with("link:")
+                    });
+                if !switching
+                    && directory.matches(
+                        &workspace,
+                        name,
+                        spec,
+                        version,
+                        before[old][name].as_str(),
+                    )?
+                {
+                    if old != group {
+                        body.to_mut()[group][name] = version.into();
+                    }
+                    continue;
                 }
+            }
+            if let Some(version) = candidate.map(|pin| snapshot_pin(id, pin))
+                && directory.matches(&workspace, name, spec, &version, Some(spec))?
+            {
+                body.to_mut()[group][name] = version.into_owned().into();
             } else if previous.is_none() && group == "optionalDependencies" {
                 continue;
             } else {
@@ -148,7 +191,7 @@ pub(crate) fn reconcile(
                 *common = Some(shared);
             }
         }
-        if let std::borrow::Cow::Owned(updated) = body {
+        if let Cow::Owned(updated) = body {
             changes.bodies.push((key.clone(), updated));
         }
     }
