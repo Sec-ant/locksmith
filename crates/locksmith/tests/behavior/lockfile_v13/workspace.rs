@@ -190,6 +190,9 @@ fn old_v13_dependency_flags_and_optional_resolution_settings_remain_installable(
 
 #[test]
 fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs() {
+    let workspace = std::env::current_dir().unwrap();
+    let project = workspace.join("project");
+    let shared = format!("link:{}", workspace.join("shared").display());
     let overrides = json!({"b":"2.0.0","gone":"-","host":"npm:b@2.0.0","@org/ui":"^2","linked":"link:../shared","removed":"-","@types/host":"19.0.0","@types/org__ui":"-"});
     let cfg = WorkspaceConfig::from_pnpm_version(
         &json!({"overrides":overrides}),
@@ -205,7 +208,7 @@ fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs(
             "projects":{".":{"dependencies":{"dir":"file:lib"}}},"packages":{
                 "dir@file:lib":{"dependencies":{
                     "b":{"specifier":"2.0.0","version":"2.0.0","injected":true},
-                    "linked":{"specifier":"link:/workspace/shared","version":"link:../shared"},
+                    "linked":{"specifier":shared,"version":"link:../shared"},
                     "node":{"specifier":"runtime:20"}
                 },"optionalDependencies":{"opt":"1.0.0"},"peerDependencies":{
                     "host":"^1","@org/ui":"^2",
@@ -228,7 +231,7 @@ fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs(
                 external_members: &BTreeSet::new(),
                 configuration: &cfg,
                 patches: &BTreeMap::new(),
-                lockfile_dir: Some(std::path::Path::new("/workspace/project")),
+                lockfile_dir: Some(&project),
                 registry: None,
             },
             Default::default(),
@@ -425,10 +428,12 @@ fn directory_versions_without_ranges_are_checked_against_the_12_19_manifest() {
         }),
     );
     let check = |version: &str, dependencies: Value| {
-        let config = WorkspaceConfig::from_pnpm_version(
-            &json!({"lockfile":{"format":"v13"}}),
-            &version.parse().unwrap(),
-        )
+        let settings = json!({"lockfile":{"format":"v13"}});
+        let config = if version.is_empty() {
+            WorkspaceConfig::from_pnpm(&settings)
+        } else {
+            WorkspaceConfig::from_pnpm_version(&settings, &version.parse().unwrap())
+        }
         .unwrap();
         input.validate_workspace(
             &BTreeMap::from([(".".into(),json!({"dependencies":{"lib":"file:lib"}}))]),
@@ -438,6 +443,9 @@ fn directory_versions_without_ranges_are_checked_against_the_12_19_manifest() {
     };
     let deps = json!({"a":"^1","host":"1.0.0"});
     check("12.19.0", deps.clone()).unwrap();
+    check("", deps.clone()).unwrap();
+    check("12.19.0", json!({"a":"latest"})).unwrap();
+    assert!(check("12.19.0", json!({"a":"npm:other@latest"})).is_err());
     let mut changed = deps.clone();
     changed["a"] = "^2".into();
     assert!(check("12.19.0", changed).is_err());
@@ -955,6 +963,7 @@ fn directory_pins_resolve_workspace_catalog_and_local_specs_from_their_own_roots
 
 #[test]
 fn directory_pins_do_not_reinterpret_a_recorded_link_relative_to_the_package() {
+    let workspace = std::env::current_dir().unwrap();
     let config = WorkspaceConfig::from_pnpm_version(
         &json!({"lockfile":{"format":"v13"}}),
         &"12.19.0".parse().unwrap(),
@@ -975,7 +984,7 @@ fn directory_pins_do_not_reinterpret_a_recorded_link_relative_to_the_package() {
                 external_members: &BTreeSet::new(),
                 configuration: &config,
                 patches: &BTreeMap::new(),
-                lockfile_dir: Some(std::path::Path::new("/workspace")),
+                lockfile_dir: Some(&workspace),
                 registry: None,
             },
             Default::default(),
@@ -983,7 +992,11 @@ fn directory_pins_do_not_reinterpret_a_recorded_link_relative_to_the_package() {
         )
     };
     check("link:../member", "link:member").unwrap();
-    check("link:/workspace/member", "link:member").unwrap();
+    check(
+        &format!("link:{}", workspace.join("member").display()),
+        "link:member",
+    )
+    .unwrap();
     assert!(check("link:../member", "link:../member").is_err());
 }
 
@@ -1201,4 +1214,179 @@ fn an_injected_named_workspace_request_keeps_its_root_relative_target() {
         "link:member"
     );
     roundtrip(&merged);
+}
+
+#[test]
+fn early_directory_children_are_checked_on_each_reachable_snapshot() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.19.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root = json!({"dependencies":{"lib":"file:lib","host":"1.0.0"}});
+    let member = json!({"name":"lib","dependencies":{"a":"^1"},
+        "peerDependencies":{"host":"*"},"optionalDependencies":{"missing":"^1"}});
+    let variant = |host: &str, a: &str| json!({"peerDependencies":{"host":{"version":host}},"dependencies":{"a":a}});
+    let mut doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+    "projects":{".":root},"packages":{
+        "lib@file:lib":{"peerDependencies":{"host":"*"},"snapshots":[variant("1.0.0","1.1.0"),variant("2.0.0","2.0.0")]},
+        "a@1.0.0":{"integrity":"sha512-a"},"a@1.1.0":{"integrity":"sha512-minor"},"a@2.0.0":{"integrity":"sha512-major"},
+        "host@1.0.0":{"integrity":"sha512-host"},"host@2.0.0":{"integrity":"sha512-new"}
+    }});
+    let check = |doc: &Value| {
+        lock(doc.clone()).validate_workspace(
+            &BTreeMap::from([(".".into(), root.clone())]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(Some(member.clone())),
+        )
+    };
+    check(&doc).unwrap();
+    doc["packages"]["lib@file:lib"]["snapshots"][0]["dependencies"]["a"] = "2.0.0".into();
+    assert!(check(&doc).is_err());
+    // A shared child is restored over any variant-specific entry.
+    doc["packages"]["lib@file:lib"]["dependencies"] = json!({"a":"1.0.0"});
+    check(&doc).unwrap();
+    doc["packages"]["lib@file:lib"]["dependencies"]["missing"] = "1.0.0".into();
+    doc["packages"]["missing@1.0.0"] = json!({"integrity":"sha512-m"});
+    assert!(check(&doc).is_err());
+}
+
+#[test]
+fn directory_targets_use_the_catalog_range_and_real_local_member() {
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"linkWorkspacePackages":true,"catalog":{"a":"^1"}}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root = json!({"dependencies":{"lib":"file:lib"}});
+    let check = |spec: &str, pin: &str, member_version: &str, injected: bool| {
+        let input = lock(
+            json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+            "dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,
+            "linkWorkspacePackages":true,"catalogs":{"default":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+            "projects":{".":root},"packages":{
+                "lib@file:lib":{"dependencies":{"a":{"specifier":spec,"version":pin,"injected":injected}}},
+                "a@1.0.0":{"integrity":"sha512-one"},"a@1.1.0":{"integrity":"sha512-minor"},
+                "a@2.0.0":{"integrity":"sha512-two"},"a@file:member":{},"a@file:other":{}
+            }}),
+        );
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(),root.clone())]), &BTreeSet::new(),&cfg,&BTreeMap::new(),
+            Default::default(),|id| Ok(Some(if id=="lib" {
+                json!({"name":"lib","dependencies":{"a":spec},"dependenciesMeta":{"a":{"injected":injected}}})
+            } else {json!({"name":"a","version":member_version})})))
+    };
+    check("catalog:", "1.1.0", "1.0.0", false).unwrap();
+    assert!(check("catalog:", "2.0.0", "1.0.0", false).is_err());
+    check("../member", "file:member", "1.0.0", true).unwrap();
+    assert!(check("../member", "file:other", "1.0.0", true).is_err());
+    assert!(check("../member", "file:member", "1.0.0", false).is_err());
+    check("../member", "link:member", "1.0.0", false).unwrap();
+    check("^1", "link:member", "1.0.0", false).unwrap();
+    assert!(check("^1", "link:member", "2.0.0", false).is_err());
+    assert!(check("^1", "file:member", "1.0.0", false).is_err());
+    check("latest", "file:member", "1.0.0", true).unwrap();
+}
+
+#[test]
+fn a_merged_directory_uses_the_encoding_of_its_declarations() {
+    let make = |lib: Value| {
+        lock(
+            json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"lib":"file:lib"}}},
+        "packages":{"lib@file:lib":lib,"a@1.0.0":{"integrity":"sha512-a"}}}),
+        )
+    };
+    let legacy = make(
+        json!({"specifiers":{"dependencies":{"a":"^1"},"manifestSource":"workspace"},"dependencies":{"a":"1.0.0"}}),
+    );
+    let inline =
+        make(json!({"dependencies":{"a":{"specifier":"^1","version":"1.0.0","injected":true}}}));
+    for (before, after) in [(&legacy, &inline), (&inline, &legacy)] {
+        let output = locksmith::merge(before, before, after, None).unwrap();
+        let encoded = Lockfile::parse(&roundtrip(&output)).unwrap();
+        assert_eq!(
+            encoded.project().unwrap()["packages"],
+            after.project().unwrap()["packages"]
+        );
+    }
+}
+
+#[test]
+fn an_injected_directory_tracks_removals_additions_and_dependency_group_changes() {
+    for runner in ["12.19.0", "12.29.0"] {
+        let cfg = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let mut settings = json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false});
+        if runner != "12.19.0" {
+            settings = json!({"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
+              "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false});
+        }
+        let root = json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+        // The importer is up to date, but the installed directory still has
+        // a removed child, a required copy of an optional child and no new child.
+        let member =
+            json!({"dependencies":{"new":"1.0.0"},"optionalDependencies":{"move":"1.0.0"}});
+        let doc = json!({"lockfileVersion":"13.0","settings":settings,"projects":{".":root,"lib":member},
+        "packages":{
+            "lib@file:lib":{"dependencies":{"old":"1.0.0","move":"1.0.0"}},
+            "old@1.0.0":{"integrity":"sha512-old"},"new@1.0.0":{"integrity":"sha512-new"},
+            "move@1.0.0":{"integrity":"sha512-move"}
+        }});
+        let input = lock(doc.clone());
+        let mut manifest = member;
+        manifest["name"] = "lib".into();
+        manifest["version"] = "1.0.0".into();
+        let manifests = BTreeMap::from([(".".into(), root), ("lib".into(), manifest)]);
+        let ctx = locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&cfg; 3],
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let merged = locksmith::merge(&input, &input, &input, Some(&ctx)).unwrap();
+        let repaired = locksmith::repair(
+            &doc.to_string(),
+            &locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &cfg,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        for result in [merged, repaired] {
+            let output = Lockfile::parse(&roundtrip(&result)).unwrap();
+            let project = output.project().unwrap();
+            assert_eq!(
+                project["snapshots"]["lib@file:lib"]["dependencies"],
+                json!({"new":"1.0.0"})
+            );
+            assert_eq!(
+                project["snapshots"]["lib@file:lib"]["optionalDependencies"],
+                json!({"move":"1.0.0"})
+            );
+            assert!(project["packages"].get("old@1.0.0").is_none());
+            assert_eq!(project["snapshots"]["move@1.0.0"]["optional"], true);
+            output
+                .validate_workspace(
+                    &manifests,
+                    &BTreeSet::new(),
+                    &cfg,
+                    &BTreeMap::new(),
+                    Default::default(),
+                    |_| unreachable!(),
+                )
+                .unwrap();
+        }
+    }
 }

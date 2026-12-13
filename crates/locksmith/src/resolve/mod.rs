@@ -1,6 +1,7 @@
 //! Resolve the final workspace against locked graphs and supplied release metadata.
 mod assembly;
 mod dedupe;
+pub(crate) mod directories;
 pub(crate) mod environment_selection;
 pub(crate) mod extensions;
 mod importers;
@@ -566,8 +567,27 @@ fn finalize_project(
             output.as_object_mut().unwrap().remove(section);
         }
     }
+    directories::reconcile(
+        output,
+        context.manifests,
+        &sources.final_rules,
+        lockfile_dir,
+        None,
+    )?
+    .apply(output);
     graph::prune(output, DocumentKind::Project, None)?;
-    assembly::sync_workspace_directories(output, context, &sources.final_rules, lockfile_dir)?;
+    if schema::is_v13(output) {
+        let snapshots = graph::section(output, "snapshots")
+            .into_iter()
+            .flat_map(|map| map.keys());
+        for edit in crate::model::workspace_links::misplaced_directory_links(
+            output,
+            context.configuration,
+            snapshots,
+        ) {
+            edit.apply(output);
+        }
+    }
     if let Some(times) = metadata::publication_times(
         output,
         branch_order.map(|i| docs[i]),

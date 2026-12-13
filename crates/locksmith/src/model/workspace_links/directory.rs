@@ -1,0 +1,249 @@
+//! Frozen local packages have a single manifest but can have several
+//! installed snapshots with different children in different peer scopes.
+use super::{FileRoots, FrozenWorkspace, LocalPathIdentity, local_path_identity, same_file_target};
+use crate::{
+    LockfileError, Value,
+    model::{error::mismatch, graph, manifest, pin},
+};
+use std::{collections::BTreeMap, path::Path};
+
+const GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
+
+struct Directory<'a> {
+    document: &'a Value,
+    package: &'a Value,
+    manifest: &'a Value,
+    id: &'a str,
+    root: Option<&'a Path>,
+    pins_only: bool,
+}
+
+impl FrozenWorkspace<'_> {
+    pub(crate) fn check_directories(
+        &self,
+        document: &Value,
+        overrides: &manifest::Overrides<'_>,
+        lockfile_dir: Option<&Path>,
+    ) -> Result<(), LockfileError> {
+        // Migrated directories without recorded inputs need no disk access.
+        let mut directories: BTreeMap<_, _> = graph::section(document, "packages")
+            .into_iter()
+            .flatten()
+            .filter(|(_, p)| {
+                p["resolution"]["type"] == "directory" && p.get("specifiers").is_some()
+            })
+            .map(|(key, p)| (key.as_str(), (p, Vec::new())))
+            .collect();
+        if directories.is_empty() {
+            return Ok(());
+        }
+        for key in graph::reachable(document).snapshots {
+            if let Some((_, variants)) = directories.get_mut(pin::package_key(&key)) {
+                variants.push(&document["snapshots"][&key]);
+            }
+        }
+        for (key, (package, variants)) in directories {
+            if variants.is_empty() {
+                continue;
+            }
+            let path = package["resolution"]["directory"].as_str().ok_or_else(|| {
+                mismatch(".", "workspace", format!("missing directory for {key}"))
+            })?;
+            let id = graph::linked_importer(".", path);
+            let disk;
+            let manifest = if let Some(member) = self.links.manifests.get(&id) {
+                member
+            } else {
+                disk = (self.read_linked)(&id)?
+                    .ok_or_else(|| mismatch(&id, "workspace", "missing directory package"))?;
+                &disk
+            };
+            let config = self.links.config;
+            let pins_only = config.runner_semantics().v13_directory_pins_only()
+                || (config.pnpm_version.is_none()
+                    && looks_like_early_directory(document, package, variants[0]));
+            let directory = Directory {
+                document,
+                package,
+                manifest,
+                id: &id,
+                root: lockfile_dir,
+                pins_only,
+            };
+            let declared = manifest::check_directory(
+                &id,
+                manifest,
+                package,
+                overrides,
+                lockfile_dir,
+                pins_only,
+            )?;
+            for snapshot in variants {
+                directory.check_targets(self, &declared, snapshot)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Without a runner an early scalar can be either a declaration or a pin.
+// Only use 12.19 compatibility for a pins-only record without newer settings.
+fn looks_like_early_directory(document: &Value, package: &Value, snapshot: &Value) -> bool {
+    document["settings"].get("autoDedupe").is_none()
+        && package["specifiers"].as_object().is_some_and(|specs| {
+            specs.iter().all(|(group, entries)| {
+                GROUPS.contains(&group.as_str())
+                    && entries.as_object().is_some_and(|map| {
+                        map.iter().all(|(name, pin)| {
+                            snapshot[group][name].as_str().map(pin::package_key) == pin.as_str()
+                        })
+                    })
+            })
+        })
+}
+
+fn bare_path(spec: &str) -> bool {
+    spec.starts_with(['.', '/', '\\']) || spec.starts_with("~/") || spec.starts_with("~\\")
+}
+
+impl Directory<'_> {
+    fn check_targets(
+        &self,
+        workspace: &FrozenWorkspace<'_>,
+        declared: &Value,
+        snapshot: &Value,
+    ) -> Result<(), LockfileError> {
+        let error = |name: &str| {
+            mismatch(
+                self.id,
+                "workspace",
+                format!("{name}: directory snapshot differs from the manifest"),
+            )
+        };
+        let is_peer = |name: &str| self.package["peerDependencies"].get(name).is_some();
+        for group in GROUPS {
+            if self.pins_only {
+                for (name, _) in graph::section(snapshot, group).into_iter().flatten() {
+                    if declared[group].get(name).is_none() && !is_peer(name) {
+                        return Err(error(name));
+                    }
+                }
+            }
+            for (name, value) in graph::section(declared, group).into_iter().flatten() {
+                if is_peer(name) {
+                    continue;
+                }
+                let spec = value.as_str().expect("effective directory selector");
+                let version = snapshot[group][name].as_str();
+                if !self.pins_only
+                    && !(spec.starts_with("workspace:")
+                        || spec.starts_with("catalog:")
+                        || spec.starts_with("file:")
+                        || spec.starts_with("link:")
+                        || bare_path(spec)
+                        || version.is_some_and(|pin| {
+                            pin.starts_with("link:") || pin::file_pin(name, pin).is_some()
+                        }))
+                {
+                    continue;
+                }
+                let fits = match version {
+                    None => {
+                        group == "optionalDependencies"
+                            && snapshot["dependencies"].get(name).is_none()
+                    }
+                    Some(pin) => {
+                        let injected = self.manifest["dependenciesMeta"][name]["injected"] == true;
+                        self.matches(workspace, name, spec, pin, injected)?
+                    }
+                };
+                if !fits {
+                    return Err(error(name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn matches(
+        &self,
+        workspace: &FrozenWorkspace<'_>,
+        name: &str,
+        specifier: &str,
+        version: &str,
+        injected: bool,
+    ) -> Result<bool, LockfileError> {
+        let config = workspace.links.config;
+        let spec = workspace.links.catalog_specifier(name, specifier)?;
+        if spec.starts_with("workspace:") {
+            workspace.check_pin(self.document, self.id, name, spec, version, ".")?;
+            return Ok(true);
+        }
+        // Declarations start in the package; snapshot locators start at the lockfile.
+        let link = version.strip_prefix("link:");
+        let file = pin::file_pin(name, version);
+        if let Some(path) = spec
+            .strip_prefix("file:")
+            .or_else(|| spec.strip_prefix("link:"))
+            .or_else(|| bare_path(spec).then_some(spec))
+        {
+            if bare_path(spec) && !self.pins_only {
+                let tarball = [".tgz", ".tar.gz", ".tar"].iter().any(|s| {
+                    spec.get(spec.len().saturating_sub(s.len())..)
+                        .is_some_and(|end| end.eq_ignore_ascii_case(s))
+                });
+                if (injected || tarball) == link.is_some() {
+                    return Ok(false);
+                }
+            }
+            let recorded = link.or_else(|| {
+                if spec.starts_with("link:") {
+                    None
+                } else {
+                    file.map(|(_, path)| path)
+                }
+            });
+            let target = match local_path_identity(path) {
+                LocalPathIdentity::Workspace(relative) => {
+                    graph::linked_importer(self.id, &relative)
+                }
+                _ => path.to_owned(),
+            };
+            return Ok(recorded.is_some_and(|pin| {
+                same_file_target(
+                    &target,
+                    pin,
+                    self.root.map(|lockfile_dir| FileRoots {
+                        lockfile_dir,
+                        home_dir: None,
+                    }),
+                )
+            }));
+        }
+        let (target, range) = config.registry_request(name, spec);
+        let tag = !config.valid_registry_range(range) && pin::is_dist_tag(range);
+        if let Some(path) = link.or_else(|| file.map(|(_, path)| path)) {
+            let injected = injected || config.resolution.inject_workspace_packages;
+            if !self.pins_only
+                && (injected == link.is_some() || file.is_some_and(|(n, _)| n != target))
+            {
+                return Ok(false);
+            }
+            let id = graph::linked_importer(".", path);
+            return workspace.range_link_matches(&id, target, if tag { "*" } else { range });
+        }
+        if tag {
+            return Ok(
+                pin::version_from_pin(name, target, pin::package_key(version))
+                    .is_some_and(|v| config.valid_version(v)),
+            );
+        }
+        Ok(crate::model::catalog::accepts_pin(
+            name,
+            spec,
+            version,
+            self.document,
+            config,
+        ))
+    }
+}

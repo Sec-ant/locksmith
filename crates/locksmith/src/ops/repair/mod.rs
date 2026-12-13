@@ -318,6 +318,7 @@ impl RepairInput {
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         let mut changed_links = Vec::new();
+        let mut changed_directory_edges = false;
         loop {
             let scope =
                 match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
@@ -355,6 +356,20 @@ impl RepairInput {
                     ));
                 }
                 continue;
+            }
+            if crate::model::schema::is_v13(&result) {
+                let updates = resolve::directories::reconcile(
+                    &result,
+                    context.manifests,
+                    &crate::model::manifest::Overrides::new(&result, context.configuration),
+                    self.lockfile_dir.as_deref(),
+                    Some(scope.closure()),
+                )?;
+                if !updates.is_empty() {
+                    changed_directory_edges |= updates.changes_edges();
+                    updates.apply(result.to_mut());
+                    continue;
+                }
             }
             let directory_links = crate::model::workspace_links::misplaced_directory_links(
                 &result,
@@ -412,6 +427,11 @@ impl RepairInput {
                     }
                 }
             }
+        }
+        if changed_directory_edges {
+            let live = (!context.no_orphans)
+                .then(|| graph::reachable(&result).snapshots.into_iter().collect());
+            graph::refresh_optional_in(result.to_mut(), live.as_ref())?;
         }
         resolve::metadata::check_transitive_file_overrides(
             &result,

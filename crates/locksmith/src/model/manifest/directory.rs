@@ -10,8 +10,8 @@ pub(crate) fn check_directory(
     package: &Value,
     overrides: &Overrides<'_>,
     lockfile_dir: Option<&std::path::Path>,
-    workspace: &crate::model::workspace_links::FrozenWorkspace<'_>,
-) -> Result<(), LockfileError> {
+    pins_only: bool,
+) -> Result<Value, LockfileError> {
     for group in [
         "dependencies",
         "optionalDependencies",
@@ -26,58 +26,17 @@ pub(crate) fn check_directory(
             return Err(LockfileError::InvalidManifest(id.into()));
         }
     }
-    let mut declared = directory_specifiers(id, manifest, package, overrides, lockfile_dir)?;
-    if overrides
-        .config
-        .runner_semantics()
-        .v13_directory_pins_only()
-    {
-        // 12.19 stores the selected pins, without input ranges. Check each
-        // once, after optional duplicates and overrides have been resolved.
-        for group in ["dependencies", "optionalDependencies"] {
-            for (name, spec) in declared
-                .get_mut(group)
-                .and_then(Value::as_object_mut)
-                .into_iter()
-                .flatten()
-            {
-                let effective = spec.as_str().expect("effective directory selector");
-                let Some(pin) = package["specifiers"][group][name].as_str() else {
-                    return Err(mismatch(
-                        id,
-                        "workspace",
-                        format!("missing directory pin for {name}"),
-                    ));
-                };
-                if !workspace.directory_pin_matches(
-                    overrides.document,
-                    id,
-                    name,
-                    effective,
-                    pin,
-                    lockfile_dir,
-                )? {
-                    return Err(mismatch(
-                        id,
-                        "workspace",
-                        format!(
-                            "{name}: snapshot pin {pin} does not satisfy {effective} declared in {id}"
-                        ),
-                    ));
-                }
-                *spec = pin.into();
-            }
-        }
-    }
+    let declared = directory_specifiers(id, manifest, package, overrides, lockfile_dir, pins_only)?;
     let (peers, meta) =
         peer_declarations(id, manifest, &declared["optionalDependencies"], overrides)?;
     let empty = json!({});
     for (field, expected) in [
-        ("specifiers", declared),
-        ("peerDependencies", peers),
-        ("peerDependenciesMeta", meta),
+        ("specifiers", &declared),
+        ("peerDependencies", &peers),
+        ("peerDependenciesMeta", &meta),
     ] {
-        if package.get(field).unwrap_or(&empty) != &expected {
+        if !(pins_only && field == "specifiers") && package.get(field).unwrap_or(&empty) != expected
+        {
             return Err(mismatch(
                 id,
                 "workspace",
@@ -85,7 +44,7 @@ pub(crate) fn check_directory(
             ));
         }
     }
-    Ok(())
+    Ok(declared)
 }
 
 pub(crate) fn directory_specifiers(
@@ -94,6 +53,7 @@ pub(crate) fn directory_specifiers(
     package: &Value,
     overrides: &Overrides<'_>,
     lockfile_dir: Option<&std::path::Path>,
+    pins_only: bool,
 ) -> Result<Value, LockfileError> {
     let bundled = ["bundledDependencies", "bundleDependencies"]
         .into_iter()
@@ -101,10 +61,6 @@ pub(crate) fn directory_specifiers(
     let ignores_optional = overrides.optional_exclusion()?;
     let mut declared = json!({});
     let mut injected = BTreeSet::new();
-    let pins_only = overrides
-        .config
-        .runner_semantics()
-        .v13_directory_pins_only();
     // A duplicate moves to the optional group but keeps the production spec.
     for group in ["optionalDependencies", "dependencies"] {
         for (name, value) in schema::section(manifest, group).into_iter().flatten() {

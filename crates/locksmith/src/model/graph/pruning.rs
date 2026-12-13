@@ -97,7 +97,7 @@ pub(crate) fn refresh_optional(document: &mut Value) -> Result<(), LockfileError
     refresh_optional_in(document, None)
 }
 
-fn refresh_optional_in(
+pub(crate) fn refresh_optional_in(
     document: &mut Value,
     live: Option<&HashSet<String>>,
 ) -> Result<(), LockfileError> {
