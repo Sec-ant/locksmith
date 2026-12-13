@@ -79,6 +79,8 @@ pub(super) struct Hints {
     separate_specifiers: BTreeSet<String>,
 }
 
+const EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
+
 pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     for field in ["importers", "snapshots"].into_iter().chain(RECORDS) {
         if root.contains_key(field) {
@@ -105,7 +107,7 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     let mut graph = Instances::default();
     let mut packages = Object::new();
     let mut separate_specifiers = BTreeSet::new();
-    let mut remaining = 64 * 1024 * 1024;
+    let mut remaining = EXPANSION_LIMIT;
     for (key, record) in take_map(root, "packages")? {
         let separate = record.get("specifiers").is_some();
         let (metadata, variants) = packages::split(&key, object(record, &key)?, &mut remaining)?;

@@ -246,9 +246,14 @@ impl Instances {
     }
 
     // Propagate unsatisfied peer names through dependency cycles as a unit.
-    pub(super) fn unbound(&self, children: &Targets, packages: &Value) -> Vec<BTreeSet<String>> {
+    pub(super) fn unbound<'p>(
+        &self,
+        children: &Targets,
+        packages: &'p Value,
+    ) -> Result<Vec<Vec<&'p str>>> {
         let graph = directed(&children[..self.roots]);
-        let mut all = vec![BTreeSet::new(); self.roots];
+        let mut all = vec![Vec::new(); self.roots];
+        let mut remaining = super::EXPANSION_LIMIT;
         for component in kosaraju_scc(&graph) {
             let mut names = BTreeSet::new();
             for node in &component {
@@ -259,22 +264,31 @@ impl Instances {
                         .iter()
                         .any(|g| data[g].get(name).is_some())
                     {
-                        names.insert(name.clone());
+                        names.insert(name.as_str());
                     }
                 }
                 for &j in children[i].values() {
-                    names.extend(all[j].iter().cloned());
+                    names.extend(all[j].iter().copied());
                 }
             }
+            // An optional peer at every level of a chain produces quadratic
+            // output. Charge the materialized strings before copying any set.
+            let bytes = names
+                .iter()
+                .map(|name| size_of::<Value>() + name.len())
+                .sum::<usize>();
+            remaining = remaining
+                .checked_sub(bytes.saturating_mul(component.len()))
+                .ok_or_else(|| invalid("transitive peer expansion exceeds 64 MiB"))?;
             for node in component {
-                all[node.index()].clone_from(&names);
+                all[node.index()].extend(names.iter().copied());
             }
         }
         for (i, names) in all.iter_mut().enumerate() {
             let package = &packages[&self.nodes[i].0];
-            names.retain(|name| package[PEERS].get(name).is_none());
+            names.retain(|name| package[PEERS].get(*name).is_none());
         }
-        all
+        Ok(all)
     }
 
     pub(super) fn restore(self, root: &mut Object) -> Result<BTreeMap<String, super::PeerHints>> {
@@ -293,7 +307,7 @@ impl Instances {
     ) -> Result<BTreeMap<String, super::PeerHints>> {
         let mut bindings = BTreeMap::new();
         let packages = root.get("packages").unwrap_or(&Value::Null);
-        let unbound = self.unbound(&selection.children, packages);
+        let unbound = self.unbound(&selection.children, packages)?;
         let mut snapshots = Object::new();
         let mut projects = Object::new();
         for (i, (id, mut record)) in self.nodes.into_iter().enumerate() {
@@ -322,7 +336,7 @@ impl Instances {
             let mut below = match data.remove("unboundPeerDependencies") {
                 Some(list) => serde_json::from_value::<BTreeSet<String>>(list)
                     .map_err(|_| invalid(format!("invalid unbound peers for {id}")))?,
-                None => unbound[i].clone(),
+                None => unbound[i].iter().map(|name| (*name).to_owned()).collect(),
             };
             let mut hints = super::PeerHints::default();
             let opaque = pin::context_tokens(&keys[i]).is_none();

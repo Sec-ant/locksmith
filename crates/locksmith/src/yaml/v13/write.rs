@@ -531,11 +531,11 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
     graph.add_projects(take_map(&mut root, "importers")?);
     let wanted = graph.shorten(&index)?;
     graph.disambiguate(doc, &index, &wanted)?;
-    let inferred = graph.unbound(&wanted.children, &doc["packages"]);
+    let inferred = graph.unbound(&wanted.children, &doc["packages"])?;
     let mut projects = Object::from_iter(graph.nodes.drain(graph.roots..));
     let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for ((package, mut data), names) in graph.nodes.into_iter().zip(inferred) {
-        if data["unboundPeerDependencies"] == Value::from(Vec::from_iter(names)) {
+        if data["unboundPeerDependencies"] == Value::from(names) {
             data.as_object_mut()
                 .unwrap()
                 .remove("unboundPeerDependencies");

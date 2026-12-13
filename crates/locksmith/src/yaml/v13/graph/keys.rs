@@ -28,7 +28,7 @@ impl Instances {
         let patches = patch::index(document);
         // The hash threshold belongs to the file. Limit expansion separately:
         // repeated references can double the length at every layer of a DAG.
-        let mut remaining = 64 * 1024 * 1024_usize;
+        let mut remaining = crate::yaml::v13::EXPANSION_LIMIT;
         let mut keys = vec![String::new(); self.roots];
         let (order, component) = super::components(providers);
         for i in order {

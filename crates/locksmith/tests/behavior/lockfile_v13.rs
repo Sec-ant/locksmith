@@ -422,3 +422,22 @@ fn a_revision_can_be_the_only_recorded_resolution_field() {
         json!({"revision":"abc"})
     );
 }
+
+#[test]
+fn a_chain_of_distinct_unbound_peers_has_a_document_wide_budget() {
+    let mut file = json!({"lockfileVersion":"13.0","projects":{".":{}}});
+    // Materializing a 384-byte name on each ancestor would exceed 64 MiB.
+    for i in 0..600 {
+        let name = format!("optional-{i}-{}", "p".repeat(384));
+        let mut record = json!({"integrity":"sha512-lib","peerDependencies":{name:{"specifier":"*","optional":true}}});
+        if i > 0 {
+            record["dependencies"][format!("lib{}", i - 1)] = "1.0.0".into();
+        }
+        file["packages"][format!("lib{i}@1.0.0")] = record;
+    }
+    let err = Lockfile::parse(&file.to_string()).unwrap_err();
+    assert!(
+        err.to_string().contains("transitive peer expansion"),
+        "{err}"
+    );
+}
