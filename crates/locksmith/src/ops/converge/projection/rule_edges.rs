@@ -48,7 +48,7 @@ impl Projector<'_> {
             );
         }
         let mut peer_names =
-            Self::changed_peer_declarations(pkg, [old_pkg, new_pkg], &rules, &overridden)?;
+            self.changed_peer_declarations(pkg, [old_pkg, new_pkg], &rules, &overridden)?;
         // A changed ordinary dependency or override can supply an existing peer
         // without changing the peer range published in the package record.
         for &name in &changed {
@@ -87,11 +87,35 @@ impl Projector<'_> {
     }
 
     fn changed_peer_declarations<'a>(
+        &self,
         pkg: &str,
         [old_pkg, new_pkg]: [&'a Value; 2],
         rules: &[config::ExtensionFields<'_>; 2],
         overridden: &BTreeSet<&str>,
     ) -> Result<BTreeSet<&'a str>, LockfileError> {
+        // pnpm can add an optional @types peer as part of the same rule
+        // change. Only accept the generated declaration, in either direction.
+        let packages = [old_pkg, new_pkg];
+        let mut generated = BTreeSet::new();
+        for (side, package) in packages.into_iter().enumerate() {
+            if self.docs[side]["settings"]["addMissingPeerTypes"] != true {
+                continue;
+            }
+            let other = packages[1 - side];
+            for &name in rules[side][2].keys() {
+                if other["peerDependencies"].get(name).is_none()
+                    && package["peerDependencies"].get(name).is_some()
+                    && let Some(types) = manifest::types_peer_name(name)
+                    && other["peerDependencies"].get(&types).is_none()
+                    && other["peerDependenciesMeta"].get(&types).is_none()
+                    && package["peerDependencies"][&types] == "*"
+                    && package["peerDependenciesMeta"][&types]
+                        == serde_json::json!({"optional":true})
+                {
+                    generated.insert(types);
+                }
+            }
+        }
         let mut peer_names = BTreeSet::new();
         for (index, field) in ["peerDependencies", "peerDependenciesMeta"]
             .into_iter()
@@ -106,7 +130,7 @@ impl Projector<'_> {
                 .flat_map(|m| m.keys())
             {
                 if old_pkg[field].get(n) != new_pkg[field].get(n) {
-                    if !allowed(n) {
+                    if !allowed(n) && !generated.contains(n) {
                         return Err(missing(
                             &["packages", pkg, field, n],
                             "peer declaration changed outside the edited workspace rules",

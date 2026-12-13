@@ -483,3 +483,39 @@ fn a_deduplicated_child_does_not_bind_its_provider_in_an_unbound_parent() {
         }
     }
 }
+
+#[test]
+fn a_peer_extension_can_introduce_its_optional_types_peer() {
+    use locksmith::{ConvergeOptions, converge};
+    let runner = "13.0.0-alpha.0".parse().unwrap();
+    let config = |settings: Value| WorkspaceConfig::from_pnpm_version(&settings, &runner).unwrap();
+    let before = config(json!({}));
+    let after =
+        config(json!({"packageExtensions":{"is-even@1.0.0":{"peerDependencies":{"kleur":"^4"}}}}));
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        ..Default::default()
+    };
+    let mut doc = json!({
+        "lockfileVersion":"13.0",
+        "settings":{"addMissingPeerTypes":true,"autoDedupe":true,"autoInstallPeers":true,
+            "dedupeInjectedDeps":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":{"dependencies":{"is-even":"1.0.0","kleur":"4.1.4"}}},
+        "packages":{"is-even@1.0.0":{"integrity":"sha512-even"},"kleur@4.1.4":{"integrity":"sha512-kleur"}}
+    });
+    let base = lock(doc.clone());
+    // Checksum written by pnpm 13.0.0-alpha.0 for the extension above.
+    doc["settings"]["packageExtensionsChecksum"] =
+        "sha256-O+dSbnrgG9ejGRoWe60lSeF318ONva1UUUD8kVDneKI=".into();
+    doc["packages"]["is-even@1.0.0"]["peerDependencies"] = json!({
+        "kleur":{"specifier":"^4","version":"4.1.4"},
+        "@types/kleur":{"specifier":"*","optional":true}
+    });
+    let installed = lock(doc.clone());
+    let result = converge(&base, &installed, &[], options).unwrap();
+    assert_eq!(result.project(), installed.project());
+    roundtrip(&result);
+    doc["packages"]["is-even@1.0.0"]["peerDependencies"]["@types/kleur"]["specifier"] = "^2".into();
+    assert!(converge(&base, &lock(doc), &[], options).is_err());
+}

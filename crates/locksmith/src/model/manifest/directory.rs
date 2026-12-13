@@ -166,13 +166,9 @@ fn peer_declarations(
             .into_iter()
             .flat_map(|p| p.keys())
         {
-            if name.starts_with("@types/") {
+            let Some(types) = super::types_peer_name(name) else {
                 continue;
-            }
-            let types = format!(
-                "@types/{}",
-                name.trim_start_matches('@').replacen('/', "__", 1)
-            );
+            };
             if ![
                 "dependencies",
                 "optionalDependencies",

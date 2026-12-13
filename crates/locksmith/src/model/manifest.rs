@@ -24,6 +24,15 @@ use crate::{
 };
 pub(crate) use schema::{PnpmManager, parent_matches};
 
+pub(crate) fn types_peer_name(name: &str) -> Option<String> {
+    (!name.starts_with("@types/")).then(|| {
+        format!(
+            "@types/{}",
+            name.trim_start_matches('@').replacen('/', "__", 1)
+        )
+    })
+}
+
 /// The override grammar is separate from other package selectors (such as
 /// allowedVersions and packageExtensions).
 pub(crate) fn override_selector(rule: &str) -> (Option<&str>, &str, Option<&str>) {
