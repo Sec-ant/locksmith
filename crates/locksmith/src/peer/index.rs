@@ -1,7 +1,7 @@
 //! Shared release and workspace-link indexes for the input lockfiles.
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
-use crate::{LinkedPeerEncoding, Value, model::graph, model::pin};
+use crate::{LinkedPeerEncoding, Value, model::graph, model::pin, model::schema};
 
 use super::{Merger, identity::link_peer_id};
 
@@ -10,11 +10,70 @@ pub(super) type WorkspaceLinks = HashMap<String, HashMap<String, Option<String>>
 type ReleaseCandidates<'a> =
     HashMap<pin::PackageKey<&'a str>, Vec<(pin::SnapshotKey<&'a str>, &'a Value)>>;
 
+// pnpm flattens a peer on a name cycle for every consumer. When an
+// alias closes a cycle only between concrete providers, flatten just the
+// bindings inside that component, as in the v13 decoder.
+struct PeerCycles<'a> {
+    names: HashMap<&'a str, usize>,
+    bindings: std::collections::HashSet<(&'a str, &'a str)>,
+}
+
+impl<'a> PeerCycles<'a> {
+    fn new(doc: &'a Value) -> Self {
+        let snapshots = graph::section(doc, "snapshots");
+        let mut scratch = String::new();
+        let mut edges = Vec::new();
+        let mut names = Vec::new();
+        let mut aliased = false;
+        for (key, record) in snapshots.into_iter().flatten() {
+            let package = pin::package_key(key);
+            let from = pin::package_parts(package).map_or(package, |p| p.0);
+            let tokens = pin::context_tokens(key);
+            for name in super::peer_names(&doc["packages"][package], record) {
+                let provider = ["dependencies", "optionalDependencies"]
+                    .into_iter()
+                    .find_map(|g| record[g][name].as_str())
+                    .and_then(pin::SnapshotLocator::from_raw)
+                    .and_then(|r| schema::resolve_snapshot_record(name, r, snapshots, &mut scratch))
+                    .map(|(key, _)| key.into_str());
+                let actual = provider.and_then(pin::package_parts).map_or(name, |p| p.0);
+                if tokens
+                    .as_ref()
+                    .is_some_and(|list| !list.iter().any(|&(peer, _)| peer == actual))
+                {
+                    continue;
+                }
+                names.push((from, name));
+                if let Some(target) = provider {
+                    aliased |= actual != name;
+                    edges.push((key.as_str(), name, target));
+                }
+            }
+        }
+        let mut bindings = std::collections::HashSet::new();
+        if aliased {
+            let components = pin::peer_cycles(edges.iter().map(|&(from, _, to)| (from, to)));
+            for (from, name, to) in edges {
+                if components
+                    .get(from)
+                    .is_some_and(|id| Some(id) == components.get(to))
+                {
+                    bindings.insert((from, name));
+                }
+            }
+        }
+        Self {
+            names: pin::peer_cycles(names.into_iter()),
+            bindings,
+        }
+    }
+}
+
 pub(crate) struct PeerIndex<'a> {
     pub(super) documents: [Option<&'a Value>; 4],
     candidates: OnceCell<ReleaseCandidates<'a>>,
     links: [OnceCell<WorkspaceLinks>; 4],
-    cyclic: [OnceCell<std::collections::HashSet<&'a str>>; 4],
+    cyclic: [OnceCell<PeerCycles<'a>>; 4],
 }
 
 impl<'a> PeerIndex<'a> {
@@ -43,25 +102,9 @@ impl<'a> PeerIndex<'a> {
         })
     }
 
-    pub(super) fn cyclic(&self, side: usize, doc: &'a Value, name: &str) -> bool {
-        self.cyclic[side]
-            .get_or_init(|| {
-                let records = graph::section(doc, "snapshots").into_iter().flatten();
-                pin::cyclic_peer_names(records.flat_map(|(key, record)| {
-                    let package = pin::package_key(key);
-                    let from = pin::package_parts(package).map_or(package, |p| p.0);
-                    let tokens = pin::context_tokens(key);
-                    super::peer_names(&doc["packages"][package], record)
-                        .into_iter()
-                        .filter(move |&n| {
-                            tokens
-                                .as_ref()
-                                .is_none_or(|list| list.iter().any(|&(peer, _)| peer == n))
-                        })
-                        .map(move |n| (from, n))
-                }))
-            })
-            .contains(name)
+    pub(super) fn cyclic(&self, side: usize, doc: &'a Value, key: &str, name: &str) -> bool {
+        let cycles = self.cyclic[side].get_or_init(|| PeerCycles::new(doc));
+        cycles.names.contains_key(name) || cycles.bindings.contains(&(key, name))
     }
 
     pub(super) fn links(&self, side: usize) -> &WorkspaceLinks {

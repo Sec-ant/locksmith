@@ -94,8 +94,8 @@ pub(super) fn select(
             .iter()
             .filter(|(id, _)| id.as_str() != "."),
     ) {
-        let mut record = importer_metadata(id, package, sources, output)?;
         let declarations = manifest::declarations(package, &overrides, id)?;
+        let mut record = importer_metadata(id, package, sources, &overrides, &declarations)?;
         let mut roots = BTreeMap::new();
         for (name, (group, specifier)) in &declarations {
             let selected = selector.select(
@@ -211,7 +211,8 @@ fn importer_metadata(
     id: &str,
     package: &Value,
     sources: &GraphSources<'_>,
-    output: &Value,
+    overrides: &manifest::Overrides<'_>,
+    declarations: &manifest::Declarations<'_>,
 ) -> Result<Value, LockfileError> {
     let docs = sources.documents();
     let mut record = sources
@@ -220,6 +221,7 @@ fn importer_metadata(
         .find_map(|side| docs[*side].get("importers")?.get(id))
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let meta = manifest::dependencies_meta(package, &record, declarations, overrides);
     for group in schema::DEPENDENCY_GROUPS {
         record
             .as_object_mut()
@@ -227,10 +229,7 @@ fn importer_metadata(
             .remove(group);
     }
     for (field, source) in [
-        (
-            "dependenciesMeta",
-            manifest::dependencies_meta(package, output).as_deref(),
-        ),
+        ("dependenciesMeta", meta.as_deref()),
         (
             "linkDirectory",
             manifest::link_directory(package, sources.configuration),

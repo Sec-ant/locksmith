@@ -91,7 +91,10 @@ fn v13_runner_defaults_and_explicit_choices_are_distinct_from_format_version() {
     let version = "13.0.0-alpha.0".parse().unwrap();
     for config in [
         WorkspaceConfig::from_pnpm_version(&json!({"autoDedupe":false}), &version).unwrap(),
-        WorkspaceConfig::from_pnpm(&json!({"autoDedupe":false})).unwrap(),
+        WorkspaceConfig::from_pnpm(
+            &json!({"autoDedupe":false,"ignoredOptionalDependencies":["skip"]}),
+        )
+        .unwrap(),
     ] {
         check(&config, settings.clone()).unwrap();
     }
@@ -172,7 +175,7 @@ fn old_v13_dependency_flags_and_optional_resolution_settings_remain_installable(
 
 #[test]
 fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs() {
-    let overrides = json!({"b":"2.0.0","gone":"-","host":"npm:b@2.0.0","@org/ui":"^2","linked":"link:../shared","removed":"-"});
+    let overrides = json!({"b":"2.0.0","gone":"-","host":"npm:b@2.0.0","@org/ui":"^2","linked":"link:../shared","removed":"-","@types/host":"19.0.0","@types/org__ui":"-"});
     let cfg = WorkspaceConfig::from_pnpm_version(
         &json!({"overrides":overrides}),
         &"13.0.0-alpha.0".parse().unwrap(),
@@ -191,7 +194,7 @@ fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs(
                     "node":{"specifier":"runtime:20"}
                 },"optionalDependencies":{"opt":"1.0.0"},"peerDependencies":{
                     "host":"^1","@org/ui":"^2",
-                    "@types/host":{"specifier":"*","optional":true},"@types/org__ui":{"specifier":"*","optional":true},
+                    "@types/host":{"specifier":"19.0.0","optional":true},
                     "@types/removed":{"specifier":"*","optional":true},"@types/a":"~2"
                 }},
                 "b@2.0.0":{"integrity":"sha512-b"},"opt@1.0.0":{"integrity":"sha512-opt"}
@@ -315,4 +318,235 @@ fn a_format_migration_uses_the_installed_header_even_with_identical_runner_setti
     let result = converge(&before, &after, &changes, options).unwrap();
     assert_eq!(result.project(), after.project());
     roundtrip(&result);
+}
+
+#[test]
+fn directory_runtime_specifiers_follow_replacements_and_survive_removals() {
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"file:lib"}}))]);
+    let child = json!({"name":"lib","version":"1.0.0","engines":{"runtime":{"name":"node","version":"20","onFail":"download"}}});
+    for (rule, expected, stale) in [
+        (json!({"node":"20.0.0"}), "20.0.0", "runtime:20"),
+        (json!({"lib>node":"20.0.0"}), "20.0.0", "runtime:20"),
+        (json!({"node":"-"}), "runtime:20", "20.0.0"),
+    ] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"overrides":rule}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap();
+        let check = |spec: &str| {
+            lock(json!({"lockfileVersion":"13.0",
+                "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":rule},
+                "projects":{".":{"dependencies":{"lib":"file:lib"}}},
+                "packages":{"lib@file:lib":{"dependencies":{"node":{"specifier":spec}}}}
+            })).validate_workspace(&manifests, &BTreeSet::new(), &config, &BTreeMap::new(), Default::default(), |_| Ok(Some(child.clone())))
+        };
+        check(expected).unwrap();
+        assert!(check(stale).is_err());
+    }
+}
+
+#[test]
+fn separate_directory_specifiers_survive_formatting_and_detect_manifest_edits() {
+    let mut doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":{"dependencies":{"lib":"file:lib"}}},
+        "packages":{
+            "lib@file:lib":{
+                "specifiers":{"manifestSource":"path","dependencies":{"a":"^1"},"dependenciesMeta":{"a":{"injected":true}},"optionalDependencies":{"b":"~1"}},
+                "dependencies":{"a":"1.0.0"},"optionalDependencies":{"b":"1.0.0"}
+            },
+            "a@1.0.0":{"integrity":"sha512-a"},"b@1.0.0":{"integrity":"sha512-b","optional":true}
+        }
+    });
+    let input = lock(doc.clone());
+    let text = roundtrip(&input);
+    assert!(text.contains("\"specifiers\""));
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.21.0".parse().unwrap(),
+    )
+    .unwrap();
+    let check = |input: &Lockfile, manifest: &Value| {
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"file:lib"}}))]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(Some(manifest.clone())),
+        )
+    };
+    let mut child = json!({"name":"lib","dependencies":{"a":"^1"},"dependenciesMeta":{"a":{"injected":true}},"optionalDependencies":{"b":"~1"}});
+    check(&input, &child).unwrap();
+    child["dependenciesMeta"]["a"]["injected"] = false.into();
+    assert!(check(&input, &child).is_err());
+    child["dependenciesMeta"]["a"]["injected"] = true.into();
+    child["optionalDependencies"]["b"] = "^1".into();
+    assert!(check(&input, &child).is_err());
+    child["optionalDependencies"]["b"] = "~1".into();
+    doc["packages"]["lib@file:lib"]["specifiers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("manifestSource");
+    let converted = lock(doc);
+    check(&converted, &child).unwrap();
+    child.as_object_mut().unwrap().remove("dependenciesMeta");
+    assert!(check(&converted, &child).is_err());
+}
+
+#[test]
+fn directory_versions_without_ranges_are_checked_against_the_12_19_manifest() {
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "projects":{".":{"dependencies":{"lib":"file:lib"}}},
+            "packages":{
+                "lib@file:lib":{"dependencies":{"a":"1.0.0"},"peerDependencies":{"host":"*"}},
+                "a@1.0.0":{"integrity":"sha512-a"}
+            }
+        }),
+    );
+    let check = |version: &str, range: &str| {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"}}),
+            &version.parse().unwrap(),
+        )
+        .unwrap();
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(),json!({"dependencies":{"lib":"file:lib"}}))]),
+            &BTreeSet::new(), &config, &BTreeMap::new(), Default::default(),
+            |_| Ok(Some(json!({"name":"lib","dependencies":{"a":range,"host":"1.0.0"},"peerDependencies":{"host":"*"},"dependenciesMeta":{"a":{"injected":true}}}))),
+        )
+    };
+    check("12.19.0", "^1").unwrap();
+    assert!(check("12.19.0", "^2").is_err());
+    assert!(check("12.22.0", "^1").is_err());
+}
+
+#[test]
+fn directory_optional_exclusions_cover_duplicates_but_keep_negated_matches() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"ignoredOptionalDependencies":["dep-*","!dep-keep"]}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let input = lock(json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false,
+        "ignoredOptionalDependencies":["dep-*","!dep-keep"]},
+        "projects":{".":{"dependencies":{"lib":"file:lib"}}},
+        "packages":{"lib@file:lib":{"optionalDependencies":{"dep-keep":"1.0.0"}},"dep-keep@1.0.0":{"integrity":"sha512-keep","optional":true}}
+    }));
+    let check = |keep: &str| {
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"file:lib"}}))]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| {
+                Ok(Some(
+                    json!({"name":"lib","dependencies":{"dep-both":"2.0.0"},
+                "optionalDependencies":{"dep-both":"^1","dep-skip":"^1","dep-keep":keep}}),
+                ))
+            },
+        )
+    };
+    check("1.0.0").unwrap();
+    assert!(check("2.0.0").is_err());
+}
+
+#[test]
+fn validation_merge_and_repair_keep_flags_only_on_surviving_v13_pins() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"overrides":{"gone":"-"}}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({
+            "dependencies":{"keep":"1.0.0"},
+            "optionalDependencies":{"gone":"^1"},
+            "dependenciesMeta":{"gone":{"optional":true},"keep":{"injected":true}}
+        }),
+    )]);
+    let mut doc = json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
+        "excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":{"gone":"-"}},
+        "projects":{".":{"dependencies":{"keep":{"specifier":"1.0.0","injected":true}}}},
+        "packages":{"keep@1.0.0":{"integrity":"sha512-keep"}}
+    });
+    let expected = lock(doc.clone());
+    let check = |input: &Lockfile| {
+        input.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| unreachable!(),
+        )
+    };
+    check(&expected).unwrap();
+    let ctx = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let merged = locksmith::merge(&expected, &expected, &expected, Some(&ctx)).unwrap();
+    doc["projects"]["."]["optionalDependencies"]["gone"] =
+        json!({"specifier":"^1","version":"1.0.0","optional":true});
+    doc["packages"]["gone@1.0.0"] = json!({"integrity":"sha512-gone","optional":true});
+    let repaired = locksmith::repair(
+        &doc.to_string(),
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    for result in [merged, repaired] {
+        check(&result).unwrap();
+        let text = roundtrip(&result);
+        let output = Lockfile::parse(&text).unwrap();
+        assert_eq!(
+            output.project().unwrap()["importers"]["."]["dependenciesMeta"],
+            json!({"keep":{"injected":true}})
+        );
+    }
+}
+
+#[test]
+fn separate_project_metadata_survives_opted_in_resolution_settings() {
+    let meta = json!({"a":{"optional":false,"custom":"retained"},"removed":{"injected":true}});
+    let input = lock(json!({"lockfileVersion":"13.0",
+        "settings":{"autoDedupe":false,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"linkWorkspacePackages":false,"overrides":{"removed":"-"}},
+        "projects":{".":{"dependencies":{"a":"1.0.0"},"dependenciesMeta":meta}},
+        "packages":{"a@1.0.0":{"integrity":"sha512-a"}}}));
+    roundtrip(&input);
+    let cfg = json!({"lockfile":{"format":"v13","includeResolutionSettings":true},"overrides":{"removed":"-"}});
+    for config in [
+        WorkspaceConfig::from_pnpm_version(&cfg, &"12.21.0".parse().unwrap()).unwrap(),
+        WorkspaceConfig::from_pnpm(&cfg).unwrap(),
+    ] {
+        input
+            .validate_workspace(
+                &BTreeMap::from([(
+                    ".".into(),
+                    json!({"dependencies":{"a":"1.0.0","removed":"^1"},"dependenciesMeta":meta}),
+                )]),
+                &BTreeSet::new(),
+                &config,
+                &BTreeMap::new(),
+                Default::default(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+    }
 }

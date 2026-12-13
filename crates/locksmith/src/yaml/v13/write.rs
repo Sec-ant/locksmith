@@ -194,6 +194,28 @@ impl Instances {
     // Only bindings that distinguish instances belong in "with". A missing
     // optional binding can therefore require an explicit empty map.
     fn discriminators(&self, wanted: &Selection) -> Result<Vec<Option<Value>>> {
+        #[derive(Default)]
+        struct Variation {
+            count: usize,
+            first: Option<usize>,
+            nested: bool,
+        }
+        // Count each (peer, version) once per instance. A lower count than
+        // the package total means the binding is absent or differs elsewhere.
+        let mut variations = HashMap::new();
+        for range in self.packages.values().filter(|r| r.len() > 1) {
+            for i in range.clone() {
+                for (name, peer) in entries(&self.nodes[i].1, PEERS) {
+                    let variation = variations
+                        .entry((range.start, name, version(peer)))
+                        .or_insert_with(Variation::default);
+                    variation.count += 1;
+                    if let Some(&provider) = wanted.providers[i].get(name) {
+                        variation.nested |= *variation.first.get_or_insert(provider) != provider;
+                    }
+                }
+            }
+        }
         let mut labels = vec![None; self.roots];
         let (order, component_of) = super::graph::components(&wanted.providers);
         let mut budgets = vec![(0, 0); self.roots];
@@ -207,24 +229,12 @@ impl Instances {
             let (mut depth, mut size) = (1, 0);
             for (name, peer) in entries(record, PEERS) {
                 let target = wanted.providers[i].get(name);
-                let mut varies = false;
-                let mut nested = false;
-                for j in range.clone() {
-                    let other = &self.nodes[j].1[PEERS][name];
-                    if version(other) != version(peer) {
-                        varies = true;
-                    } else if let Some((a, b)) = wanted.providers[j].get(name).zip(target)
-                        && a != b
-                    {
-                        varies = true;
-                        nested = true;
-                    }
-                }
-                if varies {
+                let variation = &variations[&(range.start, name, version(peer))];
+                if variation.count != range.len() || variation.nested {
                     size += 1;
                     let child = target
                         .copied()
-                        .filter(|&j| nested && component_of[i] != component_of[j]);
+                        .filter(|&j| variation.nested && component_of[i] != component_of[j]);
                     if let Some(j) = child {
                         depth = depth.max(budgets[j].0 + 1);
                         size += budgets[j].1;
@@ -351,7 +361,7 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
                 v
             })
             .collect();
-        graph.add_package(package, data);
+        graph.add_package(package, package, data);
     }
     graph.add_projects(take_map(&mut root, "importers")?);
     let wanted = graph.shorten(&index)?;
@@ -370,7 +380,9 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
     let mut packages = Object::new();
     for (key, variants) in grouped {
         let pkg = take_map(&mut metadata, &key)?;
-        packages.insert(key.clone(), packages::join(&key, pkg, variants)?);
+        let separate = sources.iter().any(|s| s.separate_specifiers.contains(&key));
+        let record = packages::join(&key, pkg, variants, separate)?;
+        packages.insert(key, record);
     }
     put(&mut root, "packages", packages);
     let separate_meta = sources.first().is_some_and(|s| s.separate_meta)

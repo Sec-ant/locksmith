@@ -393,10 +393,7 @@ impl Lockfile {
                 "pnpmfileChecksum differs",
             ));
         }
-        if !config
-            .resolution
-            .ignored_optional_dependencies_match(document)?
-        {
+        if !config.ignored_optional_dependencies_match(document)? {
             return Err(crate::model::manifest::mismatch(
                 ".",
                 "workspace",

@@ -858,6 +858,13 @@ fn drop_and_check(
             let dropped: HashSet<_> = dropped.into_iter().collect();
             map.retain(|key, _| !dropped.contains(key));
         }
+        // An empty v13 graph has no packages field, and therefore no
+        // snapshots in its normalized form. Keep the read-back identical.
+        if schema::is_v13(document)
+            && section(document, name).is_some_and(serde_json::Map::is_empty)
+        {
+            document.as_object_mut().unwrap().remove(name);
+        }
     }
     let mut issues = Vec::new();
     check_importer_rules(document, kind, config, &mut issues);

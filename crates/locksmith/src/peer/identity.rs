@@ -156,7 +156,7 @@ impl super::Merger<'_> {
                 .map(|(name, value)| {
                     let flat = self.dedupe_peers
                         || doc["settings"]["dedupePeers"] == true
-                        || (value.contains('(') && self.index.cyclic(side, doc, name));
+                        || (value.contains('(') && self.index.cyclic(side, doc, key, name));
                     peer_id(name, value, flat, LinkedPeerEncoding::Path)
                 })
                 .collect();

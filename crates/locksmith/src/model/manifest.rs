@@ -112,8 +112,7 @@ pub(crate) fn declarations<'a>(
     ] {
         let filter_optional = overrides
             .config
-            .resolution
-            .ignored_optional_dependencies
+            .optional_exclusions_for(overrides.document)
             .is_some()
             && (matches!(field, "dependencies" | "optionalDependencies")
                 || (exclude_peer && field == "peerDependencies"));
@@ -284,22 +283,25 @@ fn recorded_declarations<'a>(
     Ok(expected)
 }
 
-// v13 records flags inline on the dependency pin. Other metadata, false
-// flags and names without a dependency have no representation on disk.
+// Project flags follow the final dependency set after overrides, exclusions
+// and workspace link elision. Keep standalone maps for older writers.
 pub(crate) fn dependencies_meta<'a>(
     manifest: &'a Value,
-    document: &Value,
+    record: &Value,
+    declarations: &Declarations<'_>,
+    overrides: &Overrides<'_>,
 ) -> Option<Cow<'a, Value>> {
     let meta = manifest.get("dependenciesMeta")?;
-    if !schema::is_v13(document) {
+    let config = overrides.config;
+    if !schema::is_v13(overrides.document)
+        || config.runner_semantics().separate_v13_metadata()
+        || (config.pnpm_version.is_none() && !schema::can_inline_meta(record))
+    {
         return Some(Cow::Borrowed(meta));
     }
     let mut recorded = serde_json::Map::new();
     for (name, flags) in meta.as_object()? {
-        if !schema::DEPENDENCY_GROUPS
-            .iter()
-            .any(|group| manifest[*group].get(name).is_some())
-        {
+        if !declarations.contains_key(name.as_str()) {
             continue;
         }
         let flags: serde_json::Map<_, _> = ["injected", "optional"]
@@ -454,7 +456,7 @@ pub(crate) fn check_manifest(
         ));
     }
     let empty = serde_json::json!({});
-    if dependencies_meta(manifest, document)
+    if dependencies_meta(manifest, record, &expected, overrides)
         .as_deref()
         .unwrap_or(&empty)
         != record.get("dependenciesMeta").unwrap_or(&empty)
@@ -674,11 +676,7 @@ impl<'a> Overrides<'a> {
         let patterns = match self.ignored_optional.get() {
             Some(patterns) => patterns,
             None => {
-                let raw = self
-                    .config
-                    .resolution
-                    .ignored_optional_dependencies
-                    .as_ref();
+                let raw = self.config.optional_exclusions_for(self.document).as_ref();
                 let rules = match self.optional_rules {
                     OptionalRules::Disabled => Vec::new(),
                     OptionalRules::Configured => {

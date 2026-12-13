@@ -40,11 +40,20 @@ fn specifiers(
     let bundled = ["bundledDependencies", "bundleDependencies"]
         .into_iter()
         .find_map(|key| manifest.get(key).filter(|v| !v.is_null()));
+    let ignores_optional = overrides.optional_exclusion()?;
     let mut declared = json!({});
     let mut injected = BTreeSet::new();
+    let pins_only = overrides
+        .config
+        .runner_semantics()
+        .v13_directory_pins_only();
     // A duplicate moves to the optional group but keeps the production spec.
     for group in ["optionalDependencies", "dependencies"] {
         for (name, value) in schema::section(manifest, group).into_iter().flatten() {
+            let optional = manifest["optionalDependencies"].get(name).is_some();
+            if optional && ignores_optional(name) {
+                continue;
+            }
             if bundled.is_some_and(|list| {
                 (list == true && manifest["dependencies"].get(name).is_some())
                     || list
@@ -65,12 +74,25 @@ fn specifiers(
             } else {
                 std::borrow::Cow::Borrowed(spec)
             };
-            let target = if manifest["optionalDependencies"].get(name).is_some() {
+            let target = if optional {
                 "optionalDependencies"
             } else {
                 group
             };
             let recorded = &package["specifiers"][target][name];
+            // 12.19 records no ranges or injection flags here. A shadowing
+            // peer is checked against the recorded peer declaration below.
+            if pins_only {
+                if recorded.is_null() && package["peerDependencies"].get(name).is_some() {
+                    continue;
+                }
+                if recorded.as_str().is_some_and(|pin| {
+                    super::pin::range_accepts(name, &effective, pin, overrides.config)
+                }) {
+                    declared[target][name] = recorded.clone();
+                    continue;
+                }
+            }
             // pnpm can record a workspace-relative override as an absolute path.
             let same_override = replacement.is_some_and(|raw| {
                 ["file:", "link:"].iter().any(|&prefix| {
@@ -95,16 +117,29 @@ fn specifiers(
             } else {
                 effective.as_ref().into()
             };
-            if manifest["dependenciesMeta"][name]["injected"] == true {
+            if !pins_only && manifest["dependenciesMeta"][name]["injected"] == true {
                 injected.insert(name);
             }
         }
     }
-    if !injected.is_empty() {
+    let recorded = &package["specifiers"];
+    if recorded.get("manifestSource").is_some() || recorded.get("dependenciesMeta").is_some() {
+        // Before 12.22 pnpm compared the full metadata map and retained
+        // the source it used to read this particular directory.
+        if let Some(source) = recorded.get("manifestSource") {
+            declared["manifestSource"] = source.clone();
+        }
+        if let Some(meta) = manifest.get("dependenciesMeta") {
+            declared["dependenciesMeta"] = meta.clone();
+        }
+    } else if !injected.is_empty() {
         declared["injected"] = json!(injected);
     }
     for (name, spec) in runtime_dependencies(manifest, "dependencies") {
-        declared["dependencies"][name] = spec.into();
+        let resolved = overrides.apply(manifest, id, name, &spec, Some("dependencies"))?;
+        // pnpm re-reads engines.runtime after applying overrides. A removal
+        // leaves the engine declaration in effect, a replacement takes priority.
+        declared["dependencies"][name] = resolved.as_deref().unwrap_or(&spec).into();
     }
     Ok(declared)
 }
@@ -116,6 +151,7 @@ fn peer_declarations(
 ) -> Result<(Value, Value), LockfileError> {
     let mut peers = json!({});
     let mut meta = json!({});
+    let mut generated = Vec::new();
     // pnpm adds missing type peers before it applies overrides. Optional
     // metadata alone declares a "*" peer but does not trigger a types peer.
     if overrides.document["settings"]["addMissingPeerTypes"] == true {
@@ -139,8 +175,7 @@ fn peer_declarations(
             .iter()
             .any(|&group| manifest[group].get(&types).is_some())
             {
-                peers[&types] = "*".into();
-                meta[&types] = json!({"optional":true});
+                generated.push(types);
             }
         }
     }
@@ -149,11 +184,15 @@ fn peer_declarations(
         .filter_map(|g| schema::section(manifest, g))
         .flat_map(|m| m.keys())
         .collect::<BTreeSet<_>>();
-    for name in names {
+    for (name, is_generated) in names
+        .into_iter()
+        .map(|n| (n, false))
+        .chain(generated.iter().map(|n| (n, true)))
+    {
         if manifest["name"] == *name || manifest["optionalDependencies"].get(name).is_some() {
             continue;
         }
-        let optional = manifest["peerDependenciesMeta"][name]["optional"] == true;
+        let optional = is_generated || manifest["peerDependenciesMeta"][name]["optional"] == true;
         let Some(spec) = manifest["peerDependencies"][name]
             .as_str()
             .or(optional.then_some("*"))

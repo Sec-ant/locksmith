@@ -97,6 +97,12 @@ fn rejects_malformed_compact_records_instead_of_dropping_information() {
         json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","dependencies":{"b":{"specifier":"~2","version":"2.0.0"}}}}}),
         json!({"packages":{"a@file:local":{"dependencies":{"b":{"specifier":42}}}}}),
         json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","peerDependenciesMeta":{}}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","specifiers":{}}}}),
+        json!({"packages":{"a@file:a":{"specifiers":{"manifestSource":"unknown"}}}}),
+        json!({"packages":{"a@file:a(copy)":{},"a@file:a(copy)/":{}}}),
+        json!({"packages":{"a@file:a":{"specifiers":{"dependencies":{"child":42}}}}}),
+        json!({"packages":{"a@file:a":{"specifiers":{"injected":["child"]}}}}),
+        json!({"packages":{"a@file:a":{"specifiers":{},"dependencies":{"a":{"specifier":"^1"}}}}}),
         json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":{}}}}),
         json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":[]}}}),
         json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":[{},{}]}}}),
@@ -209,4 +215,72 @@ fn an_unknown_project_pin_field_cannot_be_silently_discarded_by_formatting() {
         }),
         Err(locksmith::LockfileError::OutputMismatch)
     ));
+}
+
+#[test]
+fn canonical_flow_escapes_yaml_control_characters() {
+    let input = Lockfile::parse(
+        r#"{"lockfileVersion":"13.0","projects":{".":{}},"note":"\u007f\u0080\u0085\u009f"}"#,
+    )
+    .unwrap();
+    let text = roundtrip(&input);
+    assert!(!text.contains(['\u{7f}', '\u{80}', '\u{85}', '\u{9f}']));
+}
+
+#[test]
+fn pruning_only_the_bootstrap_keeps_the_project_source() {
+    let project =
+        "# workspace pins\n{\n\t\"lockfileVersion\": \"13.0\",\n\t\"projects\": {\".\": {}},\n}\n";
+    let source = format!(
+        "---\nlockfileVersion: '9.0'\nimporters: {{.: {{configDependencies: {{}}}}}}\npackages:\n  stale@1.0.0:\n    resolution: {{integrity: sha512-stale}}\nsnapshots:\n  stale@1.0.0: {{}}\n---\n{project}"
+    );
+    let config =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap()).unwrap();
+    let repaired = locksmith::repair(
+        &source,
+        &locksmith::RepairContext {
+            manifests: &BTreeMap::from([(".".into(), json!({}))]),
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let text = repaired.to_yaml(Default::default()).unwrap();
+    assert!(text.ends_with(project), "{text}");
+    assert!(!text.contains("stale@"));
+    let parsed = Lockfile::parse(&text).unwrap();
+    assert_eq!(parsed.project(), repaired.project());
+}
+
+#[test]
+fn merging_the_removal_of_the_last_dependency_writes_an_empty_graph() {
+    let old = lock(
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"a":"1.0.0"}}},
+        "packages":{"a@1.0.0":{"integrity":"sha512-a"}}}),
+    );
+    let empty = lock(json!({"lockfileVersion":"13.0","projects":{".":{}}}));
+    let merged = merge(&old, &old, &empty, None).unwrap();
+    let parsed = Lockfile::parse(&merged.to_yaml(Default::default()).unwrap()).unwrap();
+    assert_eq!(parsed.project(), empty.project());
+    roundtrip(&merged);
+}
+
+#[test]
+fn literal_parentheses_in_a_directory_do_not_become_peer_suffixes() {
+    let input = lock(json!({"lockfileVersion":"13.0",
+        "projects":{".":{"dependencies":{"host":"1.0.0","lib":"file:lib(copy)","alias":{"specifier":"file:lib(copy)","version":"lib@file:lib(copy)"}}}},
+        "packages":{"lib@file:lib(copy)":{"peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},"host@1.0.0":{"integrity":"sha512-host"}}
+    }));
+    let graph = input.project().unwrap();
+    assert_eq!(
+        graph["packages"]["lib@file:lib(copy)/"]["resolution"]["directory"],
+        "lib(copy)"
+    );
+    let pins = &graph["importers"]["."]["dependencies"];
+    assert_eq!(pins["lib"]["version"], "file:lib(copy)/(host@1.0.0)");
+    assert_eq!(pins["alias"]["version"], "lib@file:lib(copy)/(host@1.0.0)");
+    roundtrip(&input);
 }

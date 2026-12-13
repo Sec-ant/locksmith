@@ -198,8 +198,9 @@ pub(super) fn compact(root: &Object, projects: &mut Object, separate_meta: bool)
     }
     let implied = Implied::new(root, linked);
     for (id, record) in projects {
+        let separate = separate_meta || !schema::can_inline_meta(record);
         let project = record.as_object_mut().expect("project mapping");
-        let meta = if separate_meta {
+        let meta = if separate {
             Object::new()
         } else {
             take_map(project, "dependenciesMeta")?

@@ -392,3 +392,68 @@ fn a_selector_exceeding_pnpms_nesting_limit_fails_before_expansion() {
         "{error}"
     );
 }
+
+#[test]
+fn a_cycle_through_an_alias_does_not_flatten_unrelated_consumers() {
+    let deps = |plugin: &str, engine: &str| {
+        json!({
+            "alias":format!("npm:engine@{engine}"),"plugin":plugin,"observer":"1.0.0"
+        })
+    };
+    let branch = |plugin: &str, engine: &str| {
+        lock(
+            json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":deps(plugin, engine)}},"packages":{
+                format!("engine@{engine}"):{"integrity":format!("sha512-engine-{engine}"),"peerDependencies":{"plugin":{"specifier":"*","version":plugin}}},
+                format!("plugin@{plugin}"):{"integrity":format!("sha512-plugin-{plugin}"),"peerDependencies":{"alias":{"specifier":"*","version":format!("engine@{engine}")}}},
+                "observer@1.0.0":{"integrity":"sha512-observer","peerDependencies":{"alias":{"specifier":"*","version":format!("engine@{engine}")},"absent":{"specifier":"*","optional":true}}}
+            }}),
+        )
+    };
+    let config = WorkspaceConfig::default();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":deps("2.0.0","2.0.0")}))]);
+    let context = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let result = merge(
+        &branch("1.0.0", "1.0.0"),
+        &branch("2.0.0", "1.0.0"),
+        &branch("1.0.0", "2.0.0"),
+        Some(&context),
+    )
+    .unwrap();
+    let pins = &result.project().unwrap()["importers"]["."]["dependencies"];
+    assert_eq!(pins["plugin"]["version"], "2.0.0(engine@2.0.0)");
+    assert_eq!(
+        pins["observer"]["version"],
+        "1.0.0(engine@2.0.0(plugin@2.0.0))"
+    );
+    roundtrip(&result);
+}
+
+#[test]
+fn a_linked_peer_can_distinguish_variants_without_a_package_record() {
+    let input = lock(json!({"lockfileVersion":"13.0",
+        "projects":{".":{},"first":{"dependencies":{"plugin":{"specifier":"1.0.0","with":{"host":"link:a"}}}},
+            "second":{"dependencies":{"plugin":{"specifier":"1.0.0","with":{"host":"link:b"}}}}},
+        "packages":{"plugin@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"host":"*"},"snapshots":[
+            {"peerDependencies":{"host":{"version":"link:a"}}},
+            {"peerDependencies":{"host":{"version":"link:b"}}}
+        ]}}
+    }));
+    let graph = input.project().unwrap();
+    for (project, link) in [("first", "link:a"), ("second", "link:b")] {
+        let version = graph["importers"][project]["dependencies"]["plugin"]["version"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            graph["snapshots"][format!("plugin@{version}")]["dependencies"]["host"],
+            link
+        );
+    }
+    roundtrip(&input);
+}

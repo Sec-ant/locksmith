@@ -82,6 +82,7 @@ fn split_dependencies(directory: bool, package: &mut Object, shared: &mut Object
     // Converted v9 directory records without declared ranges use version-only
     // maps (or an explicit empty map). A bare string records both fields.
     let recorded = directory
+        && !package.contains_key("specifiers")
         && (DEPS.iter().all(|&g| !package.contains_key(g))
             || DEPS
                 .iter()
@@ -135,13 +136,32 @@ fn split_dependencies(directory: bool, package: &mut Object, shared: &mut Object
     Ok(())
 }
 
+fn valid_specifiers(specs: &Value) -> bool {
+    specs.as_object().is_some_and(|map| {
+        map.iter().all(|(field, value)| match field.as_str() {
+            "manifestSource" => matches!(value.as_str(), Some("path" | "workspace")),
+            "dependencies" | "optionalDependencies" => value
+                .as_object()
+                .is_some_and(|deps| deps.values().all(Value::is_string)),
+            "dependenciesMeta" => value.is_object(),
+            _ => false,
+        })
+    })
+}
+
 pub(super) fn split(key: &str, mut package: Object) -> Result<(Object, Vec<Value>)> {
-    if package.contains_key("specifiers") || package.contains_key("peerDependenciesMeta") {
-        return Err(invalid(format!(
-            "unexpected specifiers or peerDependenciesMeta in {key}"
-        )));
-    }
     let directory = expand_resolution(key, &mut package)?;
+    if package.contains_key("peerDependenciesMeta") {
+        return Err(invalid(format!("unexpected peerDependenciesMeta in {key}")));
+    }
+    // 12.20 and 12.21 stored directory declarations separately. In these
+    // records a bare dependency string is just the installed version.
+    if package
+        .get("specifiers")
+        .is_some_and(|specs| !directory || !valid_specifiers(specs))
+    {
+        return Err(invalid(format!("invalid directory specifiers in {key}")));
+    }
     let mut shared = Object::new();
     split_peers(&mut package, &mut shared)?;
     split_dependencies(directory, &mut package, &mut shared)?;
@@ -320,7 +340,12 @@ fn join_local(metadata: &mut Object, fields: &mut Object) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn join(key: &str, mut metadata: Object, mut variants: Vec<Value>) -> Result<Value> {
+pub(super) fn join(
+    key: &str,
+    mut metadata: Object,
+    mut variants: Vec<Value>,
+    separate_specifiers: bool,
+) -> Result<Value> {
     let mut fields = if variants.len() == 1 {
         object(variants.pop().unwrap(), key)?
     } else {
@@ -328,9 +353,10 @@ pub(super) fn join(key: &str, mut metadata: Object, mut variants: Vec<Value>) ->
         metadata.insert("snapshots".into(), variants.into());
         shared
     };
-    if metadata
-        .get("resolution")
-        .is_some_and(|r| r["type"] == "directory")
+    if !separate_specifiers
+        && metadata
+            .get("resolution")
+            .is_some_and(|r| r["type"] == "directory")
     {
         join_local(&mut metadata, &mut fields)?;
     }

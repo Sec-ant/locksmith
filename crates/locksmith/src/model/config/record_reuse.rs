@@ -27,12 +27,21 @@ impl WorkspaceConfig {
         })
     }
 
+    pub(crate) fn ignored_optional_dependencies_match(
+        &self,
+        document: &Value,
+    ) -> Result<bool, LockfileError> {
+        Ok(
+            optional_patterns(document.get("ignoredOptionalDependencies"), false)?
+                == optional_patterns(self.optional_exclusions_for(document).as_ref(), false)?,
+        )
+    }
     pub(crate) fn matches_optional_header_for_repair(
         &self,
         document: &Value,
     ) -> Result<bool, LockfileError> {
         let recorded = optional_patterns(document.get("ignoredOptionalDependencies"), true)?;
-        let rules = self.resolution.ignored_optional_dependencies.as_ref();
+        let rules = self.optional_exclusions_for(document).as_ref();
         let mut configured = optional_patterns(rules, true)?;
         if recorded == configured {
             return Ok(true);
@@ -80,16 +89,6 @@ impl ResolutionSettings {
     #[must_use]
     pub fn has_pnpmfile(&self) -> bool {
         self.pnpmfile_checksum.is_some() || self.parameters.contains_key("globalPnpmfile")
-    }
-
-    pub(crate) fn ignored_optional_dependencies_match(
-        &self,
-        document: &Value,
-    ) -> Result<bool, LockfileError> {
-        Ok(
-            optional_patterns(document.get("ignoredOptionalDependencies"), false)?
-                == optional_patterns(self.ignored_optional_dependencies.as_ref(), false)?,
-        )
     }
 }
 

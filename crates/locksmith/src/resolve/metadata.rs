@@ -250,10 +250,8 @@ pub(crate) fn resolve<'a>(
         (
             "ignoredOptionalDependencies",
             "ignoredOptionalDependencies",
-            &config.resolution.ignored_optional_dependencies,
-            context
-                .configurations
-                .map(|c| &c.resolution.ignored_optional_dependencies),
+            config.optional_exclusions_for(&output),
+            std::array::from_fn(|i| context.configurations[i].optional_exclusions_for(docs[i])),
         ),
         (
             "pnpmfileChecksum",

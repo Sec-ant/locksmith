@@ -6,7 +6,7 @@ use crate::{
     model::{patch, pin},
     yaml::v13::{PEERS, Result, entries, invalid, version},
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 impl Instances {
     pub(in crate::yaml::v13) fn keys(
@@ -18,9 +18,9 @@ impl Instances {
         let flat = settings["dedupePeers"] == true;
         let limit = settings["peersSuffixMaxLength"].as_u64().unwrap_or(1000);
         let cyclic = if flat {
-            HashSet::new()
+            HashMap::new()
         } else {
-            pin::cyclic_peer_names(self.nodes[..self.roots].iter().flat_map(|(key, record)| {
+            pin::peer_cycles(self.nodes[..self.roots].iter().flat_map(|(key, record)| {
                 let package = pin::package_parts(key).expect("package key").0;
                 entries(record, PEERS).map(move |(name, _)| (package, name.as_str()))
             }))
@@ -41,7 +41,7 @@ impl Instances {
             for (name, peer) in entries(record, PEERS) {
                 let raw = version(peer).expect("resolved peer");
                 let provider = if let Some(&j) = providers[i].get(name) {
-                    if flat || cyclic.contains(name.as_str()) || component[i] == component[j] {
+                    if flat || cyclic.contains_key(name.as_str()) || component[i] == component[j] {
                         self.nodes[j].0.clone()
                     } else {
                         keys[j].clone()

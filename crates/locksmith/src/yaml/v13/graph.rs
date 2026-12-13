@@ -69,12 +69,12 @@ fn target(
 }
 
 impl Instances {
-    pub(super) fn add_package(&mut self, package: &str, variants: Vec<Value>) {
+    pub(super) fn add_package(&mut self, wire_key: &str, package: &str, variants: Vec<Value>) {
         let start = self.nodes.len();
         self.nodes
             .extend(variants.into_iter().map(|v| (package.into(), v)));
         self.packages
-            .insert(package.into(), start..self.nodes.len());
+            .insert(wire_key.into(), start..self.nodes.len());
     }
 
     pub(super) fn add_projects(&mut self, projects: Object) {
@@ -329,8 +329,13 @@ fn qualified(name: &str, dep: &Value, targets: &BTreeMap<String, usize>, keys: &
         return raw.into();
     };
     let key = &keys[j];
-    let suffix = &key[pin::package_key(key).len()..];
-    format!("{raw}{suffix}").into()
+    // Preserve the original choice of a full (alias) or name-relative pin.
+    // Use the resolved key so literal path parentheses are never duplicated.
+    key.strip_prefix(name)
+        .and_then(|v| v.strip_prefix('@'))
+        .filter(|v| v.starts_with(raw))
+        .unwrap_or(key)
+        .into()
 }
 
 /// Provider-first order and the component of each instance. References

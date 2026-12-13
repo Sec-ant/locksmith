@@ -383,13 +383,14 @@ pub(crate) fn render(
         // Preserve explicit project roots when an independent environment edit
         // forces composition. Directive documents may need a preceding explicit end.
         ((kind == DocumentKind::Environment
+            || schema::is_v13(document)
             || (raw.starts_with("---") && has_document_prefix(raw)))
             && original.as_ref() == document
             && schema::same_override_order(original, document))
         .then_some(layout)
     }) {
         let raw = &layout.text[layout.range.clone()];
-        if !has_document_prefix(raw) {
+        if (kind == DocumentKind::Environment || !output.is_empty()) && !has_document_prefix(raw) {
             output.push_str("---\n");
         }
         output.push_str(raw);

@@ -9,7 +9,7 @@ mod write;
 
 use crate::{LockfileError, Map, Value, model::schema};
 use graph::Instances;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Object = Map<String, Value>;
 type Result<T> = std::result::Result<T, LockfileError>;
@@ -72,6 +72,7 @@ pub(super) struct Hints {
     transitive: TransitivePins,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
+    separate_specifiers: BTreeSet<String>,
 }
 
 pub(super) fn decode(root: &mut Object) -> Result<Hints> {
@@ -99,16 +100,32 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     let projects = projects::expand(root)?;
     let mut graph = Instances::default();
     let mut packages = Object::new();
+    let mut separate_specifiers = BTreeSet::new();
     for (key, record) in take_map(root, "packages")? {
+        let separate = record.get("specifiers").is_some();
         let (metadata, variants) = packages::split(&key, object(record, &key)?)?;
-        graph.add_package(&key, variants);
-        packages.insert(key, metadata.into());
+        // Match pnpm's file_directory ID. A terminal parenthesis in a
+        // directory name must not become a peer suffix in the shared graph.
+        let terminated = (key.ends_with(['(', ')'])
+            && metadata["resolution"]["type"] == "directory")
+            .then(|| format!("{key}/"));
+        graph.add_package(&key, terminated.as_deref().unwrap_or(&key), variants);
+        let id = terminated.unwrap_or(key);
+        if separate {
+            separate_specifiers.insert(id.clone());
+        }
+        if packages.insert(id, metadata.into()).is_some() {
+            return Err(invalid(
+                "duplicate directory package after path normalization",
+            ));
+        }
     }
     put(root, "packages", packages);
     graph.add_projects(projects);
     Ok(Hints {
         transitive: graph.restore(root)?,
-        separate_meta,
+        separate_meta: separate_meta || !separate_specifiers.is_empty(),
+        separate_specifiers,
     })
 }
 

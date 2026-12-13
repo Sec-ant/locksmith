@@ -223,6 +223,15 @@ impl WorkspaceConfig {
                 && doc["settings"].get("dedupeInjectedDeps").is_some()
     }
 
+    pub(crate) fn optional_exclusions_for(&self, doc: &Value) -> &Option<Value> {
+        // pnpm 13 dropped ignoredOptionalDependencies in favor of overrides.
+        if self.v13_defaults(doc) {
+            &None
+        } else {
+            &self.resolution.ignored_optional_dependencies
+        }
+    }
+
     pub(crate) fn auto_dedupe_for(&self, doc: &Value) -> bool {
         self.auto_dedupe
             || (self.pnpm_version.is_none()
