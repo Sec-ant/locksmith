@@ -1,3 +1,14 @@
+## 0.6.3 (2026-12-13)
+
+### Features
+
+- Support pnpm lockfile format 13.0 across merge, repair, converge, validation, inspection and the Git merge driver.
+
+### Fixes
+
+- Preserve compatible upgrades and comments when the Git merge driver verifies a clean text merge of `pnpm-lock.yaml`.
+- Allow `driver setup` and `driver run` to use `--workspace-root` when a nested lockfile references sibling packages.
+
 ## 0.6.2 (2026-12-12)
 
 ### Fixes
