@@ -278,10 +278,11 @@ fn initial_requirements(
     additions: &PeerRequirements,
     unresolved: &PeerRequirements,
     snapshots: &Map<String, Value>,
-    packages: &Map<String, Value>,
+    doc: &Value,
     peers: &mut peer::Merger<'_>,
     source: &impl Fn(&str) -> Option<usize>,
 ) -> Result<Requirements, LockfileError> {
+    let packages = graph::section(doc, "packages").expect("assembled packages");
     let mut required = Requirements::new();
     for (key, names) in additions {
         let side = peers
@@ -306,7 +307,7 @@ fn initial_requirements(
         };
         let entries = required.entry(key.clone()).or_default();
         for name in names {
-            let Some(optional) = peer::optional_requirement(key, name, snapshots, packages) else {
+            let Some(optional) = peer::optional_requirement(key, name, snapshots, doc) else {
                 // Ordinary edge selection can remove the last consumer of an
                 // unresolved transitive peer from the borrowed snapshot.
                 continue;
@@ -340,7 +341,7 @@ fn initial_requirements(
 pub(super) fn propagate(
     changes: PeerChanges,
     snapshots: &Map<String, Value>,
-    packages: &Map<String, Value>,
+    doc: &Value,
     peers: &mut peer::Merger<'_>,
     source: &impl Fn(&str) -> Option<usize>,
 ) -> Result<Propagation, LockfileError> {
@@ -350,8 +351,9 @@ pub(super) fn propagate(
         unresolved,
         supplied,
     } = changes;
+    let packages = graph::section(doc, "packages").expect("assembled packages");
     let mut required =
-        initial_requirements(&additions, &unresolved, snapshots, packages, peers, source)?;
+        initial_requirements(&additions, &unresolved, snapshots, doc, peers, source)?;
     let mut parents: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     for (key, body) in snapshots {
         for (_, name, value) in references(body).filter(|(_, _, value)| !value.starts_with("link:"))

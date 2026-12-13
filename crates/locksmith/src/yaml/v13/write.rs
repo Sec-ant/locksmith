@@ -40,7 +40,7 @@ fn inherited<'a>(doc: &'a Value, key: &'a str, name: &str) -> Option<&'a str> {
             };
             let target = target.into_str();
             let metadata = &doc["packages"][pin::package_key(target)];
-            if declares_peer(metadata, name)
+            if declares_peer(doc, metadata, name)
                 && let Some(value) = super::DEPS
                     .into_iter()
                     .find_map(|g| record[g][name].as_str())
@@ -206,7 +206,7 @@ fn split_snapshot<'a>(
             }
             let peer = if let Some(peers) = recorded {
                 peers.get(name) == Some(&Binding::Direct)
-            } else if !declares_peer(metadata, name) {
+            } else if !declares_peer(doc, metadata, name) {
                 false
             } else if let Some(groups) = &mut tokens {
                 let raw = super::reference(reference, key, name)?;

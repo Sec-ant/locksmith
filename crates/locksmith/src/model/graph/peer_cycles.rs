@@ -19,12 +19,13 @@ pub(crate) enum PeerBinding {
 pub(crate) type InstancePeers = BTreeMap<String, PeerBinding>;
 pub(crate) type PeerSelections = BTreeMap<String, InstancePeers>;
 
-pub(crate) fn declares_peer(package: &Value, name: &str) -> bool {
+pub(crate) fn declares_peer(doc: &Value, package: &Value, name: &str) -> bool {
     package["peerDependencies"].get(name).is_some()
-        || package["peerDependenciesMeta"].get(name).is_some()
+        || (package["peerDependenciesMeta"].get(name).is_some() && schema::is_v13(doc))
 }
 
 pub(crate) fn direct_peer_names<'a>(
+    doc: &Value,
     package: &'a Value,
     snapshot: &'a Value,
 ) -> impl Iterator<Item = &'a str> {
@@ -32,6 +33,7 @@ pub(crate) fn direct_peer_names<'a>(
     let declared = ranges.into_iter().flat_map(|r| r.keys());
     // Optional v13 peers can have a binding but no declared range.
     let without_range = schema::section(package, "peerDependenciesMeta")
+        .filter(|_| schema::is_v13(doc))
         .into_iter()
         .flat_map(|m| m.keys())
         .filter(move |name| {
@@ -41,8 +43,12 @@ pub(crate) fn direct_peer_names<'a>(
     declared.chain(without_range).map(String::as_str)
 }
 
-pub(crate) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSet<&'a str> {
-    direct_peer_names(package, snapshot)
+pub(crate) fn peer_names<'a>(
+    doc: &Value,
+    package: &'a Value,
+    snapshot: &'a Value,
+) -> BTreeSet<&'a str> {
+    direct_peer_names(doc, package, snapshot)
         .chain(super::transitive(snapshot))
         .collect()
 }
@@ -69,7 +75,7 @@ impl<'a> Cycles<'a> {
             let metadata = &doc["packages"][package];
             // A declaration without a provider does not close a name cycle,
             // even when the suffix is hashed and cannot be inspected.
-            let bound = direct_peer_names(metadata, record)
+            let bound = direct_peer_names(doc, metadata, record)
                 .filter(|name| graph::dependency(record, name).is_some());
             for name in bound.chain(super::transitive(record)) {
                 let provider = graph::dependency(record, name)

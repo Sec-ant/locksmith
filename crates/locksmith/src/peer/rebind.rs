@@ -299,7 +299,7 @@ impl<'a> Merger<'a> {
         for group in ["dependencies", "optionalDependencies"] {
             if let Some(deps) = body.get_mut(group).and_then(Value::as_object_mut) {
                 for (name, value) in deps {
-                    if graph::declares_peer(metadata, name) {
+                    if graph::declares_peer(doc, metadata, name) {
                         if let Some(mut binding) = bound_reference(name, value.as_str()?, |name| {
                             target.get(name).map(String::as_str)
                         }) {
@@ -493,7 +493,7 @@ impl<'a> Merger<'a> {
             let Some(metadata) = doc["packages"].get(package) else {
                 continue;
             };
-            for name in graph::direct_peer_names(metadata, snapshot) {
+            for name in graph::direct_peer_names(doc, metadata, snapshot) {
                 let actual = graph::dependency(snapshot, name).map(|(_, value)| value);
                 let Some(binding) = bound_reference(name, actual.unwrap_or_default(), |name| {
                     bindings.get(name).map(String::as_str)
@@ -635,7 +635,7 @@ pub(crate) fn needs_joint_projection(
         let children: Vec<_> = graph::dep_edges(record)
             .filter_map(|(_, name, pin)| {
                 let pin = pin.as_str()?;
-                (!graph::declares_peer(metadata, name) && !pin.starts_with("link:"))
+                (!graph::declares_peer(doc, metadata, name) && !pin.starts_with("link:"))
                     .then(|| (name.as_str(), graph::snapshot_key(name, pin, snapshots)))
             })
             .collect();
@@ -668,7 +668,7 @@ fn affected_by(doc: &Value, key: &str, changed: &BTreeSet<&str>) -> bool {
         return true;
     }
     let snapshot = &doc["snapshots"][key];
-    graph::direct_peer_names(&doc["packages"][pin::package_key(key)], snapshot)
+    graph::direct_peer_names(doc, &doc["packages"][pin::package_key(key)], snapshot)
         .chain(graph::transitive(snapshot))
         .any(|name| {
             changed.contains(name)

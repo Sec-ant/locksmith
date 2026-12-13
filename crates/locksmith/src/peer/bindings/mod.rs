@@ -133,8 +133,9 @@ pub(crate) fn optional_requirement(
     key: &str,
     name: &str,
     snapshots: &serde_json::Map<String, Value>,
-    packages: &serde_json::Map<String, Value>,
+    doc: &Value,
 ) -> Option<bool> {
+    let packages = graph::section(doc, "packages")?;
     let mut pending = vec![key.to_owned()];
     let mut seen = BTreeSet::new();
     let mut found = false;
@@ -145,7 +146,7 @@ pub(crate) fn optional_requirement(
         let Some(package) = packages.get(pin::package_key(&key)) else {
             return Some(false);
         };
-        if graph::declares_peer(package, name) {
+        if graph::declares_peer(doc, package, name) {
             found = true;
             if package["peerDependenciesMeta"][name]["optional"] != true {
                 return Some(false);
@@ -182,7 +183,7 @@ pub(crate) fn optional_requirement(
             let Some(value) = value.as_str() else {
                 return Some(false);
             };
-            if !value.starts_with("link:") && !graph::declares_peer(package, dependency) {
+            if !value.starts_with("link:") && !graph::declares_peer(doc, package, dependency) {
                 let child = graph::snapshot_key(dependency, value, Some(snapshots));
                 let Some(record) = snapshots.get(&child) else {
                     return Some(false);
@@ -190,7 +191,7 @@ pub(crate) fn optional_requirement(
                 let Some(package) = packages.get(pin::package_key(&child)) else {
                     return Some(false);
                 };
-                if graph::declares_peer(package, name)
+                if graph::declares_peer(doc, package, name)
                     || record
                         .get("transitivePeerDependencies")
                         .and_then(Value::as_array)
@@ -221,7 +222,7 @@ fn named_context(
     }
     let snapshot = doc.get("snapshots")?.get(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names = graph::peer_names(package, snapshot);
+    let names = graph::peer_names(doc, package, snapshot);
     let mut used = vec![false; tokens.len()];
     let mut peers = BTreeMap::new();
     let mut flat = false;
@@ -496,7 +497,7 @@ impl<'a> SnapshotGraph<'a> {
                     let named = format!("{name}@{reference}");
                     if let Some(&child) = index.get(named.as_str()).or_else(|| index.get(reference))
                     {
-                        edges.push((child, graph::declares_peer(metadata, name)));
+                        edges.push((child, graph::declares_peer(doc, metadata, name)));
                     }
                 }
             }
@@ -585,7 +586,7 @@ pub(super) fn observed_bindings<'a>(
     };
     let (instance, snapshot) = graph::section(doc, "snapshots")?.get_key_value(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names = graph::peer_names(package, snapshot);
+    let names = graph::peer_names(doc, package, snapshot);
     let binding = |record: &Value, name: &str| {
         record
             .get("dependencies")
@@ -674,7 +675,7 @@ pub(super) fn observed_bindings<'a>(
                         continue;
                     }
                     if let Some(value) = binding(record, name) {
-                        if graph::declares_peer(node.metadata, name) {
+                        if graph::declares_peer(doc, node.metadata, name) {
                             found.entry(name).or_default().insert(value);
                         }
                         continue;
@@ -734,7 +735,7 @@ pub(super) fn observed_bindings<'a>(
     let direct = peers;
     if let Some((flat, linked_peer_encoding, alternatives)) = reconstruction {
         let mut peers = direct;
-        peers.retain(|name, _| graph::declares_peer(package, name));
+        peers.retain(|name, _| graph::declares_peer(doc, package, name));
         let mut versions_only = BTreeSet::new();
         for (name, values) in &found {
             let first = values.first()?;
@@ -846,9 +847,7 @@ fn transitive_aliases(
         {
             let (actual, reference) = canonical_binding(name, value);
             if actual != name
-                && doc["packages"][pin::package_key(&key)]["peerDependencies"]
-                    .get(name)
-                    .is_some()
+                && graph::declares_peer(doc, &doc["packages"][pin::package_key(&key)], name)
                 && context.iter().any(|(n, v)| {
                     *n == actual && (*v == reference || *v == pin::package_key(reference))
                 })
@@ -888,12 +887,17 @@ mod opaque_binding_contracts {
         // the original wire selectors. An unbound peer is not a cycle.
         let lock = crate::Lockfile::parse(&json!({
             "lockfileVersion":"13.0",
-            "projects":{".":{"dependencies":{"wrapper":"1.0.0","host":"link:host)","p":"1.0.0","q":"1.0.0"}}},
+            "projects":{".":{"dependencies":{"wrapper":"1.0.0","host":"link:host)","p":"1.0.0","q":"1.0.0",
+                    "hostAlias":{"specifier":"npm:provider@1.0.0","version":"provider@1.0.0"}}}},
             "packages":{
                 "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"child":"1.0.0"},
-                    "peerDependencies":{"host":{"specifier":"*","version":"link:host)"},"p":{"below":true,"version":"1.0.0"},
+                    "peerDependencies":{"hostAlias":{"below":true,"version":"provider@1.0.0"},
+                        "host":{"specifier":"*","version":"link:host)"},"p":{"below":true,"version":"1.0.0"},
                         "q":{"specifier":"*","version":"1.0.0"}}},
-                "child@1.0.0":{"integrity":"sha512-child","peerDependencies":{"p":{"specifier":"*","version":"1.0.0"}}},
+                "child@1.0.0":{"integrity":"sha512-child","dependencies":{"leaf":"1.0.0"},
+                    "peerDependencies":{"p":{"specifier":"*","version":"1.0.0"},"hostAlias":{"below":true,"version":"provider@1.0.0"}}},
+                "leaf@1.0.0":{"integrity":"sha512-leaf","peerDependencies":{"hostAlias":{"optional":true,"version":"provider@1.0.0"}}},
+                "provider@1.0.0":{"integrity":"sha512-provider"},
                 "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"q":{"specifier":"*","version":"1.0.0"}}},
                 "q@1.0.0":{"integrity":"sha512-q","unboundPeerDependencies":["p"]}
             }
@@ -905,6 +909,7 @@ mod opaque_binding_contracts {
         let bindings = peers.binding_context(0, &key, &BTreeMap::new()).unwrap();
         assert_eq!(bindings["p"], "1.0.0(q@1.0.0)");
         assert_eq!(bindings["host"], "link:host)");
+        assert_eq!(bindings["hostAlias"], "provider@1.0.0");
         assert_eq!(bindings["q"], "1.0.0");
     }
 

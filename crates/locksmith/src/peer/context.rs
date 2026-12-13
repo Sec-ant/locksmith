@@ -284,10 +284,10 @@ impl<'a> Merger<'a> {
                 }
                 names.extend(graph::transitive(snapshot));
                 let metadata = &doc["packages"][pin::package_key(key)];
-                names.extend(graph::direct_peer_names(metadata, snapshot));
+                names.extend(graph::direct_peer_names(doc, metadata, snapshot));
                 for group in ["dependencies", "optionalDependencies"] {
                     for (name, value) in graph::section(snapshot, group).into_iter().flatten() {
-                        if graph::declares_peer(metadata, name)
+                        if graph::declares_peer(doc, metadata, name)
                             && let Some(value) = value.as_str()
                         {
                             let actual = canonical_binding(name, value).0;
@@ -431,7 +431,7 @@ fn contextual_bindings<'a>(
 ) -> Option<Bindings> {
     let snapshot = doc.get("snapshots")?.get(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names = graph::peer_names(package, snapshot);
+    let names = graph::peer_names(doc, package, snapshot);
     let mut peers = BTreeMap::new();
     for name in names {
         let value = ["dependencies", "optionalDependencies"]

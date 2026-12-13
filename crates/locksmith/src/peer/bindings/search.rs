@@ -35,7 +35,7 @@ pub(super) fn recover<'a>(
                         key,
                         name,
                         graph::section(doc, "snapshots").expect("snapshots"),
-                        graph::section(doc, "packages").expect("packages"),
+                        doc,
                     ) == Some(true)
                 })
                 .collect()

@@ -54,7 +54,7 @@ pub(super) fn rebuild(
         required,
         affected,
         retired,
-    } = propagate(changes, &snapshots, packages, peers, &source)?;
+    } = propagate(changes, &snapshots, document, peers, &source)?;
     let mut instances: HashMap<&str, Vec<&str>> = HashMap::new();
     for key in snapshots.keys() {
         instances.entry(package_key(key)).or_default().push(key);

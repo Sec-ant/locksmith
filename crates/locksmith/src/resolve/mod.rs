@@ -629,6 +629,7 @@ fn opaque(specifier: &str) -> bool {
 }
 pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
     graph::peer_names(
+        doc,
         &doc["packages"][pin::package_key(key)],
         &doc["snapshots"][key],
     )
