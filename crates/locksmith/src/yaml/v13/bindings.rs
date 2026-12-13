@@ -148,9 +148,7 @@ impl Bindings {
                 }
             }
             if merged.is_empty() {
-                if previous.is_some() {
-                    Arc::make_mut(output).remove(key);
-                }
+                Arc::make_mut(output).remove(key);
             } else if previous != Some(&merged) {
                 Arc::make_mut(output).insert(key.into(), merged);
             }

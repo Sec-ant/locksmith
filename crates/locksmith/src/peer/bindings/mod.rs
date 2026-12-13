@@ -891,7 +891,8 @@ mod opaque_binding_contracts {
             "projects":{".":{"dependencies":{"wrapper":"1.0.0","host":"link:host)","p":"1.0.0","q":"1.0.0"}}},
             "packages":{
                 "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"child":"1.0.0"},
-                    "peerDependencies":{"host":{"specifier":"*","version":"link:host)"},"p":{"below":true,"version":"1.0.0"}}},
+                    "peerDependencies":{"host":{"specifier":"*","version":"link:host)"},"p":{"below":true,"version":"1.0.0"},
+                        "q":{"specifier":"*","version":"1.0.0"}}},
                 "child@1.0.0":{"integrity":"sha512-child","peerDependencies":{"p":{"specifier":"*","version":"1.0.0"}}},
                 "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"q":{"specifier":"*","version":"1.0.0"}}},
                 "q@1.0.0":{"integrity":"sha512-q","unboundPeerDependencies":["p"]}
@@ -904,6 +905,7 @@ mod opaque_binding_contracts {
         let bindings = peers.binding_context(0, &key, &BTreeMap::new()).unwrap();
         assert_eq!(bindings["p"], "1.0.0(q@1.0.0)");
         assert_eq!(bindings["host"], "link:host)");
+        assert_eq!(bindings["q"], "1.0.0");
     }
 
     #[test]
