@@ -660,11 +660,11 @@ fn a_large_suffix_setting_cannot_expand_a_compact_peer_graph_without_bound() {
 }
 
 #[test]
-fn a_new_hashed_peer_instance_does_not_absorb_an_ordinary_dependency() {
-    for additional in [0, 12] {
+fn a_new_peer_instance_does_not_absorb_an_ordinary_dependency() {
+    for (limit, additional) in [(0, 0), (0, 12), (1000, 0)] {
         let branch = |plugin: &str, engine: &str| {
             let mut doc = json!({
-                "lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":0,"dedupePeers":true},
+                "lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":limit,"dedupePeers":true},
                 "projects":{".":{"dependencies":{"plugin":plugin,"engine":engine}}},
                 "packages":{
                     format!("plugin@{plugin}"):{"integrity":"sha512-plugin","dependencies":{"host":"1.0.0"},
@@ -811,37 +811,39 @@ fn independently_updated_peers_apply_the_final_v13_hash_rule() {
 }
 
 #[test]
-fn a_hash_can_mix_a_cyclic_peer_with_a_qualified_provider() {
-    let branch = |d: &str, e: &str| {
-        lock(
-            json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":0},
-                "projects":{".":{"dependencies":{"wrapper":"1.0.0","a":"1.0.0","b":"1.0.0","c":"1.0.0","d":d,"e":e}}},
-                "packages":{
-                    "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"a":"1.0.0"},
-                        "peerDependencies":{"b":{"below":true,"version":"1.0.0"},
-                            "c":{"below":true,"version":"1.0.0"},"e":{"below":true,"version":e}}},
-                    "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{
-                        "b":{"specifier":"*","version":"1.0.0"},
-                        "c":{"specifier":"*","version":"1.0.0"},
-                        "e":{"specifier":"*","version":e}
-                    }},
-                    "b@1.0.0":{"integrity":"sha512-b","peerDependencies":{"a":{"specifier":"*","version":"1.0.0"}}},
-                    "c@1.0.0":{"integrity":"sha512-c","peerDependencies":{"d":{"specifier":"*","version":d}}},
-                    format!("d@{d}"):{"integrity":format!("sha512-d-{d}")},
-                    format!("e@{e}"):{"integrity":format!("sha512-e-{e}")}
-                }
-            }),
+fn a_transitive_binding_can_mix_a_cyclic_peer_with_a_qualified_provider() {
+    for limit in [0, 1000] {
+        let branch = |d: &str, e: &str| {
+            lock(
+                json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":limit},
+                    "projects":{".":{"dependencies":{"wrapper":"1.0.0","a":"1.0.0","b":"1.0.0","c":"1.0.0","d":d,"e":e}}},
+                    "packages":{
+                        "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"a":"1.0.0"},
+                            "peerDependencies":{"b":{"below":true,"version":"1.0.0"},
+                                "c":{"below":true,"version":"1.0.0"},"e":{"below":true,"version":e}}},
+                        "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{
+                            "b":{"specifier":"*","version":"1.0.0"},
+                            "c":{"specifier":"*","version":"1.0.0"},
+                            "e":{"specifier":"*","version":e}
+                        }},
+                        "b@1.0.0":{"integrity":"sha512-b","peerDependencies":{"a":{"specifier":"*","version":"1.0.0"}}},
+                        "c@1.0.0":{"integrity":"sha512-c","peerDependencies":{"d":{"specifier":"*","version":d}}},
+                        format!("d@{d}"):{"integrity":format!("sha512-d-{d}")},
+                        format!("e@{e}"):{"integrity":format!("sha512-e-{e}")}
+                    }
+                }),
+            )
+        };
+        let merged = merge(
+            &branch("1.0.0", "1.0.0"),
+            &branch("1.0.0", "2.0.0"),
+            &branch("2.0.0", "1.0.0"),
+            None,
         )
-    };
-    let merged = merge(
-        &branch("1.0.0", "1.0.0"),
-        &branch("1.0.0", "2.0.0"),
-        &branch("2.0.0", "1.0.0"),
-        None,
-    )
-    .unwrap();
-    assert_eq!(merged.project(), branch("2.0.0", "2.0.0").project());
-    roundtrip(&merged);
+        .unwrap();
+        assert_eq!(merged.project(), branch("2.0.0", "2.0.0").project());
+        roundtrip(&merged);
+    }
 }
 
 #[test]
@@ -921,8 +923,7 @@ fn a_provider_that_enters_or_leaves_a_cycle_changes_how_the_consumer_is_encoded(
                 let children = &mut doc["projects"]["."]["dependencies"];
                 let version = children.as_object_mut().unwrap().remove("b").unwrap();
                 children["mid"] = "1.0.0".into();
-                doc["packages"]["mid@1.0.0"] =
-                    json!({"integrity":"sha512-mid","dependencies":{"b":version}});
+                doc["packages"]["mid@1.0.0"] = json!({"integrity":"sha512-mid","dependencies":{"b":version,"also-b":format!("b@{}",version.as_str().unwrap())}});
             }
             if depth > 0 {
                 let children = doc["projects"]["."]["dependencies"].take();
@@ -1390,4 +1391,57 @@ fn flattened_peer_choices_compose_per_alias_and_reject_disagreement() {
             .accepts_candidate(&conflict, [&ours, &theirs], |_| Ok(None))
             .unwrap()
     );
+}
+
+#[test]
+fn moving_a_direct_peer_between_two_aliases_changes_the_lockfile_even_with_identical_pins() {
+    let branch = |direct: &str, ordinary: &str| {
+        lock(json!({
+            "lockfileVersion":"13.0","projects":{".":{"dependencies":{"plugin":"1.0.0"}}},
+            "packages":{
+                "plugin@1.0.0":{"integrity":"sha512-plugin","dependencies":{ordinary:"engine@1.0.0"},
+                  "peerDependencies":{direct:{"specifier":"*","version":"engine@1.0.0"},ordinary:"*"}},
+                "engine@1.0.0":{"integrity":"sha512-e"}
+            }
+        }))
+    };
+    let first = branch("first", "last");
+    let last = branch("last", "first");
+    assert!(!first.documents_equal(&last));
+    let merged = merge(&first, &first, &last, None).unwrap();
+    assert!(merged.documents_equal(&last));
+    let output = Lockfile::parse(&roundtrip(&merged)).unwrap();
+    assert!(output.documents_equal(&last));
+    let empty = lock(json!({"lockfileVersion":"13.0","projects":{".":{}}}));
+    assert!(matches!(
+        merge(&empty, &first, &last, None),
+        Err(locksmith::LockfileError::Conflicts(_))
+    ));
+}
+
+#[test]
+fn a_shared_optional_flag_applies_even_to_variants_marked_required() {
+    let mut doc = peer_instances();
+    for id in ["one", "two"] {
+        let project = &mut doc["projects"][id];
+        let pin = project["dependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("outer")
+            .unwrap();
+        project["optionalDependencies"]["outer"] = pin;
+    }
+    let package = &mut doc["packages"]["outer@1.0.0"];
+    package["optional"] = true.into();
+    package["snapshots"][0]["optional"] = false.into();
+    let parsed = lock(doc);
+    let output = Lockfile::parse(&roundtrip(&parsed)).unwrap();
+    for host in ["1.0.0", "2.0.0"] {
+        let project = output.project().unwrap();
+        let version=project["importers"][if host=="1.0.0"{"one"}else{"two"}]["optionalDependencies"]["outer"]["version"].as_str().unwrap();
+        assert_eq!(
+            project["snapshots"][format!("outer@{version}")]["optional"],
+            true
+        );
+    }
 }

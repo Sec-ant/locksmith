@@ -132,6 +132,25 @@ fn retain_hashed_bindings<'a>(
     }
 }
 
+// A readable group witnesses one binding. Its version can be shorter
+// than the selected instance when pnpm flattens the provider.
+fn consume_provider(groups: &mut Vec<(&str, &str)>, doc: &Value, name: &str, raw: &str) -> bool {
+    let provider = raw.strip_prefix("link:").map_or_else(
+        || schema::snapshot_key(name, raw, schema::section(doc, "snapshots")),
+        |path| format!("{name}@{}", pin::link_path_peer_id(path)),
+    );
+    let (actual, version) = pin::package_parts(&provider).expect("named peer provider");
+    if let Some(index) = groups
+        .iter()
+        .position(|&(n, v)| n == actual && (v == version || v == pin::package_key(version)))
+    {
+        groups.swap_remove(index);
+        true
+    } else {
+        false
+    }
+}
+
 fn split_snapshot<'a>(
     cycles: &PeerCycles<'a>,
     doc: &'a Value,
@@ -159,6 +178,11 @@ fn split_snapshot<'a>(
                     _ => None,
                 },
                 None => tokens.as_mut().and_then(|groups| {
+                    if let Some(child) = inherited(doc, key, name)
+                        && consume_provider(groups, doc, name, child)
+                    {
+                        return Some(child);
+                    }
                     let index = groups.iter().position(|&(n, _)| n == name)?;
                     Some(groups.swap_remove(index).1)
                 }),
@@ -186,19 +210,7 @@ fn split_snapshot<'a>(
                 false
             } else if let Some(groups) = &mut tokens {
                 let raw = super::reference(reference, key, name)?;
-                let provider = raw.strip_prefix("link:").map_or_else(
-                    || schema::snapshot_key(name, raw, schema::section(doc, "snapshots")),
-                    |path| format!("{name}@{}", pin::link_path_peer_id(path)),
-                );
-                let (actual, version) = pin::package_parts(&provider).expect("named peer provider");
-                if let Some(index) = groups.iter().position(|&(n, v)| {
-                    n == actual && (v == version || v == pin::package_key(version))
-                }) {
-                    groups.swap_remove(index);
-                    true
-                } else {
-                    false
-                }
+                consume_provider(groups, doc, name, raw)
             } else {
                 true
             };

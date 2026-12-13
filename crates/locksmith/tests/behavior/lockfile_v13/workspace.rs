@@ -1285,6 +1285,7 @@ fn directory_targets_use_the_catalog_range_and_real_local_member() {
     assert!(check("../member", "file:other", "1.0.0", true).is_err());
     assert!(check("../member", "file:member", "1.0.0", false).is_err());
     check("../member", "link:member", "1.0.0", false).unwrap();
+    assert!(check("link:../member", "file:member", "1.0.0", false).is_err());
     check("^1", "link:member", "1.0.0", false).unwrap();
     assert!(check("^1", "link:member", "2.0.0", false).is_err());
     assert!(check("^1", "file:member", "1.0.0", false).is_err());
@@ -1389,4 +1390,150 @@ fn an_injected_directory_tracks_removals_additions_and_dependency_group_changes(
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn repair_keeps_local_variants_distinct_and_ignores_retired_installations() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+        &"12.19.0".parse().unwrap(),
+    )
+    .unwrap();
+    let app = |version: &str| json!({"dependencies":{"lib":"workspace:*","host":version},"dependenciesMeta":{"lib":{"injected":true}}});
+    let variant = |host: &str, pin: &str| json!({"peerDependencies":{"host":{"version":host}},"dependencies":{"a":pin,"gone":"1.0.0"}});
+    let doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":app("1.0.0"), "other":app("2.0.0"),
+            "lib":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"},"common":"1.0.0"}}},
+        "packages":{
+            "lib@file:lib":{"peerDependencies":{"host":"*"},"dependencies":{"common":"1.0.0"},
+                "snapshots":[variant("1.0.0","1.0.0"),variant("2.0.0","1.1.0"),variant("3.0.0","2.0.0")]},
+            "a@1.0.0":{"integrity":"sha512-a1"},"a@1.1.0":{"integrity":"sha512-a11"},"a@2.0.0":{"integrity":"sha512-a2"},
+            "common@1.0.0":{"integrity":"sha512-common"},"gone@1.0.0":{"integrity":"sha512-gone"},
+            "host@1.0.0":{"integrity":"sha512-host1"},"host@2.0.0":{"integrity":"sha512-host2"},"host@3.0.0":{"integrity":"sha512-host3"}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (".".into(), app("1.0.0")),
+        ("other".into(), app("2.0.0")),
+        (
+            "lib".into(),
+            json!({"name":"lib","version":"1.0.0",
+            "dependencies":{"a":"^1","common":"1.0.0"},"peerDependencies":{"host":"*"}}),
+        ),
+    ]);
+    let repaired = locksmith::repair(
+        &doc.to_string(),
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    let actual = Lockfile::parse(
+        &repaired
+            .to_yaml(FormatOptions {
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let snapshots = &actual.project().unwrap()["snapshots"];
+    for (host, a) in [("1.0.0", "1.0.0"), ("2.0.0", "1.1.0"), ("3.0.0", "2.0.0")] {
+        let deps = &snapshots[format!("lib@file:lib(host@{host})")]["dependencies"];
+        assert_eq!(deps["a"], a);
+        assert_eq!(deps["common"], "1.0.0");
+        assert_eq!(deps.get("gone").is_some(), host == "3.0.0");
+    }
+}
+
+#[test]
+fn a_directory_peer_can_supply_a_declared_child_without_an_ordinary_pin() {
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root = json!({"dependencies":{"host":"1.0.0","lib":"file:lib"}});
+    let input = lock(json!({"lockfileVersion":"13.0",
+        "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root},"packages":{
+           "lib@file:lib":{"dependencies":{"host":{"specifier":"^2","version":"1.0.0"}},
+              "peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},
+           "host@1.0.0":{"integrity":"sha512-host"}
+        }
+    }));
+    let manifests = BTreeMap::from([(".".into(), root)]);
+    input.validate_workspace(&manifests,&BTreeSet::new(),&cfg,&BTreeMap::new(),Default::default(),|_|Ok(Some(
+        json!({"name":"lib","dependencies":{"host":"^2"},"peerDependencies":{"host":"*"}})))).unwrap();
+    let repaired = locksmith::repair(
+        &input.to_yaml(Default::default()).unwrap(),
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert!(input.documents_equal(&repaired));
+}
+
+#[test]
+fn an_importer_pin_cannot_substitute_for_a_different_directory_request() {
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root =
+        json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+    let manifests = BTreeMap::from([
+        (".".into(), root.clone()),
+        (
+            "lib".into(),
+            json!({"name":"lib","version":"1.0.0",
+            "dependencies":{"a":"^2"},"optionalDependencies":{"a":"^1"}}),
+        ),
+    ]);
+    let repair = |lib: Value| {
+        let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
+            "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+            "projects":{".":root,"lib":{"optionalDependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+            "packages":{"lib@file:lib":lib, "a@1.0.0":{"integrity":"sha512-a","optional":true}}});
+        locksmith::repair(
+            &doc.to_string(),
+            &locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &cfg,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+    };
+    // The workspace records the optional range. The injected copy uses the production range.
+    let absent = repair(json!({})).unwrap();
+    assert!(
+        absent.project().unwrap()["snapshots"]["lib@file:lib"]
+            .get("optionalDependencies")
+            .is_none()
+    );
+    let conflict =
+        repair(json!({"optionalDependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}));
+    assert!(
+        matches!(
+            conflict,
+            Err(locksmith::LockfileError::ResolutionRequired { .. })
+        ),
+        "{conflict:?}"
+    );
 }

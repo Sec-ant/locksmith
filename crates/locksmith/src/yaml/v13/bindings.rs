@@ -96,9 +96,7 @@ impl Bindings {
         doc: &Value,
         inputs: [(Option<&Value>, &Self); 3],
     ) -> Result<()> {
-        let Some(output) = self.0.get_mut(&kind) else {
-            return Ok(());
-        };
+        let output = self.0.entry(kind).or_default();
         let tables = inputs.map(|(_, peers)| peers.table(kind));
         for (key, _) in entries(doc, "snapshots") {
             // A snapshot supplied by only one side keeps that side's bindings.
@@ -152,11 +150,7 @@ impl Bindings {
                 }
             }
             if output.get(key) != Some(&merged) {
-                if merged.is_empty() {
-                    Arc::make_mut(output).remove(key);
-                } else {
-                    Arc::make_mut(output).insert(key.clone(), merged);
-                }
+                Arc::make_mut(output).insert(key.clone(), merged);
             }
         }
         Ok(())
