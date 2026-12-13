@@ -284,3 +284,45 @@ fn literal_parentheses_in_a_directory_do_not_become_peer_suffixes() {
     assert_eq!(pins["alias"]["version"], "lib@file:lib(copy)/(host@1.0.0)");
     roundtrip(&input);
 }
+
+#[test]
+fn a_format_change_to_v9_does_not_reuse_compact_package_fields_or_entries() {
+    let base = "lockfileVersion: '13.0'\nprojects:\n  .: {}\n";
+    let added = "lockfileVersion: '13.0'\nprojects:\n  .:\n    dependencies:\n      b: 1.0.0\npackages:\n  b@1.0.0:\n    integrity: sha512-b\n";
+    for converted in [
+        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      c: {specifier: 1.0.0, version: 1.0.0}\npackages:\n  c@1.0.0:\n    resolution: {integrity: sha512-c}\nsnapshots:\n  c@1.0.0: {}\n",
+    ] {
+        let merged = merge(base, added, converted, None).unwrap();
+        let text = merged.to_yaml(Default::default()).unwrap();
+        let output = Lockfile::parse(&text).unwrap();
+        assert_eq!(output.project().unwrap()["lockfileVersion"], "9.0");
+        assert_eq!(
+            output.project().unwrap()["packages"]["b@1.0.0"]["resolution"]["integrity"],
+            "sha512-b"
+        );
+        assert_eq!(output.project(), merged.project());
+    }
+}
+
+#[test]
+fn composing_a_project_with_directives_ends_the_preceding_document() {
+    let env = "lockfileVersion: '9.0'\nimporters: {.: {configDependencies: {}}}\n";
+    let base = format!("{env}---\nlockfileVersion: '13.0'\nprojects: {{.: {{}}}}\n");
+    let project = format!(
+        "{env}...\n%YAML 1.2\n---\nlockfileVersion: '13.0'\nprojects: {{.: {{}}, app: {{}}}}\n"
+    );
+    for end in ["", "... # done\n"] {
+        let changed =
+            format!("{env}extra: 1\n{end}---\nlockfileVersion: '13.0'\nprojects: {{.: {{}}}}\n");
+        let merged = merge(base.as_str(), changed.as_str(), project.as_str(), None).unwrap();
+        let text = merged.to_yaml(Default::default()).unwrap();
+        let reparsed = Lockfile::parse(&text).unwrap();
+        assert_eq!(reparsed.project(), merged.project());
+        assert_eq!(reparsed.environment(), merged.environment());
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("...")).count(),
+            1
+        );
+    }
+}

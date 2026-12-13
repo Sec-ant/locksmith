@@ -57,6 +57,15 @@ pub(super) fn has_document_prefix(part: &str) -> bool {
         || begins_with_directives(part)
 }
 
+pub(super) fn needs_document_end(previous: &str, next: &str) -> bool {
+    !previous.is_empty()
+        && begins_with_directives(next)
+        && !previous
+            .lines()
+            .rfind(|line| !blank_or_comment(line))
+            .is_some_and(is_document_end)
+}
+
 fn begins_with_directives(part: &str) -> bool {
     part.lines()
         .find(|line| !blank_or_comment(line))

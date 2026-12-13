@@ -672,15 +672,14 @@ impl Lockfile {
         }
         let mut output = String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
         for (&kind, document) in &self.documents {
-            let start = output.len();
-            crate::yaml::source::render(
+            let rendered = crate::yaml::source::render(
                 kind,
                 document,
                 &self.sources,
                 self.preserve_baseline,
                 &mut output,
             )?;
-            crate::yaml::verify::verify(&output[start..], document)?;
+            crate::yaml::verify::verify(rendered, document)?;
         }
         Ok(output)
     }
@@ -746,8 +745,9 @@ impl Lockfile {
         let mut rendered = BTreeMap::new();
         for (&kind, document) in &self.documents {
             let mut text = String::new();
-            crate::yaml::source::render(kind, document, &self.sources, false, &mut text)?;
-            crate::yaml::verify::verify(&text, document)?;
+            let slice =
+                crate::yaml::source::render(kind, document, &self.sources, false, &mut text)?;
+            crate::yaml::verify::verify(slice, document)?;
             rendered.insert(kind, text);
         }
         Ok(rendered)

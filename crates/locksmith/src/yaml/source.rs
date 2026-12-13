@@ -2,7 +2,7 @@
 use super::{
     document::{
         FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges,
-        has_document_prefix, is_document_end, normalize_text,
+        has_document_prefix, is_document_end, needs_document_end, normalize_text,
     },
     format as yaml,
 };
@@ -367,13 +367,16 @@ impl Source {
     }
 }
 
-pub(crate) fn render(
+/// Append one document and return the slice to verify. An explicit end
+/// belongs to the previous document, outside this slice.
+pub(crate) fn render<'out>(
     kind: DocumentKind,
     document: &Value,
     sources: &[Arc<Source>],
     preserve_baseline: bool,
-    output: &mut String,
-) -> Result<(), LockfileError> {
+    output: &'out mut String,
+) -> Result<&'out str, LockfileError> {
+    let start = output.len();
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("render_source_yaml");
     if let Some(layout) = sources.iter().find_map(|source| {
@@ -390,6 +393,10 @@ pub(crate) fn render(
         .then_some(layout)
     }) {
         let raw = &layout.text[layout.range.clone()];
+        if needs_document_end(output, raw) {
+            output.push_str("...\n");
+        }
+        let start = output.len();
         if (kind == DocumentKind::Environment || !output.is_empty()) && !has_document_prefix(raw) {
             output.push_str("---\n");
         }
@@ -397,7 +404,7 @@ pub(crate) fn render(
         if !output.ends_with('\n') {
             output.push('\n');
         }
-        return Ok(());
+        return Ok(&output[start..]);
     }
     if crate::model::schema::is_v13(document) {
         if !output.is_empty() && !output.ends_with("\n\n") {
@@ -406,12 +413,21 @@ pub(crate) fn render(
         if kind == DocumentKind::Environment || !output.is_empty() {
             output.push_str("---\n");
         }
-        return super::v13::render(document, kind, sources, output);
+        super::v13::render(document, kind, sources, output)?;
+        return Ok(&output[start..]);
     }
     if kind == DocumentKind::Environment || !output.is_empty() {
         output.push_str("---\n");
     }
-    let layout = sources.iter().find_map(|source| source.layouts.get(&kind));
+    // Normalized v13 fields may equal v9 values, but their wire spans use
+    // different keys and shapes, even for a single package entry.
+    let v9_sources = || {
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| !source.v13.contains_key(&kind))
+    };
+    let layout = v9_sources().find_map(|(_, source)| source.layouts.get(&kind));
     if let Some(layout) = layout {
         output.push_str(&layout.text[layout.prefix.clone()]);
     }
@@ -425,7 +441,7 @@ pub(crate) fn render(
         .then(|| importer_order(sources, kind, document))
         .flatten();
     for (key, value) in fields {
-        let original = sources.iter().enumerate().find_map(|(i, source)| {
+        let original = v9_sources().find_map(|(i, source)| {
             let original = source.documents.get(&kind)?;
             if original.get(key)? != value
                 || !source.reusable_field(kind, key, preserve_baseline && i == 0, order.is_some())
@@ -453,7 +469,7 @@ pub(crate) fn render(
                 entries
             };
             for (entry, value) in entries {
-                let original = sources.iter().enumerate().find_map(|(i, source)| {
+                let original = v9_sources().find_map(|(i, source)| {
                     let record = source.documents.get(&kind)?.get(key)?.get(entry)?;
                     if record != value || (key == "importers" && !ordered_importer(record)) {
                         return None;
@@ -493,5 +509,5 @@ pub(crate) fn render(
             output.push('\n');
         }
     }
-    Ok(())
+    Ok(&output[start..])
 }
