@@ -200,6 +200,9 @@ fn three_way(
                 theirs.document(kind),
             ]),
         };
+        context
+            .peers
+            .use_selections([base, ours, theirs].map(|lock| lock.peer_selections(kind)));
         let document = context.value(
             &mut Vec::new(),
             base.document(kind),

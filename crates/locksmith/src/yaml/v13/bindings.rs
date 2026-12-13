@@ -1,25 +1,20 @@
 //! The expanded graph loses two facts. An ordinary alias and a direct peer
 //! can share a suffix token, and a flattened transitive peer can select any
 //! instance of its provider. Keep both decisions with the parsed lockfile.
-use super::{Result, entries};
+use super::{Binding, Peers, Result, Table, entries};
 use crate::yaml::source::Source;
 use crate::{
     Conflict, ConflictKind, DocumentKind, LockfileError, Value,
-    model::merge_context::{ThreeWay, choose},
+    model::{
+        graph,
+        merge_context::{ThreeWay, choose},
+        pin, schema,
+    },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Binding {
-    Direct,
-    Below(String),
-}
-
-pub(super) type Peers = BTreeMap<String, Binding>;
-pub(super) type Table = BTreeMap<String, Peers>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Bindings(BTreeMap<DocumentKind, Arc<Table>>);
@@ -66,7 +61,7 @@ impl Bindings {
             || entries(doc, "snapshots").all(|(key, _)| self.same_snapshot(other, kind, key))
     }
 
-    pub(super) fn table(&self, kind: DocumentKind) -> Option<&Table> {
+    pub(crate) fn table(&self, kind: DocumentKind) -> Option<&Table> {
         self.0.get(&kind).map(Arc::as_ref)
     }
 
@@ -98,16 +93,29 @@ impl Bindings {
     ) -> Result<()> {
         let output = self.0.entry(kind).or_default();
         let tables = inputs.map(|(_, peers)| peers.table(kind));
+        let aligned = inputs.map(|(original, bindings)| {
+            original
+                .filter(|_| bindings.table(kind).is_some_and(|t| !t.is_empty()))
+                .map(|original| origins(doc, original))
+                .unwrap_or_default()
+        });
         for (key, _) in entries(doc, "snapshots") {
-            // A snapshot supplied by only one side keeps that side's bindings.
-            // A missing record differs from a retained record with no binding.
-            let [base, ours, theirs] =
-                inputs.map(|(doc, _)| doc.is_some_and(|d| d["snapshots"].get(key).is_some()));
+            let source_keys = std::array::from_fn::<_, 3, _>(|i| {
+                let source = inputs[i].0?;
+                let candidate = aligned[i]
+                    .get(key.as_str())
+                    .copied()
+                    .flatten()
+                    .filter(|prior| pin::package_key(prior) == pin::package_key(key))
+                    .unwrap_or(key);
+                source["snapshots"].get(candidate).map(|_| candidate)
+            });
+            let [base, ours, theirs] = source_keys.map(|k| k.is_some());
             if !ours || !theirs {
                 continue;
             }
-            let records = tables.map(|table| table.and_then(|t| t.get(key)));
-            if records[1] == records[2] {
+            let records = std::array::from_fn::<_, 3, _>(|i| tables[i]?.get(source_keys[i]?));
+            if records[1] == records[2] && output.get(key) == records[1] {
                 continue;
             }
             let names = records
@@ -118,16 +126,13 @@ impl Bindings {
             let mut merged = Peers::new();
             for name in names {
                 let [b, o, t] = records.map(|p| p.and_then(|p| p.get(name)));
-                let selection = if !base && o != t {
-                    ThreeWay::Conflict
-                } else {
-                    choose(b, o, t)
-                };
-                match selection {
-                    ThreeWay::Agreed(Some(binding)) => {
+                // Distinguish a new consumer from an existing one with an
+                // unbound peer. Two additions must agree on every binding.
+                match choose(base.then_some(b), Some(o), Some(t)) {
+                    ThreeWay::Agreed(Some(Some(binding))) => {
                         merged.insert(name.clone(), binding.clone());
                     }
-                    ThreeWay::Agreed(None) => {}
+                    ThreeWay::Agreed(_) => {}
                     ThreeWay::Conflict => {
                         let value = |binding: &Binding| match binding {
                             Binding::Direct => Value::String("direct".into()),
@@ -149,10 +154,72 @@ impl Bindings {
                     }
                 }
             }
-            if output.get(key) != Some(&merged) {
+            if merged.is_empty() {
+                Arc::make_mut(output).remove(key);
+            } else if output.get(key) != Some(&merged) {
                 Arc::make_mut(output).insert(key.clone(), merged);
             }
         }
         Ok(())
     }
+}
+
+// A peer edit can change the key of its consumer. Match instances by
+// importer and dependency alias through the two graphs, including cycles.
+// A shared instance reached from different original keys loses its unique
+// origin. Propagate that loss once instead of expanding every possible path.
+fn origins<'a>(doc: &'a Value, original: &'a Value) -> HashMap<&'a str, Option<&'a str>> {
+    let mut origins = HashMap::<&str, Option<&str>>::new();
+    let mut scratch = String::new();
+    let mut work = Vec::new();
+    let mut target = |source: &'a Value, alias: &str, raw: &str| {
+        let locator = pin::SnapshotLocator::from_raw(raw)?;
+        let (key, _) = schema::resolve_snapshot_record(
+            alias,
+            locator,
+            schema::section(source, "snapshots"),
+            &mut scratch,
+        )?;
+        Some(key.into_str())
+    };
+    for (id, project) in entries(doc, "importers") {
+        let previous = &original["importers"][id];
+        for group in graph::DEPENDENCIES {
+            for (name, pin) in entries(project, group) {
+                let Some(key) = pin["version"]
+                    .as_str()
+                    .and_then(|raw| target(doc, name, raw))
+                else {
+                    continue;
+                };
+                if let Some(from) = graph::DEPENDENCIES
+                    .iter()
+                    .find_map(|&g| previous[g][name]["version"].as_str())
+                    .and_then(|raw| target(original, name, raw))
+                {
+                    work.push((key, Some(from)));
+                }
+            }
+        }
+    }
+    while let Some((key, mut from)) = work.pop() {
+        if let Some(&seen) = origins.get(key) {
+            if seen == from || seen.is_none() {
+                continue;
+            }
+            from = None;
+        }
+        origins.insert(key, from);
+        for (_, name, version) in graph::dep_edges(&doc["snapshots"][key]) {
+            if let Some(child) = version.as_str().and_then(|raw| target(doc, name, raw)) {
+                let prior = from
+                    .and_then(|k| graph::dependency(&original["snapshots"][k], name))
+                    .and_then(|(_, raw)| target(original, name, raw));
+                if from.is_none() || prior.is_some() {
+                    work.push((child, prior));
+                }
+            }
+        }
+    }
+    origins
 }

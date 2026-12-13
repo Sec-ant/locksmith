@@ -430,6 +430,7 @@ fn resolve_sources(
                    additional: Option<&mut Vec<LockfileError>>| {
         let mut output = metadata.clone();
         let mut peers = peer::Merger::with_index(peer_index.clone());
+        peers.use_selections(locks.map(|lock| lock.peer_selections(DocumentKind::Project)));
         peers.configure_context(
             order,
             context.configuration.resolution.lock.dedupe_peers,

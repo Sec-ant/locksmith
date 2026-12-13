@@ -5,8 +5,19 @@ use crate::{
 };
 use std::{
     cell::OnceCell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
+
+// The expanded graph alone cannot distinguish two aliases of one provider
+// or identify a flattened transitive provider. v13 records these selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PeerBinding {
+    Direct,
+    Below(String),
+}
+
+pub(crate) type InstancePeers = BTreeMap<String, PeerBinding>;
+pub(crate) type PeerSelections = BTreeMap<String, InstancePeers>;
 
 pub(crate) fn declares_peer(package: &Value, name: &str) -> bool {
     package["peerDependencies"].get(name).is_some()

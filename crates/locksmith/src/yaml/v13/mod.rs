@@ -2,8 +2,10 @@
 //! importer pins and peer-qualified snapshot identities to every operation.
 //! See pnpm/crates/lockfile/src/next_format at pnpm v12.29.0 / v13 alpha.
 mod bindings;
+use crate::model::graph::{
+    InstancePeers as Peers, PeerBinding as Binding, PeerSelections as Table,
+};
 pub(crate) use bindings::Bindings;
-use bindings::{Binding, Peers, Table};
 mod flow;
 mod graph;
 mod packages;

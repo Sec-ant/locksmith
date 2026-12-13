@@ -717,6 +717,10 @@ impl Lockfile {
             })
     }
 
+    pub(crate) fn peer_selections(&self, kind: DocumentKind) -> Option<&graph::PeerSelections> {
+        self.bindings.table(kind)
+    }
+
     pub(crate) fn same_project_peers(&self, other: &Self, key: &str) -> bool {
         self.bindings
             .same_snapshot(&other.bindings, DocumentKind::Project, key)

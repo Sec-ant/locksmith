@@ -91,6 +91,15 @@ impl<'a> Merger<'a> {
         }
     }
 
+    pub(crate) fn use_selections(
+        &mut self,
+        tables: [Option<&'a crate::model::graph::PeerSelections>; 3],
+    ) {
+        for (graph, table) in self.binding_graphs.iter_mut().zip(tables) {
+            graph.selections = table;
+        }
+    }
+
     pub(crate) fn origin_side(&self, key: &str) -> Option<usize> {
         self.origins.get(key).map(|origin| origin.side)
     }

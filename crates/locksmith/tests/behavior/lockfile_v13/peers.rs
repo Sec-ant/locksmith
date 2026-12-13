@@ -1477,3 +1477,81 @@ fn a_new_readable_key_retains_the_below_peer_when_no_child_requires_it() {
     .unwrap();
     assert_eq!(roundtrip(&merged), roundtrip(&branch("2.0.0", "2.0.0")));
 }
+
+#[test]
+fn a_changed_consumer_key_keeps_an_independent_flat_peer_selection() {
+    for limit in [0, 1000] {
+        let branch = |host: &str, x: &str, y: &str| {
+            let mut doc = flat_document(host);
+            doc["settings"]["peersSuffixMaxLength"] = json!(limit);
+            for (name, version) in [("x", x), ("y", y)] {
+                doc["projects"]["."]["dependencies"][name] = version.into();
+                doc["packages"][format!("{name}@{version}")] =
+                    json!({"integrity":format!("sha512-{name}-{version}")});
+                doc["packages"]["consumer@1.0.0"]["peerDependencies"][name] =
+                    json!({"specifier":"*","version":version});
+            }
+            lock(doc)
+        };
+        let config =
+            WorkspaceConfig::from_pnpm(&json!({"dedupePeers":true,"peersSuffixMaxLength":limit}))
+                .unwrap();
+        for y in ["1.0.0", "2.0.0"] {
+            let manifests = BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies":{
+                    "consumer":"1.0.0","first":"npm:engine@1.0.0","second":"npm:engine@1.0.0","x":"2.0.0","y":y
+                }}),
+            )]);
+            let context = locksmith::MergeContext {
+                target: locksmith::MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                registry: None,
+            };
+            let base = branch("1.0.0", "1.0.0", "1.0.0");
+            let left = branch("1.0.0", "2.0.0", "1.0.0");
+            let right = branch("2.0.0", "1.0.0", y);
+            for ctx in [None, Some(&context)] {
+                for (ours, theirs) in [(&left, &right), (&right, &left)] {
+                    let merged = merge(&base, ours, theirs, ctx).unwrap();
+                    let wire: Value = serde_saphyr::from_str(&roundtrip(&merged)).unwrap();
+                    let peers = &wire["packages"]["consumer@1.0.0"]["peerDependencies"];
+                    assert_eq!(peers["engine"]["with"]["host"], "2.0.0");
+                    assert_eq!(peers["x"]["version"], "2.0.0");
+                    assert_eq!(peers["y"]["version"], y);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dropping_independent_optional_peers_can_remove_the_last_qualification() {
+    for (limit, below) in [(0, false), (1000, false), (0, true), (1000, true)] {
+        let branch = |peers: &[&str]| {
+            let mut doc = json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":limit},
+            "projects":{".":{"dependencies":{"a":"1.0.0","b":"1.0.0","static":"1.0.0","p":"1.0.0"}}},
+            "packages":{
+                "p@1.0.0":{"integrity":"sha512-p","dependencies":{"static":"1.0.0"},
+                    "peerDependencies":{"a":{"specifier":"*","optional":true},"b":{"specifier":"*","optional":true}}},
+                "a@1.0.0":{"integrity":"sha512-a"},"b@1.0.0":{"integrity":"sha512-b"},"static@1.0.0":{"integrity":"sha512-static"}
+            }});
+            let bindings = &mut doc["packages"]["p@1.0.0"]["peerDependencies"];
+            if below {
+                *bindings = json!({});
+            }
+            for &name in peers {
+                if below {
+                    bindings[name]["below"] = true.into();
+                }
+                bindings[name]["version"] = "1.0.0".into();
+            }
+            lock(doc)
+        };
+        let result = merge(&branch(&["a", "b"]), &branch(&["a"]), &branch(&["b"]), None).unwrap();
+        assert_eq!(roundtrip(&result), roundtrip(&branch(&[])));
+    }
+}

@@ -310,6 +310,7 @@ pub(super) fn matching_encoding<'a>(
 // when the same long snapshot identity occurs along many paths.
 #[derive(Default)]
 pub(super) struct BindingGraph<'a> {
+    pub(super) selections: Option<&'a graph::PeerSelections>,
     pub(super) cycles: graph::PeerCycles<'a>,
     snapshots: Option<SnapshotGraph<'a>>,
     direct_importers: DirectImporters<'a>,
@@ -532,6 +533,26 @@ pub(super) fn analyze_bindings<'a>(
     providers: Option<&BTreeMap<String, String>>,
     reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
 ) -> Option<Bindings> {
+    if let Some(wire) = graph.selections.and_then(|table| table.get(key)) {
+        let snapshot = &doc["snapshots"][key];
+        let mut peers = BTreeMap::new();
+        for (name, binding) in wire {
+            let version = match binding {
+                graph::PeerBinding::Below(pin) => pin.as_str(),
+                graph::PeerBinding::Direct => graph::dependency(snapshot, name)?.1,
+            };
+            peers.insert(name.clone(), version.to_owned());
+        }
+        return Some(Bindings {
+            peers: peers.into(),
+            hash: key
+                .rsplit_once('(')
+                .and_then(|(_, s)| HashStyle::recognize(s.strip_suffix(')')?)),
+            flat: doc["settings"]["dedupePeers"] == true,
+            linked_peer_encoding: LinkedPeerEncoding::Path,
+            versions_only: BTreeSet::new(),
+        });
+    }
     if let Some(tokens) = context_tokens(key)
         && let Some(context) = named_context(doc, key, &tokens, links)
     {

@@ -192,11 +192,7 @@ impl<'a> Merger<'a> {
                     merged.insert(name.clone(), value);
                 }
             }
-            let key = if self.documents[..3]
-                .iter()
-                .flatten()
-                .all(|doc| crate::model::schema::is_v13(doc))
-            {
+            let key = if self.v13_inputs() {
                 // Preserve provider variants until pruning has determined the
                 // final cycles. The v13 reader's key builder applies both
                 // settings from the merged document to the surviving graph.
@@ -343,6 +339,13 @@ impl<'a> Merger<'a> {
         }
     }
 
+    fn v13_inputs(&self) -> bool {
+        self.documents[..3]
+            .iter()
+            .flatten()
+            .all(|doc| crate::model::schema::is_v13(doc))
+    }
+
     // Snapshot maps merge by dependency edge; flags remain ordinary three-way
     // values. Each recursive reference is memoized across workspace consumers.
     pub fn value(
@@ -381,6 +384,10 @@ impl<'a> Merger<'a> {
                 })
                 .map(|s| Value::String(s.into()))
                 .collect();
+            // Compact snapshots omit groups when their last peer disappears.
+            if selected.is_empty() && self.v13_inputs() {
+                return Some(None);
+            }
             return Some(Some(Value::Array(selected)));
         }
         if let (Some(o), Some(t)) = (o.and_then(Value::as_object), t.and_then(Value::as_object)) {
@@ -411,6 +418,12 @@ impl<'a> Merger<'a> {
                 if let Some(v) = v {
                     result.insert(name.clone(), v);
                 }
+            }
+            if result.is_empty()
+                && matches!(field, Some("dependencies" | "optionalDependencies"))
+                && self.v13_inputs()
+            {
+                return Some(None);
             }
             return Some(Some(Value::Object(result)));
         }
