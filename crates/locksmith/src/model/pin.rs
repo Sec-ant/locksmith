@@ -17,9 +17,7 @@ use crate::{
         npm_version_valid,
     },
 };
-pub(crate) use peers::{
-    append_v13_suffix, context_tokens, link_path_peer_id, peer_cycles, suffix_tokens,
-};
+pub(crate) use peers::{V13Peers, context_tokens, link_path_peer_id, peer_cycles, suffix_tokens};
 use suffix::trailing_group;
 
 fn is_suffix_token(token: &str) -> bool {

@@ -63,13 +63,17 @@ fn entries<'a>(record: &'a Value, field: &str) -> impl Iterator<Item = (&'a Stri
     schema::section(record, field).into_iter().flatten()
 }
 
-// A peer suffix alone cannot recover the consumer's alias or a hashed
-// provider. Keep the exact transitive pins beside the source layout.
-pub(super) type TransitivePins = BTreeMap<String, Object>;
+// Opaque suffixes cannot distinguish a direct binding from an ordinary
+// dependency of the same name. Flattened suffixes also lose the provider variant.
+#[derive(Debug, Default)]
+struct PeerHints {
+    below: Object,
+    direct: BTreeSet<String>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Hints {
-    transitive: TransitivePins,
+    bindings: BTreeMap<String, PeerHints>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
     separate_specifiers: BTreeSet<String>,
@@ -123,7 +127,7 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     put(root, "packages", packages);
     graph.add_projects(projects);
     Ok(Hints {
-        transitive: graph.restore(root)?,
+        bindings: graph.restore(root)?,
         separate_meta: separate_meta || !separate_specifiers.is_empty(),
         separate_specifiers,
     })

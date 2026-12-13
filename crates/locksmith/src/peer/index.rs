@@ -15,7 +15,7 @@ type ReleaseCandidates<'a> =
 // bindings inside that component, as in the v13 decoder.
 struct PeerCycles<'a> {
     names: HashMap<&'a str, usize>,
-    bindings: std::collections::HashSet<(&'a str, &'a str)>,
+    bindings: std::collections::HashSet<(&'a str, &'a str, &'a str)>,
 }
 
 impl<'a> PeerCycles<'a> {
@@ -29,7 +29,17 @@ impl<'a> PeerCycles<'a> {
             let package = pin::package_key(key);
             let from = pin::package_parts(package).map_or(package, |p| p.0);
             let tokens = pin::context_tokens(key);
-            for name in super::peer_names(&doc["packages"][package], record) {
+            let metadata = &doc["packages"][package];
+            let mut peers = super::peer_names(metadata, record);
+            // A bound optional peer may have only an optional flag, no range.
+            peers.extend(
+                schema::section(metadata, "peerDependenciesMeta")
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| name.as_str())
+                    .filter(|name| graph::dependency(record, name).is_some()),
+            );
+            for name in peers {
                 let provider = ["dependencies", "optionalDependencies"]
                     .into_iter()
                     .find_map(|g| record[g][name].as_str())
@@ -58,7 +68,11 @@ impl<'a> PeerCycles<'a> {
                     .get(from)
                     .is_some_and(|id| Some(id) == components.get(to))
                 {
-                    bindings.insert((from, name));
+                    let consumer = pin::package_parts(pin::package_key(from))
+                        .expect("snapshot key")
+                        .0;
+                    bindings.insert((consumer, name, to));
+                    bindings.insert((consumer, name, pin::package_key(to)));
                 }
             }
         }
@@ -102,9 +116,34 @@ impl<'a> PeerIndex<'a> {
         })
     }
 
-    pub(super) fn cyclic(&self, side: usize, doc: &'a Value, key: &str, name: &str) -> bool {
-        let cycles = self.cyclic[side].get_or_init(|| PeerCycles::new(doc));
-        cycles.names.contains_key(name) || cycles.bindings.contains(&(key, name))
+    pub(super) fn cyclic(&self, side: usize, key: &str, name: &str, provider: &str) -> bool {
+        let cycles = |i: usize| {
+            self.cyclic[i].get_or_init(|| PeerCycles::new(self.documents[i].expect("peer source")))
+        };
+        if cycles(side).names.contains_key(name) {
+            return true;
+        }
+        // A rebound alias can point into another input. Only a cycle through
+        // the selected provider (or its original instance) justifies flattening.
+        let consumer = pin::package_parts(pin::package_key(key))
+            .expect("snapshot key")
+            .0;
+        let exact = self
+            .documents
+            .iter()
+            .flatten()
+            .any(|doc| doc["snapshots"].get(provider).is_some());
+        // When both versions change, a newly composed provider has no exact
+        // input instance. Use the cycle witnessed for that provider release.
+        let selected = if exact {
+            provider
+        } else {
+            pin::package_key(provider)
+        };
+        self.documents.iter().enumerate().any(|(i, doc)| {
+            doc.is_some_and(|d| d["packages"].get(pin::package_key(provider)).is_some())
+                && cycles(i).bindings.contains(&(consumer, name, selected))
+        })
     }
 
     pub(super) fn links(&self, side: usize) -> &WorkspaceLinks {

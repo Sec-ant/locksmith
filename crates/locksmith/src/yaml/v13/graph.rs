@@ -255,8 +255,8 @@ impl Instances {
         all
     }
 
-    pub(super) fn restore(self, root: &mut Object) -> Result<super::TransitivePins> {
-        let mut transitive = super::TransitivePins::new();
+    pub(super) fn restore(self, root: &mut Object) -> Result<BTreeMap<String, super::PeerHints>> {
+        let mut bindings = BTreeMap::new();
         let selection = self.resolve()?;
         let doc = Value::Object(std::mem::take(root));
         let keys = self.keys(&doc, &selection.providers)?;
@@ -293,14 +293,19 @@ impl Instances {
                     .map_err(|_| invalid(format!("invalid unbound peers for {id}")))?,
                 None => unbound[i].clone(),
             };
+            let mut hints = super::PeerHints::default();
+            let opaque = pin::context_tokens(&keys[i]).is_none();
             for (name, peer) in take_map(data, PEERS)? {
                 if peer["below"] == true {
-                    transitive.entry(keys[i].clone()).or_default().insert(
+                    hints.below.insert(
                         name.clone(),
                         qualified(&name, &peer, &selection.providers[i], &keys),
                     );
                     below.insert(name);
                 } else {
+                    if opaque {
+                        hints.direct.insert(name.clone());
+                    }
                     let group = if packages[&id]["peerDependenciesMeta"][&name]["optional"] == true
                     {
                         "optionalDependencies"
@@ -309,6 +314,9 @@ impl Instances {
                     };
                     record[group][&name] = qualified(&name, &peer, &selection.providers[i], &keys);
                 }
+            }
+            if !hints.below.is_empty() || !hints.direct.is_empty() {
+                bindings.insert(keys[i].clone(), hints);
             }
             if !below.is_empty() {
                 record["transitivePeerDependencies"] = Value::from(Vec::from_iter(below));
@@ -319,7 +327,7 @@ impl Instances {
         }
         put(root, "snapshots", snapshots);
         root.insert("importers".into(), projects.into());
-        Ok(transitive)
+        Ok(bindings)
     }
 }
 

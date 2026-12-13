@@ -89,21 +89,42 @@ pub(crate) fn peer_cycles<'a>(
         .collect()
 }
 
-/// v13 hashes the complete sorted list, framing paths containing parentheses
-/// so that a file name cannot be read as a nested peer.
-pub(crate) fn append_v13_suffix(key: &mut String, mut peers: Vec<String>, limit: u64) {
-    use crate::model::checksum::{HashStyle, digest};
-    if !peers.is_empty() {
-        peers.sort_unstable();
-        let framed = peers.iter().any(|p| {
-            pin::package_parts(pin::package_key(p))
-                .and_then(|(_, v)| v.strip_prefix("file:"))
-                .is_some_and(|path| path.contains(['(', ')']))
-        });
-        let body = if framed {
-            digest(&format!("\0{}", peers.join("\0")), HashStyle::Sha256)
+/// Borrow already expanded provider keys. Preserve the distinction between
+/// literal path parentheses and nested peer suffixes until hashing.
+#[derive(Default)]
+pub(crate) struct V13Peers<'a> {
+    segments: Vec<std::borrow::Cow<'a, str>>,
+    framed: bool,
+}
+
+impl<'a> V13Peers<'a> {
+    pub(crate) fn push(&mut self, id: impl Into<std::borrow::Cow<'a, str>>) {
+        let id = id.into();
+        self.framed |= pin::package_parts(pin::package_key(&id))
+            .and_then(|(_, v)| v.strip_prefix("file:"))
+            .is_some_and(|path| path.contains(['(', ')']));
+        self.segments.push(id);
+    }
+
+    pub(crate) fn link(&mut self, name: &str, path: &str) {
+        self.framed |= path.contains(['(', ')']);
+        self.segments
+            .push(format!("{name}@{}", link_path_peer_id(path)).into());
+    }
+
+    pub(crate) fn append_to(mut self, key: &mut String, limit: u64) {
+        use crate::model::checksum::{HashStyle, digest};
+        if self.segments.is_empty() {
+            return;
+        }
+        self.segments.sort_unstable();
+        let body = if self.framed {
+            digest(
+                &format!("\0{}", self.segments.join("\0")),
+                HashStyle::Sha256,
+            )
         } else {
-            let text = peers.join(")(");
+            let text = self.segments.join(")(");
             if text.len() as u64 > limit {
                 digest(&text, HashStyle::Sha256)
             } else {

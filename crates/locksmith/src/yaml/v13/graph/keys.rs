@@ -26,6 +26,9 @@ impl Instances {
             }))
         };
         let patches = patch::index(document);
+        // The hash threshold belongs to the file. Limit expansion separately:
+        // repeated references can double the length at every layer of a DAG.
+        let mut remaining = 64 * 1024 * 1024_usize;
         let mut keys = vec![String::new(); self.roots];
         let (order, component) = super::components(providers);
         for i in order {
@@ -37,25 +40,31 @@ impl Instances {
             {
                 key.push_str(&format!("(patch_hash={hash})"));
             }
-            let mut peers = Vec::new();
+            let mut peers = pin::V13Peers::default();
             for (name, peer) in entries(record, PEERS) {
                 let raw = version(peer).expect("resolved peer");
-                let provider = if let Some(&j) = providers[i].get(name) {
-                    if flat || cyclic.contains_key(name.as_str()) || component[i] == component[j] {
-                        self.nodes[j].0.clone()
+                if let Some(&j) = providers[i].get(name) {
+                    let provider = if flat
+                        || cyclic.contains_key(name.as_str())
+                        || component[i] == component[j]
+                    {
+                        &self.nodes[j].0
                     } else {
-                        keys[j].clone()
-                    }
+                        &keys[j]
+                    };
+                    remaining = remaining
+                        .checked_sub(provider.len() + 2)
+                        .ok_or_else(|| invalid("peer key expansion exceeds 64 MiB"))?;
+                    peers.push(provider.as_str());
                 } else if let Some(path) = raw.strip_prefix("link:") {
-                    format!("{name}@{}", pin::link_path_peer_id(path))
+                    peers.link(name, path);
                 } else if pin::package_parts(raw).is_some() {
-                    raw.to_owned()
+                    peers.push(raw);
                 } else {
-                    format!("{name}@{raw}")
-                };
-                peers.push(provider);
+                    peers.push(format!("{name}@{raw}"));
+                }
             }
-            pin::append_v13_suffix(&mut key, peers, limit);
+            peers.append_to(&mut key, limit);
             keys[i] = key;
         }
         Ok(keys)

@@ -151,19 +151,28 @@ impl super::Merger<'_> {
             if let Some(hash) = patch {
                 result.push_str(&format!("(patch_hash={hash})"));
             }
-            let peers = target
-                .iter()
-                .map(|(name, value)| {
-                    let flat = self.dedupe_peers
-                        || doc["settings"]["dedupePeers"] == true
-                        || (value.contains('(') && self.index.cyclic(side, doc, key, name));
-                    peer_id(name, value, flat, LinkedPeerEncoding::Path)
-                })
-                .collect();
+            let mut peers = pin::V13Peers::default();
+            for (name, value) in target {
+                if let Some(path) = value.strip_prefix("link:") {
+                    peers.link(name, path);
+                    continue;
+                }
+                let mut provider = peer_id(name, value, false, LinkedPeerEncoding::Path);
+                if self.dedupe_peers
+                    || doc["settings"]["dedupePeers"] == true
+                    || (value.contains('(')
+                        && self
+                            .index
+                            .cyclic(side, key, name, self.origin_key(&provider)))
+                {
+                    provider.truncate(pin::package_key(&provider).len());
+                }
+                peers.push(provider);
+            }
             let limit = doc["settings"]["peersSuffixMaxLength"]
                 .as_u64()
                 .unwrap_or(1000);
-            pin::append_v13_suffix(&mut result, peers, limit);
+            peers.append_to(&mut result, limit);
             result
         } else {
             source.identity(

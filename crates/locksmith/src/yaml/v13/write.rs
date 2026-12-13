@@ -57,26 +57,57 @@ fn inherited<'a>(doc: &'a Value, key: &'a str, name: &str) -> Option<&'a str> {
 
 // A hashed suffix hides the number of bindings. Check whether the ones
 // already known account for the entire digest, including aliased providers.
-fn matches_digest(doc: &Value, key: &str, bindings: &Object) -> bool {
+fn matches_digest<'a>(
+    doc: &Value,
+    key: &str,
+    bindings: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> bool {
     let snapshots = schema::section(doc, "snapshots");
     let flat = doc["settings"]["dedupePeers"] == true;
-    let providers = bindings
-        .iter()
-        .map(|(name, dep)| {
-            let raw = version(dep).expect("resolved peer");
-            if let Some(path) = raw.strip_prefix("link:") {
-                return format!("{name}@{}", pin::link_path_peer_id(path));
-            }
+    let mut providers = pin::V13Peers::default();
+    for (name, dep) in bindings {
+        let raw = version(dep).expect("resolved peer");
+        if let Some(path) = raw.strip_prefix("link:") {
+            providers.link(name, path);
+        } else {
             let mut id = schema::snapshot_key(name, raw, snapshots);
             if flat {
                 id.truncate(pin::package_key(&id).len());
             }
-            id
-        })
-        .collect();
+            providers.push(id);
+        }
+    }
     let mut suffix = String::new();
-    pin::append_v13_suffix(&mut suffix, providers, 0);
+    providers.append_to(&mut suffix, 0);
     !suffix.is_empty() && key.ends_with(&suffix)
+}
+
+// With no source hints, an ordinary fallback dependency may also have
+// a peer range. Accept a subset only if it reproduces the exact digest.
+// Bound the search to the same 4096 combinations as peer reconstruction.
+fn retain_hashed_bindings(doc: &Value, key: &str, bindings: &mut Object) {
+    if bindings.len() > 12 {
+        return;
+    }
+    for mask in (1..1_usize << bindings.len()).rev() {
+        let selected = |index: usize| mask & (1 << index) != 0;
+        if matches_digest(
+            doc,
+            key,
+            bindings
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| selected(i).then_some(entry)),
+        ) {
+            let mut index = 0;
+            bindings.retain(|_, _| {
+                let keep = selected(index);
+                index += 1;
+                keep
+            });
+            return;
+        }
+    }
 }
 
 fn split_snapshot(
@@ -84,7 +115,7 @@ fn split_snapshot(
     key: &str,
     snapshot: Value,
     metadata: &Value,
-    recorded: Option<&Object>,
+    recorded: Option<&super::PeerHints>,
 ) -> Result<Value> {
     let tokens = pin::context_tokens(key);
     let mut bindings = Object::new();
@@ -97,22 +128,26 @@ fn split_snapshot(
             .flatten()
             .filter_map(Value::as_str)
         {
-            let hint = recorded.and_then(|r| r.get(name)?.as_str());
-            // A flat or cyclic peer suffix deliberately names only a version.
-            // A linked or aliased provider needs the on-disk reference instead.
-            let reference = tokens
-                .as_ref()
-                .and_then(|tokens| {
-                    tokens
-                        .iter()
-                        .find_map(|&(n, pin)| (n == name).then_some(pin))
-                })
-                .filter(|_| {
-                    !hint.is_some_and(|s| {
-                        s.starts_with("link:") || pin::package_parts(pin::package_key(s)).is_some()
-                    })
-                })
-                .or(hint);
+            // A flattened suffix can name multiple instances. Prefer the
+            // selected provider while it still exists in the merged graph.
+            let hint = recorded
+                .and_then(|r| r.below.get(name)?.as_str())
+                .filter(|pin| {
+                    pin.starts_with("link:")
+                        || doc["snapshots"]
+                            .get(schema::snapshot_key(
+                                name,
+                                pin,
+                                schema::section(doc, "snapshots"),
+                            ))
+                            .is_some()
+                });
+            let reference = hint.or_else(|| {
+                tokens
+                    .as_ref()?
+                    .iter()
+                    .find_map(|&(n, pin)| (n == name).then_some(pin))
+            });
             if let Some(pin) = reference {
                 bindings.insert(name.to_owned(), json!({"version":pin,"below":true}));
             } else {
@@ -121,14 +156,19 @@ fn split_snapshot(
         }
     }
     for group in super::DEPS {
-        let Some(deps) = data.get_mut(group).and_then(Value::as_object_mut) else {
-            continue;
-        };
-        deps.retain(|name, reference| {
+        for (name, reference) in data
+            .get(group)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
             let declared = metadata[PEERS].get(name).is_some()
                 || metadata["peerDependenciesMeta"].get(name).is_some();
-            let peer = declared
-                && tokens.as_ref().is_none_or(|tokens| {
+            if !declared || bindings.contains_key(name) {
+                continue;
+            }
+            let peer = match &tokens {
+                Some(tokens) => {
                     let raw = reference.as_str().unwrap_or_default();
                     tokens.iter().any(|&(n, value)| {
                         (n == name
@@ -139,33 +179,39 @@ fn split_snapshot(
                                 target == n && (v == value || pin::package_key(v) == value)
                             })
                     })
-                });
+                }
+                None => recorded.is_none_or(|hints| hints.direct.contains(name)),
+            };
             if peer {
                 bindings.insert(name.clone(), json!({"version":reference}));
             }
-            !peer
-        });
-        if deps.is_empty() {
-            data.remove(group);
         }
     }
-    // A deduplicated child can have a provider that is absent from this
-    // parent. Follow its edges only for groups still missing from the key.
-    if !unbound.is_empty()
-        && recorded.is_none()
+    // A deduplicated child can have a provider absent from this parent.
+    // Only reconstruct missing groups for a newly composed identity.
+    if recorded.is_none()
         && tokens.as_ref().map_or_else(
-            || !matches_digest(doc, key, &bindings),
+            || !matches_digest(doc, key, bindings.iter()),
             |groups| groups.len() > bindings.len(),
         )
     {
-        unbound.retain(|name| {
+        for name in &unbound {
             if let Some(pin) = inherited(doc, key, name) {
                 bindings.insert(name.clone(), json!({"version":pin,"below":true}));
-                false
-            } else {
-                true
             }
-        });
+        }
+        if tokens.is_none() {
+            retain_hashed_bindings(doc, key, &mut bindings);
+        }
+        unbound.retain(|name| !bindings.contains_key(name));
+    }
+    for group in super::DEPS {
+        if let Some(deps) = data.get_mut(group).and_then(Value::as_object_mut) {
+            deps.retain(|name, _| bindings.get(name).is_none_or(|peer| peer["below"] == true));
+            if deps.is_empty() {
+                data.remove(group);
+            }
+        }
     }
     put(&mut data, PEERS, bindings);
     data.insert(
@@ -381,7 +427,7 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
     let mut groups: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
     for (key, snapshot) in entries(doc, "snapshots") {
         let package = pin::package_key(key);
-        let hints = sources.iter().find_map(|source| source.transitive.get(key));
+        let hints = sources.iter().find_map(|source| source.bindings.get(key));
         let data = split_snapshot(doc, key, snapshot.clone(), &doc["packages"][package], hints)?;
         groups.entry(package).or_default().push((key, data));
     }
