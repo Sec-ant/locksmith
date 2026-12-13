@@ -208,6 +208,8 @@ Git calls the driver with `%O %A %B %P`: the base lock, ours, theirs, and the lo
 
 A clean text merge can keep a one-sided pin even if the mainline lockfile still has the old version. To accept it, the driver checks the merged lockfile against the workspace and peer policy and requires an unchanged package-manager bootstrap graph. Each package and snapshot must come intact from a branch whose resolution settings and applicable overrides agree with the merged workspace. For example, a new override on one branch can invalidate a transitive pin added on the other.
 
+For a direct dependency that uses or passes through peers, one branch must contain both its selected snapshot and the same visible peer providers. If one branch adds a plugin and the other upgrades its host, an alias can keep the old host reachable. In that case the driver resolves the plugin against the merged workspace even when Git merged the text cleanly.
+
 The driver also checks the `optional` flag on each reachable snapshot. A package is optional only if every path from the workspace to it crosses an optional dependency. A new required path on either branch can therefore change how pnpm installs an entire subtree.
 
 When Git reports a conflict, the driver cannot verify the text result, or the workspace uses a `pnpmfile`, the driver runs the contextual merge on the original inputs. On success it atomically replaces `OURS` with the chosen YAML.

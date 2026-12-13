@@ -57,9 +57,6 @@ impl Bindings {
             return;
         };
         let current = self.0.entry(kind).or_default();
-        if Arc::ptr_eq(current, source) {
-            return;
-        }
         for key in keys {
             let selected = source.get(key);
             if current.get(key) == selected {
@@ -216,10 +213,11 @@ fn same_consumer(old: &str, new: &str) -> bool {
     if old == new {
         return true;
     }
-    let (Some((a, x)), Some((b, y))) = (pin::package_parts(old), pin::package_parts(new)) else {
-        return false;
-    };
-    a == b && manifest::npm_version_valid(x) && manifest::npm_version_valid(y)
+    pin::package_parts(old)
+        .zip(pin::package_parts(new))
+        .is_some_and(|((a, x), (b, y))| {
+            a == b && manifest::npm_version_valid(x) && manifest::npm_version_valid(y)
+        })
 }
 
 // A peer edit can change the key of its consumer. Walk importer and

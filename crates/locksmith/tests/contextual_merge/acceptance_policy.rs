@@ -285,3 +285,54 @@ fn configuration_decoding_normalizes_defaults_and_excludes_acceptance_policy() {
     assert!(WorkspaceConfig::from_pnpm(&json!({"autoInstallPeers":"false"})).is_err());
     assert!(WorkspaceConfig::from_pnpm(&json!({"dedupePeers":"false"})).is_err());
 }
+
+#[test]
+fn a_text_merge_needs_a_parent_with_the_consumer_and_its_visible_providers() {
+    let old = lock(1, 1, false);
+    let added = old.project().unwrap();
+    let updated = lock(2, 1, false);
+    let changed = updated.project().unwrap();
+    let parse = |doc: Value| Lockfile::parse(&doc.to_string()).unwrap();
+    // The alias keeps a@1 reachable, so both lockfiles pass graph and
+    // manifest validation. Only the named provider supplies lib's peer.
+    let mut candidate = added.clone();
+    let mut other = changed.clone();
+    for doc in [&mut candidate, &mut other] {
+        for key in ["packages", "snapshots"] {
+            doc[key]["a@1.0.0"] = added[key]["a@1.0.0"].clone();
+            doc[key]["a@2.0.0"] = changed[key]["a@2.0.0"].clone();
+        }
+        let deps = &mut doc["importers"]["."]["dependencies"];
+        deps["keep"] = json!({"specifier":"npm:a@1.0.0","version":"a@1.0.0"});
+        deps["a"]["version"] = "2.0.0".into();
+    }
+    let valid = parse(other.clone());
+    other["importers"]["."]["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lib");
+    let provider = parse(other);
+    let stale = parse(candidate);
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{
+        "a":"*","b":"*","lib":"1.0.0","keep":"npm:a@1.0.0"}}),
+    )]);
+    let config = cfg(&json!({}));
+    let context = MergeContext {
+        target: MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let accepts = |candidate, left, right| {
+        context
+            .accepts_candidate(candidate, [left, right], |_| Ok(None))
+            .unwrap()
+    };
+    assert!(accepts(&valid, &provider, &valid));
+    assert!(!accepts(&stale, &old, &provider));
+    assert!(!accepts(&stale, &provider, &old));
+}

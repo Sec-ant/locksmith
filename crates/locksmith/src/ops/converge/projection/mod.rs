@@ -248,20 +248,16 @@ pub(super) fn apply(
             }),
             packages: BTreeMap::new(),
             affected,
-            peers: peer::Merger::new([Some(base), Some(donor), None]),
+            peers: peer::Merger::from_locks(
+                crate::DocumentKind::Project,
+                [Some(baseline.lockfile()), Some(candidate), None],
+            ),
             active: HashSet::new(),
             cycles: HashMap::new(),
             memo: HashMap::new(),
             records: BTreeMap::new(),
             new_children: BTreeSet::new(),
         };
-        walk.peers.use_selections([
-            baseline
-                .lockfile()
-                .peer_selections(crate::DocumentKind::Project),
-            candidate.peer_selections(crate::DocumentKind::Project),
-            None,
-        ]);
         walk.peers.configure_context(
             [0, 1, 2, 3],
             after.resolution.lock.dedupe_peers,

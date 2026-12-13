@@ -26,7 +26,8 @@ pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
     alias_version_order, bound_reference, canonical_binding, canonical_providers,
-    file_alias_needs_witness, importer_providers, importer_providers_from, peer_provider_subset,
+    file_alias_needs_witness, importer_providers, importer_providers_from, importer_scope,
+    peer_provider_subset,
 };
 pub(crate) use rebind::{needs_joint_projection, same_releases};
 
@@ -67,6 +68,15 @@ pub(crate) struct Merger<'a> {
 impl<'a> Merger<'a> {
     pub fn new([base, ours, theirs]: [Option<&'a Value>; 3]) -> Self {
         Self::with_index(PeerIndex::new([base, ours, theirs, None]))
+    }
+
+    pub(crate) fn from_locks(
+        kind: crate::DocumentKind,
+        locks: [Option<&'a crate::Lockfile>; 3],
+    ) -> Self {
+        let mut merger = Self::new(locks.map(|lock| lock.and_then(|l| l.document(kind))));
+        merger.use_selections(locks.map(|lock| lock.and_then(|l| l.peer_selections(kind))));
+        merger
     }
 
     pub(crate) fn with_index(index: Rc<PeerIndex<'a>>) -> Self {

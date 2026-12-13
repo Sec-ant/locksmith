@@ -1708,6 +1708,14 @@ fn convergence_keeps_the_installed_peer_of_an_adopted_consumer() {
             no_orphans: true,
             ..Default::default()
         };
+        if shared {
+            // An unrelated bootstrap change in the installed file must
+            // not replace the retained package manager environment.
+            let with_env=Lockfile::parse(&format!("---\nlockfileVersion: '9.0'\nimporters: {{.: {{configDependencies: {{}}}}}}\n---\n{output}\n")).unwrap();
+            let chosen = converge(&lock(baseline.clone()), &with_env, &inputs, options).unwrap();
+            assert_eq!(chosen.environment(), None);
+            assert_eq!(roundtrip(&chosen), roundtrip(&lock(output.clone())));
+        }
         let result = converge(&lock(baseline), &lock(installed), &inputs, options).unwrap();
         assert_eq!(
             roundtrip(&result),
@@ -1715,4 +1723,126 @@ fn convergence_keeps_the_installed_peer_of_an_adopted_consumer() {
             "shared={shared}, unbind={unbind}"
         );
     }
+}
+
+#[test]
+fn adding_a_consumer_during_a_provider_change_keeps_its_indirect_peers() {
+    for (limit, flat, count) in [(1000, false, 0), (0, false, 0), (0, true, 13)] {
+        let manifest = |install: bool, host: &str| {
+            let mut deps = json!({"host":host,"local":"link:local","alias":"npm:provider@1.0.0"});
+            if install {
+                deps["wrapper"] = "1.0.0".into();
+            }
+            for i in 0..count {
+                deps[format!("p{i}")] = "1.0.0".into();
+            }
+            json!({"dependencies":deps})
+        };
+        let branch = |install: bool, host: &str| {
+            let mut doc = json!({
+                "lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":limit,
+                    "autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                "projects":{".":manifest(install,host)},
+                "packages":{format!("host@{host}"):{"integrity":format!("sha512-host-{host}")},
+                   "provider@1.0.0":{"integrity":"sha512-provider"}}
+            });
+            if flat {
+                doc["settings"]["dedupePeers"] = true.into();
+            }
+            for i in 0..count {
+                doc["packages"][format!("p{i}@1.0.0")] =
+                    json!({"integrity":format!("sha512-p{i}")});
+            }
+            if install {
+                // An ordinary fallback is not a peer assignment. A hash can
+                // hide both that distinction and an inherited host.
+                let pkgs = &mut doc["packages"];
+                pkgs["wrapper@1.0.0"] = json!({"integrity":"sha512-wrapper",
+                    "dependencies":{"inner":"1.0.0","bridge":"1.0.0","vendor":"link:vendor","fallback":"1.0.0"},
+                    "peerDependencies":{"host":{"version":host,"below":true},"local":{"specifier":"*","version":"link:local"},
+                      "alias":{"specifier":"*","version":"provider@1.0.0"},"fallback":"*"}});
+                for i in 0..count {
+                    pkgs["wrapper@1.0.0"]["peerDependencies"][format!("p{i}")] =
+                        json!({"specifier":"*","version":"1.0.0"});
+                }
+                pkgs["fallback@1.0.0"] = json!({"integrity":"sha512-fallback"});
+                pkgs["bridge@1.0.0"] = json!({"integrity":"sha512-bridge","dependencies":{"inner":"1.0.0"},
+                    "peerDependencies":{"host":{"version":host,"below":true}}});
+                pkgs["inner@1.0.0"] = json!({"integrity":"sha512-inner","dependencies":{"plugin":"1.0.0"},
+                    "peerDependencies":{"host":{"version":host,"below":true}}});
+                pkgs["plugin@1.0.0"] = json!({"integrity":"sha512-plugin",
+                    "peerDependencies":{"host":{"specifier":"*","version":host},"optional":{"specifier":"*","optional":true}}});
+                if limit > 0 {
+                    pkgs["bridge@1.0.0"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("dependencies");
+                }
+            }
+            lock(doc)
+        };
+        let base = branch(false, "1.0.0");
+        let added = branch(true, "1.0.0");
+        let changed = branch(false, "2.0.0");
+        let expected = branch(true, "2.0.0");
+        let config = WorkspaceConfig::from_pnpm(
+            &json!({"lockfile":{"format":"v13"},"peersSuffixMaxLength":limit,"dedupePeers":flat}),
+        )
+        .unwrap();
+        let manifests = BTreeMap::from([(".".into(), manifest(true, "2.0.0"))]);
+        let context = locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &config,
+            configurations: [&config; 3],
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        for (ours, theirs) in [(&added, &changed), (&changed, &added)] {
+            let merged = merge(&base, ours, theirs, Some(&context)).unwrap();
+            assert_eq!(merged.project(), expected.project(), "{limit} {flat}");
+            assert_eq!(roundtrip(&merged), roundtrip(&expected));
+        }
+    }
+}
+
+#[test]
+fn an_adopted_project_rebinds_its_peer_to_the_retained_root() {
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    let app = json!({"dependencies":{"widget":"1.0.0"}});
+    let project = |host: &str, add: bool| {
+        let mut doc = json!({"lockfileVersion":"13.0",
+            "projects":{".":{"dependencies":{"host":{"specifier":"*","version":host}}}},
+            "packages":{format!("host@{host}"):{"integrity":format!("sha512-host-{host}")}}
+        });
+        if add {
+            doc["projects"]["app"] = app.clone();
+            doc["packages"]["widget@1.0.0"] = json!({"integrity":"sha512-widget",
+                "peerDependencies":{"host":{"specifier":"*","version":host}}});
+        }
+        doc
+    };
+    let changes = [ManifestChange {
+        importer: "app",
+        before: None,
+        after: Some(&app),
+    }];
+    let mut baseline = project("1.0.0", false);
+    // A retired instance can have the same suffix as the new direct peer.
+    baseline["packages"]["widget@1.0.0"] = json!({"integrity":"sha512-widget",
+        "peerDependencies":{"host":{"below":true,"version":"1.0.0"}}});
+    let installed = lock(project("2.0.0", true));
+    let result = converge(
+        &lock(baseline),
+        &installed,
+        &changes,
+        ConvergeOptions {
+            no_orphans: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = lock(project("1.0.0", true));
+    assert_eq!(result.project(), expected.project());
+    assert_eq!(roundtrip(&result), roundtrip(&expected));
 }
