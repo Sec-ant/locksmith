@@ -137,6 +137,25 @@ pub(crate) fn matches_bindings(
     ) == key
 }
 
+pub(super) fn v13_peers(
+    target: &BTreeMap<String, String>,
+    flatten: impl Fn(&str, &str) -> bool,
+) -> pin::V13Peers<'static> {
+    let mut peers = pin::V13Peers::default();
+    for (name, value) in target {
+        if let Some(path) = value.strip_prefix("link:") {
+            peers.link(name, path);
+        } else {
+            let mut provider = peer_id(name, value, false, LinkedPeerEncoding::Path);
+            if flatten(name, &provider) {
+                provider.truncate(pin::package_key(&provider).len());
+            }
+            peers.push(provider);
+        }
+    }
+    peers
+}
+
 impl super::Merger<'_> {
     pub(super) fn rebound_identity(
         &self,
@@ -151,24 +170,14 @@ impl super::Merger<'_> {
             if let Some(hash) = patch {
                 result.push_str(&format!("(patch_hash={hash})"));
             }
-            let mut peers = pin::V13Peers::default();
-            for (name, value) in target {
-                if let Some(path) = value.strip_prefix("link:") {
-                    peers.link(name, path);
-                    continue;
-                }
-                let mut provider = peer_id(name, value, false, LinkedPeerEncoding::Path);
-                if self.dedupe_peers
+            let peers = v13_peers(target, |name, provider| {
+                self.dedupe_peers
                     || doc["settings"]["dedupePeers"] == true
-                    || (value.contains('(')
+                    || (provider.contains('(')
                         && self
                             .index
-                            .cyclic(side, key, name, self.origin_key(&provider)))
-                {
-                    provider.truncate(pin::package_key(&provider).len());
-                }
-                peers.push(provider);
-            }
+                            .cyclic(side, key, name, self.origin_key(provider)))
+            });
             let limit = doc["settings"]["peersSuffixMaxLength"]
                 .as_u64()
                 .unwrap_or(1000);

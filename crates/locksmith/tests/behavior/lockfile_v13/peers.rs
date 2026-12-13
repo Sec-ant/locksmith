@@ -665,3 +665,58 @@ fn a_new_hashed_peer_instance_does_not_absorb_an_ordinary_dependency() {
     );
     roundtrip(&result);
 }
+
+#[test]
+fn linked_peer_rebinding_preserves_literal_path_parentheses() {
+    let branch = |plugin: &str, host: &str| {
+        lock(json!({
+            "lockfileVersion":"13.0","projects":{".":{"dependencies":{"plugin":plugin,"host":host}}},
+            "packages":{format!("plugin@{plugin}"):{"integrity":"sha512-plugin","peerDependencies":{"host":{"specifier":"*","version":host}}}}
+        }))
+    };
+    let old = "link:old";
+    for (from, to) in [(old, "link:host)"), ("link:host)", old)] {
+        let result = merge(
+            &branch("1.0.0", from),
+            &branch("2.0.0", from),
+            &branch("1.0.0", to),
+            None,
+        )
+        .unwrap();
+        let expected = branch("2.0.0", to);
+        assert_eq!(
+            result.project().unwrap()["snapshots"],
+            expected.project().unwrap()["snapshots"]
+        );
+        roundtrip(&result);
+    }
+}
+
+#[test]
+fn implicit_flat_peers_are_shared_after_project_selectors_settle() {
+    let project = |version: &str| {
+        json!({"dependencies":{
+            "engine":{"specifier":"1.0.0","with":{"host":version}},
+            "consumer":{"specifier":"1.0.0","with":{"tag":version}}
+        }})
+    };
+    let input = lock(json!({
+        "lockfileVersion":"13.0","settings":{"dedupePeers":true},
+        "projects":{".":{},"one":project("1.0.0"),"two":project("2.0.0")},
+        "packages":{
+            "consumer@1.0.0":{"integrity":"sha512-consumer","peerDependencies":{"tag":"*","engine":{"version":"1.0.0","below":true}},"snapshots":[
+                {"peerDependencies":{"tag":{"version":"1.0.0"}}},{"peerDependencies":{"tag":{"version":"2.0.0"}}}
+            ]},
+            "engine@1.0.0":{"integrity":"sha512-engine","peerDependencies":{"host":"*"},"snapshots":[
+                {"peerDependencies":{"host":{"version":"1.0.0"}}},{"peerDependencies":{"host":{"version":"2.0.0"}}}
+            ]},
+            "host@1.0.0":{"integrity":"sha512-host-1"},"host@2.0.0":{"integrity":"sha512-host-2"},
+            "tag@1.0.0":{"integrity":"sha512-tag-1"},"tag@2.0.0":{"integrity":"sha512-tag-2"}
+        }
+    }));
+    let output: Value = serde_saphyr::from_str(&roundtrip(&input)).unwrap();
+    assert_eq!(
+        output["packages"]["consumer@1.0.0"]["peerDependencies"]["engine"],
+        json!({"version":"1.0.0","below":true})
+    );
+}

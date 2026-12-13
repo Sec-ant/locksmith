@@ -274,7 +274,15 @@ impl Instances {
 
     // Only bindings that distinguish instances belong in "with". A missing
     // optional binding can therefore require an explicit empty map.
-    fn discriminators(&self, wanted: &Selection) -> Result<Vec<Option<Value>>> {
+    fn discriminators(
+        &self,
+        wanted: &Selection,
+        index: &HashMap<&str, usize>,
+    ) -> Result<Vec<Option<Value>>> {
+        let mut keys = vec![""; self.roots];
+        for (&key, &i) in index {
+            keys[i] = key;
+        }
         #[derive(Default)]
         struct Variation {
             count: usize,
@@ -286,12 +294,22 @@ impl Instances {
         let mut variations = HashMap::new();
         for range in self.packages.values().filter(|r| r.len() > 1) {
             for i in range.clone() {
+                let tokens = pin::context_tokens(keys[i]);
                 for (name, peer) in entries(&self.nodes[i].1, PEERS) {
                     let variation = variations
                         .entry((range.start, name, version(peer)))
                         .or_insert_with(Variation::default);
                     variation.count += 1;
-                    if let Some(&provider) = wanted.providers[i].get(name) {
+                    // A flattened transitive group identifies its consumer by
+                    // version alone. Retain the target to check selection, but
+                    // don't name every implicit variant of a cyclic provider.
+                    let flat_below = peer["below"] == true
+                        && tokens.as_ref().is_some_and(|items| {
+                            items
+                                .iter()
+                                .any(|&(n, v)| n == name && Some(v) == version(peer))
+                        });
+                    if !flat_below && let Some(&provider) = wanted.providers[i].get(name) {
                         variation.nested |= *variation.first.get_or_insert(provider) != provider;
                     }
                 }
@@ -345,7 +363,7 @@ impl Instances {
         index: &HashMap<&str, usize>,
         wanted: &Selection,
     ) -> Result<()> {
-        let labels = self.discriminators(wanted)?;
+        let labels = self.discriminators(wanted, index)?;
         // A nested selector is part of the binding being matched. A package
         // can also depend on the same alias directly (e.g. vite-plus); pnpm
         // marks both references explicit before the first selection.
@@ -370,6 +388,7 @@ impl Instances {
                 }
             }
         }
+        let mut defer_below = true;
         loop {
             let actual = self.resolve()?;
             // A provider can select the right index but acquire the wrong
@@ -382,6 +401,7 @@ impl Instances {
                 }
             }
             let mut changed = false;
+            let mut pending = false;
             for (i, (_, record)) in self.nodes.iter_mut().enumerate() {
                 for group in GROUPS.into_iter().chain([PEERS]) {
                     let Some(deps) = record.get_mut(group).and_then(Value::as_object_mut) else {
@@ -400,6 +420,13 @@ impl Instances {
                             && dep.get("with").is_none()
                             && let Some(label) = &labels[j]
                         {
+                            // Direct choices determine the scope of transitive
+                            // peers. Settle those choices before adding selectors
+                            // to a shared, flattened "below" binding.
+                            if defer_below && group == PEERS && dep["below"] == true {
+                                pending = true;
+                                continue;
+                            }
                             name_reference(dep, label);
                             changed = true;
                         }
@@ -407,7 +434,10 @@ impl Instances {
                 }
             }
             if !changed {
-                return Ok(());
+                if !pending {
+                    return Ok(());
+                }
+                defer_below = false;
             }
         }
     }

@@ -458,7 +458,7 @@ fn contextual_bindings(
     let hash = HashStyle::recognize(expected);
     for flat in [false, true] {
         if let Some(linked_peer_encoding) =
-            bindings::matching_encoding(&peers, flat, hash, expected)
+            bindings::matching_encoding(doc, &peers, flat, hash, expected)
         {
             return Some(Bindings {
                 peers: peers.into(),

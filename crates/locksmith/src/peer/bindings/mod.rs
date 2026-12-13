@@ -295,11 +295,17 @@ fn named_context(
 }
 
 pub(super) fn matching_encoding(
+    doc: &Value,
     peers: &BTreeMap<String, String>,
     flat: bool,
     style: Option<HashStyle>,
     expected: &str,
 ) -> Option<LinkedPeerEncoding> {
+    if crate::model::schema::is_v13(doc) && style == Some(HashStyle::Sha256) {
+        let mut suffix = String::new();
+        super::identity::v13_peers(peers, |_, _| flat).append_to(&mut suffix, 0);
+        return (suffix == format!("({expected})")).then_some(LinkedPeerEncoding::Path);
+    }
     let has_links = peers.values().any(|value| value.starts_with("link:"));
     [LinkedPeerEncoding::Filename, LinkedPeerEncoding::Path]
         .into_iter()
@@ -588,7 +594,7 @@ pub(super) fn observed_bindings<'a>(
         }
     }
     for flat in [false, true] {
-        if let Some(linked_peer_encoding) = matching_encoding(&peers, flat, style, &hash) {
+        if let Some(linked_peer_encoding) = matching_encoding(doc, &peers, flat, style, &hash) {
             return Some(Bindings {
                 peers: peers.into(),
                 hash: style,
