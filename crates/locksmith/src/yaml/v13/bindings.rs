@@ -6,7 +6,7 @@ use crate::yaml::source::Source;
 use crate::{
     Conflict, ConflictKind, DocumentKind, LockfileError, Value,
     model::{
-        graph,
+        graph, manifest,
         merge_context::{ThreeWay, choose},
         pin, schema,
     },
@@ -41,6 +41,34 @@ impl Bindings {
                 if !current.contains_key(key) {
                     Arc::make_mut(current).insert(key.clone(), peers.clone());
                 }
+            }
+        }
+    }
+
+    // Adopting a snapshot also adopts its peer assignments. No entry in
+    // the chosen source means that the instance has no bound peers.
+    pub(crate) fn adopt<'a>(
+        &mut self,
+        kind: DocumentKind,
+        source: &Self,
+        keys: impl IntoIterator<Item = &'a String>,
+    ) {
+        let Some(source) = source.0.get(&kind) else {
+            return;
+        };
+        let current = self.0.entry(kind).or_default();
+        if Arc::ptr_eq(current, source) {
+            return;
+        }
+        for key in keys {
+            let selected = source.get(key);
+            if current.get(key) == selected {
+                continue;
+            }
+            if let Some(peers) = selected {
+                Arc::make_mut(current).insert(key.clone(), peers.clone());
+            } else {
+                Arc::make_mut(current).remove(key);
             }
         }
     }
@@ -103,9 +131,7 @@ impl Bindings {
             }
             let path = path.unwrap_or_default();
             let source_keys = std::array::from_fn::<_, 3, _>(|i| {
-                let candidate = path[i]
-                    .filter(|prior| pin::package_key(prior) == pin::package_key(key))
-                    .unwrap_or(key);
+                let candidate = path[i].unwrap_or(key);
                 sources[i]?["snapshots"].get(candidate).map(|_| candidate)
             });
             let [base, ours, theirs] = source_keys.map(|k| k.is_some());
@@ -182,6 +208,20 @@ fn disagreement(
 
 type Origins<'a> = [Option<&'a str>; 3];
 
+// Release upgrades preserve the identity of an alias path. A change of
+// package name or a move to a different directory or URL starts a new path.
+fn same_consumer(old: &str, new: &str) -> bool {
+    let old = pin::package_key(old);
+    let new = pin::package_key(new);
+    if old == new {
+        return true;
+    }
+    let (Some((a, x)), Some((b, y))) = (pin::package_parts(old), pin::package_parts(new)) else {
+        return false;
+    };
+    a == b && manifest::npm_version_valid(x) && manifest::npm_version_valid(y)
+}
+
 // A peer edit can change the key of its consumer. Walk importer and
 // dependency aliases in lockstep, keeping all distinct combinations of
 // origins for each result. Memoizing these tuples also terminates cycles.
@@ -214,7 +254,7 @@ fn origins<'a>(
                         let raw = graph::DEPENDENCIES
                             .iter()
                             .find_map(|&g| p[g][name]["version"].as_str())?;
-                        target(original, name, raw)
+                        target(original, name, raw).filter(|old| same_consumer(old, key))
                     });
                     paths.insert((key, prior));
                 }
@@ -229,7 +269,7 @@ fn origins<'a>(
                 let prior = std::array::from_fn(|i| {
                     let original = sources[i]?;
                     let (_, raw) = graph::dependency(&original["snapshots"][from[i]?], name)?;
-                    target(original, name, raw)
+                    target(original, name, raw).filter(|old| same_consumer(old, child))
                 });
                 paths.insert((child, prior));
             }

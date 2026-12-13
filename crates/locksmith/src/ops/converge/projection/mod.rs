@@ -255,6 +255,13 @@ pub(super) fn apply(
             records: BTreeMap::new(),
             new_children: BTreeSet::new(),
         };
+        walk.peers.use_selections([
+            baseline
+                .lockfile()
+                .peer_selections(crate::DocumentKind::Project),
+            candidate.peer_selections(crate::DocumentKind::Project),
+            None,
+        ]);
         walk.peers.configure_context(
             [0, 1, 2, 3],
             after.resolution.lock.dedupe_peers,

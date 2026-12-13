@@ -726,9 +726,15 @@ impl Lockfile {
             .same_snapshot(&other.bindings, DocumentKind::Project, key)
     }
 
-    pub(crate) fn into_converged(mut self, donor: &Self) -> Self {
-        let documents = std::mem::take(&mut self.documents);
-        let mut result = Self::with_documents(documents, &[&self, donor]);
+    pub(crate) fn into_converged<'a>(
+        self,
+        donor: &Self,
+        selected: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        let mut result = Self::with_documents(self.documents.clone(), &[&self, donor]);
+        result
+            .bindings
+            .adopt(DocumentKind::Project, &donor.bindings, selected);
         result.preserve_baseline = true;
         result
     }
@@ -800,6 +806,18 @@ impl Lockfile {
         documents.insert(DocumentKind::Project, Arc::new(project));
         let mut result = Self::with_documents(documents, &[self, candidate]);
         result.preserve_baseline = true;
+        result
+    }
+
+    pub(crate) fn installed_project(&self, project: Value, candidate: &Self) -> Self {
+        let mut result = self.converged_project(project, candidate);
+        let installed = candidate.project().expect("checked installed project");
+        let keys = graph::section(installed, "snapshots")
+            .into_iter()
+            .flat_map(|entries| entries.keys());
+        result
+            .bindings
+            .adopt(DocumentKind::Project, &candidate.bindings, keys);
         result
     }
 

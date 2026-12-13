@@ -45,6 +45,10 @@ pub(super) fn from_edges(
         // Optionality describes the paths to this instance. Compare the
         // dependency records first and derive the flag from the final graph.
         let installed = &current["snapshots"][key];
+        if !base.same_project_peers(donor, key) {
+            conflicts.push(shared_conflict("snapshots", key, previous, installed));
+            continue;
+        }
         if previous.get("optional") != installed.get("optional") {
             let record = edits
                 .entry(key.clone())
@@ -122,7 +126,10 @@ pub(super) fn from_edges(
             conflicts.push(shared_conflict("snapshots", &key, chosen, &body));
         }
     }
-    let mut result = base.into_converged(donor);
+    let from_donor = generated
+        .iter()
+        .filter_map(|(key, (origin, _))| (*origin == 1).then_some(key));
+    let mut result = base.into_converged(donor, selected.snapshots.iter().chain(from_donor));
     // Projection already owns this graph. Only a borrowed input needs a copy.
     let output = result
         .document_mut(DocumentKind::Project)

@@ -1623,3 +1623,96 @@ fn upgrading_a_release_preserves_the_independently_rebound_below_peer() {
     .unwrap();
     assert_eq!(roundtrip(&result), roundtrip(&branch("2.0.0", "2.0.0")));
 }
+
+#[test]
+fn flat_below_peers_follow_the_consumer_across_releases() {
+    let branch = |name: &str, release: &str, host: &str| {
+        let mut doc = flat_document(host);
+        let record = doc["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("consumer@1.0.0")
+            .unwrap();
+        doc["packages"][format!("{name}@{release}")] = record;
+        doc["projects"]["."]["dependencies"]["consumer"] = if name == "consumer" {
+            release.into()
+        } else {
+            json!({"specifier":format!("npm:{name}@{release}"),"version":format!("{name}@{release}")})
+        };
+        lock(doc)
+    };
+    let base = flat_choice("1.0.0");
+    let rebound = flat_choice("2.0.0");
+    for name in ["consumer", "replacement"] {
+        let upgrade = branch(name, "2.0.0", "1.0.0");
+        let host = if name == "consumer" { "2.0.0" } else { "1.0.0" };
+        let expected = branch(name, "2.0.0", host);
+        for (ours, theirs) in [(&upgrade, &rebound), (&rebound, &upgrade)] {
+            let result = merge(&base, ours, theirs, None).unwrap();
+            assert_eq!(roundtrip(&result), roundtrip(&expected));
+        }
+    }
+}
+
+#[test]
+fn convergence_keeps_the_installed_peer_of_an_adopted_consumer() {
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    let config = WorkspaceConfig::from_pnpm(&json!({"dedupePeers":true})).unwrap();
+    let changed =
+        WorkspaceConfig::from_pnpm(&json!({"dedupePeers":true,"overrides":{"unused":"1.0.0"}}))
+            .unwrap();
+    let app = json!({"dependencies":{"consumer":"1.0.0"}});
+    let mut expected = flat_document("2.0.0");
+    expected["projects"]["app"] = app.clone();
+    let mut base = flat_document("1.0.0");
+    for doc in [&mut base, &mut expected] {
+        doc["settings"]["autoInstallPeers"] = true.into();
+        doc["settings"]["excludeLinksFromLockfile"] = false.into();
+        doc["projects"]["."]["dependencies"]["stable"] = json!({"specifier":"*","version":"1.0.0"});
+        doc["packages"]["stable@1.0.0"] = json!({"integrity":"sha512-one"});
+    }
+    let inputs = [ManifestChange {
+        importer: "app",
+        before: None,
+        after: Some(&app),
+    }];
+    for (shared, unbind) in [(true, false), (false, false), (false, true)] {
+        let mut baseline = base.clone();
+        let mut output = expected.clone();
+        if unbind {
+            output["packages"]["consumer@1.0.0"] =
+                json!({"integrity":"sha512-consumer","unboundPeerDependencies":["engine"]});
+        }
+        if shared {
+            output["settings"]["overrides"] = json!({"unused":"1.0.0"});
+        } else {
+            baseline["projects"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+            output["projects"]["."]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("consumer");
+        }
+        let mut installed = output.clone();
+        installed["projects"]["."]["dependencies"]["stable"]["version"] = "2.0.0".into();
+        installed["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stable@1.0.0");
+        installed["packages"]["stable@2.0.0"] = json!({"integrity":"sha512-two"});
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&config),
+            configuration: Some(if shared { &changed } else { &config }),
+            no_orphans: true,
+            ..Default::default()
+        };
+        let result = converge(&lock(baseline), &lock(installed), &inputs, options).unwrap();
+        assert_eq!(
+            roundtrip(&result),
+            roundtrip(&lock(output)),
+            "shared={shared}, unbind={unbind}"
+        );
+    }
+}
