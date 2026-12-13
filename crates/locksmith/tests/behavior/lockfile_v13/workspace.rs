@@ -65,6 +65,21 @@ fn v13_frozen_validation_checks_only_recorded_directory_inputs() {
     };
     let mut child = json!({"name":"local","dependencies":{"a":"^1","bundled":"1.0.0"},"bundleDependencies":["bundled"],"peerDependenciesMeta":{"ui":{"optional":true}}});
     check(Some(child.clone())).unwrap();
+    // The merge has no workspace manifest for the external file: package.
+    let ctx = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let kept = locksmith::merge(&input, &input, &input, Some(&ctx)).unwrap();
+    assert_eq!(
+        kept.project().unwrap()["packages"]["local@file:lib"]["specifiers"]["dependencies"]["a"],
+        "^1"
+    );
+    roundtrip(&kept);
     assert!(check(Some(json!({"name":"local","dependencies":{"a":42}}))).is_err());
     assert!(check(None).is_err());
     child["dependencies"]["a"] = "~1.0.0".into();
@@ -1137,4 +1152,53 @@ fn directory_links_to_non_members_are_checked_even_when_the_specifier_is_current
     check(json!({"specifier":"link:../../vendor","version":"link:../vendor"})).unwrap();
     assert!(check(json!({"specifier":"link:../../vendor","version":"link:vendor"})).is_err());
     assert!(check(json!({"specifier":"link:../../vendor"})).is_err());
+}
+
+#[test]
+fn an_injected_named_workspace_request_keeps_its_root_relative_target() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root =
+        json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+         "dedupeInjectedDeps":false,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root,"lib":{"dependencies":{"member":"workspace:*"}},"member":{"name":"member"}},
+        "packages":{"lib@file:lib":{"dependencies":{"member":{"specifier":"workspace:*","version":"link:member"}}}}}),
+    );
+    let manifests = BTreeMap::from([
+        (".".into(), root),
+        (
+            "lib".into(),
+            json!({"name":"lib","version":"1.0.0","dependencies":{"member":"workspace:*"}}),
+        ),
+        ("member".into(), json!({"name":"member","version":"1.0.0"})),
+    ]);
+    input
+        .validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+    let ctx = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let merged = locksmith::merge(&input, &input, &input, Some(&ctx)).unwrap();
+    assert_eq!(
+        merged.project().unwrap()["snapshots"]["lib@file:lib"]["dependencies"]["member"],
+        "link:member"
+    );
+    roundtrip(&merged);
 }

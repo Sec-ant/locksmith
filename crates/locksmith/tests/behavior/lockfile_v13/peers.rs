@@ -1069,3 +1069,66 @@ fn a_new_name_cycle_can_shorten_a_different_importers_provider() {
     assert_eq!(result.project(), branch(true, true).project());
     roundtrip(&result);
 }
+
+#[test]
+fn a_hashed_nested_provider_stays_qualified_and_divergent_versions_conflict() {
+    let branch = |x: &str, y: &str| {
+        lock(
+            json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":0},
+            "projects":{".":{"dependencies":{"plugin":"1.0.0","engine":"1.0.0","host":"1.0.0","x":x,"y":y}}},
+            "packages":{
+                "plugin@1.0.0":{"integrity":"sha512-p","peerDependencies":{
+                    "x":{"specifier":"*","version":x},"y":{"specifier":"*","version":y},
+                    "engine":{"specifier":"*","version":"1.0.0"}}},
+                "engine@1.0.0":{"integrity":"sha512-e","peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},
+                "host@1.0.0":{"integrity":"sha512-h"},
+                format!("x@{x}"):{"integrity":"sha512-x"},format!("y@{y}"):{"integrity":"sha512-y"}
+            }}),
+        )
+    };
+    let base = branch("1.0.0", "1.0.0");
+    let ours = branch("2.0.0", "1.0.0");
+    let result = merge(&base, &ours, &branch("1.0.0", "2.0.0"), None).unwrap();
+    assert_eq!(result.project(), branch("2.0.0", "2.0.0").project());
+    roundtrip(&result);
+    assert!(matches!(
+        merge(&base, &ours, &branch("3.0.0", "1.0.0"), None),
+        Err(locksmith::LockfileError::Conflicts(_))
+    ));
+}
+
+#[test]
+fn a_shared_cyclic_provider_keeps_the_other_projects_selected_instance() {
+    let branch = |b: &str, c: &str| {
+        let app = |b: &str, c: &str| json!({"dependencies":{"a":"1.0.0","b":b,"c":c}});
+        let variant =
+            |b: &str, c: &str| json!({"peerDependencies":{"b":{"version":b},"c":{"version":c}}});
+        let mut variants = vec![variant("2.0.0", "1.0.0")];
+        if (b, c) != ("2.0.0", "1.0.0") {
+            variants.push(variant(b, c));
+        }
+        let mut doc = json!({"lockfileVersion":"13.0",
+        "projects":{"existing":app("2.0.0","1.0.0"),"changed":app(b,c)},
+        "packages":{
+            "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{"b":"*","c":"*"},"snapshots":variants},
+            "b@2.0.0":{"integrity":"sha512-b2","peerDependencies":{"a":{"specifier":"*","version":"1.0.0","with":{"b":"2.0.0","c":"1.0.0"}}}},
+            "c@1.0.0":{"integrity":"sha512-c"}
+        }});
+        if b == "1.0.0" {
+            doc["packages"]["b@1.0.0"] = json!({"integrity":"sha512-b1"});
+        }
+        if c == "2.0.0" {
+            doc["packages"]["c@2.0.0"] = json!({"integrity":"sha512-c2"});
+        }
+        lock(doc)
+    };
+    let merged = merge(
+        &branch("1.0.0", "1.0.0"),
+        &branch("2.0.0", "1.0.0"),
+        &branch("1.0.0", "2.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(merged.project(), branch("2.0.0", "2.0.0").project());
+    roundtrip(&merged);
+}
