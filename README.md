@@ -116,11 +116,11 @@ pnpm exec locksmith validate --workspace
 
 The workspace check reads local files, works outside Git, and never installs packages. It exits with `1` on a mismatch and `2` if a hook is unavailable or an input is unsupported. In a merge gate, validate the final candidate lockfile; `pnpm install --frozen-lockfile` still checks package availability and integrity.
 
-On POSIX, write a transitive override such as `file:a:/../x.tgz` as `file:./x.tgz`. Starting with pnpm 11.29 in the 11.x line and 12.23 in the 12.x line, a frozen install can interpret `a:` as a drive and look for a different archive. Locksmith reports the affected dependency when it cannot verify the intended archive.
+On POSIX, write a transitive override such as `file:a:/../x.tgz` as `file:./x.tgz`. Starting with pnpm 11.29 in the 11.x line and 12.23 in the 12.x line, a frozen install can interpret `a:` as a drive and look for a different archive. `locksmith` reports the affected dependency when it cannot verify the intended archive.
 
-When the competing overrides point to the same archive, an unrestricted selector such as `host>leaf@*` can verify it offline. If the rules point to different archives or depend on a range such as `host>leaf@^1`, Locksmith may need the original dependency group and range to check which archive a clean install would select.
+When the competing overrides point to the same archive, an unrestricted selector such as `host>leaf@*` can verify it offline. If the rules point to different archives or depend on a range such as `host>leaf@^1`, `locksmith` may need the original dependency group and range to check which archive a clean install would select.
 
-Use `locksmith validate --workspace --allow-network` to fetch that declaration on demand. The published distribution must match the lockfile integrity. Locksmith uses the declaration before package extensions or `readPackage` hooks change it. For a patched host, Locksmith also verifies that the patch leaves its `package.json` unchanged.
+Use `locksmith validate --workspace --allow-network` to fetch that declaration on demand. The published distribution must match the lockfile integrity. `locksmith` uses the declaration before package extensions or `readPackage` hooks change it. For a patched host, `locksmith` also verifies that the patch leaves its `package.json` unchanged.
 
 Workspace validation, revision repair, convergence, and the Git driver share an embedded QuickJS runtime for `pnpmfile` hooks. See [Hooks and compatibility](/docs/hooks-and-compatibility.md) for sandbox boundaries, `workspace:` link rules, and fresh-vs-frozen pnpm version differences.
 

@@ -22,7 +22,7 @@ pub struct ValidateOptions {
     pub no_orphans: bool,
     /// Fail if key ordering or YAML formatting diverges from the document format’s canonical output
     /// (preserving `overrides` internal key order).
-    /// The exact two-document separator from older Locksmith releases is also accepted.
+    /// The exact two-document separator from older releases of `locksmith` is also accepted.
     pub canonical: bool,
     /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
     /// key order; `None` uses the workspace/bootstrap version or defaults to pnpm 10–12).
