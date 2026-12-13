@@ -253,9 +253,9 @@
       if (chain.length && !major) throw Error('updateConfig requires the project pnpm version')
       if (major === 9 || major === 10 && minor < 8) return config
       if (!many && hasGlobal) chain = chain.filter(h => h !== hooks[0])
-      // pnpm 12 supplies its install command environment to the first hook.
+      // Native pnpm supplies its install environment to the first hook.
       // Subsequent hooks see the settings returned by the preceding one.
-      if (major === 12) config.extraEnv = minor >= 8 ? {npm_command: 'install'} : {}
+      if (major >= 12) config.extraEnv = major === 12 && minor < 8 ? {} : {npm_command: 'install'}
       for (const h of chain) {
         const values = {...config, dir: cwd, lockfileDir: cwd}
         const options = installOptions(values, 'updateConfig', true, __copiesConfig(functionSource(h.exported.updateConfig)))

@@ -865,3 +865,32 @@ fn unavailable_fs_calls_identify_the_read_only_hook_boundary() {
         assert!(!repo.0.path().join("diagnostic.txt").exists());
     }
 }
+
+#[test]
+fn pnpm_13_passes_the_expanded_graph_to_after_all_resolved() {
+    let repo = Repo::new();
+    repo.write("package.json",r#"{"private":true,"packageManager":"pnpm@13.0.0-alpha.0","dependencies":{"leaf":"1.0.0"}}"#);
+    repo.write("pnpm-workspace.yaml", "packages: []\npmOnFail: ignore\n");
+    let hook = r#"exports.hooks = {
+      updateConfig(config) {
+        if (config.extraEnv.npm_command !== 'install') throw Error('expected install environment')
+        return config
+      },
+      afterAllResolved(lock) {
+        if (lock.lockfileVersion !== '13.0' ||
+            lock.importers['.'].dependencies.leaf.version !== '1.0.0' ||
+            !lock.snapshots['leaf@1.0.0']) throw Error('expected expanded graph')
+        return lock
+      }
+    }"#;
+    repo.write(".pnpmfile.cjs", hook);
+    let lock = json!({"lockfileVersion":"13.0",
+        "settings":{"addMissingPeerTypes":true,"autoDedupe":true,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+            "excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"pnpmfileChecksum":sha256_hook(hook)},
+        "projects":{".":{"dependencies":{"leaf":"1.0.0"}}},
+        "packages":{"leaf@1.0.0":{"integrity":"sha512-leaf"}}
+    });
+    repo.write("pnpm-lock.yaml", &lock.to_string());
+    let out = repo.cmd(CLI, &["validate", "--workspace"]);
+    assert!(out.status.success(), "{}", report(&out));
+}
