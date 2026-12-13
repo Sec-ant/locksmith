@@ -180,20 +180,30 @@ impl Instances {
         let mut orphans: Vec<_> = (0..self.roots).collect();
         orphans.sort_by_key(|&i| &self.nodes[i].0);
         let mut stack = Vec::new();
+        let mut scoped = Vec::new();
         for start in (self.roots..self.nodes.len()).chain(orphans) {
             stack.push(start);
             while let Some(i) = stack.pop() {
                 if std::mem::replace(&mut visited[i], true) {
                     continue;
                 }
-                for scoped in [false, true] {
-                    for (name, &child) in &children[i] {
-                        if !visited[child] && name.starts_with('@') == scoped {
-                            parents[child].get_or_insert(i);
-                            stack.push(child);
-                        }
+                // pnpm orders children by (optional scope, bare name). The map
+                // already orders unscoped names, but '/' can reorder prefix scopes.
+                for (name, &child) in &children[i] {
+                    if visited[child] {
+                        continue;
+                    }
+                    parents[child].get_or_insert(i);
+                    if let Some((scope, bare)) =
+                        name.strip_prefix('@').and_then(|s| s.split_once('/'))
+                    {
+                        scoped.push((scope, bare, child));
+                    } else {
+                        stack.push(child);
                     }
                 }
+                scoped.sort_unstable();
+                stack.extend(scoped.drain(..).map(|(_, _, child)| child));
             }
         }
         parents

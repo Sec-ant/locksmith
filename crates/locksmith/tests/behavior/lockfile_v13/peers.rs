@@ -1132,3 +1132,33 @@ fn a_shared_cyclic_provider_keeps_the_other_projects_selected_instance() {
     assert_eq!(merged.project(), branch("2.0.0", "2.0.0").project());
     roundtrip(&merged);
 }
+
+#[test]
+fn peer_scope_walk_compares_scope_and_package_name_separately() {
+    // pnpm visits the last child first. The scope "a-b" sorts after "a",
+    // even though the full key "@a-b/q" would sort before "@a/p".
+    let branch = |host: &str| {
+        json!({
+            "integrity": format!("sha512-branch-{host}"),
+            "dependencies":{"host":host,"leaf":"1.0.0","peer":"1.0.0"}
+        })
+    };
+    let input = lock(json!({
+        "lockfileVersion":"13.0",
+        "projects":{".":{"dependencies":{"@a/p":"npm:left@1.0.0","@a-b/q":"npm:right@1.0.0"}}},
+        "packages":{
+            "left@1.0.0":branch("1.0.0"), "right@1.0.0":branch("2.0.0"),
+            "host@1.0.0":{"integrity":"sha512-one"},
+            "host@2.0.0":{"integrity":"sha512-two"},
+            "peer@1.0.0":{"integrity":"sha512-peer","peerDependencies":{"host":"*"},
+                "snapshots":[{"peerDependencies":{"host":{"version":"1.0.0"}}},
+                             {"peerDependencies":{"host":{"version":"2.0.0"}}}]},
+            "leaf@1.0.0":{"integrity":"sha512-leaf","peerDependencies":{"peer":{"specifier":"*","version":"1.0.0"}}}
+        }
+    }));
+    assert_eq!(
+        input.project().unwrap()["snapshots"]["right@1.0.0"]["dependencies"]["leaf"],
+        "1.0.0(peer@1.0.0(host@2.0.0))"
+    );
+    roundtrip(&input);
+}
