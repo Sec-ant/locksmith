@@ -409,7 +409,7 @@ fn directory_versions_without_ranges_are_checked_against_the_12_19_manifest() {
             }
         }),
     );
-    let check = |version: &str, range: &str| {
+    let check = |version: &str, dependencies: Value| {
         let config = WorkspaceConfig::from_pnpm_version(
             &json!({"lockfile":{"format":"v13"}}),
             &version.parse().unwrap(),
@@ -418,12 +418,18 @@ fn directory_versions_without_ranges_are_checked_against_the_12_19_manifest() {
         input.validate_workspace(
             &BTreeMap::from([(".".into(),json!({"dependencies":{"lib":"file:lib"}}))]),
             &BTreeSet::new(), &config, &BTreeMap::new(), Default::default(),
-            |_| Ok(Some(json!({"name":"lib","dependencies":{"a":range,"host":"1.0.0"},"peerDependencies":{"host":"*"},"dependenciesMeta":{"a":{"injected":true}}}))),
+            |_| Ok(Some(json!({"name":"lib","dependencies":dependencies,"peerDependencies":{"host":"*"},"dependenciesMeta":{"a":{"injected":true}}}))),
         )
     };
-    check("12.19.0", "^1").unwrap();
-    assert!(check("12.19.0", "^2").is_err());
-    assert!(check("12.22.0", "^1").is_err());
+    let deps = json!({"a":"^1","host":"1.0.0"});
+    check("12.19.0", deps.clone()).unwrap();
+    let mut changed = deps.clone();
+    changed["a"] = "^2".into();
+    assert!(check("12.19.0", changed).is_err());
+    let mut added = deps.clone();
+    added["new-child"] = "^1".into();
+    assert!(check("12.19.0", added).is_err());
+    assert!(check("12.22.0", deps).is_err());
 }
 
 #[test]
@@ -849,4 +855,82 @@ fn published_pins_use_the_effective_exclusions_of_the_target_format() {
         "1.0.0"
     );
     roundtrip(&result);
+}
+
+#[test]
+fn directory_pins_resolve_workspace_catalog_and_local_specs_from_their_own_roots() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"catalog":{"a":"^1"}}),
+        &"12.19.0".parse().unwrap(),
+    )
+    .unwrap();
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,
+            "excludeLinksFromLockfile":false,"catalogs":{"default":{"a":{"specifier":"^1","version":"1.0.0"}}}},
+            "projects":{
+                ".":{"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}},
+                "lib":{"dependencies":{"a":"catalog:","via":"workspace:member@*","local":{"specifier":"file:../local","version":"file:local"}}},
+                "member":{"name":"member"},"local":{}
+            },"packages":{
+                "a@1.0.0":{"integrity":"sha512-a"},"local@file:local":{},
+                "lib@file:lib":{"dependencies":{"a":"1.0.0","via":"link:member","local":"file:local"}}
+            }
+        }),
+    );
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}}),
+        ),
+        (
+            "lib".into(),
+            json!({"name":"lib","version":"1.0.0","dependencies":{"a":"catalog:","via":"workspace:member@*","local":"file:../local"}}),
+        ),
+        ("member".into(), json!({"name":"member","version":"1.0.0"})),
+        ("local".into(), json!({"name":"local","version":"1.0.0"})),
+    ]);
+    input
+        .validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn directory_pins_do_not_reinterpret_a_recorded_link_relative_to_the_package() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.19.0".parse().unwrap(),
+    )
+    .unwrap();
+    let check = |spec: &str, reference: &str| {
+        let input = lock(
+            json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                "projects":{".":{"dependencies":{"lib":"file:lib"}}},"packages":{"lib@file:lib":{"dependencies":{"member":reference}}}
+            }),
+        );
+        input.validate_workspace_with(
+            &locksmith::WorkspaceValidation {
+                manifests: &BTreeMap::from([(
+                    ".".into(),
+                    json!({"dependencies":{"lib":"file:lib"}}),
+                )]),
+                external_members: &BTreeSet::new(),
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                lockfile_dir: Some(std::path::Path::new("/workspace")),
+                registry: None,
+            },
+            Default::default(),
+            |_| Ok(Some(json!({"name":"lib","dependencies":{"member":spec}}))),
+        )
+    };
+    check("link:../member", "link:member").unwrap();
+    check("link:/workspace/member", "link:member").unwrap();
+    assert!(check("link:../member", "link:../member").is_err());
 }

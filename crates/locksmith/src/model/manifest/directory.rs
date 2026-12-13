@@ -10,6 +10,7 @@ pub(crate) fn check_directory(
     package: &Value,
     overrides: &Overrides<'_>,
     lockfile_dir: Option<&std::path::Path>,
+    workspace: &crate::model::workspace_links::FrozenWorkspace<'_>,
 ) -> Result<(), LockfileError> {
     for group in [
         "dependencies",
@@ -25,7 +26,7 @@ pub(crate) fn check_directory(
             return Err(LockfileError::InvalidManifest(id.into()));
         }
     }
-    let declared = specifiers(id, manifest, package, overrides, lockfile_dir)?;
+    let declared = specifiers(id, manifest, package, overrides, lockfile_dir, workspace)?;
     let (peers, meta) =
         peer_declarations(id, manifest, &declared["optionalDependencies"], overrides)?;
     let empty = json!({});
@@ -51,6 +52,7 @@ fn specifiers(
     package: &Value,
     overrides: &Overrides<'_>,
     lockfile_dir: Option<&std::path::Path>,
+    workspace: &crate::model::workspace_links::FrozenWorkspace<'_>,
 ) -> Result<Value, LockfileError> {
     let bundled = ["bundledDependencies", "bundleDependencies"]
         .into_iter()
@@ -114,9 +116,23 @@ fn specifiers(
                 if recorded.is_null() && package["peerDependencies"].get(name).is_some() {
                     continue;
                 }
-                if recorded.as_str().is_some_and(|pin| {
-                    super::pin::range_accepts(name, &effective, pin, overrides.config)
-                }) {
+                if let Some(pin) = recorded.as_str() {
+                    if !workspace.directory_pin_matches(
+                        overrides.document,
+                        id,
+                        name,
+                        &effective,
+                        pin,
+                        lockfile_dir,
+                    )? {
+                        return Err(mismatch(
+                            id,
+                            "workspace",
+                            format!(
+                                "{name}: snapshot pin {pin} does not satisfy {effective} declared in {id}"
+                            ),
+                        ));
+                    }
                     declared[target][name] = recorded.clone();
                     continue;
                 }

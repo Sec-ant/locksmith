@@ -394,7 +394,7 @@ fn shared_snapshot_expansion_is_bounded_across_packages() {
     let variants: Vec<_> = (0..1024)
         .map(|i| json!({"peerDependencies":{"host":{"version":format!("1.0.{i}")}}}))
         .collect();
-    let record = json!({"integrity":"sha512-local","dependencies":{"child":"1.0.0"},"id":shared,
+    let record = json!({"integrity":"sha512-local","dependencies":{"child":"1.0.0"},"id":shared,"unboundPeerDependencies":["outside"],
        "peerDependencies":{"host":"*"},"snapshots":variants});
     let input = json!({"lockfileVersion":"13.0","projects":{".":{}},
        "packages":{"a@1.0.0":record,"b@1.0.0":record}});

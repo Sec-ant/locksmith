@@ -49,20 +49,17 @@ fn sync_directory_specifiers(
             .into_iter()
             .flatten()
         {
-            let dep = &project[group][name];
-            if let Some((child, version)) = body[group][name].as_str().zip(dep["version"].as_str())
-                && let Some(request) = dep["specifier"].as_str()
-                && (pin::package_or_link(child) == pin::package_or_link(version)
-                    || pin::range_accepts(name, request, child, config))
+            // The resolved edge may be a peer shadowing the package's own
+            // dependency. Only the original 12.19 encoding stores pins here.
+            let effective = if pins_only {
+                body[group][name].as_str().map(pin::package_or_link)
+            } else {
+                project[group][name]["specifier"].as_str()
+            };
+            if let Some(request) = effective
+                && spec != request
             {
-                let effective = if pins_only {
-                    pin::package_or_link(child)
-                } else {
-                    request
-                };
-                if spec != effective {
-                    *spec = effective.into();
-                }
+                *spec = request.into();
             }
         }
     }

@@ -412,7 +412,7 @@ pub(crate) fn check_manifest(
                         .get(name.as_str())
                         .is_some_and(|(g, s)| *g == group && s == specifier)
                 {
-                    ws.check_pin(document, importer, name, specifier, version)?;
+                    ws.check_pin(document, importer, name, specifier, version, importer)?;
                 }
                 if version.starts_with("link:") {
                     continue;

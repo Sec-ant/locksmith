@@ -213,6 +213,7 @@ impl<'a> FrozenWorkspace<'a> {
         name: &str,
         specifier: &str,
         version: &str,
+        link_base: &str,
     ) -> Result<(), LockfileError> {
         let effective = self.links.catalog_specifier(name, specifier)?;
 
@@ -234,7 +235,7 @@ impl<'a> FrozenWorkspace<'a> {
             {
                 let (package, range) = self.links.config.registry_request(name, effective);
                 if self.links.config.valid_range(range) {
-                    let target = self.projects.resolve(importer, path);
+                    let target = self.projects.resolve(link_base, path);
                     if !self.range_link_matches(&target, package, range)? {
                         return Err(mismatch());
                     }
@@ -243,7 +244,7 @@ impl<'a> FrozenWorkspace<'a> {
             return Ok(());
         };
         let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
-            (graph::linked_importer(importer, path), None)
+            (graph::linked_importer(link_base, path), None)
         } else {
             let (key, _) = super::schema::resolve_snapshot_record(
                 name,
@@ -307,6 +308,54 @@ impl<'a> FrozenWorkspace<'a> {
         if fits { Ok(()) } else { Err(mismatch()) }
     }
 
+    // In a 12.19 directory, declarations are relative to the package but
+    // snapshot links and file locators are rooted at the lockfile.
+    pub(crate) fn directory_pin_matches(
+        &self,
+        document: &Value,
+        id: &str,
+        name: &str,
+        specifier: &str,
+        version: &str,
+        lockfile_dir: Option<&std::path::Path>,
+    ) -> Result<bool, LockfileError> {
+        let spec = self.links.catalog_specifier(name, specifier)?;
+        if spec.starts_with("workspace:") {
+            self.check_pin(document, id, name, spec, version, ".")?;
+            return Ok(true);
+        }
+        if let Some(path) = spec
+            .strip_prefix("file:")
+            .or_else(|| spec.strip_prefix("link:"))
+        {
+            let recorded = version.strip_prefix("link:").or_else(|| {
+                spec.strip_prefix("file:")?;
+                pin::package_key(version).strip_prefix("file:")
+            });
+            let target = match local_path_identity(path) {
+                LocalPathIdentity::Workspace(relative) => graph::linked_importer(id, &relative),
+                _ => path.to_owned(),
+            };
+            return Ok(recorded.is_some_and(|pin| {
+                same_file_target(
+                    &target,
+                    pin,
+                    lockfile_dir.map(|lockfile_dir| FileRoots {
+                        lockfile_dir,
+                        home_dir: None,
+                    }),
+                )
+            }));
+        }
+        Ok(super::catalog::accepts_pin(
+            name,
+            specifier,
+            version,
+            document,
+            self.links.config,
+        ))
+    }
+
     pub(crate) fn check_directories(
         &self,
         document: &Value,
@@ -338,7 +387,14 @@ impl<'a> FrozenWorkspace<'a> {
                     .ok_or_else(|| mismatch(&id, "workspace", "missing directory package"))?;
                 &disk
             };
-            super::manifest::check_directory(&id, manifest, package, overrides, lockfile_dir)?;
+            super::manifest::check_directory(
+                &id,
+                manifest,
+                package,
+                overrides,
+                lockfile_dir,
+                self,
+            )?;
         }
         Ok(())
     }

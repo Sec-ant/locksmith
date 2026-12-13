@@ -807,8 +807,11 @@ fn a_hash_can_mix_a_cyclic_peer_with_a_qualified_provider() {
     let branch = |d: &str, e: &str| {
         lock(
             json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":0},
-                "projects":{".":{"dependencies":{"a":"1.0.0","b":"1.0.0","c":"1.0.0","d":d,"e":e}}},
+                "projects":{".":{"dependencies":{"wrapper":"1.0.0","a":"1.0.0","b":"1.0.0","c":"1.0.0","d":d,"e":e}}},
                 "packages":{
+                    "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"a":"1.0.0"},
+                        "peerDependencies":{"b":{"below":true,"version":"1.0.0"},
+                            "c":{"below":true,"version":"1.0.0"},"e":{"below":true,"version":e}}},
                     "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{
                         "b":{"specifier":"*","version":"1.0.0"},
                         "c":{"specifier":"*","version":"1.0.0"},
