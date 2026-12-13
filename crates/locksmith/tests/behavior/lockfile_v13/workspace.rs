@@ -1292,6 +1292,10 @@ fn directory_targets_use_the_catalog_range_and_real_local_member() {
     };
     check("catalog:", "1.1.0", "1.0.0", false).unwrap();
     assert!(check("catalog:", "2.0.0", "1.0.0", false).is_err());
+    check("workspace:../member", "link:member", "1.0.0", false).unwrap();
+    check("workspace:../member", "file:member", "1.0.0", true).unwrap();
+    assert!(check("workspace:../member", "link:member", "1.0.0", true).is_err());
+    assert!(check("workspace:../member", "file:member", "1.0.0", false).is_err());
     check("../member", "file:member", "1.0.0", true).unwrap();
     assert!(check("../member", "file:other", "1.0.0", true).is_err());
     assert!(check("../member", "file:member", "1.0.0", false).is_err());
@@ -1535,6 +1539,14 @@ fn an_importer_pin_cannot_substitute_for_a_different_directory_request() {
     let absent = repair(json!({})).unwrap();
     assert!(
         absent.project().unwrap()["snapshots"]["lib@file:lib"]
+            .get("optionalDependencies")
+            .is_none()
+    );
+    // An explicitly declared optional child can also be absent from
+    // this installation even when its importer carries a pin.
+    let omitted = repair(json!({"optionalDependencies":{"a":{"specifier":"^2"}}})).unwrap();
+    assert!(
+        omitted.project().unwrap()["snapshots"]["lib@file:lib"]
             .get("optionalDependencies")
             .is_none()
     );

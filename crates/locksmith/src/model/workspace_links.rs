@@ -184,6 +184,26 @@ fn link_directory(id: &str, package: &Value) -> String {
     }
 }
 
+fn directory_target<'d>(
+    document: &'d Value,
+    name: &str,
+    version: &str,
+) -> Option<(&'d str, &'d str)> {
+    let (key, _) = super::schema::resolve_snapshot_record(
+        name,
+        pin::SnapshotLocator::from_raw(version)?,
+        graph::section(document, "snapshots"),
+        &mut String::new(),
+    )?;
+    let (package, locator) = pin::package_parts(key.into_str())?;
+    let resolution = &document["packages"][key.package().as_str()]["resolution"];
+    if resolution["type"] != "directory" {
+        return None;
+    }
+    let (path, _) = recorded_file(resolution, locator)?;
+    Some((package, path))
+}
+
 type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
 
 pub(crate) struct FrozenWorkspace<'a> {
@@ -246,25 +266,30 @@ impl<'a> FrozenWorkspace<'a> {
             }
             return Ok(());
         };
+        if self.workspace_pin_matches(document, importer, name, request, version, link_base) {
+            Ok(())
+        } else {
+            Err(mismatch())
+        }
+    }
+
+    fn workspace_pin_matches(
+        &self,
+        document: &Value,
+        importer: &str,
+        name: &str,
+        request: &str,
+        version: &str,
+        link_base: &str,
+    ) -> bool {
         let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
             (graph::linked_importer(link_base, path), None)
-        } else {
-            let (key, _) = super::schema::resolve_snapshot_record(
-                name,
-                pin::SnapshotLocator::from_raw(version).ok_or_else(mismatch)?,
-                graph::section(document, "snapshots"),
-                &mut String::new(),
-            )
-            .ok_or_else(mismatch)?;
-            let (package, locator) = pin::package_parts(key.into_str()).ok_or_else(mismatch)?;
-            let resolution = &document["packages"][key.package().as_str()]["resolution"];
-            if resolution["type"] != "directory" {
-                return Err(mismatch());
-            }
-            let (path, _) = recorded_file(resolution, locator).ok_or_else(mismatch)?;
+        } else if let Some((package, path)) = directory_target(document, name, version) {
             (graph::linked_importer(".", path), Some(package))
+        } else {
+            return false;
         };
-        let fits = if request.starts_with('.') {
+        if request.starts_with('.') {
             target == graph::linked_importer(importer, request)
                 && pinned_name
                     .zip(
@@ -307,8 +332,7 @@ impl<'a> FrozenWorkspace<'a> {
                                     )
                             })
                     })
-        };
-        if fits { Ok(()) } else { Err(mismatch()) }
+        }
     }
 
     fn range_link_matches(&self, id: &str, name: &str, range: &str) -> Result<bool, LockfileError> {

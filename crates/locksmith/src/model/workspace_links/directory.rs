@@ -177,15 +177,18 @@ impl Directory<'_> {
         let injected = self.manifest["dependenciesMeta"][name]["injected"] == true;
         let workspace_file = injected || config.resolution.inject_workspace_packages;
         let check_mode = !self.pins_only && config.runner_semantics().checks_directory_injection();
-        if spec.starts_with("workspace:") {
+        if let Some(request) = spec.strip_prefix("workspace:") {
             if check_mode && workspace_file == version.starts_with("link:") {
                 return Ok(false);
             }
-            return match workspace.check_pin(self.document, self.id, name, spec, version, ".") {
-                Ok(()) => Ok(true),
-                Err(LockfileError::ManifestMismatch { .. }) => Ok(false),
-                Err(error) => Err(error),
-            };
+            return Ok(workspace.workspace_pin_matches(
+                self.document,
+                self.id,
+                name,
+                request.trim(),
+                version,
+                ".",
+            ));
         }
         // Declarations start in the package; snapshot locators start at the lockfile.
         let link = version.strip_prefix("link:");
