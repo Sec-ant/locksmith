@@ -83,6 +83,12 @@ impl Bindings {
             || entries(doc, "snapshots").all(|(key, _)| self.same_snapshot(other, kind, key))
     }
 
+    pub(crate) fn restore(&mut self, kind: DocumentKind, restored: Table) {
+        if !restored.is_empty() {
+            Arc::make_mut(self.0.entry(kind).or_default()).extend(restored);
+        }
+    }
+
     pub(crate) fn table(&self, kind: DocumentKind) -> Option<&Table> {
         self.0.get(&kind).map(Arc::as_ref)
     }

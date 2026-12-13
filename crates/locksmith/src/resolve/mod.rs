@@ -53,6 +53,7 @@ struct RepairedSnapshot {
     body: Value,
     package: Value,
     peers: PeerChanges,
+    exposed_peers: BTreeSet<String>,
     extended: bool,
 }
 
@@ -92,8 +93,15 @@ pub(crate) fn resolve(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
+    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::Select(bootstrap), None)
+    resolve_sources(
+        locks,
+        context,
+        Bootstrap::Select(bootstrap),
+        None,
+        read_linked,
+    )
 }
 
 pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], LockfileError> {
@@ -108,8 +116,15 @@ pub(crate) fn resolve_project(
     locks: [&Lockfile; 3],
     projects: [&Value; 3],
     context: &MergeContext<'_>,
+    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::ProjectOnly(projects), None)
+    resolve_sources(
+        locks,
+        context,
+        Bootstrap::ProjectOnly(projects),
+        None,
+        read_linked,
+    )
 }
 
 struct MissingRequests<'a> {
@@ -155,6 +170,7 @@ pub(crate) fn resolve_with_requests(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
+    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
 ) -> Result<Lockfile, Vec<LockfileError>> {
     let mut additional = Vec::new();
     resolve_sources(
@@ -162,6 +178,7 @@ pub(crate) fn resolve_with_requests(
         context,
         Bootstrap::Select(bootstrap),
         Some(&mut additional),
+        read_linked,
     )
     .map_err(|first| {
         let collect = matches!(
@@ -193,6 +210,7 @@ pub(crate) fn converge_upgrade(
             [baseline, baseline, &current],
             context,
             Bootstrap::Migration { lockfile_dir },
+            None,
             None,
         )?;
         if next.documents_equal(&current) {
@@ -238,6 +256,7 @@ fn resolve_sources(
     context: &MergeContext<'_>,
     bootstrap: Bootstrap<'_>,
     mut additional: Option<&mut Vec<LockfileError>>,
+    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
 ) -> Result<Lockfile, LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("resolve_sources");
@@ -451,7 +470,7 @@ fn resolve_sources(
         output["importers"] = Value::Object(selected.records);
         #[cfg(feature = "bench-profile")]
         let assembly_span = crate::profile::span("resolve_assembly");
-        let extended = assembly::assemble(
+        let assembly = assembly::assemble(
             &mut output,
             &sources,
             &mut peers,
@@ -468,8 +487,11 @@ fn resolve_sources(
             &sources,
             &peers,
             branch_order,
-            extended,
-            lockfile_dir,
+            &assembly,
+            directories::Inputs {
+                lockfile_dir,
+                read_linked,
+            },
         )?;
         let mut documents = BTreeMap::new();
         if let Some(env) = environment.clone() {
@@ -527,8 +549,8 @@ fn finalize_project(
     sources: &GraphSources<'_>,
     peers: &peer::Merger<'_>,
     branch_order: [usize; 3],
-    extended: bool,
-    lockfile_dir: Option<&std::path::Path>,
+    assembly: &assembly::Assembly,
+    directories: directories::Inputs<'_>,
 ) -> Result<(), LockfileError> {
     let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
@@ -575,14 +597,13 @@ fn finalize_project(
         output,
         context.manifests,
         &sources.final_rules,
-        lockfile_dir,
+        directories,
         None,
         |key| {
             peers
                 .origin_side(key)
-                .into_iter()
-                .chain(sources.order)
-                .find_map(|side| peers.selected_peers(side, peers.origin_key(key)))
+                .or_else(|| assembly.sides.get(key).copied())
+                .and_then(|side| peers.selected_peers(side, peers.origin_key(key)))
                 .and_then(|row| row.bindings)
         },
     )?
@@ -595,7 +616,7 @@ fn finalize_project(
     ) {
         output["time"] = times;
     }
-    if extended || context.configuration.auto_dedupe_for(output) {
+    if assembly.extended || context.configuration.auto_dedupe_for(output) {
         graph::refresh_optional(output)?;
     } else {
         graph::refresh_merged_optional(output, docs)?;
@@ -607,7 +628,7 @@ fn finalize_project(
             output,
             context.configuration,
             context.registry,
-            lockfile_dir,
+            directories.lockfile_dir,
             Some(context.patches),
         )?;
     }

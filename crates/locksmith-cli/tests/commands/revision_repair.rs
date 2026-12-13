@@ -644,3 +644,71 @@ fn repair_preserves_unreachable_metadata_gaps_during_after_all_resolved() {
         report(&out)
     );
 }
+
+#[test]
+fn non_member_directory_pins_use_the_requested_revision_or_standalone_tree() {
+    let repo = Repo::new();
+    let root = json!({"packageManager":"pnpm@12.29.0","dependencies":{"lib":"workspace:*"},
+        "dependenciesMeta":{"lib":{"injected":true}}});
+    let lib = json!({"name":"lib","version":"1.0.0","dependencies":{"a":"^1"},
+        "dependenciesMeta":{"a":{"injected":true}}});
+    let cfg = json!({"packages":["lib"],"pmOnFail":"ignore","dedupeInjectedDeps":false,"lockfile":{"format":"v13"}});
+    let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+        "dedupeInjectedDeps":false,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":{"dependencies":root["dependencies"],"dependenciesMeta":root["dependenciesMeta"]},
+            "lib":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0","injected":true}}}},
+        "packages":{"lib@file:lib":{"dependencies":{"a":{"specifier":"^1","version":"file:vendor","injected":true}}},
+            "a@file:vendor":{},"a@1.0.0":{"integrity":"sha512-a"}}});
+    repo.write("package.json", &root.to_string());
+    repo.write("lib/package.json", &lib.to_string());
+    repo.write("pnpm-workspace.yaml", &cfg.to_string());
+    repo.write("pnpm-lock.yaml", &doc.to_string());
+    repo.write("vendor/package.json", r#"{"name":"a","version":"1.0.0"}"#);
+    repo.commit("local pin is compatible");
+    let context = json!({"target":"ours","configuration":cfg,"configurations":[cfg,cfg,cfg],
+        "manifests":{".":root,"lib":lib}});
+    repo.write("context.json", &context.to_string());
+    let run = |args: &[&str], expected: &str| {
+        let result = repo.cmd(CLI, args);
+        assert!(result.status.success(), "{}", report(&result));
+        assert_eq!(
+            graph(&result.stdout)["snapshots"]["lib@file:lib"]["dependencies"]["a"],
+            expected
+        );
+    };
+    let lock = "pnpm-lock.yaml";
+    let merge = ["merge", lock, lock, lock, "--context", "context.json"];
+    run(&merge, "file:vendor");
+    repo.write("vendor/package.json", r#"{"name":"a","version":"2.0.0"}"#);
+    run(&["repair", "HEAD"], "file:vendor");
+    run(&["repair", lock, "--context", "context.json"], "1.0.0");
+    run(&merge, "1.0.0");
+    let vendor = repo.0.path().join("vendor");
+    fs::remove_file(vendor.join("package.json")).unwrap();
+    let invalid = repo.cmd(CLI, &merge);
+    assert!(
+        !invalid.status.success() && invalid.stdout.is_empty(),
+        "{}",
+        report(&invalid)
+    );
+    fs::remove_dir(&vendor).unwrap();
+    run(&merge, "file:vendor");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        write_input(
+            outside.path(),
+            "package.json",
+            json!({"name":"a","version":"1.0.0"}),
+        );
+        symlink(outside.path(), &vendor).unwrap();
+        assert!(!repo.cmd(CLI, &merge).status.success());
+        fs::remove_file(&vendor).unwrap();
+        symlink("vendor", &vendor).unwrap();
+        assert!(!repo.cmd(CLI, &merge).status.success());
+        let nested = doc.to_string().replace("file:vendor", "file:vendor/child");
+        repo.write(lock, &nested);
+        assert!(!repo.cmd(CLI, &merge).status.success());
+    }
+}

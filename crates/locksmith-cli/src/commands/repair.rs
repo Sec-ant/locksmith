@@ -53,6 +53,7 @@ pub(super) fn run(
     )?;
     hooks.manifests(&mut manifests)?;
     EffectiveWorkspace {
+        linked: Default::default(),
         lockfile_dir: std::env::current_dir()?,
         manifests,
         config,
@@ -154,6 +155,7 @@ pub(super) fn from_file(
         _ => Some(Hooks::default()),
     };
     EffectiveWorkspace {
+        linked: Default::default(),
         lockfile_dir: if standalone {
             super::lockfile_parent(Path::new(reference)).canonicalize()?
         } else {
@@ -174,6 +176,7 @@ pub(super) fn from_file(
 /// Both adapters supply effective workspace declarations. Only a matching hook
 /// session can process registry publications or check the final lock.
 struct EffectiveWorkspace {
+    linked: crate::resolution::LinkedManifests,
     lockfile_dir: std::path::PathBuf,
     manifests: BTreeMap<String, Value>,
     config: WorkspaceConfig,
@@ -186,6 +189,31 @@ struct EffectiveWorkspace {
 }
 
 impl EffectiveWorkspace {
+    fn apply(
+        &self,
+        input: &RepairInput,
+        context: &RepairContext<'_, Option<ParentRef<'_>>>,
+        git: Option<&mut GitSource>,
+    ) -> std::result::Result<Lockfile, LockfileError> {
+        let Some(hooks) = self.hooks.as_ref() else {
+            return input.apply_effective_with_parent_slots(context);
+        };
+        let mut git = git;
+        let read = self.linked.reader(hooks, |id| match git.as_deref_mut() {
+            Some(source) => workspace::linked::tracked(
+                &mut source.blobs,
+                &source.commit,
+                &source.prefix,
+                source.depth,
+                id,
+            ),
+            None => {
+                workspace::linked::working(&self.lockfile_dir, &self.lockfile_dir, &self.config, id)
+            }
+        });
+        input.apply_with_linked_manifests(context, read)
+    }
+
     fn repair(
         self,
         text: String,
@@ -228,7 +256,7 @@ impl EffectiveWorkspace {
             input
         };
         let context = workspace.with_parents(&independent);
-        let result = match input.apply_effective_with_parent_slots(&context) {
+        let result = match self.apply(&input, &context, git.as_mut()) {
             Err(unresolved @ LockfileError::ResolutionRequired { .. }) => {
                 input.validate_bootstrap(&workspace)?;
                 let complete = !self.parents.is_empty()
@@ -252,7 +280,7 @@ impl EffectiveWorkspace {
                 } else {
                     selected = select_parents(&self.parents, &independent, &from_git)?;
                     with_parents.parents = &selected;
-                    input.apply_effective_with_parent_slots(&with_parents)
+                    self.apply(&input, &with_parents, git.as_mut())
                 };
                 match local {
                     Err(LockfileError::ResolutionRequired { .. }) if allow_network => {
@@ -282,15 +310,15 @@ impl EffectiveWorkspace {
         &self,
         input: &RepairInput,
         context: RepairContext<'_, Option<ParentRef<'_>>>,
-        git: Option<GitSource>,
+        mut git: Option<GitSource>,
         ui: &Ui,
     ) -> Result<Lockfile> {
         let hooks = self.hooks.as_ref().ok_or(
             "effective context does not match the revision's pnpmfile inputs for registry publications",
         )?;
-        let revision = if let Some(mut git) = git {
+        let revision = if let Some(git) = &mut git {
             git.replay_members(hooks)?;
-            Some((git.commit, format!("{}.npmrc", git.prefix)))
+            Some((git.commit.clone(), format!("{}.npmrc", git.prefix)))
         } else {
             None
         };
@@ -310,12 +338,15 @@ impl EffectiveWorkspace {
             self.config.pnpm_version.as_ref(),
             ui,
             |registry| {
-                input
-                    .apply_effective_with_parent_slots(&RepairContext {
+                self.apply(
+                    input,
+                    &RepairContext {
                         registry,
                         ..context
-                    })
-                    .map_err(|e| vec![e])
+                    },
+                    git.as_mut(),
+                )
+                .map_err(|e| vec![e])
             },
         )
     }

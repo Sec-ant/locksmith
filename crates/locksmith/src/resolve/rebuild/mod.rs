@@ -24,12 +24,20 @@ use crate::{
 struct PeerRoles<'a> {
     packages: &'a Map<String, Value>,
     selected: HashMap<&'a str, graph::SelectedPeers<'a>>,
+    exposed: &'a PeerRequirements,
 }
 
 impl PeerRoles<'_> {
     fn direct(&self, key: &str, name: &str) -> bool {
         // A new edge has no selection yet. Its role follows the final
         // declaration, as it does in formats without per-instance bindings.
+        if self
+            .exposed
+            .get(key)
+            .is_some_and(|names| names.contains(name))
+        {
+            return true;
+        }
         self.selected
             .get(key)
             .and_then(|peers| peers.direct(name))
@@ -46,6 +54,7 @@ pub(super) fn rebuild(
     peers: &mut peer::Merger<'_>,
     changes: PeerChanges,
     config: &WorkspaceConfig,
+    exposed: &PeerRequirements,
     source: impl Fn(&str) -> Option<usize>,
 ) -> Result<Vec<String>, LockfileError> {
     let mut snapshots = std::mem::take(
@@ -75,7 +84,11 @@ pub(super) fn rebuild(
     } else {
         HashMap::new()
     };
-    let roles = PeerRoles { packages, selected };
+    let roles = PeerRoles {
+        packages,
+        selected,
+        exposed,
+    };
     let original_roots: BTreeMap<_, _> = importers
         .iter()
         .map(|(id, record)| (id.clone(), importer_scopes::root_pins(record)))

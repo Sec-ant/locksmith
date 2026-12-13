@@ -26,13 +26,21 @@ impl ContextualMerge<'_> {
     /// # Errors
     /// Returns the contextual errors described by [`crate::merge`].
     pub fn merge(&self, context: &MergeContext<'_>) -> Result<Lockfile, LockfileError> {
+        self.merge_inner(context, None)
+    }
+
+    fn merge_inner(
+        &self,
+        context: &MergeContext<'_>,
+        read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+    ) -> Result<Lockfile, LockfileError> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap),
-            inputs => alternatives::resolve(inputs, context, self.bootstrap),
+            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap, read_linked),
+            inputs => alternatives::resolve(inputs, context, self.bootstrap, read_linked),
         }
     }
 
@@ -45,13 +53,42 @@ impl ContextualMerge<'_> {
         &self,
         context: &MergeContext<'_>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
+        self.requests(context, None, true)
+    }
+
+    /// Merge using effective manifests for linked directories outside the member set.
+    /// The reader returns `None` for an absent directory in a sparse checkout.
+    ///
+    /// # Errors
+    /// Propagates reader errors and the errors of [`Self::merge_with_requests`].
+    pub fn merge_with_linked_manifests(
+        &self,
+        context: &MergeContext<'_>,
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+    ) -> Result<Lockfile, Vec<LockfileError>> {
+        self.requests(context, Some(&read_linked), context.registry.is_some())
+    }
+
+    fn requests(
+        &self,
+        context: &MergeContext<'_>,
+        read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+        collect: bool,
+    ) -> Result<Lockfile, Vec<LockfileError>> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] => crate::resolve::resolve_with_requests([b, o, t], context, self.bootstrap),
-            _ => self.merge(context).map_err(|error| vec![error]),
+            ] if collect => crate::resolve::resolve_with_requests(
+                [b, o, t],
+                context,
+                self.bootstrap,
+                read_linked,
+            ),
+            _ => self
+                .merge_inner(context, read_linked)
+                .map_err(|error| vec![error]),
         }
     }
 }
@@ -147,7 +184,11 @@ impl MergeContext<'_> {
         &self,
         locks: [&Lockfile; 3],
     ) -> Result<Lockfile, Vec<LockfileError>> {
-        crate::resolve::resolve_with_requests(locks, self, None)
+        ContextualMerge {
+            inputs: locks.map(MergeInput::Parsed),
+            bootstrap: None,
+        }
+        .merge_with_requests(self)
     }
 }
 

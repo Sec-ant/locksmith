@@ -1936,3 +1936,233 @@ fn overriding_a_sibling_rebinds_a_selected_optional_peer_without_a_range() {
     );
     roundtrip(&result);
 }
+
+#[test]
+fn repair_restores_the_direct_peer_of_a_missing_injected_instance() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root = json!({"dependencies":{"host":"1.0.0","lib":"file:lib"}});
+    let manifests = BTreeMap::from([
+        (".".into(), root),
+        (
+            "lib".into(),
+            json!({"name":"lib","dependencies":{"host":"^2"},"peerDependencies":{"host":"*"}}),
+        ),
+    ]);
+    let mut doc = json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":{"dependencies":{"host":"1.0.0","lib":{"specifier":"file:lib","with":{"host":"1.0.0"}}}},
+                   "lib":{"dependencies":{"host":{"specifier":"^2","version":"2.0.0"}}}},
+        "packages":{"lib@file:lib":{"dependencies":{"host":{"specifier":"^2","version":"1.0.0"}},
+                   "peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},
+                   "host@1.0.0":{"integrity":"sha512-host-1"},"host@2.0.0":{"integrity":"sha512-host-2"}}});
+    let parent = lock(doc.clone());
+    // A missing compact package entry cannot decode a `with` selector.
+    // The damaged input still records the exact instance reference.
+    doc["projects"]["."]["dependencies"]["lib"]["version"] =
+        parent.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"].clone();
+    doc["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lib@file:lib");
+    let repaired = locksmith::repair(
+        &doc.to_string(),
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    let lib = parent.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["snapshots"][format!("lib@{lib}")]["dependencies"]["host"],
+        "1.0.0"
+    );
+    assert_eq!(roundtrip(&repaired), roundtrip(&parent));
+}
+
+#[test]
+fn removing_an_ordinary_fallback_binds_the_exposed_peer_from_the_importer() {
+    use locksmith::{MergeContext, MergeTarget, RegistryMetadata, RegistryRequest};
+    let config = |rules: Value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"overrides":rules}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let before = config(json!({}));
+    let after = config(json!({"plugin>host:optional":"-"}));
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let root = json!({"dependencies":{"plugin":"1.0.0","host":"2.0.0"}});
+    let manifests = BTreeMap::from([(".".into(), root.clone())]);
+    let base = lock(json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root},"packages":{
+            "plugin@1.0.0":{"integrity":integrity,"optionalDependencies":{"host":"1.0.0"},
+                            "peerDependencies":{"host":"*"}},
+            "host@1.0.0":{"integrity":integrity},"host@2.0.0":{"integrity":integrity}}}));
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Manifest {
+                name: "plugin".into(),
+                version: "1.0.0".into(),
+            },
+            json!({"name":"plugin","version":"1.0.0","optionalDependencies":{"host":"1.0.0"},
+               "peerDependencies":{"host":"*"},"dist":{"integrity":integrity,
+               "tarball":"https://example.org/plugin/-/plugin-1.0.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let merged = merge(
+        &base,
+        &base,
+        &base,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &after,
+            configurations: [&before; 3],
+            patches: &BTreeMap::new(),
+            registry: Some(&registry),
+        }),
+    )
+    .unwrap();
+    let project = merged.project().unwrap();
+    let plugin = &project["snapshots"]["plugin@1.0.0(host@2.0.0)"];
+    assert_eq!(plugin["dependencies"]["host"], "2.0.0");
+    assert!(plugin.get("transitivePeerDependencies").is_none());
+    let written = Lockfile::parse(&merged.to_yaml(Default::default()).unwrap()).unwrap();
+    assert_eq!(written.project(), merged.project());
+}
+
+#[test]
+fn directory_reconciliation_uses_the_peer_binding_of_the_compatible_record() {
+    let config = |extensions: Value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"packageExtensions":extensions}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let retired = config(json!({"lib":{"dependencies":{"old":"1.0.0"}}}));
+    let other = config(json!({"unrelated":{"dependencies":{"old":"1.0.0"}}}));
+    let final_config = config(json!({}));
+    let root = json!({"dependencies":{"host":"1.0.0","lib":"file:lib"}});
+    let manifests = BTreeMap::from([
+        (".".into(), root.clone()),
+        (
+            "lib".into(),
+            json!({"name":"lib","dependencies":{"host":"^2"},"peerDependencies":{"host":"*"}}),
+        ),
+    ]);
+    let mut current = json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root, "lib":{"dependencies":{"host":{"specifier":"^2","version":"2.0.0"}}}},
+        "packages":{"lib@file:lib":{"dependencies":{"host":{"specifier":"^2","version":"1.0.0"}},
+                   "peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},
+                   "host@1.0.0":{"integrity":"sha512-host-1"},"host@2.0.0":{"integrity":"sha512-host-2"}}});
+    let selected = lock(current.clone());
+    let lib = &mut current["packages"]["lib@file:lib"];
+    lib["peerDependencies"]["host"]["below"] = json!(true);
+    lib["dependencies"]["host"]["version"] = json!("2.0.0");
+    lib["dependencies"]["old"] = json!("1.0.0");
+    current["packages"]["old@1.0.0"] = json!({"integrity":"sha512-old"});
+    let first = lock(current);
+    let merged = merge(
+        &first,
+        &first,
+        &selected,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &final_config,
+            configurations: [&retired, &retired, &other],
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let record = &merged.project().unwrap()["snapshots"]["lib@file:lib(host@1.0.0)"];
+    assert_eq!(record["dependencies"]["host"], "1.0.0");
+    assert!(record["dependencies"].get("old").is_none());
+    assert!(record.get("transitivePeerDependencies").is_none());
+    let written = Lockfile::parse(&merged.to_yaml(Default::default()).unwrap()).unwrap();
+    assert_eq!(written.project(), merged.project());
+}
+
+#[test]
+fn rebuilding_a_borrowed_snapshot_rebinds_its_direct_alias_only() {
+    let config = |extensions: Value, rules: Value| {
+        WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"packageExtensions":extensions,"overrides":rules}),
+            &"12.29.0".parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let first_config = config(json!({"plugin":{"dependencies":{}}}), json!({}));
+    let other_config = config(
+        json!({"unrelated":{"dependencies":{"old":"1.0.0"}}}),
+        json!({}),
+    );
+    let final_config = config(json!({}), json!({"parent>fallback":"npm:engine@2.0.0"}));
+    let root = json!({"dependencies":{"parent":"1.0.0","available":"npm:engine@2.0.0"}});
+    let manifests = BTreeMap::from([(".".into(), root.clone())]);
+    let branch = |direct: &str, ordinary: &str| {
+        let pin = |name| {
+            if name == "engine" {
+                "1.0.0"
+            } else {
+                "engine@1.0.0"
+            }
+        };
+        lock(json!({"lockfileVersion":"13.0","settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+            "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+            "projects":{".":root},"packages":{
+            "parent@1.0.0":{"integrity":"sha512-parent","dependencies":{"plugin":"1.0.0","engine":"1.0.0","fallback":"engine@1.0.0"}},
+            "plugin@1.0.0":{"integrity":"sha512-plugin","dependencies":{ordinary:pin(ordinary)},
+                "peerDependencies":{ordinary:"*",direct:{"specifier":"*","version":pin(direct)}}},
+            "engine@1.0.0":{"integrity":"sha512-engine-1"},"engine@2.0.0":{"integrity":"sha512-engine-2"}
+        }}))
+    };
+    let first = branch("engine", "fallback");
+    let other = branch("fallback", "engine");
+    let merged = merge(
+        &first,
+        &first,
+        &other,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &final_config,
+            configurations: [&first_config, &first_config, &other_config],
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let snapshots = &merged.project().unwrap()["snapshots"];
+    let parent = &snapshots["parent@1.0.0"]["dependencies"];
+    assert_eq!(parent["fallback"], "engine@2.0.0");
+    let plugin =
+        &snapshots[format!("plugin@{}", parent["plugin"].as_str().unwrap())]["dependencies"];
+    assert_eq!(plugin["fallback"], "engine@2.0.0");
+    assert_eq!(plugin["engine"], "1.0.0");
+    let written = Lockfile::parse(&merged.to_yaml(Default::default()).unwrap()).unwrap();
+    assert_eq!(written.project(), merged.project());
+}

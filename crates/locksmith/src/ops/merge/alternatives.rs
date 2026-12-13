@@ -24,6 +24,7 @@ pub(super) fn resolve(
     inputs: [MergeInput<'_>; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
+    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
 ) -> Result<Lockfile, LockfileError> {
     let mut choices = Vec::new();
     let mut locks = Vec::with_capacity(3);
@@ -63,8 +64,16 @@ pub(super) fn resolve(
             Err(error) => return Err(error),
         }
     }
+    let resolve = |locks: &[Lockfile]| {
+        crate::resolve::resolve(
+            [&locks[0], &locks[1], &locks[2]],
+            context,
+            bootstrap,
+            read_linked,
+        )
+    };
     if choices.is_empty() {
-        return crate::resolve::resolve([&locks[0], &locks[1], &locks[2]], context, bootstrap);
+        return resolve(&locks);
     }
     let mut combinations = 1usize;
     for choice in &choices {
@@ -80,24 +89,23 @@ pub(super) fn resolve(
     }
     let mut reference = String::new();
     loop {
-        let result = crate::resolve::resolve([&locks[0], &locks[1], &locks[2]], context, bootstrap)
-            .map_err(|error| {
-                if context.registry.is_some()
-                    && matches!(
-                        error,
-                        LockfileError::ResolutionRequired {
-                            request: Some(_),
-                            ..
-                        }
-                    )
-                {
-                    return error;
-                }
-                ambiguity(
-                    &choices,
-                    format!("a duplicate snapshot interpretation failed: {error}"),
+        let result = resolve(&locks).map_err(|error| {
+            if context.registry.is_some()
+                && matches!(
+                    error,
+                    LockfileError::ResolutionRequired {
+                        request: Some(_),
+                        ..
+                    }
                 )
-            })?;
+            {
+                return error;
+            }
+            ambiguity(
+                &choices,
+                format!("a duplicate snapshot interpretation failed: {error}"),
+            )
+        })?;
         if reference.is_empty() {
             reference = result.render_verified_documents()?;
         } else if !result.matches_rendered_documents(&reference) {

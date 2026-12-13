@@ -202,7 +202,7 @@ fn directory_target<'d>(
     Some((package, path))
 }
 
-type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
+pub(crate) type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
 
 pub(crate) struct FrozenWorkspace<'a> {
     read_linked: Option<&'a LinkedManifest<'a>>,

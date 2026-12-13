@@ -50,11 +50,20 @@ impl Changes {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Inputs<'a> {
+    pub(crate) lockfile_dir: Option<&'a Path>,
+    pub(crate) read_linked: Option<&'a crate::model::workspace_links::LinkedManifest<'a>>,
+}
+
 pub(crate) fn reconcile<'a>(
     document: &Value,
     manifests: &BTreeMap<String, Value>,
     rules: &manifest::Overrides<'_>,
-    lockfile_dir: Option<&Path>,
+    Inputs {
+        lockfile_dir,
+        read_linked,
+    }: Inputs<'_>,
     scope: Option<&graph::DependencyClosure>,
     selected: impl Fn(&str) -> Option<&'a graph::InstancePeers>,
 ) -> Result<Changes, LockfileError> {
@@ -66,7 +75,7 @@ pub(crate) fn reconcile<'a>(
     let early = config.runner_semantics().v13_directory_pins_only();
     let external = BTreeSet::new();
     let workspace = std::cell::LazyCell::new(|| {
-        FrozenWorkspace::new(manifests, config, document, &external, None)
+        FrozenWorkspace::new(manifests, config, document, &external, read_linked)
     });
     let mut inputs = BTreeMap::new();
     for (key, package) in graph::section(document, "packages").into_iter().flatten() {
@@ -85,14 +94,18 @@ pub(crate) fn reconcile<'a>(
         };
         let after =
             manifest::directory_specifiers(&id, member, package, rules, lockfile_dir, early)?;
-        inputs.insert(key.as_str(), (id, after, None::<Value>));
+        let (peers, meta) =
+            manifest::peer_declarations(&id, member, &after["optionalDependencies"], rules)?;
+        let effective =
+            serde_json::json!({"peerDependencies": peers, "peerDependenciesMeta": meta});
+        inputs.insert(key.as_str(), (id, path, after, effective, None::<Value>));
     }
     if inputs.is_empty() {
         return Ok(changes);
     }
     for (key, original) in graph::section(document, "snapshots").into_iter().flatten() {
         let package_key = pin::package_key(key);
-        let Some((id, after, common)) = inputs.get_mut(package_key) else {
+        let Some((id, path, after, effective_peers, common)) = inputs.get_mut(package_key) else {
             continue;
         };
         if scope.is_some_and(|live| !live.snapshots.contains(key)) {
@@ -103,7 +116,8 @@ pub(crate) fn reconcile<'a>(
         let directory = Directory {
             document,
             manifest: &manifests[id.as_str()],
-            id,
+            id: path,
+            effective_peers,
             root: lockfile_dir,
             pins_only: early,
         };
@@ -205,7 +219,7 @@ pub(crate) fn reconcile<'a>(
             changes.bodies.push((key.clone(), updated));
         }
     }
-    for (key, (_, declared, common)) in inputs {
+    for (key, (_, _, declared, _, common)) in inputs {
         let after = common.unwrap_or(declared);
         if document["packages"][key]["specifiers"] != after {
             changes.declarations.push((key.to_owned(), after));

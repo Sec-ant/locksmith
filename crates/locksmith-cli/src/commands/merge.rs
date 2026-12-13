@@ -70,12 +70,18 @@ pub(super) fn from_file<P: AsRef<Path>>(
         registry: None,
     };
     let pnpm_major = config.pnpm_version.as_ref().map(|v| v.major());
+    let root = super::lockfile_parent(files[1].as_ref()).canonicalize()?;
+    let hooks = crate::hooks::Hooks::default();
+    let linked = crate::resolution::LinkedManifests::default();
     let lock = resolution::merge_with_context(
         &merge,
         &context,
         &settings,
-        &crate::hooks::Hooks::default(),
+        &hooks,
         allow_network.then_some(Network::Effective(ProjectRc::Working(Path::new(".")))),
+        linked.reader(&hooks, |id| {
+            crate::workspace::linked::working(&root, &root, &config, id)
+        }),
         ui,
     )?;
     Ok((lock, pnpm_major))

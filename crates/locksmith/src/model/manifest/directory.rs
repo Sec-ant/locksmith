@@ -160,7 +160,7 @@ pub(crate) fn directory_specifiers(
     Ok(declared)
 }
 
-fn peer_declarations(
+pub(crate) fn peer_declarations(
     id: &str,
     manifest: &Value,
     effective_optional: &Value,

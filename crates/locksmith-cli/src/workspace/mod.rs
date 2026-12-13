@@ -1,4 +1,5 @@
 mod discovery;
+pub(crate) mod linked;
 mod npmrc;
 mod patterns;
 mod specifiers;

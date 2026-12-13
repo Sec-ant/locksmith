@@ -1,6 +1,6 @@
 mod directory;
 mod file_overrides;
-pub(crate) use directory::{check_directory, directory_specifiers};
+pub(crate) use directory::{check_directory, directory_specifiers, peer_declarations};
 mod legacy_order;
 mod override_selector;
 

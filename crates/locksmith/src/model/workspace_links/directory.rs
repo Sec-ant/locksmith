@@ -12,6 +12,7 @@ const GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
 pub(crate) struct Directory<'a> {
     pub(crate) document: &'a Value,
     pub(crate) manifest: &'a Value,
+    pub(crate) effective_peers: &'a Value,
     pub(crate) id: &'a str,
     pub(crate) root: Option<&'a Path>,
     pub(crate) pins_only: bool,
@@ -72,7 +73,8 @@ impl FrozenWorkspace<'_> {
             let directory = Directory {
                 document,
                 manifest,
-                id: &id,
+                effective_peers: package,
+                id: path,
                 root: lockfile_dir,
                 pins_only,
             };
@@ -122,8 +124,8 @@ impl Directory<'_> {
         // supplied by auto-install before the snapshot has an edge.
         selected.direct(name).unwrap_or_else(|| {
             self.document["settings"]["autoInstallPeers"] == true
-                && self.manifest["peerDependencies"].get(name).is_some()
-                && self.manifest["peerDependenciesMeta"][name]["optional"] != true
+                && self.effective_peers["peerDependencies"].get(name).is_some()
+                && self.effective_peers["peerDependenciesMeta"][name]["optional"] != true
         })
     }
 
@@ -260,10 +262,14 @@ impl Directory<'_> {
             // that representation needs the original declaration as evidence.
             if !self.pins_only
                 && recorded == Some(specifier)
-                && pin::version_from_pin(name, name, pin::package_key(version))
-                    .is_some_and(|v| config.valid_version(v))
+                && let Some(release) = pin::version_from_pin(name, name, pin::package_key(version))
+                    .filter(|v| config.valid_version(v))
             {
-                return Ok(true);
+                let resolution =
+                    &self.document["packages"][format!("{name}@{release}")]["resolution"];
+                return Ok(resolution.get("tarball").is_none_or(|url| {
+                    url.as_str().is_some_and(|url| catalog::same_url(url, spec))
+                }));
             }
             return Ok(catalog::snapshot_selector_matches(
                 self.document,

@@ -1191,6 +1191,28 @@ fn directory_links_to_non_members_are_checked_even_when_the_specifier_is_current
     check(json!({"specifier":"link:../../vendor","version":"link:../vendor"})).unwrap();
     assert!(check(json!({"specifier":"link:../../vendor","version":"link:vendor"})).is_err());
     assert!(check(json!({"specifier":"link:../../vendor"})).is_err());
+    let rules = json!({"external:peer":"-"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"overrides":rules}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    for (pin, ok) in [
+        (json!({"specifier":"link:../../vendor"}), false),
+        (
+            json!({"specifier":"link:../../vendor","version":"link:../vendor"}),
+            true,
+        ),
+    ] {
+        let doc = lock(json!({"lockfileVersion":"13.0",
+            "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
+            "excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":rules},
+            "projects":{".":root},"packages":{"lib@file:lib":{"dependencies":{"external":pin}}}
+        }));
+        let result = doc.validate_workspace(&manifests, &BTreeSet::new(), &cfg, &BTreeMap::new(),
+            Default::default(), |_| Ok(Some(json!({"name":"lib","dependencies":{"external":"link:../../vendor"},"peerDependencies":{"external":"*"}}))));
+        assert_eq!(result.is_ok(), ok, "{result:?}");
+    }
 }
 
 #[test]
@@ -1791,7 +1813,10 @@ fn recorded_directory_url_can_pin_an_ordinary_registry_version() {
         no_orphans: true,
     };
     let repaired = locksmith::repair(&doc.to_string(), &repair).unwrap();
-    assert_eq!(roundtrip(&repaired), roundtrip(&lock(doc)));
+    assert_eq!(roundtrip(&repaired), roundtrip(&lock(doc.clone())));
+    let mut wrong = doc;
+    wrong["packages"]["a@1.0.0"]["resolution"] = json!({"tarball":"https://example.org/wrong.tgz"});
+    assert!(locksmith::repair(&wrong.to_string(), &repair).is_err());
 }
 
 #[test]
@@ -1816,6 +1841,12 @@ fn an_injected_publish_directory_moves_each_pin_to_its_declared_group_once() {
             "optionalDependencies":{"prod":{"version":"1.0.0"},"keep":{"specifier":"^1"},"replace":{"specifier":"^2"}}},
             "prod@1.0.0":{"integrity":"sha512-prod"},"keep@1.0.0":{"integrity":"sha512-keep","optional":true},
             "replace@1.0.0":{"integrity":"sha512-old"},"replace@2.0.0":{"integrity":"sha512-new","optional":true}}});
+    let mut doc = doc;
+    doc["projects"]["lib"]["dependencies"]["local"] = "link:./vendor".into();
+    doc["packages"]["lib@file:lib/dist"]["dependencies"]["local"] =
+        json!({"specifier":"link:./vendor","version":"link:lib/dist/vendor"});
+    let mut manifests = manifests;
+    manifests.get_mut("lib").unwrap()["dependencies"]["local"] = "link:./vendor".into();
     let context = locksmith::RepairContext {
         manifests: &manifests,
         configuration: &cfg,
@@ -1826,7 +1857,10 @@ fn an_injected_publish_directory_moves_each_pin_to_its_declared_group_once() {
     };
     let repaired = locksmith::repair(&doc.to_string(), &context).unwrap();
     let body = &repaired.project().unwrap()["snapshots"]["lib@file:lib/dist"];
-    assert_eq!(body["dependencies"], json!({"prod":"1.0.0"}));
+    assert_eq!(
+        body["dependencies"],
+        json!({"prod":"1.0.0","local":"link:lib/dist/vendor"})
+    );
     assert_eq!(
         body["optionalDependencies"],
         json!({"keep":"1.0.0","replace":"2.0.0"})
@@ -1886,7 +1920,29 @@ fn a_directory_uses_its_importer_when_the_artifact_or_local_version_is_unverifie
     assert!(check(&lock(doc.clone()), Some("1.0.0")).is_err());
     let mut local = doc.clone();
     local["packages"]["lib@file:lib"]["dependencies"]["b"] = right.into();
-    let input = lock(local);
+    let input = lock(local.clone());
+    let repair = locksmith::RepairInput::parse(&local.to_string()).unwrap();
+    let context = locksmith::RepairContext {
+        manifests: &manifests,
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        registry: None,
+        parents: &[],
+        no_orphans: true,
+    };
+    for (version, expected) in [("1.0.0", "file:vendor"), ("2.0.0", "1.0.0")] {
+        let reader = |id: &str| {
+            assert_eq!(id, "vendor");
+            Ok(Some(json!({"name":"a","version":version})))
+        };
+        let repaired = repair
+            .apply_with_linked_manifests(&context, reader)
+            .unwrap();
+        assert_eq!(
+            repaired.project().unwrap()["snapshots"]["lib@file:lib"]["dependencies"]["a"],
+            expected
+        );
+    }
     check(&input, None).unwrap();
     check(&input, Some("1.0.0")).unwrap();
     assert!(check(&input, Some("2.0.0")).is_err());

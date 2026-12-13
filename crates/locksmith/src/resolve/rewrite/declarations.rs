@@ -385,6 +385,7 @@ pub(super) fn expose_peer(
     optional: bool,
 ) {
     record_peer_metadata(package, name, range, optional);
+    changes.exposed_peers.insert(name.to_owned());
     changes.changed.insert(name.to_owned());
     changes.unresolved.insert(name.to_owned());
     changes.changed_peers.insert(name.to_owned());

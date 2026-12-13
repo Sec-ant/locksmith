@@ -726,6 +726,10 @@ impl Lockfile {
         self.bindings.table(kind)
     }
 
+    pub(crate) fn restore_project_peer_selections(&mut self, restored: graph::PeerSelections) {
+        self.bindings.restore(DocumentKind::Project, restored);
+    }
+
     pub(crate) fn same_project_peers(&self, other: &Self, key: &str) -> bool {
         self.bindings
             .same_snapshot(&other.bindings, DocumentKind::Project, key)
