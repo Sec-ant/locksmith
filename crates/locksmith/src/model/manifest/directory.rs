@@ -26,7 +26,49 @@ pub(crate) fn check_directory(
             return Err(LockfileError::InvalidManifest(id.into()));
         }
     }
-    let declared = specifiers(id, manifest, package, overrides, lockfile_dir, workspace)?;
+    let mut declared = directory_specifiers(id, manifest, package, overrides, lockfile_dir)?;
+    if overrides
+        .config
+        .runner_semantics()
+        .v13_directory_pins_only()
+    {
+        // 12.19 stores the selected pins, without input ranges. Check each
+        // once, after optional duplicates and overrides have been resolved.
+        for group in ["dependencies", "optionalDependencies"] {
+            for (name, spec) in declared
+                .get_mut(group)
+                .and_then(Value::as_object_mut)
+                .into_iter()
+                .flatten()
+            {
+                let effective = spec.as_str().expect("effective directory selector");
+                let Some(pin) = package["specifiers"][group][name].as_str() else {
+                    return Err(mismatch(
+                        id,
+                        "workspace",
+                        format!("missing directory pin for {name}"),
+                    ));
+                };
+                if !workspace.directory_pin_matches(
+                    overrides.document,
+                    id,
+                    name,
+                    effective,
+                    pin,
+                    lockfile_dir,
+                )? {
+                    return Err(mismatch(
+                        id,
+                        "workspace",
+                        format!(
+                            "{name}: snapshot pin {pin} does not satisfy {effective} declared in {id}"
+                        ),
+                    ));
+                }
+                *spec = pin.into();
+            }
+        }
+    }
     let (peers, meta) =
         peer_declarations(id, manifest, &declared["optionalDependencies"], overrides)?;
     let empty = json!({});
@@ -46,13 +88,12 @@ pub(crate) fn check_directory(
     Ok(())
 }
 
-fn specifiers(
+pub(crate) fn directory_specifiers(
     id: &str,
     manifest: &Value,
     package: &Value,
     overrides: &Overrides<'_>,
     lockfile_dir: Option<&std::path::Path>,
-    workspace: &crate::model::workspace_links::FrozenWorkspace<'_>,
 ) -> Result<Value, LockfileError> {
     let bundled = ["bundledDependencies", "bundleDependencies"]
         .into_iter()
@@ -110,32 +151,10 @@ fn specifiers(
                 group
             };
             let recorded = &package["specifiers"][target][name];
-            // 12.19 records no ranges or injection flags here. A shadowing
-            // peer is checked against the recorded peer declaration below.
-            if pins_only {
-                if recorded.is_null() && package["peerDependencies"].get(name).is_some() {
-                    continue;
-                }
-                if let Some(pin) = recorded.as_str() {
-                    if !workspace.directory_pin_matches(
-                        overrides.document,
-                        id,
-                        name,
-                        &effective,
-                        pin,
-                        lockfile_dir,
-                    )? {
-                        return Err(mismatch(
-                            id,
-                            "workspace",
-                            format!(
-                                "{name}: snapshot pin {pin} does not satisfy {effective} declared in {id}"
-                            ),
-                        ));
-                    }
-                    declared[target][name] = recorded.clone();
-                    continue;
-                }
+            // A peer can shadow a declared child without leaving an
+            // ordinary pin in the original 12.19 encoding.
+            if pins_only && recorded.is_null() && package["peerDependencies"].get(name).is_some() {
+                continue;
             }
             // pnpm can record a workspace-relative override as an absolute path.
             let same_override = replacement.is_some_and(|raw| {

@@ -416,7 +416,7 @@ impl<'a> FrozenWorkspace<'a> {
         {
             let recorded = version.strip_prefix("link:").or_else(|| {
                 spec.strip_prefix("file:")?;
-                pin::package_key(version).strip_prefix("file:")
+                pin::file_pin(name, version).map(|(_, path)| path)
             });
             let target = match local_path_identity(path) {
                 LocalPathIdentity::Workspace(relative) => graph::linked_importer(id, &relative),
@@ -484,17 +484,66 @@ impl<'a> FrozenWorkspace<'a> {
             )?;
         }
         if let Some(closure) = reachable.get()
-            && let Some(edit) =
-                misplaced_directory_links(document, self.links.config, &closure.snapshots).first()
+            && !self
+                .links
+                .config
+                .runner_semantics()
+                .v13_directory_pins_only()
         {
-            return Err(mismatch(
-                &edit.snapshot,
-                "workspace",
-                format!(
-                    "{}: expected snapshot link {} relative to the lockfile",
-                    edit.name, edit.target
-                ),
-            ));
+            for key in &closure.snapshots {
+                self.check_directory_targets(document, key, lockfile_dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_directory_targets(
+        &self,
+        document: &Value,
+        key: &str,
+        lockfile_dir: Option<&std::path::Path>,
+    ) -> Result<(), LockfileError> {
+        let package = &document["packages"][pin::package_key(key)];
+        let Some(path) = package["resolution"]["directory"].as_str() else {
+            return Ok(());
+        };
+        // A recorded declaration can match the manifest while the
+        // snapshot links to the wrong location. pnpm checks the
+        // target even for a directory without a workspace importer.
+        let id = graph::linked_importer(".", path);
+        for group in ["dependencies", "optionalDependencies"] {
+            for (name, value) in graph::section(&package["specifiers"], group)
+                .into_iter()
+                .flatten()
+            {
+                let spec = value.as_str().expect("checked directory selector");
+                if !(spec.starts_with("link:")
+                    || spec.starts_with("file:")
+                    || spec.starts_with("workspace:"))
+                    || package["peerDependencies"].get(name).is_some()
+                {
+                    continue;
+                }
+                let pin = document["snapshots"][key][group][name].as_str();
+                let matches = match pin {
+                    Some(version) => self.directory_pin_matches(
+                        document,
+                        &id,
+                        name,
+                        spec,
+                        version,
+                        lockfile_dir,
+                    )?,
+                    None => group == "optionalDependencies",
+                };
+                if !matches {
+                    return Err(mismatch(
+                        &id,
+                        "workspace",
+                        format!("{name}: directory snapshot does not satisfy {spec}"),
+                    ));
+                }
+            }
         }
         Ok(())
     }

@@ -567,16 +567,7 @@ fn finalize_project(
         }
     }
     graph::prune(output, DocumentKind::Project, None)?;
-    let snapshots = graph::section(output, "snapshots")
-        .into_iter()
-        .flat_map(|map| map.keys());
-    for edit in crate::model::workspace_links::misplaced_directory_links(
-        output,
-        context.configuration,
-        snapshots,
-    ) {
-        edit.apply(output);
-    }
+    assembly::sync_workspace_directories(output, context, &sources.final_rules, lockfile_dir)?;
     if let Some(times) = metadata::publication_times(
         output,
         branch_order.map(|i| docs[i]),

@@ -32,16 +32,8 @@ fn same_direct_peer_context(
         })
 }
 
-// An injected workspace member is both a project and a directory package.
-// A changed override may replace a child while the directory still comes
-// from the other branch. Each may retain a different pin in the new range.
-fn sync_directory_specifiers(
-    specs: &mut Value,
-    body: &Value,
-    project: &Value,
-    config: &crate::WorkspaceConfig,
-) {
-    let pins_only = config.runner_semantics().v13_directory_pins_only();
+// In the original 12.19 encoding the package stores selected versions.
+fn sync_directory_pins(specs: &mut Value, body: &Value) {
     for group in ["dependencies", "optionalDependencies"] {
         for (name, spec) in specs
             .get_mut(group)
@@ -49,20 +41,81 @@ fn sync_directory_specifiers(
             .into_iter()
             .flatten()
         {
-            // The resolved edge may be a peer shadowing the package's own
-            // dependency. Only the original 12.19 encoding stores pins here.
-            let effective = if pins_only {
-                body[group][name].as_str().map(pin::package_or_link)
-            } else {
-                project[group][name]["specifier"].as_str()
-            };
-            if let Some(request) = effective
-                && spec != request
+            if let Some(pin) = body[group][name].as_str().map(pin::package_or_link)
+                && spec != pin
             {
-                *spec = request.into();
+                *spec = pin.into();
             }
         }
     }
+}
+
+pub(super) fn sync_workspace_directories(
+    output: &mut Value,
+    context: &crate::MergeContext<'_>,
+    rules: &crate::model::manifest::Overrides<'_>,
+    lockfile_dir: Option<&std::path::Path>,
+) -> Result<(), LockfileError> {
+    if !schema::is_v13(output) {
+        return Ok(());
+    }
+    if !context
+        .configuration
+        .runner_semantics()
+        .v13_directory_pins_only()
+    {
+        // An injected package and its importer can declare different ranges
+        // for the same child. Recompute retained directory inputs from the
+        // final manifest under the same rules used in frozen validation.
+        for package in output
+            .get_mut("packages")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|packages| packages.values_mut())
+        {
+            let Some(dir) = package["resolution"]["directory"]
+                .as_str()
+                .filter(|_| package.get("specifiers").is_some())
+            else {
+                continue;
+            };
+            let id = graph::linked_importer(".", dir);
+            if let Some(manifest) = context.manifests.get(&id) {
+                let declared = crate::model::manifest::directory_specifiers(
+                    &id,
+                    manifest,
+                    package,
+                    rules,
+                    lockfile_dir,
+                )?;
+                for group in ["dependencies", "optionalDependencies"] {
+                    for (name, spec) in package["specifiers"]
+                        .get_mut(group)
+                        .and_then(Value::as_object_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(request) = declared[group].get(name)
+                            && spec != request
+                        {
+                            spec.clone_from(request);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let snapshots = graph::section(output, "snapshots")
+        .into_iter()
+        .flat_map(|map| map.keys());
+    for edit in crate::model::workspace_links::misplaced_directory_links(
+        output,
+        context.configuration,
+        snapshots,
+    ) {
+        edit.apply(output);
+    }
+    Ok(())
 }
 
 pub(super) fn assemble(
@@ -302,11 +355,13 @@ pub(super) fn assemble(
                 }
             }
             if schema::is_v13(output)
-                && let Some(path) = package["resolution"]["directory"].as_str()
-                && let Some(project) = output["importers"].get(graph::linked_importer(".", path))
+                && sources
+                    .configuration
+                    .runner_semantics()
+                    .v13_directory_pins_only()
                 && let Some(specs) = package.get_mut("specifiers")
             {
-                sync_directory_specifiers(specs, &body, project, sources.configuration);
+                sync_directory_pins(specs, &body);
             }
             output["snapshots"][&key] = body;
             // All peer instances of a release share one package record.
