@@ -606,22 +606,30 @@ fn a_hashed_suffix_binds_only_the_peers_that_contributed_to_the_identity() {
     assert_eq!(plugin["peerDependencies"]["host"], "*");
 }
 
-#[test]
-fn flat_transitive_bindings_keep_explicit_provider_variants() {
-    let input = lock(json!({
+fn flat_document(host: &str) -> Value {
+    json!({
         "lockfileVersion":"13.0","settings":{"dedupePeers":true},
         "projects":{".":{"dependencies":{
             "consumer":"1.0.0","first":{"specifier":"npm:engine@1.0.0","version":"engine@1.0.0","with":{"host":"1.0.0"}},
             "second":{"specifier":"npm:engine@1.0.0","version":"engine@1.0.0","with":{"host":"2.0.0"}}
         }}},
         "packages":{
-            "consumer@1.0.0":{"integrity":"sha512-consumer","peerDependencies":{"engine":{"version":"1.0.0","below":true,"with":{"host":"2.0.0"}}}},
+            "consumer@1.0.0":{"integrity":"sha512-consumer","peerDependencies":{"engine":{"version":"1.0.0","below":true,"with":{"host":host}}}},
             "engine@1.0.0":{"integrity":"sha512-engine","peerDependencies":{"host":"*"},"snapshots":[
                 {"peerDependencies":{"host":{"version":"1.0.0"}}},{"peerDependencies":{"host":{"version":"2.0.0"}}}
             ]},
             "host@1.0.0":{"integrity":"sha512-host-1"},"host@2.0.0":{"integrity":"sha512-host-2"}
         }
-    }));
+    })
+}
+
+fn flat_choice(host: &str) -> Lockfile {
+    lock(flat_document(host))
+}
+
+#[test]
+fn flat_transitive_bindings_keep_explicit_provider_variants() {
+    let input = flat_choice("2.0.0");
     let output: Value = serde_saphyr::from_str(&roundtrip(&input)).unwrap();
     assert_eq!(
         output["packages"]["consumer@1.0.0"]["peerDependencies"]["engine"]["with"]["host"],
@@ -1241,4 +1249,145 @@ fn a_bound_peer_without_a_range_follows_a_rebound_release() {
         assert_eq!(result.project(), branch("2.0.0", "2.0.0").project());
         roundtrip(&result);
     }
+}
+
+#[test]
+fn a_direct_peer_and_an_ordinary_alias_share_one_provider_without_sharing_its_role() {
+    for limit in [0, 1000] {
+        for (alias, peer) in [
+            ("fallback", "engine"),
+            ("alternative", "engine"),
+            ("engine", "fallback"),
+        ] {
+            let pin = |name: &str| {
+                if name == "engine" {
+                    "1.0.0"
+                } else {
+                    "engine@1.0.0"
+                }
+            };
+            let input = lock(json!({
+                "lockfileVersion":"13.0", "settings":{"peersSuffixMaxLength":limit},
+                "projects":{".":{"dependencies":{"plugin":"1.0.0"}}},
+                "packages":{
+                    "plugin@1.0.0":{"integrity":"sha512-plugin","dependencies":{alias:pin(alias)},
+                        "peerDependencies":{alias:"*",peer:{"specifier":"*","version":pin(peer)}}},
+                    "engine@1.0.0":{"integrity":"sha512-engine"}
+                }
+            }));
+            let yaml: Value = serde_saphyr::from_str(&roundtrip(&input)).unwrap();
+            let out = &yaml["packages"]["plugin@1.0.0"];
+            assert_eq!(out["dependencies"][alias], pin(alias));
+            assert_eq!(out["peerDependencies"][peer]["version"], pin(peer));
+        }
+    }
+}
+
+#[test]
+fn below_only_peers_survive_a_change_to_opaque_keys() {
+    let branch = |consumer: bool, limit: u32| {
+        let mut doc = json!({
+            "lockfileVersion":"13.0", "settings":{"peersSuffixMaxLength":limit},
+            "projects":{".":{"dependencies":{"engine":"1.0.0"}}},
+            "packages":{"engine@1.0.0":{"integrity":"sha512-engine"}}
+        });
+        if consumer {
+            doc["projects"]["."]["dependencies"]["consumer"] = "1.0.0".into();
+            doc["packages"]["consumer@1.0.0"] = json!({"integrity":"sha512-consumer","peerDependencies":{"engine":{"version":"1.0.0","below":true}}});
+        }
+        lock(doc)
+    };
+    for (initial, limit) in [(1000, 0), (0, 1000)] {
+        let merged = merge(
+            &branch(false, initial),
+            &branch(true, initial),
+            &branch(false, limit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(merged.project(), branch(true, limit).project());
+        let wire: Value = serde_saphyr::from_str(&roundtrip(&merged)).unwrap();
+        assert_eq!(
+            wire["packages"]["consumer@1.0.0"]["peerDependencies"]["engine"],
+            json!({"version":"1.0.0","below":true})
+        );
+    }
+}
+
+#[test]
+fn a_change_to_only_the_flattened_peer_target_applies_in_either_direction() {
+    let first = flat_choice("1.0.0");
+    let second = flat_choice("2.0.0");
+    for (base, changed) in [(&first, &second), (&second, &first)] {
+        let expected = roundtrip(changed);
+        for (ours, theirs) in [(base, changed), (changed, base)] {
+            let merged = merge(base, ours, theirs, None).unwrap();
+            let written =
+                Lockfile::parse(&merged.to_yaml(FormatOptions::default()).unwrap()).unwrap();
+            assert_eq!(roundtrip(&written), expected);
+            assert_eq!(roundtrip(&merged), expected);
+        }
+    }
+}
+
+#[test]
+fn flattened_peer_choices_compose_per_alias_and_reject_disagreement() {
+    let branch = |engine: &str, alias: &str| {
+        let mut doc = flat_document(engine);
+        doc["settings"]["autoInstallPeers"] = true.into();
+        doc["settings"]["excludeLinksFromLockfile"] = false.into();
+        doc["projects"]["."]["dependencies"]["third"] = json!({"specifier":"npm:engine@1.0.0","version":"engine@1.0.0","with":{"host":"3.0.0"}});
+        doc["packages"]["engine@1.0.0"]["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"peerDependencies":{"host":{"version":"3.0.0"}}}));
+        doc["packages"]["host@3.0.0"] = json!({"integrity":"sha512-host3"});
+        doc["packages"]["consumer@1.0.0"]["peerDependencies"]["alias"] =
+            json!({"version":"engine@1.0.0","below":true,"with":{"host":alias}});
+        lock(doc)
+    };
+    let base = branch("1.0.0", "1.0.0");
+    let ours = branch("2.0.0", "1.0.0");
+    let theirs = branch("1.0.0", "3.0.0");
+    let expected = branch("2.0.0", "3.0.0");
+    let conflict = branch("3.0.0", "1.0.0");
+    let config = WorkspaceConfig::from_pnpm(&json!({"dedupePeers":true})).unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{
+          "consumer":"1.0.0", "first":"npm:engine@1.0.0","second":"npm:engine@1.0.0","third":"npm:engine@1.0.0"
+        }}),
+    )]);
+    let context = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let selected = |lock: &Lockfile| {
+        let yaml: Value = serde_saphyr::from_str(&roundtrip(lock)).unwrap();
+        yaml["packages"]["consumer@1.0.0"]["peerDependencies"].clone()
+    };
+    for ctx in [None, Some(&context)] {
+        let merged = merge(&base, &ours, &theirs, ctx).unwrap();
+        assert_eq!(selected(&merged), selected(&expected));
+        assert_eq!(
+            selected(&Lockfile::parse(&merged.to_yaml(FormatOptions::default()).unwrap()).unwrap()),
+            selected(&expected)
+        );
+        assert!(matches!(merge(&base,&ours,&conflict,ctx),
+            Err(locksmith::LockfileError::Conflicts(errors)) if errors.iter().any(|issue| issue.path.last().is_some_and(|k|k=="engine"))));
+    }
+    assert!(
+        context
+            .accepts_candidate(&ours, [&ours, &theirs], |_| Ok(None))
+            .unwrap()
+    );
+    assert!(
+        !context
+            .accepts_candidate(&conflict, [&ours, &theirs], |_| Ok(None))
+            .unwrap()
+    );
 }

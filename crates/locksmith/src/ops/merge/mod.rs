@@ -69,13 +69,13 @@ impl MergeContext<'_> {
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<bool, LockfileError> {
         if self.configuration.resolution.has_pnpmfile()
-            || ours.environment() != theirs.environment()
-            || candidate.environment() != ours.environment()
+            || !ours.same_document(theirs, DocumentKind::Environment)
+            || !candidate.same_document(ours, DocumentKind::Environment)
         {
             return Ok(false);
         }
         let [doc, left, right] = crate::resolve::project_documents([candidate, ours, theirs])?;
-        if !self.inherited_records(doc, left, right) {
+        if !self.inherited_records((candidate, doc), [(ours, left), (theirs, right)]) {
             return Ok(false);
         }
         candidate.validate_workspace(
@@ -93,22 +93,28 @@ impl MergeContext<'_> {
 
     // A whole record can still carry an old pin. Check the rules of the
     // branch that supplied it, without invalidating unrelated dependencies.
-    fn inherited_records(&self, doc: &Value, left: &Value, right: &Value) -> bool {
+    fn inherited_records(
+        &self,
+        (candidate, doc): (&Lockfile, &Value),
+        parents: [(&Lockfile, &Value); 2],
+    ) -> bool {
         let [_, ours, theirs] = self.configurations;
         let config = self.configuration;
         let final_rules = &manifest::Overrides::new(doc, config);
-        let parents = [(left, ours), (right, theirs)].map(|(source, settings)| {
-            let same_runner = !settings.changes_pnpm_version(config);
-            let policy = ResolutionCompatibility::for_documents(settings, config, source, doc);
-            let compatible =
-                manifest::Overrides::new(source, settings).record_compatibility(final_rules);
-            move |section: &str, key: &str, record: &Value| {
-                same_runner
-                    && source[section].get(key) == Some(record)
-                    && policy.unchanged(key)
-                    && compatible(key, record)
-            }
-        });
+        let parents =
+            [(parents[0], ours), (parents[1], theirs)].map(|((lock, source), settings)| {
+                let same_runner = !settings.changes_pnpm_version(config);
+                let policy = ResolutionCompatibility::for_documents(settings, config, source, doc);
+                let compatible =
+                    manifest::Overrides::new(source, settings).record_compatibility(final_rules);
+                move |section: &str, key: &str, record: &Value| {
+                    same_runner
+                        && source[section].get(key) == Some(record)
+                        && (section != "snapshots" || candidate.same_project_peers(lock, key))
+                        && policy.unchanged(key)
+                        && compatible(key, record)
+                }
+            });
         ["packages", "snapshots"].into_iter().all(|section| {
             graph::section(doc, section)
                 .into_iter()
@@ -270,6 +276,9 @@ fn three_way(
         ));
     }
     let mut merged = Lockfile::with_documents(documents, &[ours, theirs, base]);
+    for kind in [DocumentKind::Environment, DocumentKind::Project] {
+        merged.merge_peer_bindings(kind, [base, ours, theirs])?;
+    }
     merged.rekey_merged_v13()?;
     Ok(merged)
 }

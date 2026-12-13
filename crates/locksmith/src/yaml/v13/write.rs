@@ -1,7 +1,7 @@
 //! Produce compact wire references, adding explicit peer selectors only
 //! where resolving a bare version would pick a different instance.
 use super::{
-    GROUPS, Hints, Object, PEERS, RECORDS, Result, entries,
+    Binding, GROUPS, Hints, Object, PEERS, RECORDS, Result, entries,
     graph::{Instances, Selection},
     invalid, packages, projects, put, take_map, version,
 };
@@ -138,9 +138,9 @@ fn split_snapshot<'a>(
     key: &str,
     snapshot: Value,
     metadata: &Value,
-    recorded: Option<&super::PeerHints>,
+    recorded: Option<&super::Peers>,
 ) -> Result<Value> {
-    let tokens = pin::context_tokens(key);
+    let mut tokens = pin::context_tokens(key);
     let mut bindings = Object::new();
     let mut unbound = BTreeSet::new();
     let mut data = super::object(snapshot, key)?;
@@ -151,26 +151,18 @@ fn split_snapshot<'a>(
             .flatten()
             .filter_map(Value::as_str)
         {
-            // A flattened suffix can name multiple instances. Prefer the
-            // selected provider while it still exists in the merged graph.
-            let hint = recorded
-                .and_then(|r| r.below.get(name)?.as_str())
-                .filter(|pin| {
-                    pin.starts_with("link:")
-                        || doc["snapshots"]
-                            .get(schema::snapshot_key(
-                                name,
-                                pin,
-                                schema::section(doc, "snapshots"),
-                            ))
-                            .is_some()
-                });
-            let reference = hint.or_else(|| {
-                tokens
-                    .as_ref()?
-                    .iter()
-                    .find_map(|&(n, pin)| (n == name).then_some(pin))
-            });
+            // Missing from a known binding table means unbound. Only infer
+            // tokens for new identities that have no recorded selection.
+            let reference = match recorded {
+                Some(peers) => match peers.get(name) {
+                    Some(Binding::Below(pin)) => Some(pin.as_str()),
+                    _ => None,
+                },
+                None => tokens.as_mut().and_then(|groups| {
+                    let index = groups.iter().position(|&(n, _)| n == name)?;
+                    Some(groups.swap_remove(index).1)
+                }),
+            };
             if let Some(pin) = reference {
                 bindings.insert(name.to_owned(), json!({"version":pin,"below":true}));
             } else {
@@ -185,23 +177,26 @@ fn split_snapshot<'a>(
             .into_iter()
             .flatten()
         {
-            if !declares_peer(metadata, name) || bindings.contains_key(name) {
+            if bindings.contains_key(name) {
                 continue;
             }
-            let peer = match &tokens {
-                Some(tokens) => {
-                    let raw = reference.as_str().unwrap_or_default();
-                    tokens.iter().any(|&(n, value)| {
-                        (n == name
-                            && (raw.starts_with("link:")
-                                || raw == value
-                                || pin::package_key(raw) == value))
-                            || pin::package_parts(raw).is_some_and(|(target, v)| {
-                                target == n && (v == value || pin::package_key(v) == value)
-                            })
-                    })
+            let peer = if let Some(peers) = recorded {
+                peers.get(name) == Some(&Binding::Direct)
+            } else if !declares_peer(metadata, name) {
+                false
+            } else if let Some(groups) = &mut tokens {
+                let raw = reference.as_str().expect("snapshot reference");
+                if let Some(index) = groups
+                    .iter()
+                    .position(|&(n, v)| crate::peer::token_matches(name, raw, n, v))
+                {
+                    groups.swap_remove(index);
+                    true
+                } else {
+                    false
                 }
-                None => recorded.is_none_or(|hints| hints.direct.contains(name)),
+            } else {
+                true
             };
             if peer {
                 bindings.insert(name.clone(), json!({"version":reference}));
@@ -213,7 +208,7 @@ fn split_snapshot<'a>(
     if recorded.is_none()
         && tokens.as_ref().map_or_else(
             || !matches_digest(cycles, doc, key, bindings.iter()),
-            |groups| groups.len() > bindings.len(),
+            |groups| !groups.is_empty(),
         )
     {
         for name in &unbound {
@@ -466,13 +461,13 @@ impl Instances {
 
 fn instances<'a>(
     doc: &'a Value,
-    sources: &[&Hints],
+    bindings: Option<&super::Table>,
 ) -> Result<(Instances, HashMap<&'a str, usize>)> {
     let cycles = PeerCycles::default();
     let mut groups: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
     for (key, snapshot) in entries(doc, "snapshots") {
         let package = pin::package_key(key);
-        let hints = sources.iter().find_map(|source| source.bindings.get(key));
+        let hints = bindings.and_then(|table| table.get(key));
         let data = split_snapshot(
             &cycles,
             doc,
@@ -502,8 +497,11 @@ fn instances<'a>(
 // A new name cycle or a changed setting can alter keys even in a subgraph
 // adopted verbatim from a parent. Keep the exact chosen edges; never infer
 // the targets again from bare versions.
-pub(super) fn rekey(doc: &mut Value, sources: &[&Hints]) -> Result<()> {
-    let (mut graph, index) = instances(doc, sources)?;
+pub(super) fn rekey(
+    doc: &mut Value,
+    bindings: Option<&super::Table>,
+) -> Result<Option<super::Table>> {
+    let (mut graph, index) = instances(doc, bindings)?;
     graph.add_projects(
         schema::section(doc, "importers")
             .cloned()
@@ -512,12 +510,18 @@ pub(super) fn rekey(doc: &mut Value, sources: &[&Hints]) -> Result<()> {
     let wanted = graph.shorten(&index)?;
     let keys = graph.keys(doc, &wanted.providers)?;
     if index.iter().any(|(&old, &i)| old != keys[i]) {
-        graph.materialize(doc.as_object_mut().expect("document mapping"), wanted, keys)?;
+        return graph
+            .materialize(doc.as_object_mut().expect("document mapping"), wanted, keys)
+            .map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
-pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
+pub(super) fn encode(
+    doc: &Value,
+    sources: &[&Hints],
+    bindings: Option<&super::Table>,
+) -> Result<Value> {
     // Snapshot values move into the instance table. Keep the source keys
     // borrowed for the duration of the pass, without cloning the section.
     let mut root = doc
@@ -528,7 +532,7 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let mut metadata = take_map(&mut root, "packages")?;
-    let (mut graph, index) = instances(doc, sources)?;
+    let (mut graph, index) = instances(doc, bindings)?;
     graph.add_projects(take_map(&mut root, "importers")?);
     let wanted = graph.shorten(&index)?;
     graph.disambiguate(doc, &index, &wanted)?;

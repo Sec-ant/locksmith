@@ -13,7 +13,12 @@ use serde::{
 
 use crate::{LockfileError, Value};
 
-pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> {
+pub(crate) fn verify_document(
+    text: &str,
+    expected: &Value,
+    kind: crate::DocumentKind,
+    bindings: &super::v13::Bindings,
+) -> Result<(), LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("verify_yaml");
     if crate::model::schema::is_v13(expected) {
@@ -21,6 +26,7 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
         // wire equality cannot detect a missing or ambiguous "with".
         let decoded = super::source::Source::parse(text.to_string())?;
         return if decoded.documents.len() == 1
+            && bindings.matches(kind, expected, &decoded)
             && decoded.documents.values().any(|actual| {
                 actual.as_ref() == expected
                     && crate::model::schema::same_override_order(actual, expected)
@@ -30,6 +36,10 @@ pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> 
             Err(LockfileError::OutputMismatch)
         };
     }
+    verify(text, expected)
+}
+
+pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> {
     if let Some(result) = super::fast::verify(text, expected) {
         return result;
     }

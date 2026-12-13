@@ -62,6 +62,7 @@ pub struct FormatOptions {
 pub struct Lockfile {
     documents: BTreeMap<DocumentKind, Arc<Value>>,
     sources: Vec<Arc<Source>>,
+    bindings: v13::Bindings,
     preserve_baseline: bool,
 }
 
@@ -90,6 +91,7 @@ impl TryFrom<String> for Lockfile {
         let source = Arc::new(Source::parse(text)?);
         Ok(Self {
             documents: source.documents.clone(),
+            bindings: v13::Bindings::from_source(&source),
             sources: vec![source],
             preserve_baseline: false,
         })
@@ -603,7 +605,7 @@ impl Lockfile {
             }
             let start = output.len();
             if schema::is_v13(document) {
-                v13::render(document, kind, &self.sources, &mut output)?;
+                v13::render(document, kind, &self.sources, &self.bindings, &mut output)?;
             } else {
                 crate::yaml::format::render_document(document, &mut output, pnpm9);
             }
@@ -615,7 +617,7 @@ impl Lockfile {
                 output.push('\n');
             }
             // A trailing keep-chomp scalar owns its newlines at this boundary.
-            crate::yaml::verify::verify(&output[start..], document)?;
+            crate::yaml::verify::verify_document(&output[start..], document, kind, &self.bindings)?;
         }
         Ok((output, separator))
     }
@@ -641,30 +643,31 @@ impl Lockfile {
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
-                    source.documents.get(kind).is_some_and(|orig| {
-                        Arc::ptr_eq(document, orig)
-                            || (document == orig
-                                && schema::same_override_order(document, orig)
-                                && {
-                                    let keep_importer_order = self.preserve_baseline
-                                        && crate::yaml::source::importer_order(
-                                            &self.sources,
-                                            *kind,
-                                            document,
-                                        )
-                                        .is_some();
-                                    crate::yaml::SECTIONS.into_iter().chain(["catalogs"]).all(
-                                        |section| {
-                                            source.reusable_field(
+                    self.bindings.matches(*kind, document, source)
+                        && source.documents.get(kind).is_some_and(|orig| {
+                            Arc::ptr_eq(document, orig)
+                                || (document == orig
+                                    && schema::same_override_order(document, orig)
+                                    && {
+                                        let keep_importer_order = self.preserve_baseline
+                                            && crate::yaml::source::importer_order(
+                                                &self.sources,
                                                 *kind,
-                                                section,
-                                                self.preserve_baseline && i == 0,
-                                                keep_importer_order,
+                                                document,
                                             )
-                                        },
-                                    )
-                                })
-                    })
+                                            .is_some();
+                                        crate::yaml::SECTIONS.into_iter().chain(["catalogs"]).all(
+                                            |section| {
+                                                source.reusable_field(
+                                                    *kind,
+                                                    section,
+                                                    self.preserve_baseline && i == 0,
+                                                    keep_importer_order,
+                                                )
+                                            },
+                                        )
+                                    })
+                        })
                 })
             {
                 return Ok(source.text.to_string());
@@ -680,10 +683,11 @@ impl Lockfile {
                 kind,
                 document,
                 &self.sources,
+                &self.bindings,
                 self.preserve_baseline,
                 &mut output,
             )?;
-            crate::yaml::verify::verify(rendered, document)?;
+            crate::yaml::verify::verify_document(rendered, document, kind, &self.bindings)?;
         }
         Ok(output)
     }
@@ -696,8 +700,26 @@ impl Lockfile {
         self.documents.get_mut(&kind).map(Arc::make_mut)
     }
 
-    pub(crate) fn documents_equal(&self, other: &Self) -> bool {
-        self.documents == other.documents
+    /// Compare parsed documents, including concrete v13 peer selections and
+    /// the order of overrides, while ignoring YAML presentation.
+    pub fn documents_equal(&self, other: &Self) -> bool {
+        self.same_document(other, DocumentKind::Project)
+            && self.same_document(other, DocumentKind::Environment)
+    }
+
+    pub(crate) fn same_document(&self, other: &Self, kind: DocumentKind) -> bool {
+        let doc = self.document(kind);
+        let second = other.document(kind);
+        doc == second
+            && doc.zip(second).is_none_or(|(a, b)| {
+                schema::same_override_order(a, b)
+                    && (!schema::is_v13(a) || self.bindings.same_document(&other.bindings, kind, a))
+            })
+    }
+
+    pub(crate) fn same_project_peers(&self, other: &Self, key: &str) -> bool {
+        self.bindings
+            .same_snapshot(&other.bindings, DocumentKind::Project, key)
     }
 
     pub(crate) fn into_converged(mut self, donor: &Self) -> Self {
@@ -729,11 +751,13 @@ impl Lockfile {
         max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let documents = crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
+        let (documents, bindings) =
+            crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
         Ok(Self {
             preserve_baseline: false,
             documents,
             sources: Vec::new(),
+            bindings,
         })
     }
 
@@ -748,10 +772,16 @@ impl Lockfile {
         self.documents.len() == ranges.len()
             && self
                 .documents
-                .values()
+                .iter()
                 .zip(ranges)
-                .all(|(document, range)| {
-                    crate::yaml::verify::verify(&text[range], document).is_ok()
+                .all(|((&kind, document), range)| {
+                    crate::yaml::verify::verify_document(
+                        &text[range],
+                        document,
+                        kind,
+                        &self.bindings,
+                    )
+                    .is_ok()
                 })
     }
 
@@ -769,10 +799,25 @@ impl Lockfile {
         result
     }
 
+    pub(crate) fn merge_peer_bindings(
+        &mut self,
+        kind: DocumentKind,
+        inputs: [&Self; 3],
+    ) -> Result<(), LockfileError> {
+        if let Some(doc) = self.documents.get(&kind).filter(|doc| schema::is_v13(doc)) {
+            self.bindings.merge(
+                kind,
+                doc,
+                inputs.map(|lock| (lock.document(kind), &lock.bindings)),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn rekey_merged_v13(&mut self) -> Result<(), LockfileError> {
         for (&kind, doc) in &mut self.documents {
             if schema::is_v13(doc) && doc.get("snapshots").is_some() {
-                v13::rekey(Arc::make_mut(doc), kind, &self.sources)?;
+                self.bindings.rekey(kind, Arc::make_mut(doc))?;
             }
         }
         Ok(())
@@ -790,8 +835,29 @@ impl Lockfile {
                 }
             }
         }
+        let mut bindings = v13::Bindings::default();
+        for (&kind, doc) in &documents {
+            if !schema::is_v13(doc) {
+                continue;
+            }
+            // The bootstrap resolver can select a complete document from a
+            // different side than the one supplying the project baseline.
+            if let Some(source) = inputs.iter().find(|input| {
+                input
+                    .documents
+                    .get(&kind)
+                    .is_some_and(|original| Arc::ptr_eq(original, doc))
+            }) {
+                bindings.inherit(kind, &source.bindings);
+            } else {
+                for input in inputs {
+                    bindings.inherit(kind, &input.bindings);
+                }
+            }
+        }
         Self {
             documents,
+            bindings,
             sources,
             preserve_baseline: false,
         }

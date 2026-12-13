@@ -15,6 +15,7 @@ mod providers;
 pub(crate) mod range;
 mod rebind;
 mod three_way;
+pub(crate) use three_way::{ThreeWay, choose};
 
 pub(crate) use bindings::optional_requirement;
 use bindings::{BindingGraph, Bindings, ConstructedBindings};

@@ -9,13 +9,13 @@ use super::{
     identity::{encode, v13_identity},
 };
 
-enum ThreeWay<T> {
+pub(crate) enum ThreeWay<T> {
     Agreed(T),
     Conflict,
 }
 
 // For optional fields an agreed None is a deletion, distinct from conflict.
-fn choose<T: PartialEq>(base: T, ours: T, theirs: T) -> ThreeWay<T> {
+pub(crate) fn choose<T: PartialEq>(base: T, ours: T, theirs: T) -> ThreeWay<T> {
     if ours == theirs || theirs == base {
         ThreeWay::Agreed(ours)
     } else if ours == base {

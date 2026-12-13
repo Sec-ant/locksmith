@@ -291,7 +291,7 @@ impl Instances {
         Ok(all)
     }
 
-    pub(super) fn restore(self, root: &mut Object) -> Result<BTreeMap<String, super::PeerHints>> {
+    pub(super) fn restore(self, root: &mut Object) -> Result<super::Table> {
         let selection = self.resolve()?;
         let doc = Value::Object(std::mem::take(root));
         let keys = self.keys(&doc, &selection.providers)?;
@@ -304,7 +304,7 @@ impl Instances {
         root: &mut Object,
         selection: Selection,
         keys: Vec<String>,
-    ) -> Result<BTreeMap<String, super::PeerHints>> {
+    ) -> Result<super::Table> {
         let mut bindings = BTreeMap::new();
         let packages = root.get("packages").unwrap_or(&Value::Null);
         let unbound = self.unbound(&selection.children, packages)?;
@@ -320,12 +320,12 @@ impl Instances {
                 for (name, dep) in values.as_object_mut().expect("expanded dependency group") {
                     let pin = qualified(name, dep, &selection.children[i], &keys);
                     if instance {
-                        *dep = pin;
+                        *dep = pin.into();
                     } else {
                         dep.as_object_mut()
                             .expect("expanded project pin")
                             .remove("with");
-                        dep["version"] = pin;
+                        dep["version"] = pin.into();
                     }
                 }
             }
@@ -338,29 +338,24 @@ impl Instances {
                     .map_err(|_| invalid(format!("invalid unbound peers for {id}")))?,
                 None => unbound[i].iter().map(|name| (*name).to_owned()).collect(),
             };
-            let mut hints = super::PeerHints::default();
-            let opaque = pin::context_tokens(&keys[i]).is_none();
+            let mut hints = super::Peers::new();
             for (name, peer) in take_map(data, PEERS)? {
+                let target = qualified(&name, &peer, &selection.providers[i], &keys);
                 if peer["below"] == true {
-                    hints.below.insert(
-                        name.clone(),
-                        qualified(&name, &peer, &selection.providers[i], &keys),
-                    );
+                    hints.insert(name.clone(), super::Binding::Below(target));
                     below.insert(name);
                 } else {
-                    if opaque {
-                        hints.direct.insert(name.clone());
-                    }
+                    hints.insert(name.clone(), super::Binding::Direct);
                     let group = if packages[&id]["peerDependenciesMeta"][&name]["optional"] == true
                     {
                         "optionalDependencies"
                     } else {
                         "dependencies"
                     };
-                    record[group][&name] = qualified(&name, &peer, &selection.providers[i], &keys);
+                    record[group][&name] = target.into();
                 }
             }
-            if !hints.below.is_empty() || !hints.direct.is_empty() {
+            if !hints.is_empty() {
                 bindings.insert(keys[i].clone(), hints);
             }
             if !below.is_empty() {
@@ -376,7 +371,12 @@ impl Instances {
     }
 }
 
-fn qualified(name: &str, dep: &Value, targets: &BTreeMap<String, usize>, keys: &[String]) -> Value {
+fn qualified(
+    name: &str,
+    dep: &Value,
+    targets: &BTreeMap<String, usize>,
+    keys: &[String],
+) -> String {
     let raw = version(dep).expect("resolved reference");
     let Some(&j) = targets.get(name) else {
         return raw.into();

@@ -1,6 +1,9 @@
 //! pnpm's v13 wire format. Keep the declared version but expose the same
 //! importer pins and peer-qualified snapshot identities to every operation.
 //! See pnpm/crates/lockfile/src/next_format at pnpm v12.29.0 / v13 alpha.
+mod bindings;
+pub(crate) use bindings::Bindings;
+use bindings::{Binding, Peers, Table};
 mod flow;
 mod graph;
 mod packages;
@@ -63,17 +66,9 @@ fn entries<'a>(record: &'a Value, field: &str) -> impl Iterator<Item = (&'a Stri
     schema::section(record, field).into_iter().flatten()
 }
 
-// Opaque suffixes cannot distinguish a direct binding from an ordinary
-// dependency of the same name. Flattened suffixes also lose the provider variant.
-#[derive(Debug, Default)]
-struct PeerHints {
-    below: Object,
-    direct: BTreeSet<String>,
-}
-
 #[derive(Debug, Default)]
 pub(super) struct Hints {
-    bindings: BTreeMap<String, PeerHints>,
+    bindings: std::sync::Arc<Table>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
     separate_specifiers: BTreeSet<String>,
@@ -130,7 +125,7 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     put(root, "packages", packages);
     graph.add_projects(projects);
     Ok(Hints {
-        bindings: graph.restore(root)?,
+        bindings: graph.restore(root)?.into(),
         separate_meta: separate_meta || !separate_specifiers.is_empty(),
         separate_specifiers,
     })
@@ -164,20 +159,16 @@ fn hints(
         .collect()
 }
 
-pub(crate) fn rekey(
-    doc: &mut Value,
-    kind: crate::DocumentKind,
-    sources: &[std::sync::Arc<super::source::Source>],
-) -> Result<()> {
-    write::rekey(doc, &hints(kind, sources))
-}
-
 pub(crate) fn render(
     doc: &Value,
     kind: crate::DocumentKind,
     sources: &[std::sync::Arc<super::source::Source>],
+    bindings: &Bindings,
     out: &mut String,
 ) -> Result<()> {
-    flow::render(write::encode(doc, &hints(kind, sources))?, out);
+    flow::render(
+        write::encode(doc, &hints(kind, sources), bindings.table(kind))?,
+        out,
+    );
     Ok(())
 }

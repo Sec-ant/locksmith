@@ -480,6 +480,9 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        if !repair && !prefer_baseline {
+            result.merge_peer_bindings(DocumentKind::Project, locks)?;
+        }
         result.set_preserve_baseline(prefer_baseline);
         // The immutable bootstrap document was fully checked by the selection.
         // Only the newly assembled project needs to pass the graph boundary.

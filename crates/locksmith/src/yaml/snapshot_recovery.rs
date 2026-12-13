@@ -10,13 +10,15 @@ use serde_json::Map;
 use super::document::{document_kind, document_options, document_ranges, normalize_text};
 use crate::{DocumentKind, LockfileError, Value};
 
+type RecoveredDocuments = (BTreeMap<DocumentKind, Arc<Value>>, super::v13::Bindings);
 pub(crate) fn parse_with_alternatives(
     text: &str,
     max_alternatives: usize,
     mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
-) -> Result<BTreeMap<DocumentKind, Arc<Value>>, LockfileError> {
+) -> Result<RecoveredDocuments, LockfileError> {
     let normalized = normalize_text(text);
     let mut documents = BTreeMap::new();
+    let mut bindings = super::v13::Bindings::default();
     for range in document_ranges(&normalized) {
         let part = &normalized[range];
         let mut opts = document_options(part)?;
@@ -52,7 +54,10 @@ pub(crate) fn parse_with_alternatives(
             Err(error) => return Err(error.into()),
         };
         verify_importer_keys(part, &parsed.value)?;
-        let (kind, _) = document_kind(&mut parsed.value, &documents)?;
+        let (kind, hints) = document_kind(&mut parsed.value, &documents)?;
+        if parsed.value["lockfileVersion"] == "13.0" {
+            bindings.insert(kind, hints);
+        }
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
             for value in &values {
@@ -74,7 +79,7 @@ pub(crate) fn parse_with_alternatives(
     if documents.is_empty() {
         return Err(LockfileError::InvalidDocument("empty lockfile".into()));
     }
-    Ok(documents)
+    Ok((documents, bindings))
 }
 
 // PassThrough forwards integer-equivalent keys such as 0xB and 11 separately.

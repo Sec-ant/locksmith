@@ -94,7 +94,9 @@ pub(super) fn converge(
     }
     match output {
         Some(project) => Ok(baseline.converged_project(project, candidate)),
-        None if baseline.environment() == candidate.environment() => Ok(candidate.clone()),
+        None if baseline.same_document(candidate, crate::DocumentKind::Environment) => {
+            Ok(candidate.clone())
+        }
         None => Ok(baseline.converged_project(donor.clone(), candidate)),
     }
 }

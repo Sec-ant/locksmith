@@ -401,6 +401,7 @@ pub(crate) fn render<'out>(
     kind: DocumentKind,
     document: &Value,
     sources: &[Arc<Source>],
+    bindings: &super::v13::Bindings,
     preserve_baseline: bool,
     output: &'out mut String,
 ) -> Result<&'out str, LockfileError> {
@@ -416,6 +417,7 @@ pub(crate) fn render<'out>(
         ((kind == DocumentKind::Environment
             || schema::is_v13(document)
             || (raw.starts_with("---") && has_document_prefix(raw)))
+            && bindings.matches(kind, document, source)
             && original.as_ref() == document
             && schema::same_override_order(original, document))
         .then_some(layout)
@@ -443,7 +445,7 @@ pub(crate) fn render<'out>(
         if kind == DocumentKind::Environment || !output.is_empty() {
             output.push_str("---\n");
         }
-        super::v13::render(document, kind, sources, output)?;
+        super::v13::render(document, kind, sources, bindings, output)?;
         return Ok(&output[start..]);
     }
     if kind == DocumentKind::Environment || !output.is_empty() {

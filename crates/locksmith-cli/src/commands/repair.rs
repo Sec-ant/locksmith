@@ -337,9 +337,7 @@ fn select_parents<'a>(
     let mut selected = Vec::new();
     for (i, parent) in explicit.iter().enumerate() {
         let mut matches = from_git.iter().flatten().filter(|git| {
-            git.lock.project() == parent.lock.project()
-                && git.lock.environment() == parent.lock.environment()
-                && hook_inputs_match(&parent.config, &git.config)
+            git.lock.documents_equal(&parent.lock) && hook_inputs_match(&parent.config, &git.config)
         });
         let Some(first) = matches.next() else {
             selected.push(independent[i]);
