@@ -9,21 +9,7 @@ use super::{
     identity::{encode, v13_identity},
 };
 
-pub(crate) enum ThreeWay<T> {
-    Agreed(T),
-    Conflict,
-}
-
-// For optional fields an agreed None is a deletion, distinct from conflict.
-pub(crate) fn choose<T: PartialEq>(base: T, ours: T, theirs: T) -> ThreeWay<T> {
-    if ours == theirs || theirs == base {
-        ThreeWay::Agreed(ours)
-    } else if ours == base {
-        ThreeWay::Agreed(theirs)
-    } else {
-        ThreeWay::Conflict
-    }
-}
+use crate::model::merge_context::{ThreeWay, choose};
 
 impl<'a> Merger<'a> {
     pub fn dependency(

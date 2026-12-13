@@ -185,11 +185,15 @@ fn split_snapshot<'a>(
             } else if !declares_peer(metadata, name) {
                 false
             } else if let Some(groups) = &mut tokens {
-                let raw = reference.as_str().expect("snapshot reference");
-                if let Some(index) = groups
-                    .iter()
-                    .position(|&(n, v)| crate::peer::token_matches(name, raw, n, v))
-                {
+                let raw = super::reference(reference, key, name)?;
+                let provider = raw.strip_prefix("link:").map_or_else(
+                    || schema::snapshot_key(name, raw, schema::section(doc, "snapshots")),
+                    |path| format!("{name}@{}", pin::link_path_peer_id(path)),
+                );
+                let (actual, version) = pin::package_parts(&provider).expect("named peer provider");
+                if let Some(index) = groups.iter().position(|&(n, v)| {
+                    n == actual && (v == version || v == pin::package_key(version))
+                }) {
                     groups.swap_remove(index);
                     true
                 } else {

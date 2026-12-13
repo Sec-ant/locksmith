@@ -2,6 +2,22 @@
 use crate::{LockfileError, Value};
 use std::collections::BTreeMap;
 
+pub(crate) enum ThreeWay<T> {
+    Agreed(T),
+    Conflict,
+}
+
+// For optional fields an agreed None is a deletion, distinct from conflict.
+pub(crate) fn choose<T: PartialEq>(base: T, ours: T, theirs: T) -> ThreeWay<T> {
+    if ours == theirs || theirs == base {
+        ThreeWay::Agreed(ours)
+    } else if ours == base {
+        ThreeWay::Agreed(theirs)
+    } else {
+        ThreeWay::Conflict
+    }
+}
+
 /// The preferred branch when several locked candidates are equally suitable.
 ///
 /// Each dependency is selected separately. This preference applies to ties

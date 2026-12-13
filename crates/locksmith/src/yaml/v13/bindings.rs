@@ -5,7 +5,7 @@ use super::{Result, entries};
 use crate::yaml::source::Source;
 use crate::{
     Conflict, ConflictKind, DocumentKind, LockfileError, Value,
-    peer::{ThreeWay, choose},
+    model::merge_context::{ThreeWay, choose},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
