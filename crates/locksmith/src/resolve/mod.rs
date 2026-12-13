@@ -93,14 +93,14 @@ pub(crate) fn resolve(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
-    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     resolve_sources(
         locks,
         context,
         Bootstrap::Select(bootstrap),
         None,
-        read_linked,
+        directories,
     )
 }
 
@@ -116,14 +116,14 @@ pub(crate) fn resolve_project(
     locks: [&Lockfile; 3],
     projects: [&Value; 3],
     context: &MergeContext<'_>,
-    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     resolve_sources(
         locks,
         context,
         Bootstrap::ProjectOnly(projects),
         None,
-        read_linked,
+        directories,
     )
 }
 
@@ -170,7 +170,7 @@ pub(crate) fn resolve_with_requests(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
-    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, Vec<LockfileError>> {
     let mut additional = Vec::new();
     resolve_sources(
@@ -178,7 +178,7 @@ pub(crate) fn resolve_with_requests(
         context,
         Bootstrap::Select(bootstrap),
         Some(&mut additional),
-        read_linked,
+        directories,
     )
     .map_err(|first| {
         let collect = matches!(
@@ -209,9 +209,12 @@ pub(crate) fn converge_upgrade(
         let next = resolve_sources(
             [baseline, baseline, &current],
             context,
-            Bootstrap::Migration { lockfile_dir },
+            Bootstrap::Migration,
             None,
-            None,
+            directories::Inputs {
+                lockfile_dir,
+                read_linked: None,
+            },
         )?;
         if next.documents_equal(&current) {
             return Ok(next);
@@ -232,9 +235,7 @@ pub(crate) fn converge_upgrade(
 
 enum Bootstrap<'a> {
     Select(Option<usize>),
-    Migration {
-        lockfile_dir: Option<&'a std::path::Path>,
-    },
+    Migration,
     ProjectOnly([&'a Value; 3]),
 }
 
@@ -256,12 +257,12 @@ fn resolve_sources(
     context: &MergeContext<'_>,
     bootstrap: Bootstrap<'_>,
     mut additional: Option<&mut Vec<LockfileError>>,
-    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("resolve_sources");
     let repair = matches!(bootstrap, Bootstrap::ProjectOnly(_));
-    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration { .. });
+    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration);
     if !repair && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
@@ -274,12 +275,10 @@ fn resolve_sources(
         }
     }
     let original = project_documents(locks)?;
-    let (docs, selected, lockfile_dir) = match bootstrap {
-        Bootstrap::Select(side) => (original, side, None),
-        Bootstrap::Migration { lockfile_dir } => {
-            (original, Some(Source::Theirs as usize), lockfile_dir)
-        }
-        Bootstrap::ProjectOnly(projects) => (projects, None, None),
+    let (docs, selected) = match bootstrap {
+        Bootstrap::Select(side) => (original, side),
+        Bootstrap::Migration => (original, Some(Source::Theirs as usize)),
+        Bootstrap::ProjectOnly(projects) => (projects, None),
     };
     let mut order = [
         context.target.index(),
@@ -488,10 +487,7 @@ fn resolve_sources(
             &peers,
             branch_order,
             &assembly,
-            directories::Inputs {
-                lockfile_dir,
-                read_linked,
-            },
+            directories,
         )?;
         let mut documents = BTreeMap::new();
         if let Some(env) = environment.clone() {

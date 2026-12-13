@@ -90,6 +90,10 @@ impl Blobs {
         Ok(cache[tree].get(name).cloned())
     }
 
+    pub(crate) fn has_entry(&mut self, tree: &str, name: &str) -> Result<bool> {
+        Ok(self.entry(tree, name.as_bytes())?.is_some())
+    }
+
     pub fn read(&mut self, tree: &str, path: &str) -> Result<Option<String>> {
         self.read_limit(tree, path, usize::MAX)
     }

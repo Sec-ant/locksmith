@@ -79,7 +79,7 @@ impl FrozenWorkspace<'_> {
                 pins_only,
             };
             let declared = manifest::check_directory(
-                &id,
+                path,
                 manifest,
                 package,
                 overrides,

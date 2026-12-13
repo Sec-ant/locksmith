@@ -200,13 +200,19 @@ impl EffectiveWorkspace {
         };
         let mut git = git;
         let read = self.linked.reader(hooks, |id| match git.as_deref_mut() {
-            Some(source) => workspace::linked::tracked(
-                &mut source.blobs,
-                &source.commit,
-                &source.prefix,
-                source.depth,
-                id,
-            ),
+            Some(source) => {
+                let manifest = workspace::linked::tracked(
+                    &mut source.blobs,
+                    &source.commit,
+                    &source.prefix,
+                    source.depth,
+                    id,
+                )?;
+                source
+                    .replay_members(hooks)
+                    .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))?;
+                Ok(manifest)
+            }
             None => {
                 workspace::linked::working(&self.lockfile_dir, &self.lockfile_dir, &self.config, id)
             }
@@ -516,8 +522,8 @@ impl GitSource {
         Ok(Some(hooks))
     }
 
-    // Only a fetched publication or a final lock hook can observe the state of
-    // earlier readPackage calls. Replay the revision's raw members exactly once.
+    // Linked packages, registry publications and the final lock hook observe
+    // the state left by one pass over the revision's raw workspace members.
     fn replay_members(&mut self, hooks: &Hooks) -> Result<()> {
         if let Some(project) = self.pending_members.take() {
             let mut raw = workspace::manifests_with_depth(

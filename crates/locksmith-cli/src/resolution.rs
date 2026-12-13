@@ -30,7 +30,7 @@ pub(super) fn merge_with_context(
     raw: &Value,
     hooks: &crate::hooks::Hooks,
     network: Option<Network<'_>>,
-    read_linked: impl Fn(&str) -> std::result::Result<Option<Value>, locksmith::LockfileError>,
+    (root, read_linked): (&std::path::Path, impl Fn(&str) -> Manifest),
     ui: &Ui,
 ) -> Result<Lockfile> {
     let result = crate::registry::resolve(
@@ -45,7 +45,7 @@ pub(super) fn merge_with_context(
                 registry,
                 ..*context
             };
-            merge.merge_with_linked_manifests(&context, &read_linked)
+            merge.merge_with_linked_manifests(&context, root, &read_linked)
         },
     )?;
     Policy::from_configuration(context.configuration).check_peers(

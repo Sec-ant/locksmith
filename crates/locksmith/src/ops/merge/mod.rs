@@ -26,21 +26,21 @@ impl ContextualMerge<'_> {
     /// # Errors
     /// Returns the contextual errors described by [`crate::merge`].
     pub fn merge(&self, context: &MergeContext<'_>) -> Result<Lockfile, LockfileError> {
-        self.merge_inner(context, None)
+        self.merge_inner(context, Default::default())
     }
 
     fn merge_inner(
         &self,
         context: &MergeContext<'_>,
-        read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+        directories: crate::resolve::directories::Inputs<'_>,
     ) -> Result<Lockfile, LockfileError> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap, read_linked),
-            inputs => alternatives::resolve(inputs, context, self.bootstrap, read_linked),
+            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap, directories),
+            inputs => alternatives::resolve(inputs, context, self.bootstrap, directories),
         }
     }
 
@@ -53,10 +53,11 @@ impl ContextualMerge<'_> {
         &self,
         context: &MergeContext<'_>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
-        self.requests(context, None, true)
+        self.requests(context, Default::default(), true)
     }
 
     /// Merge using effective manifests for linked directories outside the member set.
+    /// Resolve local overrides from the absolute directory containing the output lockfile.
     /// The reader returns `None` for an absent directory in a sparse checkout.
     ///
     /// # Errors
@@ -64,15 +65,23 @@ impl ContextualMerge<'_> {
     pub fn merge_with_linked_manifests(
         &self,
         context: &MergeContext<'_>,
+        lockfile_dir: &std::path::Path,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
-        self.requests(context, Some(&read_linked), context.registry.is_some())
+        self.requests(
+            context,
+            crate::resolve::directories::Inputs {
+                lockfile_dir: Some(lockfile_dir),
+                read_linked: Some(&read_linked),
+            },
+            context.registry.is_some(),
+        )
     }
 
     fn requests(
         &self,
         context: &MergeContext<'_>,
-        read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+        directories: crate::resolve::directories::Inputs<'_>,
         collect: bool,
     ) -> Result<Lockfile, Vec<LockfileError>> {
         match self.inputs {
@@ -84,10 +93,10 @@ impl ContextualMerge<'_> {
                 [b, o, t],
                 context,
                 self.bootstrap,
-                read_linked,
+                directories,
             ),
             _ => self
-                .merge_inner(context, read_linked)
+                .merge_inner(context, directories)
                 .map_err(|error| vec![error]),
         }
     }

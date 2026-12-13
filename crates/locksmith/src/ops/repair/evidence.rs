@@ -46,7 +46,7 @@ impl RestoredRecord {
 pub(super) struct Evidence<'a> {
     pub(super) lock: &'a Lockfile,
     pub(super) context: &'a ParentSlots<'a>,
-    read_linked: Option<&'a crate::model::workspace_links::LinkedManifest<'a>>,
+    directories: resolve::directories::Inputs<'a>,
     rules: OnceCell<manifest::Overrides<'a>>,
     snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
 }
@@ -55,12 +55,12 @@ impl<'a> Evidence<'a> {
     pub(super) fn new(
         lock: &'a Lockfile,
         context: &'a ParentSlots<'a>,
-        read_linked: Option<&'a crate::model::workspace_links::LinkedManifest<'a>>,
+        directories: resolve::directories::Inputs<'a>,
     ) -> Self {
         Self {
             lock,
             context,
-            read_linked,
+            directories,
             rules: OnceCell::new(),
             snapshot_releases: OnceCell::new(),
         }
@@ -120,7 +120,7 @@ impl<'a> Evidence<'a> {
                 [base, self.lock, other],
                 [&base_view, doc, &other_view],
                 &context,
-                self.read_linked,
+                self.directories,
             )?);
         }
         Ok(cache.as_ref().expect("resolved lockfile"))

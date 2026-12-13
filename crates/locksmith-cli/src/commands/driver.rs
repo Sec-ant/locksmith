@@ -543,7 +543,7 @@ fn resolve<'a>(
         &project.config,
         &hooks,
         network,
-        read_linked,
+        (&env::current_dir()?.join(prefix), read_linked),
         ui,
     )?;
     check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;

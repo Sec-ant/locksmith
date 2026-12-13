@@ -1,5 +1,6 @@
 //! v13 stores the declarations of installed directories alongside the
 //! selected pins. A range edit can leave a valid pin but stale inputs.
+use super::super::workspace_links::{LocalPathIdentity, local_path_identity};
 use super::{LockfileError, Overrides, Value, mismatch, runtime_dependencies, schema};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -12,20 +13,6 @@ pub(crate) fn check_directory(
     lockfile_dir: Option<&std::path::Path>,
     pins_only: bool,
 ) -> Result<Value, LockfileError> {
-    for group in [
-        "dependencies",
-        "optionalDependencies",
-        "peerDependencies",
-        "dependenciesMeta",
-        "peerDependenciesMeta",
-    ] {
-        if manifest
-            .get(group)
-            .is_some_and(|section| !section.is_object())
-        {
-            return Err(LockfileError::InvalidManifest(id.into()));
-        }
-    }
     let declared = directory_specifiers(id, manifest, package, overrides, lockfile_dir, pins_only)?;
     let (peers, meta) =
         peer_declarations(id, manifest, &declared["optionalDependencies"], overrides)?;
@@ -55,6 +42,20 @@ pub(crate) fn directory_specifiers(
     lockfile_dir: Option<&std::path::Path>,
     pins_only: bool,
 ) -> Result<Value, LockfileError> {
+    for group in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "dependenciesMeta",
+        "peerDependenciesMeta",
+    ] {
+        if manifest
+            .get(group)
+            .is_some_and(|section| !section.is_object())
+        {
+            return Err(LockfileError::InvalidManifest(id.into()));
+        }
+    }
     let bundled = ["bundledDependencies", "bundleDependencies"]
         .into_iter()
         .find_map(|key| manifest.get(key).filter(|v| !v.is_null()));
@@ -106,33 +107,38 @@ pub(crate) fn directory_specifiers(
             } else {
                 group
             };
-            let recorded = &package["specifiers"][target][name];
-            // Only an instance's selected peer can shadow this declaration.
-            // Keep it here for variants which still use the ordinary child.
-            // pnpm can record a workspace-relative override as an absolute path.
-            let same_override = replacement.is_some_and(|raw| {
-                ["file:", "link:"].iter().any(|&prefix| {
-                    let Some((a, b)) = raw
-                        .strip_prefix(prefix)
-                        .zip(recorded.as_str().and_then(|p| p.strip_prefix(prefix)))
-                    else {
-                        return false;
-                    };
-                    super::super::workspace_links::same_file_target(
-                        a,
-                        b,
-                        lockfile_dir.map(|lockfile_dir| crate::FileRoots {
-                            lockfile_dir,
-                            home_dir: None,
-                        }),
-                    )
-                })
-            });
-            declared[target][name] = if same_override {
-                recorded.clone()
-            } else {
-                effective.as_ref().into()
-            };
+            // pnpm stores a root override as an absolute directory selector.
+            // The snapshot locator itself remains lockfile-relative. Early
+            // pins-only documents have no selector field to preserve.
+            let mut selector = effective;
+            if !pins_only
+                && replacement.is_some()
+                && let Some(root) = lockfile_dir
+            {
+                for protocol in ["link:", "file:"] {
+                    if let Some(path) = selector.strip_prefix(protocol)
+                        && let LocalPathIdentity::Workspace(relative) = local_path_identity(path)
+                    {
+                        let target = super::super::graph::linked_importer(id, &relative);
+                        let mut absolute = root.to_path_buf();
+                        for part in target.split('/').filter(|part| *part != ".") {
+                            if part == ".." {
+                                absolute.pop();
+                            } else {
+                                absolute.push(part);
+                            }
+                        }
+                        let value = absolute.to_str().ok_or_else(|| {
+                            LockfileError::WorkspaceInput(format!(
+                                "override for {name} resolves to a non-UTF-8 path"
+                            ))
+                        })?;
+                        selector = std::borrow::Cow::Owned(format!("{protocol}{value}"));
+                        break;
+                    }
+                }
+            }
+            declared[target][name] = selector.as_ref().into();
             if !pins_only && manifest["dependenciesMeta"][name]["injected"] == true {
                 injected.insert(name);
             }

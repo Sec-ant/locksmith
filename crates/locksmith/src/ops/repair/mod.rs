@@ -159,8 +159,12 @@ impl RepairInput {
         {
             return Self::parse(text);
         }
-        let witness =
-            resolve::resolve_project(locks, resolve::project_documents(locks)?, context, None)?;
+        let witness = resolve::resolve_project(
+            locks,
+            resolve::project_documents(locks)?,
+            context,
+            Default::default(),
+        )?;
         Self::parse_with_snapshot_reference(text, &witness)
     }
 
@@ -301,7 +305,11 @@ impl RepairInput {
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
         let env_pruned = self.prepare_bootstrap(context)?;
-        let evidence = Evidence::new(lock, context, read_linked);
+        let inputs = resolve::directories::Inputs {
+            lockfile_dir: self.lockfile_dir.as_deref(),
+            read_linked,
+        };
+        let evidence = Evidence::new(lock, context, inputs);
         let current = (lock, context.configuration);
         let parent = |i: usize| context.parents.get(i).copied().flatten().unwrap_or(current);
         let sources = [current, parent(0), parent(1)];
@@ -378,10 +386,7 @@ impl RepairInput {
                     &result,
                     context.manifests,
                     &crate::model::manifest::Overrides::new(&result, context.configuration),
-                    resolve::directories::Inputs {
-                        lockfile_dir: self.lockfile_dir.as_deref(),
-                        read_linked,
-                    },
+                    inputs,
                     Some(scope.closure()),
                     |key| {
                         restored_peers.get(key).or_else(|| {

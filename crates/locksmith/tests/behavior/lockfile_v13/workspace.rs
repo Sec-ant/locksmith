@@ -1820,6 +1820,64 @@ fn recorded_directory_url_can_pin_an_ordinary_registry_version() {
 }
 
 #[test]
+fn a_published_directory_uses_the_root_override_and_lockfile_relative_pin() {
+    let root = std::env::current_dir().unwrap();
+    let overrides = json!({"a":"link:vendor"});
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false,"overrides":overrides}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}}),
+        ),
+        (
+            "lib".into(),
+            json!({"name":"lib","version":"1.0.0","publishConfig":{"directory":"dist"},"dependencies":{"a":"^2"}}),
+        ),
+    ]);
+    let input = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+        "dedupeInjectedDeps":false,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":overrides},
+        "projects":{".":{"dependencies":{"lib":{"specifier":"workspace:*","injected":true}}},
+            "lib":{"publishDirectory":"dist","dependencies":{"a":"link:../vendor"}}},
+        "packages":{"lib@file:lib/dist":{"dependencies":{"a":{"specifier":"link:../../vendor","version":"link:vendor"}}}}});
+    let context = locksmith::RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: true,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let unrepresentable = root.join(std::ffi::OsStr::from_bytes(&[0xff]));
+        let repair = locksmith::RepairInput::parse(&input.to_string()).unwrap();
+        assert!(matches!(
+            repair.with_lockfile_dir(unrepresentable).apply(&context),
+            Err(locksmith::LockfileError::WorkspaceInput(_))
+        ));
+    }
+    let repair = locksmith::RepairInput::parse(&input.to_string()).unwrap();
+    let output = repair
+        .with_lockfile_dir(root.clone())
+        .apply(&context)
+        .unwrap();
+    let doc = output.project().unwrap();
+    assert_eq!(
+        doc["packages"]["lib@file:lib/dist"]["specifiers"]["dependencies"]["a"],
+        format!("link:{}", root.join("vendor").display())
+    );
+    assert_eq!(
+        doc["snapshots"]["lib@file:lib/dist"]["dependencies"]["a"],
+        "link:vendor"
+    );
+}
+
+#[test]
 fn an_injected_publish_directory_moves_each_pin_to_its_declared_group_once() {
     let cfg = WorkspaceConfig::from_pnpm_version(
         &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
@@ -1967,4 +2025,97 @@ fn a_directory_uses_its_importer_when_the_artifact_or_local_version_is_unverifie
         Some("2.0.0"),
     )
     .unwrap();
+}
+
+#[test]
+fn a_non_member_directory_uses_its_own_manifest_and_pins() {
+    let config = WorkspaceConfig::from_pnpm(&json!({"lockfile":{"format":"v13"}})).unwrap();
+    let root = json!({"dependencies":{"lib":"file:vendor"}});
+    let manifests = BTreeMap::from([(".".into(), root.clone())]);
+    let input = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":root},"packages":{"lib@file:vendor":{"dependencies":{"leaf":"1.0.0"}},"leaf@1.0.0":{"integrity":"sha512-a"}}});
+    let context = locksmith::RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+        parents: &[],
+        no_orphans: true,
+    };
+    let repair = locksmith::RepairInput::parse(&input.to_string()).unwrap();
+    for (manifest, keep) in [
+        (json!({"name":"lib"}), false),
+        (json!({"name":"lib","dependencies":{"leaf":"^1"}}), true),
+    ] {
+        let reader = |id: &str| {
+            assert_eq!(id, "vendor");
+            Ok(Some(manifest.clone()))
+        };
+        let output = repair
+            .apply_with_linked_manifests(&context, reader)
+            .unwrap();
+        let result = Lockfile::parse(&roundtrip(&output)).unwrap();
+        result
+            .validate_workspace(
+                &manifests,
+                &BTreeSet::new(),
+                &config,
+                &BTreeMap::new(),
+                Default::default(),
+                reader,
+            )
+            .unwrap();
+        assert_eq!(
+            result.project().unwrap()["packages"]
+                .get("leaf@1.0.0")
+                .is_some(),
+            keep
+        );
+    }
+    for manifest in [
+        None,
+        Some(json!({"name":"lib","dependencies":{"other":"^2"}})),
+        Some(json!({"name":"lib","peerDependencies":{"other":"*"}})),
+    ] {
+        assert!(matches!(
+            repair.apply_with_linked_manifests(&context, |_| Ok(manifest.clone())),
+            Err(locksmith::LockfileError::ResolutionRequired { .. })
+        ));
+    }
+}
+
+#[test]
+fn duplicate_bootstrap_recovery_preserves_a_linked_manifest_error() {
+    use locksmith::{LockfileError, MergeContext, MergeTarget};
+    let project = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":{"dependencies":{"lib":"file:vendor"}}},"packages":{"lib@file:vendor":{}}});
+    let root = json!({"dependencies":{"lib":"file:vendor"}});
+    let settings = json!({"lockfile":{"format":"v13"}});
+    let manifests = BTreeMap::from([(".".into(), root.clone())]);
+    let clean = project.to_string();
+    let bootstrap = r#"{"lockfileVersion":"9.0","importers":{".":{"packageManagerDependencies":{"pnpm":{"specifier":"12.21.0","version":"12.21.0"}}}},"packages":{"pnpm@12.21.0":{"resolution":{}}},"snapshots":{"pnpm@12.21.0":{},"pnpm@12.21.0":{"optional":true}}}"#;
+    let duplicate = format!("---\n{bootstrap}\n---\n{clean}\n");
+    for base in [clean.as_str(), duplicate.as_str()] {
+        let inputs = [base.into(), clean.as_str().into(), clean.as_str().into()];
+        let (configs, config, merge) = MergeTarget::Ours
+            .workspace_configurations(Some(&root), inputs, [&settings; 3], &settings)
+            .unwrap();
+        let context = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: configs.each_ref(),
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let errors = merge
+            .merge_with_linked_manifests(&context, &std::env::current_dir().unwrap(), |id| {
+                Err(LockfileError::WorkspaceInput(id.to_owned()))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(errors.as_slice(),[LockfileError::WorkspaceInput(id)] if id=="vendor"),
+            "{errors:?}"
+        );
+    }
 }

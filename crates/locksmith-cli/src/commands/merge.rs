@@ -79,9 +79,12 @@ pub(super) fn from_file<P: AsRef<Path>>(
         &settings,
         &hooks,
         allow_network.then_some(Network::Effective(ProjectRc::Working(Path::new(".")))),
-        linked.reader(&hooks, |id| {
-            crate::workspace::linked::working(&root, &root, &config, id)
-        }),
+        (
+            &root,
+            linked.reader(&hooks, |id| {
+                crate::workspace::linked::working(&root, &root, &config, id)
+            }),
+        ),
         ui,
     )?;
     Ok((lock, pnpm_major))

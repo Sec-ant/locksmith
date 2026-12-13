@@ -24,7 +24,7 @@ pub(super) fn resolve(
     inputs: [MergeInput<'_>; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
-    read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
+    directories: crate::resolve::directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     let mut choices = Vec::new();
     let mut locks = Vec::with_capacity(3);
@@ -64,12 +64,24 @@ pub(super) fn resolve(
             Err(error) => return Err(error),
         }
     }
+    // An input error belongs to the workspace, not to the particular
+    // interpretation of a duplicate snapshot that first required the file.
+    let failed = std::cell::Cell::new(false);
+    let reader = directories
+        .read_linked
+        .as_ref()
+        .map(|read| |id: &str| read(id).inspect_err(|_| failed.set(true)));
     let resolve = |locks: &[Lockfile]| {
         crate::resolve::resolve(
             [&locks[0], &locks[1], &locks[2]],
             context,
             bootstrap,
-            read_linked,
+            crate::resolve::directories::Inputs {
+                read_linked: reader
+                    .as_ref()
+                    .map(|read| read as &crate::model::workspace_links::LinkedManifest<'_>),
+                ..directories
+            },
         )
     };
     if choices.is_empty() {
@@ -89,15 +101,17 @@ pub(super) fn resolve(
     }
     let mut reference = String::new();
     loop {
+        failed.set(false);
         let result = resolve(&locks).map_err(|error| {
-            if context.registry.is_some()
-                && matches!(
-                    error,
-                    LockfileError::ResolutionRequired {
-                        request: Some(_),
-                        ..
-                    }
-                )
+            if failed.get()
+                || context.registry.is_some()
+                    && matches!(
+                        error,
+                        LockfileError::ResolutionRequired {
+                            request: Some(_),
+                            ..
+                        }
+                    )
             {
                 return error;
             }

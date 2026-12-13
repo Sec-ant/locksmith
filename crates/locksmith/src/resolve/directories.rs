@@ -56,6 +56,15 @@ pub(crate) struct Inputs<'a> {
     pub(crate) read_linked: Option<&'a crate::model::workspace_links::LinkedManifest<'a>>,
 }
 
+struct Project<'a> {
+    owner: String,
+    path: &'a str,
+    manifest: Cow<'a, Value>,
+    declared: Value,
+    effective_peers: Value,
+    common: Option<Value>,
+}
+
 pub(crate) fn reconcile<'a>(
     document: &Value,
     manifests: &BTreeMap<String, Value>,
@@ -77,11 +86,9 @@ pub(crate) fn reconcile<'a>(
     let workspace = std::cell::LazyCell::new(|| {
         FrozenWorkspace::new(manifests, config, document, &external, read_linked)
     });
+    let live = std::cell::LazyCell::new(|| graph::reachable(document));
     let mut inputs = BTreeMap::new();
     for (key, package) in graph::section(document, "packages").into_iter().flatten() {
-        if scope.is_some_and(|live| !live.packages.contains(key)) {
-            continue;
-        }
         let Some(path) = package["resolution"]["directory"].as_str() else {
             continue;
         };
@@ -89,23 +96,65 @@ pub(crate) fn reconcile<'a>(
             continue;
         }
         let id = workspace.directory_project(path);
-        let Some(member) = manifests.get(&id) else {
+        let member = manifests.get(&id);
+        // Repair has a scoped graph already. During merge only an external
+        // read requires computing reachability ahead of the final prune.
+        let scope = scope.or_else(|| (member.is_none() && read_linked.is_some()).then(|| &*live));
+        if scope.is_some_and(|closure| !closure.packages.contains(key)) {
             continue;
-        };
-        let after =
-            manifest::directory_specifiers(&id, member, package, rules, lockfile_dir, early)?;
+        }
+        let member =
+            if let Some(member) = member {
+                Cow::Borrowed(member)
+            } else {
+                let Some(read) = read_linked else { continue };
+                Cow::Owned(read(&id)?.ok_or_else(|| {
+                    missing(&["packages", key], "missing directory package manifest")
+                })?)
+            };
+        let declared =
+            manifest::directory_specifiers(path, &member, package, rules, lockfile_dir, early)?;
         let (peers, meta) =
-            manifest::peer_declarations(&id, member, &after["optionalDependencies"], rules)?;
-        let effective =
+            manifest::peer_declarations(path, &member, &declared["optionalDependencies"], rules)?;
+        if matches!(member, Cow::Owned(_)) {
+            let empty = serde_json::json!({});
+            if package.get("peerDependencies").unwrap_or(&empty) != &peers
+                || package.get("peerDependenciesMeta").unwrap_or(&empty) != &meta
+            {
+                return Err(missing(
+                    &["packages", key],
+                    "changed directory peers need a resolved snapshot",
+                ));
+            }
+        }
+        let effective_peers =
             serde_json::json!({"peerDependencies": peers, "peerDependenciesMeta": meta});
-        inputs.insert(key.as_str(), (id, path, after, effective, None::<Value>));
+        inputs.insert(
+            key.as_str(),
+            Project {
+                owner: id,
+                path,
+                manifest: member,
+                declared,
+                effective_peers,
+                common: None,
+            },
+        );
     }
     if inputs.is_empty() {
         return Ok(changes);
     }
     for (key, original) in graph::section(document, "snapshots").into_iter().flatten() {
         let package_key = pin::package_key(key);
-        let Some((id, path, after, effective_peers, common)) = inputs.get_mut(package_key) else {
+        let Some(Project {
+            owner: id,
+            path,
+            manifest,
+            declared: after,
+            effective_peers,
+            common,
+        }) = inputs.get_mut(package_key)
+        else {
             continue;
         };
         if scope.is_some_and(|live| !live.snapshots.contains(key)) {
@@ -115,7 +164,7 @@ pub(crate) fn reconcile<'a>(
         let before = &package["specifiers"];
         let directory = Directory {
             document,
-            manifest: &manifests[id.as_str()],
+            manifest,
             id: path,
             effective_peers,
             root: lockfile_dir,
@@ -150,10 +199,16 @@ pub(crate) fn reconcile<'a>(
             {
                 continue;
             }
-            let current = &document["importers"][id.as_str()][group][name];
-            let candidate = current["version"]
-                .as_str()
-                .filter(|_| current["specifier"] == *request);
+            let current = if matches!(manifest, Cow::Borrowed(_)) {
+                &document["importers"][id.as_str()][group][name]
+            } else {
+                &Value::Null
+            };
+            let candidate = current["version"].as_str().filter(|_| {
+                current["specifier"] == *request
+                    || spec.starts_with("file:")
+                    || spec.starts_with("link:")
+            });
             if let Some((old, version)) = previous {
                 // Early runners accepted both encodings for a workspace request.
                 // A final project switching modes still supersedes the old edge.
@@ -219,7 +274,13 @@ pub(crate) fn reconcile<'a>(
             changes.bodies.push((key.clone(), updated));
         }
     }
-    for (key, (_, _, declared, _, common)) in inputs {
+    for (
+        key,
+        Project {
+            declared, common, ..
+        },
+    ) in inputs
+    {
         let after = common.unwrap_or(declared);
         if document["packages"][key]["specifiers"] != after {
             changes.declarations.push((key.to_owned(), after));

@@ -645,8 +645,7 @@ fn repair_preserves_unreachable_metadata_gaps_during_after_all_resolved() {
     );
 }
 
-#[test]
-fn non_member_directory_pins_use_the_requested_revision_or_standalone_tree() {
+fn non_member_directory_fixture() -> (Repo, Value, Value) {
     let repo = Repo::new();
     let root = json!({"packageManager":"pnpm@12.29.0","dependencies":{"lib":"workspace:*"},
         "dependenciesMeta":{"lib":{"injected":true}}});
@@ -658,16 +657,22 @@ fn non_member_directory_pins_use_the_requested_revision_or_standalone_tree() {
         "projects":{".":{"dependencies":root["dependencies"],"dependenciesMeta":root["dependenciesMeta"]},
             "lib":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0","injected":true}}}},
         "packages":{"lib@file:lib":{"dependencies":{"a":{"specifier":"^1","version":"file:vendor","injected":true}}},
-            "a@file:vendor":{},"a@1.0.0":{"integrity":"sha512-a"}}});
+            "a@file:vendor":{"dependencies":{}},"a@1.0.0":{"integrity":"sha512-a"}}});
     repo.write("package.json", &root.to_string());
     repo.write("lib/package.json", &lib.to_string());
     repo.write("pnpm-workspace.yaml", &cfg.to_string());
     repo.write("pnpm-lock.yaml", &doc.to_string());
     repo.write("vendor/package.json", r#"{"name":"a","version":"1.0.0"}"#);
-    repo.commit("local pin is compatible");
     let context = json!({"target":"ours","configuration":cfg,"configurations":[cfg,cfg,cfg],
         "manifests":{".":root,"lib":lib}});
     repo.write("context.json", &context.to_string());
+    (repo, doc, context)
+}
+
+#[test]
+fn non_member_directory_pins_use_the_requested_revision_or_standalone_tree() {
+    let (repo, doc, _) = non_member_directory_fixture();
+    repo.commit("local pin is compatible");
     let run = |args: &[&str], expected: &str| {
         let result = repo.cmd(CLI, args);
         assert!(result.status.success(), "{}", report(&result));
@@ -693,22 +698,141 @@ fn non_member_directory_pins_use_the_requested_revision_or_standalone_tree() {
     );
     fs::remove_dir(&vendor).unwrap();
     run(&merge, "file:vendor");
+    let outside = tempfile::tempdir_in(repo.0.path().parent().unwrap()).unwrap();
+    let outside_pin = format!(
+        "file:../{}/missing",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+    repo.write(lock, &doc.to_string().replace("file:vendor", &outside_pin));
+    let outside_missing = repo.cmd(CLI, &merge);
+    assert!(
+        !outside_missing.status.success() && outside_missing.stdout.is_empty(),
+        "{}",
+        report(&outside_missing)
+    );
+    let nested = doc.to_string().replace("file:vendor", "file:vendor/child");
+    repo.write(lock, &nested);
+    fs::create_dir(&vendor).unwrap();
+    run(&merge, "file:vendor/child");
+    fs::remove_dir(&vendor).unwrap();
+    repo.write(lock, &doc.to_string());
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let outside = tempfile::tempdir().unwrap();
         write_input(
             outside.path(),
             "package.json",
             json!({"name":"a","version":"1.0.0"}),
         );
+        fs::create_dir(&vendor).unwrap();
+        symlink(
+            outside.path().join("package.json"),
+            vendor.join("package.json"),
+        )
+        .unwrap();
+        assert!(!repo.cmd(CLI, &merge).status.success());
+        fs::remove_file(vendor.join("package.json")).unwrap();
+        fs::remove_dir(&vendor).unwrap();
         symlink(outside.path(), &vendor).unwrap();
         assert!(!repo.cmd(CLI, &merge).status.success());
+        fs::remove_file(outside.path().join("package.json")).unwrap();
+        repo.write("inside.json", r#"{"name":"a","version":"1.0.0"}"#);
+        symlink(
+            repo.0.path().join("inside.json"),
+            outside.path().join("package.json"),
+        )
+        .unwrap();
+        assert!(!repo.cmd(CLI, &merge).status.success());
+        repo.write(lock, &nested);
+        assert!(!repo.cmd(CLI, &merge).status.success());
+        repo.write(lock, &doc.to_string());
         fs::remove_file(&vendor).unwrap();
         symlink("vendor", &vendor).unwrap();
         assert!(!repo.cmd(CLI, &merge).status.success());
-        let nested = doc.to_string().replace("file:vendor", "file:vendor/child");
         repo.write(lock, &nested);
         assert!(!repo.cmd(CLI, &merge).status.success());
+    }
+}
+
+#[test]
+fn explicit_git_repair_replays_members_before_transforming_a_linked_package() {
+    let (repo, mut doc, mut context) = non_member_directory_fixture();
+    let hook = "let rootSeen=false;exports.hooks={readPackage(p){if(p.rejectReplay)throw Error('raw workspace member rejected');if(p.packageManager){if(rootSeen)throw Error('root replayed twice');rootSeen=true}if(p.name==='a')p.version=rootSeen?'1.0.0':'2.0.0';return p}}";
+    let digest = sha256_hook(hook);
+    doc["settings"]["pnpmfileChecksum"] = json!(digest);
+    context["configuration"]["pnpmfileChecksum"] = json!(digest);
+    repo.write("pnpm-lock.yaml", &doc.to_string());
+    repo.write("context.json", &context.to_string());
+    repo.write(".pnpmfile.cjs", hook);
+    repo.commit("record root and linked package hook inputs");
+    for args in [
+        vec!["repair", "HEAD"],
+        vec!["repair", "HEAD", "--context", "context.json"],
+    ] {
+        let out = repo.cmd(CLI, &args);
+        assert!(out.status.success(), "{}", report(&out));
+        assert_eq!(
+            graph(&out.stdout)["snapshots"]["lib@file:lib"]["dependencies"]["a"],
+            "file:vendor"
+        );
+    }
+    let mut raw = context["manifests"]["."].clone();
+    raw["rejectReplay"] = json!(true);
+    repo.write("package.json", &raw.to_string());
+    repo.commit("hook rejects a raw member during replay");
+    let out = repo.cmd(CLI, &["repair", "HEAD", "--context", "context.json"]);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && report(&out).contains("raw workspace member rejected"),
+        "{}",
+        report(&out)
+    );
+}
+
+#[test]
+fn linked_manifest_formats_have_the_same_priority_on_disk_and_in_git() {
+    let (repo, _, _) = non_member_directory_fixture();
+    let vendor = repo.0.path().join("vendor");
+    let check = |expected: Option<&str>| {
+        for args in [
+            &["repair", "HEAD"][..],
+            &["repair", "pnpm-lock.yaml", "--context", "context.json"][..],
+        ] {
+            let out = repo.cmd(CLI, args);
+            if let Some(pin) = expected {
+                assert!(out.status.success(), "{}", report(&out));
+                assert_eq!(
+                    graph(&out.stdout)["snapshots"]["lib@file:lib"]["dependencies"]["a"],
+                    pin
+                );
+            } else {
+                assert!(
+                    !out.status.success() && out.stdout.is_empty(),
+                    "{}",
+                    report(&out)
+                );
+            }
+        }
+    };
+    fs::remove_file(vendor.join("package.json")).unwrap();
+    repo.write("vendor/index.js", "module.exports = 1");
+    repo.commit("existing linked directory without a manifest");
+    check(None);
+    repo.write("vendor/package.yaml", "name: a\nversion: 1.0.0\n");
+    repo.commit("linked package has a YAML manifest");
+    check(Some("file:vendor"));
+    repo.write("vendor/package.json5", "{name:'a',version:'2.0.0',}");
+    repo.commit("JSON5 takes priority over YAML");
+    check(Some("1.0.0"));
+    repo.write("vendor/package.json", "{");
+    repo.commit("malformed higher priority manifest");
+    check(None);
+    #[cfg(unix)]
+    {
+        fs::remove_file(vendor.join("package.json")).unwrap();
+        std::os::unix::fs::symlink("missing.json", vendor.join("package.json")).unwrap();
+        repo.commit("dangling higher priority manifest");
+        check(None);
     }
 }
