@@ -1,10 +1,11 @@
 //! Encode and decode pnpm peer identities, and linked paths.
 use super::{WorkspaceLinks, canonical_binding};
+pub(super) use crate::model::pin::{context_tokens, suffix_tokens};
 use crate::{
     LinkedPeerEncoding,
     model::checksum::{HashStyle, digest},
     model::graph,
-    model::patch::{hash_in_key, split_suffix},
+    model::patch::hash_in_key,
     model::pin,
 };
 use std::collections::BTreeMap;
@@ -17,47 +18,6 @@ pub(crate) fn context(key: &str) -> Option<BTreeMap<&str, &str>> {
         if result.insert(name, value).is_some() {
             return None;
         }
-    }
-    Some(result)
-}
-
-pub(super) fn context_tokens(key: &str) -> Option<Vec<(&str, &str)>> {
-    suffix_tokens(
-        split_suffix(&key[pin::package_key(key).len()..])
-            .ok()?
-            .peers,
-    )
-}
-
-pub(super) fn suffix_tokens(mut suffix: &str) -> Option<Vec<(&str, &str)>> {
-    let mut result = Vec::new();
-    while !suffix.is_empty() {
-        let mut depth = 0;
-        let mut end = None;
-        for (i, c) in suffix.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end?;
-        let token = suffix.get(1..end)?;
-        let head = token.split('(').next()?;
-        let start = if head.starts_with('@') {
-            head.find('/')? + 1
-        } else {
-            0
-        };
-        let at = start + head[start..].find('@')?;
-        result.push((&token[..at], &token[at + 1..]));
-        suffix = &suffix[end + 1..];
     }
     Some(result)
 }
@@ -96,27 +56,9 @@ pub(crate) fn root_provider(importer: &str, reference: &str) -> String {
 
 // Version-specific path encoding belongs to the instance identifier. The
 // dependency edge retains the original root-relative workspace link.
-pub(super) fn link_peer_id(path: &str, encoding: LinkedPeerEncoding) -> String {
+pub(crate) fn link_peer_id(path: &str, encoding: LinkedPeerEncoding) -> String {
     if encoding == LinkedPeerEncoding::Path {
-        let mut result = String::with_capacity(path.len());
-        let mut last_plus = true;
-        for ch in path.trim_start_matches('.').chars() {
-            if ch < ' ' || "\"*+/:<>?\\|".contains(ch) {
-                if !last_plus {
-                    result.push('+');
-                }
-                last_plus = true;
-            } else {
-                result.push(ch);
-                last_plus = false;
-            }
-        }
-        let len = result.trim_end_matches(['+', '.']).len();
-        result.truncate(len);
-        if result.is_empty() && !path.is_empty() {
-            result.push('+');
-        }
-        return result;
+        return pin::link_path_peer_id(path);
     }
     let mut encoded = String::with_capacity(path.len().min(100));
     for ch in path.chars() {
@@ -195,7 +137,87 @@ pub(crate) fn matches_bindings(
     ) == key
 }
 
+pub(super) fn v13_peers(
+    target: &BTreeMap<String, String>,
+    flatten: impl Fn(&str, &str) -> bool,
+) -> pin::V13Peers<'static> {
+    let mut peers = pin::V13Peers::default();
+    for (name, value) in target {
+        if let Some(path) = value.strip_prefix("link:") {
+            peers.link(name, path);
+        } else {
+            let mut provider = peer_id(name, value, false, LinkedPeerEncoding::Path);
+            if flatten(name, &provider) {
+                provider.truncate(pin::package_key(&provider).len());
+            }
+            peers.push(provider);
+        }
+    }
+    peers
+}
+
+pub(super) fn v13_identity(
+    package: &str,
+    patch: Option<&str>,
+    target: &BTreeMap<String, String>,
+    limit: u64,
+    flatten: impl Fn(&str, &str) -> bool,
+) -> String {
+    let mut result = package.to_owned();
+    if let Some(hash) = patch {
+        result.push_str(&format!("(patch_hash={hash})"));
+    }
+    v13_peers(target, flatten).append_to(&mut result, limit);
+    result
+}
+
 impl super::Merger<'_> {
+    pub(super) fn rebound_identity(
+        &self,
+        side: usize,
+        key: &str,
+        source: &super::Bindings,
+        target: &BTreeMap<String, String>,
+        patch: Option<&str>,
+    ) -> String {
+        if let Some(doc) = self.documents[side].filter(|doc| crate::model::schema::is_v13(doc)) {
+            let limit = doc["settings"]["peersSuffixMaxLength"]
+                .as_u64()
+                .unwrap_or(1000);
+            v13_identity(
+                pin::package_key(key),
+                patch,
+                target,
+                limit,
+                |name, provider| {
+                    self.dedupe_peers
+                        || doc["settings"]["dedupePeers"] == true
+                        || (provider.contains('(')
+                            && (self.index.cyclic(side, key, name, provider)
+                                || self
+                                    .previous_bindings
+                                    .get(provider)
+                                    .is_some_and(|bindings| {
+                                        bindings.iter().any(|(n, v)| {
+                                            let (target, version) = canonical_binding(n, v);
+                                            pin::package_parts(pin::package_key(key))
+                                                == Some((target, pin::package_key(version)))
+                                        })
+                                    })))
+                },
+            )
+        } else {
+            source.identity(
+                key,
+                target,
+                patch,
+                self.dedupe_peers,
+                self.linked_peer_encoding
+                    .unwrap_or(source.linked_peer_encoding),
+            )
+        }
+    }
+
     /// Encode a mix of two witnessed contexts only if the same pnpm encoding
     /// reproduces both input identities, including the suffix length threshold.
     pub(crate) fn projected_identity(

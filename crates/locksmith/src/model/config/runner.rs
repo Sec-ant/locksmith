@@ -307,6 +307,29 @@ impl<'a> RunnerSemantics<'a> {
     }
 
     // Lockfile metadata and attestation.
+    pub(crate) fn defaults_to_v13(self) -> bool {
+        self.major_at_least(13)
+    }
+
+    /// The first v13 writer only stored selected versions for directory children.
+    pub(crate) fn v13_directory_pins_only(self) -> bool {
+        self.at_least((12, 19, 0)) && self.before((12, 20, 0))
+    }
+
+    pub(crate) fn separate_v13_metadata(self) -> bool {
+        self.major(12) && self.before((12, 22, 0))
+    }
+
+    // pnpm 12.23 started checking the injection mode of directory children
+    // and accepting implicit range links in addition to file references.
+    pub(crate) fn checks_directory_injection(self) -> bool {
+        self.modern_or_unknown((12, 23, 0))
+    }
+
+    pub(crate) fn records_v13_settings(self) -> bool {
+        self.modern_or_unknown((12, 23, 0))
+    }
+
     /// Whether frozen checks include resolution settings (12.10).
     pub fn checks_resolution_settings(self) -> bool {
         self.modern_or_unknown((12, 10, 0))

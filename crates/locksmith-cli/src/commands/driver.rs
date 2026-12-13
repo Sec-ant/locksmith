@@ -1,7 +1,6 @@
 //! Non-interactive Git low-level merge driver and setup helper for pnpm lockfiles.
 use std::{
     borrow::Cow,
-    cell::RefCell,
     collections::BTreeSet,
     env,
     io::{self, Write},
@@ -376,15 +375,10 @@ fn verified_text<'a>(
     [_, ours, theirs]: &[Lockfile; 3],
     context: &MergeContext<'_>,
     project: &Project,
-    read_linked: impl FnMut(&str) -> Result<serde_json::Value>,
+    read_linked: impl Fn(&str) -> std::result::Result<Option<serde_json::Value>, LockfileError>,
     ui: &Ui,
 ) -> Option<&'a str> {
-    let read_linked = RefCell::new(read_linked);
-    match context.accepts_candidate(&lock, [ours, theirs], |id| {
-        read_linked.borrow_mut()(id)
-            .map(Some)
-            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))
-    }) {
+    match context.accepts_candidate(&lock, [ours, theirs], read_linked) {
         Ok(true) => {}
         Ok(false) => return None,
         Err(reason) => {
@@ -509,23 +503,13 @@ fn resolve<'a>(
     };
     // A range can point at a tracked link outside the workspace member list.
     // Resolve it against the preview tree, within the same boundary as the globs.
-    let read_linked = |id: &str| {
-        let path = subdir.join(id).join("package.json");
-        let path = path
-            .to_str()
-            .expect("UTF-8 importer path")
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        let file = blobs
-            .file_object(&tree, boundary, &path)?
-            .filter(|entry| entry.kind == git::ObjectKind::Blob)
-            .ok_or_else(|| format!("missing linked manifest at {path}"))?;
-        let text = blobs
-            .read_object_limit(&file.id, usize::MAX)?
-            .ok_or("missing manifest blob")?;
-        workspace::parse_manifest(&path, &text)
-    };
+    let blobs = std::cell::RefCell::new(blobs);
+    let linked = crate::resolution::LinkedManifests::default();
+    let read_linked = linked.reader(&hooks, |id| {
+        workspace::linked::tracked(&mut blobs.borrow_mut(), &tree, prefix, depth, id)
+    });
     if let (Some(text), Sources::Parsed(parents)) = (candidate, &locks)
-        && let Some(yaml) = verified_text(text, parents, &context, &project, read_linked, ui)
+        && let Some(yaml) = verified_text(text, parents, &context, &project, &read_linked, ui)
     {
         ui.verbose("using Git's text merge after workspace validation");
         return Ok(Cow::Borrowed(yaml));
@@ -534,16 +518,17 @@ fn resolve<'a>(
     let mut credentials = None;
     if args.allow_network {
         let path = format!("{prefix}.npmrc");
+        let mut blobs = blobs.borrow_mut();
         settings = blobs.read(&tree, &path)?;
         let side = match target {
             locksmith::MergeTarget::Ours => 1,
             locksmith::MergeTarget::Theirs => 2,
         };
         // Credentials come from the preferred commit, whose paths have no preview conflicts.
-        blobs.conflicts.clear();
+        let conflicts = std::mem::take(&mut blobs.conflicts);
         credentials = blobs.read(&revisions[side], &path)?;
+        blobs.conflicts = conflicts;
     }
-    drop(blobs);
     let network = args
         .allow_network
         .then_some(crate::registry::Network::Project(
@@ -558,6 +543,7 @@ fn resolve<'a>(
         &project.config,
         &hooks,
         network,
+        (&env::current_dir()?.join(prefix), read_linked),
         ui,
     )?;
     check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;

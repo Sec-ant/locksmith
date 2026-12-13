@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     DocumentKind, LockfileError, Value, WorkspaceConfig, model::graph, model::manifest,
-    model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source,
+    model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source, yaml::v13,
 };
 
 /// Validation options for [`Lockfile::validate`] and [`Lockfile::validate_workspace`].
@@ -20,19 +20,36 @@ use crate::{
 pub struct ValidateOptions {
     /// Fail if any `snapshots` or `packages` records are unreachable from `importers`.
     pub no_orphans: bool,
-    /// Fail if key ordering or YAML formatting diverges from pnpm 9–12 canonical output
+    /// Fail if key ordering or YAML formatting diverges from the document format’s canonical output
     /// (preserving `overrides` internal key order).
-    /// The exact two-document separator from older Locksmith releases is also accepted.
+    /// The exact two-document separator from older releases of `locksmith` is also accepted.
     pub canonical: bool,
     /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
     /// key order; `None` uses the workspace/bootstrap version or defaults to pnpm 10–12).
     pub pnpm_major: Option<u64>,
 }
 
+/// Effective workspace inputs for [`Lockfile::validate_workspace_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceValidation<'a> {
+    /// Final package manifests keyed by importer path.
+    pub manifests: &'a BTreeMap<String, Value>,
+    /// Workspace members whose symlinks lead outside the root.
+    pub external_members: &'a BTreeSet<String>,
+    /// Effective settings for the selected pnpm release.
+    pub configuration: &'a WorkspaceConfig,
+    /// Patch contents keyed by declared path.
+    pub patches: &'a BTreeMap<String, String>,
+    /// Absolute lockfile directory for comparing absolute and relative file overrides.
+    pub lockfile_dir: Option<&'a std::path::Path>,
+    /// Published declarations for disambiguating range-specific file overrides.
+    pub registry: Option<&'a crate::RegistryMetadata>,
+}
+
 /// Output formatting options for [`Lockfile::to_yaml`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
-    /// Render in pnpm 9–12 canonical key order and YAML formatting
+    /// Render in the document format’s canonical key order and YAML formatting
     /// (preserving `overrides` internal key order).
     pub canonical: bool,
     /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
@@ -45,6 +62,7 @@ pub struct FormatOptions {
 pub struct Lockfile {
     documents: BTreeMap<DocumentKind, Arc<Value>>,
     sources: Vec<Arc<Source>>,
+    bindings: v13::Bindings,
     preserve_baseline: bool,
 }
 
@@ -73,6 +91,7 @@ impl TryFrom<String> for Lockfile {
         let source = Arc::new(Source::parse(text)?);
         Ok(Self {
             documents: source.documents.clone(),
+            bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
             sources: vec![source],
             preserve_baseline: false,
         })
@@ -100,6 +119,8 @@ impl Lockfile {
     }
 
     /// Borrow the workspace graph, if the lock contains a project document.
+    /// Both formats expose importers, packages and peer-qualified snapshots.
+    /// Use [`Self::to_yaml`] to get the original on-disk format.
     #[must_use]
     pub fn project(&self) -> Option<&Value> {
         self.document(DocumentKind::Project)
@@ -280,13 +301,18 @@ impl Lockfile {
 
     pub(crate) fn check_workspace_inputs(
         &self,
-        manifests: &BTreeMap<String, Value>,
-        external_members: &BTreeSet<String>,
-        config: &crate::WorkspaceConfig,
-        patches: &BTreeMap<String, String>,
+        inputs: &WorkspaceValidation<'_>,
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<&Value, LockfileError> {
+        let WorkspaceValidation {
+            manifests,
+            external_members,
+            configuration: config,
+            patches,
+            lockfile_dir,
+            ..
+        } = *inputs;
         let checked = self.checked_project_with_options(Some(config), options)?;
         let document = checked.project().document();
         if !config.matches_config_dependencies(self.environment()) {
@@ -369,10 +395,7 @@ impl Lockfile {
                 "pnpmfileChecksum differs",
             ));
         }
-        if !config
-            .resolution
-            .ignored_optional_dependencies_match(document)?
-        {
+        if !config.ignored_optional_dependencies_match(document)? {
             return Err(crate::model::manifest::mismatch(
                 ".",
                 "workspace",
@@ -402,7 +425,7 @@ impl Lockfile {
             config,
             document,
             external_members,
-            &read_linked,
+            Some(&read_linked),
         );
         for (id, manifest) in manifests {
             crate::model::manifest::check_manifest(
@@ -411,6 +434,14 @@ impl Lockfile {
                 Some(manifest),
                 "workspace",
                 crate::model::manifest::ManifestCheck::Frozen(&workspace),
+            )?;
+        }
+        if schema::is_v13(document) {
+            workspace.check_directories(
+                document,
+                &overrides,
+                lockfile_dir,
+                self.peer_selections(DocumentKind::Project),
             )?;
         }
         Ok(document)
@@ -487,7 +518,9 @@ impl Lockfile {
             let pnpm9 = pnpm_major == Some(9);
             let mut order_issues = Vec::new();
             for (&kind, document) in &self.documents {
-                order_issues.extend(crate::yaml::format::validate_order(document, kind, pnpm9));
+                if !schema::is_v13(document) {
+                    order_issues.extend(crate::yaml::format::validate_order(document, kind, pnpm9));
+                }
             }
             let has_order_issues = !order_issues.is_empty();
             let order_kinds: BTreeSet<_> = order_issues.iter().map(|i| i.document).collect();
@@ -576,7 +609,11 @@ impl Lockfile {
                 output.push_str("---\n");
             }
             let start = output.len();
-            crate::yaml::format::render_document(document, &mut output, pnpm9);
+            if schema::is_v13(document) {
+                v13::render(document, kind, &self.sources, &self.bindings, &mut output)?;
+            } else {
+                crate::yaml::format::render_document(document, &mut output, pnpm9);
+            }
             if kind == DocumentKind::Environment
                 && self.project().is_some()
                 && !output.ends_with("\n\n")
@@ -585,13 +622,13 @@ impl Lockfile {
                 output.push('\n');
             }
             // A trailing keep-chomp scalar owns its newlines at this boundary.
-            crate::yaml::verify::verify(&output[start..], document)?;
+            crate::yaml::verify::verify_document(&output[start..], document, kind, &self.bindings)?;
         }
         Ok((output, separator))
     }
 
     /// Render YAML, reusing unchanged pnpm sections and individual entry blocks
-    /// by default, or emitting pnpm 9–12 canonical output when
+    /// by default, or emitting the document format’s canonical output when
     /// [`FormatOptions::canonical`] is set.
     ///
     /// With default options, an unchanged input is returned byte for byte,
@@ -611,46 +648,51 @@ impl Lockfile {
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
-                    source.documents.get(kind).is_some_and(|orig| {
-                        Arc::ptr_eq(document, orig)
-                            || (document == orig
-                                && schema::same_override_order(document, orig)
-                                && {
-                                    let keep_importer_order = self.preserve_baseline
-                                        && crate::yaml::source::importer_order(
-                                            &self.sources,
-                                            *kind,
-                                            document,
-                                        )
-                                        .is_some();
-                                    crate::yaml::SECTIONS.into_iter().chain(["catalogs"]).all(
-                                        |section| {
-                                            source.reusable_field(
+                    self.bindings.matches(*kind, document, source)
+                        && source.documents.get(kind).is_some_and(|orig| {
+                            Arc::ptr_eq(document, orig)
+                                || (document == orig
+                                    && schema::same_override_order(document, orig)
+                                    && {
+                                        let keep_importer_order = self.preserve_baseline
+                                            && crate::yaml::source::importer_order(
+                                                &self.sources,
                                                 *kind,
-                                                section,
-                                                self.preserve_baseline && i == 0,
-                                                keep_importer_order,
+                                                document,
                                             )
-                                        },
-                                    )
-                                })
-                    })
+                                            .is_some();
+                                        crate::yaml::SECTIONS.into_iter().chain(["catalogs"]).all(
+                                            |section| {
+                                                source.reusable_field(
+                                                    *kind,
+                                                    section,
+                                                    self.preserve_baseline && i == 0,
+                                                    keep_importer_order,
+                                                )
+                                            },
+                                        )
+                                    })
+                        })
                 })
             {
                 return Ok(source.text.to_string());
             }
         }
+        self.render_verified_documents()
+    }
+
+    pub(crate) fn render_verified_documents(&self) -> Result<String, LockfileError> {
         let mut output = String::with_capacity(self.sources.first().map_or(0, |s| s.text.len()));
         for (&kind, document) in &self.documents {
-            let start = output.len();
-            crate::yaml::source::render(
+            let rendered = crate::yaml::source::render(
                 kind,
                 document,
                 &self.sources,
+                &self.bindings,
                 self.preserve_baseline,
                 &mut output,
-            );
-            crate::yaml::verify::verify(&output[start..], document)?;
+            )?;
+            crate::yaml::verify::verify_document(rendered, document, kind, &self.bindings)?;
         }
         Ok(output)
     }
@@ -663,13 +705,45 @@ impl Lockfile {
         self.documents.get_mut(&kind).map(Arc::make_mut)
     }
 
-    pub(crate) fn documents_equal(&self, other: &Self) -> bool {
-        self.documents == other.documents
+    /// Compare parsed documents, including concrete v13 peer selections and
+    /// the order of overrides, while ignoring YAML presentation.
+    pub fn documents_equal(&self, other: &Self) -> bool {
+        self.same_document(other, DocumentKind::Project)
+            && self.same_document(other, DocumentKind::Environment)
     }
 
-    pub(crate) fn into_converged(mut self, donor: &Self) -> Self {
-        let documents = std::mem::take(&mut self.documents);
-        let mut result = Self::with_documents(documents, &[&self, donor]);
+    pub(crate) fn same_document(&self, other: &Self, kind: DocumentKind) -> bool {
+        let doc = self.document(kind);
+        let second = other.document(kind);
+        doc == second
+            && doc.zip(second).is_none_or(|(a, b)| {
+                schema::same_override_order(a, b)
+                    && (!schema::is_v13(a) || self.bindings.same_document(&other.bindings, kind, a))
+            })
+    }
+
+    pub(crate) fn peer_selections(&self, kind: DocumentKind) -> Option<&graph::PeerSelections> {
+        self.bindings.table(kind)
+    }
+
+    pub(crate) fn restore_project_peer_selections(&mut self, restored: graph::PeerSelections) {
+        self.bindings.restore(DocumentKind::Project, restored);
+    }
+
+    pub(crate) fn same_project_peers(&self, other: &Self, key: &str) -> bool {
+        self.bindings
+            .same_snapshot(&other.bindings, DocumentKind::Project, key)
+    }
+
+    pub(crate) fn into_converged<'a>(
+        self,
+        donor: &Self,
+        selected: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        let mut result = Self::with_documents(self.documents.clone(), &[&self, donor]);
+        result
+            .bindings
+            .adopt(DocumentKind::Project, &donor.bindings, selected);
         result.preserve_baseline = true;
         result
     }
@@ -696,11 +770,13 @@ impl Lockfile {
         max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let documents = crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
+        let (documents, sources) =
+            crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
         Ok(Self {
             preserve_baseline: false,
             documents,
-            sources: Vec::new(),
+            bindings: v13::Bindings::from_sources(&sources),
+            sources,
         })
     }
 
@@ -710,29 +786,22 @@ impl Lockfile {
         ranges.first().map(|range| &text[range.clone()])
     }
 
-    pub(crate) fn render_verified_documents(
-        &self,
-    ) -> Result<BTreeMap<DocumentKind, String>, LockfileError> {
-        let mut rendered = BTreeMap::new();
-        for (&kind, document) in &self.documents {
-            let mut text = String::new();
-            crate::yaml::source::render(kind, document, &self.sources, false, &mut text);
-            crate::yaml::verify::verify(&text, document)?;
-            rendered.insert(kind, text);
-        }
-        Ok(rendered)
-    }
-
-    pub(crate) fn matches_rendered_documents(
-        &self,
-        reference: &BTreeMap<DocumentKind, String>,
-    ) -> bool {
-        self.documents.len() == reference.len()
-            && self.documents.iter().all(|(kind, document)| {
-                reference
-                    .get(kind)
-                    .is_some_and(|text| crate::yaml::verify::verify(text, document).is_ok())
-            })
+    pub(crate) fn matches_rendered_documents(&self, text: &str) -> bool {
+        let ranges = crate::yaml::document_ranges(text);
+        self.documents.len() == ranges.len()
+            && self
+                .documents
+                .iter()
+                .zip(ranges)
+                .all(|((&kind, document), range)| {
+                    crate::yaml::verify::verify_document(
+                        &text[range],
+                        document,
+                        kind,
+                        &self.bindings,
+                    )
+                    .is_ok()
+                })
     }
 
     pub(crate) fn set_snapshot_alternative(&mut self, kind: DocumentKind, key: &str, value: Value) {
@@ -749,6 +818,42 @@ impl Lockfile {
         result
     }
 
+    pub(crate) fn installed_project(&self, project: Value, candidate: &Self) -> Self {
+        let mut result = self.converged_project(project, candidate);
+        let installed = candidate.project().expect("checked installed project");
+        let keys = graph::section(installed, "snapshots")
+            .into_iter()
+            .flat_map(|entries| entries.keys());
+        result
+            .bindings
+            .adopt(DocumentKind::Project, &candidate.bindings, keys);
+        result
+    }
+
+    pub(crate) fn merge_peer_bindings(
+        &mut self,
+        kind: DocumentKind,
+        inputs: [&Self; 3],
+    ) -> Result<(), LockfileError> {
+        if let Some(doc) = self.documents.get(&kind).filter(|doc| schema::is_v13(doc)) {
+            self.bindings.merge(
+                kind,
+                doc,
+                inputs.map(|lock| (lock.document(kind), &lock.bindings)),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rekey_merged_v13(&mut self) -> Result<(), LockfileError> {
+        for (&kind, doc) in &mut self.documents {
+            if schema::is_v13(doc) && doc.get("snapshots").is_some() {
+                self.bindings.rekey(kind, Arc::make_mut(doc))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_documents(
         documents: BTreeMap<DocumentKind, Arc<Value>>,
         inputs: &[&Self],
@@ -761,8 +866,29 @@ impl Lockfile {
                 }
             }
         }
+        let mut bindings = v13::Bindings::default();
+        for (&kind, doc) in &documents {
+            if !schema::is_v13(doc) {
+                continue;
+            }
+            // The bootstrap resolver can select a complete document from a
+            // different side than the one supplying the project baseline.
+            if let Some(source) = inputs.iter().find(|input| {
+                input
+                    .documents
+                    .get(&kind)
+                    .is_some_and(|original| Arc::ptr_eq(original, doc))
+            }) {
+                bindings.inherit(kind, &source.bindings);
+            } else {
+                for input in inputs {
+                    bindings.inherit(kind, &input.bindings);
+                }
+            }
+        }
         Self {
             documents,
+            bindings,
             sources,
             preserve_baseline: false,
         }
@@ -789,6 +915,9 @@ impl Lockfile {
         let before = self
             .project()
             .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
+        if schema::is_v13(before) {
+            return Ok(self.converged_project(after.clone(), self));
+        }
         let output = edit::rewrite_project_text(&source.text, before, after)?;
         let result = Self::try_from(output)?;
         if result.project() != Some(after)
@@ -811,6 +940,7 @@ impl WorkspaceConfig {
         candidate: &Lockfile,
     ) -> bool {
         self.changes_pnpm_version(after)
+            || baseline.project().map(schema::is_v13) != candidate.project().map(schema::is_v13)
             || self.config_dependencies != after.config_dependencies
             || baseline.recorded_pnpm_version() != candidate.recorded_pnpm_version()
             || !after.matches_config_dependencies(baseline.environment())

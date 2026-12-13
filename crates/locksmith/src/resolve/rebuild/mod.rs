@@ -21,11 +21,40 @@ use crate::{
     model::graph, model::patch::hash_in_key, model::pin::package_key, peer,
 };
 
+struct PeerRoles<'a> {
+    packages: &'a Map<String, Value>,
+    selected: HashMap<&'a str, graph::SelectedPeers<'a>>,
+    exposed: &'a PeerRequirements,
+}
+
+impl PeerRoles<'_> {
+    fn direct(&self, key: &str, name: &str) -> bool {
+        // A new edge has no selection yet. Its role follows the final
+        // declaration, as it does in formats without per-instance bindings.
+        if self
+            .exposed
+            .get(key)
+            .is_some_and(|names| names.contains(name))
+        {
+            return true;
+        }
+        self.selected
+            .get(key)
+            .and_then(|peers| peers.direct(name))
+            .unwrap_or_else(|| {
+                self.packages[package_key(key)]["peerDependencies"]
+                    .get(name)
+                    .is_some()
+            })
+    }
+}
+
 pub(super) fn rebuild(
     document: &mut Value,
     peers: &mut peer::Merger<'_>,
     changes: PeerChanges,
     config: &WorkspaceConfig,
+    exposed: &PeerRequirements,
     source: impl Fn(&str) -> Option<usize>,
 ) -> Result<Vec<String>, LockfileError> {
     let mut snapshots = std::mem::take(
@@ -41,6 +70,25 @@ pub(super) fn rebuild(
     let packages = document["packages"]
         .as_object()
         .expect("assembled packages");
+    let selected = if crate::model::schema::is_v13(document) {
+        snapshots
+            .keys()
+            .filter_map(|key| {
+                peers
+                    .origin_side(key)
+                    .or_else(|| source(key))
+                    .and_then(|side| peers.selected_peers(side, peers.origin_key(key)))
+                    .map(|bindings| (key.as_str(), bindings))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let roles = PeerRoles {
+        packages,
+        selected,
+        exposed,
+    };
     let original_roots: BTreeMap<_, _> = importers
         .iter()
         .map(|(id, record)| (id.clone(), importer_scopes::root_pins(record)))
@@ -48,17 +96,13 @@ pub(super) fn rebuild(
     let global = importer_scopes::installed_snapshots(
         original_roots.values().flatten().cloned(),
         &snapshots,
-        packages,
+        &roles,
     );
-    // Explicitly unresolved requirements may expose a formerly suppressed
-    // peer declaration; unlike existing borrowed peers, that edge is not
-    // already present in the input snapshot.
-    let unresolved = changes.unresolved.clone();
     let Propagation {
         required,
         affected,
         retired,
-    } = propagate(changes, &snapshots, packages, peers, &source)?;
+    } = propagate(changes, &snapshots, document, peers, &source, &roles)?;
     let mut instances: HashMap<&str, Vec<&str>> = HashMap::new();
     for key in snapshots.keys() {
         instances.entry(package_key(key)).or_default().push(key);
@@ -84,7 +128,6 @@ pub(super) fn rebuild(
         let Some(original) = snapshots.get(key) else {
             continue;
         };
-        let own = graph::section(&packages[package_key(key)], "peerDependencies");
         let edges = references(original)
             .map(|(group, name, reference)| {
                 let child = graph::snapshot_key(name, reference, Some(&snapshots));
@@ -100,7 +143,7 @@ pub(super) fn rebuild(
                     reference,
                     child,
                     unchanged,
-                    peer: own.is_some_and(|own| own.contains_key(name)),
+                    peer: roles.direct(key, name),
                     can_be_full_key: peers.has_release(package_key(reference)),
                 }
             })
@@ -110,7 +153,6 @@ pub(super) fn rebuild(
             InputSnapshot {
                 names,
                 original,
-                own,
                 observed,
                 edges,
             },
@@ -119,9 +161,8 @@ pub(super) fn rebuild(
     let mut resolver = Resolver {
         snapshots: &snapshots,
         instances,
-        packages,
+        roles: &roles,
         required: &required,
-        unresolved: &unresolved,
         affected: &affected,
         retired: &retired,
         peers,
@@ -195,7 +236,6 @@ pub(super) fn rebuild(
 struct InputSnapshot<'a> {
     names: &'a BTreeSet<String>,
     original: &'a Value,
-    own: Option<&'a Map<String, Value>>,
     observed: Vec<Symbol>,
     edges: Vec<InputEdge<'a>>,
 }
@@ -265,9 +305,8 @@ impl Traversal {
 struct Resolver<'a, 'm, 'd, F> {
     snapshots: &'a Map<String, Value>,
     instances: HashMap<&'a str, Vec<&'a str>>,
-    packages: &'a Map<String, Value>,
+    roles: &'a PeerRoles<'a>,
     required: &'a Requirements,
-    unresolved: &'a PeerRequirements,
     affected: &'a PeerRequirements,
     retired: &'a PeerRequirements,
     peers: &'m mut peer::Merger<'d>,
@@ -302,7 +341,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                 .get(key)
                 .into_iter()
                 .flatten()
-                .filter(|(name, _)| input.own.is_none_or(|m| !m.contains_key(*name)))
+                .filter(|(name, _)| !self.roles.direct(key, name))
                 .map(|(name, _)| name.as_str()),
         );
         if let Some(retired) = self.retired.get(key) {
@@ -565,8 +604,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                 .remember(state, input_state, instance.identity);
             return Ok(Some(instance.identity));
         }
-        let (mut body, added_edges) =
-            self.prepare_edges(key, side == super::PUBLISHED, input, &bindings, &unbound)?;
+        let (mut body, added_edges) = self.prepare_edges(key, input, &bindings, &unbound)?;
         let edges = SnapshotEdges {
             input,
             added_edges: &added_edges,
@@ -606,7 +644,6 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
     fn prepare_edges(
         &mut self,
         key: &str,
-        published: bool,
         input: &InputSnapshot<'a>,
         bindings: &Scope,
         unbound: &BTreeSet<String>,
@@ -631,12 +668,9 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
         }
         let mut added_edges = Vec::new();
         for (name, requirement) in self.required.get(key).into_iter().flatten() {
-            if (published
-                || self
-                    .unresolved
-                    .get(key)
-                    .is_some_and(|names| names.contains(name)))
-                && input.own.is_some_and(|peers| peers.contains_key(name))
+            // A donor can have an unbound optional peer which the new scope
+            // supplies. Only direct peer declarations need a dependency edge.
+            if self.roles.direct(key, name)
                 && let Some(binding) = bindings.get(name)
                 && EDGES.iter().all(|group| body[*group].get(name).is_none())
             {
@@ -749,7 +783,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                     child = if (!unchanged_input || can_be_full_key)
                         && (self.written.contains_key(chosen)
                             || self.peers.origin_side(chosen).is_some()
-                            || self.packages.contains_key(package_key(chosen))
+                            || self.roles.packages.contains_key(package_key(chosen))
                             || self.peers.has_release(package_key(chosen)))
                     {
                         Cow::Borrowed(chosen)

@@ -1,4 +1,7 @@
 //! Resolve local dependencies against the final workspace manifests.
+mod directory;
+pub(crate) use directory::Directory;
+
 use crate::{
     LockfileError, Value, WorkspaceConfig,
     model::error::{mismatch, missing},
@@ -181,10 +184,28 @@ fn link_directory(id: &str, package: &Value) -> String {
     }
 }
 
-type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
+fn directory_target<'d>(
+    document: &'d Value,
+    name: &str,
+    version: &str,
+) -> Option<(&'d str, &'d str)> {
+    let reference = pin::SnapshotLocator::from_raw(version)?;
+    let snapshots = graph::section(document, "snapshots");
+    let (key, _) =
+        super::schema::resolve_snapshot_record(name, reference, snapshots, &mut String::new())?;
+    let (package, locator) = pin::package_parts(key.into_str())?;
+    let resolution = &document["packages"][key.package().as_str()]["resolution"];
+    if resolution["type"] != "directory" {
+        return None;
+    }
+    let (path, _) = recorded_file(resolution, locator)?;
+    Some((package, path))
+}
+
+pub(crate) type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
 
 pub(crate) struct FrozenWorkspace<'a> {
-    read_linked: &'a LinkedManifest<'a>,
+    read_linked: Option<&'a LinkedManifest<'a>>,
     pub links: WorkspaceLinks<'a>,
     projects: graph::LinkedProjects<'a>,
     external_members: &'a BTreeSet<String>,
@@ -196,7 +217,7 @@ impl<'a> FrozenWorkspace<'a> {
         config: &'a WorkspaceConfig,
         document: &'a Value,
         external: &'a BTreeSet<String>,
-        read_linked: &'a LinkedManifest<'a>,
+        read_linked: Option<&'a LinkedManifest<'a>>,
     ) -> Self {
         Self {
             links: WorkspaceLinks::new(manifests, config),
@@ -206,6 +227,10 @@ impl<'a> FrozenWorkspace<'a> {
         }
     }
 
+    pub(crate) fn directory_project(&self, path: &str) -> String {
+        self.projects.resolve(".", path)
+    }
+
     pub(crate) fn check_pin(
         &self,
         document: &Value,
@@ -213,6 +238,7 @@ impl<'a> FrozenWorkspace<'a> {
         name: &str,
         specifier: &str,
         version: &str,
+        link_base: &str,
     ) -> Result<(), LockfileError> {
         let effective = self.links.catalog_specifier(name, specifier)?;
 
@@ -234,7 +260,7 @@ impl<'a> FrozenWorkspace<'a> {
             {
                 let (package, range) = self.links.config.registry_request(name, effective);
                 if self.links.config.valid_range(range) {
-                    let target = self.projects.resolve(importer, path);
+                    let target = self.projects.resolve(link_base, path);
                     if !self.range_link_matches(&target, package, range)? {
                         return Err(mismatch());
                     }
@@ -242,25 +268,30 @@ impl<'a> FrozenWorkspace<'a> {
             }
             return Ok(());
         };
-        let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
-            (graph::linked_importer(importer, path), None)
+        if self.workspace_pin_matches(document, importer, name, request, version, link_base) {
+            Ok(())
         } else {
-            let (key, _) = super::schema::resolve_snapshot_record(
-                name,
-                pin::SnapshotLocator::from_raw(version).ok_or_else(mismatch)?,
-                graph::section(document, "snapshots"),
-                &mut String::new(),
-            )
-            .ok_or_else(mismatch)?;
-            let (package, locator) = pin::package_parts(key.into_str()).ok_or_else(mismatch)?;
-            let resolution = &document["packages"][key.package().as_str()]["resolution"];
-            if resolution["type"] != "directory" {
-                return Err(mismatch());
-            }
-            let (path, _) = recorded_file(resolution, locator).ok_or_else(mismatch)?;
+            Err(mismatch())
+        }
+    }
+
+    fn workspace_pin_matches(
+        &self,
+        document: &Value,
+        importer: &str,
+        name: &str,
+        request: &str,
+        version: &str,
+        link_base: &str,
+    ) -> bool {
+        let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
+            (graph::linked_importer(link_base, path), None)
+        } else if let Some((package, path)) = directory_target(document, name, version) {
             (graph::linked_importer(".", path), Some(package))
+        } else {
+            return false;
         };
-        let fits = if request.starts_with('.') {
+        if request.starts_with('.') {
             target == graph::linked_importer(importer, request)
                 && pinned_name
                     .zip(
@@ -303,8 +334,7 @@ impl<'a> FrozenWorkspace<'a> {
                                     )
                             })
                     })
-        };
-        if fits { Ok(()) } else { Err(mismatch()) }
+        }
     }
 
     fn range_link_matches(&self, id: &str, name: &str, range: &str) -> Result<bool, LockfileError> {
@@ -316,7 +346,12 @@ impl<'a> FrozenWorkspace<'a> {
         let member = if let Some(member) = self.links.manifests.get(id) {
             member
         } else {
-            disk = (self.read_linked)(id)?;
+            // No reader means the caller has no evidence about this directory.
+            // Only a real lookup can establish a sparse checkout.
+            let Some(read) = self.read_linked else {
+                return Ok(false);
+            };
+            disk = read(id)?;
             // pnpm 12 permits a sparse checkout but still checks a present directory.
             let Some(member) = disk.as_ref() else {
                 return Ok(modern);

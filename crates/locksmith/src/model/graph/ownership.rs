@@ -6,7 +6,10 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use super::{CondensedReachability, for_each_reference, reachable_snapshots_from, section};
 use crate::{
     DocumentKind, Value,
-    model::{pin::SnapshotLocator, schema::resolve_snapshot_record},
+    model::{
+        pin::{self, SnapshotLocator},
+        schema::resolve_snapshot_record,
+    },
 };
 
 /// Visit the owners of the requested graph identities. Forward walks avoid
@@ -67,7 +70,7 @@ fn record_edges<'doc>(
     record: &'doc Value,
     scratch: &mut String,
     ignored: &mut Vec<crate::ValidationIssue>,
-    mut visit: impl FnMut(&'doc str),
+    mut visit: impl FnMut(&'doc str, &'doc str),
 ) {
     for_each_reference(
         record,
@@ -80,7 +83,7 @@ fn record_edges<'doc>(
             if let Some((child, _)) = SnapshotLocator::from_raw(reference)
                 .and_then(|locator| resolve_snapshot_record(name, locator, snapshots, scratch))
             {
-                visit(child.into_str());
+                visit(name, child.into_str());
             }
         },
     );
@@ -96,7 +99,7 @@ fn reverse_owners<'doc, 'target>(
     ReverseOwners::new(document).visit(targets, visit);
 }
 
-struct ReverseOwners<'doc> {
+pub(crate) struct ReverseOwners<'doc> {
     document: &'doc Value,
     parents: HashMap<&'doc str, Vec<&'doc str>>,
     roots: HashMap<&'doc str, Vec<&'doc str>>,
@@ -106,6 +109,10 @@ struct ReverseOwners<'doc> {
 
 impl<'doc> ReverseOwners<'doc> {
     fn new(document: &'doc Value) -> Self {
+        Self::through(document, |_, _| true)
+    }
+
+    pub(crate) fn through(document: &'doc Value, include: impl Fn(&str, &str) -> bool) -> Self {
         let snapshots = section(document, "snapshots");
         let mut roots: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -123,7 +130,7 @@ impl<'doc> ReverseOwners<'doc> {
                 record,
                 &mut scratch,
                 &mut ignored,
-                |child| {
+                |_, child| {
                     roots.entry(child).or_default().push(id);
                     root_edges = root_edges.saturating_add(1);
                     if nodes.insert(child) {
@@ -141,7 +148,10 @@ impl<'doc> ReverseOwners<'doc> {
                 record,
                 &mut scratch,
                 &mut ignored,
-                |child| {
+                |alias, child| {
+                    if !include(key, alias) {
+                        return;
+                    }
                     parents.entry(child).or_default().push(key);
                     edges = edges.saturating_add(1);
                     if nodes.insert(child) {
@@ -164,6 +174,55 @@ impl<'doc> ReverseOwners<'doc> {
             nodes,
             budget,
         }
+    }
+
+    /// Find the nearest matching provider on every live path. A parent can
+    /// supply itself. Disagreement or an unbound importer precludes a rewrite.
+    pub(crate) fn agreed_provider(
+        &self,
+        key: &'doc str,
+        name: &str,
+        release: &str,
+    ) -> Option<&'doc str> {
+        let snapshots = section(self.document, "snapshots");
+        let mut scratch = String::new();
+        let mut resolve = |raw: &str| {
+            let locator = SnapshotLocator::from_raw(raw)?;
+            let (key, _) = resolve_snapshot_record(name, locator, snapshots, &mut scratch)?;
+            (pin::package_key(key.into_str()) == release).then_some(key.into_str())
+        };
+        let mut selected = None;
+        let mut agree =
+            |candidate: &'doc str| (*selected.get_or_insert(candidate) == candidate).then_some(());
+        let mut seen = HashSet::new();
+        let mut pending = vec![key];
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            for &id in self.roots.get(current).into_iter().flatten() {
+                let importer = &self.document["importers"][id];
+                let raw = super::DEPENDENCIES
+                    .into_iter()
+                    .find_map(|group| importer[group][name]["version"].as_str())?;
+                agree(resolve(raw)?)?;
+            }
+            for &parent in self.parents.get(current).into_iter().flatten() {
+                let record = &self.document["snapshots"][parent];
+                let target = match super::dependency(record, name) {
+                    Some((_, raw)) => resolve(raw),
+                    None => (pin::package_key(parent) == release
+                        && pin::package_parts(release).is_some_and(|p| p.0 == name))
+                    .then_some(parent),
+                };
+                if let Some(candidate) = target {
+                    agree(candidate)?;
+                } else {
+                    pending.push(parent);
+                }
+            }
+        }
+        selected
     }
 
     /// Compare bounded, sampled ancestor work for the actual requested

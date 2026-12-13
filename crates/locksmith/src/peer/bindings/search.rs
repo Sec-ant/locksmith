@@ -7,21 +7,18 @@ use crate::{
     peer::identity::peer_id,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    cell::OnceCell,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 const SEARCH_LIMIT: usize = 4096;
 
-pub(super) fn recover(
-    doc: &Value,
+pub(super) fn recover<'a>(
+    doc: &'a Value,
     key: &str,
     direct: &BTreeMap<String, String>,
     found: &BTreeMap<&str, BTreeSet<String>>,
     hash: &str,
     style: Option<HashStyle>,
-    parallelism: &OnceCell<usize>,
+    graph: &super::BindingGraph<'a>,
 ) -> Option<Bindings> {
     let inherited: Vec<_> = found.keys().copied().collect();
     let fingerprint = Fingerprint::new(hash, style);
@@ -38,7 +35,7 @@ pub(super) fn recover(
                         key,
                         name,
                         graph::section(doc, "snapshots").expect("snapshots"),
-                        graph::section(doc, "packages").expect("packages"),
+                        doc,
                     ) == Some(true)
                 })
                 .collect()
@@ -46,6 +43,17 @@ pub(super) fn recover(
             Vec::new()
         };
         for flat in [false, true] {
+            let shorten = |name: &str, value: &str| {
+                flat || (crate::model::schema::is_v13(doc)
+                    && value.contains('(')
+                    && !value.starts_with("link:")
+                    && graph.cycles.flattens(
+                        doc,
+                        key,
+                        name,
+                        &peer_id(name, value, false, LinkedPeerEncoding::Path),
+                    ))
+            };
             let mut budget = SEARCH_LIMIT;
             let domains: Vec<_> = found
                 .iter()
@@ -86,14 +94,16 @@ pub(super) fn recover(
             // it across the candidate product and materialize only the winner.
             let fixed_ids: Vec<_> = direct
                 .iter()
-                .map(|(name, value)| Candidate::new(name, value, false, flat))
+                .map(|(name, value)| Candidate::new(name, value, false, shorten(name, value)))
                 .collect();
             let domains: Vec<Vec<_>> = domains
                 .into_iter()
                 .map(|(name, choices)| {
                     choices
                         .into_iter()
-                        .map(|(value, ambiguous)| Candidate::new(name, value, ambiguous, flat))
+                        .map(|(value, ambiguous)| {
+                            Candidate::new(name, value, ambiguous, shorten(name, value))
+                        })
                         .collect()
                 })
                 .collect();
@@ -192,6 +202,7 @@ pub(super) fn recover(
                     }
                     if let Some((omitted, linked_peer_encoding)) = match_candidates(
                         &selected,
+                        crate::model::schema::is_v13(doc),
                         plan.names,
                         plan.size,
                         |text| fingerprint.matches(text, &mut prefix),
@@ -220,7 +231,7 @@ pub(super) fn recover(
             } else if let Some(matched) = search(0..64) {
                 Some(matched)
             } else {
-                let workers = *parallelism.get_or_init(|| {
+                let workers = *graph.parallelism.get_or_init(|| {
                     std::thread::available_parallelism().map_or(1, |p| p.get().min(4))
                 });
                 let width = (probes - 64).div_ceil(workers);
@@ -379,6 +390,7 @@ fn combinations(n: usize, k: usize, limit: usize) -> usize {
 
 fn match_candidates(
     selected: &[&Candidate<'_>],
+    v13: bool,
     names: &[&str],
     size: usize,
     mut matches: impl FnMut(&str) -> bool,
@@ -388,7 +400,13 @@ fn match_candidates(
     let has_links = selected.iter().any(|choice| choice.path.is_some());
     let encodings: Vec<_> = [LinkedPeerEncoding::Filename, LinkedPeerEncoding::Path]
         .into_iter()
-        .take(if has_links { 2 } else { 1 })
+        .filter(|encoding| {
+            if v13 {
+                *encoding == LinkedPeerEncoding::Path
+            } else {
+                has_links || *encoding == LinkedPeerEncoding::Filename
+            }
+        })
         .map(|encoding| {
             let mut ids: Vec<_> = selected
                 .iter()
@@ -398,7 +416,11 @@ fn match_candidates(
                     } else {
                         &choice.filename
                     };
-                    (names.binary_search(&choice.name).ok(), id)
+                    (
+                        names.binary_search(&choice.name).ok(),
+                        id,
+                        v13 && pin::V13Peers::needs_framing(choice.value),
+                    )
                 })
                 .collect();
             ids.sort_unstable_by(|a, b| a.1.cmp(b.1));
@@ -410,11 +432,16 @@ fn match_candidates(
         if ordinal >= probes.start {
             for (encoding, ids) in &encodings {
                 text.clear();
-                for (_, id) in ids
-                    .iter()
-                    .filter(|(index, _)| index.is_none_or(|i| indices.binary_search(&i).is_err()))
-                {
-                    if !text.is_empty() {
+                // Only the retained candidates determine whether v13 needs
+                // NUL delimiters. An omitted inherited link cannot force them.
+                let retained = ids.iter().filter(|(index, _, _)| {
+                    index.is_none_or(|i| indices.binary_search(&i).is_err())
+                });
+                let framed = retained.clone().any(|(_, _, frame)| *frame);
+                for (_, id, _) in retained {
+                    if framed {
+                        text.push('\0');
+                    } else if !text.is_empty() {
                         text.push_str(")(");
                     }
                     text.push_str(id);

@@ -40,13 +40,7 @@ impl From<PeerReconcileFailure> for LockfileError {
 type WorkspaceScopes = [BTreeMap<String, String>; 3];
 
 #[cfg(test)]
-fn workspace_scope(importers: &Value, id: &str, inherit_root: bool) -> BTreeMap<String, String> {
-    let scope = crate::peer::importer_providers(importers, id, inherit_root);
-    match crate::peer::canonical_providers(&scope) {
-        Cow::Borrowed(_) => scope,
-        Cow::Owned(canonical) => canonical,
-    }
-}
+use crate::peer::importer_scope as workspace_scope;
 
 struct Dispute<'a> {
     key: &'a str,

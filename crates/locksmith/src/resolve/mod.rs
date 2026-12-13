@@ -1,6 +1,7 @@
 //! Resolve the final workspace against locked graphs and supplied release metadata.
 mod assembly;
 mod dedupe;
+pub(crate) mod directories;
 pub(crate) mod environment_selection;
 pub(crate) mod extensions;
 mod importers;
@@ -52,6 +53,7 @@ struct RepairedSnapshot {
     body: Value,
     package: Value,
     peers: PeerChanges,
+    exposed_peers: BTreeSet<String>,
     extended: bool,
 }
 
@@ -91,8 +93,15 @@ pub(crate) fn resolve(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::Select(bootstrap), None)
+    resolve_sources(
+        locks,
+        context,
+        Bootstrap::Select(bootstrap),
+        None,
+        directories,
+    )
 }
 
 pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], LockfileError> {
@@ -107,8 +116,15 @@ pub(crate) fn resolve_project(
     locks: [&Lockfile; 3],
     projects: [&Value; 3],
     context: &MergeContext<'_>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
-    resolve_sources(locks, context, Bootstrap::ProjectOnly(projects), None)
+    resolve_sources(
+        locks,
+        context,
+        Bootstrap::ProjectOnly(projects),
+        None,
+        directories,
+    )
 }
 
 struct MissingRequests<'a> {
@@ -154,6 +170,7 @@ pub(crate) fn resolve_with_requests(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, Vec<LockfileError>> {
     let mut additional = Vec::new();
     resolve_sources(
@@ -161,6 +178,7 @@ pub(crate) fn resolve_with_requests(
         context,
         Bootstrap::Select(bootstrap),
         Some(&mut additional),
+        directories,
     )
     .map_err(|first| {
         let collect = matches!(
@@ -191,8 +209,12 @@ pub(crate) fn converge_upgrade(
         let next = resolve_sources(
             [baseline, baseline, &current],
             context,
-            Bootstrap::Migration { lockfile_dir },
+            Bootstrap::Migration,
             None,
+            directories::Inputs {
+                lockfile_dir,
+                read_linked: None,
+            },
         )?;
         if next.documents_equal(&current) {
             return Ok(next);
@@ -213,9 +235,7 @@ pub(crate) fn converge_upgrade(
 
 enum Bootstrap<'a> {
     Select(Option<usize>),
-    Migration {
-        lockfile_dir: Option<&'a std::path::Path>,
-    },
+    Migration,
     ProjectOnly([&'a Value; 3]),
 }
 
@@ -237,11 +257,12 @@ fn resolve_sources(
     context: &MergeContext<'_>,
     bootstrap: Bootstrap<'_>,
     mut additional: Option<&mut Vec<LockfileError>>,
+    directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("resolve_sources");
     let repair = matches!(bootstrap, Bootstrap::ProjectOnly(_));
-    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration { .. });
+    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration);
     if !repair && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
@@ -254,12 +275,10 @@ fn resolve_sources(
         }
     }
     let original = project_documents(locks)?;
-    let (docs, selected, lockfile_dir) = match bootstrap {
-        Bootstrap::Select(side) => (original, side, None),
-        Bootstrap::Migration { lockfile_dir } => {
-            (original, Some(Source::Theirs as usize), lockfile_dir)
-        }
-        Bootstrap::ProjectOnly(projects) => (projects, None, None),
+    let (docs, selected) = match bootstrap {
+        Bootstrap::Select(side) => (original, side),
+        Bootstrap::Migration => (original, Some(Source::Theirs as usize)),
+        Bootstrap::ProjectOnly(projects) => (projects, None),
     };
     let mut order = [
         context.target.index(),
@@ -281,7 +300,9 @@ fn resolve_sources(
     });
     let preferred = order[0];
     let settings_source = if prefer_baseline {
-        preferred
+        // A migration keeps eligible pins from the baseline but the installed
+        // file defines both the wire format and the settings recorded in it.
+        Source::Theirs as usize
     } else {
         // A compatible header can come from a different source than the preferred pins.
         match metadata::check_merge_settings(docs[preferred], context.configuration) {
@@ -338,8 +359,7 @@ fn resolve_sources(
     }
     let [first, second, third] = order;
     let order = [first, second, third, PUBLISHED];
-    let final_override_document = json!({"overrides":metadata.get("overrides")});
-    let final_rules = manifest::Overrides::new(&final_override_document, context.configuration);
+    let final_rules = manifest::Overrides::new(&metadata, context.configuration);
     let inputs = Source::ALL.map(|id| {
         let (doc, config, matches_configuration) = match id {
             Source::Published => (&evidence, context.configuration, true),
@@ -361,10 +381,11 @@ fn resolve_sources(
                 .map_or(&Value::Null, |source| &source["importers"]),
             rules,
             same_overrides,
-            compatibility: crate::model::config::ResolutionCompatibility::new(
+            compatibility: crate::model::config::ResolutionCompatibility::for_documents(
                 config,
                 context.configuration,
                 doc,
+                &metadata,
             ),
             matches_configuration,
             unchanged_rules: same_overrides
@@ -427,6 +448,7 @@ fn resolve_sources(
                    additional: Option<&mut Vec<LockfileError>>| {
         let mut output = metadata.clone();
         let mut peers = peer::Merger::with_index(peer_index.clone());
+        peers.use_selections(locks.map(|lock| lock.peer_selections(DocumentKind::Project)));
         peers.configure_context(
             order,
             context.configuration.resolution.lock.dedupe_peers,
@@ -447,7 +469,7 @@ fn resolve_sources(
         output["importers"] = Value::Object(selected.records);
         #[cfg(feature = "bench-profile")]
         let assembly_span = crate::profile::span("resolve_assembly");
-        let extended = assembly::assemble(
+        let assembly = assembly::assemble(
             &mut output,
             &sources,
             &mut peers,
@@ -458,15 +480,14 @@ fn resolve_sources(
         )?;
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);
-        drop(peers);
         finalize_project(
             &mut output,
             context,
             &sources,
-            docs,
+            &peers,
             branch_order,
-            extended,
-            lockfile_dir,
+            &assembly,
+            directories,
         )?;
         let mut documents = BTreeMap::new();
         if let Some(env) = environment.clone() {
@@ -477,6 +498,9 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        if !repair && !prefer_baseline {
+            result.merge_peer_bindings(DocumentKind::Project, locks)?;
+        }
         result.set_preserve_baseline(prefer_baseline);
         // The immutable bootstrap document was fully checked by the selection.
         // Only the newly assembled project needs to pass the graph boundary.
@@ -519,11 +543,12 @@ fn finalize_project(
     output: &mut Value,
     context: &MergeContext<'_>,
     sources: &GraphSources<'_>,
-    docs: [&Value; 3],
+    peers: &peer::Merger<'_>,
     branch_order: [usize; 3],
-    extended: bool,
-    lockfile_dir: Option<&std::path::Path>,
+    assembly: &assembly::Assembly,
+    directories: directories::Inputs<'_>,
 ) -> Result<(), LockfileError> {
+    let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
     if !sources.repair {
@@ -564,6 +589,21 @@ fn finalize_project(
             output.as_object_mut().unwrap().remove(section);
         }
     }
+    directories::reconcile(
+        output,
+        context.manifests,
+        &sources.final_rules,
+        directories,
+        None,
+        |key| {
+            peers
+                .origin_side(key)
+                .or_else(|| assembly.sides.get(key).copied())
+                .and_then(|side| peers.selected_peers(side, peers.origin_key(key)))
+                .and_then(|row| row.bindings)
+        },
+    )?
+    .apply(output);
     graph::prune(output, DocumentKind::Project, None)?;
     if let Some(times) = metadata::publication_times(
         output,
@@ -572,7 +612,7 @@ fn finalize_project(
     ) {
         output["time"] = times;
     }
-    if extended || context.configuration.auto_dedupe {
+    if assembly.extended || context.configuration.auto_dedupe_for(output) {
         graph::refresh_optional(output)?;
     } else {
         graph::refresh_merged_optional(output, docs)?;
@@ -584,7 +624,7 @@ fn finalize_project(
             output,
             context.configuration,
             context.registry,
-            lockfile_dir,
+            directories.lockfile_dir,
             Some(context.patches),
         )?;
     }
@@ -601,7 +641,8 @@ fn opaque(specifier: &str) -> bool {
         && (specifier.contains(':') || specifier.parse::<node_semver::Range>().is_err())
 }
 pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
-    peer::peer_names(
+    graph::peer_names(
+        doc,
         &doc["packages"][pin::package_key(key)],
         &doc["snapshots"][key],
     )

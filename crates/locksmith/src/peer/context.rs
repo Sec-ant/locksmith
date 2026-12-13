@@ -45,16 +45,7 @@ impl<'a> Merger<'a> {
         previous: &BTreeMap<String, String>,
     ) -> Option<String> {
         let source = self.resolution_bindings(side, key, previous)?;
-        Some(
-            source.identity(
-                key,
-                target,
-                hash_in_key(key),
-                self.dedupe_peers,
-                self.linked_peer_encoding
-                    .unwrap_or(source.linked_peer_encoding),
-            ),
-        )
+        Some(self.rebound_identity(side, key, &source, target, hash_in_key(key)))
     }
 
     /// A named snapshot can witness a peer cycle even when its shorthand
@@ -251,18 +242,19 @@ impl<'a> Merger<'a> {
             {
                 return None;
             }
-            *cached = contextual_bindings(doc, key, &available).or_else(|| {
-                if no_evidence {
-                    return None;
-                }
-                bindings(
-                    self.documents[side]?,
-                    &mut self.binding_graphs[side],
-                    key,
-                    self.index.links(side),
-                    Some(&available),
-                )
-            });
+            *cached = contextual_bindings(&self.binding_graphs[side].cycles, doc, key, &available)
+                .or_else(|| {
+                    if no_evidence {
+                        return None;
+                    }
+                    bindings(
+                        self.documents[side]?,
+                        &mut self.binding_graphs[side],
+                        key,
+                        self.index.links(side),
+                        Some(&available),
+                    )
+                });
         }
         cached.as_ref()
     }
@@ -291,13 +283,11 @@ impl<'a> Merger<'a> {
                     names.extend(context.into_iter().map(|(name, _)| name));
                 }
                 names.extend(graph::transitive(snapshot));
-                let own = doc
-                    .get("packages")
-                    .and_then(|packages| packages.get(pin::package_key(key)))
-                    .and_then(|package| package.get("peerDependencies"));
+                let metadata = &doc["packages"][pin::package_key(key)];
+                names.extend(graph::direct_peer_names(doc, metadata, snapshot));
                 for group in ["dependencies", "optionalDependencies"] {
                     for (name, value) in graph::section(snapshot, group).into_iter().flatten() {
-                        if own.is_some_and(|peers| peers.get(name).is_some())
+                        if graph::declares_peer(doc, metadata, name)
                             && let Some(value) = value.as_str()
                         {
                             let actual = canonical_binding(name, value).0;
@@ -433,14 +423,15 @@ impl<'a> Merger<'a> {
     }
 }
 
-fn contextual_bindings(
-    doc: &Value,
+fn contextual_bindings<'a>(
+    cycles: &graph::PeerCycles<'a>,
+    doc: &'a Value,
     key: &str,
     available: &BTreeMap<String, String>,
 ) -> Option<Bindings> {
     let snapshot = doc.get("snapshots")?.get(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names = super::peer_names(package, snapshot);
+    let names = graph::peer_names(doc, package, snapshot);
     let mut peers = BTreeMap::new();
     for name in names {
         let value = ["dependencies", "optionalDependencies"]
@@ -467,7 +458,7 @@ fn contextual_bindings(
     let hash = HashStyle::recognize(expected);
     for flat in [false, true] {
         if let Some(linked_peer_encoding) =
-            bindings::matching_encoding(&peers, flat, hash, expected)
+            bindings::matching_encoding(cycles, doc, key, &peers, flat, hash, expected)
         {
             return Some(Bindings {
                 peers: peers.into(),

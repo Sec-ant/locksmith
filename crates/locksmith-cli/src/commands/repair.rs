@@ -53,6 +53,7 @@ pub(super) fn run(
     )?;
     hooks.manifests(&mut manifests)?;
     EffectiveWorkspace {
+        linked: Default::default(),
         lockfile_dir: std::env::current_dir()?,
         manifests,
         config,
@@ -154,6 +155,7 @@ pub(super) fn from_file(
         _ => Some(Hooks::default()),
     };
     EffectiveWorkspace {
+        linked: Default::default(),
         lockfile_dir: if standalone {
             super::lockfile_parent(Path::new(reference)).canonicalize()?
         } else {
@@ -174,6 +176,7 @@ pub(super) fn from_file(
 /// Both adapters supply effective workspace declarations. Only a matching hook
 /// session can process registry publications or check the final lock.
 struct EffectiveWorkspace {
+    linked: crate::resolution::LinkedManifests,
     lockfile_dir: std::path::PathBuf,
     manifests: BTreeMap<String, Value>,
     config: WorkspaceConfig,
@@ -186,6 +189,37 @@ struct EffectiveWorkspace {
 }
 
 impl EffectiveWorkspace {
+    fn apply(
+        &self,
+        input: &RepairInput,
+        context: &RepairContext<'_, Option<ParentRef<'_>>>,
+        git: Option<&mut GitSource>,
+    ) -> std::result::Result<Lockfile, LockfileError> {
+        let Some(hooks) = self.hooks.as_ref() else {
+            return input.apply_effective_with_parent_slots(context);
+        };
+        let mut git = git;
+        let read = self.linked.reader(hooks, |id| match git.as_deref_mut() {
+            Some(source) => {
+                let manifest = workspace::linked::tracked(
+                    &mut source.blobs,
+                    &source.commit,
+                    &source.prefix,
+                    source.depth,
+                    id,
+                )?;
+                source
+                    .replay_members(hooks)
+                    .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))?;
+                Ok(manifest)
+            }
+            None => {
+                workspace::linked::working(&self.lockfile_dir, &self.lockfile_dir, &self.config, id)
+            }
+        });
+        input.apply_with_linked_manifests(context, read)
+    }
+
     fn repair(
         self,
         text: String,
@@ -228,7 +262,7 @@ impl EffectiveWorkspace {
             input
         };
         let context = workspace.with_parents(&independent);
-        let result = match input.apply_effective_with_parent_slots(&context) {
+        let result = match self.apply(&input, &context, git.as_mut()) {
             Err(unresolved @ LockfileError::ResolutionRequired { .. }) => {
                 input.validate_bootstrap(&workspace)?;
                 let complete = !self.parents.is_empty()
@@ -252,7 +286,7 @@ impl EffectiveWorkspace {
                 } else {
                     selected = select_parents(&self.parents, &independent, &from_git)?;
                     with_parents.parents = &selected;
-                    input.apply_effective_with_parent_slots(&with_parents)
+                    self.apply(&input, &with_parents, git.as_mut())
                 };
                 match local {
                     Err(LockfileError::ResolutionRequired { .. }) if allow_network => {
@@ -282,15 +316,15 @@ impl EffectiveWorkspace {
         &self,
         input: &RepairInput,
         context: RepairContext<'_, Option<ParentRef<'_>>>,
-        git: Option<GitSource>,
+        mut git: Option<GitSource>,
         ui: &Ui,
     ) -> Result<Lockfile> {
         let hooks = self.hooks.as_ref().ok_or(
             "effective context does not match the revision's pnpmfile inputs for registry publications",
         )?;
-        let revision = if let Some(mut git) = git {
+        let revision = if let Some(git) = &mut git {
             git.replay_members(hooks)?;
-            Some((git.commit, format!("{}.npmrc", git.prefix)))
+            Some((git.commit.clone(), format!("{}.npmrc", git.prefix)))
         } else {
             None
         };
@@ -310,12 +344,15 @@ impl EffectiveWorkspace {
             self.config.pnpm_version.as_ref(),
             ui,
             |registry| {
-                input
-                    .apply_effective_with_parent_slots(&RepairContext {
+                self.apply(
+                    input,
+                    &RepairContext {
                         registry,
                         ..context
-                    })
-                    .map_err(|e| vec![e])
+                    },
+                    git.as_mut(),
+                )
+                .map_err(|e| vec![e])
             },
         )
     }
@@ -337,9 +374,7 @@ fn select_parents<'a>(
     let mut selected = Vec::new();
     for (i, parent) in explicit.iter().enumerate() {
         let mut matches = from_git.iter().flatten().filter(|git| {
-            git.lock.project() == parent.lock.project()
-                && git.lock.environment() == parent.lock.environment()
-                && hook_inputs_match(&parent.config, &git.config)
+            git.lock.documents_equal(&parent.lock) && hook_inputs_match(&parent.config, &git.config)
         });
         let Some(first) = matches.next() else {
             selected.push(independent[i]);
@@ -487,8 +522,8 @@ impl GitSource {
         Ok(Some(hooks))
     }
 
-    // Only a fetched publication or a final lock hook can observe the state of
-    // earlier readPackage calls. Replay the revision's raw members exactly once.
+    // Linked packages, registry publications and the final lock hook observe
+    // the state left by one pass over the revision's raw workspace members.
     fn replay_members(&mut self, hooks: &Hooks) -> Result<()> {
         if let Some(project) = self.pending_members.take() {
             let mut raw = workspace::manifests_with_depth(

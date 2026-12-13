@@ -192,7 +192,7 @@ pub struct MergeArgs {
     #[arg(long, help_heading = "Merge options")]
     pub allow_network: bool,
 
-    /// Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order)
+    /// Emit canonical pnpm key order and YAML formatting (preserving overrides order)
     #[arg(long, help_heading = "Output options")]
     pub canonical: bool,
 
@@ -253,7 +253,7 @@ pub struct ConvergeArgs {
     #[arg(long)]
     pub no_orphans: bool,
 
-    /// Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order)
+    /// Emit canonical pnpm key order and YAML formatting (preserving overrides order)
     #[arg(long)]
     pub canonical: bool,
 
@@ -279,7 +279,7 @@ pub struct RepairArgs {
     #[arg(long)]
     pub no_orphans: bool,
 
-    /// Emit pnpm 9-12 canonical key order and YAML formatting (preserving overrides order)
+    /// Emit canonical pnpm key order and YAML formatting (preserving overrides order)
     #[arg(long)]
     pub canonical: bool,
 
@@ -328,7 +328,7 @@ pub struct ValidateArgs {
     #[arg(long)]
     pub no_orphans: bool,
 
-    /// Fail if key order or YAML formatting diverges from pnpm 9-12 canonical output
+    /// Fail if key order or YAML formatting diverges from canonical pnpm output
     #[arg(long)]
     pub canonical: bool,
 

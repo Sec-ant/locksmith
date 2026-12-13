@@ -301,6 +301,13 @@ fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
         let before = WorkspaceConfig::default();
         let after = cfg(&json!({"packageExtensions":{"lib@1":{group:{"extra":"1.0.0"}}}}));
         let (source, donor) = transitive_peer_inputs(".");
+        // With addMissingPeerTypes, pnpm also records a missing optional
+        // type peer. Both ancestors must inherit it, without binding it.
+        let mut doc = donor.project().unwrap().clone();
+        let extra = &mut doc["packages"]["extra@1.0.0"];
+        extra["peerDependencies"]["@types/b"] = "*".into();
+        extra["peerDependenciesMeta"] = json!({"@types/b":{"optional":true},"b":{"optional":true}});
+        let donor = Lockfile::parse(&doc.to_string()).unwrap();
         let manifests = BTreeMap::from([(
             ".".into(),
             json!({"dependencies":{"wrapper":"1.0.0","a":"2.0.0","b":"2.0.0"}}),
@@ -327,6 +334,16 @@ fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
             doc["importers"]["."]["dependencies"]["wrapper"]["version"],
             "1.0.0(a@2.0.0)(b@2.0.0)"
         );
+        for (name, expected) in [
+            ("lib", json!(["@types/b", "b"])),
+            ("wrapper", json!(["@types/b", "a", "b"])),
+        ] {
+            let key = format!("{name}@1.0.0(a@2.0.0)(b@2.0.0)");
+            assert_eq!(
+                doc["snapshots"][key]["transitivePeerDependencies"],
+                expected
+            );
+        }
         assert_eq!(
             doc["snapshots"]["lib@1.0.0(a@2.0.0)(b@2.0.0)"][group]["extra"],
             "1.0.0(b@2.0.0)"
@@ -751,5 +768,47 @@ fn duplicate_extension_additions_select_the_native_optional_record() {
     assert_eq!(
         merged.project().unwrap()["snapshots"]["host@1.0.0"],
         json!({"optionalDependencies":{"leaf":"1.0.0"}})
+    );
+}
+
+#[test]
+fn a_new_extension_binds_an_optional_peer_absent_from_the_donor() {
+    let before = WorkspaceConfig::default();
+    let after = cfg(&json!({"packageExtensions":{"lib@1":{"dependencies":{"extra":"1.0.0"}}}}));
+    let (source, donor) = transitive_peer_inputs(".");
+    let mut doc = donor.project().unwrap().clone();
+    doc["packages"]["extra@1.0.0"]["peerDependenciesMeta"] = json!({"b":{"optional":true}});
+    doc["importers"]["."]["dependencies"]["extra"]["version"] = "1.0.0".into();
+    doc["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("extra@1.0.0(b@2.0.0)");
+    doc["snapshots"]["extra@1.0.0"] = json!({});
+    let donor = Lockfile::parse(&doc.to_string()).unwrap();
+    let output = merge(
+        &source,
+        &source,
+        &donor,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &BTreeMap::from([(
+                ".".into(),
+                json!({"dependencies":{"wrapper":"1.0.0","a":"2.0.0","b":"2.0.0"}}),
+            )]),
+            configurations: [&before, &before, &after],
+            configuration: &after,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let snapshots = &output.project().unwrap()["snapshots"];
+    assert_eq!(
+        snapshots["lib@1.0.0(a@2.0.0)(b@2.0.0)"]["dependencies"]["extra"],
+        "1.0.0(b@2.0.0)"
+    );
+    assert_eq!(
+        snapshots["extra@1.0.0(b@2.0.0)"]["optionalDependencies"]["b"],
+        "2.0.0"
     );
 }

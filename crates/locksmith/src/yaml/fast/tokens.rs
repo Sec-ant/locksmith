@@ -92,6 +92,7 @@ pub(super) fn scan_quoted<'a>(
     let mut segment = 1;
     while i < bytes.len() {
         let escaped = match bytes[i] {
+            b'\n' => return None, // Multiline scalars require YAML folding.
             byte if byte == quote => {
                 if quote == b'\'' && bytes.get(i + 1) == Some(&quote) {
                     '\''
@@ -151,7 +152,7 @@ impl<'a> Flow<'a> {
                 break;
             }
             // The scalar classifier handles colons in the complete token.
-            if matches!(b, b'\t' | b'[' | b'{')
+            if matches!(b, b'\n' | b'\t' | b'[' | b'{')
                 || (b == b'#'
                     && self.bytes[start..self.pos]
                         .last()

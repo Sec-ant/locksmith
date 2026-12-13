@@ -3,7 +3,6 @@ use crate::{
     DocumentKind, Lockfile, LockfileError, MergeContext, MergeInput, Value,
     lockfile::MAX_COMBINATIONS,
 };
-use std::collections::BTreeMap;
 
 /// Merge YAML using final workspace intent, recovering duplicated snapshots.
 ///
@@ -25,6 +24,7 @@ pub(super) fn resolve(
     inputs: [MergeInput<'_>; 3],
     context: &MergeContext<'_>,
     bootstrap: Option<usize>,
+    directories: crate::resolve::directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     let mut choices = Vec::new();
     let mut locks = Vec::with_capacity(3);
@@ -64,8 +64,28 @@ pub(super) fn resolve(
             Err(error) => return Err(error),
         }
     }
+    // An input error belongs to the workspace, not to the particular
+    // interpretation of a duplicate snapshot that first required the file.
+    let failed = std::cell::Cell::new(false);
+    let reader = directories
+        .read_linked
+        .as_ref()
+        .map(|read| |id: &str| read(id).inspect_err(|_| failed.set(true)));
+    let resolve = |locks: &[Lockfile]| {
+        crate::resolve::resolve(
+            [&locks[0], &locks[1], &locks[2]],
+            context,
+            bootstrap,
+            crate::resolve::directories::Inputs {
+                read_linked: reader
+                    .as_ref()
+                    .map(|read| read as &crate::model::workspace_links::LinkedManifest<'_>),
+                ..directories
+            },
+        )
+    };
     if choices.is_empty() {
-        return crate::resolve::resolve([&locks[0], &locks[1], &locks[2]], context, bootstrap);
+        return resolve(&locks);
     }
     let mut combinations = 1usize;
     for choice in &choices {
@@ -79,11 +99,12 @@ pub(super) fn resolve(
         }
         combinations *= choice.values.len();
     }
-    let mut reference = BTreeMap::<DocumentKind, String>::new();
+    let mut reference = String::new();
     loop {
-        let result = crate::resolve::resolve([&locks[0], &locks[1], &locks[2]], context, bootstrap)
-            .map_err(|error| {
-                if context.registry.is_some()
+        failed.set(false);
+        let result = resolve(&locks).map_err(|error| {
+            if failed.get()
+                || context.registry.is_some()
                     && matches!(
                         error,
                         LockfileError::ResolutionRequired {
@@ -91,14 +112,14 @@ pub(super) fn resolve(
                             ..
                         }
                     )
-                {
-                    return error;
-                }
-                ambiguity(
-                    &choices,
-                    format!("a duplicate snapshot interpretation failed: {error}"),
-                )
-            })?;
+            {
+                return error;
+            }
+            ambiguity(
+                &choices,
+                format!("a duplicate snapshot interpretation failed: {error}"),
+            )
+        })?;
         if reference.is_empty() {
             reference = result.render_verified_documents()?;
         } else if !result.matches_rendered_documents(&reference) {
@@ -118,14 +139,7 @@ pub(super) fn resolve(
     // Its text is valid and can now be reused byte-for-byte by normal operations.
     drop(locks);
     drop(choices);
-    let mut output = String::new();
-    for (kind, text) in reference {
-        if kind == DocumentKind::Environment || !output.is_empty() {
-            output.push_str("---\n");
-        }
-        output.push_str(&text);
-    }
-    Lockfile::parse(&output)
+    Lockfile::parse(&reference)
 }
 
 struct Choice {

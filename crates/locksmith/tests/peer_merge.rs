@@ -452,3 +452,20 @@ fn transitive_aliases_use_declared_names_through_multiple_wrappers() {
         assert_eq!(output.project(), make(2, 2).project());
     }
 }
+
+#[test]
+fn metadata_alone_does_not_turn_a_v9_dependency_into_a_bound_peer() {
+    let make = |w, host| {
+        let wrapper = format!("{w}.0.0(a@{host}.0.0)(b@1.0.0)");
+        let mut doc = fixture(host, 1, false).project().unwrap().clone();
+        let deps = &mut doc["importers"]["."]["dependencies"];
+        let child = deps.as_object_mut().unwrap().remove("lib").unwrap();
+        deps["wrapper"] = json!({"specifier":"*","version":wrapper});
+        doc["packages"][format!("wrapper@{w}.0.0")] = json!({"resolution":{"integrity":format!("sha512-wrapper{w}")},"peerDependenciesMeta":{"lib":{"optional":true}}});
+        doc["snapshots"][format!("wrapper@{wrapper}")] =
+            json!({"dependencies":{"lib":child["version"]},"transitivePeerDependencies":["a","b"]});
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let output = merge(&make(1, 1), &make(2, 1), &make(1, 2), None).unwrap();
+    assert_eq!(output.project(), make(2, 2).project());
+}

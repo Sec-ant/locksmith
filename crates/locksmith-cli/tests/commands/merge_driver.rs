@@ -37,6 +37,15 @@ fn a_valid_text_merge_keeps_the_branch_pin_and_unrelated_edits() {
 #[test]
 fn clean_text_missing_a_snapshot_is_resolved_from_the_other_branch() {
     let repo = Repo::new();
+    // Registry access is allowed, but both parents already supply all records.
+    repo.git(&[
+        "config",
+        "merge.locksmith.driver",
+        &format!(
+            "'{}' driver run --allow-network -- %O %A %B %P",
+            CLI.replace('\'', "'\\''")
+        ),
+    ]);
     let baseline = |pin: &str, extra: &str| {
         format!(
             "lockfileVersion: '9.0'

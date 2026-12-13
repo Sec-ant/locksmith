@@ -253,9 +253,21 @@
       if (chain.length && !major) throw Error('updateConfig requires the project pnpm version')
       if (major === 9 || major === 10 && minor < 8) return config
       if (!many && hasGlobal) chain = chain.filter(h => h !== hooks[0])
-      // pnpm 12 supplies its install command environment to the first hook.
+      // Native pnpm supplies its install environment to the first hook.
       // Subsequent hooks see the settings returned by the preceding one.
-      if (major === 12) config.extraEnv = minor >= 8 ? {npm_command: 'install'} : {}
+      const declaredEnv = config.extraEnv
+      let edited = false
+      const installEnv = new Proxy(major === 12 && minor < 8 ? {} : {npm_command: 'install'}, {
+        defineProperty(target, key, desc) {
+          edited = true
+          return Reflect.defineProperty(target, key, desc)
+        },
+        deleteProperty(target, key) {
+          edited = true
+          return Reflect.deleteProperty(target, key)
+        }
+      })
+      if (major >= 12) config.extraEnv = installEnv
       for (const h of chain) {
         const values = {...config, dir: cwd, lockfileDir: cwd}
         const options = installOptions(values, 'updateConfig', true, __copiesConfig(functionSource(h.exported.updateConfig)))
@@ -264,6 +276,12 @@
         if (config.dir !== cwd || config.lockfileDir !== cwd) throw Error('updateConfig changed the workspace directory')
         delete config.dir
         delete config.lockfileDir
+      }
+      // An unchanged install environment belongs to the invocation. Only
+      // workspace declarations or hook edits participate in convergence.
+      if (config.extraEnv === installEnv && !edited) {
+        if (declaredEnv === undefined) delete config.extraEnv
+        else config.extraEnv = declaredEnv
       }
       return config
     },

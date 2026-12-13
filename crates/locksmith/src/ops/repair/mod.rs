@@ -159,7 +159,12 @@ impl RepairInput {
         {
             return Self::parse(text);
         }
-        let witness = resolve::resolve_project(locks, resolve::project_documents(locks)?, context)?;
+        let witness = resolve::resolve_project(
+            locks,
+            resolve::project_documents(locks)?,
+            context,
+            Default::default(),
+        )?;
         Self::parse_with_snapshot_reference(text, &witness)
     }
 
@@ -235,7 +240,7 @@ impl RepairInput {
     /// # Errors
     /// Returns the workspace, graph and resolution errors described by [`repair`].
     pub fn apply(&self, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
-        self.apply_inner(context, false)
+        self.apply_inner(context, false, None)
     }
 
     /// Repair the original source using caller-supplied effective manifests
@@ -244,7 +249,7 @@ impl RepairInput {
     /// # Errors
     /// Returns the workspace, graph and resolution errors described by [`repair`].
     pub fn apply_effective(&self, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
-        self.apply_inner(context, true)
+        self.apply_inner(context, true, None)
     }
 
     /// Repair effective manifests with explicit gaps in the ordered parent evidence.
@@ -256,13 +261,27 @@ impl RepairInput {
         &self,
         context: &ParentSlots<'_>,
     ) -> Result<Lockfile, LockfileError> {
-        self.apply_inner(context, true)
+        self.apply_inner(context, true, None)
+    }
+
+    /// Repair with ordered parent slots and effective linked package manifests.
+    /// Return `None` from the reader only for an absent directory in a sparse checkout.
+    ///
+    /// # Errors
+    /// Propagates reader errors and the errors of [`Self::apply_effective_with_parent_slots`].
+    pub fn apply_with_linked_manifests(
+        &self,
+        context: &ParentSlots<'_>,
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+    ) -> Result<Lockfile, LockfileError> {
+        self.apply_inner(context, true, Some(&read_linked))
     }
 
     fn apply_inner<'a, P: Copy + Into<Option<Parent<'a>>>>(
         &self,
         context: &RepairContext<'a, P>,
         effective_manifests: bool,
+        read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
     ) -> Result<Lockfile, LockfileError> {
         let parents: Vec<_> = if can_witness_parents(context.configuration) {
             context
@@ -286,7 +305,11 @@ impl RepairInput {
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
         let env_pruned = self.prepare_bootstrap(context)?;
-        let evidence = Evidence::new(lock, context);
+        let inputs = resolve::directories::Inputs {
+            lockfile_dir: self.lockfile_dir.as_deref(),
+            read_linked,
+        };
+        let evidence = Evidence::new(lock, context, inputs);
         let current = (lock, context.configuration);
         let parent = |i: usize| context.parents.get(i).copied().flatten().unwrap_or(current);
         let sources = [current, parent(0), parent(1)];
@@ -318,6 +341,8 @@ impl RepairInput {
         let roots = context.manifests.keys().cloned().collect();
         let mut seen = BTreeSet::new();
         let mut changed_links = Vec::new();
+        let mut changed_directory_edges = false;
+        let mut restored_peers = graph::PeerSelections::new();
         loop {
             let scope =
                 match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
@@ -329,6 +354,7 @@ impl RepairInput {
                             links.as_ref(),
                             &roots,
                             &mut changed_links,
+                            &mut restored_peers,
                         )?;
                         graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
                     }
@@ -338,7 +364,14 @@ impl RepairInput {
             {
                 // Replacing an edge with a link only removes snapshot references.
                 // Follow the remaining graph without looking up any new records.
-                visit_reachable(&mut result, None, Some(links), &roots, &mut changed_links)?;
+                visit_reachable(
+                    &mut result,
+                    None,
+                    Some(links),
+                    &roots,
+                    &mut changed_links,
+                    &mut restored_peers,
+                )?;
                 continue;
             }
             let plan = crate::resolve::extensions::plan_scoped(
@@ -346,34 +379,54 @@ impl RepairInput {
                 context.configuration,
                 context.registry,
             )?;
+            // Each step can change which snapshots are reachable. Apply one
+            // kind of change, then check progress before following its edges.
+            let directories = if plan.is_empty() && crate::model::schema::is_v13(&result) {
+                resolve::directories::reconcile(
+                    &result,
+                    context.manifests,
+                    &crate::model::manifest::Overrides::new(&result, context.configuration),
+                    inputs,
+                    Some(scope.closure()),
+                    |key| {
+                        restored_peers.get(key).or_else(|| {
+                            lock.peer_selections(DocumentKind::Project)
+                                .and_then(|t| t.get(key))
+                        })
+                    },
+                )?
+            } else {
+                resolve::directories::Changes::default()
+            };
             if !plan.is_empty() {
                 plan.apply(result.to_mut());
-                if !seen.insert(crate::model::checksum::json_sha256(&result)) {
-                    return Err(missing(
-                        &["snapshots"],
-                        "repair did not reach a stable dependency graph",
-                    ));
+            } else if !directories.is_empty() {
+                changed_directory_edges |= directories.changes_edges();
+                directories.apply(result.to_mut());
+            } else {
+                if matches!(result, Cow::Borrowed(_)) {
+                    break;
                 }
-                continue;
-            }
-            if matches!(result, Cow::Borrowed(_)) {
-                break;
-            }
-            let edits = peer_dependents::affected(&result, &evidence)?;
-            if edits.is_empty() {
-                if let Some(links) = &links
-                    && !changed_links.is_empty()
-                {
-                    links.check_final_links(&scope, &changed_links, &roots)?;
-                    if !context.no_orphans {
-                        let reachable = scope.into_closure().snapshots;
-                        links.restore_retired_links(result.to_mut(), &reachable, &changed_links);
+                let edits = peer_dependents::affected(&result, &evidence)?;
+                if edits.is_empty() {
+                    if let Some(links) = &links
+                        && !changed_links.is_empty()
+                    {
+                        links.check_final_links(&scope, &changed_links, &roots)?;
+                        if !context.no_orphans {
+                            let reachable = scope.into_closure().snapshots;
+                            links.restore_retired_links(
+                                result.to_mut(),
+                                &reachable,
+                                &changed_links,
+                            );
+                        }
                     }
+                    break;
                 }
-                break;
-            }
-            for (id, group, name, pin) in edits {
-                result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
+                for (id, group, name, pin) in edits {
+                    result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
+                }
             }
             if !seen.insert(crate::model::checksum::json_sha256(&result)) {
                 return Err(missing(
@@ -402,6 +455,11 @@ impl RepairInput {
                 }
             }
         }
+        if changed_directory_edges {
+            let live = (!context.no_orphans)
+                .then(|| graph::reachable(&result).snapshots.into_iter().collect());
+            graph::refresh_optional_in(result.to_mut(), live.as_ref())?;
+        }
         resolve::metadata::check_transitive_file_overrides(
             &result,
             context.configuration,
@@ -414,6 +472,7 @@ impl RepairInput {
             Cow::Borrowed(_) => lock.clone(),
             Cow::Owned(doc) => lock.edit_project(&doc)?,
         };
+        repaired.restore_project_peer_selections(restored_peers);
         if let Some(env_doc) = env_pruned {
             repaired = repaired.with_environment(Some(std::sync::Arc::new(env_doc)), lock);
         }
@@ -443,6 +502,7 @@ fn visit_reachable(
     links: Option<&fixed_links::FixedLinks<'_>>,
     roots: &BTreeSet<String>,
     changed_links: &mut Vec<fixed_links::ReplacedLink>,
+    restored_peers: &mut graph::PeerSelections,
 ) -> Result<(), LockfileError> {
     let mut pending = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -468,11 +528,13 @@ fn visit_reachable(
                 };
                 if let Some(record) = evidence.record(doc, section, id)? {
                     if donor.as_ref().is_some_and(|d| {
-                        d.project().expect("resolved project")[section].get(id) != Some(&record)
+                        d.project().expect("resolved project")[section].get(id)
+                            != Some(&record.value)
+                            || evidence::record_peers(d, doc, section, id) != record.peers.as_ref()
                     }) {
                         donor = None;
                     }
-                    doc.to_mut()[section][id] = record;
+                    record.install(doc.to_mut(), section, id, restored_peers);
                 } else {
                     deferred.insert((section, id.to_owned()));
                 }
@@ -494,7 +556,8 @@ fn visit_reachable(
             doc.to_mut()["importers"] = repaired;
             result?;
         }
-        let resolved = evidence.resolved(doc, &mut donor)?;
+        let donor = evidence.resolved_lock(doc, &mut donor)?;
+        let resolved = donor.project().expect("resolved project");
         for (section, key) in deferred {
             let record = resolved[section].get(&key).ok_or_else(|| {
                 crate::resolve::published::missing_locked(
@@ -510,7 +573,12 @@ fn visit_reachable(
                     )
                 })
             })?;
-            doc.to_mut()[section][&key] = record.clone();
+            let peers = evidence::record_peers(donor, doc, section, &key).cloned();
+            evidence::RestoredRecord {
+                value: record.clone(),
+                peers,
+            }
+            .install(doc.to_mut(), section, &key, restored_peers);
             if section == "snapshots" {
                 enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
             }

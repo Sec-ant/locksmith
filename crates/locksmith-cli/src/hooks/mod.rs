@@ -434,7 +434,7 @@ impl Hooks {
                 .project()
                 .ok_or("pnpmfile afterAllResolved requires a project lock")?;
             let view = match s.major {
-                Some(12) => std::borrow::Cow::Borrowed(raw),
+                Some(12 | 13) => std::borrow::Cow::Borrowed(raw),
                 Some(9..=11) => std::borrow::Cow::Owned(legacy_resolution(raw, lock)?),
                 _ => return Err("afterAllResolved requires the project's pnpm version".into()),
             };

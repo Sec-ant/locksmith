@@ -35,7 +35,7 @@ impl PeerVersionMatching {
             Some(9) => Self::Pnpm9,
             Some(10) => Self::Pnpm10,
             Some(11) => Self::Pnpm11,
-            Some(12)
+            Some(12 | 13)
                 if crate::model::config::RunnerSemantics::for_version(version)
                     .updated_native_wildcards() =>
             {

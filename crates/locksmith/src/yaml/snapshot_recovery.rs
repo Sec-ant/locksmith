@@ -8,17 +8,20 @@ use serde::{
 use serde_json::Map;
 
 use super::document::{document_kind, document_options, document_ranges, normalize_text};
+use super::source::Source;
 use crate::{DocumentKind, LockfileError, Value};
 
+type RecoveredDocuments = (BTreeMap<DocumentKind, Arc<Value>>, Vec<Arc<Source>>);
 pub(crate) fn parse_with_alternatives(
     text: &str,
     max_alternatives: usize,
     mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
-) -> Result<BTreeMap<DocumentKind, Arc<Value>>, LockfileError> {
+) -> Result<RecoveredDocuments, LockfileError> {
     let normalized = normalize_text(text);
     let mut documents = BTreeMap::new();
+    let mut sources = Vec::new();
     for range in document_ranges(&normalized) {
-        let part = &normalized[range];
+        let part = &normalized[range.clone()];
         let mut opts = document_options(part)?;
         opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
         opts.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
@@ -52,7 +55,7 @@ pub(crate) fn parse_with_alternatives(
             Err(error) => return Err(error.into()),
         };
         verify_importer_keys(part, &parsed.value)?;
-        let kind = document_kind(&mut parsed.value, &documents)?;
+        let (kind, hints) = document_kind(&mut parsed.value, &documents)?;
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
             for value in &values {
@@ -69,12 +72,23 @@ pub(crate) fn parse_with_alternatives(
             }
             alternative(kind, key, values);
         }
-        documents.insert(kind, Arc::new(Value::Object(parsed.value)));
+        let document = Arc::new(Value::Object(parsed.value));
+        if crate::model::schema::is_v13(&document) {
+            sources.push(Arc::new(Source::recovered_v13(
+                text,
+                &normalized,
+                range,
+                kind,
+                document.clone(),
+                hints,
+            )));
+        }
+        documents.insert(kind, document);
     }
     if documents.is_empty() {
         return Err(LockfileError::InvalidDocument("empty lockfile".into()));
     }
-    Ok(documents)
+    Ok((documents, sources))
 }
 
 // PassThrough forwards integer-equivalent keys such as 0xB and 11 separately.

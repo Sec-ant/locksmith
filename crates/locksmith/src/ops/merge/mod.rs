@@ -8,7 +8,8 @@ use serde_json::{Map, json};
 
 use crate::{
     Conflict, ConflictKind, DocumentKind, Lockfile, LockfileError, MergeContext, MergeInput, Value,
-    model::{config::ResolutionCompatibility, graph, manifest, schema},
+    model::{config::ResolutionCompatibility, graph, manifest, pin, schema},
+    peer,
 };
 
 /// The three inputs of a contextual merge, including the bootstrap graph selected
@@ -25,13 +26,21 @@ impl ContextualMerge<'_> {
     /// # Errors
     /// Returns the contextual errors described by [`crate::merge`].
     pub fn merge(&self, context: &MergeContext<'_>) -> Result<Lockfile, LockfileError> {
+        self.merge_inner(context, Default::default())
+    }
+
+    fn merge_inner(
+        &self,
+        context: &MergeContext<'_>,
+        directories: crate::resolve::directories::Inputs<'_>,
+    ) -> Result<Lockfile, LockfileError> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap),
-            inputs => alternatives::resolve(inputs, context, self.bootstrap),
+            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap, directories),
+            inputs => alternatives::resolve(inputs, context, self.bootstrap, directories),
         }
     }
 
@@ -44,13 +53,51 @@ impl ContextualMerge<'_> {
         &self,
         context: &MergeContext<'_>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
+        self.requests(context, Default::default(), true)
+    }
+
+    /// Merge using effective manifests for linked directories outside the member set.
+    /// Resolve local overrides from the absolute directory containing the output lockfile.
+    /// The reader returns `None` for an absent directory in a sparse checkout.
+    ///
+    /// # Errors
+    /// Propagates reader errors and the errors of [`Self::merge_with_requests`].
+    pub fn merge_with_linked_manifests(
+        &self,
+        context: &MergeContext<'_>,
+        lockfile_dir: &std::path::Path,
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+    ) -> Result<Lockfile, Vec<LockfileError>> {
+        self.requests(
+            context,
+            crate::resolve::directories::Inputs {
+                lockfile_dir: Some(lockfile_dir),
+                read_linked: Some(&read_linked),
+            },
+            context.registry.is_some(),
+        )
+    }
+
+    fn requests(
+        &self,
+        context: &MergeContext<'_>,
+        directories: crate::resolve::directories::Inputs<'_>,
+        collect: bool,
+    ) -> Result<Lockfile, Vec<LockfileError>> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] => crate::resolve::resolve_with_requests([b, o, t], context, self.bootstrap),
-            _ => self.merge(context).map_err(|error| vec![error]),
+            ] if collect => crate::resolve::resolve_with_requests(
+                [b, o, t],
+                context,
+                self.bootstrap,
+                directories,
+            ),
+            _ => self
+                .merge_inner(context, directories)
+                .map_err(|error| vec![error]),
         }
     }
 }
@@ -69,13 +116,13 @@ impl MergeContext<'_> {
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<bool, LockfileError> {
         if self.configuration.resolution.has_pnpmfile()
-            || ours.environment() != theirs.environment()
-            || candidate.environment() != ours.environment()
+            || !ours.same_document(theirs, DocumentKind::Environment)
+            || !candidate.same_document(ours, DocumentKind::Environment)
         {
             return Ok(false);
         }
         let [doc, left, right] = crate::resolve::project_documents([candidate, ours, theirs])?;
-        if !self.inherited_records(doc, left, right) {
+        if !self.inherited_records((candidate, doc), [(ours, left), (theirs, right)]) {
             return Ok(false);
         }
         candidate.validate_workspace(
@@ -93,28 +140,46 @@ impl MergeContext<'_> {
 
     // A whole record can still carry an old pin. Check the rules of the
     // branch that supplied it, without invalidating unrelated dependencies.
-    fn inherited_records(&self, doc: &Value, left: &Value, right: &Value) -> bool {
+    fn inherited_records(
+        &self,
+        (candidate, doc): (&Lockfile, &Value),
+        parents: [(&Lockfile, &Value); 2],
+    ) -> bool {
         let [_, ours, theirs] = self.configurations;
         let config = self.configuration;
         let final_rules = &manifest::Overrides::new(doc, config);
-        let parents = [(left, ours), (right, theirs)].map(|(source, settings)| {
+        let inputs = [(parents[0], ours), (parents[1], theirs)];
+        let witnesses = inputs.map(|((lock, source), settings)| {
             let same_runner = !settings.changes_pnpm_version(config);
-            let policy = ResolutionCompatibility::new(settings, config, source);
+            let policy = ResolutionCompatibility::for_documents(settings, config, source, doc);
             let compatible =
                 manifest::Overrides::new(source, settings).record_compatibility(final_rules);
             move |section: &str, key: &str, record: &Value| {
                 same_runner
                     && source[section].get(key) == Some(record)
+                    && (section != "snapshots" || candidate.same_project_peers(lock, key))
                     && policy.unchanged(key)
                     && compatible(key, record)
             }
         });
-        ["packages", "snapshots"].into_iter().all(|section| {
+        if !["packages", "snapshots"].into_iter().all(|section| {
             graph::section(doc, section)
                 .into_iter()
                 .flatten()
-                .all(|(key, record)| parents.iter().any(|accepts| accepts(section, key, record)))
-        })
+                .all(|(key, record)| {
+                    witnesses
+                        .iter()
+                        .any(|accepts| accepts(section, key, record))
+                })
+        }) {
+            return false;
+        }
+        inherited_peer_scopes(
+            (doc, config.resolution.workspace_root_peers),
+            inputs
+                .map(|((_, source), settings)| (source, settings.resolution.workspace_root_peers)),
+            witnesses,
+        )
     }
 
     /// Merge parsed locks and report independent registry requests from the same resolution phase together.
@@ -128,8 +193,70 @@ impl MergeContext<'_> {
         &self,
         locks: [&Lockfile; 3],
     ) -> Result<Lockfile, Vec<LockfileError>> {
-        crate::resolve::resolve_with_requests(locks, self, None)
+        ContextualMerge {
+            inputs: locks.map(MergeInput::Parsed),
+            bootstrap: None,
+        }
+        .merge_with_requests(self)
     }
+}
+
+// A text merge can retain a plugin's old peer via an unrelated
+// alias. The same parent must witness both the consumer and the
+// providers visible to it, including inherited workspace peers.
+fn inherited_peer_scopes(
+    target: (&Value, bool),
+    parents: [(&Value, bool); 2],
+    witnesses: [impl Fn(&str, &str, &Value) -> bool; 2],
+) -> bool {
+    let mut scratch = String::new();
+    let doc = target.0;
+    let snapshots = graph::section(doc, "snapshots");
+    for (id, project) in graph::section(doc, "importers").into_iter().flatten() {
+        let [scope, left, right] = [target, parents[0], parents[1]].map(|(source, inherit)| {
+            std::cell::LazyCell::new(move || {
+                peer::importer_scope(&source["importers"], id, inherit)
+            })
+        });
+        let prior = [left, right];
+        for group in schema::DEPENDENCY_GROUPS {
+            for (alias, dep) in graph::section(project, group).into_iter().flatten() {
+                let Some(locator) = pin::ImporterReference::from_record(dep)
+                    .and_then(pin::ImporterReference::snapshot)
+                else {
+                    continue;
+                };
+                let Some((key, record)) =
+                    schema::resolve_snapshot_record(alias, locator, snapshots, &mut scratch)
+                else {
+                    return false;
+                };
+                let names =
+                    graph::peer_names(doc, &doc["packages"][key.package().as_str()], record);
+                if names.is_empty() {
+                    continue;
+                }
+                if !witnesses.iter().enumerate().any(|(side, accepts)| {
+                    let source = parents[side].0;
+                    source["importers"][id][group][alias]["version"] == dep["version"]
+                        && accepts("snapshots", key.as_str(), record)
+                        && schema::resolve_snapshot_record(
+                            alias,
+                            locator,
+                            graph::section(source, "snapshots"),
+                            &mut scratch,
+                        )
+                        .is_some_and(|(old, _)| old == key)
+                        && names
+                            .iter()
+                            .all(|&name| prior[side].get(name) == scope.get(name))
+                }) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Merge two branches using their common ancestor. With context, resolve pins and
@@ -188,11 +315,7 @@ fn three_way(
         let mut context = Context {
             kind,
             conflicts: Vec::new(),
-            peers: crate::peer::Merger::new([
-                base.document(kind),
-                ours.document(kind),
-                theirs.document(kind),
-            ]),
+            peers: peer::Merger::from_locks(kind, [Some(base), Some(ours), Some(theirs)]),
         };
         let document = context.value(
             &mut Vec::new(),
@@ -224,7 +347,7 @@ fn three_way(
                     });
                 }
             }
-            for (key, value) in context.peers.into_generated() {
+            for (key, value) in context.peers.take_generated() {
                 let snapshots = document
                     .as_object_mut()
                     .expect("document mapping")
@@ -247,6 +370,9 @@ fn three_way(
                     snapshots.insert(key, value);
                 }
             }
+            if schema::is_v13(&document) {
+                context.peers.close_cycles(&mut document);
+            }
             graph::complete(&mut document, kind, None, None, &mut context.conflicts)?;
             if kind == DocumentKind::Project && context.conflicts.is_empty() {
                 graph::refresh_merged_optional(
@@ -266,7 +392,12 @@ fn three_way(
             "merge deleted all lockfile documents".into(),
         ));
     }
-    Ok(Lockfile::with_documents(documents, &[ours, theirs, base]))
+    let mut merged = Lockfile::with_documents(documents, &[ours, theirs, base]);
+    for kind in [DocumentKind::Environment, DocumentKind::Project] {
+        merged.merge_peer_bindings(kind, [base, ours, theirs])?;
+    }
+    merged.rekey_merged_v13()?;
+    Ok(merged)
 }
 
 struct Context<'a> {

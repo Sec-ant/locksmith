@@ -73,6 +73,7 @@ pub(super) fn repair_snapshot(
         body: body.clone(),
         package,
         peers: PeerChanges::default(),
+        exposed_peers: BTreeSet::new(),
         extended: false,
     };
     if snapshot_materialized(side, body, sources, peers)
@@ -186,12 +187,15 @@ pub(super) fn repair_snapshot(
         &result,
         sources.inputs[side].document,
     );
+    let mut exposed_peers = std::mem::take(&mut changes.exposed_peers);
+    exposed_peers.retain(|name| graph::dependency(&result, name).is_none());
     let changes =
         repair.finish_peer_changes(&result, &mut previous, changes, &extended, retired, peers)?;
     Ok(RepairedSnapshot {
         body: result,
         package,
         peers: changes,
+        exposed_peers,
         extended: !extended.is_empty(),
     })
 }
@@ -289,6 +293,7 @@ struct SnapshotEdge<'a> {
 
 #[derive(Default)]
 struct DependencyChanges {
+    exposed_peers: BTreeSet<String>,
     changed: BTreeSet<String>,
     changed_peers: BTreeSet<String>,
     removed: BTreeSet<String>,

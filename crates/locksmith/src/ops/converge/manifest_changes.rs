@@ -721,7 +721,7 @@ pub(super) fn converge_manifests(
             mut local_donor,
         } = select_edges(graphs, &edits, locals, configured, options.configuration)?;
         let generated = root_providers::bind(
-            [base, donor],
+            [&baseline, candidate],
             &mut output,
             &mut retained,
             &mut adopted,

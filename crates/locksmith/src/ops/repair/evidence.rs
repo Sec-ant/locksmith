@@ -1,24 +1,66 @@
 //! Obtain individual missing records from compatible parents or a resolved graph.
 use super::ParentSlots;
 use crate::{
-    Lockfile, LockfileError, MergeContext, MergeTarget, Value, WorkspaceConfig,
+    DocumentKind, Lockfile, LockfileError, MergeContext, MergeTarget, Value, WorkspaceConfig,
     model::error::missing, model::graph, model::manifest, model::patch, model::pin, model::schema,
     resolve,
 };
 use std::{borrow::Cow, cell::OnceCell, collections::HashSet};
 
+// Snapshot bytes and peer bindings form one record, whether the donor
+// was a single compatible parent or a contextual resolution.
+pub(super) fn record_peers<'a>(
+    lock: &'a Lockfile,
+    doc: &Value,
+    section: &str,
+    key: &str,
+) -> Option<&'a graph::InstancePeers> {
+    if section == "snapshots" && schema::is_v13(doc) {
+        lock.peer_selections(DocumentKind::Project)
+            .and_then(|table| table.get(key))
+    } else {
+        None
+    }
+}
+
+pub(super) struct RestoredRecord {
+    pub(super) value: Value,
+    pub(super) peers: Option<graph::InstancePeers>,
+}
+
+impl RestoredRecord {
+    pub(super) fn install(
+        self,
+        doc: &mut Value,
+        section: &str,
+        key: &str,
+        restored: &mut graph::PeerSelections,
+    ) {
+        doc[section][key] = self.value;
+        if let Some(peers) = self.peers {
+            restored.insert(key.to_owned(), peers);
+        }
+    }
+}
+
 pub(super) struct Evidence<'a> {
     pub(super) lock: &'a Lockfile,
     pub(super) context: &'a ParentSlots<'a>,
+    directories: resolve::directories::Inputs<'a>,
     rules: OnceCell<manifest::Overrides<'a>>,
     snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
 }
 
 impl<'a> Evidence<'a> {
-    pub(super) fn new(lock: &'a Lockfile, context: &'a ParentSlots<'a>) -> Self {
+    pub(super) fn new(
+        lock: &'a Lockfile,
+        context: &'a ParentSlots<'a>,
+        directories: resolve::directories::Inputs<'a>,
+    ) -> Self {
         Self {
             lock,
             context,
+            directories,
             rules: OnceCell::new(),
             snapshot_releases: OnceCell::new(),
         }
@@ -43,6 +85,17 @@ impl<'a> Evidence<'a> {
         doc: &Value,
         cache: &'r mut Option<Lockfile>,
     ) -> Result<&'r Value, LockfileError> {
+        Ok(self
+            .resolved_lock(doc, cache)?
+            .project()
+            .expect("resolved project"))
+    }
+
+    pub(super) fn resolved_lock<'r>(
+        &self,
+        doc: &Value,
+        cache: &'r mut Option<Lockfile>,
+    ) -> Result<&'r Lockfile, LockfileError> {
         if self.context.parents.iter().skip(2).any(Option::is_some) {
             return Err(missing(
                 &["parents"],
@@ -67,9 +120,10 @@ impl<'a> Evidence<'a> {
                 [base, self.lock, other],
                 [&base_view, doc, &other_view],
                 &context,
+                self.directories,
             )?);
         }
-        Ok(cache.as_ref().unwrap().project().expect("resolved project"))
+        Ok(cache.as_ref().expect("resolved lockfile"))
     }
 
     // Return a record that can be restored independently, deferring records
@@ -79,7 +133,7 @@ impl<'a> Evidence<'a> {
         doc: &Value,
         section: &str,
         key: &str,
-    ) -> Result<Option<Value>, LockfileError> {
+    ) -> Result<Option<RestoredRecord>, LockfileError> {
         let package = pin::package_key(key);
         let mut agreed = None;
         let mut local_candidate = false;
@@ -101,16 +155,20 @@ impl<'a> Evidence<'a> {
             {
                 continue;
             }
-            if agreed.is_some_and(|first| first != record) {
+            let peers = record_peers(lock, doc, section, key);
+            if agreed.is_some_and(|first| first != (record, peers)) {
                 return Err(missing(
                     &[section, key],
                     "parents disagree on the missing record",
                 ));
             }
-            agreed = Some(record);
+            agreed = Some((record, peers));
         }
-        if let Some(record) = agreed {
-            return Ok(Some(record.clone()));
+        if let Some((value, peers)) = agreed {
+            return Ok(Some(RestoredRecord {
+                value: value.clone(),
+                peers: peers.cloned(),
+            }));
         }
         if let Some(registry) = self
             .context
@@ -129,7 +187,8 @@ impl<'a> Evidence<'a> {
                 registry,
                 section,
                 key,
-            );
+            )
+            .map(|record| record.map(|value| RestoredRecord { value, peers: None }));
         }
         // A sibling instance can witness the release's dependencies. Contextual
         // resolution must still reconstruct this exact peer/patch identity.

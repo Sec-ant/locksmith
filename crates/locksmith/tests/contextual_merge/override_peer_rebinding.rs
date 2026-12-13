@@ -528,6 +528,16 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
                 if optional && data["packages"].get("runtime@2.0.0").is_some() {
                     data["packages"]["runtime@2.0.0"]["peerDependenciesMeta"] =
                         json!({"a":{"optional":true}});
+                    // A nested consumer inherits the same optional peer. Its
+                    // donor binding must also follow the final project scope.
+                    data["packages"]["nested@1.0.0"] = json!({
+                        "resolution":{"integrity":"sha512-nested"},
+                        "peerDependencies":{"a":"*"},"peerDependenciesMeta":{"a":{"optional":true}}
+                    });
+                    data["snapshots"]["runtime@2.0.0(a@1.0.0)"]["dependencies"]["nested"] =
+                        json!("1.0.0(a@1.0.0)");
+                    data["snapshots"]["nested@1.0.0(a@1.0.0)"] =
+                        json!({"optionalDependencies":{"a":"1.0.0"}});
                 }
                 Lockfile::parse(&data.to_string()).unwrap()
             };
@@ -569,6 +579,15 @@ fn new_override_peers_propagate_through_new_parent_releases_and_cycles() {
                 json!(["a"])
             );
             let runtime = &data["snapshots"][format!("runtime@2.0.0{suffix}")];
+            if optional {
+                assert_eq!(runtime["dependencies"]["nested"], format!("1.0.0{suffix}"));
+                assert_eq!(
+                    data["snapshots"][format!("nested@1.0.0{suffix}")]["optionalDependencies"]
+                        .get("a")
+                        .is_some(),
+                    bound
+                );
+            }
             if bound {
                 assert_eq!(runtime["dependencies"]["a"], "1.0.0");
             } else {

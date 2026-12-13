@@ -690,3 +690,38 @@ fn converge_retains_equivalent_qualified_and_plain_pins_for_npm_shorthand() {
         assert_eq!(dep["version"], if retained { old_pin } else { "1.3.0" });
     }
 }
+
+#[test]
+fn converge_uses_the_installed_format_when_a_workspace_switches_to_v13() {
+    let repo = Repo::new();
+    repo.write(
+        "package.json",
+        r#"{"private":true,"packageManager":"pnpm@12.29.0"}"#,
+    );
+    repo.commit("select pnpm 12");
+    let workspace = "packages: ['apps/*', '!apps/ignored']\npmOnFail: ignore\n";
+    repo.write(
+        "pnpm-workspace.yaml",
+        &format!("{workspace}lockfile: {{format: v13}}\n"),
+    );
+    let candidate = json!({
+        "lockfileVersion":"13.0","settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":{},"apps/web":{"dependencies":{"left":"1.0.0"},"devDependencies":{"right":{"specifier":"^1.0.0","version":"1.0.0"}}}},
+        "packages":{"left@1.0.0":{"integrity":"sha512-left"},"right@1.0.0":{"integrity":"sha512-right"}}
+    });
+    repo.write("pnpm-lock.yaml", &candidate.to_string());
+    let result = repo.cmd(CLI, &["converge", "HEAD", "--canonical"]);
+    assert!(result.status.success(), "{}", report(&result));
+    let output = String::from_utf8(result.stdout).unwrap();
+    let lock = locksmith::Lockfile::parse(&output).unwrap();
+    assert_eq!(lock.project().unwrap()["lockfileVersion"], "13.0");
+    assert!(output.contains("\"projects\":"));
+    repo.write(
+        "pnpm-workspace.yaml",
+        &format!("{workspace}lockfile: {{format: v13, integrityTarget: tar}}\n"),
+    );
+    let changed = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(!changed.status.success());
+    assert!(report(&changed).contains("changed workspace setting lockfile"));
+}

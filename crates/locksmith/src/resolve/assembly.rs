@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::json;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 // A newly rebound snapshot can converge to an already installed identity.
 // If the exact, preferred record attests the same direct peer context, its
@@ -32,6 +32,31 @@ fn same_direct_peer_context(
         })
 }
 
+// In the original 12.19 encoding the package stores selected versions.
+fn sync_directory_pins(specs: &mut Value, body: &Value) {
+    for group in ["dependencies", "optionalDependencies"] {
+        for (name, spec) in specs
+            .get_mut(group)
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(pin) = body[group][name].as_str().map(pin::package_or_link)
+                && spec != pin
+            {
+                *spec = pin.into();
+            }
+        }
+    }
+}
+
+pub(super) struct Assembly {
+    pub(super) extended: bool,
+    /// Input side supplying each borrowed snapshot. Rebuilt instances have
+    /// their donor key and side recorded by the peer merger.
+    pub(super) sides: HashMap<String, usize>,
+}
+
 pub(super) fn assemble(
     output: &mut Value,
     sources: &GraphSources<'_>,
@@ -40,7 +65,7 @@ pub(super) fn assemble(
     source_order: [usize; 4],
     preferences: &super::preference::Preferences,
     alternative: usize,
-) -> Result<bool, LockfileError> {
+) -> Result<Assembly, LockfileError> {
     let docs = sources.documents();
     output["snapshots"] = json!({});
     output["packages"] = json!({});
@@ -80,12 +105,41 @@ pub(super) fn assemble(
                 .get(pin::SnapshotKey::from_record(key).package().as_str())
                 .is_none_or(|allowed| allowed[side])
     };
-    let mut seen = BTreeSet::new();
+    // A provider can be queried before it is assembled. Use the same
+    // compatibility and preference order as the snapshot that will be copied.
+    let candidates = |key: &str| {
+        let mut selected = None;
+        let mut reconstructed = None;
+        let mut order = source_order;
+        if preferences.snapshot(key) {
+            order.sort_by_key(|side| *side != alternative);
+        }
+        for side in configured_sources
+            .get(key)
+            .copied()
+            .into_iter()
+            .chain(order)
+        {
+            if !catalog_fits(key, side) || !sources.inputs[side].compatibility.accepts(key) {
+                continue;
+            }
+            if let Some(body) = docs[side].get("snapshots").and_then(|v| v.get(key)) {
+                if sources.inputs[side].compatibility.unchanged(key) {
+                    selected = Some((side, Cow::Borrowed(body)));
+                    break;
+                }
+                reconstructed.get_or_insert((side, Cow::Borrowed(body)));
+            }
+        }
+        (order, selected, reconstructed)
+    };
+    let mut sides = HashMap::new();
+    let mut exposed = super::PeerRequirements::new();
     let mut extended = false;
     loop {
         let mut new_peers = PeerChanges::default();
         while let Some(instance) = pending.pop() {
-            if !seen.insert(instance.clone())
+            if sides.contains_key(instance.as_str())
                 || output["snapshots"].get(instance.as_str()).is_some()
             {
                 continue;
@@ -99,29 +153,7 @@ pub(super) fn assemble(
             }
             let package = pin::SnapshotKey::from_record(&key).package();
             let package_key = package.as_str();
-            let mut selected = None;
-            let mut reconstructed = None;
-            let mut order = source_order;
-            if preferences.snapshot(&key) {
-                order.sort_by_key(|side| *side != alternative);
-            }
-            for side in configured_sources
-                .get(&key)
-                .copied()
-                .into_iter()
-                .chain(order)
-            {
-                if !catalog_fits(&key, side) || !sources.inputs[side].compatibility.accepts(&key) {
-                    continue;
-                }
-                if let Some(body) = docs[side].get("snapshots").and_then(|v| v.get(&key)) {
-                    if sources.inputs[side].compatibility.unchanged(&key) {
-                        selected = Some((side, Cow::Borrowed(body)));
-                        break;
-                    }
-                    reconstructed.get_or_insert((side, Cow::Borrowed(body)));
-                }
-            }
+            let (order, selected, reconstructed) = candidates(&key);
             if let Some(side) = peers.origin_side(&key) {
                 if !catalog_fits(&key, side) {
                     peers.discard_generated(&key);
@@ -243,8 +275,12 @@ pub(super) fn assemble(
                 body,
                 mut package,
                 peers: additions,
+                exposed_peers,
                 ..
             } = repaired;
+            if !exposed_peers.is_empty() {
+                exposed.insert(key.clone(), exposed_peers);
+            }
             for (child, names) in additions.required {
                 new_peers.required.entry(child).or_default().extend(names);
             }
@@ -268,6 +304,15 @@ pub(super) fn assemble(
                     }
                 }
             }
+            if schema::is_v13(output)
+                && sources
+                    .configuration
+                    .runner_semantics()
+                    .v13_directory_pins_only()
+                && let Some(specs) = package.get_mut("specifiers")
+            {
+                sync_directory_pins(specs, &body);
+            }
             output["snapshots"][&key] = body;
             // All peer instances of a release share one package record.
             let entry = &mut output["packages"][package_key];
@@ -286,6 +331,7 @@ pub(super) fn assemble(
                 package["resolution"]["tarball"] = tarball.clone();
             }
             *entry = package;
+            sides.insert(key, side);
         }
         if new_peers.required.is_empty()
             && new_peers.affected.is_empty()
@@ -293,22 +339,19 @@ pub(super) fn assemble(
         {
             break;
         }
-        pending = rebuild::rebuild(output, peers, new_peers, sources.configuration, |key| {
-            configured_sources
-                .get(key)
-                .copied()
-                .filter(|side| catalog_fits(key, *side))
-                .or_else(|| {
-                    source_order.iter().copied().find(|side| {
-                        catalog_fits(key, *side)
-                            && sources.inputs[*side].compatibility.accepts(key)
-                            && docs[*side]
-                                .get("snapshots")
-                                .and_then(|v| v.get(key))
-                                .is_some()
-                    })
+        pending = rebuild::rebuild(
+            output,
+            peers,
+            new_peers,
+            sources.configuration,
+            &exposed,
+            |key| {
+                sides.get(key).copied().or_else(|| {
+                    let (_, exact, compatible) = candidates(key);
+                    exact.or(compatible).map(|(side, _)| side)
                 })
-        })?
+            },
+        )?
         .into_iter()
         .map(pin::SnapshotKey::from_record_owned)
         .collect();
@@ -316,7 +359,7 @@ pub(super) fn assemble(
             break;
         }
     }
-    Ok(extended)
+    Ok(Assembly { extended, sides })
 }
 
 #[cfg(test)]

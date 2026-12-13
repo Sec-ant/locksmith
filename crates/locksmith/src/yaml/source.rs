@@ -2,7 +2,7 @@
 use super::{
     document::{
         FLOW_MAP_OPEN, SECTIONS, document_kind, document_options, document_ranges,
-        has_document_prefix, is_document_end, normalize_text,
+        has_document_prefix, is_document_end, needs_document_end, normalize_text,
     },
     format as yaml,
 };
@@ -23,6 +23,7 @@ pub(crate) struct Source {
     pub(crate) text: Arc<String>,
     pub(crate) documents: BTreeMap<DocumentKind, Arc<Value>>,
     layouts: BTreeMap<DocumentKind, Layout>,
+    pub(super) v13: BTreeMap<DocumentKind, super::v13::Hints>,
 }
 
 #[derive(Debug, Default)]
@@ -161,7 +162,59 @@ impl<'de> Deserialize<'de> for Entries {
     }
 }
 
+fn v13_range(text: &str, normalized: &str, mut range: Range<usize>) -> Range<usize> {
+    // v13 reuses only complete documents. Include a separator
+    // removed by document_ranges and restore original byte offsets.
+    let prefix = &normalized[..range.start];
+    let before = prefix.strip_suffix('\n').unwrap_or(prefix);
+    if let Some(last) = before.lines().next_back()
+        && last
+            .strip_prefix("---")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        range.start = before.len() - last.len();
+    }
+    if !std::ptr::eq(text, normalized) {
+        let offset = |n: usize| {
+            let mut pos = n + (text.len() - text.trim_start_matches('\u{feff}').len());
+            for (cr, _) in text.match_indices("\r\n") {
+                if cr >= pos {
+                    break;
+                }
+                pos += 1;
+            }
+            pos
+        };
+        return offset(range.start)..offset(range.end);
+    }
+    range
+}
+
 impl Source {
+    // A duplicate v9 snapshot invalidates only its own document. The v13
+    // companion has no alternatives and can keep its layout and selections.
+    pub(super) fn recovered_v13(
+        text: &str,
+        normalized: &str,
+        range: Range<usize>,
+        kind: DocumentKind,
+        document: Arc<Value>,
+        hints: super::v13::Hints,
+    ) -> Self {
+        let text = Arc::new(text[v13_range(text, normalized, range)].to_owned());
+        let layout = Layout {
+            text: text.clone(),
+            range: 0..text.len(),
+            ..Layout::default()
+        };
+        Self {
+            text,
+            documents: BTreeMap::from([(kind, document)]),
+            layouts: BTreeMap::from([(kind, layout)]),
+            v13: BTreeMap::from([(kind, hints)]),
+        }
+    }
+
     pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
         let normalized = match normalize_text(&text) {
@@ -170,8 +223,9 @@ impl Source {
         };
         let mut documents = BTreeMap::new();
         let mut layouts = BTreeMap::new();
+        let mut v13 = BTreeMap::new();
         for range in document_ranges(&normalized) {
-            let (mut value, layout) = if let Some((value, layout)) =
+            let (mut value, mut layout) = if let Some((value, layout)) =
                 super::fast::parse_document(&normalized, range.clone())
             {
                 (value, layout)
@@ -192,7 +246,15 @@ impl Source {
                 };
                 (parsed.value, layout)
             };
-            let kind = document_kind(&mut value, &documents)?;
+            let (kind, hints) = document_kind(&mut value, &documents)?;
+            if value["lockfileVersion"] == "13.0" {
+                layout = Layout {
+                    text: Arc::clone(&text),
+                    range: v13_range(&text, &normalized, layout.range),
+                    ..Layout::default()
+                };
+                v13.insert(kind, hints);
+            }
             crate::model::schema::check_document_declarations(kind, &value)?;
             layouts.insert(kind, layout);
             documents.insert(kind, Arc::new(Value::Object(value)));
@@ -204,6 +266,7 @@ impl Source {
             text,
             documents,
             layouts,
+            v13,
         })
     }
 }
@@ -325,7 +388,9 @@ impl Source {
         preserve_spelling: bool,
         keep_importer_order: bool,
     ) -> bool {
-        if !SECTIONS.contains(&key) && key != "catalogs" {
+        if crate::model::schema::is_v13(&self.documents[&kind])
+            || !SECTIONS.contains(&key) && key != "catalogs"
+        {
             return true;
         }
         if !preserve_spelling
@@ -359,13 +424,17 @@ impl Source {
     }
 }
 
-pub(crate) fn render(
+/// Append one document and return the slice to verify. An explicit end
+/// belongs to the previous document, outside this slice.
+pub(crate) fn render<'out>(
     kind: DocumentKind,
     document: &Value,
     sources: &[Arc<Source>],
+    bindings: &super::v13::Bindings,
     preserve_baseline: bool,
-    output: &mut String,
-) {
+    output: &'out mut String,
+) -> Result<&'out str, LockfileError> {
+    let start = output.len();
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("render_source_yaml");
     if let Some(layout) = sources.iter().find_map(|source| {
@@ -375,25 +444,51 @@ pub(crate) fn render(
         // Preserve explicit project roots when an independent environment edit
         // forces composition. Directive documents may need a preceding explicit end.
         ((kind == DocumentKind::Environment
+            || schema::is_v13(document)
             || (raw.starts_with("---") && has_document_prefix(raw)))
+            && bindings.matches(kind, document, source)
             && original.as_ref() == document
             && schema::same_override_order(original, document))
         .then_some(layout)
     }) {
         let raw = &layout.text[layout.range.clone()];
-        if !has_document_prefix(raw) {
+        if needs_document_end(output, raw) {
+            output.push_str("...\n");
+        }
+        let start = output.len();
+        if (kind == DocumentKind::Environment || !output.is_empty()) && !has_document_prefix(raw) {
             output.push_str("---\n");
         }
         output.push_str(raw);
-        if !output.ends_with('\n') {
+        if !output.ends_with('\n')
+            && (kind == DocumentKind::Environment || !schema::is_v13(document))
+        {
             output.push('\n');
         }
-        return;
+        return Ok(&output[start..]);
+    }
+    if crate::model::schema::is_v13(document) {
+        if !output.is_empty() && !output.ends_with("\n\n") {
+            output.push('\n');
+        }
+        if kind == DocumentKind::Environment || !output.is_empty() {
+            output.push_str("---\n");
+        }
+        super::v13::render(document, kind, sources, bindings, output)?;
+        return Ok(&output[start..]);
     }
     if kind == DocumentKind::Environment || !output.is_empty() {
         output.push_str("---\n");
     }
-    let layout = sources.iter().find_map(|source| source.layouts.get(&kind));
+    // Normalized v13 fields may equal v9 values, but their wire spans use
+    // different keys and shapes, even for a single package entry.
+    let v9_sources = || {
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| !source.v13.contains_key(&kind))
+    };
+    let layout = v9_sources().find_map(|(_, source)| source.layouts.get(&kind));
     if let Some(layout) = layout {
         output.push_str(&layout.text[layout.prefix.clone()]);
     }
@@ -407,7 +502,7 @@ pub(crate) fn render(
         .then(|| importer_order(sources, kind, document))
         .flatten();
     for (key, value) in fields {
-        let original = sources.iter().enumerate().find_map(|(i, source)| {
+        let original = v9_sources().find_map(|(i, source)| {
             let original = source.documents.get(&kind)?;
             if original.get(key)? != value
                 || !source.reusable_field(kind, key, preserve_baseline && i == 0, order.is_some())
@@ -435,7 +530,7 @@ pub(crate) fn render(
                 entries
             };
             for (entry, value) in entries {
-                let original = sources.iter().enumerate().find_map(|(i, source)| {
+                let original = v9_sources().find_map(|(i, source)| {
                     let record = source.documents.get(&kind)?.get(key)?.get(entry)?;
                     if record != value || (key == "importers" && !ordered_importer(record)) {
                         return None;
@@ -475,4 +570,5 @@ pub(crate) fn render(
             output.push('\n');
         }
     }
+    Ok(&output[start..])
 }

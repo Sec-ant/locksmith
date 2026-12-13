@@ -17,14 +17,6 @@ struct FinalScope<'a> {
     bindings: Cow<'a, Providers>,
 }
 
-fn providers(importers: &Value, id: &str, inherit: bool) -> Providers {
-    let scope = peer::importer_providers(importers, id, inherit);
-    match peer::canonical_providers(&scope) {
-        Cow::Borrowed(_) => scope,
-        Cow::Owned(canonical) => canonical,
-    }
-}
-
 struct Pin {
     group: &'static str,
     name: String,
@@ -62,7 +54,7 @@ struct Bound {
 /// Rebind an importer against the providers it will actually use. The locked
 /// source of each root supplies its ordinary dependencies and untouched peers.
 pub(super) fn bind(
-    docs: [&Value; 2],
+    locks: [&crate::Lockfile; 2],
     importers: &mut super::manifest_changes::ImporterOverlay<'_>,
     retained: &mut Map<String, Value>,
     adopted: &mut Map<String, Value>,
@@ -71,7 +63,11 @@ pub(super) fn bind(
 ) -> Result<ReboundGraph, LockfileError> {
     let inherit = config.is_none_or(|c| c.resolution.workspace_root_peers);
     let mut rebound = ReboundGraph::default();
-    let mut peers = peer::Merger::new([Some(docs[0]), Some(docs[1]), None]);
+    let docs = locks.map(|lock| lock.project().expect("checked project"));
+    let mut peers = peer::Merger::from_locks(
+        crate::DocumentKind::Project,
+        [Some(locks[0]), Some(locks[1]), None],
+    );
     if let Some(config) = config {
         peers.configure_context(
             [0, 1, 2, 3],
@@ -130,7 +126,7 @@ pub(super) fn bind(
         if skip {
             continue;
         }
-        let previous = docs.map(|d| providers(&d["importers"], &id, inherit));
+        let previous = docs.map(|d| peer::importer_scope(&d["importers"], &id, inherit));
         let mut roots = Vec::new();
         for (side, source) in [retained_edges, adopted_edges].into_iter().enumerate() {
             let Some(source) = source else { continue };
@@ -353,8 +349,7 @@ fn select(
     // original graph. A locked peer can be reachable only through the witness.
     if !needs_descendants
         && original.keys().eq(desired.keys())
-        && !(alternate.is_some()
-            && peer::needs_joint_projection(docs[side], &key, &original, &desired))
+        && !(alternate.is_some() && peers.needs_joint_projection(side, &key, &original, &desired))
         && let Some(rebound) = peers.rebind(side, &key, &desired, &previous[side])
     {
         return Ok(Some(Bound {

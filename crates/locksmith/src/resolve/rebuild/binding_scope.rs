@@ -1,7 +1,7 @@
 //! Select providers and compare the enclosing scopes of peer-bound snapshots.
 use super::{
     Context, Environment, InputSnapshot, ProviderBinding, ProviderEvidence, Requirement, Resolver,
-    Scope, providers, references, select_provider,
+    Scope, providers, select_provider,
 };
 use crate::{
     LockfileError,
@@ -78,7 +78,7 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
                             name,
                             bindings,
                             self.snapshots,
-                            self.packages,
+                            self.roles,
                             self.required,
                             self.peer_matching,
                         )
@@ -255,16 +255,16 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
                 return false;
             }
             let body = &self.snapshots[&key];
-            let own = self.packages[package_key(&key)].get("peerDependencies");
             let local = self.environments.overlay(
                 &scope,
                 providers(body)
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str())),
             );
-            for (_, name, value) in references(body) {
+            for edge in &self.inputs[key.as_str()].edges {
+                let (name, value) = (edge.name, edge.reference);
                 if names.contains(name)
-                    && own.is_some_and(|peers| peers.get(name).is_some())
+                    && edge.peer
                     && let Some(bound) = peer::bound_reference(name, value, |name| {
                         self.environments.get(&scope, name)
                     })
@@ -342,8 +342,9 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
     ) -> Result<BTreeSet<String>, LockfileError> {
         // Assembly may already have repaired a provider's version, patch or
         // peer context. Its current edge supersedes the old identity's binding.
-        for (_, name, value) in references(input.original) {
-            if input.own.is_some_and(|peers| peers.contains_key(name))
+        for edge in &input.edges {
+            let (name, value) = (edge.name, edge.reference);
+            if edge.peer
                 && let Some(binding) = bindings.get_mut(name)
                 && binding != value
             {
@@ -351,21 +352,34 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
             }
         }
         let mut unbound = BTreeSet::new();
+        let required = self.required.get(key);
         for name in input.names {
-            if bindings.contains_key(name)
-                && let Some(provider) = self.environments.get(scope, name)
+            let Some(binding) = bindings.get_mut(name) else {
+                continue;
+            };
+            if let Some(provider) = self.environments.get(scope, name) {
+                provider.clone_into(binding);
+            } else if required.is_none_or(|peers| !peers.contains_key(name))
+                && self.policy.optional_peer_scope == crate::OptionalPeerScope::Project
+                && self.roles.packages[package_key(key)]["peerDependenciesMeta"][name]["optional"]
+                    == true
+                && !binding.starts_with("link:")
+                && !self
+                    .project
+                    .contains(&graph::snapshot_key(name, binding, Some(self.snapshots)))
             {
-                bindings.insert(name.clone(), provider.to_owned());
+                // The parent lost an optional provider. A borrowed descendant
+                // must not keep the binding from a different project.
+                bindings.remove(name);
+                unbound.insert(name.clone());
             }
         }
-        for (name, evidence) in self.required.get(key).into_iter().flatten() {
+        for (name, evidence) in required.into_iter().flatten() {
             if let Some(provider) = self.environments.get(scope, name) {
                 bindings.insert(name.clone(), provider.to_owned());
                 continue;
             }
-            let concrete = self.packages[package_key(key)]
-                .get("peerDependencies")
-                .is_some_and(|peers| peers.get(name).is_some());
+            let concrete = self.roles.direct(key, name);
             if let Some(binding) = self.provider(key, name, evidence, scope, concrete)? {
                 bindings.insert(name.clone(), binding);
                 continue;

@@ -206,6 +206,7 @@ pub(crate) fn resolve<'a>(
     );
     let config = context.configuration;
     if settings_source != order[0] {
+        output["lockfileVersion"] = docs[settings_source]["lockfileVersion"].clone();
         output["settings"] = docs[settings_source]
             .get("settings")
             .cloned()
@@ -249,10 +250,8 @@ pub(crate) fn resolve<'a>(
         (
             "ignoredOptionalDependencies",
             "ignoredOptionalDependencies",
-            &config.resolution.ignored_optional_dependencies,
-            context
-                .configurations
-                .map(|c| &c.resolution.ignored_optional_dependencies),
+            config.optional_exclusions_for(&output),
+            std::array::from_fn(|i| context.configurations[i].optional_exclusions_for(docs[i])),
         ),
         (
             "pnpmfileChecksum",

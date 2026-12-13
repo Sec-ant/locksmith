@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::{LinkedPeerEncoding, Value};
+use crate::{LinkedPeerEncoding, Value, model::graph};
 
 mod bindings;
 mod context;
@@ -26,9 +26,10 @@ pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
     alias_version_order, bound_reference, canonical_binding, canonical_providers,
-    file_alias_needs_witness, importer_providers, importer_providers_from, peer_provider_subset,
+    file_alias_needs_witness, importer_providers, importer_providers_from, importer_scope,
+    peer_provider_subset,
 };
-pub(crate) use rebind::{needs_joint_projection, same_releases};
+pub(crate) use rebind::same_releases;
 
 struct Origin {
     side: usize,
@@ -60,12 +61,22 @@ pub(crate) struct Merger<'a> {
     dedupe_peers: bool,
     linked_peer_encoding: Option<LinkedPeerEncoding>,
     origins: HashMap<String, Origin>,
+    previous_bindings: HashMap<String, Rc<BTreeMap<String, String>>>,
     provisional: Option<Vec<SavedRecord>>,
 }
 
 impl<'a> Merger<'a> {
     pub fn new([base, ours, theirs]: [Option<&'a Value>; 3]) -> Self {
         Self::with_index(PeerIndex::new([base, ours, theirs, None]))
+    }
+
+    pub(crate) fn from_locks(
+        kind: crate::DocumentKind,
+        locks: [Option<&'a crate::Lockfile>; 3],
+    ) -> Self {
+        let mut merger = Self::new(locks.map(|lock| lock.and_then(|l| l.document(kind))));
+        merger.use_selections(locks.map(|lock| lock.and_then(|l| l.peer_selections(kind))));
+        merger
     }
 
     pub(crate) fn with_index(index: Rc<PeerIndex<'a>>) -> Self {
@@ -85,8 +96,30 @@ impl<'a> Merger<'a> {
             rebinding: HashSet::new(),
             generated: BTreeMap::new(),
             origins: HashMap::new(),
+            previous_bindings: HashMap::new(),
             provisional: None,
         }
+    }
+
+    pub(crate) fn use_selections(
+        &mut self,
+        tables: [Option<&'a crate::model::graph::PeerSelections>; 3],
+    ) {
+        for (graph, table) in self.binding_graphs.iter_mut().zip(tables) {
+            graph.selections = table;
+        }
+    }
+
+    pub(crate) fn selected_peers(
+        &self,
+        side: usize,
+        key: &str,
+    ) -> Option<graph::SelectedPeers<'a>> {
+        let table = self.binding_graphs[side].selections?;
+        Some(graph::SelectedPeers {
+            snapshot: self.documents[side]?["snapshots"].get(key)?,
+            bindings: table.get(key),
+        })
     }
 
     pub(crate) fn origin_side(&self, key: &str) -> Option<usize> {
@@ -105,6 +138,10 @@ impl<'a> Merger<'a> {
         ))
     }
 
+    pub(crate) fn take_generated(&mut self) -> BTreeMap<String, Value> {
+        std::mem::take(&mut self.generated)
+    }
+
     pub(crate) fn into_generated(self) -> BTreeMap<String, Value> {
         self.generated
     }
@@ -119,16 +156,4 @@ impl<'a> Merger<'a> {
     pub(crate) fn origin_key<'k>(&'k self, key: &'k str) -> &'k str {
         self.origins.get(key).map_or(key, |origin| &origin.original)
     }
-}
-
-pub(super) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSet<&'a str> {
-    let mut names: BTreeSet<&'a str> = package
-        .get("peerDependencies")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    names.extend(crate::model::graph::transitive(snapshot));
-    names
 }

@@ -2,13 +2,18 @@
 mod condensed;
 pub(crate) use condensed::CondensedReachability;
 mod ownership;
+mod peer_cycles;
+pub(crate) use peer_cycles::{
+    InstancePeers, PeerBinding, PeerCycles, PeerSelections, declares_peer, direct_peer_names,
+    peer_names,
+};
 mod phases;
-pub(crate) use ownership::{SourceOwnership, for_each_snapshot_owner};
+pub(crate) use ownership::{ReverseOwners, SourceOwnership, for_each_snapshot_owner};
 mod pruning;
 pub(crate) use phases::{CheckedGraph, RawGraph, RepairableGraph, ScopedGraph};
 pub(crate) use pruning::{
     complete, optional_flags_match, prune, prune_orphans, prune_scoped, refresh_merged_optional,
-    refresh_optional, restore_baseline_orphans,
+    refresh_optional, refresh_optional_in, restore_baseline_orphans,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -19,6 +24,25 @@ use crate::{
     DocumentKind, LockfileError, ValidationIssue, Value, model::catalog, model::error::issue,
     model::patch, model::pin, model::schema, model::schema::check_package_peers,
 };
+
+// A v13 declaration can coexist with an ordinary fallback of the same name.
+// The role belongs to the selected instance, even when it has no bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedPeers<'a> {
+    pub(crate) snapshot: &'a Value,
+    pub(crate) bindings: Option<&'a InstancePeers>,
+}
+
+impl SelectedPeers<'_> {
+    pub(crate) fn direct(self, name: &str) -> Option<bool> {
+        if let Some(peers) = self.bindings
+            && let Some(binding) = peers.get(name)
+        {
+            return Some(matches!(binding, PeerBinding::Direct));
+        }
+        dependency(self.snapshot, name).map(|_| false)
+    }
+}
 
 pub(crate) const DEPENDENCIES: [&str; 5] = [
     "dependencies",
@@ -636,7 +660,7 @@ fn closure_with_snapshots(
 
 /// Use the lock's existing key index. Only reachable entries need traversal state.
 #[derive(Default)]
-struct Traversal<'a> {
+pub(crate) struct Traversal<'a> {
     snapshots: Option<&'a Map<String, Value>>,
     visited: SnapshotSet<'a>,
     pending: Vec<(pin::SnapshotKey<&'a str>, &'a Value)>,
@@ -1133,36 +1157,55 @@ fn reachable_snapshots_from_impl<'a, 'b>(
     importers: impl IntoIterator<Item = (&'b String, &'b Value)>,
     checked: bool,
 ) -> SnapshotSet<'a> {
-    let mut traversal = Traversal {
-        snapshots: section(document, "snapshots"),
-        ..Traversal::default()
-    };
-    let mut ignored = Vec::new();
-    for (key, importer) in importers {
-        let mut visit = |_: &'static str, name: &str, reference: &str| {
-            if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
-                traversal.follow(name, locator);
-            }
-        };
-        if checked {
-            for_each_checked_reference(importer, "importers", true, visit);
-        } else {
-            for_each_reference(
-                importer,
-                DocumentKind::Project,
-                "importers",
-                key,
-                true,
-                &mut ignored,
-                |group, name, reference, _| visit(group, name, reference),
-            );
-        }
+    let mut traversal = Traversal::from_importers(document, importers, checked);
+    while let Some((key, snapshot)) = traversal.pop() {
+        traversal.follow_snapshot(key, snapshot, checked);
     }
-    while let Some((key, snapshot)) = traversal.pending.pop() {
-        let key = key.into_str();
+    traversal.visited
+}
+
+impl<'a> Traversal<'a> {
+    pub(crate) fn from_importers<'b>(
+        document: &'a Value,
+        importers: impl IntoIterator<Item = (&'b String, &'b Value)>,
+        checked: bool,
+    ) -> Self {
+        let mut traversal = Traversal {
+            snapshots: section(document, "snapshots"),
+            ..Traversal::default()
+        };
+        let mut ignored = Vec::new();
+        for (key, importer) in importers {
+            let mut visit = |_: &'static str, name: &str, reference: &str| {
+                if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
+                    traversal.follow(name, locator);
+                }
+            };
+            if checked {
+                for_each_checked_reference(importer, "importers", true, visit);
+            } else {
+                for_each_reference(
+                    importer,
+                    DocumentKind::Project,
+                    "importers",
+                    key,
+                    true,
+                    &mut ignored,
+                    |group, name, reference, _| visit(group, name, reference),
+                );
+            }
+        }
+        traversal
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<(&'a str, &'a Value)> {
+        self.pending.pop().map(|(key, body)| (key.into_str(), body))
+    }
+
+    pub(crate) fn follow_snapshot(&mut self, key: &str, snapshot: &Value, checked: bool) {
         let mut visit = |_: &'static str, name: &str, reference: &str| {
             if let Some(locator) = pin::SnapshotLocator::from_raw(reference) {
-                traversal.follow(name, locator);
+                self.follow(name, locator);
             }
         };
         if checked {
@@ -1174,12 +1217,11 @@ fn reachable_snapshots_from_impl<'a, 'b>(
                 "snapshots",
                 key,
                 false,
-                &mut ignored,
+                &mut Vec::new(),
                 |group, name, reference, _| visit(group, name, reference),
             );
         }
     }
-    traversal.visited
 }
 
 /// Non-failing reachability walk from all `importers` keys for orphan checks.

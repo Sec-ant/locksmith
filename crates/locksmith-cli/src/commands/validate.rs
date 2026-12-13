@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Write},
@@ -177,44 +176,10 @@ fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<
     #[cfg(feature = "bench-profile")]
     drop(manifests_span);
     hooks.manifests(&mut manifests)?;
-    // A registry lookup can retry validation. A linked package must see the
-    // same effective manifest throughout this hook session.
-    let linked = RefCell::new(BTreeMap::<String, serde_json::Value>::new());
-    let read_linked = |id: &str| {
-        if let Some(manifest) = linked.borrow().get(id) {
-            return Ok(Some(manifest.clone()));
-        }
-        let directory = canonical_root.join(id);
-        let io = |e| LockfileError::WorkspaceInput(format!("{}: {e}", directory.display()));
-        let invalid = || {
-            LockfileError::InvalidDocument(format!("no usable linked package manifest at {id:?}"))
-        };
-        match fs::symlink_metadata(&directory) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io(e)),
-            Ok(_) => {}
-        }
-        let file = directory.join("package.json").canonicalize().map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                invalid()
-            } else {
-                io(e)
-            }
-        })?;
-        if config.runner_semantics().native_resolver() && !file.starts_with(boundary) {
-            return Err(invalid());
-        }
-        let contents = workspace::read_regular_file(&file)
-            .map_err(io)?
-            .ok_or_else(invalid)?;
-        let manifest =
-            workspace::parse_manifest("package.json", &contents).map_err(|_| invalid())?;
-        let effective = hooks
-            .manifest(manifest)
-            .map_err(|e| LockfileError::WorkspaceInput(e.to_string()))?;
-        linked.borrow_mut().insert(id.to_owned(), effective.clone());
-        Ok(Some(effective))
-    };
+    let linked = crate::resolution::LinkedManifests::default();
+    let read_linked = linked.reader(&hooks, |id| {
+        workspace::linked::working(&canonical_root, boundary, &config, id)
+    });
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("validate_workspace_graph");
     registry::resolve(
@@ -236,7 +201,7 @@ fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<
                     registry,
                 },
                 options,
-                read_linked,
+                &read_linked,
             )
             .map_err(|e| vec![e])
         },

@@ -1,4 +1,6 @@
+mod directory;
 mod file_overrides;
+pub(crate) use directory::{check_directory, directory_specifiers, peer_declarations};
 mod legacy_order;
 mod override_selector;
 
@@ -21,6 +23,15 @@ use crate::{
     model::schema,
 };
 pub(crate) use schema::{PnpmManager, parent_matches};
+
+pub(crate) fn types_peer_name(name: &str) -> Option<String> {
+    (!name.starts_with("@types/")).then(|| {
+        format!(
+            "@types/{}",
+            name.trim_start_matches('@').replacen('/', "__", 1)
+        )
+    })
+}
 
 /// The override grammar is separate from other package selectors (such as
 /// allowedVersions and packageExtensions).
@@ -64,6 +75,38 @@ pub(crate) fn same_overrides(left: &Value, right: &Value) -> bool {
         && Overrides::new(left, &config).same_rules(&Overrides::new(right, &config))
 }
 
+fn runtime_dependencies<'a>(
+    manifest: &'a Value,
+    field: &'a str,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
+    downloaded_runtimes(manifest, field)
+        .filter(move |(name, _)| manifest[field].get(*name).is_none())
+}
+
+fn downloaded_runtimes<'a>(
+    manifest: &'a Value,
+    field: &str,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
+    let engines = match field {
+        "devDependencies" => manifest.get("devEngines"),
+        "dependencies" => manifest.get("engines"),
+        _ => None,
+    };
+    let runtimes = engines
+        .and_then(|e| e.get("runtime"))
+        .map_or(&[][..], |value| {
+            value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(value))
+        });
+    ["node", "deno", "bun"].into_iter().filter_map(move |name| {
+        let runtime = runtimes.iter().find(|v| v["name"] == name)?;
+        let version = runtime["version"].as_str()?.trim();
+        (runtime["onFail"] == "download").then(|| (name, format!("runtime:{version}")))
+    })
+}
+
 /// pnpm precedence: optional > production > dev > auto-installed peers.
 pub(crate) fn declarations<'a>(
     manifest: &'a Value,
@@ -83,40 +126,19 @@ pub(crate) fn declarations<'a>(
     ] {
         let filter_optional = overrides
             .config
-            .resolution
-            .ignored_optional_dependencies
+            .optional_exclusions_for(overrides.document)
             .is_some()
             && (matches!(field, "dependencies" | "optionalDependencies")
                 || (exclude_peer && field == "peerDependencies"));
-        let engines = match field {
-            "devDependencies" => manifest.get("devEngines"),
-            "dependencies" => manifest.get("engines"),
-            _ => None,
-        };
-        if let Some(runtime) = engines.and_then(|v| v.get("runtime")) {
-            let runtimes = runtime
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(runtime));
-            for &name in &["node", "deno", "bun"] {
-                if manifest.get(field).and_then(|v| v.get(name)).is_some() {
-                    continue;
-                }
-                if let Some(runtime) = runtimes.iter().find(|v| v["name"] == name)
-                    && runtime["onFail"] == "download"
-                    && let Some(version) = runtime["version"].as_str().filter(|v| !v.is_empty())
-                {
-                    let specifier = format!("runtime:{version}");
-                    match overrides.select(manifest, name, &specifier, Some(field))? {
-                        Some(value) => {
-                            if let Some(value) = overrides.resolve(importer, name, value)? {
-                                result.insert(name, (group, value));
-                            }
-                        }
-                        None => {
-                            result.insert(name, (group, Cow::Owned(specifier)));
-                        }
+        for (name, specifier) in runtime_dependencies(manifest, field) {
+            match overrides.select(manifest, name, &specifier, Some(field))? {
+                Some(value) => {
+                    if let Some(value) = overrides.resolve(importer, name, value)? {
+                        result.insert(name, (group, value));
                     }
+                }
+                None => {
+                    result.insert(name, (group, Cow::Owned(specifier)));
                 }
             }
         }
@@ -275,6 +297,45 @@ fn recorded_declarations<'a>(
     Ok(expected)
 }
 
+// Project flags follow the final dependency set after overrides, exclusions
+// and workspace link elision. Keep standalone maps for older writers.
+pub(crate) fn dependencies_meta<'a>(
+    id: &str,
+    manifest: &'a Value,
+    record: &Value,
+    declarations: &Declarations<'_>,
+    overrides: &Overrides<'_>,
+) -> Result<Option<Cow<'a, Value>>, LockfileError> {
+    let Some(meta) = manifest.get("dependenciesMeta") else {
+        return Ok(None);
+    };
+    let fields = meta
+        .as_object()
+        .ok_or_else(|| LockfileError::InvalidManifest(id.into()))?;
+    let config = overrides.config;
+    if !schema::is_v13(overrides.document)
+        || config.runner_semantics().separate_v13_metadata()
+        || (config.pnpm_version.is_none() && !schema::can_inline_meta(record))
+    {
+        return Ok(Some(Cow::Borrowed(meta)));
+    }
+    let mut recorded = serde_json::Map::new();
+    for (name, flags) in fields {
+        if !declarations.contains_key(name.as_str()) {
+            continue;
+        }
+        let flags: serde_json::Map<_, _> = ["injected", "optional"]
+            .into_iter()
+            .filter(|flag| flags[*flag] == true)
+            .map(|flag| (flag.into(), Value::Bool(true)))
+            .collect();
+        if !flags.is_empty() {
+            recorded.insert(name.clone(), flags.into());
+        }
+    }
+    Ok((!recorded.is_empty()).then(|| Cow::Owned(recorded.into())))
+}
+
 pub(crate) fn check_manifest(
     overrides: &Overrides<'_>,
     importer: &str,
@@ -351,7 +412,7 @@ pub(crate) fn check_manifest(
                         .get(name.as_str())
                         .is_some_and(|(g, s)| *g == group && s == specifier)
                 {
-                    ws.check_pin(document, importer, name, specifier, version)?;
+                    ws.check_pin(document, importer, name, specifier, version, importer)?;
                 }
                 if version.starts_with("link:") {
                     continue;
@@ -415,7 +476,9 @@ pub(crate) fn check_manifest(
         ));
     }
     let empty = serde_json::json!({});
-    if manifest.get("dependenciesMeta").unwrap_or(&empty)
+    if dependencies_meta(importer, manifest, record, &expected, overrides)?
+        .as_deref()
+        .unwrap_or(&empty)
         != record.get("dependenciesMeta").unwrap_or(&empty)
     {
         return Err(mismatch(importer, side, "dependenciesMeta differs"));
@@ -633,11 +696,7 @@ impl<'a> Overrides<'a> {
         let patterns = match self.ignored_optional.get() {
             Some(patterns) => patterns,
             None => {
-                let raw = self
-                    .config
-                    .resolution
-                    .ignored_optional_dependencies
-                    .as_ref();
+                let raw = self.config.optional_exclusions_for(self.document).as_ref();
                 let rules = match self.optional_rules {
                     OptionalRules::Disabled => Vec::new(),
                     OptionalRules::Configured => {

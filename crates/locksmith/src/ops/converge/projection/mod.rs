@@ -149,7 +149,7 @@ pub(super) fn apply(
     let baseline_overrides = manifest::Overrides::new(base, before);
     let overrides = manifest::Overrides::new(donor, after);
     let override_edits = changed_override_edges(docs, &baseline_overrides, &names, &overrides);
-    let policy = config::ResolutionCompatibility::new(before, after, base);
+    let policy = config::ResolutionCompatibility::for_documents(before, after, base, donor);
     let override_rules = &overrides;
     let before_rules = &baseline_overrides;
     let declaration_sensitive: HashSet<_> = override_edits
@@ -248,7 +248,10 @@ pub(super) fn apply(
             }),
             packages: BTreeMap::new(),
             affected,
-            peers: peer::Merger::new([Some(base), Some(donor), None]),
+            peers: peer::Merger::from_locks(
+                crate::DocumentKind::Project,
+                [Some(baseline.lockfile()), Some(candidate), None],
+            ),
             active: HashSet::new(),
             cycles: HashMap::new(),
             memo: HashMap::new(),

@@ -14,6 +14,7 @@ pub(crate) struct PeerIndex<'a> {
     pub(super) documents: [Option<&'a Value>; 4],
     candidates: OnceCell<ReleaseCandidates<'a>>,
     links: [OnceCell<WorkspaceLinks>; 4],
+    cyclic: [graph::PeerCycles<'a>; 4],
 }
 
 impl<'a> PeerIndex<'a> {
@@ -22,6 +23,7 @@ impl<'a> PeerIndex<'a> {
             documents,
             candidates: OnceCell::new(),
             links: Default::default(),
+            cyclic: Default::default(),
         })
     }
 
@@ -39,6 +41,11 @@ impl<'a> PeerIndex<'a> {
             }
             candidates
         })
+    }
+
+    pub(super) fn cyclic(&self, side: usize, key: &str, name: &str, provider: &str) -> bool {
+        let doc = self.documents[side].expect("peer source");
+        self.cyclic[side].flattens(doc, key, name, provider)
     }
 
     pub(super) fn links(&self, side: usize) -> &WorkspaceLinks {

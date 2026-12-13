@@ -499,6 +499,7 @@ fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
         ("12.27.0", Some("pnpm12Strict")),
         ("12.28.0", Some("pnpm12UpdatedWildcards")),
         ("12.29.0", Some("pnpm12UpdatedWildcards")),
+        ("13.0.0-alpha.0", Some("pnpm12UpdatedWildcards")),
     ] {
         let rules = PeerRules {
             version_matching: PeerVersionMatching::for_pnpm(Some(&version.parse().unwrap())),

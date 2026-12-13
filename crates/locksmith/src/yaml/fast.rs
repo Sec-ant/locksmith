@@ -33,6 +33,23 @@ pub(super) fn parse_document(
     if part.is_empty() || has_document_prefix(part) {
         return None;
     }
+    // pnpm v13 uses one flow mapping. A v13 edit rewrites the document,
+    // so individual source spans would be unused even for a large workspace.
+    if part.starts_with("{\n\t\"lockfileVersion\": \"13.0\",") {
+        if !part.lines().all(is_printable_line) {
+            return None;
+        }
+        let mut value = parse_flow(Build, part.trim_end_matches('\n'), 0).ok()?;
+        let root = std::mem::take(value.as_object_mut().expect("flow mapping"));
+        return Some((
+            root,
+            Layout {
+                text: Arc::clone(text),
+                range,
+                ..Layout::default()
+            },
+        ));
+    }
     let mut parser = Parser::new(part);
     let first = parser.peek()?;
     if first.indent != 0
@@ -789,6 +806,7 @@ impl<'a> Flow<'a> {
         while let Some(b) = self.peek() {
             match b {
                 b' ' => self.pos += 1,
+                b'\n' | b'\t' if self.src.starts_with("{\n") => self.pos += 1,
                 b'\t' => return Err(Stop::Bail),
                 _ => break,
             }
@@ -808,7 +826,10 @@ impl<'a> Flow<'a> {
                 s
             });
         }
-        if is_reserved_start(first) || is_block_sequence_item(self.rest()) {
+        if self.src.starts_with("{\n")
+            || is_reserved_start(first)
+            || is_block_sequence_item(self.rest())
+        {
             return None;
         }
         while let Some(b) = self.peek() {

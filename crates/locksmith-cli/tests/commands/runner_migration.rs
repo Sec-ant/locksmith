@@ -304,3 +304,54 @@ fn a_runner_registry_source_change_requires_the_same_effective_endpoint() {
         }
     }
 }
+
+#[test]
+fn converge_ignores_only_the_runner_supplied_hook_environment() {
+    for edit in [
+        "",
+        "if (config.pmOnFail === 'warn') config.extraEnv = {EXTRA:'changed'}",
+        "if (config.pmOnFail === 'warn') config.extraEnv = {npm_command:'install'}",
+        "if (config.pmOnFail === 'warn') config.extraEnv.npm_command = 'install'",
+        "if (config.pmOnFail === 'warn') { delete config.extraEnv.npm_command; config.extraEnv.npm_command = 'install' }",
+    ] {
+        let repo = Repo::new();
+        repo.write(
+            "pnpm-workspace.yaml",
+            "packages: []\npmOnFail: ignore\nextraEnv: {EXTRA: declared}\n",
+        );
+        let source =
+            format!("exports.hooks = {{ updateConfig(config) {{ {edit}; return config }} }}");
+        repo.write(".pnpmfile.cjs", &source);
+        let sum = sha256_hook(&source);
+        repo.write(
+            "package.json",
+            r#"{"private":true,"packageManager":"pnpm@11.28.12"}"#,
+        );
+        let base = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "pnpmfileChecksum":sum,"importers":{".":{}}});
+        repo.write("pnpm-lock.yaml", &base.to_string());
+        repo.commit("use a pnpmfile during installation");
+        repo.write(
+            "package.json",
+            r#"{"private":true,"packageManager":"pnpm@13.0.0-alpha.0"}"#,
+        );
+        if !edit.is_empty() {
+            repo.write(
+                "pnpm-workspace.yaml",
+                "packages: []\npmOnFail: warn\nextraEnv: {EXTRA: declared}\n",
+            );
+        }
+        let installed = json!({"lockfileVersion":"13.0",
+            "settings":{"addMissingPeerTypes":true,"autoDedupe":true,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+                "excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"pnpmfileChecksum":sum},
+            "projects":{".":{}}});
+        repo.write("pnpm-lock.yaml", &installed.to_string());
+        let out = repo.cmd(CLI, &["converge", "HEAD"]);
+        if edit.is_empty() {
+            assert!(out.status.success(), "{}", report(&out));
+        } else {
+            assert!(!out.status.success());
+            assert!(report(&out).contains("extraEnv"), "{}", report(&out));
+        }
+    }
+}

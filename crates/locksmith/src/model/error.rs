@@ -137,7 +137,7 @@ pub enum LockfileError {
     #[error("invalid YAML: {0}")]
     Parse(#[source] Box<serde_saphyr::Error>),
     /// The document uses an unsupported lockfile format.
-    #[error("unsupported lockfileVersion {version}; expected 9.0 (pnpm 9–12 default format)")]
+    #[error("unsupported lockfileVersion {version}; expected 9.0 or 13.0")]
     UnsupportedVersion {
         /// Value of the unsupported lockfileVersion field.
         version: Value,

@@ -25,6 +25,18 @@ pub(crate) fn importer_providers_from<'a>(
     importer_providers_filtered(get, id, inherit_root, |_, _| true)
 }
 
+pub(crate) fn importer_scope(
+    importers: &Value,
+    id: &str,
+    inherit: bool,
+) -> BTreeMap<String, String> {
+    let scope = importer_providers(importers, id, inherit);
+    match canonical_providers(&scope) {
+        Cow::Borrowed(_) => scope,
+        Cow::Owned(canonical) => canonical,
+    }
+}
+
 // Select only names that participate in a peer constraint, preserving the
 // precedence of direct declarations and aliases, including local shadowing.
 pub(crate) fn peer_provider_subset(

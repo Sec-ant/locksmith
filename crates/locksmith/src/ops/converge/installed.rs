@@ -27,7 +27,7 @@ pub(super) fn converge(
         .expect("baseline checked against workspace configuration");
     let baseline = baseline.lockfile();
     check_manifests([base, donor], inputs, before, after)?;
-    let policy = config::ResolutionCompatibility::new(before, after, base);
+    let policy = config::ResolutionCompatibility::for_documents(before, after, base, donor);
     let overrides = super::projection::override_names([base, donor]);
     super::projection::check_installed_rules_with_patches(
         [base, donor],
@@ -46,7 +46,7 @@ pub(super) fn converge(
     loop {
         let current = output.as_ref().unwrap_or(donor);
         let plan = restorations(
-            base,
+            [baseline, candidate],
             current,
             inputs.manifests,
             [before, after],
@@ -93,9 +93,11 @@ pub(super) fn converge(
         }
     }
     match output {
-        Some(project) => Ok(baseline.converged_project(project, candidate)),
-        None if baseline.environment() == candidate.environment() => Ok(candidate.clone()),
-        None => Ok(baseline.converged_project(donor.clone(), candidate)),
+        Some(project) => Ok(baseline.installed_project(project, candidate)),
+        None if baseline.same_document(candidate, crate::DocumentKind::Environment) => {
+            Ok(candidate.clone())
+        }
+        None => Ok(baseline.installed_project(donor.clone(), candidate)),
     }
 }
 
@@ -211,8 +213,16 @@ mod orphan_tests {
         let config = WorkspaceConfig::default();
         let policy = config::ResolutionCompatibility::new(&config, &config, &base);
         let blocked = |donor: &Value, no_orphans| {
-            incompatible_subgraphs(&base, donor, &config, &policy, &BTreeSet::new(), no_orphans)
-                .contains("ordinary@1.0.0")
+            incompatible_subgraphs(
+                &base,
+                donor,
+                &config,
+                &policy,
+                &BTreeSet::new(),
+                no_orphans,
+                |_| true,
+            )
+            .contains("ordinary@1.0.0")
         };
         assert!(blocked(&donor, false));
         assert!(!blocked(&donor, true));
@@ -230,7 +240,7 @@ struct Restorations<'a> {
 }
 
 fn restorations<'a>(
-    base: &'a Value,
+    [baseline, candidate]: [&'a Lockfile; 2],
     donor: &Value,
     changes: &[ManifestChange<'_>],
     [before, after]: [&WorkspaceConfig; 2],
@@ -238,6 +248,7 @@ fn restorations<'a>(
     overrides: &BTreeSet<&str>,
     no_orphans: bool,
 ) -> Restorations<'a> {
+    let base = baseline.project().expect("checked baseline project");
     let peers = peer_names([base, donor], changes);
     let mut plan = Restorations::default();
     let mut blocked = None;
@@ -337,7 +348,13 @@ fn restorations<'a>(
                         if blocked
                             .get_or_insert_with(|| {
                                 incompatible_subgraphs(
-                                    base, donor, before, policy, overrides, no_orphans,
+                                    base,
+                                    donor,
+                                    before,
+                                    policy,
+                                    overrides,
+                                    no_orphans,
+                                    |key| baseline.same_project_peers(candidate, key),
                                 )
                             })
                             .contains(old_key)
@@ -488,6 +505,7 @@ fn incompatible_subgraphs(
     policy: &config::ResolutionCompatibility<'_>,
     changed: &BTreeSet<&str>,
     no_orphans: bool,
+    same_peers: impl Fn(&str) -> bool,
 ) -> BTreeSet<String> {
     let removed: Vec<_> = graph::section(base, "overrides")
         .into_iter()
@@ -520,7 +538,8 @@ fn incompatible_subgraphs(
                 .is_some_and(|p| !graph::same_package(p, package))
             || donor["snapshots"].get(key).is_some_and(|installed| {
                 // Identical references can resolve differently in the two indexes.
-                installed != body
+                !same_peers(key)
+                    || installed != body
                     || !super::snapshot_equivalence::same_record(
                         (body, 0),
                         (installed, 1),

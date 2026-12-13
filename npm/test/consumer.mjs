@@ -25,6 +25,16 @@ await validate(lock);
 assert.deepEqual(await dependencyClosure(lock, '.'), { importers: ['.'], packages: [], snapshots: [] });
 assert.deepEqual(await inspectPeers(yaml), []);
 assert.deepEqual((await api.inspect(lock)).summary, { workspaces: 1, packages: 0, snapshots: 0, reachableSnapshots: 0 });
+const compact = JSON.stringify({
+  lockfileVersion: '13.0',
+  projects: { '.': { dependencies: { plugin: '1.0.0' } } },
+  packages: { 'plugin@1.0.0': { integrity: 'sha512-plugin' } },
+});
+const v13 = await parse(compact);
+assert.equal(await v13.toYaml(), compact);
+assert.deepEqual((await v13.document('project')).importers['.'].dependencies.plugin, { specifier: '1.0.0', version: '1.0.0' });
+assert.deepEqual((await dependencyClosure(v13, '.')).snapshots, ['plugin@1.0.0']);
+await validate(await v13.toYaml({ canonical: true }), { canonical: true, noOrphans: true });
 const linked = JSON.stringify({
   lockfileVersion: '9.0',
   importers: { '.': { dependencies: { plugin: { specifier: '1', version: '1.0.0' } } } },

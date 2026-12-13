@@ -3,23 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Value, model::graph, model::patch::hash_in_key, model::pin, model::pin::reference};
 
-use super::{Merger, bindings::bindings, identity::encode};
+use super::{
+    Merger,
+    bindings::bindings,
+    identity::{encode, v13_identity},
+};
 
-enum ThreeWay<T> {
-    Agreed(T),
-    Conflict,
-}
-
-// For optional fields an agreed None is a deletion, distinct from conflict.
-fn choose<T: PartialEq>(base: T, ours: T, theirs: T) -> ThreeWay<T> {
-    if ours == theirs || theirs == base {
-        ThreeWay::Agreed(ours)
-    } else if ours == base {
-        ThreeWay::Agreed(theirs)
-    } else {
-        ThreeWay::Conflict
-    }
-}
+use crate::model::merge_context::{ThreeWay, choose};
 
 impl<'a> Merger<'a> {
     pub fn dependency(
@@ -81,15 +71,30 @@ impl<'a> Merger<'a> {
                         None,
                     )
                 {
-                    let mut changed = std::rc::Rc::unwrap_or_clone(context.peers);
+                    let mut changed = context.peers.as_ref().clone();
+                    let mut rebound = std::borrow::Cow::Borrowed(context.peers.as_ref());
                     for group in ["dependencies", "optionalDependencies"] {
                         for (name, actual) in graph::section(value, group).into_iter().flatten() {
                             if [o, t].into_iter().flatten().any(|record| {
                                 record.get(group).and_then(|m| m.get(name)) == Some(actual)
                             }) {
                                 changed.remove(name);
+                            } else if crate::model::schema::is_v13(doc)
+                                && changed.contains_key(name)
+                            {
+                                // A cycle can change its concrete provider while retaining
+                                // the same shortened key. Verify the entire rebuilt suffix.
+                                rebound
+                                    .to_mut()
+                                    .insert(name.clone(), actual.as_str()?.into());
                             }
                         }
+                    }
+                    if let std::borrow::Cow::Owned(target) = rebound {
+                        (self.rebound_identity(side, key, &context, &target, hash_in_key(key))
+                            == key)
+                            .then_some(())?;
+                        changed.retain(|name, binding| binding == &target[name]);
                     }
                     Self::check_bindings(
                         self.documents.into_iter().flatten(),
@@ -187,21 +192,28 @@ impl<'a> Merger<'a> {
                     merged.insert(name.clone(), value);
                 }
             }
-            let style = contexts.iter().filter_map(|c| c.hash).max();
-            let flat = contexts.iter().any(|c| c.flat);
-            let encoding = contexts
-                .iter()
-                .map(|c| c.linked_peer_encoding)
-                .max()
-                .expect("input contexts");
-            let key = encode(
-                package,
-                patch,
-                &merged,
-                style,
-                flat,
-                self.linked_peer_encoding.unwrap_or(encoding),
-            );
+            let key = if self.v13_inputs() {
+                // Preserve provider variants until pruning has determined the
+                // final cycles. The v13 reader's key builder applies both
+                // settings from the merged document to the surviving graph.
+                v13_identity(package, patch, &merged, 1000, |_, _| false)
+            } else {
+                let style = contexts.iter().filter_map(|c| c.hash).max();
+                let flat = contexts.iter().any(|c| c.flat);
+                let encoding = contexts
+                    .iter()
+                    .map(|c| c.linked_peer_encoding)
+                    .max()
+                    .expect("input contexts");
+                encode(
+                    package,
+                    patch,
+                    &merged,
+                    style,
+                    flat,
+                    self.linked_peer_encoding.unwrap_or(encoding),
+                )
+            };
             Some((key, merged))
         } else {
             None
@@ -261,6 +273,79 @@ impl<'a> Merger<'a> {
         }
     }
 
+    // A cyclic provider may keep its short key while its return edge still
+    // points to a parent from one branch. Redirect only witnessed replacements
+    // of that exact parent when all owners of the provider agree.
+    pub(crate) fn close_cycles(&self, doc: &mut Value) {
+        let mut replacements = BTreeMap::<_, BTreeSet<_>>::new();
+        for ((b, o, t), target) in &self.cache {
+            if let Some(target) = target {
+                for previous in [b, o, t] {
+                    if previous != target && pin::package_key(previous) == pin::package_key(target)
+                    {
+                        replacements
+                            .entry(previous.as_str())
+                            .or_default()
+                            .insert(target.as_str());
+                    }
+                }
+            }
+        }
+        if replacements.is_empty() {
+            return;
+        }
+        let cycles = graph::PeerCycles::default();
+        let snapshots = graph::section(doc, "snapshots");
+        let mut pending = BTreeMap::<_, Vec<_>>::new();
+        for (key, record) in snapshots.into_iter().flatten() {
+            for (group, name, value) in graph::dep_edges(record) {
+                let Some(raw) = value.as_str().filter(|r| r.contains('(')) else {
+                    continue;
+                };
+                let previous = graph::snapshot_key(name, raw, snapshots);
+                if let Some(targets) = replacements.get(previous.as_str())
+                    && cycles.binding(doc, key, name, &previous)
+                {
+                    pending
+                        .entry(key.as_str())
+                        .or_default()
+                        .push((group, name, targets));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        // An old return edge cannot witness its own target. Only follow
+        // paths from importers that do not rely on the disputed edges.
+        let scopes = graph::ReverseOwners::through(doc, |key, alias| {
+            !pending
+                .get(key)
+                .is_some_and(|edges| edges.iter().any(|(_, name, _)| *name == alias))
+        });
+        let mut updates = Vec::new();
+        for (key, edges) in pending {
+            for (group, name, targets) in edges {
+                let release = pin::package_key(targets.first().expect("replacement"));
+                if let Some(target) = scopes.agreed_provider(key, name, release)
+                    && targets.contains(target)
+                {
+                    updates.push((key.to_owned(), group, name.clone(), reference(name, target)));
+                }
+            }
+        }
+        for (key, group, name, raw) in updates {
+            doc["snapshots"][key][group][name] = raw.into();
+        }
+    }
+
+    fn v13_inputs(&self) -> bool {
+        self.documents[..3]
+            .iter()
+            .flatten()
+            .all(|doc| crate::model::schema::is_v13(doc))
+    }
+
     // Snapshot maps merge by dependency edge; flags remain ordinary three-way
     // values. Each recursive reference is memoized across workspace consumers.
     pub fn value(
@@ -299,7 +384,9 @@ impl<'a> Merger<'a> {
                 })
                 .map(|s| Value::String(s.into()))
                 .collect();
-            return Some(Some(Value::Array(selected)));
+            // Compact snapshots omit groups when their last peer disappears.
+            let omit = selected.is_empty() && self.v13_inputs();
+            return Some((!omit).then_some(Value::Array(selected)));
         }
         if let (Some(o), Some(t)) = (o.and_then(Value::as_object), t.and_then(Value::as_object)) {
             let b = b.and_then(Value::as_object);
@@ -329,6 +416,12 @@ impl<'a> Merger<'a> {
                 if let Some(v) = v {
                     result.insert(name.clone(), v);
                 }
+            }
+            if result.is_empty()
+                && matches!(field, Some("dependencies" | "optionalDependencies"))
+                && self.v13_inputs()
+            {
+                return Some(None);
             }
             return Some(Some(Value::Object(result)));
         }

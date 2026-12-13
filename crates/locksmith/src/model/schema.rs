@@ -191,8 +191,31 @@ pub(crate) fn check_package_peers(
     }
 }
 
+pub(crate) fn is_v13(document: &Value) -> bool {
+    document["lockfileVersion"] == "13.0"
+}
+
 pub(crate) const DEPENDENCY_GROUPS: [&str; 3] =
     ["dependencies", "devDependencies", "optionalDependencies"];
+
+/// In v13 only true flags on present dependency pins can be inlined.
+/// Early writers could also store a separate, unrestricted metadata map.
+pub(crate) fn can_inline_meta(project: &Value) -> bool {
+    section(project, "dependenciesMeta").is_none_or(|meta| {
+        !meta.is_empty()
+            && meta.iter().all(|(name, value)| {
+                DEPENDENCY_GROUPS
+                    .iter()
+                    .any(|&group| project[group].get(name).is_some())
+                    && value.as_object().is_some_and(|flags| {
+                        !flags.is_empty()
+                            && flags.iter().all(|(key, flag)| {
+                                matches!(key.as_str(), "injected" | "optional") && flag == true
+                            })
+                    })
+            })
+    })
+}
 
 /// pnpm omits rule maps with no entries when writing the lockfile.
 pub(crate) fn rule_map<'a>(document: &'a Value, field: &str) -> Option<&'a Value> {

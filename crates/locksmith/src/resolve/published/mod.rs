@@ -1553,10 +1553,11 @@ pub(super) fn records(
     let mut index: HashMap<&str, Vec<&str>> = HashMap::new();
     if !needed.is_empty() {
         for side in order {
-            let compatible = crate::model::config::ResolutionCompatibility::new(
+            let compatible = crate::model::config::ResolutionCompatibility::for_documents(
                 context.configurations[side],
                 config,
                 docs[side],
+                metadata,
             );
             for key in graph::section(docs[side], "snapshots")
                 .into_iter()
@@ -1580,7 +1581,15 @@ pub(super) fn records(
             .then_some(value)
         })
     };
-    for field in ["overrides", "patchedDependencies", "pnpmfileChecksum"] {
+    // Published snapshots are resolved for this output. Its header and
+    // settings determine effective defaults such as optional exclusions.
+    for field in [
+        "lockfileVersion",
+        "settings",
+        "overrides",
+        "patchedDependencies",
+        "pnpmfileChecksum",
+    ] {
         if let Some(value) = metadata.get(field) {
             output[field] = value.clone();
         }

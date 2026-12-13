@@ -27,12 +27,21 @@ impl WorkspaceConfig {
         })
     }
 
+    pub(crate) fn ignored_optional_dependencies_match(
+        &self,
+        document: &Value,
+    ) -> Result<bool, LockfileError> {
+        Ok(
+            optional_patterns(document.get("ignoredOptionalDependencies"), false)?
+                == optional_patterns(self.optional_exclusions_for(document).as_ref(), false)?,
+        )
+    }
     pub(crate) fn matches_optional_header_for_repair(
         &self,
         document: &Value,
     ) -> Result<bool, LockfileError> {
         let recorded = optional_patterns(document.get("ignoredOptionalDependencies"), true)?;
-        let rules = self.resolution.ignored_optional_dependencies.as_ref();
+        let rules = self.optional_exclusions_for(document).as_ref();
         let mut configured = optional_patterns(rules, true)?;
         if recorded == configured {
             return Ok(true);
@@ -80,16 +89,6 @@ impl ResolutionSettings {
     #[must_use]
     pub fn has_pnpmfile(&self) -> bool {
         self.pnpmfile_checksum.is_some() || self.parameters.contains_key("globalPnpmfile")
-    }
-
-    pub(crate) fn ignored_optional_dependencies_match(
-        &self,
-        document: &Value,
-    ) -> Result<bool, LockfileError> {
-        Ok(
-            optional_patterns(document.get("ignoredOptionalDependencies"), false)?
-                == optional_patterns(self.ignored_optional_dependencies.as_ref(), false)?,
-        )
     }
 }
 
@@ -187,18 +186,33 @@ pub(crate) struct ResolutionCompatibility<'a> {
 }
 
 impl<'a> ResolutionCompatibility<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         source: &'a WorkspaceConfig,
         target: &'a WorkspaceConfig,
         document: &'a Value,
     ) -> Self {
+        Self::for_documents(source, target, document, document)
+    }
+
+    pub(crate) fn for_documents(
+        source: &'a WorkspaceConfig,
+        target: &'a WorkspaceConfig,
+        document: &'a Value,
+        output: &Value,
+    ) -> Self {
+        // The same unpinned configuration can have different defaults across formats.
+        let same_exclusions =
+            source.optional_exclusions_for(document) == target.optional_exclusions_for(output);
         let recorded = document.get("pnpmfileChecksum");
         let source_hook_matches = source.matches_pnpmfile(recorded);
         let source = &source.resolution;
         let target = &target.resolution;
         let affects_resolution = |(key, value): &(&String, &Value)| {
-            // The flag controls recording and frozen checks; it changes no pins.
-            key.as_str() != INCLUDE_RESOLUTION_SETTINGS
+            // Recording and post-resolution deduplication don't prevent record reuse.
+            key.as_str() != "autoDedupe"
+                && key.as_str() != super::LOCKFILE_FORMAT
+                && key.as_str() != INCLUDE_RESOLUTION_SETTINGS
                 && key.as_str() != "pnpmfile"
                 && (key.as_str() != "linkWorkspacePackages" || *value == "deep")
         };
@@ -227,7 +241,7 @@ impl<'a> ResolutionCompatibility<'a> {
             && source.optional_peer_scope == target.optional_peer_scope
             && source.workspace_root_peers == target.workspace_root_peers
             && source.inject_workspace_packages == target.inject_workspace_packages
-            && source.ignored_optional_dependencies == target.ignored_optional_dependencies
+            && same_exclusions
             && source_hook_matches
             && hook_paths_match
             && hook_contents_match

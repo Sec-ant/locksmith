@@ -167,6 +167,29 @@ fn snapshot_recovery_preserves_numeric_workspace_names_and_rejects_duplicate_pat
         merged.project().unwrap()["importers"],
         expected.project().unwrap()["importers"]
     );
+    let mut changed = manifests.clone();
+    changed.insert(".".into(), json!({"dependencies":{"missing":"1.0.0"}}));
+    let registry = locksmith::RegistryMetadata::default();
+    let lookup = MergeContext {
+        manifests: &changed,
+        registry: Some(&registry),
+        ..context
+    };
+    let choices = duplicated.replace(
+        "a@1.0.0: {}, a@1.0.0: {}",
+        "a@1.0.0: {}, a@1.0.0: {optional: true}",
+    );
+    let error = merge(input, choices.as_str(), input, Some(&lookup)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LockfileError::ResolutionRequired {
+                request: Some(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
     for other in ["0xB", "11"] {
         let invalid = duplicated.replace("123: {}", &format!("{other}: {{}}"));
         assert!(merge(input, invalid.as_str(), input, Some(&context)).is_err());
