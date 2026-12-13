@@ -290,11 +290,7 @@ impl<'a> Merger<'a> {
         let mut target = Cow::Borrowed(target);
         let mut child_scope = None;
         let package = pin::package_key(key);
-        let own_peers = doc
-            .get("packages")?
-            .get(package)?
-            .get("peerDependencies")
-            .and_then(Value::as_object);
+        let metadata = doc.get("packages")?.get(package)?;
         let changed: BTreeSet<&str> = source
             .iter()
             .filter(|(name, value)| target.get(*name) != Some(*value))
@@ -303,7 +299,7 @@ impl<'a> Merger<'a> {
         for group in ["dependencies", "optionalDependencies"] {
             if let Some(deps) = body.get_mut(group).and_then(Value::as_object_mut) {
                 for (name, value) in deps {
-                    if own_peers.is_some_and(|m| m.contains_key(name)) {
+                    if graph::declares_peer(metadata, name) {
                         if let Some(mut binding) = bound_reference(name, value.as_str()?, |name| {
                             target.get(name).map(String::as_str)
                         }) {
@@ -494,24 +490,11 @@ impl<'a> Merger<'a> {
         snapshot: &Value,
     ) -> Option<()> {
         for doc in documents {
-            let Some(peers) = doc
-                .get("packages")
-                .and_then(|p| p.get(package))
-                .and_then(|p| p.get("peerDependencies"))
-                .and_then(Value::as_object)
-            else {
+            let Some(metadata) = doc["packages"].get(package) else {
                 continue;
             };
-            for name in peers.keys() {
-                let actual = snapshot
-                    .get("dependencies")
-                    .and_then(|d| d.get(name))
-                    .or_else(|| {
-                        snapshot
-                            .get("optionalDependencies")
-                            .and_then(|d| d.get(name))
-                    })
-                    .and_then(Value::as_str);
+            for name in graph::direct_peer_names(metadata, snapshot) {
+                let actual = graph::dependency(snapshot, name).map(|(_, value)| value);
                 let Some(binding) = bound_reference(name, actual.unwrap_or_default(), |name| {
                     bindings.get(name).map(String::as_str)
                 }) else {
@@ -648,11 +631,11 @@ pub(crate) fn needs_joint_projection(
     let mut pending = vec![root.to_owned()];
     while let Some(key) = pending.pop() {
         let record = &doc["snapshots"][&key];
-        let own = &doc["packages"][pin::package_key(&key)]["peerDependencies"];
+        let metadata = &doc["packages"][pin::package_key(&key)];
         let children: Vec<_> = graph::dep_edges(record)
             .filter_map(|(_, name, pin)| {
                 let pin = pin.as_str()?;
-                (own.get(name).is_none() && !pin.starts_with("link:"))
+                (!graph::declares_peer(metadata, name) && !pin.starts_with("link:"))
                     .then(|| (name.as_str(), graph::snapshot_key(name, pin, snapshots)))
             })
             .collect();
@@ -684,34 +667,15 @@ fn affected_by(doc: &Value, key: &str, changed: &BTreeSet<&str>) -> bool {
     {
         return true;
     }
-    let snapshot = doc.get("snapshots").and_then(|v| v.get(key));
-    let affected = |name: &str| {
-        changed.contains(name)
-            || ["dependencies", "optionalDependencies"]
-                .into_iter()
-                .any(|group| {
-                    snapshot
-                        .and_then(|v| v.get(group))
-                        .and_then(|v| v.get(name))
-                        .and_then(Value::as_str)
-                        .and_then(|r| pin::package_key(r).rsplit_once('@'))
-                        .is_some_and(|(actual, _)| changed.contains(actual))
-                })
-    };
-    doc.get("packages")
-        .and_then(|v| v.get(pin::package_key(key)))
-        .and_then(|v| v.get("peerDependencies"))
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .any(|(name, _)| affected(name))
-        || snapshot
-            .and_then(|v| v.get("transitivePeerDependencies"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(affected)
+    let snapshot = &doc["snapshots"][key];
+    graph::direct_peer_names(&doc["packages"][pin::package_key(key)], snapshot)
+        .chain(graph::transitive(snapshot))
+        .any(|name| {
+            changed.contains(name)
+                || graph::dependency(snapshot, name)
+                    .and_then(|(_, raw)| pin::package_key(raw).rsplit_once('@'))
+                    .is_some_and(|(actual, _)| changed.contains(actual))
+        })
 }
 
 #[cfg(test)]

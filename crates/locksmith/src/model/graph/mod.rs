@@ -3,9 +3,9 @@ mod condensed;
 pub(crate) use condensed::CondensedReachability;
 mod ownership;
 mod peer_cycles;
-pub(crate) use peer_cycles::{PeerCycles, peer_names};
+pub(crate) use peer_cycles::{PeerCycles, declares_peer, direct_peer_names, peer_names};
 mod phases;
-pub(crate) use ownership::{SourceOwnership, for_each_snapshot_owner};
+pub(crate) use ownership::{ReverseOwners, SourceOwnership, for_each_snapshot_owner};
 mod pruning;
 pub(crate) use phases::{CheckedGraph, RawGraph, RepairableGraph, ScopedGraph};
 pub(crate) use pruning::{

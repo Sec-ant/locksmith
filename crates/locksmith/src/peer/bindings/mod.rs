@@ -145,8 +145,7 @@ pub(crate) fn optional_requirement(
         let Some(package) = packages.get(pin::package_key(&key)) else {
             return Some(false);
         };
-        let own = package.get("peerDependencies");
-        if own.is_some_and(|peers| peers.get(name).is_some()) {
+        if graph::declares_peer(package, name) {
             found = true;
             if package["peerDependenciesMeta"][name]["optional"] != true {
                 return Some(false);
@@ -183,9 +182,7 @@ pub(crate) fn optional_requirement(
             let Some(value) = value.as_str() else {
                 return Some(false);
             };
-            if !value.starts_with("link:")
-                && own.is_none_or(|peers| peers.get(dependency).is_none())
-            {
+            if !value.starts_with("link:") && !graph::declares_peer(package, dependency) {
                 let child = graph::snapshot_key(dependency, value, Some(snapshots));
                 let Some(record) = snapshots.get(&child) else {
                     return Some(false);
@@ -193,9 +190,7 @@ pub(crate) fn optional_requirement(
                 let Some(package) = packages.get(pin::package_key(&child)) else {
                     return Some(false);
                 };
-                if package
-                    .get("peerDependencies")
-                    .is_some_and(|peers| peers.get(name).is_some())
+                if graph::declares_peer(package, name)
                     || record
                         .get("transitivePeerDependencies")
                         .and_then(Value::as_array)
@@ -226,21 +221,7 @@ fn named_context(
     }
     let snapshot = doc.get("snapshots")?.get(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names: BTreeSet<_> = package
-        .get("peerDependencies")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(name, _)| name.as_str())
-        .chain(
-            snapshot
-                .get("transitivePeerDependencies")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str),
-        )
-        .collect();
+    let names = graph::peer_names(package, snapshot);
     let mut used = vec![false; tokens.len()];
     let mut peers = BTreeMap::new();
     let mut flat = false;
@@ -489,7 +470,7 @@ struct SnapshotGraph<'a> {
 struct SnapshotNode<'a> {
     key: &'a str,
     record: &'a Value,
-    own: Option<&'a serde_json::Map<String, Value>>,
+    metadata: &'a Value,
     edges: std::ops::Range<usize>,
 }
 
@@ -504,7 +485,7 @@ impl<'a> SnapshotGraph<'a> {
         let mut nodes = Vec::with_capacity(records.len());
         let mut edges = Vec::new();
         for (key, record) in records {
-            let own = graph::section(&doc["packages"][pin::package_key(key)], "peerDependencies");
+            let metadata = &doc["packages"][pin::package_key(key)];
             let start = edges.len();
             for group in ["dependencies", "optionalDependencies"] {
                 for (name, value) in graph::section(record, group).into_iter().flatten() {
@@ -514,14 +495,14 @@ impl<'a> SnapshotGraph<'a> {
                     let named = format!("{name}@{reference}");
                     if let Some(&child) = index.get(named.as_str()).or_else(|| index.get(reference))
                     {
-                        edges.push((child, own.is_some_and(|peers| peers.contains_key(name))));
+                        edges.push((child, graph::declares_peer(metadata, name)));
                     }
                 }
             }
             nodes.push(SnapshotNode {
                 key,
                 record,
-                own,
+                metadata,
                 edges: start..edges.len(),
             });
         }
@@ -672,7 +653,7 @@ pub(super) fn observed_bindings<'a>(
                         continue;
                     }
                     if let Some(value) = binding(record, name) {
-                        if node.own.is_some_and(|own| own.contains_key(name)) {
+                        if graph::declares_peer(node.metadata, name) {
                             found.entry(name).or_default().insert(value);
                         }
                         continue;
@@ -732,8 +713,7 @@ pub(super) fn observed_bindings<'a>(
     let direct = peers;
     if let Some((flat, linked_peer_encoding, alternatives)) = reconstruction {
         let mut peers = direct;
-        let own = doc["packages"][pin::package_key(key)].get("peerDependencies");
-        peers.retain(|name, _| own.is_some_and(|own| own.get(name).is_some()));
+        peers.retain(|name, _| graph::declares_peer(package, name));
         let mut versions_only = BTreeSet::new();
         for (name, values) in &found {
             let first = values.first()?;

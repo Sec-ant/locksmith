@@ -283,13 +283,11 @@ impl<'a> Merger<'a> {
                     names.extend(context.into_iter().map(|(name, _)| name));
                 }
                 names.extend(graph::transitive(snapshot));
-                let own = doc
-                    .get("packages")
-                    .and_then(|packages| packages.get(pin::package_key(key)))
-                    .and_then(|package| package.get("peerDependencies"));
+                let metadata = &doc["packages"][pin::package_key(key)];
+                names.extend(graph::direct_peer_names(metadata, snapshot));
                 for group in ["dependencies", "optionalDependencies"] {
                     for (name, value) in graph::section(snapshot, group).into_iter().flatten() {
-                        if own.is_some_and(|peers| peers.get(name).is_some())
+                        if graph::declares_peer(metadata, name)
                             && let Some(value) = value.as_str()
                         {
                             let actual = canonical_binding(name, value).0;

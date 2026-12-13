@@ -8,24 +8,32 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
 };
 
-pub(crate) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSet<&'a str> {
-    let mut names: BTreeSet<&'a str> = package
-        .get("peerDependencies")
-        .and_then(Value::as_object)
+pub(crate) fn declares_peer(package: &Value, name: &str) -> bool {
+    package["peerDependencies"].get(name).is_some()
+        || package["peerDependenciesMeta"].get(name).is_some()
+}
+
+pub(crate) fn direct_peer_names<'a>(
+    package: &'a Value,
+    snapshot: &'a Value,
+) -> impl Iterator<Item = &'a str> {
+    let ranges = schema::section(package, "peerDependencies");
+    let declared = ranges.into_iter().flat_map(|r| r.keys());
+    // Optional v13 peers can have a binding but no declared range.
+    let without_range = schema::section(package, "peerDependenciesMeta")
         .into_iter()
-        .flatten()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    // A bound optional peer may have only an optional flag, no range.
-    names.extend(
-        schema::section(package, "peerDependenciesMeta")
-            .into_iter()
-            .flatten()
-            .map(|(name, _)| name.as_str())
-            .filter(|name| graph::dependency(snapshot, name).is_some()),
-    );
-    names.extend(super::transitive(snapshot));
-    names
+        .flat_map(|m| m.keys())
+        .filter(move |name| {
+            ranges.is_none_or(|r| !r.contains_key(*name))
+                && graph::dependency(snapshot, name).is_some()
+        });
+    declared.chain(without_range).map(String::as_str)
+}
+
+pub(crate) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSet<&'a str> {
+    direct_peer_names(package, snapshot)
+        .chain(super::transitive(snapshot))
+        .collect()
 }
 
 // pnpm flattens a peer on a name cycle for every consumer. When an
@@ -48,8 +56,11 @@ impl<'a> Cycles<'a> {
             let from = pin::package_parts(package).map_or(package, |p| p.0);
             let tokens = pin::context_tokens(key);
             let metadata = &doc["packages"][package];
-            let peers = peer_names(metadata, record);
-            for name in peers {
+            // A declaration without a provider does not close a name cycle,
+            // even when the suffix is hashed and cannot be inspected.
+            let bound = direct_peer_names(metadata, record)
+                .filter(|name| graph::dependency(record, name).is_some());
+            for name in bound.chain(super::transitive(record)) {
                 let provider = graph::dependency(record, name)
                     .and_then(|(_, value)| pin::SnapshotLocator::from_raw(value))
                     .and_then(|r| schema::resolve_snapshot_record(name, r, snapshots, &mut scratch))

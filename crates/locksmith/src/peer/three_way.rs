@@ -331,26 +331,24 @@ impl<'a> Merger<'a> {
                 }
             }
         }
-        let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
-        graph::for_each_snapshot_owner(doc, &pending.keys().copied().collect(), |key, id| {
-            owners.entry(key).or_default().insert(id);
+        if pending.is_empty() {
+            return;
+        }
+        // An old return edge cannot witness its own target. Only follow
+        // paths from importers that do not rely on the disputed edges.
+        let scopes = graph::ReverseOwners::through(doc, |key, alias| {
+            !pending
+                .get(key)
+                .is_some_and(|edges| edges.iter().any(|(_, name, _)| *name == alias))
         });
         let mut updates = Vec::new();
-        for (key, ids) in owners {
-            for &(group, name, targets) in &pending[key] {
-                let selected = ids
-                    .iter()
-                    .map(|id| {
-                        graph::DEPENDENCIES
-                            .into_iter()
-                            .find_map(|g| doc["importers"][id][g][name]["version"].as_str())
-                    })
-                    .collect::<BTreeSet<_>>();
-                if let Some(Some(raw)) = selected.first()
-                    && selected.len() == 1
-                    && targets.contains(graph::snapshot_key(name, raw, snapshots).as_str())
+        for (key, edges) in pending {
+            for (group, name, targets) in edges {
+                let release = pin::package_key(targets.first().expect("replacement"));
+                if let Some(target) = scopes.agreed_provider(key, name, release)
+                    && targets.contains(target)
                 {
-                    updates.push((key.to_owned(), group, name.clone(), (*raw).to_owned()));
+                    updates.push((key.to_owned(), group, name.clone(), reference(name, target)));
                 }
             }
         }

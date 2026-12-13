@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     Value,
-    model::{graph::PeerCycles, pin, schema},
+    model::{
+        graph::{PeerCycles, declares_peer},
+        pin, schema,
+    },
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -37,7 +40,7 @@ fn inherited<'a>(doc: &'a Value, key: &'a str, name: &str) -> Option<&'a str> {
             };
             let target = target.into_str();
             let metadata = &doc["packages"][pin::package_key(target)];
-            if metadata[PEERS].get(name).is_some()
+            if declares_peer(metadata, name)
                 && let Some(value) = super::DEPS
                     .into_iter()
                     .find_map(|g| record[g][name].as_str())
@@ -182,9 +185,7 @@ fn split_snapshot<'a>(
             .into_iter()
             .flatten()
         {
-            let declared = metadata[PEERS].get(name).is_some()
-                || metadata["peerDependenciesMeta"].get(name).is_some();
-            if !declared || bindings.contains_key(name) {
+            if !declares_peer(metadata, name) || bindings.contains_key(name) {
                 continue;
             }
             let peer = match &tokens {
