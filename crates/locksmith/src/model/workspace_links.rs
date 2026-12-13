@@ -205,7 +205,7 @@ fn directory_target<'d>(
 type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
 
 pub(crate) struct FrozenWorkspace<'a> {
-    read_linked: &'a LinkedManifest<'a>,
+    read_linked: Option<&'a LinkedManifest<'a>>,
     pub links: WorkspaceLinks<'a>,
     projects: graph::LinkedProjects<'a>,
     external_members: &'a BTreeSet<String>,
@@ -217,7 +217,7 @@ impl<'a> FrozenWorkspace<'a> {
         config: &'a WorkspaceConfig,
         document: &'a Value,
         external: &'a BTreeSet<String>,
-        read_linked: &'a LinkedManifest<'a>,
+        read_linked: Option<&'a LinkedManifest<'a>>,
     ) -> Self {
         Self {
             links: WorkspaceLinks::new(manifests, config),
@@ -225,6 +225,10 @@ impl<'a> FrozenWorkspace<'a> {
             external_members: external,
             read_linked,
         }
+    }
+
+    pub(crate) fn directory_project(&self, path: &str) -> String {
+        self.projects.resolve(".", path)
     }
 
     pub(crate) fn check_pin(
@@ -342,7 +346,12 @@ impl<'a> FrozenWorkspace<'a> {
         let member = if let Some(member) = self.links.manifests.get(id) {
             member
         } else {
-            disk = (self.read_linked)(id)?;
+            // No reader means the caller has no evidence about this directory.
+            // Only a real lookup can establish a sparse checkout.
+            let Some(read) = self.read_linked else {
+                return Ok(false);
+            };
+            disk = read(id)?;
             // pnpm 12 permits a sparse checkout but still checks a present directory.
             let Some(member) = disk.as_ref() else {
                 return Ok(modern);

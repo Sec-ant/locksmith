@@ -3,7 +3,7 @@
 use super::{FileRoots, FrozenWorkspace, LocalPathIdentity, local_path_identity, same_file_target};
 use crate::{
     LockfileError, Value,
-    model::{error::mismatch, graph, manifest, pin},
+    model::{catalog, error::mismatch, graph, manifest, pin},
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -49,12 +49,16 @@ impl FrozenWorkspace<'_> {
             let path = package["resolution"]["directory"].as_str().ok_or_else(|| {
                 mismatch(".", "workspace", format!("missing directory for {key}"))
             })?;
-            let id = graph::linked_importer(".", path);
+            let id = self.directory_project(path);
             let disk;
             let manifest = if let Some(member) = self.links.manifests.get(&id) {
                 member
             } else {
-                disk = (self.read_linked)(&id)?
+                disk = self
+                    .read_linked
+                    .map(|read| read(&id))
+                    .transpose()?
+                    .flatten()
                     .ok_or_else(|| mismatch(&id, "workspace", "missing directory package"))?;
                 &disk
             };
@@ -138,6 +142,7 @@ impl Directory<'_> {
                 if !self.pins_only
                     && !(spec.starts_with("workspace:")
                         || spec.starts_with("catalog:")
+                        || catalog::is_tarball_url(spec)
                         || spec.starts_with("file:")
                         || spec.starts_with("link:")
                         || bare_path(spec)
@@ -233,6 +238,25 @@ impl Directory<'_> {
                 )
             }));
         }
+        if catalog::is_tarball_url(spec) {
+            // A registry can reduce its own archive URL to a release. Only
+            // that representation needs the original declaration as evidence.
+            if !self.pins_only
+                && recorded == Some(specifier)
+                && pin::version_from_pin(name, name, pin::package_key(version))
+                    .is_some_and(|v| config.valid_version(v))
+            {
+                return Ok(true);
+            }
+            return Ok(catalog::snapshot_selector_matches(
+                self.document,
+                config,
+                name,
+                spec,
+                version,
+                None,
+            ));
+        }
         let (target, range) = config.registry_request(name, spec);
         let tag = !config.valid_registry_range(range) && pin::is_dist_tag(range);
         if let Some(path) = link.or_else(|| file.map(|(_, path)| path)) {
@@ -242,7 +266,7 @@ impl Directory<'_> {
             {
                 return Ok(false);
             }
-            let id = graph::linked_importer(".", path);
+            let id = workspace.directory_project(path);
             return workspace.range_link_matches(&id, target, if tag { "*" } else { range });
         }
         if tag {
@@ -250,14 +274,13 @@ impl Directory<'_> {
                 && pin::version_from_pin(name, target, pin::package_key(version))
                     .is_some_and(|v| config.valid_version(v)));
         }
-        // pnpm can reduce a tarball URL to a plain registry version.
-        // An opaque selector then needs the matching declaration as evidence.
+        // An opaque selector needs the matching declaration as evidence.
         if !self.pins_only && specifier == spec {
             return Ok(pin::retains_declared_release(
                 name, specifier, spec, version, recorded, config,
             ));
         }
-        Ok(crate::model::catalog::accepts_pin(
+        Ok(catalog::accepts_pin(
             name,
             spec,
             version,

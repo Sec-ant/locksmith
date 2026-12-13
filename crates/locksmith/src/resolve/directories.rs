@@ -63,6 +63,10 @@ pub(crate) fn reconcile(
     }
     let config = rules.configuration();
     let early = config.runner_semantics().v13_directory_pins_only();
+    let external = BTreeSet::new();
+    let workspace = std::cell::LazyCell::new(|| {
+        FrozenWorkspace::new(manifests, config, document, &external, None)
+    });
     let mut inputs = BTreeMap::new();
     for (key, package) in graph::section(document, "packages").into_iter().flatten() {
         if scope.is_some_and(|live| !live.packages.contains(key)) {
@@ -74,7 +78,7 @@ pub(crate) fn reconcile(
         if package.get("specifiers").is_none() {
             continue;
         }
-        let id = graph::linked_importer(".", path);
+        let id = workspace.directory_project(path);
         let Some(member) = manifests.get(&id) else {
             continue;
         };
@@ -85,8 +89,6 @@ pub(crate) fn reconcile(
     if inputs.is_empty() {
         return Ok(changes);
     }
-    let external = BTreeSet::new();
-    let workspace = FrozenWorkspace::new(manifests, config, document, &external, &|_| Ok(None));
     for (key, original) in graph::section(document, "snapshots").into_iter().flatten() {
         let package_key = pin::package_key(key);
         let Some((id, after, common)) = inputs.get_mut(package_key) else {
@@ -109,8 +111,10 @@ pub(crate) fn reconcile(
         let mut body = Cow::Borrowed(original);
         for (group, name, _) in graph::dep_edges(original) {
             if !peer(name)
-                && (early || before[group].get(name).is_some())
                 && after[group].get(name).is_none()
+                && (early
+                    || before[group].get(name).is_some()
+                    || graph::dependency(after, name).is_some())
             {
                 graph::remove_from_section(body.to_mut(), group, name);
             }
@@ -191,7 +195,9 @@ pub(crate) fn reconcile(
                 *common = Some(shared);
             }
         }
-        if let Cow::Owned(updated) = body {
+        if let Cow::Owned(updated) = body
+            && updated != *original
+        {
             changes.bodies.push((key.clone(), updated));
         }
     }

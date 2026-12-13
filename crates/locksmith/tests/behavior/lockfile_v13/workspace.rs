@@ -1154,13 +1154,39 @@ fn directory_links_to_non_members_are_checked_even_when_the_specifier_is_current
     )
     .unwrap();
     let root = json!({"dependencies":{"lib":"file:lib"}});
-    let check = |dep: Value| {
+    let input = |dep: Value| {
         lock(json!({"lockfileVersion":"13.0",
-        "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
-              "excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
-        "projects":{".":root},"packages":{"lib@file:lib":{"dependencies":{"external":dep}}}
-    })).validate_workspace(&BTreeMap::from([(".".into(),root.clone())]), &BTreeSet::new(),&cfg,&BTreeMap::new(),
-        Default::default(),|_|Ok(Some(json!({"name":"lib","dependencies":{"external":"link:../../vendor"}}))))
+            "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,
+                  "excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+            "projects":{".":root},"packages":{"lib@file:lib":{"dependencies":{"external":dep}}}
+        }))
+    };
+    let manifests = BTreeMap::from([(".".into(), root.clone())]);
+    let valid = input(json!({"specifier":"link:../../vendor","version":"link:../vendor"}));
+    let error = valid
+        .validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |id| Err(locksmith::LockfileError::InvalidManifest(id.to_owned())),
+        )
+        .unwrap_err();
+    assert!(matches!(error,locksmith::LockfileError::InvalidManifest(id) if id == "lib"));
+    let check = |dep: Value| {
+        input(dep).validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| {
+                Ok(Some(
+                    json!({"name":"lib","dependencies":{"external":"link:../../vendor"}}),
+                ))
+            },
+        )
     };
     check(json!({"specifier":"link:../../vendor","version":"link:../vendor"})).unwrap();
     assert!(check(json!({"specifier":"link:../../vendor","version":"link:vendor"})).is_err());
@@ -1741,4 +1767,121 @@ fn recorded_directory_url_can_pin_an_ordinary_registry_version() {
     };
     let repaired = locksmith::repair(&doc.to_string(), &repair).unwrap();
     assert_eq!(roundtrip(&repaired), roundtrip(&lock(doc)));
+}
+
+#[test]
+fn an_injected_publish_directory_moves_each_pin_to_its_declared_group_once() {
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root =
+        json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+    let member = json!({"name":"lib","version":"1.0.0","publishConfig":{"directory":"dist"},
+         "dependencies":{"prod":"^1"},"optionalDependencies":{"keep":"^1","replace":"^2"}});
+    let manifests = BTreeMap::from([(".".into(), root.clone()), ("lib".into(), member)]);
+    let spec = |n: &str| json!({"specifier":format!("^{n}"),"version":format!("{n}.0.0")});
+    let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+        "dedupeInjectedDeps":false,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root,"lib":{"publishDirectory":"dist","dependencies":{"prod":spec("1")},
+            "optionalDependencies":{"keep":spec("1"),"replace":spec("2")}}},
+        "packages":{"lib@file:lib/dist":{
+            "dependencies":{"prod":{"specifier":"^1"},"keep":{"version":"1.0.0"},"replace":{"version":"1.0.0"}},
+            "optionalDependencies":{"prod":{"version":"1.0.0"},"keep":{"specifier":"^1"},"replace":{"specifier":"^2"}}},
+            "prod@1.0.0":{"integrity":"sha512-prod"},"keep@1.0.0":{"integrity":"sha512-keep","optional":true},
+            "replace@1.0.0":{"integrity":"sha512-old"},"replace@2.0.0":{"integrity":"sha512-new","optional":true}}});
+    let context = locksmith::RepairContext {
+        manifests: &manifests,
+        configuration: &cfg,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: true,
+    };
+    let repaired = locksmith::repair(&doc.to_string(), &context).unwrap();
+    let body = &repaired.project().unwrap()["snapshots"]["lib@file:lib/dist"];
+    assert_eq!(body["dependencies"], json!({"prod":"1.0.0"}));
+    assert_eq!(
+        body["optionalDependencies"],
+        json!({"keep":"1.0.0","replace":"2.0.0"})
+    );
+    repaired
+        .validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| panic!("the publishing project is in the workspace"),
+        )
+        .unwrap();
+    let clean = roundtrip(&repaired);
+    assert!(repaired.documents_equal(&locksmith::repair(&clean, &context).unwrap()));
+}
+
+#[test]
+fn a_directory_uses_its_importer_when_the_artifact_or_local_version_is_unverified() {
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let right = "https://example.org/right.tgz";
+    let wrong = "https://example.org/wrong.tgz";
+    let root =
+        json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+    let manifest = json!({"name":"lib","version":"1.0.0","dependencies":{"a":"^1","b":right},
+        "dependenciesMeta":{"a":{"injected":true}}});
+    let manifests = BTreeMap::from([(".".into(), root.clone()), ("lib".into(), manifest)]);
+    let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+        "dedupeInjectedDeps":false,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root,"lib":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0","injected":true},"b":right}}},
+        "packages":{"lib@file:lib":{"dependencies":{
+                "a":{"specifier":"^1","version":"file:vendor","injected":true},
+                "b":{"specifier":right,"version":wrong}}},
+            "a@file:vendor":{"dependencies":{}},"a@1.0.0":{"integrity":"sha512-a"},
+            format!("b@{right}"):{"version":"1.0.0","resolution":{"tarball":right},"integrity":"sha512-b"},
+            format!("b@{wrong}"):{"version":"2.0.0","resolution":{"tarball":wrong},"integrity":"sha512-other"}}});
+    let check = |lock: &Lockfile, version: Option<&str>| {
+        lock.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |id| {
+                assert_eq!(id, "vendor");
+                Ok(version.map(|value| json!({"name":"a","version":value})))
+            },
+        )
+    };
+    assert!(check(&lock(doc.clone()), Some("1.0.0")).is_err());
+    let mut local = doc.clone();
+    local["packages"]["lib@file:lib"]["dependencies"]["b"] = right.into();
+    let input = lock(local);
+    check(&input, None).unwrap();
+    check(&input, Some("1.0.0")).unwrap();
+    assert!(check(&input, Some("2.0.0")).is_err());
+    let repaired = locksmith::repair(
+        &doc.to_string(),
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.project().unwrap()["snapshots"]["lib@file:lib"]["dependencies"],
+        json!({"a":"1.0.0","b":right})
+    );
+    check(
+        &Lockfile::parse(&roundtrip(&repaired)).unwrap(),
+        Some("2.0.0"),
+    )
+    .unwrap();
 }

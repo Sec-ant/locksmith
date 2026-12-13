@@ -425,7 +425,7 @@ impl Lockfile {
             config,
             document,
             external_members,
-            &read_linked,
+            Some(&read_linked),
         );
         for (id, manifest) in manifests {
             crate::model::manifest::check_manifest(

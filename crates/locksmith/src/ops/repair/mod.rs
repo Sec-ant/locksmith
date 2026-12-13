@@ -347,48 +347,48 @@ impl RepairInput {
                 context.configuration,
                 context.registry,
             )?;
-            if !plan.is_empty() {
-                plan.apply(result.to_mut());
-                if !seen.insert(crate::model::checksum::json_sha256(&result)) {
-                    return Err(missing(
-                        &["snapshots"],
-                        "repair did not reach a stable dependency graph",
-                    ));
-                }
-                continue;
-            }
-            if crate::model::schema::is_v13(&result) {
-                let updates = resolve::directories::reconcile(
+            // Each step can change which snapshots are reachable. Apply one
+            // kind of change, then check progress before following its edges.
+            let directories = if plan.is_empty() && crate::model::schema::is_v13(&result) {
+                resolve::directories::reconcile(
                     &result,
                     context.manifests,
                     &crate::model::manifest::Overrides::new(&result, context.configuration),
                     self.lockfile_dir.as_deref(),
                     Some(scope.closure()),
-                )?;
-                if !updates.is_empty() {
-                    changed_directory_edges |= updates.changes_edges();
-                    updates.apply(result.to_mut());
-                    continue;
+                )?
+            } else {
+                resolve::directories::Changes::default()
+            };
+            if !plan.is_empty() {
+                plan.apply(result.to_mut());
+            } else if !directories.is_empty() {
+                changed_directory_edges |= directories.changes_edges();
+                directories.apply(result.to_mut());
+            } else {
+                if matches!(result, Cow::Borrowed(_)) {
+                    break;
                 }
-            }
-            if matches!(result, Cow::Borrowed(_)) {
-                break;
-            }
-            let edits = peer_dependents::affected(&result, &evidence)?;
-            if edits.is_empty() {
-                if let Some(links) = &links
-                    && !changed_links.is_empty()
-                {
-                    links.check_final_links(&scope, &changed_links, &roots)?;
-                    if !context.no_orphans {
-                        let reachable = scope.into_closure().snapshots;
-                        links.restore_retired_links(result.to_mut(), &reachable, &changed_links);
+                let edits = peer_dependents::affected(&result, &evidence)?;
+                if edits.is_empty() {
+                    if let Some(links) = &links
+                        && !changed_links.is_empty()
+                    {
+                        links.check_final_links(&scope, &changed_links, &roots)?;
+                        if !context.no_orphans {
+                            let reachable = scope.into_closure().snapshots;
+                            links.restore_retired_links(
+                                result.to_mut(),
+                                &reachable,
+                                &changed_links,
+                            );
+                        }
                     }
+                    break;
                 }
-                break;
-            }
-            for (id, group, name, pin) in edits {
-                result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
+                for (id, group, name, pin) in edits {
+                    result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
+                }
             }
             if !seen.insert(crate::model::checksum::json_sha256(&result)) {
                 return Err(missing(
