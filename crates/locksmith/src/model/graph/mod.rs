@@ -2,6 +2,8 @@
 mod condensed;
 pub(crate) use condensed::CondensedReachability;
 mod ownership;
+mod peer_cycles;
+pub(crate) use peer_cycles::{PeerCycles, peer_names};
 mod phases;
 pub(crate) use ownership::{SourceOwnership, for_each_snapshot_owner};
 mod pruning;

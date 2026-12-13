@@ -60,6 +60,7 @@ pub(crate) struct Merger<'a> {
     dedupe_peers: bool,
     linked_peer_encoding: Option<LinkedPeerEncoding>,
     origins: HashMap<String, Origin>,
+    previous_bindings: HashMap<String, Rc<BTreeMap<String, String>>>,
     provisional: Option<Vec<SavedRecord>>,
 }
 
@@ -85,6 +86,7 @@ impl<'a> Merger<'a> {
             rebinding: HashSet::new(),
             generated: BTreeMap::new(),
             origins: HashMap::new(),
+            previous_bindings: HashMap::new(),
             provisional: None,
         }
     }
@@ -119,16 +121,4 @@ impl<'a> Merger<'a> {
     pub(crate) fn origin_key<'k>(&'k self, key: &'k str) -> &'k str {
         self.origins.get(key).map_or(key, |origin| &origin.original)
     }
-}
-
-pub(super) fn peer_names<'a>(package: &'a Value, snapshot: &'a Value) -> BTreeSet<&'a str> {
-    let mut names: BTreeSet<&'a str> = package
-        .get("peerDependencies")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    names.extend(crate::model::graph::transitive(snapshot));
-    names
 }

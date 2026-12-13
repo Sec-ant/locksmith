@@ -81,15 +81,30 @@ impl<'a> Merger<'a> {
                         None,
                     )
                 {
-                    let mut changed = std::rc::Rc::unwrap_or_clone(context.peers);
+                    let mut changed = context.peers.as_ref().clone();
+                    let mut rebound = std::borrow::Cow::Borrowed(context.peers.as_ref());
                     for group in ["dependencies", "optionalDependencies"] {
                         for (name, actual) in graph::section(value, group).into_iter().flatten() {
                             if [o, t].into_iter().flatten().any(|record| {
                                 record.get(group).and_then(|m| m.get(name)) == Some(actual)
                             }) {
                                 changed.remove(name);
+                            } else if crate::model::schema::is_v13(doc)
+                                && changed.contains_key(name)
+                            {
+                                // A cycle can change its concrete provider while retaining
+                                // the same shortened key. Verify the entire rebuilt suffix.
+                                rebound
+                                    .to_mut()
+                                    .insert(name.clone(), actual.as_str()?.into());
                             }
                         }
+                    }
+                    if let std::borrow::Cow::Owned(target) = rebound {
+                        (self.rebound_identity(side, key, &context, &target, hash_in_key(key))
+                            == key)
+                            .then_some(())?;
+                        changed.retain(|name, binding| binding == &target[name]);
                     }
                     Self::check_bindings(
                         self.documents.into_iter().flatten(),

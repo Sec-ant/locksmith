@@ -128,7 +128,18 @@ impl<'a> Merger<'a> {
     }
 
     pub(crate) fn finish_pass(&mut self, settled: bool) {
+        self.previous_bindings.clear();
         if !settled {
+            // The next pass sees the proposed keys, including opaque hashes.
+            // Keep their peer choices long enough to recognize a cycle between
+            // independently upgraded releases, without committing the records.
+            for record in self.provisional.as_ref().expect("active importer pass") {
+                let origin = &self.origins[&record.key];
+                if self.documents[origin.side].is_some_and(crate::model::schema::is_v13) {
+                    self.previous_bindings
+                        .insert(record.key.clone(), origin.bindings.clone());
+                }
+            }
             self.rollback_to(0);
         }
         self.provisional.take().expect("active importer pass");

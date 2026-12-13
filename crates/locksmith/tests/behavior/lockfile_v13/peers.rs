@@ -97,17 +97,26 @@ fn a_transitive_peer_is_not_an_ordinary_edge_and_an_unbound_optional_peer_propag
 
 #[test]
 fn explicit_unbound_sets_and_different_optional_flags_survive_a_merge() {
-    let mut doc = peer_instances();
-    doc["packages"]["peer@1.0.0"]["snapshots"][0]["unboundPeerDependencies"] = json!(["outside"]);
-    doc["packages"]["peer@1.0.0"]["snapshots"][1]["optional"] = true.into();
-    doc["packages"]["peer@1.0.0"]["snapshots"][1]["dependencies"] = json!({"common":"1.0.0"});
-    let input = lock(doc);
+    let base = peer_instances();
+    let mut ours = base.clone();
+    ours["packages"]["peer@1.0.0"]["snapshots"][0]["unboundPeerDependencies"] = json!(["outside"]);
+    let mut theirs = base.clone();
+    theirs["projects"]["two"] = json!({"dependencies":{"host":"2.0.0"},"optionalDependencies":{"peer":"1.0.0","outer":"1.0.0"}});
+    theirs["packages"]["peer@1.0.0"]["snapshots"][1]["optional"] = true.into();
+    theirs["packages"]["outer@1.0.0"]["snapshots"][1]["optional"] = true.into();
+    theirs["packages"]["peer@1.0.0"]["snapshots"][1]["dependencies"] = json!({"common":"1.0.0"});
+    let input = merge(&lock(base), &lock(ours), &lock(theirs), None).unwrap();
     let records = &input.project().unwrap()["snapshots"];
     assert_eq!(
         records["peer@1.0.0(host@1.0.0)"]["transitivePeerDependencies"],
         json!(["outside"])
     );
+    assert!(records["peer@1.0.0(host@1.0.0)"].get("optional").is_none());
     assert_eq!(records["peer@1.0.0(host@2.0.0)"]["optional"], true);
+    assert_eq!(
+        records["peer@1.0.0(host@2.0.0)"]["dependencies"]["common"],
+        "1.0.0"
+    );
     assert!(
         records["peer@1.0.0(host@1.0.0)"]
             .get("dependencies")
@@ -791,4 +800,64 @@ fn independently_updated_peers_apply_the_final_v13_hash_rule() {
         );
         roundtrip(&result);
     }
+}
+
+#[test]
+fn a_hash_can_mix_a_cyclic_peer_with_a_qualified_provider() {
+    let branch = |d: &str, e: &str| {
+        lock(
+            json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":0},
+                "projects":{".":{"dependencies":{"a":"1.0.0","b":"1.0.0","c":"1.0.0","d":d,"e":e}}},
+                "packages":{
+                    "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{
+                        "b":{"specifier":"*","version":"1.0.0"},
+                        "c":{"specifier":"*","version":"1.0.0"},
+                        "e":{"specifier":"*","version":e}
+                    }},
+                    "b@1.0.0":{"integrity":"sha512-b","peerDependencies":{"a":{"specifier":"*","version":"1.0.0"}}},
+                    "c@1.0.0":{"integrity":"sha512-c","peerDependencies":{"d":{"specifier":"*","version":d}}},
+                    format!("d@{d}"):{"integrity":format!("sha512-d-{d}")},
+                    format!("e@{e}"):{"integrity":format!("sha512-e-{e}")}
+                }
+            }),
+        )
+    };
+    let merged = merge(
+        &branch("1.0.0", "1.0.0"),
+        &branch("1.0.0", "2.0.0"),
+        &branch("2.0.0", "1.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(merged.project(), branch("2.0.0", "2.0.0").project());
+    roundtrip(&merged);
+}
+
+#[test]
+fn an_alias_to_another_release_does_not_close_a_peer_cycle() {
+    let branch = |c: &str, d: &str| {
+        lock(json!({"lockfileVersion":"13.0",
+            "projects":{".":{"dependencies":{"a":"1.0.0","x":"npm:b@1.0.0","y":"npm:a@2.0.0","c":c,"d":d}}},
+            "packages":{
+                "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{"x":{"specifier":"*","version":"b@1.0.0"}}},
+                "a@2.0.0":{"integrity":"sha512-a2"},
+                "b@1.0.0":{"integrity":"sha512-b","peerDependencies":{
+                    "y":{"specifier":"*","version":"a@2.0.0"},
+                    "c":{"specifier":"*","version":c},
+                    "d":{"specifier":"*","version":d}
+                }},
+                format!("c@{c}"):{"integrity":format!("sha512-c-{c}")},
+                format!("d@{d}"):{"integrity":format!("sha512-d-{d}")}
+            }
+        }))
+    };
+    let merged = merge(
+        &branch("1.0.0", "1.0.0"),
+        &branch("2.0.0", "1.0.0"),
+        &branch("1.0.0", "2.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(merged.project(), branch("2.0.0", "2.0.0").project());
+    roundtrip(&merged);
 }

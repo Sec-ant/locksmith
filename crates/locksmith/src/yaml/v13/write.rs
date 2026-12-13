@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Value,
-    model::{pin, schema},
+    model::{graph::PeerCycles, pin, schema},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -57,8 +57,9 @@ fn inherited<'a>(doc: &'a Value, key: &'a str, name: &str) -> Option<&'a str> {
 
 // A hashed suffix hides the number of bindings. Check whether the ones
 // already known account for the entire digest, including aliased providers.
-fn matches_digest<'a>(
-    doc: &Value,
+fn matches_digest<'a, 'doc>(
+    cycles: &PeerCycles<'doc>,
+    doc: &'doc Value,
     key: &str,
     bindings: impl Iterator<Item = (&'a String, &'a Value)>,
 ) -> bool {
@@ -71,7 +72,7 @@ fn matches_digest<'a>(
             providers.link(name, path);
         } else {
             let mut id = schema::snapshot_key(name, raw, snapshots);
-            if flat {
+            if flat || cycles.flattens(doc, key, name, &id) {
                 id.truncate(pin::package_key(&id).len());
             }
             providers.push(id);
@@ -85,7 +86,12 @@ fn matches_digest<'a>(
 // With no source hints, an ordinary fallback dependency may also have
 // a peer range. Accept a subset only if it reproduces the exact digest.
 // Bound the search to the same 4096 combinations as peer reconstruction.
-fn retain_hashed_bindings(doc: &Value, key: &str, bindings: &mut Object) {
+fn retain_hashed_bindings<'a>(
+    cycles: &PeerCycles<'a>,
+    doc: &'a Value,
+    key: &str,
+    bindings: &mut Object,
+) {
     let count = bindings.len();
     // Above twelve candidates, only try the complete set and the omission
     // of a single ordinary fallback rather than enumerating all subsets.
@@ -104,6 +110,7 @@ fn retain_hashed_bindings(doc: &Value, key: &str, bindings: &mut Object) {
             }
         };
         if matches_digest(
+            cycles,
             doc,
             key,
             bindings
@@ -122,8 +129,9 @@ fn retain_hashed_bindings(doc: &Value, key: &str, bindings: &mut Object) {
     }
 }
 
-fn split_snapshot(
-    doc: &Value,
+fn split_snapshot<'a>(
+    cycles: &PeerCycles<'a>,
+    doc: &'a Value,
     key: &str,
     snapshot: Value,
     metadata: &Value,
@@ -203,7 +211,7 @@ fn split_snapshot(
     // Only reconstruct missing groups for a newly composed identity.
     if recorded.is_none()
         && tokens.as_ref().map_or_else(
-            || !matches_digest(doc, key, bindings.iter()),
+            || !matches_digest(cycles, doc, key, bindings.iter()),
             |groups| groups.len() > bindings.len(),
         )
     {
@@ -213,7 +221,7 @@ fn split_snapshot(
             }
         }
         if tokens.is_none() {
-            retain_hashed_bindings(doc, key, &mut bindings);
+            retain_hashed_bindings(cycles, doc, key, &mut bindings);
         }
         unbound.retain(|name| !bindings.contains_key(name));
     }
@@ -456,6 +464,7 @@ impl Instances {
 }
 
 pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
+    let cycles = PeerCycles::default();
     // Snapshot values move into the instance table. Keep the source keys
     // borrowed for the duration of the pass, without cloning the section.
     let mut root = doc
@@ -470,7 +479,14 @@ pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
     for (key, snapshot) in entries(doc, "snapshots") {
         let package = pin::package_key(key);
         let hints = sources.iter().find_map(|source| source.bindings.get(key));
-        let data = split_snapshot(doc, key, snapshot.clone(), &doc["packages"][package], hints)?;
+        let data = split_snapshot(
+            &cycles,
+            doc,
+            key,
+            snapshot.clone(),
+            &doc["packages"][package],
+            hints,
+        )?;
         groups.entry(package).or_default().push((key, data));
     }
     let mut graph = Instances::default();

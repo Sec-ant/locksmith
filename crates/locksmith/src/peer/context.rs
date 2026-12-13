@@ -242,18 +242,19 @@ impl<'a> Merger<'a> {
             {
                 return None;
             }
-            *cached = contextual_bindings(doc, key, &available).or_else(|| {
-                if no_evidence {
-                    return None;
-                }
-                bindings(
-                    self.documents[side]?,
-                    &mut self.binding_graphs[side],
-                    key,
-                    self.index.links(side),
-                    Some(&available),
-                )
-            });
+            *cached = contextual_bindings(&self.binding_graphs[side].cycles, doc, key, &available)
+                .or_else(|| {
+                    if no_evidence {
+                        return None;
+                    }
+                    bindings(
+                        self.documents[side]?,
+                        &mut self.binding_graphs[side],
+                        key,
+                        self.index.links(side),
+                        Some(&available),
+                    )
+                });
         }
         cached.as_ref()
     }
@@ -424,14 +425,15 @@ impl<'a> Merger<'a> {
     }
 }
 
-fn contextual_bindings(
-    doc: &Value,
+fn contextual_bindings<'a>(
+    cycles: &graph::PeerCycles<'a>,
+    doc: &'a Value,
     key: &str,
     available: &BTreeMap<String, String>,
 ) -> Option<Bindings> {
     let snapshot = doc.get("snapshots")?.get(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names = super::peer_names(package, snapshot);
+    let names = graph::peer_names(package, snapshot);
     let mut peers = BTreeMap::new();
     for name in names {
         let value = ["dependencies", "optionalDependencies"]
@@ -458,7 +460,7 @@ fn contextual_bindings(
     let hash = HashStyle::recognize(expected);
     for flat in [false, true] {
         if let Some(linked_peer_encoding) =
-            bindings::matching_encoding(doc, &peers, flat, hash, expected)
+            bindings::matching_encoding(cycles, doc, key, &peers, flat, hash, expected)
         {
             return Some(Bindings {
                 peers: peers.into(),

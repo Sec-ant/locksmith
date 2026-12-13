@@ -7,21 +7,18 @@ use crate::{
     peer::identity::peer_id,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    cell::OnceCell,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 const SEARCH_LIMIT: usize = 4096;
 
-pub(super) fn recover(
-    doc: &Value,
+pub(super) fn recover<'a>(
+    doc: &'a Value,
     key: &str,
     direct: &BTreeMap<String, String>,
     found: &BTreeMap<&str, BTreeSet<String>>,
     hash: &str,
     style: Option<HashStyle>,
-    parallelism: &OnceCell<usize>,
+    graph: &super::BindingGraph<'a>,
 ) -> Option<Bindings> {
     let inherited: Vec<_> = found.keys().copied().collect();
     let fingerprint = Fingerprint::new(hash, style);
@@ -46,6 +43,17 @@ pub(super) fn recover(
             Vec::new()
         };
         for flat in [false, true] {
+            let shorten = |name: &str, value: &str| {
+                flat || (crate::model::schema::is_v13(doc)
+                    && value.contains('(')
+                    && !value.starts_with("link:")
+                    && graph.cycles.flattens(
+                        doc,
+                        key,
+                        name,
+                        &peer_id(name, value, false, LinkedPeerEncoding::Path),
+                    ))
+            };
             let mut budget = SEARCH_LIMIT;
             let domains: Vec<_> = found
                 .iter()
@@ -86,14 +94,16 @@ pub(super) fn recover(
             // it across the candidate product and materialize only the winner.
             let fixed_ids: Vec<_> = direct
                 .iter()
-                .map(|(name, value)| Candidate::new(name, value, false, flat))
+                .map(|(name, value)| Candidate::new(name, value, false, shorten(name, value)))
                 .collect();
             let domains: Vec<Vec<_>> = domains
                 .into_iter()
                 .map(|(name, choices)| {
                     choices
                         .into_iter()
-                        .map(|(value, ambiguous)| Candidate::new(name, value, ambiguous, flat))
+                        .map(|(value, ambiguous)| {
+                            Candidate::new(name, value, ambiguous, shorten(name, value))
+                        })
                         .collect()
                 })
                 .collect();
@@ -220,7 +230,7 @@ pub(super) fn recover(
             } else if let Some(matched) = search(0..64) {
                 Some(matched)
             } else {
-                let workers = *parallelism.get_or_init(|| {
+                let workers = *graph.parallelism.get_or_init(|| {
                     std::thread::available_parallelism().map_or(1, |p| p.get().min(4))
                 });
                 let width = (probes - 64).div_ceil(workers);

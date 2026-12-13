@@ -603,7 +603,7 @@ fn opaque(specifier: &str) -> bool {
         && (specifier.contains(':') || specifier.parse::<node_semver::Range>().is_err())
 }
 pub(crate) fn peer_names(doc: &Value, key: &str) -> BTreeSet<String> {
-    peer::peer_names(
+    graph::peer_names(
         &doc["packages"][pin::package_key(key)],
         &doc["snapshots"][key],
     )

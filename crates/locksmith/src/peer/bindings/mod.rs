@@ -294,8 +294,10 @@ fn named_context(
     })
 }
 
-pub(super) fn matching_encoding(
-    doc: &Value,
+pub(super) fn matching_encoding<'a>(
+    cycles: &graph::PeerCycles<'a>,
+    doc: &'a Value,
+    key: &str,
     peers: &BTreeMap<String, String>,
     flat: bool,
     style: Option<HashStyle>,
@@ -303,7 +305,10 @@ pub(super) fn matching_encoding(
 ) -> Option<LinkedPeerEncoding> {
     if crate::model::schema::is_v13(doc) && style == Some(HashStyle::Sha256) {
         let mut suffix = String::new();
-        super::identity::v13_peers(peers, |_, _| flat).append_to(&mut suffix, 0);
+        super::identity::v13_peers(peers, |name, provider| {
+            flat || cycles.flattens(doc, key, name, provider)
+        })
+        .append_to(&mut suffix, 0);
         return (suffix == format!("({expected})")).then_some(LinkedPeerEncoding::Path);
     }
     let has_links = peers.values().any(|value| value.starts_with("link:"));
@@ -324,6 +329,7 @@ pub(super) fn matching_encoding(
 // when the same long snapshot identity occurs along many paths.
 #[derive(Default)]
 pub(super) struct BindingGraph<'a> {
+    pub(super) cycles: graph::PeerCycles<'a>,
     snapshots: Option<SnapshotGraph<'a>>,
     direct_importers: DirectImporters<'a>,
     pub(super) verified_direct_omissions: HashSet<&'a str>,
@@ -577,7 +583,7 @@ pub(super) fn observed_bindings<'a>(
     };
     let (instance, snapshot) = graph::section(doc, "snapshots")?.get_key_value(key)?;
     let package = doc.get("packages")?.get(pin::package_key(key))?;
-    let names = super::peer_names(package, snapshot);
+    let names = graph::peer_names(package, snapshot);
     let binding = |record: &Value, name: &str| {
         record
             .get("dependencies")
@@ -594,7 +600,9 @@ pub(super) fn observed_bindings<'a>(
         }
     }
     for flat in [false, true] {
-        if let Some(linked_peer_encoding) = matching_encoding(doc, &peers, flat, style, &hash) {
+        if let Some(linked_peer_encoding) =
+            matching_encoding(&graph.cycles, doc, key, &peers, flat, style, &hash)
+        {
             return Some(Bindings {
                 peers: peers.into(),
                 hash: style,
@@ -753,9 +761,7 @@ pub(super) fn observed_bindings<'a>(
             versions_only,
         });
     }
-    if let Some(context) =
-        search::recover(doc, key, &direct, &found, &hash, style, &graph.parallelism)
-    {
+    if let Some(context) = search::recover(doc, key, &direct, &found, &hash, style, graph) {
         return Some(context);
     }
     // A direct snapshot edge whose name also occurs in peerDependencies can
@@ -770,15 +776,7 @@ pub(super) fn observed_bindings<'a>(
     for (name, value) in &direct {
         candidates.entry(name).or_default().insert(value.clone());
     }
-    let recovered = search::recover(
-        doc,
-        key,
-        &BTreeMap::new(),
-        &candidates,
-        &hash,
-        style,
-        &graph.parallelism,
-    )?;
+    let recovered = search::recover(doc, key, &BTreeMap::new(), &candidates, &hash, style, graph)?;
     if !unambiguous_omissions(&recovered, &candidates) {
         return None;
     }
