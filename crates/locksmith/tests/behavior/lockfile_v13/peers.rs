@@ -134,6 +134,14 @@ fn missing_peers_are_reported_as_graph_errors_including_aliases() {
             json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"plugin":"1.0.0"}}},
             "packages":{"plugin@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":{"specifier":"*","version":version}}}}}),
         );
+        // Formatting an incomplete graph must preserve the missing pin for repair.
+        let text = input
+            .to_yaml(FormatOptions {
+                canonical: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(Lockfile::parse(&text).unwrap().documents_equal(&input));
         assert!(matches!(
             input.validate(Default::default()),
             Err(locksmith::LockfileError::InvalidGraph(_))
@@ -1203,9 +1211,10 @@ fn a_missing_optional_peer_cannot_close_a_name_cycle_in_a_hashed_graph() {
     let branch = |c: &str, e: &str| {
         lock(json!({
             "lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":0},
-            "projects":{".":{"dependencies":{"a":"1.0.0","b":"1.0.0","c":c,"e":e,"x":"1.0.0"}}},
+            "projects":{".":{"dependencies":{"a":"1.0.0","b":"1.0.0","c":c,"e":e,"x":"1.0.0","regular":"1.0.0"}}},
             "packages":{
-                "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{
+                "regular@1.0.0":{"integrity":"sha512-r","peerDependencies":{"a":"*"},"dependencies":{"a":"1.0.0"}},
+            "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{
                     "b":{"specifier":"*","optional":true},"c":{"specifier":"*","version":c}}},
                 "b@1.0.0":{"integrity":"sha512-b","peerDependencies":{"a":{"specifier":"*","version":"1.0.0"}}},
                 "x@1.0.0":{"integrity":"sha512-x","peerDependencies":{
@@ -1444,4 +1453,27 @@ fn a_shared_optional_flag_applies_even_to_variants_marked_required() {
             true
         );
     }
+}
+
+#[test]
+fn a_new_readable_key_retains_the_below_peer_when_no_child_requires_it() {
+    let branch = |x: &str, y: &str| {
+        lock(json!({
+            "lockfileVersion":"13.0","projects":{".":{"dependencies":{"wrapper":"1.0.0","x":x,"y":y}}},
+            "packages":{
+                "wrapper@1.0.0":{"integrity":"sha512-wrapper",
+                    "peerDependencies":{"x":{"version":x,"below":true},"y":{"version":y,"below":true}}},
+                format!("x@{x}"):{"integrity":format!("sha512-x-{x}")},
+                format!("y@{y}"):{"integrity":format!("sha512-y-{y}")}
+            }
+        }))
+    };
+    let merged = merge(
+        &branch("1.0.0", "1.0.0"),
+        &branch("2.0.0", "1.0.0"),
+        &branch("1.0.0", "2.0.0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(roundtrip(&merged), roundtrip(&branch("2.0.0", "2.0.0")));
 }

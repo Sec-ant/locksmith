@@ -1537,3 +1537,38 @@ fn an_importer_pin_cannot_substitute_for_a_different_directory_request() {
         "{conflict:?}"
     );
 }
+
+#[test]
+fn repair_preserves_a_migrated_directory_without_recorded_declarations() {
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let root = json!({"dependencies":{"lib":"file:lib"}});
+    let input = lock(json!({"lockfileVersion":"13.0",
+        "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+        "projects":{".":root},"packages":{
+           "lib@file:lib":{"dependencies":{"a":{"version":"1.0.0"}}},
+           "a@1.0.0":{"integrity":"sha512-a"}
+        }
+    }));
+    let repaired = locksmith::repair(
+        &input.to_yaml(Default::default()).unwrap(),
+        &locksmith::RepairContext {
+            manifests: &BTreeMap::from([(".".into(), root)]),
+            configuration: &cfg,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    let wire: Value = serde_saphyr::from_str(&roundtrip(&repaired)).unwrap();
+    assert_eq!(
+        wire["packages"]["lib@file:lib"]["dependencies"]["a"],
+        json!({"version":"1.0.0"})
+    );
+}

@@ -221,20 +221,14 @@ fn split_snapshot<'a>(
     }
     // A deduplicated child can have a provider absent from this parent.
     // Only reconstruct missing groups for a newly composed identity.
-    if recorded.is_none()
-        && tokens.as_ref().map_or_else(
-            || !matches_digest(cycles, doc, key, bindings.iter()),
-            |groups| !groups.is_empty(),
-        )
+    if recorded.is_none() && tokens.is_none() && !matches_digest(cycles, doc, key, bindings.iter())
     {
         for name in &unbound {
             if let Some(pin) = inherited(doc, key, name) {
                 bindings.insert(name.clone(), json!({"version":pin,"below":true}));
             }
         }
-        if tokens.is_none() {
-            retain_hashed_bindings(cycles, doc, key, &mut bindings);
-        }
+        retain_hashed_bindings(cycles, doc, key, &mut bindings);
         unbound.retain(|name| !bindings.contains_key(name));
     }
     for group in super::DEPS {
