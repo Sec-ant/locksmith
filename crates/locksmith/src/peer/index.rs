@@ -16,6 +16,7 @@ type ReleaseCandidates<'a> =
 struct PeerCycles<'a> {
     names: HashMap<&'a str, usize>,
     bindings: std::collections::HashSet<(&'a str, &'a str, &'a str)>,
+    aliases: std::collections::HashSet<(&'a str, &'a str)>,
 }
 
 impl<'a> PeerCycles<'a> {
@@ -24,7 +25,7 @@ impl<'a> PeerCycles<'a> {
         let mut scratch = String::new();
         let mut edges = Vec::new();
         let mut names = Vec::new();
-        let mut aliased = false;
+        let mut aliases = std::collections::HashSet::new();
         for (key, record) in snapshots.into_iter().flatten() {
             let package = pin::package_key(key);
             let from = pin::package_parts(package).map_or(package, |p| p.0);
@@ -55,13 +56,15 @@ impl<'a> PeerCycles<'a> {
                 }
                 names.push((from, name));
                 if let Some(target) = provider {
-                    aliased |= actual != name;
+                    if actual != name {
+                        aliases.insert((package, actual));
+                    }
                     edges.push((key.as_str(), name, target));
                 }
             }
         }
         let mut bindings = std::collections::HashSet::new();
-        if aliased {
+        if !aliases.is_empty() {
             let components = pin::peer_cycles(edges.iter().map(|&(from, _, to)| (from, to)));
             for (from, name, to) in edges {
                 if components
@@ -79,6 +82,7 @@ impl<'a> PeerCycles<'a> {
         Self {
             names: pin::peer_cycles(names.into_iter()),
             bindings,
+            aliases,
         }
     }
 }
@@ -123,8 +127,7 @@ impl<'a> PeerIndex<'a> {
         if cycles(side).names.contains_key(name) {
             return true;
         }
-        // A rebound alias can point into another input. Only a cycle through
-        // the selected provider (or its original instance) justifies flattening.
+        // The selected provider can come from a different input than the consumer.
         let consumer = pin::package_parts(pin::package_key(key))
             .expect("snapshot key")
             .0;
@@ -142,7 +145,8 @@ impl<'a> PeerIndex<'a> {
         };
         self.documents.iter().enumerate().any(|(i, doc)| {
             doc.is_some_and(|d| d["packages"].get(pin::package_key(provider)).is_some())
-                && cycles(i).bindings.contains(&(consumer, name, selected))
+                && (cycles(i).bindings.contains(&(consumer, name, selected))
+                    || (!exact && cycles(i).aliases.contains(&(selected, consumer))))
         })
     }
 

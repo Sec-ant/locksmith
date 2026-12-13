@@ -187,21 +187,40 @@ impl<'a> Merger<'a> {
                     merged.insert(name.clone(), value);
                 }
             }
-            let style = contexts.iter().filter_map(|c| c.hash).max();
-            let flat = contexts.iter().any(|c| c.flat);
-            let encoding = contexts
-                .iter()
-                .map(|c| c.linked_peer_encoding)
-                .max()
-                .expect("input contexts");
-            let key = encode(
-                package,
-                patch,
-                &merged,
-                style,
-                flat,
-                self.linked_peer_encoding.unwrap_or(encoding),
-            );
+            // v13 derives the identity from the selected peers. A changed
+            // link path or suffix length can switch between plain and hashed
+            // output even when all three inputs have the same release.
+            let policy = |side: usize| {
+                self.documents[side]
+                    .filter(|doc| crate::model::schema::is_v13(doc))
+                    .map(|doc| {
+                        (
+                            &doc["settings"]["peersSuffixMaxLength"],
+                            &doc["settings"]["dedupePeers"],
+                        )
+                    })
+            };
+            let key =
+                if let ThreeWay::Agreed(Some(selected)) = choose(policy(0), policy(1), policy(2)) {
+                    let side = (0..3).find(|&i| policy(i) == Some(selected))?;
+                    self.rebound_identity(side, package, &contexts[side], &merged, patch)
+                } else {
+                    let style = contexts.iter().filter_map(|c| c.hash).max();
+                    let flat = contexts.iter().any(|c| c.flat);
+                    let encoding = contexts
+                        .iter()
+                        .map(|c| c.linked_peer_encoding)
+                        .max()
+                        .expect("input contexts");
+                    encode(
+                        package,
+                        patch,
+                        &merged,
+                        style,
+                        flat,
+                        self.linked_peer_encoding.unwrap_or(encoding),
+                    )
+                };
             Some((key, merged))
         } else {
             None

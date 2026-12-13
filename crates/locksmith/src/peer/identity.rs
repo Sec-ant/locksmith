@@ -173,10 +173,7 @@ impl super::Merger<'_> {
             let peers = v13_peers(target, |name, provider| {
                 self.dedupe_peers
                     || doc["settings"]["dedupePeers"] == true
-                    || (provider.contains('(')
-                        && self
-                            .index
-                            .cyclic(side, key, name, self.origin_key(provider)))
+                    || (provider.contains('(') && self.index.cyclic(side, key, name, provider))
             });
             let limit = doc["settings"]["peersSuffixMaxLength"]
                 .as_u64()

@@ -86,11 +86,23 @@ fn matches_digest<'a>(
 // a peer range. Accept a subset only if it reproduces the exact digest.
 // Bound the search to the same 4096 combinations as peer reconstruction.
 fn retain_hashed_bindings(doc: &Value, key: &str, bindings: &mut Object) {
-    if bindings.len() > 12 {
-        return;
-    }
-    for mask in (1..1_usize << bindings.len()).rev() {
-        let selected = |index: usize| mask & (1 << index) != 0;
+    let count = bindings.len();
+    // Above twelve candidates, only try the complete set and the omission
+    // of a single ordinary fallback rather than enumerating all subsets.
+    let wide = count > 12;
+    let attempts = if wide {
+        (count + 1).min(4096)
+    } else {
+        (1_usize << count) - 1
+    };
+    for omitted in 0..attempts {
+        let selected = |index: usize| {
+            if wide {
+                omitted != index + 1
+            } else {
+                omitted & (1 << index) == 0
+            }
+        };
         if matches_digest(
             doc,
             key,
