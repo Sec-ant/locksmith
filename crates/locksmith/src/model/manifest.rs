@@ -70,6 +70,14 @@ fn runtime_dependencies<'a>(
     manifest: &'a Value,
     field: &'a str,
 ) -> impl Iterator<Item = (&'static str, String)> + 'a {
+    downloaded_runtimes(manifest, field)
+        .filter(move |(name, _)| manifest[field].get(*name).is_none())
+}
+
+fn downloaded_runtimes<'a>(
+    manifest: &'a Value,
+    field: &str,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
     let engines = match field {
         "devDependencies" => manifest.get("devEngines"),
         "dependencies" => manifest.get("engines"),
@@ -84,11 +92,8 @@ fn runtime_dependencies<'a>(
                 .unwrap_or_else(|| std::slice::from_ref(value))
         });
     ["node", "deno", "bun"].into_iter().filter_map(move |name| {
-        if manifest[field].get(name).is_some() {
-            return None;
-        }
         let runtime = runtimes.iter().find(|v| v["name"] == name)?;
-        let version = runtime["version"].as_str().filter(|v| !v.is_empty())?;
+        let version = runtime["version"].as_str()?.trim();
         (runtime["onFail"] == "download").then(|| (name, format!("runtime:{version}")))
     })
 }

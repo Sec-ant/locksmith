@@ -68,6 +68,13 @@ fn specifiers(
             let replacement = overrides.select(manifest, name, spec, Some(group))?;
             let effective = if let Some(value) = replacement {
                 let Some(replaced) = overrides.resolve(id, name, value)? else {
+                    // An explicit runtime pin can be removed by an override.
+                    // pnpm then synthesizes it again from engines.runtime.
+                    if let Some((_, runtime)) = super::downloaded_runtimes(manifest, group)
+                        .find(|(runtime, _)| *runtime == name)
+                    {
+                        declared[group][name] = runtime.into();
+                    }
                     continue;
                 };
                 replaced

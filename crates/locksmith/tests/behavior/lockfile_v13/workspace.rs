@@ -323,7 +323,7 @@ fn a_format_migration_uses_the_installed_header_even_with_identical_runner_setti
 #[test]
 fn directory_runtime_specifiers_follow_replacements_and_survive_removals() {
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"file:lib"}}))]);
-    let child = json!({"name":"lib","version":"1.0.0","engines":{"runtime":{"name":"node","version":"20","onFail":"download"}}});
+    let child = json!({"name":"lib","version":"1.0.0","engines":{"runtime":{"name":"node","version":" 20 ","onFail":"download"}}});
     for (rule, expected, stale) in [
         (json!({"node":"20.0.0"}), "20.0.0", "runtime:20"),
         (json!({"lib>node":"20.0.0"}), "20.0.0", "runtime:20"),
@@ -334,15 +334,19 @@ fn directory_runtime_specifiers_follow_replacements_and_survive_removals() {
             &"12.29.0".parse().unwrap(),
         )
         .unwrap();
-        let check = |spec: &str| {
+        let check = |child: &Value, spec: &str| {
             lock(json!({"lockfileVersion":"13.0",
                 "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":rule},
                 "projects":{".":{"dependencies":{"lib":"file:lib"}}},
                 "packages":{"lib@file:lib":{"dependencies":{"node":{"specifier":spec}}}}
             })).validate_workspace(&manifests, &BTreeSet::new(), &config, &BTreeMap::new(), Default::default(), |_| Ok(Some(child.clone())))
         };
-        check(expected).unwrap();
-        assert!(check(stale).is_err());
+        let mut explicit = child.clone();
+        explicit["dependencies"]["node"] = "19.0.0".into();
+        for manifest in [&child, &explicit] {
+            check(manifest, expected).unwrap();
+            assert!(check(manifest, stale).is_err());
+        }
     }
 }
 
