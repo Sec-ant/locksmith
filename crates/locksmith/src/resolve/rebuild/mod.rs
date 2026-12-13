@@ -23,7 +23,7 @@ use crate::{
 
 struct PeerRoles<'a> {
     packages: &'a Map<String, Value>,
-    selected: HashMap<&'a str, peer::SelectedPeers<'a>>,
+    selected: HashMap<&'a str, graph::SelectedPeers<'a>>,
 }
 
 impl PeerRoles<'_> {

@@ -31,25 +31,6 @@ pub(crate) use providers::{
 };
 pub(crate) use rebind::same_releases;
 
-// A v13 declaration can coexist with an ordinary fallback of the same name.
-// The role belongs to the selected instance, even when it has no bindings.
-#[derive(Clone, Copy)]
-pub(crate) struct SelectedPeers<'a> {
-    snapshot: &'a Value,
-    bindings: Option<&'a graph::InstancePeers>,
-}
-
-impl SelectedPeers<'_> {
-    pub(crate) fn direct(self, name: &str) -> Option<bool> {
-        if let Some(peers) = self.bindings
-            && let Some(binding) = peers.get(name)
-        {
-            return Some(matches!(binding, graph::PeerBinding::Direct));
-        }
-        graph::dependency(self.snapshot, name).map(|_| false)
-    }
-}
-
 struct Origin {
     side: usize,
     original: String,
@@ -129,9 +110,13 @@ impl<'a> Merger<'a> {
         }
     }
 
-    pub(crate) fn selected_peers(&self, side: usize, key: &str) -> Option<SelectedPeers<'a>> {
+    pub(crate) fn selected_peers(
+        &self,
+        side: usize,
+        key: &str,
+    ) -> Option<graph::SelectedPeers<'a>> {
         let table = self.binding_graphs[side].selections?;
-        Some(SelectedPeers {
+        Some(graph::SelectedPeers {
             snapshot: self.documents[side]?["snapshots"].get(key)?,
             bindings: table.get(key),
         })

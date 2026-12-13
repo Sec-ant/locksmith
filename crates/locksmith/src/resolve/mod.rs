@@ -462,12 +462,11 @@ fn resolve_sources(
         )?;
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);
-        drop(peers);
         finalize_project(
             &mut output,
             context,
             &sources,
-            docs,
+            &peers,
             branch_order,
             extended,
             lockfile_dir,
@@ -526,11 +525,12 @@ fn finalize_project(
     output: &mut Value,
     context: &MergeContext<'_>,
     sources: &GraphSources<'_>,
-    docs: [&Value; 3],
+    peers: &peer::Merger<'_>,
     branch_order: [usize; 3],
     extended: bool,
     lockfile_dir: Option<&std::path::Path>,
 ) -> Result<(), LockfileError> {
+    let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
     if !sources.repair {
@@ -577,6 +577,14 @@ fn finalize_project(
         &sources.final_rules,
         lockfile_dir,
         None,
+        |key| {
+            peers
+                .origin_side(key)
+                .into_iter()
+                .chain(sources.order)
+                .find_map(|side| peers.selected_peers(side, peers.origin_key(key)))
+                .and_then(|row| row.bindings)
+        },
     )?
     .apply(output);
     graph::prune(output, DocumentKind::Project, None)?;

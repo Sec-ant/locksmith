@@ -1378,12 +1378,13 @@ fn an_injected_directory_tracks_removals_additions_and_dependency_group_changes(
             json!({"dependencies":{"new":"1.0.0"},"optionalDependencies":{"move":"1.0.0"}});
         let doc = json!({"lockfileVersion":"13.0","settings":settings,"projects":{".":root,"lib":member},
         "packages":{
-            "lib@file:lib":{"dependencies":{"old":"1.0.0","move":"1.0.0"}},
+            "lib@file:lib":{"peerDependencies":{"new":{"specifier":"*","optional":true}},"dependencies":{"old":"1.0.0","move":"1.0.0"}},
             "old@1.0.0":{"integrity":"sha512-old"},"new@1.0.0":{"integrity":"sha512-new"},
             "move@1.0.0":{"integrity":"sha512-move"}
         }});
         let input = lock(doc.clone());
         let mut manifest = member;
+        manifest["peerDependenciesMeta"] = json!({"new":{"optional":true}});
         manifest["name"] = "lib".into();
         manifest["version"] = "1.0.0".into();
         let manifests = BTreeMap::from([(".".into(), root), ("lib".into(), manifest)]);
@@ -1562,11 +1563,14 @@ fn an_importer_pin_cannot_substitute_for_a_different_directory_request() {
             "dependencies":{"a":"^2"},"optionalDependencies":{"a":"^1"}}),
         ),
     ]);
-    let repair = |lib: Value| {
-        let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
+    let document = |lib: Value| {
+        json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
             "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
             "projects":{".":root,"lib":{"optionalDependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}},
-            "packages":{"lib@file:lib":lib, "a@1.0.0":{"integrity":"sha512-a","optional":true}}});
+            "packages":{"lib@file:lib":lib, "a@1.0.0":{"integrity":"sha512-a","optional":true}}})
+    };
+    let repair = |lib: Value| {
+        let doc = document(lib);
         locksmith::repair(
             &doc.to_string(),
             &locksmith::RepairContext {
@@ -1594,8 +1598,29 @@ fn an_importer_pin_cannot_substitute_for_a_different_directory_request() {
             .get("optionalDependencies")
             .is_none()
     );
-    let conflict =
-        repair(json!({"optionalDependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}));
+    let stale = json!({"optionalDependencies":{"a":{"specifier":"^1","version":"1.0.0"}}});
+    let input = lock(document(stale.clone()));
+    let merged = locksmith::merge(
+        &input,
+        &input,
+        &input,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &cfg,
+            configurations: [&cfg; 3],
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    );
+    assert!(
+        matches!(
+            merged,
+            Err(locksmith::LockfileError::ResolutionRequired { .. })
+        ),
+        "{merged:?}"
+    );
+    let conflict = repair(stale);
     assert!(
         matches!(
             conflict,
@@ -1832,12 +1857,14 @@ fn a_directory_uses_its_importer_when_the_artifact_or_local_version_is_unverifie
     let root =
         json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
     let manifest = json!({"name":"lib","version":"1.0.0","dependencies":{"a":"^1","b":right},
+        "peerDependenciesMeta":{"b":{"optional":true}},
         "dependenciesMeta":{"a":{"injected":true}}});
     let manifests = BTreeMap::from([(".".into(), root.clone()), ("lib".into(), manifest)]);
     let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
         "dedupeInjectedDeps":false,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
         "projects":{".":root,"lib":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0","injected":true},"b":right}}},
-        "packages":{"lib@file:lib":{"dependencies":{
+        "packages":{"lib@file:lib":{"peerDependencies":{"b":{"specifier":"*","optional":true}},
+            "dependencies":{
                 "a":{"specifier":"^1","version":"file:vendor","injected":true},
                 "b":{"specifier":right,"version":wrong}}},
             "a@file:vendor":{"dependencies":{}},"a@1.0.0":{"integrity":"sha512-a"},

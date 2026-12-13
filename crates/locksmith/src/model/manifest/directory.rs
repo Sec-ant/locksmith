@@ -107,11 +107,8 @@ pub(crate) fn directory_specifiers(
                 group
             };
             let recorded = &package["specifiers"][target][name];
-            // A peer can shadow a declared child without leaving an
-            // ordinary pin in the original 12.19 encoding.
-            if pins_only && recorded.is_null() && package["peerDependencies"].get(name).is_some() {
-                continue;
-            }
+            // Only an instance's selected peer can shadow this declaration.
+            // Keep it here for variants which still use the ordinary child.
             // pnpm can record a workspace-relative override as an absolute path.
             let same_override = replacement.is_some_and(|raw| {
                 ["file:", "link:"].iter().any(|&prefix| {

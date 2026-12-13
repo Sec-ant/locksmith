@@ -50,12 +50,13 @@ impl Changes {
     }
 }
 
-pub(crate) fn reconcile(
+pub(crate) fn reconcile<'a>(
     document: &Value,
     manifests: &BTreeMap<String, Value>,
     rules: &manifest::Overrides<'_>,
     lockfile_dir: Option<&Path>,
     scope: Option<&graph::DependencyClosure>,
+    selected: impl Fn(&str) -> Option<&'a graph::InstancePeers>,
 ) -> Result<Changes, LockfileError> {
     let mut changes = Changes::default();
     if !schema::is_v13(document) {
@@ -101,13 +102,16 @@ pub(crate) fn reconcile(
         let before = &package["specifiers"];
         let directory = Directory {
             document,
-            package,
             manifest: &manifests[id.as_str()],
             id,
             root: lockfile_dir,
             pins_only: early,
         };
-        let peer = |name: &str| graph::declares_peer(document, package, name);
+        let roles = graph::SelectedPeers {
+            snapshot: original,
+            bindings: selected(key),
+        };
+        let peer = |name: &str| directory.peer_replaces_child(roles, name);
         let mut body = Cow::Borrowed(original);
         for (group, name, _) in graph::dep_edges(original) {
             if !peer(name)

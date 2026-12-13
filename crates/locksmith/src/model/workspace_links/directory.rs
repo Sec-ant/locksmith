@@ -11,7 +11,6 @@ const GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
 
 pub(crate) struct Directory<'a> {
     pub(crate) document: &'a Value,
-    pub(crate) package: &'a Value,
     pub(crate) manifest: &'a Value,
     pub(crate) id: &'a str,
     pub(crate) root: Option<&'a Path>,
@@ -24,6 +23,7 @@ impl FrozenWorkspace<'_> {
         document: &Value,
         overrides: &manifest::Overrides<'_>,
         lockfile_dir: Option<&Path>,
+        bindings: Option<&graph::PeerSelections>,
     ) -> Result<(), LockfileError> {
         // Migrated directories without recorded inputs need no disk access.
         let mut directories: BTreeMap<_, _> = graph::section(document, "packages")
@@ -39,7 +39,10 @@ impl FrozenWorkspace<'_> {
         }
         for key in graph::reachable(document).snapshots {
             if let Some((_, variants)) = directories.get_mut(pin::package_key(&key)) {
-                variants.push(&document["snapshots"][&key]);
+                variants.push(graph::SelectedPeers {
+                    snapshot: &document["snapshots"][&key],
+                    bindings: bindings.and_then(|table| table.get(&key)),
+                });
             }
         }
         for (key, (package, variants)) in directories {
@@ -65,10 +68,9 @@ impl FrozenWorkspace<'_> {
             let config = self.links.config;
             let pins_only = config.runner_semantics().v13_directory_pins_only()
                 || (config.pnpm_version.is_none()
-                    && looks_like_early_directory(document, package, variants[0]));
+                    && looks_like_early_directory(document, package, variants[0].snapshot));
             let directory = Directory {
                 document,
-                package,
                 manifest,
                 id: &id,
                 root: lockfile_dir,
@@ -111,12 +113,27 @@ fn bare_path(spec: &str) -> bool {
 }
 
 impl Directory<'_> {
+    pub(crate) fn peer_replaces_child(
+        &self,
+        selected: graph::SelectedPeers<'_>,
+        name: &str,
+    ) -> bool {
+        // pnpm's peer_shadowed_dependency_names also hides a required peer
+        // supplied by auto-install before the snapshot has an edge.
+        selected.direct(name).unwrap_or_else(|| {
+            self.document["settings"]["autoInstallPeers"] == true
+                && self.manifest["peerDependencies"].get(name).is_some()
+                && self.manifest["peerDependenciesMeta"][name]["optional"] != true
+        })
+    }
+
     fn check_targets(
         &self,
         workspace: &FrozenWorkspace<'_>,
         declared: &Value,
-        snapshot: &Value,
+        selected: graph::SelectedPeers<'_>,
     ) -> Result<(), LockfileError> {
+        let snapshot = selected.snapshot;
         let error = |name: &str| {
             mismatch(
                 self.id,
@@ -124,7 +141,7 @@ impl Directory<'_> {
                 format!("{name}: directory snapshot differs from the manifest"),
             )
         };
-        let is_peer = |name: &str| graph::declares_peer(self.document, self.package, name);
+        let is_peer = |name: &str| self.peer_replaces_child(selected, name);
         for group in GROUPS {
             if self.pins_only {
                 for (name, _) in graph::section(snapshot, group).into_iter().flatten() {

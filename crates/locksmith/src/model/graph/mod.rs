@@ -25,6 +25,25 @@ use crate::{
     model::patch, model::pin, model::schema, model::schema::check_package_peers,
 };
 
+// A v13 declaration can coexist with an ordinary fallback of the same name.
+// The role belongs to the selected instance, even when it has no bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedPeers<'a> {
+    pub(crate) snapshot: &'a Value,
+    pub(crate) bindings: Option<&'a InstancePeers>,
+}
+
+impl SelectedPeers<'_> {
+    pub(crate) fn direct(self, name: &str) -> Option<bool> {
+        if let Some(peers) = self.bindings
+            && let Some(binding) = peers.get(name)
+        {
+            return Some(matches!(binding, PeerBinding::Direct));
+        }
+        dependency(self.snapshot, name).map(|_| false)
+    }
+}
+
 pub(crate) const DEPENDENCIES: [&str; 5] = [
     "dependencies",
     "devDependencies",

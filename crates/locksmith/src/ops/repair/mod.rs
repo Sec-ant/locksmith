@@ -356,6 +356,10 @@ impl RepairInput {
                     &crate::model::manifest::Overrides::new(&result, context.configuration),
                     self.lockfile_dir.as_deref(),
                     Some(scope.closure()),
+                    |key| {
+                        lock.peer_selections(DocumentKind::Project)
+                            .and_then(|t| t.get(key))
+                    },
                 )?
             } else {
                 resolve::directories::Changes::default()

@@ -437,7 +437,12 @@ impl Lockfile {
             )?;
         }
         if schema::is_v13(document) {
-            workspace.check_directories(document, &overrides, lockfile_dir)?;
+            workspace.check_directories(
+                document,
+                &overrides,
+                lockfile_dir,
+                self.peer_selections(DocumentKind::Project),
+            )?;
         }
         Ok(document)
     }
