@@ -457,3 +457,29 @@ fn a_linked_peer_can_distinguish_variants_without_a_package_record() {
     }
     roundtrip(&input);
 }
+
+#[test]
+fn a_deduplicated_child_does_not_bind_its_provider_in_an_unbound_parent() {
+    for (limit, flat) in [(4, true), (4, false), (1000, false)] {
+        for host in ["real@1.0.0", "link:../host"] {
+            let mut doc = json!({
+                "lockfileVersion":"13.0",
+                "settings":{"dedupePeers":flat,"peersSuffixMaxLength":limit},
+                "projects":{".":{"dependencies":{"wrapper":"1.0.0"}}},
+                "packages":{
+                    "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"child":"1.0.0"},
+                        "peerDependencies":{"host":{"specifier":"*","version":host}},
+                        "unboundPeerDependencies":["x"]},
+                    "child@1.0.0":{"integrity":"sha512-child",
+                        "peerDependencies":{"x":{"specifier":"*","version":"1.0.0"}}},
+                    "x@1.0.0":{"integrity":"sha512-x"}
+                }
+            });
+            if host == "real@1.0.0" {
+                doc["packages"][host] = json!({"integrity":"sha512-host"});
+            }
+            let input = lock(doc);
+            roundtrip(&input);
+        }
+    }
+}

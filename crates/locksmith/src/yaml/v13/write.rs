@@ -55,6 +55,30 @@ fn inherited<'a>(doc: &'a Value, key: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+// A hashed suffix hides the number of bindings. Check whether the ones
+// already known account for the entire digest, including aliased providers.
+fn matches_digest(doc: &Value, key: &str, bindings: &Object) -> bool {
+    let snapshots = schema::section(doc, "snapshots");
+    let flat = doc["settings"]["dedupePeers"] == true;
+    let providers = bindings
+        .iter()
+        .map(|(name, dep)| {
+            let raw = version(dep).expect("resolved peer");
+            if let Some(path) = raw.strip_prefix("link:") {
+                return format!("{name}@{}", pin::link_path_peer_id(path));
+            }
+            let mut id = schema::snapshot_key(name, raw, snapshots);
+            if flat {
+                id.truncate(pin::package_key(&id).len());
+            }
+            id
+        })
+        .collect();
+    let mut suffix = String::new();
+    pin::append_v13_suffix(&mut suffix, providers, 0);
+    !suffix.is_empty() && key.ends_with(&suffix)
+}
+
 fn split_snapshot(
     doc: &Value,
     key: &str,
@@ -88,14 +112,7 @@ fn split_snapshot(
                         s.starts_with("link:") || pin::package_parts(pin::package_key(s)).is_some()
                     })
                 })
-                .or(hint)
-                .or_else(|| {
-                    if recorded.is_none() && tokens.as_ref().is_none_or(|list| !list.is_empty()) {
-                        inherited(doc, key, name)
-                    } else {
-                        None
-                    }
-                });
+                .or(hint);
             if let Some(pin) = reference {
                 bindings.insert(name.to_owned(), json!({"version":pin,"below":true}));
             } else {
@@ -131,6 +148,24 @@ fn split_snapshot(
         if deps.is_empty() {
             data.remove(group);
         }
+    }
+    // A deduplicated child can have a provider that is absent from this
+    // parent. Follow its edges only for groups still missing from the key.
+    if !unbound.is_empty()
+        && recorded.is_none()
+        && tokens.as_ref().map_or_else(
+            || !matches_digest(doc, key, &bindings),
+            |groups| groups.len() > bindings.len(),
+        )
+    {
+        unbound.retain(|name| {
+            if let Some(pin) = inherited(doc, key, name) {
+                bindings.insert(name.clone(), json!({"version":pin,"below":true}));
+                false
+            } else {
+                true
+            }
+        });
     }
     put(&mut data, PEERS, bindings);
     data.insert(
