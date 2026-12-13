@@ -934,3 +934,84 @@ fn directory_pins_do_not_reinterpret_a_recorded_link_relative_to_the_package() {
     check("link:/workspace/member", "link:member").unwrap();
     assert!(check("link:../member", "link:../member").is_err());
 }
+
+#[test]
+fn injected_member_links_keep_their_project_and_snapshot_roots_after_merge_or_repair() {
+    for (runner, spec, pin) in [
+        ("12.19.0", "link:../member", "link:../member"),
+        ("12.29.0", "workspace:../member", "link:../member"),
+        ("12.29.0", "link:../member", "link:lib"),
+    ] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let mut settings = json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false});
+        let recorded = if runner == "12.19.0" {
+            json!(pin)
+        } else {
+            settings = json!({"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":false,
+                "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false});
+            json!({"specifier":spec,"version":pin})
+        };
+        let root = json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}}});
+        let doc = json!({"lockfileVersion":"13.0","settings":settings,"projects":{
+            ".":root,"lib":{"dependencies":{"member":spec}},"member":{"name":"member"}
+        },"packages":{"lib@file:lib":{"dependencies":{"member":recorded}}}});
+        let manifests = BTreeMap::from([
+            (".".into(), root),
+            (
+                "lib".into(),
+                json!({"name":"lib","version":"1.0.0","dependencies":{"member":spec}}),
+            ),
+            ("member".into(), json!({"name":"member","version":"1.0.0"})),
+        ]);
+        let check = |input: &Lockfile| {
+            input.validate_workspace(
+                &manifests,
+                &BTreeSet::new(),
+                &config,
+                &BTreeMap::new(),
+                Default::default(),
+                |_| unreachable!(),
+            )
+        };
+        let input = lock(doc.clone());
+        assert!(check(&input).is_err());
+        let ctx = locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let merged = locksmith::merge(&input, &input, &input, Some(&ctx)).unwrap();
+        let repaired = locksmith::repair(
+            &doc.to_string(),
+            &locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        for result in [merged, repaired] {
+            let installed = Lockfile::parse(&roundtrip(&result)).unwrap();
+            check(&installed).unwrap();
+            let project = installed.project().unwrap();
+            assert_eq!(
+                project["importers"]["lib"]["dependencies"]["member"]["version"],
+                "link:../member"
+            );
+            assert_eq!(
+                project["snapshots"]["lib@file:lib"]["dependencies"]["member"],
+                "link:member"
+            );
+        }
+    }
+}

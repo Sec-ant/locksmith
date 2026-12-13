@@ -181,6 +181,92 @@ fn link_directory(id: &str, package: &Value) -> String {
     }
 }
 
+pub(crate) struct DirectoryLink {
+    snapshot: String,
+    group: &'static str,
+    name: String,
+    target: String,
+    pins_only: bool,
+}
+
+impl DirectoryLink {
+    pub(crate) fn apply(self, document: &mut Value) {
+        if self.pins_only {
+            let package = pin::package_key(&self.snapshot);
+            document["packages"][package]["specifiers"][self.group][&self.name] =
+                self.target.clone().into();
+        }
+        document["snapshots"][self.snapshot][self.group][self.name] = self.target.into();
+    }
+}
+
+// pnpm checks an injected member's local declaration from its own directory
+// but its snapshot from the lockfile root (directory_deps/spec.rs). An
+// importer link copied verbatim into a snapshot can point at another package.
+// Require the project pin, declaration and target project to agree.
+pub(crate) fn misplaced_directory_links<'a>(
+    document: &Value,
+    config: &WorkspaceConfig,
+    snapshots: impl IntoIterator<Item = &'a String>,
+) -> Vec<DirectoryLink> {
+    let mut edits = Vec::new();
+    if !super::schema::is_v13(document) {
+        return edits;
+    }
+    let pins_only = config.runner_semantics().v13_directory_pins_only();
+    for key in snapshots {
+        let package = &document["packages"][pin::package_key(key)];
+        let Some(dir) = package["resolution"]["directory"].as_str() else {
+            continue;
+        };
+        let id = graph::linked_importer(".", dir);
+        let project = &document["importers"][&id];
+        for group in ["dependencies", "optionalDependencies"] {
+            for (name, value) in graph::section(&document["snapshots"][key], group)
+                .into_iter()
+                .flatten()
+            {
+                let child = &project[group][name];
+                let link_path = |value: &Value| {
+                    value
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("link:"))
+                        .map(local_path_identity)
+                };
+                let (
+                    Some(LocalPathIdentity::Workspace(actual)),
+                    Some(LocalPathIdentity::Workspace(relative)),
+                ) = (link_path(value), link_path(&child["version"]))
+                else {
+                    continue;
+                };
+                let spec = &child["specifier"];
+                let request = spec.as_str().and_then(|s| {
+                    s.strip_prefix("link:")
+                        .or_else(|| s.strip_prefix("workspace:").filter(|s| s.starts_with('.')))
+                });
+                if package["peerDependencies"].get(name).is_some()
+                    || &package["specifiers"][group][name] != if pins_only { value } else { spec }
+                    || !request.is_some_and(|request| same_path_target(&relative, request))
+                {
+                    continue;
+                }
+                let target = graph::linked_importer(&id, &relative);
+                if target != actual && document["importers"].get(&target).is_some() {
+                    edits.push(DirectoryLink {
+                        snapshot: key.clone(),
+                        group,
+                        name: name.clone(),
+                        target: format!("link:{target}"),
+                        pins_only,
+                    });
+                }
+            }
+        }
+    }
+    edits
+}
+
 type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
 
 pub(crate) struct FrozenWorkspace<'a> {
@@ -370,7 +456,8 @@ impl<'a> FrozenWorkspace<'a> {
             if resolution["type"] != "directory"
                 || package.get("specifiers").is_none()
                 || !reachable
-                    .get_or_init(|| graph::reachable(document).packages)
+                    .get_or_init(|| graph::reachable(document))
+                    .packages
                     .contains(key)
             {
                 continue;
@@ -395,6 +482,19 @@ impl<'a> FrozenWorkspace<'a> {
                 lockfile_dir,
                 self,
             )?;
+        }
+        if let Some(closure) = reachable.get()
+            && let Some(edit) =
+                misplaced_directory_links(document, self.links.config, &closure.snapshots).first()
+        {
+            return Err(mismatch(
+                &edit.snapshot,
+                "workspace",
+                format!(
+                    "{}: expected snapshot link {} relative to the lockfile",
+                    edit.name, edit.target
+                ),
+            ));
         }
         Ok(())
     }
