@@ -328,18 +328,27 @@ fn composing_a_project_with_directives_ends_the_preceding_document() {
     let project = format!(
         "{env}...\n%YAML 1.2\n---\nlockfileVersion: '13.0'\nprojects: {{.: {{}}, app: {{}}}}\n"
     );
-    for end in ["", "... # done\n"] {
-        let changed =
-            format!("{env}extra: 1\n{end}---\nlockfileVersion: '13.0'\nprojects: {{.: {{}}}}\n");
-        let merged = merge(base.as_str(), changed.as_str(), project.as_str(), None).unwrap();
-        let text = merged.to_yaml(Default::default()).unwrap();
-        let reparsed = Lockfile::parse(&text).unwrap();
-        assert_eq!(reparsed.project(), merged.project());
-        assert_eq!(reparsed.environment(), merged.environment());
-        assert_eq!(
-            text.lines().filter(|line| line.starts_with("...")).count(),
-            1
-        );
+    let bare_cr = project
+        .replace("%YAML", "# preamble\n%YAML")
+        .replace('\n', "\r");
+    for project in [project, bare_cr] {
+        for end in ["", "... # done\n"] {
+            let changed = format!(
+                "{env}extra: 1\n{end}---\nlockfileVersion: '13.0'\nprojects: {{.: {{}}}}\n"
+            );
+            let merged = merge(base.as_str(), changed.as_str(), project.as_str(), None).unwrap();
+            let text = merged.to_yaml(Default::default()).unwrap();
+            let reparsed = Lockfile::parse(&text).unwrap();
+            assert_eq!(reparsed.project(), merged.project());
+            assert_eq!(reparsed.environment(), merged.environment());
+            assert_eq!(
+                text.split(['\r', '\n'])
+                    .filter(|line| line.starts_with("..."))
+                    .count(),
+                1,
+                "{text}"
+            );
+        }
     }
 }
 
@@ -384,8 +393,10 @@ fn duplicate_bootstrap_recovery_preserves_a_directive_led_project() {
 #[test]
 fn compact_resolutions_keep_fields_that_are_not_implied_by_the_locator() {
     let input = lock(
-        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"lib":"file:lib"}}},
-       "packages":{"lib@file:lib":{"resolution":{"type":"directory","directory":"lib","integrity":"sha512-local"}}}}),
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"lib":"file:lib","demo":"crate:demo","tool":"crate:tool"}}},
+       "packages":{"lib@file:lib":{"resolution":{"type":"directory","directory":"lib","integrity":"sha512-local"}},
+        "demo@crate:demo":{"resolution":{"integrity":"sha512-demo"}},
+        "tool@crate:tool":{"resolution":{"integrity":"sha512-tool","revision":"abc"}}}}),
     );
     let text = roundtrip(&input);
     let result = Lockfile::parse(&text).unwrap();
@@ -440,4 +451,79 @@ fn a_chain_of_distinct_unbound_peers_has_a_document_wide_budget() {
         err.to_string().contains("transitive peer expansion"),
         "{err}"
     );
+}
+
+#[test]
+fn bootstrap_recovery_retains_separate_directory_specifiers() {
+    let duplicate = concat!(
+        "lockfileVersion: '9.0'\nimporters: {.: {configDependencies: {}}}\n",
+        "packages:\n  a@1.0.0: {resolution: {integrity: sha512-a}}\n",
+        "snapshots:\n  a@1.0.0: {}\n  a@1.0.0: {}\n",
+        "---\nlockfileVersion: '13.0'\nsettings: {autoInstallPeers: true, excludeLinksFromLockfile: false}\n",
+        "projects: {.: {dependencies: {lib: 'file:lib'}}}\n",
+        "packages:\n  lib@file:lib:\n    specifiers: {dependencies: {a: '^1'}}\n",
+        "    dependencies: {a: 1.0.0}\n  a@1.0.0: {integrity: sha512-a}\n"
+    );
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.21.0".parse().unwrap(),
+    )
+    .unwrap();
+    let base = "lockfileVersion: '13.0'\nsettings: {autoInstallPeers: true, excludeLinksFromLockfile: false}\nprojects: {.: {}}\n";
+    let result = merge(
+        base,
+        duplicate,
+        base,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"file:lib"}}))]),
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    let text = result
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let project: serde_json::Value =
+        serde_saphyr::from_str(text.rsplit("---\n").next().unwrap()).unwrap();
+    assert_eq!(
+        project["packages"]["lib@file:lib"]["specifiers"]["dependencies"]["a"],
+        "^1"
+    );
+}
+
+#[test]
+fn transitive_peer_unions_count_distinct_children_before_deduplication() {
+    let mut doc = json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"top":"1.0.0"}}},
+        "packages":{"leaf@1.0.0":{"integrity":"sha512-leaf"},"top@1.0.0":{"integrity":"sha512-top"}}});
+    for i in 0..64 {
+        let peer = format!("peer-{i}-{}", "x".repeat(180));
+        doc["packages"]["leaf@1.0.0"]["peerDependencies"][peer] =
+            json!({"specifier":"*","optional":true});
+    }
+    // Repeated aliases of one child contribute its peer set once.
+    for i in 0..6400 {
+        doc["packages"]["top@1.0.0"]["dependencies"][format!("alias-{i}")] = "leaf@1.0.0".into();
+    }
+    Lockfile::parse(&doc.to_string()).unwrap();
+    // The same number of edges between distinct nodes repeatedly visit
+    // the same names, even though each final set contains only 64 peers.
+    for i in 0..80 {
+        doc["packages"][format!("child{i}@1.0.0")] =
+            json!({"integrity":"sha512-child","dependencies":{"leaf":"1.0.0"}});
+        let mut parent = json!({"integrity":"sha512-parent"});
+        for j in 0..80 {
+            parent["dependencies"][format!("child{j}")] = "1.0.0".into();
+        }
+        doc["packages"][format!("parent{i}@1.0.0")] = parent;
+        doc["projects"]["."]["dependencies"][format!("parent{i}")] = "1.0.0".into();
+    }
+    let err = Lockfile::parse(&doc.to_string()).unwrap_err();
+    assert!(err.to_string().contains("transitive peer unions"), "{err}");
 }

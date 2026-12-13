@@ -21,18 +21,14 @@ use std::{
 pub(crate) struct Bindings(BTreeMap<DocumentKind, Arc<Table>>);
 
 impl Bindings {
-    pub(crate) fn from_source(source: &Source) -> Self {
+    pub(crate) fn from_sources(sources: &[Arc<Source>]) -> Self {
         Self(
-            source
-                .v13
+            sources
                 .iter()
+                .flat_map(|source| &source.v13)
                 .map(|(&kind, hints)| (kind, hints.bindings.clone()))
                 .collect(),
         )
-    }
-
-    pub(in crate::yaml) fn insert(&mut self, kind: DocumentKind, hints: super::Hints) {
-        self.0.insert(kind, hints.bindings);
     }
 
     pub(crate) fn inherit(&mut self, kind: DocumentKind, source: &Self) {

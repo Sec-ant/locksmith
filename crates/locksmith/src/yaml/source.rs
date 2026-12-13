@@ -162,7 +162,59 @@ impl<'de> Deserialize<'de> for Entries {
     }
 }
 
+fn v13_range(text: &str, normalized: &str, mut range: Range<usize>) -> Range<usize> {
+    // v13 reuses only complete documents. Include a separator
+    // removed by document_ranges and restore original byte offsets.
+    let prefix = &normalized[..range.start];
+    let before = prefix.strip_suffix('\n').unwrap_or(prefix);
+    if let Some(last) = before.lines().next_back()
+        && last
+            .strip_prefix("---")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        range.start = before.len() - last.len();
+    }
+    if !std::ptr::eq(text, normalized) {
+        let offset = |n: usize| {
+            let mut pos = n + (text.len() - text.trim_start_matches('\u{feff}').len());
+            for (cr, _) in text.match_indices("\r\n") {
+                if cr >= pos {
+                    break;
+                }
+                pos += 1;
+            }
+            pos
+        };
+        return offset(range.start)..offset(range.end);
+    }
+    range
+}
+
 impl Source {
+    // A duplicate v9 snapshot invalidates only its own document. The v13
+    // companion has no alternatives and can keep its layout and selections.
+    pub(super) fn recovered_v13(
+        text: &str,
+        normalized: &str,
+        range: Range<usize>,
+        kind: DocumentKind,
+        document: Arc<Value>,
+        hints: super::v13::Hints,
+    ) -> Self {
+        let text = Arc::new(text[v13_range(text, normalized, range)].to_owned());
+        let layout = Layout {
+            text: text.clone(),
+            range: 0..text.len(),
+            ..Layout::default()
+        };
+        Self {
+            text,
+            documents: BTreeMap::from([(kind, document)]),
+            layouts: BTreeMap::from([(kind, layout)]),
+            v13: BTreeMap::from([(kind, hints)]),
+        }
+    }
+
     pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
         let normalized = match normalize_text(&text) {
@@ -196,34 +248,11 @@ impl Source {
             };
             let (kind, hints) = document_kind(&mut value, &documents)?;
             if value["lockfileVersion"] == "13.0" {
-                // v13 reuses only complete documents. Include a separator
-                // removed by document_ranges and restore original byte offsets.
-                let prefix = &normalized[..layout.range.start];
-                let before = prefix.strip_suffix('\n').unwrap_or(prefix);
-                if let Some(last) = before.lines().next_back()
-                    && last
-                        .strip_prefix("---")
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
-                {
-                    layout.range.start = before.len() - last.len();
-                }
-                if !Arc::ptr_eq(&text, &normalized) {
-                    let offset = |n: usize| {
-                        let mut pos = n + (text.len() - text.trim_start_matches('\u{feff}').len());
-                        for (cr, _) in text.match_indices("\r\n") {
-                            if cr >= pos {
-                                break;
-                            }
-                            pos += 1;
-                        }
-                        pos
-                    };
-                    layout = Layout {
-                        text: Arc::clone(&text),
-                        range: offset(layout.range.start)..offset(layout.range.end),
-                        ..Layout::default()
-                    };
-                }
+                layout = Layout {
+                    text: Arc::clone(&text),
+                    range: v13_range(&text, &normalized, layout.range),
+                    ..Layout::default()
+                };
                 v13.insert(kind, hints);
             }
             crate::model::schema::check_document_declarations(kind, &value)?;

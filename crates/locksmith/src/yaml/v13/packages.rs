@@ -244,9 +244,12 @@ pub(super) fn split(
 fn compact_resolution(key: &str, package: &mut Object) -> Result<()> {
     let mut resolution = take_map(package, "resolution")?;
     let locator = pin::package_parts(key).expect("package key").1;
-    if !resolution.contains_key("type")
-        || resolution["type"] == "binary"
-        || resolution["type"] == "crate"
+    // A crate locator with top-level integrity implies type: crate. An
+    // explicit, untyped resolution must stay explicit to suppress inference.
+    if (!resolution.contains_key("type") && !locator.starts_with("crate:"))
+        || resolution
+            .get("type")
+            .is_some_and(|kind| kind == "binary" || kind == "crate")
     {
         for field in ["integrity", "revision"] {
             // A revision alone cannot reconstruct a registry resolution.

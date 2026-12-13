@@ -91,7 +91,7 @@ impl TryFrom<String> for Lockfile {
         let source = Arc::new(Source::parse(text)?);
         Ok(Self {
             documents: source.documents.clone(),
-            bindings: v13::Bindings::from_source(&source),
+            bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
             sources: vec![source],
             preserve_baseline: false,
         })
@@ -755,13 +755,13 @@ impl Lockfile {
         max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let (documents, bindings) =
+        let (documents, sources) =
             crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
         Ok(Self {
             preserve_baseline: false,
             documents,
-            sources: Vec::new(),
-            bindings,
+            bindings: v13::Bindings::from_sources(&sources),
+            sources,
         })
     }
 

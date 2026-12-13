@@ -61,13 +61,13 @@ pub(super) fn needs_document_end(previous: &str, next: &str) -> bool {
     !previous.is_empty()
         && begins_with_directives(next)
         && !previous
-            .lines()
+            .split(['\r', '\n'])
             .rfind(|line| !blank_or_comment(line))
             .is_some_and(is_document_end)
 }
 
 fn begins_with_directives(part: &str) -> bool {
-    part.lines()
+    part.split(['\r', '\n'])
         .find(|line| !blank_or_comment(line))
         .is_some_and(|line| line.starts_with('%'))
 }

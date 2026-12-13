@@ -7,7 +7,7 @@ use petgraph::{
     algo::kosaraju_scc,
     graph::{DiGraph, NodeIndex},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Instances {
@@ -254,8 +254,13 @@ impl Instances {
         let graph = directed(&children[..self.roots]);
         let mut all = vec![Vec::new(); self.roots];
         let mut remaining = super::EXPANSION_LIMIT;
+        let mut union_budget = super::EXPANSION_LIMIT;
+        // All members of a completed component export the same set. Until
+        // then its internal edges contribute nothing to the union.
+        let mut exports = vec![(0, 0); self.roots];
         for component in kosaraju_scc(&graph) {
             let mut names = BTreeSet::new();
+            let mut visited = HashSet::new();
             for node in &component {
                 let i = node.index();
                 let (key, data) = &self.nodes[i];
@@ -268,7 +273,15 @@ impl Instances {
                     }
                 }
                 for &j in children[i].values() {
-                    names.extend(all[j].iter().copied());
+                    let (child, cost) = exports[j];
+                    if cost != 0 && visited.insert(child) {
+                        // Overlapping sets can be expensive even when the
+                        // deduplicated output is small. Charge before visiting.
+                        union_budget = union_budget
+                            .checked_sub(cost)
+                            .ok_or_else(|| invalid("transitive peer unions exceed 64 MiB"))?;
+                        names.extend(all[child].iter().copied());
+                    }
                 }
             }
             // An optional peer at every level of a chain produces quadratic
@@ -280,7 +293,9 @@ impl Instances {
             remaining = remaining
                 .checked_sub(bytes.saturating_mul(component.len()))
                 .ok_or_else(|| invalid("transitive peer expansion exceeds 64 MiB"))?;
+            let representative = component[0].index();
             for node in component {
+                exports[node.index()] = (representative, bytes);
                 all[node.index()].extend(names.iter().copied());
             }
         }
