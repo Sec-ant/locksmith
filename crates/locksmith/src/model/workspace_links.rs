@@ -189,12 +189,10 @@ fn directory_target<'d>(
     name: &str,
     version: &str,
 ) -> Option<(&'d str, &'d str)> {
-    let (key, _) = super::schema::resolve_snapshot_record(
-        name,
-        pin::SnapshotLocator::from_raw(version)?,
-        graph::section(document, "snapshots"),
-        &mut String::new(),
-    )?;
+    let reference = pin::SnapshotLocator::from_raw(version)?;
+    let snapshots = graph::section(document, "snapshots");
+    let (key, _) =
+        super::schema::resolve_snapshot_record(name, reference, snapshots, &mut String::new())?;
     let (package, locator) = pin::package_parts(key.into_str())?;
     let resolution = &document["packages"][key.package().as_str()]["resolution"];
     if resolution["type"] != "directory" {

@@ -1729,7 +1729,7 @@ fn convergence_keeps_the_installed_peer_of_an_adopted_consumer() {
 fn adding_a_consumer_during_a_provider_change_keeps_its_indirect_peers() {
     for (limit, flat, count) in [(1000, false, 0), (0, false, 0), (0, true, 13)] {
         let manifest = |install: bool, host: &str| {
-            let mut deps = json!({"host":host,"local":"link:local","alias":"npm:provider@1.0.0"});
+            let mut deps = json!({"host":host,"local":"link:local","tool":"1.0.0"});
             if install {
                 deps["wrapper"] = "1.0.0".into();
             }
@@ -1743,8 +1743,9 @@ fn adding_a_consumer_during_a_provider_change_keeps_its_indirect_peers() {
                 "lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":limit,
                     "autoInstallPeers":true,"excludeLinksFromLockfile":false},
                 "projects":{".":manifest(install,host)},
-                "packages":{format!("host@{host}"):{"integrity":format!("sha512-host-{host}")},
-                   "provider@1.0.0":{"integrity":"sha512-provider"}}
+                "packages":{format!("host@{host}"):{"integrity":format!("sha512-host-{host}"),
+                    "peerDependencies":{"tool":{"specifier":"*","version":"1.0.0"}}},
+                   "tool@1.0.0":{"integrity":"sha512-tool"}}
             });
             if flat {
                 doc["settings"]["dedupePeers"] = true.into();
@@ -1760,7 +1761,7 @@ fn adding_a_consumer_during_a_provider_change_keeps_its_indirect_peers() {
                 pkgs["wrapper@1.0.0"] = json!({"integrity":"sha512-wrapper",
                     "dependencies":{"inner":"1.0.0","bridge":"1.0.0","vendor":"link:vendor","fallback":"1.0.0"},
                     "peerDependencies":{"host":{"version":host,"below":true},"local":{"specifier":"*","version":"link:local"},
-                      "alias":{"specifier":"*","version":"provider@1.0.0"},"fallback":"*"}});
+                      "fallback":"*"}});
                 for i in 0..count {
                     pkgs["wrapper@1.0.0"]["peerDependencies"][format!("p{i}")] =
                         json!({"specifier":"*","version":"1.0.0"});

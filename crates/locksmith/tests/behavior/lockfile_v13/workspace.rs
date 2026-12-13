@@ -1294,6 +1294,8 @@ fn directory_targets_use_the_catalog_range_and_real_local_member() {
     assert!(check("catalog:", "2.0.0", "1.0.0", false).is_err());
     check("workspace:../member", "link:member", "1.0.0", false).unwrap();
     check("workspace:../member", "file:member", "1.0.0", true).unwrap();
+    assert!(check("workspace:../member", "1.0.0", "1.0.0", true).is_err());
+    assert!(check("workspace:../member", "file:missing", "1.0.0", true).is_err());
     assert!(check("workspace:../member", "link:member", "1.0.0", true).is_err());
     assert!(check("workspace:../member", "file:member", "1.0.0", false).is_err());
     check("../member", "file:member", "1.0.0", true).unwrap();
@@ -1477,15 +1479,31 @@ fn a_directory_peer_can_supply_a_declared_child_without_an_ordinary_pin() {
     let input = lock(json!({"lockfileVersion":"13.0",
         "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
         "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
-        "projects":{".":root},"packages":{
+        "projects":{".":root,"lib":{"dependencies":{"host":{"specifier":"^2","version":"2.0.0"}}}},"packages":{
            "lib@file:lib":{"dependencies":{"host":{"specifier":"^2","version":"1.0.0"}},
               "peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},
-           "host@1.0.0":{"integrity":"sha512-host"}
+           "host@1.0.0":{"integrity":"sha512-host"},"host@2.0.0":{"integrity":"sha512-host-2"}
         }
     }));
-    let manifests = BTreeMap::from([(".".into(), root)]);
-    input.validate_workspace(&manifests,&BTreeSet::new(),&cfg,&BTreeMap::new(),Default::default(),|_|Ok(Some(
-        json!({"name":"lib","dependencies":{"host":"^2"},"peerDependencies":{"host":"*"}})))).unwrap();
+    // The member itself selects 2, while the injected copy gets the
+    // consuming project's host 1 through its peer declaration.
+    let manifests = BTreeMap::from([
+        (".".into(), root),
+        (
+            "lib".into(),
+            json!({"name":"lib","dependencies":{"host":"^2"},"peerDependencies":{"host":"*"}}),
+        ),
+    ]);
+    input
+        .validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| unreachable!(),
+        )
+        .unwrap();
     let repaired = locksmith::repair(
         &input.to_yaml(Default::default()).unwrap(),
         &locksmith::RepairContext {
