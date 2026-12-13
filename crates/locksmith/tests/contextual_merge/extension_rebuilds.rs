@@ -301,6 +301,13 @@ fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
         let before = WorkspaceConfig::default();
         let after = cfg(&json!({"packageExtensions":{"lib@1":{group:{"extra":"1.0.0"}}}}));
         let (source, donor) = transitive_peer_inputs(".");
+        // With addMissingPeerTypes, pnpm also records a missing optional
+        // type peer. Both ancestors must inherit it, without binding it.
+        let mut doc = donor.project().unwrap().clone();
+        let extra = &mut doc["packages"]["extra@1.0.0"];
+        extra["peerDependencies"]["@types/b"] = "*".into();
+        extra["peerDependenciesMeta"] = json!({"@types/b":{"optional":true},"b":{"optional":true}});
+        let donor = Lockfile::parse(&doc.to_string()).unwrap();
         let manifests = BTreeMap::from([(
             ".".into(),
             json!({"dependencies":{"wrapper":"1.0.0","a":"2.0.0","b":"2.0.0"}}),
@@ -327,6 +334,16 @@ fn added_extensions_rebuild_parent_instances_with_new_transitive_peers() {
             doc["importers"]["."]["dependencies"]["wrapper"]["version"],
             "1.0.0(a@2.0.0)(b@2.0.0)"
         );
+        for (name, expected) in [
+            ("lib", json!(["@types/b", "b"])),
+            ("wrapper", json!(["@types/b", "a", "b"])),
+        ] {
+            let key = format!("{name}@1.0.0(a@2.0.0)(b@2.0.0)");
+            assert_eq!(
+                doc["snapshots"][key]["transitivePeerDependencies"],
+                expected
+            );
+        }
         assert_eq!(
             doc["snapshots"]["lib@1.0.0(a@2.0.0)(b@2.0.0)"][group]["extra"],
             "1.0.0(b@2.0.0)"

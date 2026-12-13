@@ -351,14 +351,28 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
             }
         }
         let mut unbound = BTreeSet::new();
+        let required = self.required.get(key);
         for name in input.names {
-            if bindings.contains_key(name)
-                && let Some(provider) = self.environments.get(scope, name)
+            let Some(binding) = bindings.get_mut(name) else {
+                continue;
+            };
+            if let Some(provider) = self.environments.get(scope, name) {
+                provider.clone_into(binding);
+            } else if required.is_none_or(|peers| !peers.contains_key(name))
+                && self.policy.optional_peer_scope == crate::OptionalPeerScope::Project
+                && self.packages[package_key(key)]["peerDependenciesMeta"][name]["optional"] == true
+                && !binding.starts_with("link:")
+                && !self
+                    .project
+                    .contains(&graph::snapshot_key(name, binding, Some(self.snapshots)))
             {
-                bindings.insert(name.clone(), provider.to_owned());
+                // The parent lost an optional provider. A borrowed descendant
+                // must not keep the binding from a different project.
+                bindings.remove(name);
+                unbound.insert(name.clone());
             }
         }
-        for (name, evidence) in self.required.get(key).into_iter().flatten() {
+        for (name, evidence) in required.into_iter().flatten() {
             if let Some(provider) = self.environments.get(scope, name) {
                 bindings.insert(name.clone(), provider.to_owned());
                 continue;

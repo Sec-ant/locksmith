@@ -566,7 +566,22 @@ fn resolve_locked_declaration(
         let resolved = peers
             .recontextualize_source(candidate_side, candidate.as_str(), &bindings, previous)
             .and_then(|key| peers.repatch(candidate_side, &key, hash))?;
-        let required = bindings.into_keys().collect::<BTreeSet<_>>();
+        let mut required = bindings.into_keys().collect::<BTreeSet<_>>();
+        // Unbound optional peers (including generated @types peers) are
+        // inherited requirements too, even though no provider names them.
+        let package = &source["packages"][candidate.package().as_str()];
+        let snapshot = &source["snapshots"][candidate.as_str()];
+        for (peer, meta) in graph::section(package, "peerDependenciesMeta")
+            .into_iter()
+            .flatten()
+        {
+            if meta["optional"] == true
+                && package["peerDependencies"].get(peer).is_some()
+                && graph::dependency(snapshot, peer).is_none()
+            {
+                required.insert(peer.clone());
+            }
+        }
         Some((pin::reference(name, &resolved), required))
     };
     // Recover the exact recorded instance from its own source, rather than
