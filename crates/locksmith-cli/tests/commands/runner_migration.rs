@@ -307,12 +307,18 @@ fn a_runner_registry_source_change_requires_the_same_effective_endpoint() {
 
 #[test]
 fn converge_ignores_only_the_runner_supplied_hook_environment() {
-    let repo = Repo::new();
-    repo.write("pnpm-workspace.yaml", "packages: []\npmOnFail: ignore\n");
     for edit in [
         "",
         "if (config.pmOnFail === 'warn') config.extraEnv = {EXTRA:'changed'}",
+        "if (config.pmOnFail === 'warn') config.extraEnv = {npm_command:'install'}",
+        "if (config.pmOnFail === 'warn') config.extraEnv.npm_command = 'install'",
+        "if (config.pmOnFail === 'warn') { delete config.extraEnv.npm_command; config.extraEnv.npm_command = 'install' }",
     ] {
+        let repo = Repo::new();
+        repo.write(
+            "pnpm-workspace.yaml",
+            "packages: []\npmOnFail: ignore\nextraEnv: {EXTRA: declared}\n",
+        );
         let source =
             format!("exports.hooks = {{ updateConfig(config) {{ {edit}; return config }} }}");
         repo.write(".pnpmfile.cjs", &source);
@@ -330,7 +336,10 @@ fn converge_ignores_only_the_runner_supplied_hook_environment() {
             r#"{"private":true,"packageManager":"pnpm@13.0.0-alpha.0"}"#,
         );
         if !edit.is_empty() {
-            repo.write("pnpm-workspace.yaml", "packages: []\npmOnFail: warn\n");
+            repo.write(
+                "pnpm-workspace.yaml",
+                "packages: []\npmOnFail: warn\nextraEnv: {EXTRA: declared}\n",
+            );
         }
         let installed = json!({"lockfileVersion":"13.0",
             "settings":{"addMissingPeerTypes":true,"autoDedupe":true,"autoInstallPeers":true,"dedupeInjectedDeps":true,

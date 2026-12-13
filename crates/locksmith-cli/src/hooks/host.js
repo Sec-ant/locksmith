@@ -256,8 +256,18 @@
       // Native pnpm supplies its install environment to the first hook.
       // Subsequent hooks see the settings returned by the preceding one.
       const declaredEnv = config.extraEnv
-      const installEnv = major === 12 && minor < 8 ? {} : {npm_command: 'install'}
-      if (major >= 12) config.extraEnv = {...installEnv}
+      let edited = false
+      const installEnv = new Proxy(major === 12 && minor < 8 ? {} : {npm_command: 'install'}, {
+        defineProperty(target, key, desc) {
+          edited = true
+          return Reflect.defineProperty(target, key, desc)
+        },
+        deleteProperty(target, key) {
+          edited = true
+          return Reflect.deleteProperty(target, key)
+        }
+      })
+      if (major >= 12) config.extraEnv = installEnv
       for (const h of chain) {
         const values = {...config, dir: cwd, lockfileDir: cwd}
         const options = installOptions(values, 'updateConfig', true, __copiesConfig(functionSource(h.exported.updateConfig)))
@@ -269,7 +279,7 @@
       }
       // An unchanged install environment belongs to the invocation. Only
       // workspace declarations or hook edits participate in convergence.
-      if (major >= 12 && JSON.stringify(config.extraEnv) === JSON.stringify(installEnv)) {
+      if (config.extraEnv === installEnv && !edited) {
         if (declaredEnv === undefined) delete config.extraEnv
         else config.extraEnv = declaredEnv
       }
