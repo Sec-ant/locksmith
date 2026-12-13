@@ -2125,17 +2125,25 @@ fn duplicate_bootstrap_recovery_preserves_a_linked_manifest_error() {
 fn directory_reads_follow_only_the_remaining_dependencies() {
     use locksmith::{MergeContext, MergeTarget, RepairContext, RepairInput};
     let settings = json!({"lockfile":{"format":"v13"}});
-    for shared in [false, true] {
+    for remaining in [None, Some("a"), Some("parent")] {
         let mut root = json!({"dependencies":{"z":"file:vendor"}});
-        if shared {
-            root["dependencies"]["a"] = "file:vendor/old".into();
+        if let Some(name) = remaining {
+            root["dependencies"][name] = if name == "a" {
+                "file:vendor/old"
+            } else {
+                "file:parent"
+            }
+            .into();
         }
         let manifests = BTreeMap::from([(".".into(), root.clone())]);
-        let doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        let mut doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
             "projects":{".":root},"packages":{
                 "z@file:vendor":{"dependencies":{"a":{"specifier":"file:old","version":"file:vendor/old"}}},
                 "a@file:vendor/old":{"dependencies":{"b":{"specifier":"file:child","version":"file:vendor/old/child"}}},
                 "b@file:vendor/old/child":{}}});
+        if remaining == Some("parent") {
+            doc["packages"]["parent@file:parent"] = json!({"dependencies":{"a":{"specifier":"file:../vendor/old","version":"file:vendor/old"}}});
+        }
         let text = doc.to_string();
         let (configs, config, merge) = MergeTarget::Ours
             .workspace_configurations(
@@ -2162,13 +2170,21 @@ fn directory_reads_follow_only_the_remaining_dependencies() {
             patches: &patches,
             registry: None,
         };
-        let read = |id: &str| Ok((id == "vendor").then(|| json!({"name":"z","version":"1.0.0"})));
+        let read = |id: &str| {
+            Ok(match id {
+                "vendor" => Some(json!({"name":"z","version":"1.0.0"})),
+                "parent" => Some(
+                    json!({"name":"parent","version":"1.0.0","dependencies":{"a":"file:../vendor/old"}}),
+                ),
+                _ => None,
+            })
+        };
         let repaired = RepairInput::parse(&text)
             .unwrap()
             .apply_with_linked_manifests(&repair, read);
         let merged =
             merge.merge_with_linked_manifests(&context, &std::env::current_dir().unwrap(), read);
-        if shared {
+        if remaining.is_some() {
             let missing_child = |err: &locksmith::LockfileError| {
                 matches!(err, locksmith::LockfileError::ResolutionRequired { path, .. }
                     if path == &["packages", "a@file:vendor/old"])
@@ -2195,6 +2211,70 @@ fn directory_reads_follow_only_the_remaining_dependencies() {
                     .unwrap()
                     .len(),
                 1
+            );
+        }
+    }
+}
+
+#[test]
+fn early_directory_pins_are_shared_only_across_ordinary_children() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupeInjectedDeps":false,"autoInstallPeers":false,"resolvePeersFromWorkspaceRoot":false}),
+        &"12.19.0".parse().unwrap(),
+    )
+    .unwrap();
+    for root_supplies_peer in [true, false] {
+        let app = |direct: bool| {
+            let host = if direct { "1.0.0" } else { "2.0.0" };
+            let mut project = json!({"dependencies":{"lib":"workspace:*","host":host},"dependenciesMeta":{"lib":{"injected":true}}});
+            if direct {
+                project["dependencies"]["a"] = "1.0.0".into();
+            }
+            project
+        };
+        let member = json!({"dependencies":{"a":"1.0.0","common":"1.0.0"}});
+        let doc = json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":false,"excludeLinksFromLockfile":false},
+        "projects":{".":app(root_supplies_peer),"other":app(!root_supplies_peer),"lib":member},
+        "packages":{
+            "lib@file:lib":{"peerDependencies":{"a":"*","host":"*"},"dependencies":{"common":"1.0.0"},"snapshots":[
+                {"peerDependencies":{"host":{"version":"1.0.0"},"a":{"version":"1.0.0"}}},
+                {"peerDependencies":{"host":{"version":"2.0.0"}},"dependencies":{"a":"1.0.0"}}]},
+            "a@1.0.0":{"integrity":"sha512-a"},"common@1.0.0":{"integrity":"sha512-c"},
+            "host@1.0.0":{"integrity":"sha512-h1"},"host@2.0.0":{"integrity":"sha512-h2"}
+        }});
+        let mut lib = member;
+        lib["name"] = "lib".into();
+        lib["version"] = "1.0.0".into();
+        lib["peerDependencies"] = json!({"host":"*","a":"*"});
+        let manifests = BTreeMap::from([
+            (".".into(), app(root_supplies_peer)),
+            ("other".into(), app(!root_supplies_peer)),
+            ("lib".into(), lib),
+        ]);
+        let context = locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        };
+        let repaired = locksmith::repair(&doc.to_string(), &context).unwrap();
+        let input = lock(doc);
+        let merge = locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        let merged = locksmith::merge(&input, &input, &input, Some(&merge)).unwrap();
+        for result in [repaired, merged] {
+            let output = Lockfile::parse(&roundtrip(&result)).unwrap();
+            assert_eq!(
+                output.project().unwrap()["packages"]["lib@file:lib"]["specifiers"]["dependencies"],
+                json!({"common":"1.0.0"})
             );
         }
     }

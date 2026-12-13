@@ -257,12 +257,18 @@ pub(crate) fn reconcile<'a>(
             }
         }
         if early {
+            // In 12.19 only an ordinary dependency shared by every variant
+            // belongs on the package. A peer may have the very same version.
+            let ordinary_pin = |group: &str, name: &str| {
+                body[group][name]
+                    .as_str()
+                    .filter(|_| after[group].get(name).is_some() && !peer(name))
+                    .map(pin::package_or_link)
+            };
             if let Some(shared) = common {
                 for group in graph::SNAPSHOT_GROUPS {
                     if let Some(names) = shared.get_mut(group).and_then(Value::as_object_mut) {
-                        names.retain(|name, p| {
-                            body[group][name].as_str().map(pin::package_or_link) == p.as_str()
-                        });
+                        names.retain(|name, pin| ordinary_pin(group, name) == pin.as_str());
                     }
                 }
                 shared
@@ -271,10 +277,9 @@ pub(crate) fn reconcile<'a>(
                     .retain(|_, g| !g.as_object().unwrap().is_empty());
             } else {
                 let mut shared = serde_json::json!({});
-                for (group, name, value) in graph::dep_edges(&body) {
-                    if after[group].get(name).is_some() && !peer(name) {
-                        shared[group][name] =
-                            pin::package_or_link(value.as_str().expect("selected pin")).into();
+                for (group, name, _) in graph::dep_edges(&body) {
+                    if let Some(pin) = ordinary_pin(group, name) {
+                        shared[group][name] = pin.into();
                     }
                 }
                 *common = Some(shared);
