@@ -17,6 +17,9 @@ use crate::{
     },
 };
 use suffix::trailing_group;
+pub(crate) use suffix::{
+    append_v13_suffix, context_tokens, cyclic_peer_names, link_path_peer_id, suffix_tokens,
+};
 
 fn is_suffix_token(token: &str) -> bool {
     token.starts_with("patch_hash=")

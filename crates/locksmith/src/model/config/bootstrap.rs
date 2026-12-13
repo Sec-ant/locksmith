@@ -1,5 +1,8 @@
 //! Check bootstrap dependencies and settings recorded in the lockfile.
-use crate::{LockfileError, Value, model::error::missing};
+use crate::{
+    LockfileError, Value,
+    model::{error::missing, schema},
+};
 
 use super::{INCLUDE_RESOLUTION_SETTINGS, INTEGRITY_TARGET, LockSettings, WorkspaceConfig};
 
@@ -202,11 +205,37 @@ impl WorkspaceConfig {
         Self::check_recorded_setting(&doc["settings"], key, expected, &default_suffix)
     }
 
+    pub(crate) fn requested_v13(&self) -> Option<bool> {
+        self.resolution
+            .parameters
+            .get(super::LOCKFILE_FORMAT)
+            .map(|v| v == "v13")
+            .or_else(|| self.runner_semantics().defaults_to_v13().then_some(true))
+    }
+
+    // Without a runner pin the resolution settings distinguish pnpm 13's
+    // defaults from 12.23+, which also records dedupePeerDependents.
+    fn v13_defaults(&self, doc: &Value) -> bool {
+        self.runner_semantics().defaults_to_v13()
+            || self.pnpm_version.is_none()
+                && schema::is_v13(doc)
+                && doc["settings"].get("dedupePeerDependents").is_none()
+                && doc["settings"].get("dedupeInjectedDeps").is_some()
+    }
+
+    pub(crate) fn auto_dedupe_for(&self, doc: &Value) -> bool {
+        self.auto_dedupe
+            || (self.pnpm_version.is_none()
+                && !self.resolution.parameters.contains_key("autoDedupe")
+                && self.v13_defaults(doc))
+    }
+
     pub(crate) fn check_recorded_settings(&self, doc: &Value) -> Result<(), LockfileError> {
         self.check_recorded_peer_suffix(doc)?;
         let settings = &doc["settings"];
         let semantics = self.runner_semantics();
         let disabled = Value::Bool(false);
+        let missing_peer_types = Value::Bool(self.v13_defaults(doc));
         for (key, expected, supported) in [
             (
                 "injectWorkspacePackages",
@@ -218,7 +247,7 @@ impl WorkspaceConfig {
                 self.resolution
                     .parameters
                     .get("addMissingPeerTypes")
-                    .unwrap_or(&disabled),
+                    .unwrap_or(&missing_peer_types),
                 semantics.records_missing_peer_types(),
             ),
         ] {
@@ -248,13 +277,31 @@ impl WorkspaceConfig {
         let settings = &document["settings"];
         let parameters = &self.resolution.parameters;
         let semantics = self.runner_semantics();
-        if parameters.get(INCLUDE_RESOLUTION_SETTINGS) == Some(&Value::Bool(true))
-            && semantics.checks_resolution_settings()
+        let v13 = self.requested_v13().unwrap_or(schema::is_v13(document));
+        let defaults = self.v13_defaults(document);
+        if defaults && settings["dedupePeerDependents"] == true {
+            return Some("dedupePeerDependents");
+        }
+        // Prior to 12.23 the entire resolution-settings group was optional.
+        // A known runner or even one recorded field disambiguates partial data.
+        let early_v13 = self.pnpm_version.is_none()
+            && schema::is_v13(document)
+            && [
+                "autoDedupe",
+                "dedupeInjectedDeps",
+                "dedupePeerDependents",
+                "linkWorkspacePackages",
+            ]
+            .iter()
+            .all(|key| settings.get(key).is_none());
+        if (parameters.get(INCLUDE_RESOLUTION_SETTINGS) == Some(&Value::Bool(true))
+            && semantics.checks_resolution_settings())
+            || (v13 && semantics.records_v13_settings() && !early_v13)
         {
             let enabled = Value::Bool(true);
             let disabled = Value::Bool(false);
             let expected = [
-                ("autoDedupe", &Value::Bool(self.auto_dedupe)),
+                ("autoDedupe", &Value::Bool(self.auto_dedupe_for(document))),
                 (
                     "dedupeInjectedDeps",
                     parameters.get("dedupeInjectedDeps").unwrap_or(&enabled),
@@ -269,6 +316,9 @@ impl WorkspaceConfig {
                 ),
             ];
             for (name, value) in expected {
+                if defaults && name == "dedupePeerDependents" {
+                    continue;
+                }
                 if settings.get(name) != Some(value) {
                     return Some(name);
                 }

@@ -307,6 +307,14 @@ impl<'a> RunnerSemantics<'a> {
     }
 
     // Lockfile metadata and attestation.
+    pub(crate) fn defaults_to_v13(self) -> bool {
+        self.major_at_least(13)
+    }
+
+    pub(crate) fn records_v13_settings(self) -> bool {
+        self.modern_or_unknown((12, 23, 0))
+    }
+
     /// Whether frozen checks include resolution settings (12.10).
     pub fn checks_resolution_settings(self) -> bool {
         self.modern_or_unknown((12, 10, 0))

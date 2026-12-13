@@ -1,4 +1,5 @@
 mod graph_contracts;
+mod lockfile_v13;
 mod scoped_updates;
 mod source_preservation;
 mod three_way_conflicts;

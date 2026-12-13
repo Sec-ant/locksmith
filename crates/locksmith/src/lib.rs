@@ -8,9 +8,9 @@
 //! and canonical formatting, [`Lockfile::to_yaml`] (with [`FormatOptions`]) to render YAML, and
 //! [`inspect`] for peer bindings, workspace reachability and package instances.
 //!
-//! Supports the default `lockfileVersion: '9.0'` format written by pnpm 9–12,
-//! including pnpm 11/12's separate environment document. Experimental lockfile
-//! formats are rejected by their format version, independently of pnpm's version.
+//! Supports pnpm lockfile formats 9.0 and 13.0. Each document declares
+//! its own format, so a v9 bootstrap can precede a v13 workspace graph.
+//! Both expose the same importer and snapshot model through [`Lockfile`].
 //! The library performs no filesystem, network, Git, or package-manager operations.
 //!
 //! ```
@@ -36,7 +36,7 @@ mod peer;
 mod resolve;
 mod yaml;
 
-pub use lockfile::{FormatOptions, Lockfile, MergeInput, ValidateOptions};
+pub use lockfile::{FormatOptions, Lockfile, MergeInput, ValidateOptions, WorkspaceValidation};
 pub use model::config::{
     ExtensionChecksum, LinkedPeerEncoding, LockSettings, OptionalPeerScope, OverrideTieBreak,
     PatchEncoding, PeerOverridePolicy, RangeGrammar, ResolutionSettings, RunnerSemantics,
@@ -59,6 +59,5 @@ pub use ops::inspect::{
 };
 pub use ops::merge::{ContextualMerge, merge};
 pub use ops::repair::{RepairContext, RepairInput, repair};
-pub use ops::validate::WorkspaceValidation;
 pub use peer::range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
 pub use serde_json::{Map, Value};

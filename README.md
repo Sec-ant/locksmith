@@ -1,6 +1,6 @@
 # locksmith
 
-locksmith merges and validates pnpm 9–12 lockfiles, keeps unrelated dependency changes out of your diff, and traces peer dependency issues to the workspaces they affect.
+locksmith merges and validates pnpm lockfiles in formats 9.0 and 13.0, keeps unrelated dependency changes out of your diff, and traces peer dependency issues to the workspaces they affect.
 
 When `pnpm-lock.yaml` conflicts during a merge or rebase, regenerating it with pnpm can change unrelated versions and peer bindings. Even a routine dependency edit can alter how pnpm resolves peers in other workspace projects.
 
@@ -151,7 +151,7 @@ Each finding includes the requester's declared range, locked bindings, matching 
 ## Scripting contract
 
 - **Output modes**: `merge`, `converge`, and `repair` write YAML to stdout on success and accept `-o`/`--output`. `converge` and `repair` also accept `-w`/`--write`, `--diff`, and `--check`. `driver run` writes the merged result atomically to Git's `OURS` file. `inspect` writes to stdout and exits `0` even when it finds peer issues.
-- **Shared flags**: Pass `--no-orphans` (`converge`, `repair`, `validate`) to prune or reject unreachable `snapshots` and `packages`. Pass `--canonical` (`merge`, `converge`, `repair`, `validate`) to emit or enforce pnpm 9–12 canonical key order and YAML formatting while preserving `overrides` order; pair with `--pnpm-version <VERSION>` in `validate` to target a specific pnpm version. Pass `-C`/`--directory <DIR>` to run in another directory. For `driver`, `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, use `--workspace-root <DIR>` to allow parent-relative workspace paths, such as Rush subspace members.
+- **Shared flags**: Pass `--no-orphans` (`converge`, `repair`, `validate`) to prune or reject unreachable `snapshots` and `packages`. Pass `--canonical` (`merge`, `converge`, `repair`, `validate`) to emit or enforce the canonical pnpm layout for the file's format while preserving `overrides` order. Use `validate --pnpm-version <VERSION>` to target a specific pnpm version. Pass `-C`/`--directory <DIR>` to run in another directory. For `driver`, `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, use `--workspace-root <DIR>` to allow parent-relative workspace paths, such as Rush subspace members.
 - **Diagnostics**: Errors and TTY progress go to stderr, controlled via `-q`/`--quiet`, `-v`/`--verbose`, `--color`, `NO_COLOR`, and `FORCE_COLOR`.
 - **Exit codes**: `validate` is silent on success (`0`) in text mode or prints JSON with `--json` / `--format json`, exits `1` on invalid content or workspace mismatch, and exits `2` when it cannot complete the check (including unsupported lockfile versions). Other commands exit `1` on a conflict, unresolved dependency, unmet peer requirement, or `--check` mismatch, and `2` on other errors. If semantic merge fails, `driver run` writes Git's text merge to the lockfile and exits `1` so Git keeps the file unmerged; it exits `2` if it cannot run or write.
 - **Shell helpers**: Generate shell completions with `locksmith completions <shell>` and roff manual pages with `locksmith man [command]`.
@@ -206,7 +206,8 @@ Run `cargo doc -p es-locksmith --no-deps --open` from a checkout for full API do
 
 ## Compatibility and limits
 
-- Supports `lockfileVersion: '9.0'`, the default in pnpm 9–12. Experimental lockfile formats are rejected by their format version.
+- locksmith detects `lockfileVersion` per document. The same commands work with `9.0` (the default in pnpm 9–12) and `13.0` (opt-in on pnpm 12.19+, the default in pnpm 13 alpha). A v9 environment document can precede a v13 project.
+- On pnpm 12, set `lockfile.format` to `v13` in `pnpm-workspace.yaml` and run `pnpm install` to migrate. `--canonical` formats the existing version. An unchanged v13 document keeps its source text. Edits rewrite the document in pnpm's compact flow style, which drops comments in that document.
 - locksmith never installs packages. Run `pnpm install` for that.
 - The library performs no I/O. The CLI reads project files, Git, and the registry.
 - Registry access is opt-in with `--allow-network`. For project-backed lookups, the CLI follows the selected pnpm release's registry settings. If the release is unknown and competing default registries would route a needed lookup differently, declare `packageManager` or make the configured default URLs agree. With `merge --context` or `repair --context`, the applicable registry environment variable takes precedence over the supplied default registry. A configured scope route takes precedence over that default.

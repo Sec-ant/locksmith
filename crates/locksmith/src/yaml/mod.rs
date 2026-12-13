@@ -6,6 +6,7 @@ mod fast;
 pub(crate) mod format;
 mod snapshot_recovery;
 pub(crate) mod source;
+pub(crate) mod v13;
 pub(crate) mod verify;
 
 pub(crate) use document::{SECTIONS, document_ranges};

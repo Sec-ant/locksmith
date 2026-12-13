@@ -1,36 +1,16 @@
 //! Frozen workspace checks with optional evidence for transitive overrides.
 use crate::{
-    Lockfile, LockfileError, RegistryMetadata, ValidateOptions, Value, WorkspaceConfig, resolve,
+    Lockfile, LockfileError, ValidateOptions, Value, WorkspaceConfig, WorkspaceValidation, resolve,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
-
-/// Effective workspace inputs for [`Lockfile::validate_workspace_with`].
-#[derive(Debug, Clone, Copy)]
-pub struct WorkspaceValidation<'a> {
-    /// Final package manifests keyed by importer path.
-    pub manifests: &'a BTreeMap<String, Value>,
-    /// Workspace members whose symlinks lead outside the root.
-    pub external_members: &'a BTreeSet<String>,
-    /// Effective settings for the selected pnpm release.
-    pub configuration: &'a WorkspaceConfig,
-    /// Patch contents keyed by declared path.
-    pub patches: &'a BTreeMap<String, String>,
-    /// Absolute lockfile directory for comparing absolute and relative file overrides.
-    pub lockfile_dir: Option<&'a Path>,
-    /// Published declarations for disambiguating range-specific file overrides.
-    pub registry: Option<&'a RegistryMetadata>,
-}
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Lockfile {
     /// Check the graph and compare its importers against the complete set of
     /// workspace manifests and configured patch files, keyed by declared path.
     /// External members are paths inside the workspace whose symlinks lead outside the root.
     /// If hooks apply, supply their effective manifests and the hook checksum
-    /// or contents in `config`. For a range pinned to a directory outside the
-    /// member set, `read_linked` supplies its manifest,
+    /// or contents in `config`. For a linked range or a v13 directory package
+    /// with recorded declarations outside the member set, `read_linked` supplies its manifest,
     /// `None` for an absent directory, or an error for unreadable inputs.
     ///
     /// Use [`Self::validate_workspace_with`] when a local override requires
@@ -74,14 +54,7 @@ impl Lockfile {
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<(), LockfileError> {
-        let document = self.check_workspace_inputs(
-            workspace.manifests,
-            workspace.external_members,
-            workspace.configuration,
-            workspace.patches,
-            options,
-            read_linked,
-        )?;
+        let document = self.check_workspace_inputs(workspace, options, read_linked)?;
         resolve::metadata::check_transitive_file_overrides(
             document,
             workspace.configuration,

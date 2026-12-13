@@ -1,0 +1,212 @@
+//! Contracts for pnpm's v13 lockfile, independent of the installed runner.
+mod peers;
+mod workspace;
+
+use super::{Lockfile, json, lock};
+use locksmith::{FormatOptions, ValidateOptions, WorkspaceConfig, merge};
+use std::collections::BTreeMap;
+
+fn roundtrip(input: &Lockfile) -> String {
+    input
+        .validate(ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let text = input
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let parsed = Lockfile::parse(&text).unwrap();
+    assert_eq!(parsed.environment(), input.environment());
+    assert_eq!(parsed.project(), input.project());
+    parsed
+        .validate(ValidateOptions {
+            canonical: true,
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+    text
+}
+
+#[test]
+fn v9_bootstrap_and_v13_project_preserve_layout_or_render_each_in_its_own_format() {
+    let source = concat!(
+        "# bootstrap\nlockfileVersion: '9.0'\nimporters: {.: {configDependencies: {}}}\n---\n",
+        "{\n\t\"lockfileVersion\": \"13.0\",\n\t\"projects\": {\".\": {},},\n}\n"
+    );
+    let input = Lockfile::parse(source).unwrap();
+    assert_eq!(input.to_yaml(FormatOptions::default()).unwrap(), source);
+    assert_eq!(input.environment().unwrap()["lockfileVersion"], "9.0");
+    assert_eq!(input.project().unwrap()["lockfileVersion"], "13.0");
+    let text = roundtrip(&input);
+    assert!(text.contains("lockfileVersion: '9.0'"));
+    assert!(text.contains("\t\"projects\": {"));
+    let both=Lockfile::parse("lockfileVersion: 13.0\nprojects: {.: {configDependencies: {}, packageManagerDependencies: {pnpm: '14.0.0'}}}\npackages: {pnpm@14.0.0: {integrity: sha512-pnpm}}\n---\nlockfileVersion: '13.0'\nprojects: {.: {}}\n").unwrap();
+    assert_eq!(both.recorded_pnpm_version().unwrap().major(), 14);
+    roundtrip(&both);
+}
+
+#[test]
+fn three_way_merge_keeps_both_additions_in_a_compact_document() {
+    let base = lock(json!({"lockfileVersion":"13.0","projects":{".":{}}}));
+    let branch = |name: &str| {
+        lock(
+            json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{name:"1.0.0"}}},
+        "packages":{format!("{name}@1.0.0"):{"integrity":format!("sha512-{name}")}}}),
+        )
+    };
+    let result = merge(&base, &branch("a"), &branch("b"), None).unwrap();
+    let canonical = roundtrip(&result);
+    let text = result.to_yaml(FormatOptions::default()).unwrap();
+    assert_eq!(text, canonical);
+    assert!(text.contains(r#""a": "1.0.0""#) && text.contains(r#""b": "1.0.0""#));
+    assert!(!text.contains("importers") && !text.contains("snapshots"));
+}
+
+#[test]
+fn rejects_malformed_compact_records_instead_of_dropping_information() {
+    for mut invalid in [
+        json!({"importers":{}}),
+        json!({"snapshots":{}}),
+        json!({"projects":[]}),
+        json!({"settings":{"catalogs":[]}}),
+        json!({"settings":{"catalogs":{"default":[]}}}),
+        json!({"settings":{"catalogs":{"default":{"alias":"npm:no-version"}}}}),
+        json!({"settings":{"catalogs":{"default":{"lib":{"version":"1.0.0"}}}}}),
+        json!({"projects":{".":false}}),
+        json!({"projects":{".":{"dependenciesMeta":false}}}),
+        json!({"projects":{".":{"peerDependencies":{}}}}),
+        json!({"projects":{".":{"dependencies":[]}}}),
+        json!({"projects":{".":{"dependencies":{"x":{"version":"1.0.0"}}}}}),
+        json!({"projects":{".":{"dependencies":{"x":{"specifier":"*","version":false}}}}}),
+        json!({"projects":{".":{"dependencies":{"x":{"specifier":"*","injected":"yes"}}}}}),
+        json!({"projects":{".":{"dependencies":{"x":{"specifier":"*","with":"bad"}}}}}),
+        json!({"projects":{".":{"dependencies":{"x":{"specifier":"*","with":{"leaf":{"version":"1.0.0","with":{"host":null}}}}}}}}),
+        json!({"projects":{".":{"dependencies":{"x":"workspace:*"}},"a":{"name":"x"},"b":{"name":"x"}}}),
+        json!({"projects":{".":{"dependencies":{"x":"catalog:unknown"}}}}),
+        json!({"settings":{"patchedDependencies":{"a@>=1 <3":"first","a@>=2 <4":"second"}},
+              "packages":{"a@2.0.0":{"integrity":"sha512-a"}}}),
+        json!({"packages":{"bad":{}}}),
+        json!({"packages":{"a@1.0.0":{}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","resolution":{"integrity":"sha512-b"}}}}),
+        json!({"packages":{"a@1.0.0":{"resolution":{"type":"variations","variants":[{"integrity":"a","resolution":{"integrity":"b"}}]}}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","dependencies":{"b":{"specifier":"~2","version":"2.0.0"}}}}}),
+        json!({"packages":{"a@file:local":{"dependencies":{"b":{"specifier":42}}}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","peerDependenciesMeta":{}}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":{}}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":[]}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":[{},{}]}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","snapshots":[{"snapshots":false}]}}}),
+        json!({"packages":{"a@1.0.0":{"integrity":"sha512-a","unboundPeerDependencies":42}}}),
+    ] {
+        invalid["lockfileVersion"] = "13.0".into();
+        assert!(
+            Lockfile::parse(&invalid.to_string()).is_err(),
+            "accepted {invalid}"
+        );
+    }
+    let duplicate =
+        "{\n\t\"lockfileVersion\": \"13.0\",\n\t\"projects\": {\".\": {}, \".\": {}},\n}\n";
+    assert!(Lockfile::parse(duplicate).is_err());
+}
+
+#[test]
+fn compact_layout_escapes_yaml_strings_and_preserves_override_precedence() {
+    let input = lock(json!({"lockfileVersion":"13.0","projects":{".":{}},
+        "settings":{"overrides":{"z":"file:./vendor/\"z\"","a":"link:lib\\a"}},
+        "x-extension":{"note":"tabs\tnewlines\ncr\rcontrol\u{1}"},
+        "time":{"a@1.0.0":"2026-01-01T00:00:00Z"}}));
+    let rendered = roundtrip(&input);
+    assert!(rendered.find("\"z\":").unwrap() < rendered.find("\"a\":").unwrap());
+    // YAML folding and unsupported controls bypass the compact scanner.
+    let prefix = "{\n\t\"lockfileVersion\": \"13.0\",\n";
+    let folded = Lockfile::parse(&format!(
+        "{prefix}\t\"projects\": {{\".\": {{}}}}, \"note\": \"first\n second\",\n}}\n"
+    ))
+    .unwrap();
+    assert_eq!(folded.project().unwrap()["note"], "first second");
+    assert!(
+        Lockfile::parse(&format!(
+            "{prefix}\t\"projects\": {{\".\": {{}}}}, \"note\": \"bad\u{1}\",\n}}\n"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn patch_selectors_and_runtime_variants_keep_their_integrity_and_identity() {
+    let hash = "8bb148fc50176f63276ffcd127c5377ca047ee96d9bd71532f12ba3f8a550284";
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"patchedDependencies":{"a@1":hash}},
+        "projects":{".":{"dependencies":{"a":"1.0.0","runtime":"1.0.0","tool":"crate:tool@1.0.0"}}},
+        "packages":{
+            "a@1.0.0":{"integrity":"sha512-a","resolution":{"tarball":"https://example.org/a.tgz"}},
+            "runtime@1.0.0":{"resolution":{"type":"variations","variants":[
+                {"os":"linux","cpu":"x64","resolution":{"tarball":"https://example.org/one","integrity":"sha512-one"}},
+                {"os":"darwin","cpu":"arm64","integrity":"sha512-two","resolution":{"tarball":"https://example.org/two"}}
+            ]}},
+            "tool@crate:tool@1.0.0":{"integrity":"sha512-tool"}
+        }}),
+    );
+    assert_eq!(
+        input.project().unwrap()["importers"]["."]["dependencies"]["a"]["version"],
+        format!("1.0.0(patch_hash={hash})")
+    );
+    roundtrip(&input);
+}
+
+#[test]
+fn merge_with_bootstrap_preserves_both_document_boundaries_and_recovers_a_missing_package() {
+    let bootstrap = "---\nlockfileVersion: '9.0'\nimporters: {.: {configDependencies: {}}}\n---\n";
+    let project = json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"}}}}});
+    let broken = format!("{bootstrap}{project}");
+    let mut fixed = project;
+    fixed["packages"] = json!({"a@1.0.0":{"integrity":"sha512-a"}});
+    let parent = Lockfile::parse(&format!("{bootstrap}{fixed}")).unwrap();
+    let config =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.21.0".parse().unwrap()).unwrap();
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"a":"~1.0"}}))]);
+    let repaired = locksmith::repair(
+        &broken,
+        &locksmith::RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let text = repaired.to_yaml(Default::default()).unwrap();
+    let parsed = Lockfile::parse(&text).unwrap();
+    assert_eq!(parsed.environment(), parent.environment());
+    assert_eq!(
+        parsed.project().unwrap()["importers"]["."]["dependencies"]["a"]["specifier"],
+        "~1.0"
+    );
+    assert_eq!(
+        parsed.project().unwrap()["packages"]["a@1.0.0"]["resolution"]["integrity"],
+        "sha512-a"
+    );
+    roundtrip(&parsed);
+}
+
+#[test]
+fn an_unknown_project_pin_field_cannot_be_silently_discarded_by_formatting() {
+    let text=json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"a":{"specifier":"1.0.0","extra":"preserve"}}}},
+            "packages":{"a@1.0.0":{"integrity":"sha512-a"}}}).to_string();
+    let input = Lockfile::parse(&text).unwrap();
+    assert_eq!(input.to_yaml(Default::default()).unwrap(), text);
+    assert!(matches!(
+        input.to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        }),
+        Err(locksmith::LockfileError::OutputMismatch)
+    ));
+}

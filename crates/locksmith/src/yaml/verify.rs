@@ -1,5 +1,5 @@
-//! Compare serialized YAML to an existing value while deserializing. No second
-//! document tree or source-layout index is allocated during output verification.
+//! Compare serialized YAML with the intended graph. The v9 verifier can
+//! compare as it reads. Compact v13 references require a whole-document pass.
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
@@ -16,6 +16,20 @@ use crate::{LockfileError, Value};
 pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("verify_yaml");
+    if crate::model::schema::is_v13(expected) {
+        // Rebuild the peer-qualified graph from the emitted selectors. Raw
+        // wire equality cannot detect a missing or ambiguous "with".
+        let decoded = super::source::Source::parse(text.to_string())?;
+        return if decoded.documents.len() == 1
+            && decoded.documents.values().any(|actual| {
+                actual.as_ref() == expected
+                    && crate::model::schema::same_override_order(actual, expected)
+            }) {
+            Ok(())
+        } else {
+            Err(LockfileError::OutputMismatch)
+        };
+    }
     if let Some(result) = super::fast::verify(text, expected) {
         return result;
     }

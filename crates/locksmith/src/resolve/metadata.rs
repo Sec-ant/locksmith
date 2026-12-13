@@ -206,6 +206,7 @@ pub(crate) fn resolve<'a>(
     );
     let config = context.configuration;
     if settings_source != order[0] {
+        output["lockfileVersion"] = docs[settings_source]["lockfileVersion"].clone();
         output["settings"] = docs[settings_source]
             .get("settings")
             .cloned()

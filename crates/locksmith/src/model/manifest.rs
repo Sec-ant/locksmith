@@ -1,4 +1,6 @@
+mod directory;
 mod file_overrides;
+pub(crate) use directory::check_directory;
 mod legacy_order;
 mod override_selector;
 
@@ -64,6 +66,33 @@ pub(crate) fn same_overrides(left: &Value, right: &Value) -> bool {
         && Overrides::new(left, &config).same_rules(&Overrides::new(right, &config))
 }
 
+fn runtime_dependencies<'a>(
+    manifest: &'a Value,
+    field: &'a str,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
+    let engines = match field {
+        "devDependencies" => manifest.get("devEngines"),
+        "dependencies" => manifest.get("engines"),
+        _ => None,
+    };
+    let runtimes = engines
+        .and_then(|e| e.get("runtime"))
+        .map_or(&[][..], |value| {
+            value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(value))
+        });
+    ["node", "deno", "bun"].into_iter().filter_map(move |name| {
+        if manifest[field].get(name).is_some() {
+            return None;
+        }
+        let runtime = runtimes.iter().find(|v| v["name"] == name)?;
+        let version = runtime["version"].as_str().filter(|v| !v.is_empty())?;
+        (runtime["onFail"] == "download").then(|| (name, format!("runtime:{version}")))
+    })
+}
+
 /// pnpm precedence: optional > production > dev > auto-installed peers.
 pub(crate) fn declarations<'a>(
     manifest: &'a Value,
@@ -88,35 +117,15 @@ pub(crate) fn declarations<'a>(
             .is_some()
             && (matches!(field, "dependencies" | "optionalDependencies")
                 || (exclude_peer && field == "peerDependencies"));
-        let engines = match field {
-            "devDependencies" => manifest.get("devEngines"),
-            "dependencies" => manifest.get("engines"),
-            _ => None,
-        };
-        if let Some(runtime) = engines.and_then(|v| v.get("runtime")) {
-            let runtimes = runtime
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(runtime));
-            for &name in &["node", "deno", "bun"] {
-                if manifest.get(field).and_then(|v| v.get(name)).is_some() {
-                    continue;
-                }
-                if let Some(runtime) = runtimes.iter().find(|v| v["name"] == name)
-                    && runtime["onFail"] == "download"
-                    && let Some(version) = runtime["version"].as_str().filter(|v| !v.is_empty())
-                {
-                    let specifier = format!("runtime:{version}");
-                    match overrides.select(manifest, name, &specifier, Some(field))? {
-                        Some(value) => {
-                            if let Some(value) = overrides.resolve(importer, name, value)? {
-                                result.insert(name, (group, value));
-                            }
-                        }
-                        None => {
-                            result.insert(name, (group, Cow::Owned(specifier)));
-                        }
+        for (name, specifier) in runtime_dependencies(manifest, field) {
+            match overrides.select(manifest, name, &specifier, Some(field))? {
+                Some(value) => {
+                    if let Some(value) = overrides.resolve(importer, name, value)? {
+                        result.insert(name, (group, value));
                     }
+                }
+                None => {
+                    result.insert(name, (group, Cow::Owned(specifier)));
                 }
             }
         }
@@ -275,6 +284,36 @@ fn recorded_declarations<'a>(
     Ok(expected)
 }
 
+// v13 records flags inline on the dependency pin. Other metadata, false
+// flags and names without a dependency have no representation on disk.
+pub(crate) fn dependencies_meta<'a>(
+    manifest: &'a Value,
+    document: &Value,
+) -> Option<Cow<'a, Value>> {
+    let meta = manifest.get("dependenciesMeta")?;
+    if !schema::is_v13(document) {
+        return Some(Cow::Borrowed(meta));
+    }
+    let mut recorded = serde_json::Map::new();
+    for (name, flags) in meta.as_object()? {
+        if !schema::DEPENDENCY_GROUPS
+            .iter()
+            .any(|group| manifest[*group].get(name).is_some())
+        {
+            continue;
+        }
+        let flags: serde_json::Map<_, _> = ["injected", "optional"]
+            .into_iter()
+            .filter(|flag| flags[*flag] == true)
+            .map(|flag| (flag.into(), Value::Bool(true)))
+            .collect();
+        if !flags.is_empty() {
+            recorded.insert(name.clone(), flags.into());
+        }
+    }
+    (!recorded.is_empty()).then(|| Cow::Owned(recorded.into()))
+}
+
 pub(crate) fn check_manifest(
     overrides: &Overrides<'_>,
     importer: &str,
@@ -415,7 +454,9 @@ pub(crate) fn check_manifest(
         ));
     }
     let empty = serde_json::json!({});
-    if manifest.get("dependenciesMeta").unwrap_or(&empty)
+    if dependencies_meta(manifest, document)
+        .as_deref()
+        .unwrap_or(&empty)
         != record.get("dependenciesMeta").unwrap_or(&empty)
     {
         return Err(mismatch(importer, side, "dependenciesMeta differs"));

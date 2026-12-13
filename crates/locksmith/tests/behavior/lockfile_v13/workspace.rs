@@ -1,0 +1,318 @@
+use super::super::{Lockfile, Value, json, lock};
+use super::roundtrip;
+use locksmith::{FormatOptions, WorkspaceConfig};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn project_references_infer_workspace_catalog_alias_and_injected_versions() {
+    let input = lock(json!({
+        "lockfileVersion":"13.0",
+        "settings":{"catalogs":{"default":{"alias":"npm:@org/pkg@1.0.0"},"ui":{"lib":{"specifier":"^2","version":"2.0.0"}}}},
+        "projects":{".":{},"apps/a":{"dependencies":{
+            "alias":"catalog:", "lib":"catalog:ui","short":"npm:@org/pkg@1.0.0",
+            "local":"workspace:*", "plugin":"1.0.0",
+            "injected":{"specifier":"workspace:*","injected":true,"optional":false}
+        }},"libs/b":{"name":"local"}},
+        "packages":{
+            "@org/pkg@1.0.0":{"integrity":"sha512-pkg"},
+            "lib@2.0.0":{"integrity":"sha512-lib","engines":{"node":">=18"},"os":["linux","darwin"]},
+            "plugin@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"local":{"specifier":"*","version":"link:libs/b"}}},
+            "injected@file:libs/i":{"version":"1.0.0","dependencies":{"lib":{"specifier":"^2","version":"2.0.0"}}}
+        }
+    }));
+    let project = input.project().unwrap();
+    let app = &project["importers"]["apps/a"];
+    for name in ["alias", "short"] {
+        assert_eq!(app["dependencies"][name]["version"], "@org/pkg@1.0.0");
+    }
+    assert_eq!(app["dependencies"]["local"]["version"], "link:../../libs/b");
+    assert_eq!(app["dependencies"]["injected"]["version"], "file:libs/i");
+    assert_eq!(
+        app["dependenciesMeta"],
+        json!({"injected":{"injected":true}})
+    );
+    assert_eq!(app["dependencies"]["lib"]["version"], "2.0.0");
+    let text = roundtrip(&input);
+    assert!(text.contains(r#""alias": "catalog:""#));
+    assert!(text.contains(r#""local": "workspace:*""#));
+}
+
+#[test]
+fn v13_frozen_validation_checks_only_recorded_directory_inputs() {
+    let input = lock(json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false
+    },"projects":{".":{"dependencies":{"local":"file:lib"}}},"packages":{
+       "local@file:lib":{"dependencies":{"a":{"specifier":"^1","version":"1.0.0"}},"peerDependencies":{"ui":{"specifier":"*","optional":true}}},
+       "a@1.0.0":{"integrity":"sha512-a"}
+    }}));
+    let config = WorkspaceConfig::from_pnpm(&json!({"lockfile":{"format":"v13"}})).unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"local":"file:lib"},"dependenciesMeta":{"local":{"injected":false,"other":true}}}),
+    )]);
+    let check = |child: Option<Value>| {
+        input.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |id| {
+                assert_eq!(id, "lib");
+                Ok(child.clone())
+            },
+        )
+    };
+    let mut child = json!({"name":"local","dependencies":{"a":"^1","bundled":"1.0.0"},"bundleDependencies":["bundled"],"peerDependenciesMeta":{"ui":{"optional":true}}});
+    check(Some(child.clone())).unwrap();
+    assert!(check(Some(json!({"name":"local","dependencies":{"a":42}}))).is_err());
+    assert!(check(None).is_err());
+    child["dependencies"]["a"] = "~1.0.0".into();
+    assert!(check(Some(child.clone())).is_err());
+    child["dependencies"]["a"] = "^1".into();
+    child["peerDependencies"]["ui"] = "^2".into();
+    assert!(check(Some(child)).is_err());
+}
+
+#[test]
+fn v13_runner_defaults_and_explicit_choices_are_distinct_from_format_version() {
+    let settings = json!({"autoDedupe":false,"addMissingPeerTypes":true,"autoInstallPeers":true,"dedupeInjectedDeps":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false});
+    let check = |config: &WorkspaceConfig, settings: Value| {
+        let input = lock(json!({"lockfileVersion":"13.0","settings":settings,"projects":{".":{}}}));
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(), json!({}))]),
+            &BTreeSet::new(),
+            config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| unreachable!(),
+        )
+    };
+    let version = "13.0.0-alpha.0".parse().unwrap();
+    for config in [
+        WorkspaceConfig::from_pnpm_version(&json!({"autoDedupe":false}), &version).unwrap(),
+        WorkspaceConfig::from_pnpm(&json!({"autoDedupe":false})).unwrap(),
+    ] {
+        check(&config, settings.clone()).unwrap();
+    }
+    let config = WorkspaceConfig::from_pnpm_version(&json!({}), &version).unwrap();
+    assert!(check(&config, settings.clone()).is_err());
+    let mut defaults = settings;
+    defaults["autoDedupe"] = true.into();
+    check(&config, defaults.clone()).unwrap();
+    defaults["dedupePeerDependents"] = true.into();
+    assert!(check(&config, defaults).is_err());
+    assert!(
+        WorkspaceConfig::from_pnpm_version(&json!({"lockfile":{"format":"v9"}}), &version).is_err()
+    );
+    assert!(WorkspaceConfig::from_pnpm(&json!({"lockfile":{"format":"v14"}})).is_err());
+}
+
+#[test]
+fn local_declarations_distinguish_empty_inputs_from_migrated_pins() {
+    let input = lock(
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{
+            "empty":"file:one","legacy":"file:two","old":"file:three","nested":"file:four"}}},
+            "packages":{
+              "empty@file:one":{},
+              "legacy@file:two":{"dependencies":{}},
+              "old@file:three":{"dependencies":{"a":{"version":"1.0.0"}}},
+              "nested@file:four":{"dependencies":{"child":{"specifier":"file:../one","injected":true,"version":"empty@file:one"},"skipped":{"specifier":"^1"}}},
+              "a@1.0.0":{"integrity":"sha512-a"}
+        }}),
+    );
+    let packages = &input.project().unwrap()["packages"];
+    assert_eq!(packages["empty@file:one"]["specifiers"], json!({}));
+    assert!(packages["legacy@file:two"].get("specifiers").is_none());
+    assert!(packages["old@file:three"].get("specifiers").is_none());
+    assert_eq!(
+        packages["nested@file:four"]["specifiers"]["injected"],
+        json!(["child"])
+    );
+    roundtrip(&input);
+}
+
+#[test]
+fn old_v13_dependency_flags_and_optional_resolution_settings_remain_installable() {
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "projects":{".":{"dependencies":{"local":"workspace:*"},"dependenciesMeta":{"local":{"injected":true}}},"lib":{"name":"local"}}}),
+    );
+    let text = roundtrip(&input);
+    assert!(text.contains("\"dependenciesMeta\""));
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"local":"workspace:*"},"dependenciesMeta":{"local":{"injected":true}}}),
+        ),
+        ("lib".into(), json!({"name":"local","version":"1.0.0"})),
+    ]);
+    for version in [None, Some("12.21.0"), Some("12.23.0")] {
+        let cfg = json!({"lockfile":{"format":"v13"}});
+        let config = match version {
+            Some(v) => WorkspaceConfig::from_pnpm_version(&cfg, &v.parse().unwrap()),
+            None => WorkspaceConfig::from_pnpm(&cfg),
+        }
+        .unwrap();
+        let result = input.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| unreachable!(),
+        );
+        if version == Some("12.23.0") {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_directory_with_overrides_and_added_type_peers_matches_its_effective_inputs() {
+    let overrides = json!({"b":"2.0.0","gone":"-","host":"npm:b@2.0.0","@org/ui":"^2","linked":"link:../shared","removed":"-"});
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"overrides":overrides}),
+        &"13.0.0-alpha.0".parse().unwrap(),
+    )
+    .unwrap();
+    let mut manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"dir":"file:lib"},"dependenciesMeta":{"missing":{"optional":true}}}),
+    )]);
+    let input = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoDedupe":true,"addMissingPeerTypes":true,"dedupeInjectedDeps":true,"linkWorkspacePackages":false,"overrides":overrides},
+            "projects":{".":{"dependencies":{"dir":"file:lib"}}},"packages":{
+                "dir@file:lib":{"dependencies":{
+                    "b":{"specifier":"2.0.0","version":"2.0.0","injected":true},
+                    "linked":{"specifier":"link:/workspace/shared","version":"link:../shared"},
+                    "node":{"specifier":"runtime:20"}
+                },"optionalDependencies":{"opt":"1.0.0"},"peerDependencies":{
+                    "host":"^1","@org/ui":"^2",
+                    "@types/host":{"specifier":"*","optional":true},"@types/org__ui":{"specifier":"*","optional":true},
+                    "@types/removed":{"specifier":"*","optional":true},"@types/a":"~2"
+                }},
+                "b@2.0.0":{"integrity":"sha512-b"},"opt@1.0.0":{"integrity":"sha512-opt"}
+            }
+        }),
+    );
+    let child = json!({"name":"dir","version":"1.0.0","dependencies":{"b":"^1","gone":"1","linked":"*"},
+        "dependenciesMeta":{"b":{"injected":true}},"engines":{"runtime":{"name":"node","version":"20","onFail":"download"}},
+        "optionalDependencies":{"opt":"1.0.0"},"peerDependencies":{"host":"^1","@org/ui":"^1","@types/a":"~2","removed":"^3"},
+        "peerDependenciesMeta":{"dir":{"optional":true},"extra":{"optional":false}}
+    });
+    let check = |manifests: &BTreeMap<String, Value>, member: Value| {
+        input.validate_workspace_with(
+            &locksmith::WorkspaceValidation {
+                manifests,
+                external_members: &BTreeSet::new(),
+                configuration: &cfg,
+                patches: &BTreeMap::new(),
+                lockfile_dir: Some(std::path::Path::new("/workspace/project")),
+                registry: None,
+            },
+            Default::default(),
+            |_| Ok(Some(member.clone())),
+        )
+    };
+    check(&manifests, child.clone()).unwrap();
+    let mut explicit_types = child.clone();
+    explicit_types["peerDependencies"]["@types/host"] = "*".into();
+    explicit_types["peerDependenciesMeta"]["@types/host"] = json!({"optional":true});
+    check(&manifests, explicit_types).unwrap();
+    manifests.get_mut(".").unwrap()["dependenciesMeta"]["dir"] = json!({"optional":true});
+    assert!(check(&manifests, child).is_err());
+    roundtrip(&input);
+}
+
+#[test]
+fn a_workspace_link_can_be_shared_or_outside_the_recorded_projects() {
+    let input = lock(json!({"lockfileVersion":"13.0","projects":{
+        ".":{"dependencies":{"lib":"workspace:*","external":{"specifier":"workspace:*","version":"link:../external"}}},
+        "app":{"dependencies":{"lib":"workspace:*"}},
+        "lib":{"name":"lib"}
+    }}));
+    let doc = input.project().unwrap();
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["lib"]["version"],
+        "link:../lib"
+    );
+    let text = input
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(Lockfile::parse(&text).unwrap().project(), Some(doc));
+}
+
+#[test]
+fn injected_workspace_packages_check_member_manifests_and_runtime_overrides() {
+    let version = "12.29.0".parse().unwrap();
+    let cfg = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"overrides":{"node":"20.0.0"}}),
+        &version,
+    )
+    .unwrap();
+    let runtime = json!({"runtime":{"name":"node","version":"20","onFail":"download"}});
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":true}},"engines":runtime}),
+        ),
+        (
+            "lib".into(),
+            json!({"name":"lib","version":"1.0.0","dependencies":{"node":"20.0.0"},"engines":runtime}),
+        ),
+    ]);
+    let mut doc = json!({"lockfileVersion":"13.0",
+        "settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false,"overrides":{"node":"20.0.0"}},
+        "projects":{
+            ".":{"dependencies":{"lib":{"specifier":"workspace:*","injected":true},"node":"20.0.0"}},
+            "lib":{"dependencies":{"node":"20.0.0"}}
+        },
+        "packages":{"lib@file:lib":{"dependencies":{"node":"20.0.0"}},"node@20.0.0":{"integrity":"sha512-node"}}
+    });
+    let check = |doc| {
+        lock(doc).validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &cfg,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+    };
+    check(doc.clone()).unwrap();
+    // A transitive directory has no importer edge to validate its path.
+    doc["packages"]["node@20.0.0"]["dependencies"] = json!({"nested":"file:nested"});
+    doc["packages"]["nested@file:nested"] = json!({"resolution":{"type":"directory"}});
+    assert!(check(doc).is_err());
+}
+
+#[test]
+fn a_format_migration_uses_the_installed_header_even_with_identical_runner_settings() {
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    let before = lock(json!({"lockfileVersion":"9.0","importers":{".":{}}}));
+    let after = lock(
+        json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false},"projects":{".":{}}}),
+    );
+    let config = WorkspaceConfig::default();
+    let manifest = json!({});
+    let changes = [ManifestChange {
+        importer: ".",
+        before: Some(&manifest),
+        after: Some(&manifest),
+    }];
+    assert!(converge(&before, &after, &changes, Default::default()).is_err());
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&config),
+        configuration: Some(&config),
+        ..Default::default()
+    };
+    let result = converge(&before, &after, &changes, options).unwrap();
+    assert_eq!(result.project(), after.project());
+    roundtrip(&result);
+}

@@ -1,0 +1,391 @@
+//! Produce compact wire references, adding explicit peer selectors only
+//! where resolving a bare version would pick a different instance.
+use super::{
+    GROUPS, Hints, Object, PEERS, RECORDS, Result, entries,
+    graph::{Instances, Selection},
+    invalid, packages, projects, put, take_map, version,
+};
+use crate::{
+    Value,
+    model::{pin, schema},
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+// Merging or migrating a lockfile can produce a new instance with no wire
+// hints. A hash or an npm alias hides the inherited provider from its key.
+// Follow only children that need this name from their parent, stopping at
+// the consuming peer. The final parse checks the complete reconstructed key.
+fn inherited<'a>(doc: &'a Value, key: &'a str, name: &str) -> Option<&'a str> {
+    let snapshots = schema::section(doc, "snapshots");
+    let mut pending = vec![(key, &doc["snapshots"][key])];
+    let mut seen = HashSet::new();
+    let mut scratch = String::new();
+    while let Some((current, snapshot)) = pending.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        for (alias, child) in super::graph::children(snapshot) {
+            let Some((target, record)) = child
+                .as_str()
+                .and_then(pin::SnapshotLocator::from_raw)
+                .and_then(|reference| {
+                    schema::resolve_snapshot_record(alias, reference, snapshots, &mut scratch)
+                })
+            else {
+                continue;
+            };
+            let target = target.into_str();
+            let metadata = &doc["packages"][pin::package_key(target)];
+            if metadata[PEERS].get(name).is_some()
+                && let Some(value) = super::DEPS
+                    .into_iter()
+                    .find_map(|g| record[g][name].as_str())
+            {
+                return Some(value);
+            }
+            if record["transitivePeerDependencies"]
+                .as_array()
+                .is_some_and(|names| names.iter().any(|n| n == name))
+            {
+                pending.push((target, record));
+            }
+        }
+    }
+    None
+}
+
+fn split_snapshot(
+    doc: &Value,
+    key: &str,
+    snapshot: Value,
+    metadata: &Value,
+    recorded: Option<&Object>,
+) -> Result<Value> {
+    let tokens = pin::context_tokens(key);
+    let mut bindings = Object::new();
+    let mut unbound = BTreeSet::new();
+    let mut data = super::object(snapshot, key)?;
+    if let Some(names) = data.remove("transitivePeerDependencies") {
+        for name in names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let hint = recorded.and_then(|r| r.get(name)?.as_str());
+            // A flat or cyclic peer suffix deliberately names only a version.
+            // A linked or aliased provider needs the on-disk reference instead.
+            let reference = tokens
+                .as_ref()
+                .and_then(|tokens| {
+                    tokens
+                        .iter()
+                        .find_map(|&(n, pin)| (n == name).then_some(pin))
+                })
+                .filter(|_| {
+                    !hint.is_some_and(|s| {
+                        s.starts_with("link:") || pin::package_parts(pin::package_key(s)).is_some()
+                    })
+                })
+                .or(hint)
+                .or_else(|| {
+                    if recorded.is_none() && tokens.as_ref().is_none_or(|list| !list.is_empty()) {
+                        inherited(doc, key, name)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(pin) = reference {
+                bindings.insert(name.to_owned(), json!({"version":pin,"below":true}));
+            } else {
+                unbound.insert(name.to_owned());
+            }
+        }
+    }
+    for group in super::DEPS {
+        let Some(deps) = data.get_mut(group).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        deps.retain(|name, reference| {
+            let declared = metadata[PEERS].get(name).is_some()
+                || metadata["peerDependenciesMeta"].get(name).is_some();
+            let peer = declared
+                && tokens.as_ref().is_none_or(|tokens| {
+                    let raw = reference.as_str().unwrap_or_default();
+                    tokens.iter().any(|&(n, value)| {
+                        (n == name
+                            && (raw.starts_with("link:")
+                                || raw == value
+                                || pin::package_key(raw) == value))
+                            || pin::package_parts(raw).is_some_and(|(target, v)| {
+                                target == n && (v == value || pin::package_key(v) == value)
+                            })
+                    })
+                });
+            if peer {
+                bindings.insert(name.clone(), json!({"version":reference}));
+            }
+            !peer
+        });
+        if deps.is_empty() {
+            data.remove(group);
+        }
+    }
+    put(&mut data, PEERS, bindings);
+    data.insert(
+        "unboundPeerDependencies".into(),
+        Value::from(Vec::from_iter(unbound)),
+    );
+    Ok(data.into())
+}
+
+fn name_reference(dep: &mut Value, label: &Value) {
+    if dep.is_string() {
+        *dep = json!({"version":dep.take()});
+    }
+    dep["with"] = label.clone();
+}
+
+impl Instances {
+    // Record the intended target before removing any suffix. All versions
+    // are bare while inferring the implicit choices the reader would make.
+    fn shorten(&mut self, index: &HashMap<&str, usize>) -> Result<Selection> {
+        let mut children = vec![BTreeMap::new(); self.nodes.len()];
+        let mut providers = vec![BTreeMap::new(); self.roots];
+        for (i, (id, record)) in self.nodes.iter_mut().enumerate() {
+            for group in GROUPS.into_iter().chain([PEERS]) {
+                let Some(deps) = record.get_mut(group).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                for (name, dep) in deps {
+                    let raw = super::reference(dep, id, name)?;
+                    if raw.starts_with("link:") {
+                        continue;
+                    }
+                    if let Some(&j) = index
+                        .get(format!("{name}@{raw}").as_str())
+                        .or_else(|| index.get(raw))
+                    {
+                        let targets = if group == PEERS {
+                            &mut providers
+                        } else {
+                            &mut children
+                        };
+                        targets[i].insert(name.clone(), j);
+                    }
+                    let bare = pin::package_key(raw);
+                    if raw != bare {
+                        if dep.is_string() {
+                            *dep = bare.into();
+                        } else {
+                            dep["version"] = bare.into();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Selection {
+            children,
+            providers,
+        })
+    }
+
+    // Only bindings that distinguish instances belong in "with". A missing
+    // optional binding can therefore require an explicit empty map.
+    fn discriminators(&self, wanted: &Selection) -> Result<Vec<Option<Value>>> {
+        let mut labels = vec![None; self.roots];
+        let (order, component_of) = super::graph::components(&wanted.providers);
+        let mut budgets = vec![(0, 0); self.roots];
+        for i in order {
+            let (package, record) = &self.nodes[i];
+            let range = &self.packages[package];
+            if range.len() == 1 {
+                continue;
+            }
+            let mut label = BTreeMap::new();
+            let (mut depth, mut size) = (1, 0);
+            for (name, peer) in entries(record, PEERS) {
+                let target = wanted.providers[i].get(name);
+                let mut varies = false;
+                let mut nested = false;
+                for j in range.clone() {
+                    let other = &self.nodes[j].1[PEERS][name];
+                    if version(other) != version(peer) {
+                        varies = true;
+                    } else if let Some((a, b)) = wanted.providers[j].get(name).zip(target)
+                        && a != b
+                    {
+                        varies = true;
+                        nested = true;
+                    }
+                }
+                if varies {
+                    size += 1;
+                    let child = target
+                        .copied()
+                        .filter(|&j| nested && component_of[i] != component_of[j]);
+                    if let Some(j) = child {
+                        depth = depth.max(budgets[j].0 + 1);
+                        size += budgets[j].1;
+                    }
+                    // Match pnpm's NamingBudget before copying a selector. A
+                    // shared subgraph can otherwise expand exponentially in YAML.
+                    if depth > 32 || size > 4096 {
+                        return Err(invalid(format!("peer selector too large for {package}")));
+                    }
+                    let value = &peer["version"];
+                    let reference = match child.and_then(|j| labels[j].as_ref()) {
+                        Some(with) => json!({"version":value,"with":with}),
+                        None => value.clone(),
+                    };
+                    label.insert(name.clone(), reference);
+                }
+            }
+            budgets[i] = (depth, size);
+            labels[i] = Some(Value::Object(label.into_iter().collect()));
+        }
+        Ok(labels)
+    }
+
+    fn disambiguate(
+        &mut self,
+        doc: &Value,
+        index: &HashMap<&str, usize>,
+        wanted: &Selection,
+    ) -> Result<()> {
+        let labels = self.discriminators(wanted)?;
+        // A nested selector is part of the binding being matched. A package
+        // can also depend on the same alias directly (e.g. vite-plus); pnpm
+        // marks both references explicit before the first selection.
+        for (i, label) in labels.iter().enumerate() {
+            for (name, peer) in label
+                .as_ref()
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(with) = peer.get("with") {
+                    let record = &mut self.nodes[i].1;
+                    record[PEERS][name]["with"] = with.clone();
+                    for group in super::DEPS {
+                        if let Some(dep) = record.get_mut(group).and_then(|map| map.get_mut(name))
+                            && let Some(&child) = wanted.children[i].get(name)
+                            && let Some(label) = &labels[child]
+                        {
+                            name_reference(dep, label);
+                        }
+                    }
+                }
+            }
+        }
+        loop {
+            let actual = self.resolve()?;
+            // A provider can select the right index but acquire the wrong
+            // identity through one of its own peers. pnpm names those edges
+            // too, including references from outside the affected subtree.
+            let mut wrong = vec![false; self.roots];
+            if actual.providers != wanted.providers {
+                for (i, key) in self.keys(doc, &actual.providers)?.iter().enumerate() {
+                    wrong[i] = index.get(key.as_str()) != Some(&i);
+                }
+            }
+            let mut changed = false;
+            for (i, (_, record)) in self.nodes.iter_mut().enumerate() {
+                for group in GROUPS.into_iter().chain([PEERS]) {
+                    let Some(deps) = record.get_mut(group).and_then(Value::as_object_mut) else {
+                        continue;
+                    };
+                    let (expected, inferred) = if group == PEERS {
+                        (&wanted.providers, &actual.providers)
+                    } else {
+                        (&wanted.children, &actual.children)
+                    };
+                    for (name, dep) in deps {
+                        if let Some(&j) = expected[i].get(name)
+                            && (inferred[i].get(name) != Some(&j)
+                                || wrong[j]
+                                || (group == PEERS && wrong[i]))
+                            && dep.get("with").is_none()
+                            && let Some(label) = &labels[j]
+                        {
+                            name_reference(dep, label);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(super) fn encode(doc: &Value, sources: &[&Hints]) -> Result<Value> {
+    // Snapshot values move into the instance table. Keep the source keys
+    // borrowed for the duration of the pass, without cloning the section.
+    let mut root = doc
+        .as_object()
+        .expect("document mapping")
+        .iter()
+        .filter(|(key, _)| key.as_str() != "snapshots")
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut metadata = take_map(&mut root, "packages")?;
+    let mut groups: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
+    for (key, snapshot) in entries(doc, "snapshots") {
+        let package = pin::package_key(key);
+        let hints = sources.iter().find_map(|source| source.transitive.get(key));
+        let data = split_snapshot(doc, key, snapshot.clone(), &doc["packages"][package], hints)?;
+        groups.entry(package).or_default().push((key, data));
+    }
+    let mut graph = Instances::default();
+    let mut index = HashMap::new();
+    for (package, mut variants) in groups {
+        variants.sort_unstable_by_key(|(k, _)| *k);
+        let data = variants
+            .into_iter()
+            .map(|(key, v)| {
+                index.insert(key, index.len());
+                v
+            })
+            .collect();
+        graph.add_package(package, data);
+    }
+    graph.add_projects(take_map(&mut root, "importers")?);
+    let wanted = graph.shorten(&index)?;
+    graph.disambiguate(doc, &index, &wanted)?;
+    let inferred = graph.unbound(&wanted.children, &doc["packages"]);
+    let mut projects = Object::from_iter(graph.nodes.drain(graph.roots..));
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for ((package, mut data), names) in graph.nodes.into_iter().zip(inferred) {
+        if data["unboundPeerDependencies"] == Value::from(Vec::from_iter(names)) {
+            data.as_object_mut()
+                .unwrap()
+                .remove("unboundPeerDependencies");
+        }
+        grouped.entry(package).or_default().push(data);
+    }
+    let mut packages = Object::new();
+    for (key, variants) in grouped {
+        let pkg = take_map(&mut metadata, &key)?;
+        packages.insert(key.clone(), packages::join(&key, pkg, variants)?);
+    }
+    put(&mut root, "packages", packages);
+    let separate_meta = sources.first().is_some_and(|s| s.separate_meta)
+        && doc["settings"].get("dedupeInjectedDeps").is_none();
+    projects::compact(&root, &mut projects, separate_meta)?;
+    put(&mut root, "projects", projects);
+    let mut settings = take_map(&mut root, "settings")?;
+    for key in RECORDS {
+        if let Some(mut record) = root.remove(key) {
+            if key == "catalogs" {
+                projects::compact_catalogs(&mut record);
+            }
+            settings.insert(key.into(), record);
+        }
+    }
+    put(&mut root, "settings", settings);
+    Ok(root.into())
+}

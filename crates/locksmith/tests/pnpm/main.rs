@@ -16,6 +16,7 @@ mod conflict_installs;
 mod converged_installs;
 mod extension_installs;
 mod generated_installs;
+mod lockfile_v13;
 mod override_installs;
 mod peer_alias_installs;
 mod peer_upgrades;

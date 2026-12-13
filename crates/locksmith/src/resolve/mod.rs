@@ -281,7 +281,9 @@ fn resolve_sources(
     });
     let preferred = order[0];
     let settings_source = if prefer_baseline {
-        preferred
+        // A migration keeps eligible pins from the baseline but the installed
+        // file defines both the wire format and the settings recorded in it.
+        Source::Theirs as usize
     } else {
         // A compatible header can come from a different source than the preferred pins.
         match metadata::check_merge_settings(docs[preferred], context.configuration) {
@@ -572,7 +574,7 @@ fn finalize_project(
     ) {
         output["time"] = times;
     }
-    if extended || context.configuration.auto_dedupe {
+    if extended || context.configuration.auto_dedupe_for(output) {
         graph::refresh_optional(output)?;
     } else {
         graph::refresh_merged_optional(output, docs)?;

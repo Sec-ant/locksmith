@@ -113,7 +113,9 @@ pub(crate) fn strip_duplicates(
         let kind = reference.and_then(|_| {
             opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
             let mut value = serde_saphyr::from_str_with_options::<Value>(raw, opts).ok()?;
-            document_kind(value.as_object_mut()?, &BTreeMap::new()).ok()
+            document_kind(value.as_object_mut()?, &BTreeMap::new())
+                .ok()
+                .map(|(kind, _)| kind)
         });
         let reference = reference.filter(|_| kind == Some(DocumentKind::Project));
         for (section, field) in fields {

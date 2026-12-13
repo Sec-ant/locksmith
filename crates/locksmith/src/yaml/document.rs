@@ -112,18 +112,22 @@ pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
 pub(super) fn document_kind(
     value: &mut Map<String, Value>,
     documents: &BTreeMap<DocumentKind, Arc<Value>>,
-) -> Result<DocumentKind, LockfileError> {
+) -> Result<(DocumentKind, super::v13::Hints), LockfileError> {
     let version = value
         .get("lockfileVersion")
         .ok_or_else(|| LockfileError::InvalidDocument("missing lockfileVersion".into()))?;
-    if version.as_str() != Some("9.0") && version.as_f64() != Some(9.0) {
+    let pins = if version.as_str() == Some("13.0") || version.as_f64() == Some(13.0) {
+        value.insert("lockfileVersion".into(), Value::String("13.0".into()));
+        super::v13::decode(value)?
+    } else if version.as_str() == Some("9.0") || version.as_f64() == Some(9.0) {
+        // Compare one semantic value while keeping the spelling in the source layout.
+        value.insert("lockfileVersion".into(), Value::String("9.0".into()));
+        Default::default()
+    } else {
         return Err(LockfileError::UnsupportedVersion {
             version: version.clone(),
         });
-    }
-    // Numeric 9, numeric 9.0 and quoted '9.0' declare the same schema.
-    // Keep their source spelling in Layout, but compare one semantic value.
-    value.insert("lockfileVersion".into(), Value::String("9.0".into()));
+    };
     let root_importer = value.get("importers").and_then(|v| v.get("."));
     let environment = root_importer.is_some_and(|root| {
         root.get("configDependencies").is_some() || root.get("packageManagerDependencies").is_some()
@@ -143,7 +147,7 @@ pub(super) fn document_kind(
             "environment document must precede project document".into(),
         ));
     }
-    Ok(kind)
+    Ok((kind, pins))
 }
 
 // Large workspaces exceed the default 250k-node budget. Scale raw input budgets

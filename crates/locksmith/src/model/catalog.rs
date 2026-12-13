@@ -526,7 +526,7 @@ pub(crate) fn tarball_record_matches(
                 same_url(tarball, url)
                     || http_url(tarball).is_some() && content_digest(&package["resolution"])
             })
-            && package["version"].as_str() == Some(version)
+            && (same_url(version, url) || package["version"].as_str() == Some(version))
     };
     let packages = &document["packages"];
     packages

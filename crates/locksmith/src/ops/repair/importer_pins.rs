@@ -212,8 +212,8 @@ pub(super) fn repair<'a>(
         for (key, value) in [
             (
                 "dependenciesMeta",
-                manifest
-                    .get("dependenciesMeta")
+                manifest::dependencies_meta(manifest, doc)
+                    .as_deref()
                     .filter(|m| !m.as_object().is_some_and(Map::is_empty)),
             ),
             (

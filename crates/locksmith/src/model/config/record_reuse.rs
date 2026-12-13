@@ -197,8 +197,10 @@ impl<'a> ResolutionCompatibility<'a> {
         let source = &source.resolution;
         let target = &target.resolution;
         let affects_resolution = |(key, value): &(&String, &Value)| {
-            // The flag controls recording and frozen checks; it changes no pins.
-            key.as_str() != INCLUDE_RESOLUTION_SETTINGS
+            // Recording and post-resolution deduplication don't prevent record reuse.
+            key.as_str() != "autoDedupe"
+                && key.as_str() != super::LOCKFILE_FORMAT
+                && key.as_str() != INCLUDE_RESOLUTION_SETTINGS
                 && key.as_str() != "pnpmfile"
                 && (key.as_str() != "linkWorkspacePackages" || *value == "deep")
         };

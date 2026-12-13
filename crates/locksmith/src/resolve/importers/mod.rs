@@ -94,7 +94,7 @@ pub(super) fn select(
             .iter()
             .filter(|(id, _)| id.as_str() != "."),
     ) {
-        let mut record = importer_metadata(id, package, sources)?;
+        let mut record = importer_metadata(id, package, sources, output)?;
         let declarations = manifest::declarations(package, &overrides, id)?;
         let mut roots = BTreeMap::new();
         for (name, (group, specifier)) in &declarations {
@@ -211,6 +211,7 @@ fn importer_metadata(
     id: &str,
     package: &Value,
     sources: &GraphSources<'_>,
+    output: &Value,
 ) -> Result<Value, LockfileError> {
     let docs = sources.documents();
     let mut record = sources
@@ -226,7 +227,10 @@ fn importer_metadata(
             .remove(group);
     }
     for (field, source) in [
-        ("dependenciesMeta", package.get("dependenciesMeta")),
+        (
+            "dependenciesMeta",
+            manifest::dependencies_meta(package, output).as_deref(),
+        ),
         (
             "linkDirectory",
             manifest::link_directory(package, sources.configuration),

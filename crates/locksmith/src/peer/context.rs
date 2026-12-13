@@ -45,16 +45,7 @@ impl<'a> Merger<'a> {
         previous: &BTreeMap<String, String>,
     ) -> Option<String> {
         let source = self.resolution_bindings(side, key, previous)?;
-        Some(
-            source.identity(
-                key,
-                target,
-                hash_in_key(key),
-                self.dedupe_peers,
-                self.linked_peer_encoding
-                    .unwrap_or(source.linked_peer_encoding),
-            ),
-        )
+        Some(self.rebound_identity(side, key, &source, target, hash_in_key(key)))
     }
 
     /// A named snapshot can witness a peer cycle even when its shorthand

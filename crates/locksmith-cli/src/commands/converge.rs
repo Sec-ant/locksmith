@@ -107,6 +107,18 @@ pub(super) fn run(
             "catalog" | "catalogs" | "overrides" | "packageExtensions" | "configDependencies" => {
                 true
             }
+            "lockfile" => {
+                let other_settings = |value: Option<&Value>| {
+                    let mut settings = value
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    settings.remove("format");
+                    settings
+                };
+                [a, b].into_iter().flatten().all(Value::is_object)
+                    && other_settings(a) == other_settings(b)
+            }
             "patchedDependencies"
             | "onlyBuiltDependencies"
             | "allowBuilds"

@@ -97,7 +97,7 @@ impl ChangeSet<'_> {
 /// # Errors
 /// Mismatched manifests or incompatible configuration changes return an error. Missing
 /// locked evidence can produce a resolution request. Incompatible graph records produce a conflict.
-/// For a pnpm migration, supply all final manifests, both
+/// For a pnpm or lockfile format migration, supply all final manifests, both
 /// [baseline](ConvergeOptions::baseline_configuration) and [final](ConvergeOptions::configuration)
 /// configurations, and matching patch contents. Reconstructed baselines must match the recorded
 /// groups, specifiers and metadata.
@@ -179,6 +179,16 @@ fn converge_project(
             prune_lockfile_orphans(&mut result, Some(after))?;
         }
         return Ok(result);
+    }
+    if baseline
+        .project()
+        .zip(candidate.project())
+        .is_some_and(|(a, b)| schema::is_v13(a) != schema::is_v13(b))
+    {
+        return Err(crate::model::error::missing(
+            &["lockfileVersion"],
+            "a lockfile format migration requires both baseline and final configurations",
+        ));
     }
     let stale_bootstrap = options
         .configuration

@@ -1,0 +1,394 @@
+use super::super::{Lockfile, Value, json, lock};
+use super::roundtrip;
+use locksmith::{FormatOptions, WorkspaceConfig, merge};
+use std::collections::BTreeMap;
+
+fn peer_instances() -> Value {
+    let project = |host: &str| json!({"dependencies":{"host":host,"outer":"1.0.0","peer":"1.0.0"}});
+    let peer = |host: &str| json!({"peerDependencies":{"host":{"version":host}}});
+    let outer = |host: &str| json!({"peerDependencies":{"host":{"version":host},"peer":{"version":"1.0.0","with":{"host":host}}}});
+    json!({"lockfileVersion":"13.0","projects":{".":{},"one":project("1.0.0"),"two":project("2.0.0")},
+    "packages":{
+        "host@1.0.0":{"integrity":"sha512-one"},
+        "host@2.0.0":{"integrity":"sha512-two"},
+        "peer@1.0.0":{"integrity":"sha512-peer","peerDependencies":{"host":"*"},"snapshots":[peer("1.0.0"),peer("2.0.0")]},
+        "outer@1.0.0":{"integrity":"sha512-outer","peerDependencies":{"host":"*","peer":"*"},"dependencies":{"common":"1.0.0"},
+            "snapshots":[outer("1.0.0"),outer("2.0.0")]},
+        "common@1.0.0":{"integrity":"sha512-common"}
+    }})
+}
+
+#[test]
+fn nested_peer_selectors_survive_shared_edges_and_hashed_suffixes() {
+    let mut doc = peer_instances();
+    for hashed in [false, true] {
+        if hashed {
+            doc["settings"] = json!({"peersSuffixMaxLength":3});
+        }
+        let input = lock(doc.clone());
+        let graph = input.project().unwrap();
+        for (app, host) in [("one", "1.0.0"), ("two", "2.0.0")] {
+            let deps = &graph["importers"][app]["dependencies"];
+            let key = deps["outer"]["version"].as_str().unwrap();
+            let peer = deps["peer"]["version"].as_str().unwrap();
+            assert_eq!(key.contains("host@"), !hashed);
+            let outer = &graph["snapshots"][format!("outer@{key}")]["dependencies"];
+            assert_eq!(outer["common"], "1.0.0");
+            assert_eq!(outer["host"], host);
+            assert_eq!(outer["peer"], peer);
+            assert_eq!(
+                graph["snapshots"][format!("peer@{peer}")]["dependencies"]["host"],
+                host
+            );
+        }
+        roundtrip(&input);
+    }
+}
+
+#[test]
+fn explicit_selection_beats_the_implicit_provider_and_peer_cycles_terminate() {
+    let mut doc = peer_instances();
+    doc["projects"]["."]["dependencies"] =
+        json!({"host":"1.0.0","peer":{"specifier":"1.0.0","with":{"host":"2.0.0"}}});
+    let input = lock(doc);
+    assert_eq!(
+        input.project().unwrap()["importers"]["."]["dependencies"]["peer"]["version"],
+        "1.0.0(host@2.0.0)"
+    );
+    assert!(roundtrip(&input).contains("\"with\": {"));
+    let cycle = lock(
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"a":"1.0.0","b":"1.0.0"}}},
+        "packages":{
+           "a@1.0.0":{"integrity":"sha512-a","peerDependencies":{"b":{"specifier":"*","version":"1.0.0"}}},
+           "b@1.0.0":{"integrity":"sha512-b","peerDependencies":{"a":{"specifier":"*","version":"1.0.0"}}}
+        }}),
+    );
+    let snapshots = &cycle.project().unwrap()["snapshots"];
+    assert_eq!(
+        snapshots["a@1.0.0(b@1.0.0)"]["dependencies"]["b"],
+        "1.0.0(a@1.0.0)"
+    );
+    roundtrip(&cycle);
+}
+
+#[test]
+fn a_transitive_peer_is_not_an_ordinary_edge_and_an_unbound_optional_peer_propagates() {
+    let input = lock(
+        json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"consumer":"1.0.0","host":"1.0.0"}}},
+        "packages":{
+            "consumer@1.0.0":{"integrity":"sha512-c","dependencies":{"plugin":"1.0.0"},"peerDependencies":{"host":{"version":"1.0.0","below":true}}},
+            "plugin@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":{"specifier":"*","version":"1.0.0","optional":true},"extra":{"specifier":"*","optional":true}}},
+            "host@1.0.0":{"integrity":"sha512-h"}
+        }}),
+    );
+    let records = &input.project().unwrap()["snapshots"];
+    let consumer = &records["consumer@1.0.0(host@1.0.0)"];
+    assert!(consumer["dependencies"].get("host").is_none());
+    assert_eq!(
+        consumer["transitivePeerDependencies"],
+        json!(["extra", "host"])
+    );
+    assert_eq!(
+        records["plugin@1.0.0(host@1.0.0)"]["optionalDependencies"]["host"],
+        "1.0.0"
+    );
+    roundtrip(&input);
+}
+
+#[test]
+fn explicit_unbound_sets_and_different_optional_flags_survive_a_merge() {
+    let mut doc = peer_instances();
+    doc["packages"]["peer@1.0.0"]["snapshots"][0]["unboundPeerDependencies"] = json!(["outside"]);
+    doc["packages"]["peer@1.0.0"]["snapshots"][1]["optional"] = true.into();
+    doc["packages"]["peer@1.0.0"]["snapshots"][1]["dependencies"] = json!({"common":"1.0.0"});
+    let input = lock(doc);
+    let records = &input.project().unwrap()["snapshots"];
+    assert_eq!(
+        records["peer@1.0.0(host@1.0.0)"]["transitivePeerDependencies"],
+        json!(["outside"])
+    );
+    assert_eq!(records["peer@1.0.0(host@2.0.0)"]["optional"], true);
+    assert!(
+        records["peer@1.0.0(host@1.0.0)"]
+            .get("dependencies")
+            .unwrap()
+            .get("common")
+            .is_none()
+    );
+    roundtrip(&input);
+}
+
+#[test]
+fn missing_peers_are_reported_as_graph_errors_including_aliases() {
+    for version in ["2.0.0", "other@2.0.0"] {
+        let input = lock(
+            json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"plugin":"1.0.0"}}},
+            "packages":{"plugin@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":{"specifier":"*","version":version}}}}}),
+        );
+        assert!(matches!(
+            input.validate(Default::default()),
+            Err(locksmith::LockfileError::InvalidGraph(_))
+        ));
+    }
+}
+
+#[test]
+fn selectors_disambiguate_nested_versions_and_choose_a_specific_child_in_a_package() {
+    let mut doc = peer_instances();
+    doc["projects"]["."] = json!({"dependencies":{
+        "host":"1.0.0",
+        "outer":{"specifier":"1.0.0","with":{"peer":{"version":"1.0.0","with":{"host":"2.0.0"}}}},
+        "parent":"1.0.0"
+    }});
+    doc["packages"]["parent@1.0.0"] = json!({"integrity":"sha512-parent","dependencies":{"host":"1.0.0","peer":{"version":"1.0.0","with":{"host":"2.0.0"}}}});
+    let input = lock(doc.clone());
+    let graph = input.project().unwrap();
+    let outer = graph["importers"]["."]["dependencies"]["outer"]["version"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        graph["snapshots"][format!("outer@{outer}")]["dependencies"]["host"],
+        "2.0.0"
+    );
+    assert_eq!(
+        graph["snapshots"]["parent@1.0.0"]["dependencies"]["peer"],
+        "1.0.0(host@2.0.0)"
+    );
+    roundtrip(&input);
+    doc["settings"] = json!({"dedupePeers":true});
+    let flat = lock(doc);
+    assert_eq!(
+        flat.project().unwrap()["importers"]["."]["dependencies"]["outer"]["version"],
+        "1.0.0(host@2.0.0)(peer@1.0.0)"
+    );
+    roundtrip(&flat);
+}
+
+#[test]
+fn peer_providers_can_be_the_parent_or_come_from_a_distant_ancestor() {
+    let host = |version: &str| json!({"integrity":format!("sha512-host-{version}"),"dependencies":{"adapter":"1.0.0"}});
+    let mut doc = json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"host":"2.0.0","alternative":"npm:host@1.0.0"}}},
+    "packages":{
+      "host@1.0.0":host("1"),"host@2.0.0":host("2"),
+      "adapter@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"host":"*"},"snapshots":[
+          {"peerDependencies":{"host":{"version":"1.0.0"}}},{"peerDependencies":{"host":{"version":"2.0.0"}}}
+      ]}
+    }});
+    let input = lock(doc.clone());
+    assert_eq!(
+        input.project().unwrap()["snapshots"]["host@2.0.0"]["dependencies"]["adapter"],
+        "1.0.0(host@2.0.0)"
+    );
+    roundtrip(&input);
+    doc["projects"]["."]["dependencies"]["adapter"] = "1.0.0".into();
+    doc["projects"]["."]["dependencies"]["parent"] = "1.0.0".into();
+    doc["packages"]["parent@1.0.0"] =
+        json!({"integrity":"sha512-parent","dependencies":{"leaf":"1.0.0"}});
+    doc["packages"]["leaf@1.0.0"] = json!({"integrity":"sha512-leaf","peerDependencies":{"adapter":{"specifier":"*","version":"1.0.0"}}});
+    let linked = lock(doc);
+    let graph = linked.project().unwrap();
+    let leaf = graph["snapshots"]["parent@1.0.0"]["dependencies"]["leaf"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        graph["snapshots"][format!("leaf@{leaf}")]["dependencies"]["adapter"],
+        "1.0.0(host@2.0.0)"
+    );
+    roundtrip(&linked);
+}
+
+#[test]
+fn merging_a_release_and_a_host_upgrade_recovers_hashed_transitive_peers() {
+    let hash = "8bb148fc50176f63276ffcd127c5377ca047ee96d9bd71532f12ba3f8a550284";
+    let branch = |release: &str, host: &str| {
+        lock(
+            json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":3,"patchedDependencies":{"wrapper":hash}},
+                "projects":{".":{"dependencies":{"host":host,"wrapper":{"specifier":"*","version":release}}}},
+                "packages":{
+                    format!("host@{host}"):{"integrity":format!("sha512-host-{host}")},
+                    format!("wrapper@{release}"):{"integrity":format!("sha512-wrapper-{release}"),
+                        "dependencies":{"inner":"1.0.0","bridge":"1.0.0","local":"link:../local"},"peerDependencies":{"host":{"version":host,"below":true}}},
+                    "bridge@1.0.0":{"integrity":"sha512-bridge","dependencies":{"inner":"1.0.0"},"peerDependencies":{"host":{"version":host,"below":true}}},
+                    "inner@1.0.0":{"integrity":"sha512-inner","dependencies":{"plugin":"1.0.0"},
+                        "peerDependencies":{"host":{"version":host,"below":true}}},
+                    "plugin@1.0.0":{"integrity":"sha512-plugin",
+                        "peerDependencies":{"host":{"specifier":"*","version":host},"optional":{"specifier":"*","optional":true}}}
+                }
+            }),
+        )
+    };
+    let base = branch("1.0.0", "1.0.0");
+    let ours = branch("2.0.0", "1.0.0");
+    let theirs = branch("1.0.0", "2.0.0");
+    let result = merge(&base, &ours, &theirs, None).unwrap();
+    roundtrip(&result);
+    let doc = result.project().unwrap();
+    let v = doc["importers"]["."]["dependencies"]["wrapper"]["version"]
+        .as_str()
+        .unwrap();
+    assert!(v.starts_with(&format!("2.0.0(patch_hash={hash})(")));
+    let inner = &doc["snapshots"][format!("wrapper@{v}")]["dependencies"]["inner"];
+    let plugin =
+        &doc["snapshots"][format!("inner@{}", inner.as_str().unwrap())]["dependencies"]["plugin"];
+    assert_eq!(
+        doc["snapshots"][format!("plugin@{}", plugin.as_str().unwrap())]["dependencies"]["host"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn file_and_link_providers_round_trip_even_when_a_path_needs_encoding() {
+    for provider in ["link:..", "link:../a//b", "file:vendor/(ui)/lib"] {
+        let mut doc = json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"plugin":"1.0.0","host":provider}}},
+            "packages":{"plugin@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"host":{"specifier":"*","version":provider}}}}
+        });
+        if provider.starts_with("file:") {
+            doc["packages"][format!("host@{provider}")] = json!({});
+        }
+        let parsed = lock(doc);
+        let rendered = roundtrip(&parsed);
+        assert!(rendered.contains(provider));
+    }
+}
+
+#[test]
+fn shared_snapshot_fields_preserve_specific_edges_and_explicit_directory_selectors() {
+    let mut doc = peer_instances();
+    doc["packages"]["companion@1.0.0"] = json!({"integrity":"sha512-companion"});
+    let peer = &mut doc["packages"]["peer@1.0.0"];
+    peer["peerDependencies"]["companion"] = json!({"specifier":"*","version":"1.0.0"});
+    peer["optional"] = true.into();
+    peer["dependencies"] = json!({"common":"1.0.0"});
+    peer["snapshots"][0]["dependencies"] = json!({"leaf":"1.0.0"});
+    doc["packages"]["leaf@1.0.0"] = json!({"integrity":"sha512-leaf"});
+    doc["projects"]["."]["dependencies"] = json!({"dir":"file:local"});
+    doc["packages"]["dir@file:local"] = json!({
+        "dependencies":{"peer":{"specifier":"*","version":"1.0.0","with":{"host":"2.0.0"}}}
+    });
+    let input = lock(doc);
+    let snapshots = &input.project().unwrap()["snapshots"];
+    let selected = snapshots["dir@file:local"]["dependencies"]["peer"]
+        .as_str()
+        .unwrap();
+    let dependencies = &snapshots[format!("peer@{selected}")]["dependencies"];
+    assert_eq!(dependencies["host"], "2.0.0");
+    assert_eq!(dependencies["companion"], "1.0.0");
+    roundtrip(&input);
+}
+
+#[test]
+fn rebinding_a_peer_on_a_cycle_does_not_duplicate_the_provider_context() {
+    let branch = |release: &str, host: &str| {
+        lock(json!({
+            "lockfileVersion":"13.0","projects":{".":{"dependencies":{
+                "wrapper":{"specifier":"*","version":release},"engine":host,"extension":"1.0.0"
+            }}},
+            "packages":{
+                format!("wrapper@{release}"):{"integrity":format!("sha512-wrapper-{release}"),
+                    "peerDependencies":{"engine":{"version":host,"below":true}},"dependencies":{"plugin":"1.0.0"}},
+                "plugin@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"engine":{"specifier":"*","version":host}}},
+                format!("engine@{host}"):{"integrity":format!("sha512-engine-{host}"),"peerDependencies":{"extension":{"specifier":"*","version":"1.0.0"}}},
+                "extension@1.0.0":{"integrity":"sha512-extension","peerDependencies":{"engine":{"specifier":"*","version":host}}}
+            }
+        }))
+    };
+    let base = branch("1.0.0", "1.0.0");
+    let left = branch("2.0.0", "1.0.0");
+    let right = branch("1.0.0", "2.0.0");
+    let config = WorkspaceConfig::default();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"engine":"2.0.0","extension":"1.0.0","wrapper":"*"}}),
+    )]);
+    let context = locksmith::MergeContext {
+        target: locksmith::MergeTarget::Ours,
+        manifests: &manifests,
+        configurations: [&config; 3],
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        registry: None,
+    };
+    let result = merge(&base, &left, &right, Some(&context)).unwrap();
+    let doc = result.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["wrapper"]["version"],
+        "2.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["plugin@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0(extension@1.0.0)"
+    );
+    roundtrip(&result);
+}
+
+#[test]
+fn a_direct_alias_can_also_identify_a_transitive_peer_in_each_variant() {
+    let mut doc = peer_instances();
+    let outer = &mut doc["packages"]["outer@1.0.0"];
+    outer["peerDependencies"] = json!({"host":"*"});
+    for (i, host) in ["1.0.0", "2.0.0"].iter().enumerate() {
+        let variant = &mut outer["snapshots"][i];
+        variant["peerDependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("peer");
+        let edge = json!({"version":"peer@1.0.0","with":{"host":host}});
+        variant["dependencies"]["alias"] = edge.clone();
+        variant["peerDependencies"]["alias"] = edge;
+        variant["peerDependencies"]["alias"]["below"] = true.into();
+    }
+    let input = lock(doc);
+    let text = roundtrip(&input);
+    let again = Lockfile::parse(&text).unwrap();
+    for (id, host) in [("one", "1.0.0"), ("two", "2.0.0")] {
+        let doc = again.project().unwrap();
+        let outer = doc["importers"][id]["dependencies"]["outer"]["version"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            doc["snapshots"][format!("outer@{outer}")]["dependencies"]["alias"],
+            format!("peer@1.0.0(host@{host})")
+        );
+    }
+}
+
+#[test]
+fn a_selector_exceeding_pnpms_nesting_limit_fails_before_expansion() {
+    let mut doc = json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":16},
+        "projects":{"one":{"dependencies":{"host":"1.0.0"}},"two":{"dependencies":{"host":"2.0.0"}}},
+        "packages":{"host@1.0.0":{"integrity":"sha512-one"},"host@2.0.0":{"integrity":"sha512-two"}}});
+    // Each level is unambiguous by scope, but naming a specific instance
+    // would require one more nested "with" than the previous level.
+    for i in 0..33 {
+        let name = format!("layer-{i}");
+        let mut record =
+            json!({"integrity":"sha512-layer","peerDependencies":{"host":"*"},"snapshots":[]});
+        let previous = format!("layer-{}", i - 1);
+        if i > 0 {
+            record["peerDependencies"][&previous] = "*".into();
+        }
+        for (id, host) in [("one", "1.0.0"), ("two", "2.0.0")] {
+            doc["projects"][id]["dependencies"][&name] = "1.0.0".into();
+            let mut peer = json!({"host":{"version":host}});
+            if i > 0 {
+                peer[&previous] = json!({"version":"1.0.0"});
+            }
+            record["snapshots"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"peerDependencies":peer}));
+        }
+        doc["packages"][format!("{name}@1.0.0")] = record;
+    }
+    let input = lock(doc);
+    let error = input
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("peer selector too large"),
+        "{error}"
+    );
+}

@@ -2,6 +2,7 @@
 use crate::{LockfileError, Value};
 use std::collections::BTreeMap;
 
+const LOCKFILE_FORMAT: &str = "lockfile.format";
 const INCLUDE_RESOLUTION_SETTINGS: &str = "lockfile.includeResolutionSettings";
 const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 
@@ -274,6 +275,26 @@ impl WorkspaceConfig {
             ));
         }
         let mut config = Self::from_pnpm(value)?;
+        // Only an unpinned runner needs to infer the default from a lockfile.
+        config.resolution.parameters.remove("autoDedupe");
+        if semantics.defaults_to_v13() {
+            if value["lockfile"]["format"] == "v9" {
+                return Err(LockfileError::InvalidDocument(
+                    "pnpm 13 cannot write lockfile.format v9".into(),
+                ));
+            }
+            config.auto_dedupe = value["autoDedupe"].as_bool().unwrap_or(true);
+            config
+                .resolution
+                .parameters
+                .entry("addMissingPeerTypes".into())
+                .or_insert(Value::Bool(true));
+            config.resolution.dedupe_peer_dependents = false;
+            config.resolution.lock.dedupe_peers = false;
+            config.resolution.lock.project_scoped_optional_peers = false;
+            config.resolution.optional_peer_scope = OptionalPeerScope::Project;
+            config.resolution.ignored_optional_dependencies = None;
+        }
         config.pnpm_version = Some(v.clone());
         config.extension_checksum = Some(semantics.extension_checksum());
         config.override_tie_break = semantics.override_tie_break();
@@ -356,6 +377,9 @@ impl WorkspaceConfig {
         .into_iter()
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
+        if value["autoDedupe"] == false {
+            parameters.insert("autoDedupe".into(), Value::Bool(false));
+        }
         let hooks_enabled = value["ignorePnpmfile"] != true;
         let normalize =
             |p: &str| workspace_file_path(p, usize::MAX).map_err(LockfileError::InvalidDocument);
@@ -398,6 +422,14 @@ impl WorkspaceConfig {
             parameters.insert("pnpmfile".into(), Value::from(hook_paths));
         }
         let lockfile = &value["lockfile"];
+        if let Some(format) = decode::<String>(lockfile, "format")? {
+            if !matches!(format.as_str(), "v9" | "v13") {
+                return Err(LockfileError::InvalidDocument(
+                    "lockfile.format must be v9 or v13".into(),
+                ));
+            }
+            parameters.insert(LOCKFILE_FORMAT.into(), format.into());
+        }
         if decode::<bool>(lockfile, "includeResolutionSettings")? == Some(true) {
             parameters.insert(INCLUDE_RESOLUTION_SETTINGS.into(), Value::Bool(true));
         }

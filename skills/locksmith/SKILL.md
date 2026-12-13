@@ -9,7 +9,7 @@ description: >-
 
 # locksmith
 
-locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`, pnpm 9–12) and keeps every pin and peer binding that the workspace declarations still accept.
+locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion` 9.0 or 13.0, detected per document) and keeps every pin and peer binding that the workspace declarations still accept.
 
 | Task | Command |
 | --- | --- |
@@ -25,7 +25,7 @@ locksmith edits `pnpm-lock.yaml` as a dependency graph (`lockfileVersion: '9.0'`
 - **CLI availability**: From the workspace root, use `./node_modules/.bin/locksmith` when the project has installed `es-locksmith`. Use that executable for the commands below. For a Homebrew or Cargo installation, use `locksmith` on `PATH`. Verify the executable with `--version`. See the [installation instructions](https://github.com/Sec-ant/locksmith#install).
 - **Scratch directory**: Put extracted inputs and candidate outputs in an absolute scratch directory (`scratch=$(mktemp -d)`). Verify candidates before copying them into the worktree, then clean up scratch files.
 - **Network access**: Pass `--allow-network` by default where supported so locksmith can fetch missing release metadata using the project's registry settings and credentials. Omit it when the user or environment requires offline operation.
-- **Formatting and orphans**: Pass `--no-orphans` (`converge`, `repair`, `validate`) to prune or reject unreachable `snapshots` and `packages`. Pass `--canonical` (`merge`, `converge`, `repair`, `validate`) to emit or enforce pnpm 9–12 canonical key order and YAML formatting while preserving `overrides` order.
+- **Formatting and orphans**: Pass `--no-orphans` (`converge`, `repair`, `validate`) to prune or reject unreachable `snapshots` and `packages`. Pass `--canonical` (`merge`, `converge`, `repair`, `validate`) to emit or enforce the canonical pnpm layout for the file's format while preserving `overrides` order.
 
 ## Inspect peer bindings
 

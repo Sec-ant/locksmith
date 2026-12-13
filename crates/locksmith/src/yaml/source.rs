@@ -23,6 +23,7 @@ pub(crate) struct Source {
     pub(crate) text: Arc<String>,
     pub(crate) documents: BTreeMap<DocumentKind, Arc<Value>>,
     layouts: BTreeMap<DocumentKind, Layout>,
+    pub(super) v13: BTreeMap<DocumentKind, super::v13::Hints>,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +171,7 @@ impl Source {
         };
         let mut documents = BTreeMap::new();
         let mut layouts = BTreeMap::new();
+        let mut v13 = BTreeMap::new();
         for range in document_ranges(&normalized) {
             let (mut value, layout) = if let Some((value, layout)) =
                 super::fast::parse_document(&normalized, range.clone())
@@ -192,7 +194,10 @@ impl Source {
                 };
                 (parsed.value, layout)
             };
-            let kind = document_kind(&mut value, &documents)?;
+            let (kind, hints) = document_kind(&mut value, &documents)?;
+            if value["lockfileVersion"] == "13.0" {
+                v13.insert(kind, hints);
+            }
             crate::model::schema::check_document_declarations(kind, &value)?;
             layouts.insert(kind, layout);
             documents.insert(kind, Arc::new(Value::Object(value)));
@@ -204,6 +209,7 @@ impl Source {
             text,
             documents,
             layouts,
+            v13,
         })
     }
 }
@@ -325,7 +331,9 @@ impl Source {
         preserve_spelling: bool,
         keep_importer_order: bool,
     ) -> bool {
-        if !SECTIONS.contains(&key) && key != "catalogs" {
+        if crate::model::schema::is_v13(&self.documents[&kind])
+            || !SECTIONS.contains(&key) && key != "catalogs"
+        {
             return true;
         }
         if !preserve_spelling
@@ -365,7 +373,7 @@ pub(crate) fn render(
     sources: &[Arc<Source>],
     preserve_baseline: bool,
     output: &mut String,
-) {
+) -> Result<(), LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("render_source_yaml");
     if let Some(layout) = sources.iter().find_map(|source| {
@@ -388,7 +396,16 @@ pub(crate) fn render(
         if !output.ends_with('\n') {
             output.push('\n');
         }
-        return;
+        return Ok(());
+    }
+    if crate::model::schema::is_v13(document) {
+        if !output.is_empty() && !output.ends_with("\n\n") {
+            output.push('\n');
+        }
+        if kind == DocumentKind::Environment || !output.is_empty() {
+            output.push_str("---\n");
+        }
+        return super::v13::render(document, kind, sources, output);
     }
     if kind == DocumentKind::Environment || !output.is_empty() {
         output.push_str("---\n");
@@ -475,4 +492,5 @@ pub(crate) fn render(
             output.push('\n');
         }
     }
+    Ok(())
 }

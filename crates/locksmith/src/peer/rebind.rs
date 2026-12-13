@@ -232,7 +232,7 @@ impl<'a> Merger<'a> {
             let desired = if encoding != source.linked_peer_encoding
                 && target.values().any(|value| value.starts_with("link:"))
             {
-                source.identity(key, target, patch, self.dedupe_peers, encoding)
+                self.rebound_identity(side, key, &source, target, patch)
             } else {
                 key.into()
             };
@@ -243,7 +243,7 @@ impl<'a> Merger<'a> {
         if source.peers.keys().ne(target.keys()) {
             return None;
         }
-        let desired = source.identity(key, target, patch, self.dedupe_peers, encoding);
+        let desired = self.rebound_identity(side, key, &source, target, patch);
         if !self.rebinding.insert(desired.clone()) {
             // The identity is determined before traversing the body. A back
             // edge can reference it while the owning frame finishes the node.

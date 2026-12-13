@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     DocumentKind, LockfileError, Value, WorkspaceConfig, model::graph, model::manifest,
-    model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source,
+    model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source, yaml::v13,
 };
 
 /// Validation options for [`Lockfile::validate`] and [`Lockfile::validate_workspace`].
@@ -20,7 +20,7 @@ use crate::{
 pub struct ValidateOptions {
     /// Fail if any `snapshots` or `packages` records are unreachable from `importers`.
     pub no_orphans: bool,
-    /// Fail if key ordering or YAML formatting diverges from pnpm 9–12 canonical output
+    /// Fail if key ordering or YAML formatting diverges from the document format’s canonical output
     /// (preserving `overrides` internal key order).
     /// The exact two-document separator from older Locksmith releases is also accepted.
     pub canonical: bool,
@@ -29,10 +29,27 @@ pub struct ValidateOptions {
     pub pnpm_major: Option<u64>,
 }
 
+/// Effective workspace inputs for [`Lockfile::validate_workspace_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceValidation<'a> {
+    /// Final package manifests keyed by importer path.
+    pub manifests: &'a BTreeMap<String, Value>,
+    /// Workspace members whose symlinks lead outside the root.
+    pub external_members: &'a BTreeSet<String>,
+    /// Effective settings for the selected pnpm release.
+    pub configuration: &'a WorkspaceConfig,
+    /// Patch contents keyed by declared path.
+    pub patches: &'a BTreeMap<String, String>,
+    /// Absolute lockfile directory for comparing absolute and relative file overrides.
+    pub lockfile_dir: Option<&'a std::path::Path>,
+    /// Published declarations for disambiguating range-specific file overrides.
+    pub registry: Option<&'a crate::RegistryMetadata>,
+}
+
 /// Output formatting options for [`Lockfile::to_yaml`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
-    /// Render in pnpm 9–12 canonical key order and YAML formatting
+    /// Render in the document format’s canonical key order and YAML formatting
     /// (preserving `overrides` internal key order).
     pub canonical: bool,
     /// Optional target pnpm major version (e.g. `Some(9)` uses pnpm 9 importer
@@ -100,6 +117,8 @@ impl Lockfile {
     }
 
     /// Borrow the workspace graph, if the lock contains a project document.
+    /// Both formats expose importers, packages and peer-qualified snapshots.
+    /// Use [`Self::to_yaml`] to get the original on-disk format.
     #[must_use]
     pub fn project(&self) -> Option<&Value> {
         self.document(DocumentKind::Project)
@@ -280,13 +299,18 @@ impl Lockfile {
 
     pub(crate) fn check_workspace_inputs(
         &self,
-        manifests: &BTreeMap<String, Value>,
-        external_members: &BTreeSet<String>,
-        config: &crate::WorkspaceConfig,
-        patches: &BTreeMap<String, String>,
+        inputs: &WorkspaceValidation<'_>,
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<&Value, LockfileError> {
+        let WorkspaceValidation {
+            manifests,
+            external_members,
+            configuration: config,
+            patches,
+            lockfile_dir,
+            ..
+        } = *inputs;
         let checked = self.checked_project_with_options(Some(config), options)?;
         let document = checked.project().document();
         if !config.matches_config_dependencies(self.environment()) {
@@ -413,6 +437,9 @@ impl Lockfile {
                 crate::model::manifest::ManifestCheck::Frozen(&workspace),
             )?;
         }
+        if schema::is_v13(document) {
+            workspace.check_directories(document, &overrides, lockfile_dir)?;
+        }
         Ok(document)
     }
 
@@ -487,7 +514,9 @@ impl Lockfile {
             let pnpm9 = pnpm_major == Some(9);
             let mut order_issues = Vec::new();
             for (&kind, document) in &self.documents {
-                order_issues.extend(crate::yaml::format::validate_order(document, kind, pnpm9));
+                if !schema::is_v13(document) {
+                    order_issues.extend(crate::yaml::format::validate_order(document, kind, pnpm9));
+                }
             }
             let has_order_issues = !order_issues.is_empty();
             let order_kinds: BTreeSet<_> = order_issues.iter().map(|i| i.document).collect();
@@ -576,7 +605,11 @@ impl Lockfile {
                 output.push_str("---\n");
             }
             let start = output.len();
-            crate::yaml::format::render_document(document, &mut output, pnpm9);
+            if schema::is_v13(document) {
+                v13::render(document, kind, &self.sources, &mut output)?;
+            } else {
+                crate::yaml::format::render_document(document, &mut output, pnpm9);
+            }
             if kind == DocumentKind::Environment
                 && self.project().is_some()
                 && !output.ends_with("\n\n")
@@ -591,7 +624,7 @@ impl Lockfile {
     }
 
     /// Render YAML, reusing unchanged pnpm sections and individual entry blocks
-    /// by default, or emitting pnpm 9–12 canonical output when
+    /// by default, or emitting the document format’s canonical output when
     /// [`FormatOptions::canonical`] is set.
     ///
     /// With default options, an unchanged input is returned byte for byte,
@@ -649,7 +682,7 @@ impl Lockfile {
                 &self.sources,
                 self.preserve_baseline,
                 &mut output,
-            );
+            )?;
             crate::yaml::verify::verify(&output[start..], document)?;
         }
         Ok(output)
@@ -716,7 +749,7 @@ impl Lockfile {
         let mut rendered = BTreeMap::new();
         for (&kind, document) in &self.documents {
             let mut text = String::new();
-            crate::yaml::source::render(kind, document, &self.sources, false, &mut text);
+            crate::yaml::source::render(kind, document, &self.sources, false, &mut text)?;
             crate::yaml::verify::verify(&text, document)?;
             rendered.insert(kind, text);
         }
@@ -789,6 +822,9 @@ impl Lockfile {
         let before = self
             .project()
             .ok_or_else(|| LockfileError::InvalidDocument("missing project document".into()))?;
+        if schema::is_v13(before) {
+            return Ok(self.converged_project(after.clone(), self));
+        }
         let output = edit::rewrite_project_text(&source.text, before, after)?;
         let result = Self::try_from(output)?;
         if result.project() != Some(after)
@@ -811,6 +847,7 @@ impl WorkspaceConfig {
         candidate: &Lockfile,
     ) -> bool {
         self.changes_pnpm_version(after)
+            || baseline.project().map(schema::is_v13) != candidate.project().map(schema::is_v13)
             || self.config_dependencies != after.config_dependencies
             || baseline.recorded_pnpm_version() != candidate.recorded_pnpm_version()
             || !after.matches_config_dependencies(baseline.environment())

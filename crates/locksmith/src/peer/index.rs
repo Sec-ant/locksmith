@@ -14,6 +14,7 @@ pub(crate) struct PeerIndex<'a> {
     pub(super) documents: [Option<&'a Value>; 4],
     candidates: OnceCell<ReleaseCandidates<'a>>,
     links: [OnceCell<WorkspaceLinks>; 4],
+    cyclic: [OnceCell<std::collections::HashSet<&'a str>>; 4],
 }
 
 impl<'a> PeerIndex<'a> {
@@ -22,6 +23,7 @@ impl<'a> PeerIndex<'a> {
             documents,
             candidates: OnceCell::new(),
             links: Default::default(),
+            cyclic: Default::default(),
         })
     }
 
@@ -39,6 +41,27 @@ impl<'a> PeerIndex<'a> {
             }
             candidates
         })
+    }
+
+    pub(super) fn cyclic(&self, side: usize, doc: &'a Value, name: &str) -> bool {
+        self.cyclic[side]
+            .get_or_init(|| {
+                let records = graph::section(doc, "snapshots").into_iter().flatten();
+                pin::cyclic_peer_names(records.flat_map(|(key, record)| {
+                    let package = pin::package_key(key);
+                    let from = pin::package_parts(package).map_or(package, |p| p.0);
+                    let tokens = pin::context_tokens(key);
+                    super::peer_names(&doc["packages"][package], record)
+                        .into_iter()
+                        .filter(move |&n| {
+                            tokens
+                                .as_ref()
+                                .is_none_or(|list| list.iter().any(|&(peer, _)| peer == n))
+                        })
+                        .map(move |n| (from, n))
+                }))
+            })
+            .contains(name)
     }
 
     pub(super) fn links(&self, side: usize) -> &WorkspaceLinks {

@@ -307,6 +307,42 @@ impl<'a> FrozenWorkspace<'a> {
         if fits { Ok(()) } else { Err(mismatch()) }
     }
 
+    pub(crate) fn check_directories(
+        &self,
+        document: &Value,
+        overrides: &super::manifest::Overrides<'_>,
+        lockfile_dir: Option<&std::path::Path>,
+    ) -> Result<(), LockfileError> {
+        // Only v13 directories with recorded inputs require disk access.
+        // Ignore unused packages that pnpm will prune on the next install.
+        let reachable = std::cell::OnceCell::new();
+        for (key, package) in graph::section(document, "packages").into_iter().flatten() {
+            let resolution = &package["resolution"];
+            if resolution["type"] != "directory"
+                || package.get("specifiers").is_none()
+                || !reachable
+                    .get_or_init(|| graph::reachable(document).packages)
+                    .contains(key)
+            {
+                continue;
+            }
+            let path = resolution["directory"].as_str().ok_or_else(|| {
+                mismatch(".", "workspace", format!("missing directory for {key}"))
+            })?;
+            let id = graph::linked_importer(".", path);
+            let disk;
+            let manifest = if let Some(member) = self.links.manifests.get(&id) {
+                member
+            } else {
+                disk = (self.read_linked)(&id)?
+                    .ok_or_else(|| mismatch(&id, "workspace", "missing directory package"))?;
+                &disk
+            };
+            super::manifest::check_directory(&id, manifest, package, overrides, lockfile_dir)?;
+        }
+        Ok(())
+    }
+
     fn range_link_matches(&self, id: &str, name: &str, range: &str) -> Result<bool, LockfileError> {
         let modern = self.links.config.runner_semantics().native_resolver();
         if modern && self.external_members.contains(id) {

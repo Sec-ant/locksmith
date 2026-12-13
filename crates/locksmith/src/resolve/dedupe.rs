@@ -18,7 +18,7 @@ pub(super) fn reconcile(
     output: &mut Value,
     sources: &GraphSources<'_>,
 ) -> Result<(), LockfileError> {
-    if !sources.configuration.auto_dedupe {
+    if !sources.configuration.auto_dedupe_for(output) {
         return Ok(());
     }
     let Some(snapshots) = graph::section(output, "snapshots") else {

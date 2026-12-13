@@ -21,7 +21,7 @@ fn rejects_duplicate_keys_within_a_mapping_but_allows_same_package_in_both_secti
 }
 
 #[test]
-fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
+fn rejects_invalid_yaml_and_unsupported_formats() {
     for text in [
         "",
         "null",
@@ -38,7 +38,7 @@ fn rejects_invalid_yaml_and_experimental_or_legacy_formats() {
     ] {
         assert!(Lockfile::parse(text).is_err(), "accepted {text:?}");
     }
-    for version in ["6.0", "9.1", "10.0", "12.0", "13.0"] {
+    for version in ["6.0", "9.1", "10.0", "12.0", "13.1", "14.0"] {
         assert!(matches!(
             Lockfile::parse(&format!("lockfileVersion: '{version}'")),
             Err(LockfileError::UnsupportedVersion { .. })

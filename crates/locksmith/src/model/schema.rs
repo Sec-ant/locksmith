@@ -191,6 +191,10 @@ pub(crate) fn check_package_peers(
     }
 }
 
+pub(crate) fn is_v13(document: &Value) -> bool {
+    document["lockfileVersion"] == "13.0"
+}
+
 pub(crate) const DEPENDENCY_GROUPS: [&str; 3] =
     ["dependencies", "devDependencies", "optionalDependencies"];
 
