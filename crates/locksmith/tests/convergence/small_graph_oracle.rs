@@ -1,6 +1,5 @@
-//! The edited workspace adds a plugin. An untouched workspace already has it.
-//! Their host peers can coincide or differ. An offline solution must make one
-//! global choice per package release and one binding per consumer instance.
+//! Exhaust small offline resolution domains and compare the public result with
+//! the graphs admitted by their declarations and baseline retention criteria.
 use super::{change, parse};
 use locksmith::{ConvergeOptions, Lockfile, LockfileError, WorkspaceConfig, converge};
 use serde_json::{Value, json};
@@ -243,5 +242,224 @@ fn local_edits_with_shared_snapshots_have_exactly_the_witnessed_solutions() {
                 );
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Supply {
+    Automatic,
+    SuiteAdapter,
+    ImporterAdapter,
+    ImporterRuntime,
+}
+
+#[derive(Debug)]
+struct Subtree {
+    supply: Supply,
+    consumer_ranges: [&'static str; 2],
+    // Runtime peer declarations of adapter@1 and adapter@2, respectively.
+    runtime_ranges: [Option<&'static str>; 2],
+}
+
+impl Subtree {
+    fn admits(&self, adapter: u8, runtime: u8) -> bool {
+        // This registry has two releases per provider. Its declarations use
+        // only exact versions and '*', which can be checked without a resolver.
+        let accepts = |range: &str, release: u8| range == "*" || range == format!("{release}.0.0");
+        let keeps_explicit = match self.supply {
+            Supply::Automatic => true,
+            Supply::SuiteAdapter | Supply::ImporterAdapter => adapter == 2,
+            Supply::ImporterRuntime => runtime == 2,
+        };
+        keeps_explicit
+            && self
+                .consumer_ranges
+                .iter()
+                .all(|range| accepts(range, adapter))
+            && self.runtime_ranges[usize::from(adapter - 1)]
+                .is_none_or(|range| accepts(range, runtime))
+    }
+
+    fn manifest(&self) -> Value {
+        let mut feature = json!({"dependencies":{"suite":"1.0.0"}});
+        match self.supply {
+            Supply::ImporterAdapter => feature["dependencies"]["adapter"] = "2.0.0".into(),
+            Supply::ImporterRuntime => feature["dependencies"]["runtime"] = "2.0.0".into(),
+            _ => (),
+        }
+        feature
+    }
+
+    fn add_adapter(&self, snapshots: &mut Value, release: u8, runtime: &str) -> String {
+        if self.runtime_ranges[usize::from(release - 1)].is_none() {
+            let adapter = format!("{release}.0.0");
+            snapshots[format!("adapter@{adapter}")] = json!({});
+            return adapter;
+        }
+        let adapter = format!("{release}.0.0(runtime@{runtime})");
+        snapshots[format!("adapter@{adapter}")] = json!({"dependencies":{"runtime":runtime}});
+        snapshots[format!("runtime@{runtime}")] = json!({});
+        adapter
+    }
+
+    // In pnpm v9 lockfiles each consumer's nested suffix records its concrete
+    // adapter, including that adapter's runtime. A suite supplying the adapter
+    // itself inherits only the runtime peer. Installing feature first and then
+    // adding stable yields the two-version input even for unrestricted ranges.
+    fn document(&self, feature: Option<(u8, u8)>) -> Value {
+        let mut importers = json!({
+            ".":{}, "feature":{},
+            "stable":{"dependencies":{"anchor":{"specifier":"1.0.0","version":"1.0.0"}}}
+        });
+        let mut snapshots = json!({"runtime@1.0.0":{}});
+        let baseline_adapter = self.add_adapter(&mut snapshots, 1, "1.0.0");
+        snapshots["anchor@1.0.0"] =
+            json!({"dependencies":{"adapter":baseline_adapter,"runtime":"1.0.0"}});
+        if let Some((release, runtime)) = feature {
+            let runtime = format!("{runtime}.0.0");
+            let adapter = self.add_adapter(&mut snapshots, release, &runtime);
+            let consumer = format!("1.0.0(adapter@{adapter})");
+            let mut suite = json!({"dependencies":{"reader":consumer,"writer":consumer}});
+            let suite_pin = if self.supply == Supply::SuiteAdapter {
+                suite["dependencies"]["adapter"] = adapter.clone().into();
+                if self.runtime_ranges[usize::from(release - 1)].is_some() {
+                    suite["transitivePeerDependencies"] = json!(["runtime"]);
+                    format!("1.0.0(runtime@{runtime})")
+                } else {
+                    "1.0.0".to_owned()
+                }
+            } else {
+                suite["transitivePeerDependencies"] = json!(["adapter"]);
+                consumer.clone()
+            };
+            let deps = &mut importers["feature"]["dependencies"];
+            deps["suite"] = json!({"specifier":"1.0.0","version":suite_pin});
+            if self.supply == Supply::ImporterAdapter {
+                deps["adapter"] = json!({"specifier":"2.0.0","version":adapter});
+            }
+            if self.supply == Supply::ImporterRuntime {
+                deps["runtime"] = json!({"specifier":"2.0.0","version":"2.0.0"});
+                snapshots["runtime@2.0.0"] = json!({});
+            }
+            snapshots[format!("suite@{suite_pin}")] = suite;
+            for name in ["reader", "writer"] {
+                snapshots[format!("{name}@{consumer}")] =
+                    json!({"dependencies":{"adapter":adapter}});
+            }
+        }
+        let mut doc = super::lock(importers, snapshots).project().unwrap().clone();
+        doc["settings"] = json!({"autoInstallPeers":true,"excludeLinksFromLockfile":false});
+        let packages = &mut doc["packages"];
+        for (release, range) in (1..=2).zip(self.runtime_ranges) {
+            if let (Some(record), Some(range)) =
+                (packages.get_mut(format!("adapter@{release}.0.0")), range)
+            {
+                record["peerDependencies"] = json!({"runtime":range});
+            }
+        }
+        if feature.is_some() {
+            for (name, range) in ["reader", "writer"].into_iter().zip(self.consumer_ranges) {
+                packages[format!("{name}@1.0.0")]["peerDependencies"] = json!({"adapter":range});
+            }
+        }
+        doc
+    }
+
+    fn check_minimum(&self) {
+        let baseline = self.document(None);
+        let mut legal = Vec::new();
+        for adapter in 1..=2 {
+            for runtime in 1..=2 {
+                if self.admits(adapter, runtime) {
+                    let doc = self.document(Some((adapter, runtime)));
+                    let added = doc["snapshots"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .filter(|key| baseline["snapshots"].get(*key).is_none())
+                        .count();
+                    legal.push((added, (adapter, runtime), doc));
+                }
+            }
+        }
+        let minimum = legal.iter().map(|(cost, _, _)| *cost).min().unwrap();
+        let base = parse(baseline);
+        let installed = parse(self.document(Some((2, 2))));
+        let before = json!({});
+        let after = self.manifest();
+        let changes = [change("feature", &before, &after)];
+        let config = WorkspaceConfig::default();
+        let options = ConvergeOptions {
+            configuration: Some(&config),
+            no_orphans: true,
+            ..Default::default()
+        };
+        let result = converge(&base, &installed, &changes, options).unwrap();
+        let actual = result.project().unwrap();
+        assert!(
+            legal
+                .iter()
+                .any(|(cost, _, doc)| *cost == minimum && actual == doc),
+            "{self:?}: expected {:?} with {minimum} additional snapshots, got {:?}",
+            legal
+                .iter()
+                .filter(|(cost, _, _)| *cost == minimum)
+                .map(|(_, pins, _)| pins)
+                .collect::<Vec<_>>(),
+            actual["snapshots"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            converge(&base, &result, &changes, options)
+                .unwrap()
+                .documents_equal(&result),
+            "{self:?}: second convergence changed the minimum"
+        );
+    }
+}
+
+#[test]
+fn a_new_subtree_uses_the_minimum_number_of_added_peer_snapshots() {
+    for new_runtime in ["*", "2.0.0"] {
+        for supply in [
+            Supply::Automatic,
+            Supply::SuiteAdapter,
+            Supply::ImporterAdapter,
+        ] {
+            for consumer_ranges in [
+                ["*", "*"],
+                ["*", "2.0.0"],
+                ["2.0.0", "*"],
+                ["2.0.0", "2.0.0"],
+            ] {
+                Subtree {
+                    supply,
+                    consumer_ranges,
+                    runtime_ranges: [Some("1.0.0"), Some(new_runtime)],
+                }
+                .check_minimum();
+            }
+        }
+        // The new adapter release introduced a peer of its own. Choosing the
+        // old adapter removes that requirement from the edited subtree.
+        Subtree {
+            supply: Supply::Automatic,
+            consumer_ranges: ["*", "*"],
+            runtime_ranges: [None, Some(new_runtime)],
+        }
+        .check_minimum();
+    }
+    // Reusing the baseline release introduces its runtime peer. The feature
+    // can accept that runtime only when its own importer permits it.
+    for supply in [Supply::Automatic, Supply::ImporterRuntime] {
+        Subtree {
+            supply,
+            consumer_ranges: ["*", "*"],
+            runtime_ranges: [Some("1.0.0"), None],
+        }
+        .check_minimum();
     }
 }

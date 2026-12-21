@@ -74,6 +74,19 @@ pub(crate) fn manifest_identity<'a>(
     Some((name, version))
 }
 
+/// Name and version reported by a locked provider, including local sources
+/// whose manifest identity is stored in the package record.
+pub(crate) fn package_identity<'a>(
+    key: &'a str,
+    record: &'a crate::Value,
+) -> (&'a str, Option<&'a str>) {
+    let (name, locator) = selector(key);
+    (
+        record["name"].as_str().unwrap_or(name),
+        record["version"].as_str().or(locator),
+    )
+}
+
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
 pub(crate) fn file_pin<'a>(name: &'a str, reference: &'a str) -> Option<(&'a str, &'a str)> {
     let pin = package_key(reference);

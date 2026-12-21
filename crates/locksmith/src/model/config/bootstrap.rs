@@ -55,6 +55,21 @@ pub(crate) fn locked_config_resolution<'a>(
 }
 
 impl WorkspaceConfig {
+    /// Use the peer settings recorded in a project lock when its workspace
+    /// configuration is absent. Runner-specific linked encoding stays unspecified.
+    pub(crate) fn from_lock_settings(
+        project: &Value,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        Ok(Self {
+            resolution: super::ResolutionSettings {
+                lock: LockSettings::from_document(project, version)?,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn matches_config_dependencies(&self, environment: Option<&Value>) -> bool {
         // pnpm 9/10 keep configuration packages outside the project lock.
         if environment.is_none()

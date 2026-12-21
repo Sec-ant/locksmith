@@ -23,7 +23,7 @@ use crate::{
 pub(super) fn resolve(
     inputs: [MergeInput<'_>; 3],
     context: &MergeContext<'_>,
-    bootstrap: Option<usize>,
+    selection: crate::resolve::MergeSelection<'_>,
     directories: crate::resolve::directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     let mut choices = Vec::new();
@@ -75,7 +75,7 @@ pub(super) fn resolve(
         crate::resolve::resolve(
             [&locks[0], &locks[1], &locks[2]],
             context,
-            bootstrap,
+            selection,
             crate::resolve::directories::Inputs {
                 read_linked: reader
                     .as_ref()

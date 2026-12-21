@@ -513,6 +513,24 @@ impl Projector<'_> {
             if old_edge == new_edge {
                 continue;
             }
+            // An npm alias is stored under the declaration name in the edge and
+            // under its provider's package name in the peer-qualified snapshot.
+            if published_role == PublicationRole::ExternalPeer
+                && new_edge == installed_edge
+                && let (Some((_, prior)), Some((_, installed))) = (old_edge, new_edge)
+            {
+                let (provider, _) = crate::peer::canonical_binding(name, installed);
+                if provider != name
+                    && crate::peer::canonical_binding(name, prior).0 == provider
+                    && let Some(before @ Binding::Bound(_)) =
+                        self.interface(0, old)?.remove(provider)
+                    && let Some(after @ Binding::Bound(_)) =
+                        self.interface(1, next)?.remove(provider)
+                    && before != after
+                {
+                    edit.declared.insert(provider.into(), (before, after));
+                }
+            }
             self.replace_edge(edit, pkg, name, old_edge, new_edge)?;
         }
         Ok(())

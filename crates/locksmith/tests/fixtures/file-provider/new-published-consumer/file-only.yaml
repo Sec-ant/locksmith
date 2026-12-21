@@ -1,0 +1,31 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: false
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  host@1.0.0>engine: file:assets/engine.tgz
+
+importers:
+
+  .: {}
+
+  apps/new:
+    dependencies:
+      engine:
+        specifier: file:../../assets/engine.tgz
+        version: file:assets/engine.tgz
+
+  apps/stable: {}
+
+packages:
+
+  engine@file:assets/engine.tgz:
+    resolution: {integrity: sha512-rBnYd5fVhjyMNLLmeCQVPRxuwCEIX+FZZsF1WoyYRqRTiF2aZx6rAXs58nf8MH+nnMY7UGfo3mHOg9LKIyGw9w==, tarball: file:assets/engine.tgz}
+    version: 1.0.0
+
+snapshots:
+
+  engine@file:assets/engine.tgz: {}

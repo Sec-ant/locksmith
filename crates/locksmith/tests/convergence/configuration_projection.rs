@@ -789,3 +789,83 @@ fn a_projected_extension_must_have_a_valid_package_record_even_with_independent_
         "{result:?}"
     );
 }
+
+#[test]
+fn a_projected_runner_keeps_its_native_compiler_only_in_the_matching_importer_scope() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+
+    // Removing the loader override introduces a forwarded compiler peer.
+    // The native loader requires compiler 2 although its workspace root installs 1.
+    let source = |upgraded: bool, project_compiler: &str| {
+        let (runner, loader) = if upgraded {
+            ("1.0.0(compiler@2.0.0)", "2.0.0(compiler@2.0.0)")
+        } else {
+            ("1.0.0", "1.0.0")
+        };
+        let mut snapshots = json!({
+            format!("runner@{runner}"): {"dependencies": {"loader": loader}},
+            format!("loader@{loader}"): {"dependencies": {"compiler": "2.0.0"}},
+            format!("compiler@{project_compiler}"): {}, "compiler@2.0.0": {}
+        });
+        if upgraded {
+            snapshots[format!("runner@{runner}")]["transitivePeerDependencies"] =
+                json!(["compiler"]);
+        }
+        let input = lock(
+            json!({
+                ".": {"dependencies": {"compiler": {"specifier":">=1 <3","version":project_compiler}}},
+                "app": {"dependencies": {"runner": {"specifier":"1.0.0","version":runner}}},
+                "tools": {"dependencies": {
+                    "loader": {"specifier":"*","version":loader},
+                    "compiler": {"specifier":"2.0.0","version":"2.0.0"}
+                }}
+            }),
+            snapshots,
+        );
+        let mut doc = input.project().unwrap().clone();
+        let rules = if upgraded {
+            json!({})
+        } else {
+            json!({"loader@^1":"^1"})
+        };
+        if upgraded {
+            doc["packages"]["loader@2.0.0"]["peerDependencies"] = json!({"compiler":"^2"});
+            doc["packages"]["loader@2.0.0"]["peerDependenciesMeta"] =
+                json!({"compiler":{"optional":true}});
+            doc["snapshots"][format!("loader@{loader}")] =
+                json!({"optionalDependencies":{"compiler":"2.0.0"}});
+        } else {
+            doc["overrides"] = rules.clone();
+        }
+        let config = WorkspaceConfig::from_pnpm(&json!({"overrides":rules})).unwrap();
+        (parse(doc), config)
+    };
+    for (baseline_compiler, expected) in [("1.0.0", "2.0.0"), ("2.1.0", "2.1.0")] {
+        let (base, before) = source(false, baseline_compiler);
+        let (native, after) = source(true, "1.0.0");
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            ..Default::default()
+        };
+        let result = converge(&base, &native, &[], options).unwrap();
+        let doc = result.project().unwrap();
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["compiler"]["version"],
+            baseline_compiler
+        );
+        assert_eq!(
+            doc["importers"]["app"]["dependencies"]["runner"]["version"],
+            format!("1.0.0(compiler@{expected})")
+        );
+        assert_eq!(
+            doc["snapshots"][format!("loader@2.0.0(compiler@{expected})")]["optionalDependencies"]
+                ["compiler"],
+            expected
+        );
+        assert_eq!(
+            converge(&base, &result, &[], options).unwrap().project(),
+            result.project()
+        );
+    }
+}

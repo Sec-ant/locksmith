@@ -1,0 +1,59 @@
+lockfileVersion: '13.0'
+settings:
+  addMissingPeerTypes: true
+  autoDedupe: true
+  autoInstallPeers: true
+  dedupeInjectedDeps: true
+  excludeLinksFromLockfile: false
+  linkWorkspacePackages: false
+projects:
+  .: {}
+  apps/aaa-stable:
+    dependencies:
+      engine: 3.0.0
+      host: 1.0.0
+      plugin: 1.0.0
+      renderer: 1.0.0
+  apps/feature:
+    dependencies:
+      engine: 3.0.0
+      outside: npm:renderer@1.0.0
+  apps/guard:
+    dependencies:
+      engine: 2.0.0
+  apps/keeper:
+    dependencies:
+      engine: 3.0.0
+      outside: npm:renderer@1.0.0
+packages:
+  engine@2.0.0:
+    integrity: sha512-eSA7XoVOaS4iyY8h5DGUTTP3+aLNef6lYEIGUiBD2qUsLufL2yCj6Vbw5oQVrSFbPzM8938BMd84iBVnVjr9hw==
+  engine@3.0.0:
+    integrity: sha512-wvgDumHH+1pIdIT44gmdwzUq45voaSvCKwshmw8Y5VCtpQmTXTdvryemPcwEFsTHeCEwi2eU955L9MFWci+uww==
+  host@1.0.0:
+    integrity: sha512-HWEXYTiT5GImyPAI108mnFDNBtaW5y+z4SM6xYmlgd3Ei5WFbIqxr8aeBul+qVpfHSnZ/my4lXY5JbzENQuVgw==
+    peerDependencies:
+      '@types/renderer':
+        specifier: '*'
+        optional: true
+      renderer:
+        specifier: '*'
+        version: 1.0.0
+  plugin@1.0.0:
+    integrity: sha512-IFGAPPj634uQI6gF+3DqKIm7+KjufwSrUwdQuwgQDZbc3JRVzEmyHXRk8jjIA38rMUk3vT6RQEL4kyK/uZV3fw==
+    peerDependencies:
+      '@types/host':
+        specifier: '*'
+        optional: true
+      host:
+        specifier: '*'
+        version: 1.0.0
+  renderer@1.0.0:
+    integrity: sha512-B0OvsSOEbtc2o4wJFc7Zbiusxf/re0KPFmPBc5v9iSILPzqTdLXY395ba29mxbSA8VjS9NlDwGhMD5EUSUiW6w==
+    peerDependencies:
+      '@types/engine':
+        specifier: '*'
+        optional: true
+      engine:
+        specifier: '*'
+        version: 3.0.0

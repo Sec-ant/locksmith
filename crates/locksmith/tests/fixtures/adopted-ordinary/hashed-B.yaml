@@ -1,0 +1,102 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+  peersSuffixMaxLength: 1
+
+importers:
+
+  .:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+
+  packages/cli:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+      other-tool:
+        specifier: 1.0.0
+        version: 1.0.0(0b9fecc5100d7388a7029b7dd79a068b)
+      plugin:
+        specifier: 1.0.0
+        version: 1.0.0(0b9fecc5100d7388a7029b7dd79a068b)
+
+  packages/config:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+    devDependencies:
+      utility:
+        specifier: 1.1.0
+        version: 1.1.0(0b9fecc5100d7388a7029b7dd79a068b)
+
+  packages/extra:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+    devDependencies:
+      utility:
+        specifier: 1.1.0
+        version: 1.1.0(0b9fecc5100d7388a7029b7dd79a068b)
+
+  packages/legacy:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+      plugin:
+        specifier: 1.0.0
+        version: 1.0.0(0b9fecc5100d7388a7029b7dd79a068b)
+
+packages:
+
+  engine@2.0.0:
+    resolution: {integrity: sha512-ZcX07QnhZlXgKeOLgv6B2jyRZ9GWGdQbht1XlZ5io2QTG2ywL3/ROsLPAy0H8H8icitubFh04EB69KLsXmhlVw==}
+
+  other-tool@1.0.0:
+    resolution: {integrity: sha512-nap7o0JLGDxHDNwa7gqq4tTk4T3fjn65o3zEOySKQRHJ8wiVC1h3RXP5qB38bkHSLiCFsEfYZYxoTtpj5bo9cg==}
+
+  plugin@1.0.0:
+    resolution: {integrity: sha512-/O8TvvqkLZ/q5ijgsoNAcQNyspbW/L88EGJ+uC0w7eAdOuDpCNtvv1Jhpy0Y88s6OodV1wdzYj2pKYCtejU2sw==}
+
+  utility@1.0.0:
+    resolution: {integrity: sha512-fJU49bAt3W7HIBE0Q8yIL8/h49oG7Av/Q9KdCjKCEmT2CRIG+QkoudOwGk8fm64vK9tDCSsMcuPXgA0wOtJtGw==}
+    engines: {node: '>=18'}
+    peerDependencies:
+      engine: ^1
+
+  utility@1.1.0:
+    resolution: {integrity: sha512-RmjDrktbFA9wjbwUKTdwgjWtQJDcVfes2R2zGkhE44ZghlothCho9y9leN+j+TZgnMjMeoQFnqXsNWQCTIrGHQ==}
+    engines: {node: ^20.19.0 || ^22.13.0 || >=24}
+    peerDependencies:
+      engine: ^2
+
+snapshots:
+
+  engine@2.0.0: {}
+
+  other-tool@1.0.0(0b9fecc5100d7388a7029b7dd79a068b):
+    dependencies:
+      utility: 1.0.0(0b9fecc5100d7388a7029b7dd79a068b)
+    transitivePeerDependencies:
+      - engine
+
+  plugin@1.0.0(0b9fecc5100d7388a7029b7dd79a068b):
+    dependencies:
+      utility: 1.0.0(0b9fecc5100d7388a7029b7dd79a068b)
+    transitivePeerDependencies:
+      - engine
+
+  utility@1.0.0(0b9fecc5100d7388a7029b7dd79a068b):
+    dependencies:
+      engine: 2.0.0
+
+  utility@1.1.0(0b9fecc5100d7388a7029b7dd79a068b):
+    dependencies:
+      engine: 2.0.0

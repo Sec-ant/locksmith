@@ -430,3 +430,36 @@ fn an_unbound_peer_needs_no_installed_snapshot_when_policy_allows_it() {
         }
     }
 }
+
+#[test]
+fn a_hook_processed_manifest_cannot_replace_the_installed_edges_of_a_patched_package() {
+    let integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let parent = format!("parent@1.0.0(patch_hash={hash})");
+    let lock = |child| {
+        let doc = json!({
+            "lockfileVersion":"9.0",
+            "patchedDependencies":{"parent@1.0.0":{"hash":hash,"path":"patches/parent.patch"}},
+            "importers":{".":{"dependencies":{"parent":{"specifier":"1.0.0","version":format!("1.0.0(patch_hash={hash})")}}}},
+            "packages":{"parent@1.0.0":{"resolution":{"integrity":integrity}},format!("child@{child}"):{"resolution":{"integrity":integrity}}},
+            "snapshots":{parent.clone():{"dependencies":{"child":child}},format!("child@{child}"):{}}
+        });
+        Lockfile::parse(&doc.to_string()).unwrap()
+    };
+    let (installed, older) = (lock("1.1.0"), lock("1.0.0"));
+    let mut registry = RegistryMetadata::for_pnpmfile();
+    registry.insert(
+        &RegistryRequest::Manifest{name:"parent".into(),version:"1.0.0".into()},
+        json!({"name":"parent","version":"1.0.0","dependencies":{"child":"^1"},
+               "dist":{"integrity":integrity,"tarball":"https://registry.example/parent/-/parent-1.0.0.tgz"}}),
+        "https://registry.example/",false).unwrap();
+    let cfg = WorkspaceConfig::default();
+    cfg.verify_converged_publications(&installed, &older, &installed, Some(&registry))
+        .unwrap();
+    let errors = cfg
+        .verify_converged_publications(&older, &older, &installed, Some(&registry))
+        .unwrap_err();
+    assert!(
+        matches!(errors.as_slice(), [LockfileError::ResolutionRequired{path,request:None,..}] if path==&["snapshots",&parent])
+    );
+}

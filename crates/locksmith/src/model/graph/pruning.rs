@@ -149,12 +149,12 @@ pub(crate) fn optional_flags_match(document: &Value) -> Result<bool, LockfileErr
     Ok(true)
 }
 
-fn optional_updates<'a>(
-    document: &Value,
-    snapshots: &'a serde_json::Map<String, Value>,
-) -> Result<impl Iterator<Item = (&'a str, bool)>, LockfileError> {
+/// When no optional dependency edge exists in the reachable graph, every live
+/// snapshot is required and must not carry an `optional` flag.
+fn required_snapshots(document: &Value) -> Result<HashSet<String>, LockfileError> {
+    let snapshots = section(document, "snapshots");
     let mut traversal = Traversal {
-        snapshots: Some(snapshots),
+        snapshots,
         ..Traversal::default()
     };
     let mut issues = Vec::new();
@@ -199,15 +199,63 @@ fn optional_updates<'a>(
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));
     }
+    Ok(traversal
+        .visited
+        .into_iter()
+        .map(|key| key.into_str().to_owned())
+        .collect())
+}
+
+fn optional_updates<'a>(
+    document: &Value,
+    snapshots: &'a serde_json::Map<String, Value>,
+) -> Result<impl Iterator<Item = (&'a str, bool)>, LockfileError> {
+    let required = required_snapshots(document)?;
     Ok(snapshots.iter().filter_map(move |(key, record)| {
-        let required = traversal.visited.contains(key.as_str());
+        let required = required.contains(key);
         let expected = (!required).then_some(&Value::Bool(true));
         (record.get("optional") != expected).then_some((key.as_str(), required))
     }))
 }
 
-/// When no optional dependency edge exists in the reachable graph, every live
-/// snapshot is required and must not carry an `optional` flag.
+/// Keep pnpm's recorded optionality for a snapshot whose body and edges are
+/// unchanged. pnpm can retain an optional flag on a directly declared package
+/// while reachability alone would mark it required.
+fn restore_baseline_optional(document: &mut Value, baseline: &Value) {
+    let (Ok(base_required), Ok(doc_required)) =
+        (required_snapshots(baseline), required_snapshots(document))
+    else {
+        return;
+    };
+    let Some(base_snaps) = section(baseline, "snapshots") else {
+        return;
+    };
+    let Some(doc_snaps) = document.get_mut("snapshots").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (key, base_record) in base_snaps {
+        let Some(doc_record) = doc_snaps.get_mut(key) else {
+            continue;
+        };
+        if !super::same_snapshot(base_record, doc_record)
+            || base_required.contains(key) != doc_required.contains(key)
+        {
+            continue;
+        }
+        let Some(record) = doc_record.as_object_mut() else {
+            continue;
+        };
+        match base_record.get("optional") {
+            Some(value) => {
+                record.insert("optional".into(), value.clone());
+            }
+            None => {
+                record.remove("optional");
+            }
+        }
+    }
+}
+
 fn clear_optional_flags(document: &mut Value, live: Option<&HashSet<String>>) {
     let Some(snapshots) = section(document, "snapshots") else {
         return;
@@ -256,6 +304,10 @@ fn prune_scoped_to(
     scope: OrphanScope<'_>,
     config: Option<&crate::WorkspaceConfig>,
 ) -> Result<(), LockfileError> {
+    let baseline_doc = match &scope {
+        OrphanScope::Baseline(baseline) => Some(*baseline),
+        OrphanScope::Compatible { .. } => None,
+    };
     let (reached_snaps, reached_pkgs, saw_optional) = closure_all_refs(document, kind)?;
     let mut drop_snaps = collect_unreached(document, "snapshots", &reached_snaps);
     let mut drop_pkgs = collect_unreached(document, "packages", &reached_pkgs);
@@ -302,6 +354,9 @@ fn prune_scoped_to(
         refresh_optional_in(document, live_snaps.as_ref())?;
     } else {
         clear_optional_flags(document, live_snaps.as_ref());
+    }
+    if let Some(baseline) = baseline_doc {
+        restore_baseline_optional(document, baseline);
     }
     if !old_snapshots.is_empty() {
         let retained =

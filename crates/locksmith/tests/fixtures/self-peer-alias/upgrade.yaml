@@ -1,0 +1,64 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/other: {}
+
+  apps/ui:
+    dependencies:
+      loader:
+        specifier: 2.0.0
+        version: 2.0.0(reader@1.0.0)
+      marker:
+        specifier: 2.0.0
+        version: 2.0.0
+      related:
+        specifier: npm:reader@1.0.0
+        version: reader@1.0.0(marker@2.0.0)(reader@1.0.0)
+
+packages:
+
+  loader@2.0.0:
+    resolution: {integrity: sha512-M4f4Xx3cUre4bqKaTOvY0DnnXezs9MrI6PWpZ7RiCShnC2LAMLtmPD2jInwn6BAPCukhYi15xdo1g9zYPSkDGQ==}
+
+  marker@1.0.0:
+    resolution: {integrity: sha512-MBa10Sm/sJyTiwpU509JDbEWWTnQfgASyF7XXKwmJTWSl6mDMx4lnnjiNzA8nvCS+HkeDZbO+0sGkhvOjEgmsQ==}
+
+  marker@2.0.0:
+    resolution: {integrity: sha512-XjFEMCJTl2OQW4tuF+YPn3m4wDfXEOWNBXAQ0wzzxS5cSgEXKUkT9vQo4Eq78UkitXF6EBWkbZPaqKkvbKkVyA==}
+
+  reader@1.0.0:
+    resolution: {integrity: sha512-OxpONmJpgCbHcEpFv3Go7cVHo9OOWWMFTS/P0yCii5ajci1troColafz75TFlypie+SIjnnPjnz6OT4LNA5fmw==}
+    peerDependencies:
+      marker: '*'
+      related: npm:reader@^1
+
+snapshots:
+
+  loader@2.0.0(reader@1.0.0):
+    dependencies:
+      marker: 1.0.0
+      reader: 1.0.0(marker@1.0.0)(reader@1.0.0)
+    transitivePeerDependencies:
+      - related
+
+  marker@1.0.0: {}
+
+  marker@2.0.0: {}
+
+  reader@1.0.0(marker@1.0.0)(reader@1.0.0):
+    dependencies:
+      marker: 1.0.0
+      related: reader@1.0.0(marker@2.0.0)(reader@1.0.0)
+
+  reader@1.0.0(marker@2.0.0)(reader@1.0.0):
+    dependencies:
+      marker: 2.0.0
+      related: reader@1.0.0(marker@2.0.0)(reader@1.0.0)

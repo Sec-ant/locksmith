@@ -5,6 +5,7 @@ mod acceptance_policy;
 mod aliased_peer_bindings;
 mod extension_rebuilds;
 mod file_alias_evidence;
+mod file_peer_sources;
 mod instance_reuse;
 mod member_resolution;
 mod opaque_peer_contexts;
@@ -15,6 +16,9 @@ mod provider_scopes;
 mod provider_selection;
 mod runner_selection;
 mod small_graph_oracle;
+mod v13_forwarded_peers;
+mod v13_link_provider;
+mod v13_workspace_render;
 mod workspace_selection_rules;
 
 fn lock(a: u8, b: u8, cycle: bool) -> Lockfile {

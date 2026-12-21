@@ -1,0 +1,48 @@
+{
+  "registry": "http://127.0.0.1:18811/",
+  "manifests": [
+    {
+      "name": "first-reader",
+      "version": "1.0.0",
+      "main": "index.js",
+      "dependencies": {
+        "header": "1.0.0",
+        "ordinary-child": "^1.0.0"
+      },
+      "dist": {
+        "integrity": "sha512-pNgKC0E2PN5z9rAS9MVdNr1Lr8LzdoGuVQK5zZtfyhnQGWoNAf+CKY3Im8z3LgWx221Qk0htOV5ek7YltsheEg==",
+        "tarball": "http://127.0.0.1:18811/first-reader/-/first-reader-1.0.0.tgz"
+      }
+    },
+    {
+      "name": "second-reader",
+      "version": "1.0.0",
+      "main": "index.js",
+      "optionalDependencies": {
+        "ordinary-child": "~1"
+      },
+      "dependencies": {
+        "header": "1.0.0"
+      },
+      "dist": {
+        "integrity": "sha512-WoAFtsu6/GFKGOxzTJIWWEGqLyvOKDmzmhNw+Ezd1r05XvS5D4i7dNIulRRhNoQS1GbP6rvwCsZUoeAey65UPg==",
+        "tarball": "http://127.0.0.1:18811/second-reader/-/second-reader-1.0.0.tgz"
+      }
+    },
+    {
+      "name": "ordinary-child",
+      "version": "1.0.0",
+      "main": "index.js",
+      "dependencies": {
+        "adapter": "1.0.0"
+      },
+      "engines": {
+        "node": "22 || 24"
+      },
+      "dist": {
+        "integrity": "sha512-+Wm6Rtf/Q4dsyjbp+/80I/ex/jn5hneJM2/ImtCGf++zCaNzVYHI09EyAzsqqKBbwhrFamdg4FWsZ3/pTYLnGQ==",
+        "tarball": "http://127.0.0.1:18811/ordinary-child/-/ordinary-child-1.0.0.tgz"
+      }
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": false,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {},
+
+		"apps/archive": {
+			"dependencies": {
+				"clock": "1.5.0",
+				"panel": "1.0.0",
+				"scroll": "1.1.0",
+			},
+		},
+
+		"apps/feature": {},
+
+		"apps/pref": {
+			"dependencies": {
+				"scroll": "1.1.0",
+				"soft": "1.0.0",
+			},
+		},
+
+		"apps/tools": {
+			"dependencies": {
+				"compat": "1.0.0",
+				"spare": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"clock@1.0.0": {
+			"integrity": "sha512-jnwupjk/7K4VkrcI3KaRtISIO6hQKAimwas9A4BM4hUnHBp1+sdPcgtgluAYaJCzv2vYRx2U0WGPsUTTJb4HcA==",
+		},
+
+		"clock@1.5.0": {
+			"integrity": "sha512-m5/AL9cwaqfgvJUsaKevlURb9qPOn9ajyxe0gugFxB/nnviCWe5NPfXO4FgSrh30Csy11zM+9fjH1bhcJH3u5A==",
+		},
+
+		"compat@1.0.0": {
+			"integrity": "sha512-vvmTf0w/C+n3+GQwrxPH/dY8Lws0QydqzB4xsfTVoDUooX6Ib4kGUKp221O3Yo37yIR/olILkwLVtyCRdhHMTQ==",
+			"dependencies": {
+				"scroll": "1.0.0",
+			},
+		},
+
+		"panel@1.0.0": {
+			"integrity": "sha512-t7+4iFbafTUrzxtJdNp7WEckmTX8LKtAkYFsHFztDmhpix7UzYZyM/mCv5wZPZ+cwcbQajrIRfPaO5u1p/RPdA==",
+			"peerDependencies": {
+				"clock": {
+					"specifier": "*",
+					"version": "1.5.0",
+				},
+				"scroll": {
+					"specifier": "^1",
+					"version": "1.1.0",
+				},
+			},
+		},
+
+		"scroll@1.0.0": {
+			"integrity": "sha512-gH+Ha7VCXb7qpFO4lclkbdXwv0Rxt10v5zvWHcD4xqndImaldS1F3VqYJt8nui6YUoJUJRBrjtgfR1DhS53SjA==",
+		},
+
+		"scroll@1.1.0": {
+			"integrity": "sha512-ULdCYGsG6KVF26S+jlg91eO9hVSY7hGdIv9mB+HqDc4JfbV3xfW2LKHyo3UdYhjLZ5S1Ncg65qXv7nF646YK+w==",
+		},
+
+		"soft@1.0.0": {
+			"integrity": "sha512-cWXR2pWw6O9sShNROlTT9akjG9wmjcacMgO7A6YLzU+LjoPzwDFcYj4GBdIUq6y4a/zf1kYUDGXtPCZgOmj82A==",
+			"peerDependencies": {
+				"clock": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"scroll": {
+					"specifier": "^1",
+					"version": "1.1.0",
+				},
+			},
+			"dependencies": {
+				"clock": "1.0.0",
+			},
+		},
+
+		"spare@1.0.0": {
+			"integrity": "sha512-iZVsPa1Ade54N4mo9sr2pVz4lfWyK478x23IjxvnG0H7HuldzvQX4c9cIOLEb7VTb//Yx+NGqwkzMWyXq8ycpg==",
+			"dependencies": {
+				"clock": "1.0.0",
+			},
+		},
+	},
+}

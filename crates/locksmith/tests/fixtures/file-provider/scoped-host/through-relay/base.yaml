@@ -1,0 +1,75 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  host@1.0.0>engine: file:assets/engine.tgz
+  widget@1.0.0>engine: 1.0.0
+  relay@1.0.0>adapter: link:apps/adapter
+
+importers:
+
+  .: {}
+
+  apps/adapter:
+    dependencies:
+      local-engine:
+        specifier: file:../../assets/engine.tgz
+        version: engine@file:assets/engine.tgz
+
+  apps/cache:
+    dependencies:
+      helper:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  apps/new: {}
+
+  apps/stable:
+    dependencies:
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0
+      widget:
+        specifier: 1.0.0
+        version: 1.0.0(engine@1.0.0)
+
+packages:
+
+  availability@1.0.0:
+    resolution: {integrity: sha512-hGWMBNDvYIshnBqVat2JbYzF3uF/PuknnvloQe1ABVKYj3dBKjXjM3aq3JGAWC3O8Is+aBWigrpHQul7qLvAug==}
+
+  engine@1.0.0:
+    resolution: {integrity: sha512-VVuBpoLaV26L5Z6DwYzjpAysjiyox6kx2f+2rMJ3PoVXjOVNQ23eV4DW76nUMYsMMIojNe8SX/3/ZT2z8JYBZA==}
+
+  engine@file:assets/engine.tgz:
+    resolution: {integrity: sha512-rBnYd5fVhjyMNLLmeCQVPRxuwCEIX+FZZsF1WoyYRqRTiF2aZx6rAXs58nf8MH+nnMY7UGfo3mHOg9LKIyGw9w==, tarball: file:assets/engine.tgz}
+    version: 1.0.0
+
+  helper@1.0.0:
+    resolution: {integrity: sha512-7U7zwcrgEqagdBeEi4xxvYFPXWN9mxSo1Vv5cDYcGy8icLAy8FnZwJ5gSj772D15OLXChlPU5hwtYbpKj9pskw==}
+
+  widget@1.0.0:
+    resolution: {integrity: sha512-Nr3l39pyz6h9LCXCyoOawYQE6ZMuie+Q9xwWMd3/M261/2pW+Di36qQHKHROCK4+BTdYCvLbTZ03O7lFZJQGQA==}
+    peerDependencies:
+      engine: 1.0.0
+
+snapshots:
+
+  availability@1.0.0:
+    optional: true
+
+  engine@1.0.0: {}
+
+  engine@file:assets/engine.tgz: {}
+
+  helper@1.0.0:
+    optionalDependencies:
+      engine: availability@1.0.0
+
+  widget@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: 1.0.0

@@ -1,0 +1,64 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+      reader:
+        specifier: 1.0.0
+        version: 1.0.0(adapter@1.0.0(engine@2.0.0))(engine@2.0.0)(parser@1.1.0(engine@2.0.0))
+      supplier:
+        specifier: 1.1.0
+        version: 1.1.0
+
+packages:
+
+  adapter@1.0.0:
+    resolution: {integrity: sha512-6Degr+T6KPLMHuWTmHZtHykYpfgv/YfG1HHj2033ofw/Akwkc0aEGJAofCkot/fOjVydsnVfyAbWionn08tIwg==}
+    peerDependencies:
+      engine: ^1 || ^2
+
+  engine@2.0.0:
+    resolution: {integrity: sha512-P22/W1slORPvINO+2q1+NpK5JjaNYAhqCaLKFpApS+BeLJ2VnSO2xdJ/p1a4Gyt0pR1D3LdzzdHQdUS+8HolMQ==}
+
+  parser@1.1.0:
+    resolution: {integrity: sha512-qsdHVOEPy9edSvbwDOBr6uXUYF6HuHiBcKzIS3p0YpPesd7wRoqdMGUMuKMyAqrxCmx/trPoHbntHsR0uQvcrQ==}
+    peerDependencies:
+      engine: ^1 || ^2
+
+  reader@1.0.0:
+    resolution: {integrity: sha512-kTafLVm0+P1dn+T68NeaYrWDbShoOMmcD4JS9RRK8eQ5EhuU4sltW4gQ4rYF9J3srttunVEOHt3zahiWzZJAkA==}
+    peerDependencies:
+      adapter: ^1
+      engine: ^1 || ^2
+      parser: ^1
+
+  supplier@1.1.0:
+    resolution: {integrity: sha512-y17aX2Z03XzCPIJJB2jPqlq1IpPZ1WY18P3/63sNvXk8xkJL6bUZfOfu0BDeNPWk6UDuooyGNu8q2EejR3auVw==}
+
+snapshots:
+
+  adapter@1.0.0(engine@2.0.0):
+    dependencies:
+      engine: 2.0.0
+
+  engine@2.0.0: {}
+
+  parser@1.1.0(engine@2.0.0):
+    dependencies:
+      engine: 2.0.0
+
+  reader@1.0.0(adapter@1.0.0(engine@2.0.0))(engine@2.0.0)(parser@1.1.0(engine@2.0.0)):
+    dependencies:
+      adapter: 1.0.0(engine@2.0.0)
+      engine: 2.0.0
+      parser: 1.1.0(engine@2.0.0)
+
+  supplier@1.1.0: {}

@@ -1,0 +1,120 @@
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+catalogs:
+  default:
+    note:
+      specifier: 1.0.0
+      version: 1.0.0
+importers:
+  .:
+    dependencies:
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+      plugin:
+        specifier: 1.0.0
+        version: 1.0.0(partner@1.0.0)
+  projects/app:
+    dependencies:
+      host:
+        specifier: '*'
+        version: 1.0.0
+      plugin:
+        specifier: 1.0.0
+        version: 1.0.0(partner@1.0.0)
+  projects/tools:
+    dependencies:
+      facade:
+        specifier: 1.0.0
+        version: 1.0.0(marker@1.0.0)(view@1.0.0)
+      marker:
+        specifier: 1.0.0
+        version: 1.0.0
+      note:
+        specifier: 'catalog:'
+        version: 1.0.0
+      view:
+        specifier: 1.0.0
+        version: 1.0.0(style@2.0.0)
+packages:
+  facade@1.0.0:
+    resolution:
+      integrity: sha512-AJxOsiGVnl8xaAlXurZfD7V0BUcU5i7xTahDZM2XyBxZDYQSwmpza8knnOpifv+FrKN3DqsTot3NNwCCKfV7SA==
+    peerDependencies:
+      marker: '*'
+      view: '*'
+  host@1.0.0:
+    resolution:
+      integrity: sha512-RdIyWr+w5B27WQKEDvHgOg1XP+Y2vQI6/hI50QgV4jzy7tA6GtsJLFr7Fzw6VBq2Ms1TO+QOuZ11HalDAc0mRg==
+  marker@1.0.0:
+    resolution:
+      integrity: sha512-ms6Xn96SCLFoufOhCPM8iAKvdXuTaLPCH/d91XFj2LObMMYW1nYygdI3ps0DRn8OhpTzvuv+tGA+LzYsXcQTiw==
+  note@1.0.0:
+    resolution:
+      integrity: sha512-g0PftxXk1aEXK7eK7QuVeYaykK6QOFl7DLYLqNLQlePc19TlLhKlD15KwX6HG1IYeHC1374F9J4KO1ZBuID5aw==
+  partner@1.0.0:
+    resolution:
+      integrity: sha512-a6QDlyOrdncEIHEyLnhbx79T/5t81pM/prrOnsT/gn1KZ0McwDwit+V6vIhnGzMP33XX+n1BWqyQD6AiwVl4nQ==
+    peerDependencies:
+      host: '*'
+  plugin@1.0.0:
+    resolution:
+      integrity: sha512-4wEHIJqA/tmcN8pX5EIWbLMzbynOjCZE5/g9BNxSxFyC216jMGEGPJlfh5jzz34l+C7VKLyt1bJ8R6uBg6QOGg==
+    peerDependencies:
+      partner: 1.0.0
+  runner@1.0.0:
+    resolution:
+      integrity: sha512-mHWeW5wVe4/4IfnQ0bASSAkHkqN0KJKqwkAAJHdNEprCdeCT2ov5qfUE8BU8dI77F3mDafrLhd3hP3ElcAIi1g==
+    peerDependencies:
+      tone: '*'
+  style@2.0.0:
+    resolution:
+      integrity: sha512-1N81BEPPvF3hHtXcWmrMcdZujJWHFcdWgG+ahd5ybBfqP1PoHWmkaDUs4eeq2vRA66FImIWWP1iAnoD6uEBATg==
+  tone@1.0.0:
+    resolution:
+      integrity: sha512-boXHahF6jl4wGoiGT/Z1tS2PSi525ZbruwPVrZ0LeCqpnde/fva7/y8BNe+++gZ7QLrS6spGc1SzS3Obo01IzA==
+  view@1.0.0:
+    resolution:
+      integrity: sha512-SX1vRmn9YGisxzfFwUJFeVGykr6Wh0tWWBlbosGGnqOQNGPCUj9eKWfpI6vv/9QZUMGB6NEi2hd9M/yt3DR+pQ==
+    peerDependencies:
+      style: '*'
+  worker@1.0.0:
+    resolution:
+      integrity: sha512-dm2EJX9TWPDNvuzdhwOyg8W3sdi6Gv3KsIFsVOP6NgC0TLLQH0rTPjDKfAQXSR2GQPMTYL5kFh0lrUZq0fWgug==
+    peerDependencies:
+      style: '*'
+      runner: '*'
+      marker: '*'
+snapshots:
+  facade@1.0.0(marker@1.0.0)(view@1.0.0):
+    dependencies:
+      view: 1.0.0(style@2.0.0)
+      marker: 1.0.0
+  host@1.0.0: {}
+  marker@1.0.0: {}
+  note@1.0.0: {}
+  partner@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+  plugin@1.0.0(partner@1.0.0):
+    dependencies:
+      partner: 1.0.0(host@1.0.0)
+  runner@1.0.0(tone@1.0.0):
+    dependencies:
+      tone: 1.0.0
+      note: 1.0.0
+  style@2.0.0: {}
+  tone@1.0.0: {}
+  view@1.0.0(style@2.0.0):
+    dependencies:
+      style: 2.0.0
+      worker: 1.0.0(marker@1.0.0)(runner@1.0.0)(style@2.0.0)
+      marker: 1.0.0
+  worker@1.0.0(marker@1.0.0)(runner@1.0.0)(style@2.0.0):
+    dependencies:
+      marker: 1.0.0
+      style: 2.0.0
+      runner: 1.0.0(tone@1.0.0)

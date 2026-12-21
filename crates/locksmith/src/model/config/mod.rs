@@ -9,9 +9,11 @@ const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 mod bootstrap;
 mod hooks;
 mod manifest_extensions;
+mod peer_rules;
 mod record_reuse;
 mod runner;
 pub use hooks::{pnpmfile_paths, workspace_file_path};
+pub use peer_rules::{PeerRules, PeerVersionMatching};
 pub use runner::{
     PeerOverridePolicy, RangeGrammar, RunnerSemantics, WorkspaceGlobPolicy, WorkspaceSettingsPolicy,
 };
@@ -154,6 +156,8 @@ pub struct WorkspaceConfig {
     pub auto_dedupe: bool,
     /// Settings used to interpret importers, snapshots and source compatibility.
     pub resolution: ResolutionSettings,
+    /// Explicit exceptions for unmet peer bindings.
+    pub peer_rules: PeerRules,
     /// Configuration dependencies installed from pnpm's bootstrap lock document.
     pub config_dependencies: BTreeMap<String, Value>,
     /// Registry URLs by scope (or `default`) used to reconstruct omitted configuration tarball URLs.
@@ -275,6 +279,10 @@ impl WorkspaceConfig {
             ));
         }
         let mut config = Self::from_pnpm(value)?;
+        if semantics.native_resolver() {
+            config.normalize_native_extensions();
+        }
+        config.peer_rules.version_matching = PeerVersionMatching::for_pnpm(Some(v));
         // Only an unpinned runner needs to infer the default from a lockfile.
         config.resolution.parameters.remove("autoDedupe");
         if semantics.defaults_to_v13() {
@@ -323,6 +331,16 @@ impl WorkspaceConfig {
     #[must_use]
     pub fn changes_pnpm_version(&self, other: &Self) -> bool {
         self.pnpm_version != other.pnpm_version
+    }
+
+    /// Peer warning exceptions affect admissible bindings, not the installed records themselves.
+    pub(crate) fn same_resolution_configuration(&self, other: &Self) -> bool {
+        if self.peer_rules == other.peer_rules {
+            return self == other;
+        }
+        let mut same_rules = self.clone();
+        same_rules.peer_rules.clone_from(&other.peer_rules);
+        same_rules == *other
     }
 
     pub(crate) fn matches_pnpm(&self, target: &Self) -> bool {
@@ -446,6 +464,7 @@ impl WorkspaceConfig {
         }
         Ok(Self {
             auto_dedupe: decode(value, "autoDedupe")?.unwrap_or(false),
+            peer_rules: PeerRules::from_pnpm(value, PeerVersionMatching::Unspecified)?,
             resolution: ResolutionSettings {
                 lock: LockSettings {
                     auto_install_peers: decode(value, "autoInstallPeers")?.unwrap_or(true),

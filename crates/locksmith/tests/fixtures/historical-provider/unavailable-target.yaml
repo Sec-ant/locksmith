@@ -1,0 +1,99 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/archive:
+    dependencies:
+      clock:
+        specifier: 1.5.0
+        version: 1.5.0
+      panel:
+        specifier: 1.0.0
+        version: 1.0.0(clock@1.5.0)(scroll@1.1.0)
+      scroll:
+        specifier: 1.1.0
+        version: 1.1.0
+
+  apps/feature: {}
+
+  apps/pref: {}
+
+  apps/tools:
+    dependencies:
+      compat:
+        specifier: 1.0.0
+        version: 1.0.0
+      extra:
+        specifier: 1.0.0
+        version: 1.0.0
+      spare:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  clock@1.0.0:
+    resolution: {integrity: sha512-jnwupjk/7K4VkrcI3KaRtISIO6hQKAimwas9A4BM4hUnHBp1+sdPcgtgluAYaJCzv2vYRx2U0WGPsUTTJb4HcA==}
+
+  clock@1.3.0:
+    resolution: {integrity: sha512-tx2KiHdOLliqdWJsGgH8Iqyuz3rEWYgTe6Cq4Vx/jXnQA2CLblYOXfn8EF6jD5thVpfUGCo42JOZ4p84YXjNUA==}
+
+  clock@1.5.0:
+    resolution: {integrity: sha512-m5/AL9cwaqfgvJUsaKevlURb9qPOn9ajyxe0gugFxB/nnviCWe5NPfXO4FgSrh30Csy11zM+9fjH1bhcJH3u5A==}
+
+  compat@1.0.0:
+    resolution: {integrity: sha512-vvmTf0w/C+n3+GQwrxPH/dY8Lws0QydqzB4xsfTVoDUooX6Ib4kGUKp221O3Yo37yIR/olILkwLVtyCRdhHMTQ==}
+
+  extra@1.0.0:
+    resolution: {integrity: sha512-ONiN7TKYCkeV6qrfapquUsMiiVhSyFCqBK2u5V876IIWL4tTaoP7xDVqd84WE9CMqSrBBbrNbrQupBm6f23Mtg==}
+
+  panel@1.0.0:
+    resolution: {integrity: sha512-t7+4iFbafTUrzxtJdNp7WEckmTX8LKtAkYFsHFztDmhpix7UzYZyM/mCv5wZPZ+cwcbQajrIRfPaO5u1p/RPdA==}
+    peerDependencies:
+      clock: '*'
+      scroll: ^1
+
+  scroll@1.0.0:
+    resolution: {integrity: sha512-gH+Ha7VCXb7qpFO4lclkbdXwv0Rxt10v5zvWHcD4xqndImaldS1F3VqYJt8nui6YUoJUJRBrjtgfR1DhS53SjA==}
+
+  scroll@1.1.0:
+    resolution: {integrity: sha512-ULdCYGsG6KVF26S+jlg91eO9hVSY7hGdIv9mB+HqDc4JfbV3xfW2LKHyo3UdYhjLZ5S1Ncg65qXv7nF646YK+w==}
+
+  spare@1.0.0:
+    resolution: {integrity: sha512-iZVsPa1Ade54N4mo9sr2pVz4lfWyK478x23IjxvnG0H7HuldzvQX4c9cIOLEb7VTb//Yx+NGqwkzMWyXq8ycpg==}
+
+snapshots:
+
+  clock@1.0.0: {}
+
+  clock@1.3.0: {}
+
+  clock@1.5.0: {}
+
+  compat@1.0.0:
+    dependencies:
+      scroll: 1.0.0
+
+  extra@1.0.0:
+    dependencies:
+      clock: 1.3.0
+
+  panel@1.0.0(clock@1.5.0)(scroll@1.1.0):
+    dependencies:
+      clock: 1.5.0
+      scroll: 1.1.0
+
+  scroll@1.0.0: {}
+
+  scroll@1.1.0: {}
+
+  spare@1.0.0:
+    dependencies:
+      clock: 1.0.0

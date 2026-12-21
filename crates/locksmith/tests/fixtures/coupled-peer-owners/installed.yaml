@@ -1,0 +1,177 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  compiler@2.0.0>seed: 2.0.0
+  bridge-compiler@2.0.0>bridge-seed: 2.0.0
+
+importers:
+
+  .: {}
+
+  apps/build:
+    dependencies:
+      activation:
+        specifier: 2.0.0
+        version: 2.0.0
+      compiler:
+        specifier: 2.0.0
+        version: 2.0.0(activation@2.0.0)
+      plugin:
+        specifier: 2.0.0
+        version: 2.0.0(host@1.0.0)(marker@1.0.0)
+
+  apps/screen:
+    dependencies:
+      bridge-activation:
+        specifier: 2.0.0
+        version: 2.0.0
+      bridge-compiler:
+        specifier: 2.0.0
+        version: 2.0.0(bridge-activation@2.0.0)
+      bridge-marker:
+        specifier: 1.0.0
+        version: 1.0.0
+      bridge-plugin:
+        specifier: 2.0.0
+        version: 2.0.0(bridge-host@1.0.0)(bridge-marker@1.0.0)
+      marker:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  activation@2.0.0:
+    resolution: {integrity: sha512-m9qWE75rQ3TiPgPoW+cB8/CmO7yhMn/KDIb9mP6y/wlmyOjx/H9Z0/egv1OQWC5KT4AOXOZmWbW8JJpAAkojCA==}
+
+  adapter@1.1.0:
+    resolution: {integrity: sha512-aS8ReUUBHVk0YNVFXRvZ2ioJHveTXSpbQXeoFrUEXAmGtmgLWZ4zd1fglSSqWYJ4LE2DSG9jON9B9GOs5W9zbQ==}
+
+  bridge-activation@2.0.0:
+    resolution: {integrity: sha512-H2KAE7fAGKerFMv2p09YFVddwJLEHctIBNasB5fol77XJh7qXhaWhR0ox7s6TFA2rfjxsY/fEJGuCk0j/TeYcA==}
+
+  bridge-compiler@2.0.0:
+    resolution: {integrity: sha512-O27jOLTW95G2cYnmkyagAoQFr2GZO0W9hyAH0tSx0eQkcgxReGazufc23+t3XaXXOH4b5+ISmMMwLVPyXz1L4Q==}
+    peerDependencies:
+      bridge-activation: '*'
+
+  bridge-host@1.0.0:
+    resolution: {integrity: sha512-jRoRqQe6NdZ0htpKN7kKXmjw0yLmgI1/rZGs8th+0vmb6KZ00PHjqqeG5ZuxEx2k48L9uOOt+hIQDJ6o6Uupug==}
+    peerDependencies:
+      bridge-seed: '*'
+
+  bridge-marker@1.0.0:
+    resolution: {integrity: sha512-eMwr09OfXLpjzqdicfGXDgcsKR6DmiAeF1t664JTDcB1JcUCEbkR1rFK3we7RArrWqcR0RSwIu3VFMmcE1Y2GA==}
+
+  bridge-plugin@2.0.0:
+    resolution: {integrity: sha512-uA8sRhJqXOsrBlHjtwpFtTDsAT822m4irhtphF6RMlwNGmGULv8nwLD6ai+evSZHOvEO114BigLxrDBBmdE+qA==}
+
+  bridge-reader@1.0.0:
+    resolution: {integrity: sha512-Zgm2IIiMKPJGFVWy91YtSVhQtCvR4l8eyEjdHMQjm8Pvdht7eGk/ECgVtVz8ADFoPTuRj19GL+D4qU739u8I9Q==}
+    peerDependencies:
+      bridge-host: ^1
+      bridge-marker: '*'
+
+  bridge-seed@2.0.0:
+    resolution: {integrity: sha512-2FF0zMDDKI2U9L+euTphe4GJlTIYuBEl2+TyT6kXmTdCxAD+DiP9maGF1A/q0zQIXUVLh4+FbSmJAX5NWUsAjQ==}
+
+  compiler@2.0.0:
+    resolution: {integrity: sha512-Ps74R2RbdJCFyrccPq8nD66afNt6GKK1bpQfp5PzT6XcwjOeJb4K0CXVivZ9LWcOV2dQlDnK4k20hGaCd5DnUA==}
+    peerDependencies:
+      activation: '*'
+
+  host@1.0.0:
+    resolution: {integrity: sha512-wKW4bNJlqWt1QnaT9GFeHwanGLTtoH3d6tWeOXlh+4GjkwbEp71/lPuzVxJNoERTsSnGACTiOp6His/ndl2hSw==}
+    peerDependencies:
+      seed: '*'
+
+  marker@1.0.0:
+    resolution: {integrity: sha512-ZLiZcBPQ4rSNkvd07ouFuMvDppqwlZ+/sgmrdxAgbGLp05T0L5Ocl9YaRNgQ5O4EYWUC0QvqtlMPnRyWaIqX7g==}
+
+  plugin@2.0.0:
+    resolution: {integrity: sha512-sjuOSLHsSvWbyX0QOqDefqBcOLkr0IllWNN6GPe/CIGHFJ1lfd+6UuAze1w7/HqLVvr0he8iK8RRMJ19GHm/Tg==}
+
+  reader-tools@2.0.0:
+    resolution: {integrity: sha512-xktGlfDfHElZFHYs7uCN48Cn+alFE+g7ZpWieKUxfYM82udCO0MXpUhmG8nVJRVj+3DFVURfPuy7NWnHBmgVLg==}
+
+  reader@1.0.0:
+    resolution: {integrity: sha512-zxl2NFbRESjbhG+GUf7InPHfXFmSJ4XSCTRDtruepQMrxkHdOFHTSNmdBnQ53EeZAQr/U0+GH1nRFJezCyGlCQ==}
+    peerDependencies:
+      host: ^1
+      marker: '*'
+
+  seed@2.0.0:
+    resolution: {integrity: sha512-Sz1L2ECDa7ItdyPk/XfWqs+QgHzGV8qgkxQhv7zaX4uAFhG9qDQU3huA3PhEnu//TUgqHh/o+MqYfR4GEaoEQA==}
+
+snapshots:
+
+  activation@2.0.0: {}
+
+  adapter@1.1.0: {}
+
+  bridge-activation@2.0.0: {}
+
+  bridge-compiler@2.0.0(bridge-activation@2.0.0):
+    dependencies:
+      bridge-activation: 2.0.0
+      bridge-host: 1.0.0(bridge-seed@2.0.0)
+      bridge-seed: 2.0.0
+
+  bridge-host@1.0.0(bridge-seed@2.0.0):
+    dependencies:
+      adapter: 1.1.0
+      bridge-seed: 2.0.0
+
+  bridge-marker@1.0.0: {}
+
+  bridge-plugin@2.0.0(bridge-host@1.0.0)(bridge-marker@1.0.0):
+    dependencies:
+      bridge-reader: 1.0.0(bridge-host@1.0.0)(bridge-marker@1.0.0)
+    transitivePeerDependencies:
+      - bridge-host
+      - bridge-marker
+
+  bridge-reader@1.0.0(bridge-host@1.0.0)(bridge-marker@1.0.0):
+    dependencies:
+      bridge-host: 1.0.0(bridge-seed@2.0.0)
+      bridge-marker: 1.0.0
+
+  bridge-seed@2.0.0: {}
+
+  compiler@2.0.0(activation@2.0.0):
+    dependencies:
+      activation: 2.0.0
+      host: 1.0.0(seed@2.0.0)
+      seed: 2.0.0
+
+  host@1.0.0(seed@2.0.0):
+    dependencies:
+      seed: 2.0.0
+
+  marker@1.0.0: {}
+
+  plugin@2.0.0(host@1.0.0)(marker@1.0.0):
+    dependencies:
+      reader: 1.0.0(host@1.0.0)(marker@1.0.0)
+      reader-tools: 2.0.0(host@1.0.0)(marker@1.0.0)
+    transitivePeerDependencies:
+      - host
+      - marker
+
+  reader-tools@2.0.0(host@1.0.0)(marker@1.0.0):
+    dependencies:
+      reader: 1.0.0(host@1.0.0)(marker@1.0.0)
+    transitivePeerDependencies:
+      - host
+      - marker
+
+  reader@1.0.0(host@1.0.0)(marker@1.0.0):
+    dependencies:
+      host: 1.0.0(seed@2.0.0)
+      marker: 1.0.0
+
+  seed@2.0.0: {}

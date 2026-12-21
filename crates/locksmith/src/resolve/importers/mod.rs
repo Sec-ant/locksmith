@@ -104,7 +104,7 @@ pub(super) fn select(
                 specifier,
                 id,
                 package,
-                preferences.contains(id, name),
+                preferences.preferred_importer(id, name, context.target.other_index()),
             );
             match selected {
                 Ok(pin) => {
@@ -584,7 +584,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                         &previous_bindings,
                         &provider_bindings,
                     )
-                    .map_err(AttemptError::ConflictingAliases);
+                    .map_err(|conflict| AttemptError::ConflictingBindings(conflict.into()));
                 if !needs_rebinding && matches!(existing, Ok(None)) {
                     continue;
                 }
@@ -592,7 +592,9 @@ impl<'graph> PinSelector<'_, 'graph> {
                     if let Some(binding) = existing {
                         return Ok(binding);
                     }
-                    if preferences.contains(id, name)
+                    if preferences
+                        .preferred_importer(id, name, self.context.target.other_index())
+                        .is_some()
                         && let Some(binding) =
                             self.alternative_witness(pin.side, key, &provider_bindings, peers)
                     {
@@ -623,7 +625,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                                 (&unresolved, &error),
                                 (
                                     Some(AttemptError::MayRetry(_)),
-                                    AttemptError::ConflictingAliases(_)
+                                    AttemptError::ConflictingBindings(_)
                                 )
                             )
                         {

@@ -33,6 +33,39 @@ pub(super) struct Projection {
     bindings: Vec<bindings::Root>,
     pub(super) unprojected: BTreeSet<String>,
 }
+
+/// A publication processed by readPackage can witness declarations. A peer
+/// context retained from the baseline also needs an installed instance.
+/// Recover from the installation when all missing peer contexts belong to
+/// complete historical subtrees that the projection retained.
+pub(super) fn needs_installed_peer_contexts(
+    hook: &crate::resolve::published::HookWitness<'_>,
+    baseline: &Lockfile,
+    projected: &Lockfile,
+) -> bool {
+    let doc = projected.project().expect("projected project");
+    let mut verified = HashSet::new();
+    let mut retained = false;
+    for key in
+        graph::reachable_snapshots_from(doc, graph::section(doc, "importers").into_iter().flatten())
+    {
+        let key = key.into_str();
+        if hook.has_peer_identity(
+            key,
+            &doc["snapshots"][key],
+            projected.project_peer_selection(key),
+        ) {
+            continue;
+        }
+        if hook.installed["snapshots"].get(key).is_some()
+            || !crate::resolve::immutable_subtree(baseline, projected, key, &mut verified)
+        {
+            return false;
+        }
+        retained = true;
+    }
+    retained
+}
 use bindings::{Binding, Contributions, Edits};
 
 #[derive(Clone)]
@@ -108,7 +141,7 @@ pub(super) fn apply(
     } else {
         None
     };
-    if before == after
+    if before.same_resolution_configuration(after)
         && !changes_overrides
         && !changes_extensions
         && !catalogs_changed
@@ -127,7 +160,7 @@ pub(super) fn apply(
     expected.overrides.clone_from(&after.overrides);
     let same_settings = base["settings"] == donor["settings"]
         || inferred && after.equivalent_recorded_settings(base, donor)?;
-    if expected != *after || !same_settings {
+    if !expected.same_resolution_configuration(after) || !same_settings {
         return Err(missing(
             &["configuration"],
             "other workspace resolution settings changed",

@@ -1,0 +1,36 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"addMissingPeerTypes": true,
+		"autoDedupe": true,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {},
+
+		"1.0.0": {},
+
+		"apps/left": {
+			"dependencies": {
+				"engine": "link:../../1.0.0",
+			},
+		},
+
+		"apps/right": {
+			"dependencies": {
+				"engine": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"engine@1.0.0": {
+			"integrity": "sha512-rkJyfCQi9KjgW8YZOLb7M0FoCDVPIWOkgLDb0PnQlMSSkMd5TqMm9yLora8+zn9UL0/XBwKz6C2hjFZ3FjHGIw==",
+		},
+	},
+}

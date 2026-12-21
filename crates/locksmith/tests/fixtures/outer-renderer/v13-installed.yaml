@@ -1,0 +1,257 @@
+{
+  "lockfileVersion": "13.0",
+  "settings": {
+    "addMissingPeerTypes": true,
+    "autoDedupe": true,
+    "autoInstallPeers": true,
+    "dedupeInjectedDeps": true,
+    "excludeLinksFromLockfile": false,
+    "linkWorkspacePackages": false
+  },
+  "projects": {
+    ".": {},
+    "apps/aa-seed": {
+      "dependencies": {
+        "card": "1.0.0",
+        "engine": "2.0.0",
+        "host": "2.0.0",
+        "renderer": "1.0.0"
+      }
+    },
+    "apps/aaa-stable": {
+      "dependencies": {
+        "engine": "4.0.0",
+        "host": "1.0.0",
+        "plugin": "1.0.0",
+        "renderer": "1.0.0"
+      }
+    },
+    "apps/feature": {
+      "dependencies": {
+        "card": {
+          "specifier": "1.0.0",
+          "with": {
+            "host": {
+              "version": "2.0.0",
+              "with": {
+                "renderer": {
+                  "version": "1.0.0",
+                  "with": {
+                    "engine": "3.0.0"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "engine": "3.0.0",
+        "renderer": "1.0.0"
+      }
+    },
+    "apps/guard": {
+      "dependencies": {
+        "engine": "2.0.0"
+      }
+    }
+  },
+  "packages": {
+    "card@1.0.0": {
+      "integrity": "sha512-lE27x+Kfvh1ytsmS95dCvvp0c0bPbNKQB4uTsk2Y0L0KOX+6C3+1WMKFFWMgGqDQ/Eb6ZyAGH/CX5YwrnD70+A==",
+      "dependencies": {
+        "engine": "4.0.0",
+        "renderer": "1.0.0"
+      },
+      "snapshots": [
+        {
+          "peerDependencies": {
+            "host": {
+              "version": "2.0.0",
+              "with": {
+                "renderer": {
+                  "version": "1.0.0",
+                  "with": {
+                    "engine": "2.0.0"
+                  }
+                }
+              },
+              "below": true
+            }
+          },
+          "dependencies": {
+            "plugin": "1.0.0"
+          }
+        },
+        {
+          "peerDependencies": {
+            "host": {
+              "version": "2.0.0",
+              "with": {
+                "renderer": {
+                  "version": "1.0.0",
+                  "with": {
+                    "engine": "3.0.0"
+                  }
+                }
+              },
+              "below": true
+            }
+          },
+          "dependencies": {
+            "plugin": {
+              "version": "1.0.0",
+              "with": {
+                "host": {
+                  "version": "2.0.0",
+                  "with": {
+                    "renderer": {
+                      "version": "1.0.0",
+                      "with": {
+                        "engine": "3.0.0"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "engine@2.0.0": {
+      "integrity": "sha512-eSA7XoVOaS4iyY8h5DGUTTP3+aLNef6lYEIGUiBD2qUsLufL2yCj6Vbw5oQVrSFbPzM8938BMd84iBVnVjr9hw=="
+    },
+    "engine@3.0.0": {
+      "integrity": "sha512-wvgDumHH+1pIdIT44gmdwzUq45voaSvCKwshmw8Y5VCtpQmTXTdvryemPcwEFsTHeCEwi2eU955L9MFWci+uww=="
+    },
+    "engine@4.0.0": {
+      "integrity": "sha512-BW9L4pCN2+iUO/gmaAJ1pWWCEaoHTP6cCpZZKI3Gy1gkQ9leuL4ToB8Zr/HgjxojBN5FhpP6giZQNgWS+yn8dg=="
+    },
+    "host@1.0.0": {
+      "integrity": "sha512-g3VfGYra3+Fk8W++ikKqKGCpF56Tx+o1WvWwXx+F3xoDBOLorz7fyd7GKjJ+H03YzYK6nrnpvI3TZHk4+69qLA==",
+      "peerDependencies": {
+        "@types/renderer": {
+          "specifier": "*",
+          "optional": true
+        },
+        "renderer": {
+          "specifier": "1",
+          "version": "1.0.0"
+        }
+      }
+    },
+    "host@2.0.0": {
+      "integrity": "sha512-q3dJAb/CZKdE+SbhGYLGhcSV0ASeY02kT5avJN3UaAL3k2VIsSTiDtnapBJ9klbcNrNrDL/CBHZwiuRDmCR0pQ==",
+      "peerDependencies": {
+        "@types/renderer": {
+          "specifier": "*",
+          "optional": true
+        },
+        "renderer": "1"
+      },
+      "snapshots": [
+        {
+          "peerDependencies": {
+            "renderer": {
+              "version": "1.0.0",
+              "with": {
+                "engine": "2.0.0"
+              }
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "renderer": {
+              "version": "1.0.0",
+              "with": {
+                "engine": "3.0.0"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "plugin@1.0.0": {
+      "integrity": "sha512-IFGAPPj634uQI6gF+3DqKIm7+KjufwSrUwdQuwgQDZbc3JRVzEmyHXRk8jjIA38rMUk3vT6RQEL4kyK/uZV3fw==",
+      "peerDependencies": {
+        "@types/host": {
+          "specifier": "*",
+          "optional": true
+        },
+        "host": "*"
+      },
+      "snapshots": [
+        {
+          "peerDependencies": {
+            "host": {
+              "version": "1.0.0"
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "host": {
+              "version": "2.0.0",
+              "with": {
+                "renderer": {
+                  "version": "1.0.0",
+                  "with": {
+                    "engine": "2.0.0"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "host": {
+              "version": "2.0.0",
+              "with": {
+                "renderer": {
+                  "version": "1.0.0",
+                  "with": {
+                    "engine": "3.0.0"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "renderer@1.0.0": {
+      "integrity": "sha512-B0OvsSOEbtc2o4wJFc7Zbiusxf/re0KPFmPBc5v9iSILPzqTdLXY395ba29mxbSA8VjS9NlDwGhMD5EUSUiW6w==",
+      "peerDependencies": {
+        "@types/engine": {
+          "specifier": "*",
+          "optional": true
+        },
+        "engine": "*"
+      },
+      "snapshots": [
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "2.0.0"
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "3.0.0"
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "4.0.0"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

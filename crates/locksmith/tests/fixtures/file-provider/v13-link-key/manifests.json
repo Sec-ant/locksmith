@@ -1,0 +1,27 @@
+{
+  ".": {
+    "name": "root",
+    "private": true
+  },
+  "1.0.0": {
+    "name": "engine",
+    "version": "1.0.0",
+    "private": true
+  },
+  "apps/left": {
+    "name": "left",
+    "private": true,
+    "dependencies": {
+      "engine": "link:../../1.0.0",
+      "widget": "1.0.0"
+    }
+  },
+  "apps/right": {
+    "name": "right",
+    "private": true,
+    "dependencies": {
+      "engine": "1.0.0",
+      "widget": "1.0.0"
+    }
+  }
+}

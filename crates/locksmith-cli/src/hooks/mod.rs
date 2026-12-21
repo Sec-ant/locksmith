@@ -3,6 +3,7 @@ mod files;
 mod independence;
 mod node;
 mod parent;
+mod workspace_extensions;
 pub(crate) use parent::ParentInputs;
 
 use std::{
@@ -83,7 +84,10 @@ impl std::error::Error for PublicationError {}
 
 /// A missing session is the no-hook fast path. Each session owns its module cache.
 #[derive(Default)]
-pub struct Hooks(Option<Session>);
+pub struct Hooks {
+    session: Option<Session>,
+    workspace_extensions: Vec<locksmith::WorkspaceConfig>,
+}
 
 struct Session {
     context: Context,
@@ -150,6 +154,21 @@ impl Hooks {
         ui: Ui,
         files: impl FnOnce() -> Result<Files>,
     ) -> Result<Self> {
+        let session = Self::load_user_hooks(project, depth, ui, files)?;
+        // updateConfig may change both the user's extensions and the compatibility switch.
+        let workspace_extensions = workspace_extensions::for_project(project)?;
+        Ok(Self {
+            session,
+            workspace_extensions,
+        })
+    }
+
+    fn load_user_hooks(
+        project: &mut Project,
+        depth: usize,
+        ui: Ui,
+        files: impl FnOnce() -> Result<Files>,
+    ) -> Result<Option<Session>> {
         let global = project.config["globalPnpmfile"]
             .as_str()
             .filter(|p| !p.is_empty() && project.config["ignorePnpmfile"] != true);
@@ -161,7 +180,7 @@ impl Hooks {
             {
                 return Err("missing explicitly configured pnpmfile".into());
             }
-            return Ok(Self::default());
+            return Ok(None);
         }
         let mut files = files()?;
         let has_global = global.is_some();
@@ -318,7 +337,7 @@ impl Hooks {
         }
         if !exports_hooks {
             settings.remove("globalPnpmfile");
-            return Ok(Self::default());
+            return Ok(None);
         }
         let mut session = Session {
             context,
@@ -356,31 +375,31 @@ impl Hooks {
         if project.config.get("packageExtensions").is_some() {
             session.extensions = Some(project.configuration()?);
         }
-        Ok(Self(Some(session)))
+        Ok(Some(session))
     }
 
     pub fn active(&self) -> bool {
-        self.0.is_some()
+        self.session.is_some()
     }
 
     pub fn reads_packages(&self) -> bool {
-        self.0.as_ref().is_some_and(|s| s.read)
+        self.session.as_ref().is_some_and(|s| s.read)
     }
 
     pub fn checks_lock(&self) -> bool {
-        self.0.as_ref().is_some_and(|s| s.after)
+        self.session.as_ref().is_some_and(|s| s.after)
     }
 
     pub fn manifest(&self, raw: Value) -> Result<Value> {
         let raw = self.extend(raw)?;
-        match &self.0 {
+        match &self.session {
             Some(s) if s.read => s.call("publication", &raw),
             _ => Ok(raw),
         }
     }
 
     fn extend(&self, raw: Value) -> Result<Value> {
-        if let Some(config) = self.0.as_ref().and_then(|s| s.extensions.as_ref())
+        if let Some(config) = self.session.as_ref().and_then(|s| s.extensions.as_ref())
             && let std::borrow::Cow::Owned(extended) = config.extend_manifest(&raw)?
         {
             return Ok(extended);
@@ -404,7 +423,7 @@ impl Hooks {
     }
 
     pub fn prepare(&self) -> Result<()> {
-        if let Some(s) = &self.0
+        if let Some(s) = &self.session
             && s.pre
         {
             s.call::<()>("prepare", &Value::Null)?;
@@ -413,12 +432,14 @@ impl Hooks {
     }
 
     pub fn manifests(&self, manifests: &mut BTreeMap<String, Value>) -> Result<()> {
-        if self.0.as_ref().is_some_and(|s| s.extensions.is_some()) {
-            for raw in manifests.values_mut() {
-                *raw = self.extend(raw.take())?;
+        for config in &self.workspace_extensions {
+            for manifest in manifests.values_mut() {
+                if let std::borrow::Cow::Owned(extended) = config.extend_manifest(manifest)? {
+                    *manifest = extended;
+                }
             }
         }
-        if let Some(s) = &self.0
+        if let Some(s) = &self.session
             && s.read
         {
             *manifests = s.call("manifests", manifests)?;
@@ -427,7 +448,7 @@ impl Hooks {
     }
 
     pub fn check_lock(&self, lock: &Lockfile) -> Result<()> {
-        if let Some(s) = &self.0
+        if let Some(s) = &self.session
             && s.after
         {
             let raw = lock

@@ -1,0 +1,112 @@
+lockfileVersion: '13.0'
+settings:
+  addMissingPeerTypes: true
+  autoDedupe: true
+  autoInstallPeers: true
+  dedupeInjectedDeps: true
+  excludeLinksFromLockfile: false
+  linkWorkspacePackages: false
+projects:
+  .: {}
+  apps/aaa-stable:
+    dependencies:
+      engine: 3.0.0
+      host: 1.0.0
+      plugin: 1.0.0
+      renderer: 1.0.0
+  apps/feature:
+    dependencies:
+      card: 1.0.0
+      engine: 3.0.0
+      lookout: 1.0.0
+      outside: npm:renderer@1.0.0
+  apps/guard:
+    dependencies:
+      engine: 2.0.0
+  apps/keeper:
+    dependencies:
+      engine: 3.0.0
+      outside: npm:renderer@1.0.0
+packages:
+  card@1.0.0:
+    integrity: sha512-SqpQVKyeFRR15vK6lZWFgsQdZKmyB5pQWfowS804no6RT2+SUYomGpXV58EVAaRhaTybRbqb0b2Hte15qtsU2w==
+    peerDependencies:
+      host:
+        version: 2.0.0
+        below: true
+    dependencies:
+      engine: 4.0.0
+      plugin: 1.0.0
+  engine@2.0.0:
+    integrity: sha512-eSA7XoVOaS4iyY8h5DGUTTP3+aLNef6lYEIGUiBD2qUsLufL2yCj6Vbw5oQVrSFbPzM8938BMd84iBVnVjr9hw==
+  engine@3.0.0:
+    integrity: sha512-wvgDumHH+1pIdIT44gmdwzUq45voaSvCKwshmw8Y5VCtpQmTXTdvryemPcwEFsTHeCEwi2eU955L9MFWci+uww==
+  engine@4.0.0:
+    integrity: sha512-BW9L4pCN2+iUO/gmaAJ1pWWCEaoHTP6cCpZZKI3Gy1gkQ9leuL4ToB8Zr/HgjxojBN5FhpP6giZQNgWS+yn8dg==
+  host@1.0.0:
+    integrity: sha512-HWEXYTiT5GImyPAI108mnFDNBtaW5y+z4SM6xYmlgd3Ei5WFbIqxr8aeBul+qVpfHSnZ/my4lXY5JbzENQuVgw==
+    peerDependencies:
+      '@types/renderer':
+        specifier: '*'
+        optional: true
+      renderer:
+        specifier: '*'
+        version: 1.0.0
+  host@2.0.0:
+    integrity: sha512-NvhhmggtHmEgxL3L4s9u3awWWJN8ZrQcWBInJIwnw5G3X+sCl0WpPYZiJBS3hbmp1PfotO0mXjB3UW6bcZVACg==
+    peerDependencies:
+      '@types/renderer':
+        specifier: '*'
+        optional: true
+      renderer:
+        specifier: '*'
+        version: 1.0.0
+  lookout@1.0.0:
+    integrity: sha512-KFSbPOnCGTKGp/L+xaXXsmIkf4G+IS7mbCzOyJI3ToHSWFN3Aeb3Xg+EcZqJxVfy1zwUgife4Sc0f2qlhKx+Fg==
+    peerDependencies:
+      plugin:
+        version: 1.0.0
+        with:
+          host: 2.0.0
+        below: true
+    dependencies:
+      viewer: 1.0.0
+  plugin@1.0.0:
+    integrity: sha512-IFGAPPj634uQI6gF+3DqKIm7+KjufwSrUwdQuwgQDZbc3JRVzEmyHXRk8jjIA38rMUk3vT6RQEL4kyK/uZV3fw==
+    peerDependencies:
+      '@types/host':
+        specifier: '*'
+        optional: true
+      host: '*'
+    snapshots:
+    - peerDependencies:
+        host:
+          version: 1.0.0
+    - peerDependencies:
+        host:
+          version: 2.0.0
+  renderer@1.0.0:
+    integrity: sha512-B0OvsSOEbtc2o4wJFc7Zbiusxf/re0KPFmPBc5v9iSILPzqTdLXY395ba29mxbSA8VjS9NlDwGhMD5EUSUiW6w==
+    peerDependencies:
+      '@types/engine':
+        specifier: '*'
+        optional: true
+      engine: '*'
+    snapshots:
+    - peerDependencies:
+        engine:
+          version: 2.0.0
+    - peerDependencies:
+        engine:
+          version: 3.0.0
+  viewer@1.0.0:
+    integrity: sha512-P4jywDao2LEFlWnAZFdlm8sKNHfdd+rmIoo6MFSJCqIUZMzm4p8own69ip7pupCJKuvnR1PAiGCF2vqjj8ZByg==
+    peerDependencies:
+      '@types/plugin':
+        specifier: '*'
+        optional: true
+      plugin:
+        specifier: '*'
+        version: 1.0.0
+        with:
+          host: 2.0.0

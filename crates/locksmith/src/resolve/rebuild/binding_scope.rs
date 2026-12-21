@@ -1,7 +1,7 @@
 //! Select providers and compare the enclosing scopes of peer-bound snapshots.
 use super::{
     Context, Environment, InputSnapshot, ProviderBinding, ProviderEvidence, Requirement, Resolver,
-    Scope, providers, select_provider,
+    Scope, select_provider,
 };
 use crate::{
     LockfileError,
@@ -257,7 +257,8 @@ impl<F: Fn(&str) -> Option<usize>> Resolver<'_, '_, '_, F> {
             let body = &self.snapshots[&key];
             let local = self.environments.overlay(
                 &scope,
-                providers(body)
+                self.roles
+                    .providers(body)
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str())),
             );

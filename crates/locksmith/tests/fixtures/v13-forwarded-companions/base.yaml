@@ -1,0 +1,203 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+		"overrides": {
+			"aux-compiler@2.0.0>aux-seed": "2.0.0",
+			"compiler@2.0.0>seed": "2.0.0",
+			"shared-relay>local-reader": "link:apps/local-reader",
+		},
+	},
+
+	"projects": {
+		".": {},
+
+		"apps/build": {
+			"dependencies": {
+				"activation": "1.0.0",
+				"aux-marker": "1.0.0",
+				"compiler": "1.0.0",
+				"marker": "1.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+
+		"apps/local-reader": {},
+
+		"apps/other": {},
+	},
+
+	"packages": {
+		"activation@1.0.0": {
+			"integrity": "sha512-yP/44PL3C6K3MmFfy9/lxaqg20mLnXtAz4gop+Wh34TPdVFWlbgF2GgPoVNJL1tSplN7eEoPW6YOas6UYVo5nw==",
+		},
+
+		"aux-marker@1.0.0": {
+			"integrity": "sha512-Aq8nZj0lp7pTN0G9mt+1ldN+vXizNryqZzOhnI1cR+2Cu8Q0ctUKCQgCmAiKky89hWY32pCa/ko5SEu1vSfrqw==",
+			"peerDependencies": {
+				"aux-tag": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"aux-tag@1.0.0": {
+			"integrity": "sha512-WPZnbH7vdstd/hjGsmdUOWIf1WDQ73SNb/tcGHPEwp6Ig7HnKXcsNoI/Sa+cWl0PtXVIbCWl3paQ5hDhg3/3vg==",
+		},
+
+		"compiler@1.0.0": {
+			"integrity": "sha512-QsDcEP56muxOGzXSVWJj2MfMAOqdCkPjEzITTM6v1ivOwYfYqNw2zwnWx3nJXVC3dn8QXREbWrzabh/bq+sZfg==",
+			"peerDependencies": {
+				"activation": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+			"dependencies": {
+				"host": "1.0.0",
+				"seed": "1.0.0",
+			},
+		},
+
+		"host@1.0.0": {
+			"integrity": "sha512-B9yZslki4UzejYHBfLI38QK+OohAH7yoXoEcPsozFjhtBUGlLXa3mF23HfDrv6Th9abiuUoW26+v7ddFdni3qA==",
+			"peerDependencies": {
+				"seed": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"marker@1.0.0": {
+			"integrity": "sha512-KmJJA9e6K6fGQzWKDqum5L/tydcaQiRYCFovtDMDkDIScXb0vxr+k0oC4G8PUjjuc+xjdA/QBmIY3PyjBFhCiQ==",
+			"peerDependencies": {
+				"tag": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"plugin@1.0.0": {
+			"integrity": "sha512-crh2P8Z2yOmOTEIZOOABNzv9gdGj8j2rn2K3IVvWf3PzEWeRoK+PIV6GW2JxRr6Hfc2Q6TjqDY0PQw+GP0oZhQ==",
+			"peerDependencies": {
+				"aux-marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"host": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"reader": "1.0.0",
+				"relay-left": "1.0.0",
+				"relay-right": "1.0.0",
+			},
+		},
+
+		"reader@1.0.0": {
+			"integrity": "sha512-nXhcivwpfHLw6izPGKDFG5uXwBY/k91U3H1/PJBmsL0vqQpE/sqh3gg4c6WGt9VNI0tUnJd1K1VvfgruSe+Umw==",
+			"peerDependencies": {
+				"aux-marker": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+				"host": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+				"marker": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"relay-left@1.0.0": {
+			"integrity": "sha512-3jDy3QR2h425+qylIQ+7feosYG68qqydWtbeTL3+8HUeoWMb7lMjeorVZTXWLVMo77Tg76W90BBUX5GYQiGoHw==",
+			"peerDependencies": {
+				"aux-marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"host": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"shared-relay": "1.0.0",
+			},
+		},
+
+		"relay-right@1.0.0": {
+			"integrity": "sha512-X63guA4RpzmUb1Vt5xGioe6zGSbvzcw6PTPjfliikvetqvLytzH/3mrWAp/x9xnHd6Hdb5D+DqgyWzLx+Q/fUQ==",
+			"peerDependencies": {
+				"aux-marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"host": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"shared-relay": "1.0.0",
+			},
+		},
+
+		"seed@1.0.0": {
+			"integrity": "sha512-NuAkVe68KboP0Y3HPVblwxdEv9KIevT0UUvS6menxyHZ9sl9boFn4UOUSJk7kb4b+ReVTm0UqOCTpNgFG+Ambg==",
+		},
+
+		"shared-relay@1.0.0": {
+			"integrity": "sha512-7v6TzokDAIl18qls81jkMFNdM625EAm4+JGiKmfmu4aWt8osR/2+Y920J9+NQYCf8wSaUG34zKfYd9sT1pEQdw==",
+			"peerDependencies": {
+				"aux-marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"host": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"marker": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"local-reader": "link:apps/local-reader",
+				"reader": "1.0.0",
+			},
+		},
+
+		"tag@1.0.0": {
+			"integrity": "sha512-p3E82PYcZruMkD0O3nwYdmOXpgKq87VisS6pbFbeoBZFCO4J4z4bJw+1EyWktCVliJKkt2lWPt4WXCqULlsrPA==",
+		},
+	},
+}

@@ -1,0 +1,47 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/archive: {}
+
+  apps/feature:
+    dependencies:
+      sdk:
+        specifier: 2.0.0
+        version: 2.0.0(clock@2.0.0)
+
+  apps/tools: {}
+
+packages:
+
+  clock@2.0.0:
+    resolution: {integrity: sha512-R21Jukp6ITaNptjd8qnAvmYNBQMtB1CaUfbL/JsH98ilXOs8zU0TnKSY7FTk4z5RklWexls+UhR60mjIAyuwQQ==}
+
+  panel@1.0.0:
+    resolution: {integrity: sha512-L6lC3Ok91cxuLhATY5+slG0g+3eHmJ7Mwn5TaD5pa72Zf84ACiG/LUa5lGw72OHqmkVsNqs+tRmemmRXsyecMg==}
+    peerDependencies:
+      clock: '*'
+
+  sdk@2.0.0:
+    resolution: {integrity: sha512-t5tpODjoKUlmYkr3dkBy9eZwYB79M+sfiZvsm5vKRCpfachf24i6oAfJqyLRRNf9VMizXApcrpIHE6uW998bqg==}
+
+snapshots:
+
+  clock@2.0.0: {}
+
+  panel@1.0.0(clock@2.0.0):
+    dependencies:
+      clock: 2.0.0
+
+  sdk@2.0.0(clock@2.0.0):
+    dependencies:
+      panel: 1.0.0(clock@2.0.0)
+    transitivePeerDependencies:
+      - clock

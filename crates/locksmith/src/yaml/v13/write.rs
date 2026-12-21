@@ -247,6 +247,43 @@ fn split_snapshot<'a>(
     Ok(data.into())
 }
 
+/// Recover the same wire roles the writer uses for a newly composed snapshot.
+/// Existing instances keep their explicit choices, including ambiguous aliases.
+pub(crate) fn projected_selections<'a>(
+    doc: &Value,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<super::Table> {
+    let mut table = super::Table::new();
+    let cycles = PeerCycles::default();
+    for key in keys {
+        let Some(snapshot) = doc["snapshots"].get(key) else {
+            continue;
+        };
+        let wire = split_snapshot(
+            &cycles,
+            doc,
+            key,
+            snapshot.clone(),
+            &doc["packages"][pin::package_key(key)],
+            None,
+        )?;
+        let peers: super::Peers = entries(&wire, PEERS)
+            .map(|(name, dep)| {
+                let binding = if dep["below"] == true {
+                    Binding::Below(version(dep).expect("resolved below binding").to_owned())
+                } else {
+                    Binding::Direct
+                };
+                (name.clone(), binding)
+            })
+            .collect();
+        if !peers.is_empty() {
+            table.insert(key.clone(), peers);
+        }
+    }
+    Ok(table)
+}
+
 fn name_reference(dep: &mut Value, label: &Value) {
     if dep.is_string() {
         *dep = json!({"version":dep.take()});
@@ -510,6 +547,7 @@ fn instances<'a>(
 pub(super) fn rekey(
     doc: &mut Value,
     bindings: Option<&super::Table>,
+    duplicate: fn(&str) -> crate::LockfileError,
 ) -> Result<Option<super::Table>> {
     let (mut graph, index) = instances(doc, bindings)?;
     graph.add_projects(
@@ -521,7 +559,12 @@ pub(super) fn rekey(
     let keys = graph.keys(doc, &wanted.providers)?;
     if index.iter().any(|(&old, &i)| old != keys[i]) {
         return graph
-            .materialize(doc.as_object_mut().expect("document mapping"), wanted, keys)
+            .materialize(
+                doc.as_object_mut().expect("document mapping"),
+                wanted,
+                keys,
+                duplicate,
+            )
             .map(Some);
     }
     Ok(None)

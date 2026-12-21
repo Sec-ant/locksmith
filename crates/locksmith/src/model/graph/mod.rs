@@ -125,6 +125,69 @@ pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
     a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")
 }
 
+/// A peer can get its version from a manifest or a registry release key.
+/// Some pnpm versions compare a local tarball by its locator.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) struct PeerProvider<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) raw_version: Option<&'a str>,
+    pub(crate) local_tarball: Option<&'a str>,
+    from_key: bool,
+}
+
+impl<'a> PeerProvider<'a> {
+    pub(crate) fn from_manifest(name: &'a str, manifest: Option<&'a Value>) -> Self {
+        Self {
+            name: manifest.and_then(|m| m["name"].as_str()).unwrap_or(name),
+            raw_version: manifest.and_then(|m| m["version"].as_str()),
+            local_tarball: None,
+            from_key: false,
+        }
+    }
+
+    pub(crate) fn from_snapshot(
+        name: &'a str,
+        release: &'a str,
+        package: &'a Value,
+        manifest: impl FnOnce(&str) -> Option<&'a Value>,
+    ) -> Self {
+        if let Some(dir) = unversioned_directory(package) {
+            return Self::from_manifest(name, manifest(&linked_importer(".", dir)));
+        }
+        let (name, raw_version) = pin::package_identity(release, package);
+        let local_tarball = pin::package_parts(release)
+            .map(|(_, locator)| locator)
+            .filter(|locator| {
+                locator.starts_with("file:") && package["resolution"]["tarball"].is_string()
+            });
+        Self {
+            name,
+            raw_version,
+            local_tarball,
+            from_key: !package["version"].is_string(),
+        }
+    }
+
+    pub(crate) fn parsed(&self) -> Option<node_semver::Version> {
+        self.raw_version.and_then(|v| v.parse().ok())
+    }
+
+    /// A non-semver manifest value is evidence. An opaque lockfile key alone
+    /// does not establish which version the package actually supplied.
+    pub(crate) fn version(&self, parsed: Option<&node_semver::Version>) -> Option<&'a str> {
+        self.raw_version
+            .filter(|_| !self.from_key || parsed.is_some())
+    }
+}
+
+/// pnpm may record a local directory without its manifest version.
+pub(crate) fn unversioned_directory(package: &Value) -> Option<&str> {
+    if package["resolution"]["type"] == "directory" && !package["version"].is_string() {
+        return package["resolution"]["directory"].as_str();
+    }
+    None
+}
+
 /// Compare snapshot records, ignoring optionality derived from the paths that reach them.
 pub fn same_snapshot(a: &Value, b: &Value) -> bool {
     a == b
@@ -242,7 +305,7 @@ fn reference_groups(source: &str, include_dev: bool) -> &'static [&'static str] 
     }
 }
 
-fn for_each_checked_reference<'a>(
+pub(crate) fn for_each_checked_reference<'a>(
     value: &'a Value,
     source: &str,
     include_dev: bool,
@@ -352,6 +415,13 @@ pub(crate) struct LinkedProjects<'a> {
     owners: std::cell::OnceCell<std::collections::HashMap<String, Option<&'a str>>>,
 }
 
+pub(crate) fn importer_publish_directory(id: &str, record: &Value) -> Option<String> {
+    record["publishDirectory"]
+        .as_str()
+        .filter(|_| record["linkDirectory"] != false)
+        .map(|directory| linked_importer(id, directory))
+}
+
 impl<'a> LinkedProjects<'a> {
     pub(crate) fn new(importers: Option<&'a Value>) -> Self {
         Self {
@@ -373,16 +443,10 @@ impl<'a> LinkedProjects<'a> {
         if importers.contains_key(&target) {
             return target;
         }
-        let publish_directory = |id: &str, record: &Value| {
-            record["publishDirectory"]
-                .as_str()
-                .filter(|_| record["linkDirectory"] != false)
-                .map(|directory| linked_importer(id, directory))
-        };
         let owners = self.owners.get_or_init(|| {
             let mut owners = std::collections::HashMap::new();
             for (id, record) in importers {
-                if let Some(directory) = publish_directory(id, record) {
+                if let Some(directory) = importer_publish_directory(id, record) {
                     owners
                         .entry(directory)
                         .and_modify(|owner| *owner = None)
@@ -401,7 +465,7 @@ impl<'a> LinkedProjects<'a> {
             ancestor = ancestor.rsplit_once('/').map_or(".", |(parent, _)| parent);
             if importers
                 .get(ancestor)
-                .and_then(|record| publish_directory(ancestor, record))
+                .and_then(|record| importer_publish_directory(ancestor, record))
                 .as_deref()
                 == Some(&target)
             {
@@ -1157,14 +1221,32 @@ fn reachable_snapshots_from_impl<'a, 'b>(
     importers: impl IntoIterator<Item = (&'b String, &'b Value)>,
     checked: bool,
 ) -> SnapshotSet<'a> {
-    let mut traversal = Traversal::from_importers(document, importers, checked);
-    while let Some((key, snapshot)) = traversal.pop() {
-        traversal.follow_snapshot(key, snapshot, checked);
+    Traversal::from_importers(document, importers, checked).reachable(checked)
+}
+
+/// Follow selected importer references without copying their importer records.
+pub(crate) fn reachable_from_references<'a, 'b>(
+    document: &'a Value,
+    roots: impl IntoIterator<Item = (&'b str, pin::SnapshotLocator<'b>)>,
+) -> HashSet<pin::SnapshotKey<&'a str>> {
+    let mut traversal = Traversal {
+        snapshots: section(document, "snapshots"),
+        ..Default::default()
+    };
+    for (name, reference) in roots {
+        traversal.follow(name, reference);
     }
-    traversal.visited
+    traversal.reachable(false)
 }
 
 impl<'a> Traversal<'a> {
+    fn reachable(mut self, checked: bool) -> SnapshotSet<'a> {
+        while let Some((key, snapshot)) = self.pop() {
+            self.follow_snapshot(key, snapshot, checked);
+        }
+        self.visited
+    }
+
     pub(crate) fn from_importers<'b>(
         document: &'a Value,
         importers: impl IntoIterator<Item = (&'b String, &'b Value)>,

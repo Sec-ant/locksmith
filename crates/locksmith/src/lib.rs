@@ -39,9 +39,9 @@ mod yaml;
 pub use lockfile::{FormatOptions, Lockfile, MergeInput, ValidateOptions, WorkspaceValidation};
 pub use model::config::{
     ExtensionChecksum, LinkedPeerEncoding, LockSettings, OptionalPeerScope, OverrideTieBreak,
-    PatchEncoding, PeerOverridePolicy, RangeGrammar, ResolutionSettings, RunnerSemantics,
-    WorkspaceConfig, WorkspaceGlobPolicy, WorkspaceSettingsPolicy, pnpmfile_paths,
-    workspace_file_path,
+    PatchEncoding, PeerOverridePolicy, PeerRules, PeerVersionMatching, RangeGrammar,
+    ResolutionSettings, RunnerSemantics, WorkspaceConfig, WorkspaceGlobPolicy,
+    WorkspaceSettingsPolicy, pnpmfile_paths, workspace_file_path,
 };
 pub use model::error::{Conflict, ConflictKind, LockfileError, PeerIssue, ValidationIssue};
 pub use model::graph::{DependencyClosure, same_snapshot};
@@ -52,12 +52,15 @@ pub use model::registry::{DependencyRange, DependencyVersion, RegistryMetadata, 
 pub use model::schema::DocumentKind;
 pub use model::workspace_links::FileRoots;
 pub use node_semver::Version;
-pub use ops::converge::{ConvergeOptions, ManifestChange, converge, converge_in};
+pub use ops::converge::{
+    ConvergeOptions, ManifestChange, converge, converge_in, converge_in_with_read_package,
+};
 pub use ops::inspect::{
     ExternalLink, Inspection, InspectionSummary, LinkSource, LockedRelease, PackageInstances,
-    PeerBinding, PeerGroup, PeerRequirement, PeerRules, inspect, inspect_peers,
+    PeerBinding, PeerGroup, PeerRequirement, inspect, inspect_peers,
 };
 pub use ops::merge::{ContextualMerge, merge};
 pub use ops::repair::{RepairContext, RepairInput, repair};
-pub use peer::range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
+pub use peer::range::{Disposition, PeerStatus, UnknownReason};
+pub use resolve::FoldPublicationCheck;
 pub use serde_json::{Map, Value};

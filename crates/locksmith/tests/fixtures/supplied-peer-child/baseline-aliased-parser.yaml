@@ -1,0 +1,86 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0
+      local-tool:
+        specifier: link:vendor/a
+        version: link:vendor/a
+      reader:
+        specifier: 1.0.0
+        version: 1.0.0(adapter@1.0.0(engine@1.0.0))(engine@1.0.0)(parser@1.0.0(engine@1.0.0))
+      supplier:
+        specifier: 0.9.0
+        version: 0.9.0(engine@1.0.0)
+
+packages:
+
+  adapter@1.0.0:
+    resolution: {integrity: sha512-uOwHx1yG8ZikBu85f6L58Vgc7ko4Bg2CUrZW/BdqW+17JyzUV3ucnlHYAfozx3SU9YQ6K0QHSzCcznTQGxPIYw==}
+    peerDependencies:
+      engine: ^1 || ^2
+
+  cycle-a@1.0.0:
+    resolution: {integrity: sha512-OGVi2iJ24kBXHYCx82GFILDi3tOJ9QIDdVSN7vMa7ccsG0YUaY/YRNjlDF3zLoSuZXzXuwxd2gBpeUK3x3S/ow==}
+
+  cycle-b@1.0.0:
+    resolution: {integrity: sha512-nGfOv7QuYdH6hWE2dpCEOLjpVlZsXtkq+unriVjwGOXYWtnuWB/vnmPxqRGVqwsX8GiJh6RC5+HfGS7JyLzXbg==}
+
+  engine@1.0.0:
+    resolution: {integrity: sha512-deL6BkVtX0KQgaES6Bc8zT3tYwpnBrIg4B2IyevD96t0NmmubMH4ntxilcLNjVZqFb7PbJlysYe3JexpQPJFYQ==}
+
+  parser@1.0.0:
+    resolution: {integrity: sha512-Sbq+Qw5ApPPy6PlBXGAbrVjbk82u0YbXOae/71zFuI11VTbSemrxn8muoPDxudmqugzgzcZR3LIC2697Y+E5Ng==}
+    peerDependencies:
+      engine: ^1 || ^2
+
+  reader@1.0.0:
+    resolution: {integrity: sha512-cWNAlGh1EkQxmTPdXvLJVYkvGQaO8+mZnwbr7LvGFLGH2it+UdIg6DMIuKtM1efVyBWyrMzmvekqEO8Ynvsh3Q==}
+    peerDependencies:
+      adapter: ^1
+      engine: ^1 || ^2
+      parser: ^1
+
+  supplier@0.9.0:
+    resolution: {integrity: sha512-u4AG/vePNDuuzULyJhjZD7K6RRXtARtDZxnURcC8WX79bCTHuPzDSlaU1iPg0ISKyc6wP/suHcwtQ3G3D2SQag==}
+
+snapshots:
+
+  adapter@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: 1.0.0
+
+  cycle-a@1.0.0:
+    dependencies:
+      cycle-b: 1.0.0
+
+  cycle-b@1.0.0:
+    dependencies:
+      cycle-a: 1.0.0
+
+  engine@1.0.0: {}
+
+  parser@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: 1.0.0
+
+  reader@1.0.0(adapter@1.0.0(engine@1.0.0))(engine@1.0.0)(parser@1.0.0(engine@1.0.0)):
+    dependencies:
+      adapter: 1.0.0(engine@1.0.0)
+      cycle-a: 1.0.0
+      engine: 1.0.0
+      parser: 1.0.0(engine@1.0.0)
+
+  supplier@0.9.0(engine@1.0.0):
+    dependencies:
+      parser-alias: parser@1.0.0(engine@1.0.0)
+    transitivePeerDependencies:
+      - engine

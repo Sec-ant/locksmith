@@ -1,0 +1,84 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": false,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {},
+
+		"apps/archive": {},
+
+		"apps/feature": {
+			"dependencies": {
+				"clock": "2.0.0",
+				"sdk": "2.0.0",
+			},
+		},
+
+		"apps/pref": {},
+
+		"apps/tools": {},
+	},
+
+	"packages": {
+		"clock@2.0.0": {
+			"integrity": "sha512-R21Jukp6ITaNptjd8qnAvmYNBQMtB1CaUfbL/JsH98ilXOs8zU0TnKSY7FTk4z5RklWexls+UhR60mjIAyuwQQ==",
+		},
+
+		"panel@1.0.0": {
+			"integrity": "sha512-t7+4iFbafTUrzxtJdNp7WEckmTX8LKtAkYFsHFztDmhpix7UzYZyM/mCv5wZPZ+cwcbQajrIRfPaO5u1p/RPdA==",
+			"peerDependencies": {
+				"clock": {
+					"specifier": "*",
+					"version": "2.0.0",
+				},
+				"scroll": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"scroll@1.0.0": {
+			"integrity": "sha512-gH+Ha7VCXb7qpFO4lclkbdXwv0Rxt10v5zvWHcD4xqndImaldS1F3VqYJt8nui6YUoJUJRBrjtgfR1DhS53SjA==",
+		},
+
+		"sdk@2.0.0": {
+			"integrity": "sha512-PgnZ1oLpDmCTofEDsHvGBLTqDpRt7vE7orSNsyDLpMHJ46DKf7PmO7uHTxhHBJWpdkBg7buATjMc2RvCvGOx+A==",
+			"peerDependencies": {
+				"clock": {
+					"version": "2.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"panel": "1.0.0",
+				"scroll": "1.0.0",
+				"soft": "1.0.0",
+			},
+		},
+
+		"soft@1.0.0": {
+			"integrity": "sha512-cWXR2pWw6O9sShNROlTT9akjG9wmjcacMgO7A6YLzU+LjoPzwDFcYj4GBdIUq6y4a/zf1kYUDGXtPCZgOmj82A==",
+			"peerDependencies": {
+				"clock": {
+					"specifier": "*",
+					"version": "2.0.0",
+					"optional": true,
+				},
+				"scroll": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+			},
+		},
+	},
+}

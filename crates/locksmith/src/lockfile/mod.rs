@@ -230,25 +230,32 @@ impl Lockfile {
         Ok(())
     }
 
-    /// Manifest paths needed to determine linked peer provider versions, including non-member directories.
+    /// Local manifest paths needed to determine peer versions for links and file directories.
     #[must_use]
     pub fn linked_peer_projects(&self) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         let Some(doc) = self.project() else {
             return ids;
         };
-        let links = graph::LinkedProjects::new(doc.get("importers"));
-        for (key, snapshot) in graph::section(doc, "snapshots").into_iter().flatten() {
+        let snapshots = graph::section(doc, "snapshots");
+        for (key, snapshot) in snapshots.into_iter().flatten() {
             let package = &doc["packages"][pin::package_key(key)];
             for (name, _) in graph::section(package, "peerDependencies")
                 .into_iter()
                 .flatten()
             {
-                if let Some(path) =
-                    graph::dependency(snapshot, name).and_then(|(_, pin)| pin.strip_prefix("link:"))
-                {
-                    let id = links.resolve(".", path);
-                    ids.insert(id);
+                let Some((_, raw)) = graph::dependency(snapshot, name) else {
+                    continue;
+                };
+                if let Some(path) = raw.strip_prefix("link:") {
+                    ids.insert(graph::linked_importer(".", path));
+                } else if pin::file_pin(name, raw).is_some() {
+                    let target = graph::snapshot_key(name, raw, snapshots);
+                    if let Some(path) =
+                        graph::unversioned_directory(&doc["packages"][pin::package_key(&target)])
+                    {
+                        ids.insert(graph::linked_importer(".", path));
+                    }
                 }
             }
         }
@@ -363,15 +370,7 @@ impl Lockfile {
                 }
             }
         }
-        let patches_match = |encoding| {
-            let expected = patch::records(config, patches, encoding)?;
-            Ok::<_, LockfileError>(patch::records_match(document, expected.as_ref()))
-        };
-        if !patches_match(config.patch_encoding)?
-            && !(config.pnpm_version.is_none()
-                && (patches_match(crate::PatchEncoding::Md5Base32WithPath)?
-                    || patches_match(crate::PatchEncoding::Sha256)?))
-        {
+        if !patch::matches_workspace(document, config, patches)? {
             return Err(crate::model::manifest::mismatch(
                 ".",
                 "workspace",
@@ -726,13 +725,46 @@ impl Lockfile {
         self.bindings.table(kind)
     }
 
+    pub(crate) fn project_peer_selection(&self, key: &str) -> Option<&graph::InstancePeers> {
+        self.peer_selections(DocumentKind::Project)?.get(key)
+    }
+
     pub(crate) fn restore_project_peer_selections(&mut self, restored: graph::PeerSelections) {
         self.bindings.restore(DocumentKind::Project, restored);
+    }
+
+    pub(crate) fn record_projected_peers(&mut self, keys: &[String]) -> Result<(), LockfileError> {
+        let restored =
+            v13::projected_selections(self.project().expect("assembled project"), keys.iter())?;
+        self.restore_project_peer_selections(restored);
+        Ok(())
+    }
+
+    pub(crate) fn adopt_project_peers<'a>(
+        &mut self,
+        source: &Self,
+        keys: impl IntoIterator<Item = &'a String>,
+    ) {
+        self.bindings
+            .adopt(DocumentKind::Project, &source.bindings, keys);
     }
 
     pub(crate) fn same_project_peers(&self, other: &Self, key: &str) -> bool {
         self.bindings
             .same_snapshot(&other.bindings, DocumentKind::Project, key)
+    }
+
+    pub(crate) fn same_adopted_path_peers(&self, other: &Self, key: &str) -> bool {
+        self.same_project_peers(other, key)
+            || self.bindings.same_forwarded_roles(
+                &other.bindings,
+                DocumentKind::Project,
+                key,
+                [
+                    self.project().expect("assembled project"),
+                    other.project().expect("source project"),
+                ],
+            )
     }
 
     pub(crate) fn into_converged<'a>(
@@ -834,13 +866,34 @@ impl Lockfile {
         &mut self,
         kind: DocumentKind,
         inputs: [&Self; 3],
-    ) -> Result<(), LockfileError> {
+        assembled: bool,
+    ) -> Result<bool, LockfileError> {
         if let Some(doc) = self.documents.get(&kind).filter(|doc| schema::is_v13(doc)) {
-            self.bindings.merge(
+            return self.bindings.merge(
                 kind,
                 doc,
                 inputs.map(|lock| (lock.document(kind), &lock.bindings)),
-            )?;
+                assembled,
+            );
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn merge_assembled_peer_bindings(
+        &mut self,
+        inputs: [&Self; 3],
+    ) -> Result<(), LockfileError> {
+        let kind = DocumentKind::Project;
+        if self.merge_peer_bindings(kind, inputs, true)? {
+            // A three-way Below selection may change the identity of a borrowed
+            // snapshot. Settle the keys before any fold uses the assembled graph.
+            let doc = self.documents.get_mut(&kind).expect("assembled project");
+            self.bindings.rekey(kind, Arc::make_mut(doc), |key| {
+                crate::model::error::missing(
+                    &["snapshots", key],
+                    "merged peer bindings assign the same instance to different snapshots",
+                )
+            })?;
         }
         Ok(())
     }
@@ -848,7 +901,8 @@ impl Lockfile {
     pub(crate) fn rekey_merged_v13(&mut self) -> Result<(), LockfileError> {
         for (&kind, doc) in &mut self.documents {
             if schema::is_v13(doc) && doc.get("snapshots").is_some() {
-                self.bindings.rekey(kind, Arc::make_mut(doc))?;
+                self.bindings
+                    .rekey(kind, Arc::make_mut(doc), v13::duplicate_snapshot)?;
             }
         }
         Ok(())

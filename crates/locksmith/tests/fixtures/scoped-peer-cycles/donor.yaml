@@ -1,0 +1,150 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  feature:
+    dependencies:
+      clock:
+        specifier: 1.0.0
+        version: 1.0.0
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0(clock@1.0.0)
+      suite:
+        specifier: 1.0.0
+        version: 1.0.0(engine@1.0.0(clock@1.0.0))(frame@1.0.0)(host@2.0.0)
+
+  guard:
+    dependencies:
+      host:
+        specifier: 2.0.0
+        version: 2.0.0
+
+  stable:
+    dependencies:
+      alpha:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      clock:
+        specifier: 1.0.0
+        version: 1.0.0
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0(clock@1.0.0)
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+      renderer:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)(widget@1.0.0)
+      widget:
+        specifier: 1.0.0
+        version: 1.0.0(engine@1.0.0(clock@1.0.0))(host@1.0.0)(renderer@1.0.0)
+
+packages:
+
+  alpha@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      host: '*'
+
+  clock@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  engine@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      clock: '*'
+
+  frame@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      suite: '*'
+
+  host@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@2.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  renderer@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      widget: '*'
+
+  suite@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      engine: '*'
+      frame: '*'
+
+  widget@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      engine: '*'
+      host: '*'
+      renderer: '*'
+
+snapshots:
+
+  alpha@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  alpha@1.0.0(host@2.0.0):
+    dependencies:
+      host: 2.0.0
+
+  clock@1.0.0: {}
+
+  engine@1.0.0(clock@1.0.0):
+    dependencies:
+      clock: 1.0.0
+
+  frame@1.0.0(suite@1.0.0):
+    dependencies:
+      suite: 1.0.0(engine@1.0.0(clock@1.0.0))(frame@1.0.0)(host@2.0.0)
+
+  host@1.0.0: {}
+
+  host@2.0.0: {}
+
+  renderer@1.0.0(host@1.0.0)(widget@1.0.0):
+    dependencies:
+      widget: 1.0.0(engine@1.0.0(clock@1.0.0))(host@1.0.0)(renderer@1.0.0)
+    transitivePeerDependencies:
+      - host
+
+  renderer@1.0.0(host@2.0.0)(widget@1.0.0):
+    dependencies:
+      widget: 1.0.0(engine@1.0.0(clock@1.0.0))(host@2.0.0)(renderer@1.0.0)
+    transitivePeerDependencies:
+      - host
+
+  suite@1.0.0(engine@1.0.0(clock@1.0.0))(frame@1.0.0)(host@2.0.0):
+    dependencies:
+      alpha: 1.0.0(host@2.0.0)
+      engine: 1.0.0(clock@1.0.0)
+      frame: 1.0.0(suite@1.0.0)
+      renderer: 1.0.0(host@2.0.0)(widget@1.0.0)
+      widget: 1.0.0(engine@1.0.0(clock@1.0.0))(host@2.0.0)(renderer@1.0.0)
+    transitivePeerDependencies:
+      - host
+
+  widget@1.0.0(engine@1.0.0(clock@1.0.0))(host@1.0.0)(renderer@1.0.0):
+    dependencies:
+      engine: 1.0.0(clock@1.0.0)
+      host: 1.0.0
+      renderer: 1.0.0(host@1.0.0)(widget@1.0.0)
+
+  widget@1.0.0(engine@1.0.0(clock@1.0.0))(host@2.0.0)(renderer@1.0.0):
+    dependencies:
+      engine: 1.0.0(clock@1.0.0)
+      host: 2.0.0
+      renderer: 1.0.0(host@2.0.0)(widget@1.0.0)

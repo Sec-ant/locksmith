@@ -1,0 +1,133 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"renderer": "2.0.0",
+			},
+		},
+
+		"packages/cli": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"other-tool": "1.0.0",
+				"plugin": "1.0.0",
+				"renderer": "2.0.0",
+			},
+		},
+
+		"packages/config": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"plugin": "1.0.0",
+				"renderer": "2.0.0",
+			},
+			"devDependencies": {
+				"utility": "1.1.0",
+			},
+		},
+
+		"packages/extra": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"renderer": "2.0.0",
+			},
+			"devDependencies": {
+				"utility": "1.1.0",
+			},
+		},
+
+		"packages/legacy": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"renderer": "2.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"engine@2.0.0": {
+			"integrity": "sha512-sWKJd0+qJ5IIZqd1Cku+TeZfB0pwF1abNEhFsDuNn90XzxLUXSEtCGMSgo3JcXbKcoOfip0zoT4mZNKgKJOLUg==",
+		},
+
+		"other-tool@1.0.0": {
+			"integrity": "sha512-Gdtx7YjU9QJ0u4zTc0ItKv184h8PMflY6YBzcMtESl8wV6zklMdpMBbboxHLnBdIvN8BCiDl2iJ1KQt/djp7oA==",
+			"peerDependencies": {
+				"engine": {
+					"version": "2.0.0",
+					"below": true,
+				},
+				"renderer": {
+					"version": "2.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"utility": "1.0.0",
+			},
+		},
+
+		"plugin@1.0.0": {
+			"integrity": "sha512-PP5B397U9ZbekUAj/b1jaq/N7GbsT1NtrB7EM2XfmQ7mDM0uS33UGJz8V1X5XKKfvKF1QV9enFj1ar4tTi7ISA==",
+			"peerDependencies": {
+				"engine": {
+					"version": "2.0.0",
+					"below": true,
+				},
+				"renderer": {
+					"version": "2.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"utility": "1.1.0",
+			},
+		},
+
+		"renderer@2.0.0": {
+			"integrity": "sha512-+Ctm1lHbL02OSTHX69R3y6iDIWgzdMXZHaCHzRJtO9AcYjkiRg4G9iTCr3UaVfW26n9hwLAfJ3F3pyLQBc67qw==",
+		},
+
+		"utility@1.0.0": {
+			"integrity": "sha512-zVL5rZBxwIn/EbK8H62Y3j+7vqE3ZbPkom5MeoUGbeRsRWSdfohtxbHYZv9LnxZpzNXrgt3ae9FeEitiwDuFrg==",
+			"engines": {"node": ">=18"},
+			"peerDependencies": {
+				"engine": {
+					"specifier": "^1",
+					"version": "2.0.0",
+				},
+				"renderer": {
+					"specifier": "^1",
+					"version": "2.0.0",
+				},
+			},
+		},
+
+		"utility@1.1.0": {
+			"integrity": "sha512-tN2GzVzzk9BTan17xbi5901V6L48yzMTGVAIbWxbHNyTu8ViIeUYNVxkdFcZS/s4ltJ86x1Bgb+gIBt3QDkfTg==",
+			"engines": {"node": "^20.19.0 || ^22.13.0 || >=24"},
+			"peerDependencies": {
+				"engine": {
+					"specifier": "^2",
+					"version": "2.0.0",
+				},
+				"renderer": {
+					"specifier": "^1",
+					"version": "2.0.0",
+				},
+			},
+		},
+	},
+}

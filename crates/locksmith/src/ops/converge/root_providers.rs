@@ -5,16 +5,49 @@ use std::{
 
 use serde_json::Map;
 
-use crate::{
-    LockfileError, Value, WorkspaceConfig, model::graph, model::pin, model::schema, peer, resolve,
-};
+use super::projection::ProjectionError;
+use crate::{Value, WorkspaceConfig, model::graph, model::pin, model::schema, peer, resolve};
+
+mod installed;
+mod nested;
+mod shared_child;
 
 type Providers = BTreeMap<String, String>;
 
+fn configuration<'a>(
+    supplied: Option<&'a WorkspaceConfig>,
+    installed: &Value,
+) -> Result<Cow<'a, WorkspaceConfig>, crate::LockfileError> {
+    if let Some(config) = supplied {
+        return Ok(Cow::Borrowed(config));
+    }
+    let mut config = WorkspaceConfig::default();
+    config.resolution.lock = crate::LockSettings::from_document(installed, None)?;
+    Ok(Cow::Owned(config))
+}
+
 struct FinalScope<'a> {
     config: Option<&'a WorkspaceConfig>,
+    baseline_config: Option<&'a WorkspaceConfig>,
     declared: &'a Providers,
     bindings: Cow<'a, Providers>,
+    installed: bool,
+}
+
+impl<'a> FinalScope<'a> {
+    fn new(
+        [baseline_config, config]: [Option<&'a WorkspaceConfig>; 2],
+        declared: &'a Providers,
+        native: &Providers,
+    ) -> Self {
+        Self {
+            config,
+            baseline_config,
+            declared,
+            bindings: peer::canonical_providers(declared),
+            installed: declared == native,
+        }
+    }
 }
 
 struct Pin {
@@ -45,10 +78,16 @@ impl ReboundGraph {
     }
 }
 
+enum Replacement {
+    Projected(BTreeMap<String, Value>),
+    Installed,
+}
+
 struct Bound {
     peer_roots: Vec<String>,
-    witness: Option<BTreeMap<String, Value>>,
+    replacement: Option<Replacement>,
     reference: String,
+    projected_provider: Option<String>,
 }
 
 /// Rebind an importer against the providers it will actually use. The locked
@@ -59,11 +98,42 @@ pub(super) fn bind(
     retained: &mut Map<String, Value>,
     adopted: &mut Map<String, Value>,
     unchanged: &mut HashSet<String>,
-    config: Option<&WorkspaceConfig>,
-) -> Result<ReboundGraph, LockfileError> {
+    configs: [Option<&WorkspaceConfig>; 2],
+) -> Result<ReboundGraph, ProjectionError> {
+    let config = configs[1];
     let inherit = config.is_none_or(|c| c.resolution.workspace_root_peers);
     let mut rebound = ReboundGraph::default();
     let docs = locks.map(|lock| lock.project().expect("checked project"));
+    let mut workspace_changed = BTreeSet::new();
+    if let [Some(before), Some(after)] = configs {
+        for (catalog, entries) in before.catalogs.iter().chain(after.catalogs.iter()) {
+            for name in entries.keys() {
+                if before.catalogs.get(catalog).and_then(|m| m.get(name))
+                    != after.catalogs.get(catalog).and_then(|m| m.get(name))
+                {
+                    workspace_changed.insert(name.clone());
+                }
+            }
+        }
+        let overrides = |config: &WorkspaceConfig| -> BTreeMap<String, String> {
+            config
+                .overrides
+                .iter()
+                .flatten()
+                .map(|(selector, value)| (selector.clone(), value.clone()))
+                .collect()
+        };
+        let [old, new] = [overrides(before), overrides(after)];
+        for selector in old.keys().chain(new.keys()) {
+            if old.get(selector) != new.get(selector) {
+                workspace_changed.insert(
+                    crate::model::manifest::override_selector(selector)
+                        .1
+                        .to_owned(),
+                );
+            }
+        }
+    }
     let mut peers = peer::Merger::from_locks(
         crate::DocumentKind::Project,
         [Some(locks[0]), Some(locks[1]), None],
@@ -80,6 +150,7 @@ pub(super) fn bind(
         .map(|doc| !inherit || doc.get("importers").and_then(|m| m.get(".")) == importers.get("."));
     let root_was_unchanged = root_unchanged[0];
     let mut order = vec![String::from(".")];
+    let mut root_projections = HashSet::new();
     let mut idx = 0usize;
     loop {
         if idx == 1 {
@@ -126,7 +197,11 @@ pub(super) fn bind(
         if skip {
             continue;
         }
-        let previous = docs.map(|d| peer::importer_scope(&d["importers"], &id, inherit));
+        let native = peer::importer_providers(&docs[1]["importers"], &id, inherit);
+        let previous = [
+            peer::importer_scope(&docs[0]["importers"], &id, inherit),
+            peer::canonical_providers(&native).into_owned(),
+        ];
         let mut roots = Vec::new();
         for (side, source) in [retained_edges, adopted_edges].into_iter().enumerate() {
             let Some(source) = source else { continue };
@@ -145,55 +220,78 @@ pub(super) fn bind(
                 }
             }
         }
+        let (retained_roots, adopted_roots) =
+            roots.split_at(roots.partition_point(|pin| pin.side == 0));
         for pass in 0..=roots.len() {
             let declared = peer::importer_providers_from(|p| importers.get(p), &id, inherit);
-            let scope = FinalScope {
-                config,
-                bindings: peer::canonical_providers(&declared),
-                declared: &declared,
-            };
-            let changed = previous.each_ref().map(|before| {
-                before
-                    .keys()
-                    .chain(scope.bindings.keys())
-                    .filter(|n| before.get(*n) != scope.bindings.get(*n))
-                    .map(String::as_str)
-                    .collect::<BTreeSet<_>>()
-            });
+            let scope = FinalScope::new(configs, &declared, &native);
             let mut next = Vec::new();
             let mut settled = true;
             let mut unresolved = None;
             peers.begin_pass();
-            for pin in &roots {
-                let bound = match select(
-                    &mut peers,
-                    docs,
-                    &id,
-                    pin,
-                    &previous,
-                    &scope,
-                    &changed[pin.side],
-                ) {
-                    Ok(bound) => bound,
-                    Err(error) => {
-                        unresolved.get_or_insert(error);
-                        continue;
-                    }
-                };
-                let reference = bound.as_ref().map_or(&pin.reference, |b| &b.reference);
-                let current_version = importers
-                    .get(&id)
-                    .and_then(|rec| rec.get(pin.group))
-                    .and_then(|g| g.get(&pin.name))
-                    .and_then(|d| d.get("version"))
-                    .and_then(Value::as_str);
-                if current_version != Some(reference.as_str()) {
-                    let record = importers.get_mut(&id).expect("existing importer");
-                    record[pin.group][&pin.name]["version"] = Value::from(reference.clone());
-                    settled = false;
+            for (side, group) in [retained_roots, adopted_roots].into_iter().enumerate() {
+                if group.is_empty() {
+                    continue;
                 }
-                if let Some(bound) = bound {
-                    next.push((pin, bound));
+                // An adopted peer can itself provide a retained root's peer.
+                // Bind it after the retained references have been updated; using
+                // the old scope here repeatedly nests obsolete peer identities.
+                let updated = (side == 1 && !settled)
+                    .then(|| peer::importer_providers_from(|p| importers.get(p), &id, inherit));
+                let updated = updated
+                    .as_ref()
+                    .map(|providers| FinalScope::new(configs, providers, &native));
+                let current = updated.as_ref().unwrap_or(&scope);
+                let before = &previous[side];
+                let changed = before
+                    .keys()
+                    .chain(current.bindings.keys())
+                    .filter(|name| before.get(*name) != current.bindings.get(*name))
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>();
+                for pin in group {
+                    let paired = side == 0
+                        && super::importer_dependency(docs[1], &id, &pin.name)
+                            .and_then(|(_, dep)| dep["version"].as_str())
+                            .is_some_and(|candidate| {
+                                candidate != pin.reference
+                                    && crate::model::pin::package_key(candidate)
+                                        == crate::model::pin::package_key(&pin.reference)
+                            });
+                    let mut pin_changed = changed.clone();
+                    if paired {
+                        pin_changed.extend(workspace_changed.iter().map(String::as_str));
+                    }
+                    let bound = match select(
+                        &mut peers,
+                        locks,
+                        &id,
+                        pin,
+                        &previous,
+                        current,
+                        &pin_changed,
+                    ) {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            unresolved.get_or_insert(error);
+                            continue;
+                        }
+                    };
+                    let reference = bound.as_ref().map_or(&pin.reference, |b| &b.reference);
+                    let current_version = importers
+                        .get(&id)
+                        .and_then(|rec| rec.get(pin.group))
+                        .and_then(|g| g.get(&pin.name))
+                        .and_then(|d| d.get("version"))
+                        .and_then(Value::as_str);
+                    if current_version != Some(reference.as_str()) {
+                        let record = importers.get_mut(&id).expect("existing importer");
+                        record[pin.group][&pin.name]["version"] = Value::from(reference.clone());
+                        settled = false;
+                    }
+                    if let Some(bound) = bound {
+                        next.push((pin, bound));
+                    }
                 }
             }
             peers.finish_pass(settled);
@@ -201,10 +299,32 @@ pub(super) fn bind(
                 if let Some(error) = unresolved {
                     return Err(error);
                 }
+                let projected: HashSet<_> = next
+                    .iter()
+                    .filter_map(|(_, b)| b.projected_provider.clone())
+                    .collect();
+                if id == "." {
+                    root_projections.clone_from(&projected);
+                }
                 for (pin, bound) in next {
-                    rebound.peer_roots[1 - pin.side].extend(bound.peer_roots);
-                    if let Some(records) = bound.witness {
-                        // This root no longer takes a whole closure from either input.
+                    // A projected importer provider already owns its complete
+                    // ordinary subtree. Other independently adopted paths are
+                    // still followed by graph assembly and checked for conflicts.
+                    rebound.peer_roots[1 - pin.side].extend(bound.peer_roots.into_iter().filter(
+                        |key| {
+                            !projected.contains(key)
+                                && !(inherit
+                                    && root_projections.contains(key)
+                                    && pin::package_parts(pin::package_key(key)).is_some_and(
+                                        |(name, _)| {
+                                            scope.bindings.get(name)
+                                                == Some(&pin::reference(name, key))
+                                        },
+                                    ))
+                        },
+                    ));
+                    if let Some(replacement) = bound.replacement {
+                        // The selected records now own this root's closure.
                         if pin.side == 0 {
                             if unchanged.remove(&id) {
                                 let mut old_edges = Map::new();
@@ -232,9 +352,21 @@ pub(super) fn bind(
                                 .remove(&pin.name)
                                 .unwrap();
                         }
-                        for (key, record) in records {
-                            rebound.packages[pin.side].insert(pin::package_key(&key).to_owned());
-                            rebound.record(key, pin.side, record);
+                        match replacement {
+                            Replacement::Projected(records) => {
+                                for (key, record) in records {
+                                    rebound.packages[pin.side]
+                                        .insert(pin::package_key(&key).to_owned());
+                                    rebound.record(key, pin.side, record);
+                                }
+                            }
+                            Replacement::Installed => {
+                                adopted
+                                    .entry(id.clone())
+                                    .or_insert_with(|| Value::Object(Map::new()))[pin.group]
+                                    [&pin.name] =
+                                    docs[1]["importers"][&id][pin.group][&pin.name].clone();
+                            }
                         }
                     }
                 }
@@ -244,7 +376,8 @@ pub(super) fn bind(
                 return Err(crate::model::error::missing(
                     &["importers", &id],
                     "peer bindings do not reach a stable context",
-                ));
+                )
+                .into());
             }
         }
     }
@@ -256,16 +389,17 @@ pub(super) fn bind(
 
 fn select(
     peers: &mut peer::Merger<'_>,
-    docs: [&Value; 2],
+    locks: [&crate::Lockfile; 2],
     id: &str,
     pin: &Pin,
     previous: &[Providers; 2],
     scope: &FinalScope<'_>,
     changed: &BTreeSet<&str>,
-) -> Result<Option<Bound>, LockfileError> {
+) -> Result<Option<Bound>, ProjectionError> {
     if changed.is_empty() {
         return Ok(None);
     }
+    let docs = locks.map(|lock| lock.project().expect("checked project"));
     let side = pin.side;
     let other = 1 - side;
     let name = pin.name.as_str();
@@ -275,7 +409,28 @@ fn select(
         graph::section(docs[side], "snapshots"),
     );
     let names = super::witness_closure::binding_names(docs[side], &key);
-    if !names.iter().any(|n| changed.contains(n.as_str())) {
+    let direct = names.iter().any(|n| changed.contains(n.as_str()));
+    let shares_release = super::importer_dependency(docs[other], id, name)
+        .and_then(|(_, entry)| entry["version"].as_str())
+        .is_some_and(|raw| {
+            raw != pin.reference && pin::package_key(raw) == pin::package_key(&pin.reference)
+        });
+    let paired = !direct && !names.is_empty() && shares_release;
+    if side == 0
+        && (direct || shares_release)
+        && let Some((reference, native)) =
+            shared_child::upgraded_root(locks, id, pin, scope, peers, direct)?
+        && (scope.installed
+            || installed::fits_scope(peers, docs[1], (name, reference, native), previous, scope))
+    {
+        return Ok(Some(Bound {
+            replacement: Some(Replacement::Installed),
+            reference: reference.to_owned(),
+            projected_provider: None,
+            peer_roots: Vec::new(),
+        }));
+    }
+    if !direct && !paired {
         return Ok(None);
     }
     let unresolved = || {
@@ -284,21 +439,30 @@ fn select(
             "cannot determine peer bindings for the selected providers",
         )
     };
-    let original = peers
-        .original_context(side, &key, &previous[side])
-        .ok_or_else(unresolved)?;
+    let Some(mut original) = peers.original_context(side, &key, &previous[side]) else {
+        return if direct {
+            Err(unresolved().into())
+        } else {
+            Ok(None)
+        };
+    };
     let can_witness = names
         .iter()
         .any(|n| changed.contains(n.as_str()) && scope.bindings.get(n) == previous[other].get(n));
-    let mut alternate = if can_witness {
+    let mut alternate = if can_witness || paired {
         resolve::importer_witness(
             (docs[side], &key),
             [Some((other, docs[other]))],
             id,
             name,
-            resolve::WitnessUse::ProjectBindings,
+            if direct {
+                resolve::WitnessUse::ProjectBindings
+            } else {
+                resolve::WitnessUse::DirectBindings
+            },
             |other, k| peers.original_context(other, k, &previous[other]),
-        )?
+        )
+        .map_err(crate::LockfileError::from)?
     } else {
         None
     };
@@ -335,42 +499,112 @@ fn select(
             && let Some(binding) = original.get(n)
         {
             if peer::file_alias_needs_witness(scope.declared, n, provider, binding) {
-                return Err(unresolved());
+                return Err(unresolved().into());
             }
             desired.insert(n.clone(), provider.clone());
         } else if scope.bindings.contains_key(n) || original.contains_key(n) {
-            return Err(unresolved());
+            return Err(unresolved().into());
         }
     }
-    if desired == *original {
+    let direct_rebind = desired != *original;
+    let mut nested = alternate.as_ref().and_then(|(_, observed)| {
+        nested::changes(
+            peers,
+            docs,
+            side,
+            previous,
+            &scope.bindings,
+            [&original, observed],
+        )
+    });
+    if nested.is_some()
+        && let Some((witness, observed)) = &alternate
+    {
+        let config = configuration(scope.config, docs[1])?;
+        // A separately spelled nested instance cannot authorize rewriting
+        // an existing flattened identity. Both records must use the same
+        // peer identity format for this projection.
+        let compatible = if schema::is_v13(docs[side]) {
+            [(&key, &original, side), (witness, observed, other)]
+                .into_iter()
+                .all(|(k, b, i)| peers.context_identity(i, k, b, &previous[i]).as_ref() == Some(k))
+        } else {
+            peers.compatible_nested_identities(
+                side,
+                [&key, witness],
+                [&original, observed],
+                &config,
+            )
+        };
+        if !compatible {
+            nested = None;
+        }
+    }
+    if !direct_rebind && nested.is_none() {
         return Ok(None);
     }
     // Rebind the selected consumer so its ordinary dependencies keep their
     // original graph. A locked peer can be reachable only through the witness.
-    if !needs_descendants
-        && original.keys().eq(desired.keys())
-        && !(alternate.is_some() && peers.needs_joint_projection(side, &key, &original, &desired))
-        && let Some(rebound) = peers.rebind(side, &key, &desired, &previous[side])
-    {
-        return Ok(Some(Bound {
-            witness: None,
-            reference: pin::reference(name, &rebound),
-            peer_roots,
-        }));
+    if nested.is_none() && !needs_descendants && original.keys().eq(desired.keys()) {
+        let native = if alternate.is_none() && side == 0 {
+            installed::different_release(docs, id, pin, &key, scope.config)
+        } else {
+            None
+        };
+        let joint = (native.is_some() || alternate.is_some())
+            && peers.needs_joint_projection(side, &key, &original, &desired);
+        if joint && let Some((raw, root)) = native {
+            if !installed::fits_scope(peers, docs[1], (name, raw, root), previous, scope) {
+                return Err(unresolved().into());
+            }
+            return Ok(Some(Bound {
+                replacement: Some(Replacement::Installed),
+                reference: raw.into(),
+                projected_provider: None,
+                peer_roots: Vec::new(),
+            }));
+        }
+        if !joint && let Some(rebound) = peers.rebind(side, &key, &desired, &previous[side]) {
+            return Ok(Some(Bound {
+                replacement: None,
+                reference: pin::reference(name, &rebound),
+                peer_roots,
+                projected_provider: None,
+            }));
+        }
     }
     // A new peer shape can change instance IDs at every depth. Select its
     // snapshot edges independently of the packages originally chosen by this root.
-    let (witness, bindings) = alternate
-        .filter(|(_, bindings)| bindings.keys().eq(desired.keys()))
-        .ok_or_else(unresolved)?;
-    let config = match scope.config {
-        Some(config) => Cow::Borrowed(config),
-        None => {
-            let mut config = WorkspaceConfig::default();
-            config.resolution.lock = crate::LockSettings::from_document(docs[1], None)?;
-            Cow::Owned(config)
+    let Some((witness, mut bindings)) = alternate.filter(|(_, b)| b.keys().eq(desired.keys()))
+    else {
+        if !direct_rebind {
+            return Ok(None);
         }
+        let release = pin::package_key(&key);
+        // Projecting the existing peers of a newly installed release can
+        // assign different bodies to one descendant. Its native workspace
+        // assignment remains available for checked recovery.
+        if side == 1
+            && scope.config.is_some()
+            && original.keys().eq(desired.keys())
+            && docs[0]["packages"].get(release).is_none()
+            && docs[1]["packages"][release]["resolution"]["integrity"].is_string()
+            && crate::model::patch::hash_in_key(&key).is_none()
+            && crate::RegistryRequest::manifest(release).is_some()
+        {
+            return Err(ProjectionError::MixedPeers);
+        }
+        return Err(unresolved().into());
     };
+    let config = configuration(scope.config, docs[1])?;
+    let projected_provider = nested.is_some();
+    if let Some(changes) = nested {
+        for (name, (old, installed)) in changes {
+            std::rc::Rc::make_mut(&mut original).insert(name.clone(), old);
+            std::rc::Rc::make_mut(&mut bindings).insert(name.clone(), installed.clone());
+            desired.insert(name, installed);
+        }
+    }
     let projection = super::witness_closure::Projection {
         importer: id,
         config: &config,
@@ -382,12 +616,40 @@ fn select(
         observed: &bindings,
         desired: &desired,
     };
-    let (rebound, records) = projection
-        .project(peers, &key, &witness, &mut peer_roots)
-        .ok_or_else(unresolved)?;
+    let Some((rebound, records)) = projection.project(peers, &key, &witness, &mut peer_roots)
+    else {
+        if direct_rebind
+            && side == 0
+            && let Some(raw) = docs[1]["importers"][id][pin.group][name]["version"].as_str()
+            && graph::snapshot_key(name, raw, graph::section(docs[1], "snapshots")) == witness
+            && shared_child::proven(peers, docs, name, [&key, &witness], id, scope)
+            && installed::fits_scope(peers, docs[1], (name, raw, &witness), previous, scope)
+        {
+            return Ok(Some(Bound {
+                replacement: Some(Replacement::Installed),
+                reference: raw.into(),
+                projected_provider: None,
+                peer_roots: Vec::new(),
+            }));
+        }
+        return if direct_rebind {
+            Err(unresolved().into())
+        } else {
+            Ok(None)
+        };
+    };
+    if !direct_rebind
+        && rebound == key
+        && records
+            .iter()
+            .all(|(k, body)| docs[side]["snapshots"].get(k) == Some(body))
+    {
+        return Ok(None);
+    }
     Ok(Some(Bound {
-        witness: Some(records),
+        replacement: Some(Replacement::Projected(records)),
         reference: pin::reference(name, &rebound),
         peer_roots,
+        projected_provider: projected_provider.then_some(rebound),
     }))
 }

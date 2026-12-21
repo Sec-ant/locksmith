@@ -1,0 +1,124 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"host": "2.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+
+		"apps/app": {
+			"dependencies": {
+				"host": "2.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+
+		"apps/other": {},
+
+		"apps/tools": {
+			"dependencies": {
+				"bundle": {
+					"specifier": "*",
+					"version": "2.0.0",
+				},
+				"color": "2.0.0",
+				"marker": "1.0.0",
+				"reporter": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"bundle@2.0.0": {
+			"integrity": "sha512-yr+YCu2U9RvO51KYOnUZZfNCSuTw8RWUj79thUfnCEUcYWu46Om52evcCAUejIzD27HDJZ3AMOBAaOVfdoVOTA==",
+			"dependencies": {
+				"color": "2.0.0",
+				"marker": "1.0.0",
+				"reporter": "1.0.0",
+				"runner": "1.0.0",
+			},
+		},
+
+		"color@2.0.0": {
+			"integrity": "sha512-kvGFGgARBJeh56d7RILacFEagEoBRLMQ7ZRD1xD8O3zZc7svYhzGY4qurKLcfDJVLx9qtvlMNPIFiUwcn5ZFiQ==",
+		},
+
+		"host@2.0.0": {
+			"integrity": "sha512-PV2xiKhrDb88LtE1xOAknsHSgHlKwVstJufpy2roPLiFqUmmXfTQZsNcJGEstAK+W0e20GnIXwSHs/POD+CkNw==",
+		},
+
+		"marker@1.0.0": {
+			"integrity": "sha512-MuIMbTF9i+3X86vL4m9gb2mULnFSzCFMcGJTeo7h6nGs3TC5KQVFN0jnKgrLewpFWhRsz5/DJCI1lMiKKaPmcA==",
+		},
+
+		"paint@1.0.0": {
+			"integrity": "sha512-nzrY96kvi0DUeY+lTd3mCQjboYTrP1a3Uwmld8zoEKlzdRYWz+YikRXgH14SMTI74gJdRcSzpWSmYhTcVDZaoQ==",
+			"peerDependencies": {
+				"color": {
+					"specifier": "*",
+					"version": "2.0.0",
+				},
+			},
+		},
+
+		"partner@1.0.0": {
+			"integrity": "sha512-WuTNL/qZztqIICDc+JCPtfLqVSjf+Hf4uHiRcuwqziOmAeFENWSudG+vCO5IPrQ6Ompk8m+eWI8xSh6dgsDdzA==",
+			"peerDependencies": {
+				"host": {
+					"specifier": "*",
+					"version": "2.0.0",
+				},
+			},
+		},
+
+		"plugin@1.0.0": {
+			"integrity": "sha512-FO3GW18MusWG1qyfAQbeu0cMBPRu5d1Mzt3oebZ1KSV+NorRZXVhJmukseKggyo3XAtUho/V1wNLYrze0Z7tCw==",
+			"peerDependencies": {
+				"partner": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"reporter@1.0.0": {
+			"integrity": "sha512-ujM9EmxJIoV8E2NzsOJ776Iyre7vDp/7WEOsgvM7GSLQnk7aT7QZcW3560OSrYct2SODy8lw4fZObMQL4/+sxg==",
+			"peerDependencies": {
+				"marker": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+				"runner": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"runner@1.0.0": {
+			"integrity": "sha512-6CvrBOBCK2wDIaF/RL49JgKxYQNrs5ZIy1Vo3jSVUF2D+Q5O9qW8osXrzpN9fQLKwd1igccaLO5i8bQn6xTcKQ==",
+			"peerDependencies": {
+				"color": {
+					"version": "2.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"paint": "1.0.0",
+			},
+		},
+	},
+}

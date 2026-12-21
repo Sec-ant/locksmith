@@ -1,0 +1,70 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      entry:
+        specifier: 2.0.0
+        version: 2.0.0(tag@1.0.0)(widget@1.0.0)
+      tag:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  bridge@1.0.0:
+    resolution: {integrity: sha512-MB2BRMq2JrhOEkJW3/Y+3tH6oZMzFvPTk6TDdZbdDLXijWZ3Yd4rn8YdjrOg0yTdd8Uqj2nglkS0yeIsoXwXKA==}
+    peerDependencies:
+      tag: '1'
+      widget: '1'
+
+  engine@2.4.8:
+    resolution: {integrity: sha512-b7RlyQr4iPqMaY23nQv2lmpSqBAxHpo/jTO9RbONfsK5mThZOjOc/Ue2ePhWs+XY0bgKTe4M6vdXsBurzXTcdw==}
+
+  entry@2.0.0:
+    resolution: {integrity: sha512-baoXobImlVS5tcDlL18xyG5pvBZ6bnGc+BLYMPUPRtIWAF5kYMfUJql/VJW4t6ZgCFe0Cj3Ww0qx6Tobj9Iqgw==}
+
+  reader@1.0.0:
+    resolution: {integrity: sha512-F6EHtXKUliE0JboniWbWZgqGIrqQJCkB6h0Opi0ZtSuVMpjmYAfZ9m71D+c/lKIB7Xhb6Zx5+Eo17/9f43S4Zg==}
+    peerDependencies:
+      engine: 2.4.8
+
+  tag@1.0.0:
+    resolution: {integrity: sha512-CpfValZZgSPKAN8uKtAarKP+Dzx2bNPIX/LIRZOX+03gTF6H51zuwtR/+VDk+KGtRdbwtM0yINYtsS1C3h/Gog==}
+
+  widget@1.0.0:
+    resolution: {integrity: sha512-lBb8rweLBI9Y26qCMFsugqQplmSfeOJcgFpGNk/ZZae5embnYx9ogylwgjc9hFbWZauXYJ3PSGB+oSciRWEKEA==}
+
+snapshots:
+
+  bridge@1.0.0(tag@1.0.0)(widget@1.0.0):
+    dependencies:
+      tag: 1.0.0
+      widget: 1.0.0(engine@2.4.8)
+
+  engine@2.4.8: {}
+
+  entry@2.0.0(tag@1.0.0)(widget@1.0.0):
+    dependencies:
+      bridge: 1.0.0(tag@1.0.0)(widget@1.0.0)
+    transitivePeerDependencies:
+      - tag
+      - widget
+
+  reader@1.0.0(engine@2.4.8):
+    dependencies:
+      engine: 2.4.8
+
+  tag@1.0.0: {}
+
+  widget@1.0.0(engine@2.4.8):
+    dependencies:
+      reader: 1.0.0(engine@2.4.8)
+    transitivePeerDependencies:
+      - engine

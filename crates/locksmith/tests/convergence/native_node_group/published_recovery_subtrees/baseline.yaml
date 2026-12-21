@@ -1,0 +1,179 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {},
+
+		"database": {
+			"dependencies": {
+				"local-helper": "workspace:*",
+				"sibling": {
+					"specifier": "^1.0.0",
+					"version": "1.0.0",
+				},
+			},
+			"optionalDependencies": {
+				"driver": "1.0.0",
+			},
+		},
+
+		"local-helper": {
+			"name": "local-helper",
+		},
+
+		"observer": {
+			"dependencies": {
+				"peer-wrapper": "1.0.0",
+				"plugin-token": {
+					"specifier": "^1.0.0",
+					"version": "1.0.0",
+				},
+				"wire-format": {
+					"specifier": "^1.0.0",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"service": {
+			"dependencies": {
+				"suite": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"adapter@1.0.0": {
+			"integrity": "sha512-2KOY0WgO6FZLSR7Okv8xdQA/DycCi5Exb6Zsdr+McOrjio6kbGFqpydarl6ORxT064/hsOjsQniV5p+0ieIi4A==",
+			"dependencies": {
+				"wire-format": "1.0.0",
+			},
+		},
+
+		"bridge@1.0.0": {
+			"integrity": "sha512-8DAmnQ+L25Urt6+wts6gG/peUDfqxaRG6ypYEqj5sRNA9BfW7Yznf6IAN2t39PB6XOzrdIjQ8Jn1kZs0nhpWFQ==",
+			"optional": true,
+			"dependencies": {
+				"color-tool": "1.0.0",
+				"runtime": "1.0.0",
+			},
+		},
+
+		"color-tool@1.0.0": {
+			"integrity": "sha512-eGhERfxErfqJnwBwLDyqFB7HNF5fyNwcohrNNq4579QEy+T0azzRE9m/O7LP/shqouznnOYyrnCJBNsO83VIDQ==",
+			"peerDependencies": {
+				"color": {
+					"specifier": "*",
+					"optional": true,
+				},
+			},
+			"optional": true,
+		},
+
+		"driver@1.0.0": {
+			"integrity": "sha512-up817KNn6Nz/B2U5wUfv7/4vmwt7zVInpkv+/SGNX5MtIDO3c57R4Osq8QJEGhixU9pTElvwJrq3DTWNkmX+OA==",
+			"engines": {"node": ">=18"},
+			"optional": true,
+			"dependencies": {
+				"bridge": "1.0.0",
+			},
+		},
+
+		"first-reader@1.0.0": {
+			"integrity": "sha512-pNgKC0E2PN5z9rAS9MVdNr1Lr8LzdoGuVQK5zZtfyhnQGWoNAf+CKY3Im8z3LgWx221Qk0htOV5ek7YltsheEg==",
+			"dependencies": {
+				"header": "1.0.0",
+				"ordinary-child": "1.0.0",
+			},
+		},
+
+		"header@1.0.0": {
+			"integrity": "sha512-QccCXrJIE3DH67kj6Nbrxg3i2CeMIhlRY8waTasvv0v2THxI/uqfIM4xWf2Nof1U0DXPSks878260/ORxRYibg==",
+		},
+
+		"ordinary-child@1.0.0": {
+			"integrity": "sha512-+Wm6Rtf/Q4dsyjbp+/80I/ex/jn5hneJM2/ImtCGf++zCaNzVYHI09EyAzsqqKBbwhrFamdg4FWsZ3/pTYLnGQ==",
+			"engines": {"node": "22 || 24"},
+			"dependencies": {
+				"adapter": "1.0.0",
+			},
+		},
+
+		"ordinary-token-reader@1.0.0": {
+			"integrity": "sha512-npUUbgghfa+MveLoCdzzFuzofH406c9Hv18xqVQepnqr+DqmJdJkqsGTvmorPKcUWUNv5K7JK5V3dm8t0tPuyw==",
+			"dependencies": {
+				"plugin-token": "1.0.0",
+			},
+		},
+
+		"peer-user@1.0.0": {
+			"integrity": "sha512-oFyHiZxlR/2STxhIVPmCRKCSnJtrN6HB8KJxWhwEx/pwIlenlK3UJsgmANKlzDkIT6RmPPNJIjNZ0sER23zcew==",
+			"peerDependencies": {
+				"plugin-token": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"peer-wrapper@1.0.0": {
+			"integrity": "sha512-idP3CDHrxtO8eAzduqZnEKGPwaUj19yD9MCUIEYui02U3EoEsxxF/fWCOs4q9fVTCzeqt1h+ZeyKmBLCc9LHXg==",
+			"peerDependencies": {
+				"plugin-token": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"peer-user": "1.0.0",
+			},
+		},
+
+		"plugin-token@1.0.0": {
+			"integrity": "sha512-PixqZ55qYce7F7DfdPXes6gxFX92aBGABpyd/BDyVSFQTssu8mAtiNvKRrW65j9QUXaP8CpBIQiqUK3LYmYJZw==",
+		},
+
+		"runtime@1.0.0": {
+			"integrity": "sha512-m7G0MXByeAFiwZWqzX3KK1HuG01qEpVc/5uNKnbwK3E6js1T0uojsvEAF2GMJDlLL4JMu6oVkxflnyuDDCIHXg==",
+			"engines": {"node": "18 || 20 || 22 || 24"},
+			"optional": true,
+		},
+
+		"second-reader@1.0.0": {
+			"integrity": "sha512-WoAFtsu6/GFKGOxzTJIWWEGqLyvOKDmzmhNw+Ezd1r05XvS5D4i7dNIulRRhNoQS1GbP6rvwCsZUoeAey65UPg==",
+			"dependencies": {
+				"header": "1.0.0",
+			},
+			"optionalDependencies": {
+				"ordinary-child": "1.0.0",
+			},
+		},
+
+		"sibling@1.0.0": {
+			"integrity": "sha512-u5cn8wuXYxm9tUdkkAsmpkrGWIr7RZ/5KrhQFPkZI6SPxPHSFnj48mn/Qe+X9bjJFUDNNZJHGLTQlH5KgoEUGg==",
+			"dependencies": {
+				"first-reader": "1.0.0",
+				"ordinary-token-reader": "1.0.0",
+				"second-reader": "1.0.0",
+			},
+		},
+
+		"suite@1.0.0": {
+			"integrity": "sha512-sLS4M/bkvztRVxKIs3oJYWDeXcLbUcgFb94YN6o3Ay1/gbUYO9lKxoQ7ZuJvSB/0jR/F5TLWR/CYLCG11cFunQ==",
+		},
+
+		"wire-format@1.0.0": {
+			"integrity": "sha512-b03MgtDBqp026iqVQrR4iCZnR+G7RXW7zTW9UMGVNo88kqGCOS0w6Azhr96a5T2yAzPQGdRprnG1BVaXacHJjQ==",
+		},
+	},
+}

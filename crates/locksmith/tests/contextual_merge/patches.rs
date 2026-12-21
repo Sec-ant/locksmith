@@ -327,6 +327,44 @@ fn transitive_patch_graph(patched: bool) -> serde_json::Value {
 }
 
 #[test]
+fn contextual_merge_emits_the_patch_record_used_by_the_selected_pnpm_prerelease() {
+    let document = transitive_patch_graph(true);
+    let record = &document["patchedDependencies"]["lib@1.0.0"];
+    let lock = Lockfile::parse(&document.to_string()).unwrap();
+    let settings = json!({"patchedDependencies":{"lib@1.0.0":"lib.patch"}});
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"wrapper":"1.0.0"}}))]);
+    let patches = BTreeMap::from([("lib.patch".into(), "present\n".into())]);
+    for (version, expected) in [
+        ("11.0.0-alpha.3", record),
+        ("11.0.0-alpha.13", record),
+        ("11.0.0-alpha.14", &record["hash"]),
+        ("11.0.0-dev.1005", record),
+    ] {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&settings, &version.parse().unwrap()).unwrap();
+        let result = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            &result.project().unwrap()["patchedDependencies"]["lib@1.0.0"],
+            expected,
+            "{version}"
+        );
+    }
+}
+
+#[test]
 fn transitive_patch_changes_prefer_an_existing_final_patch_graph() {
     use sha2::{Digest, Sha256};
     let raw = Lockfile::parse(&transitive_patch_graph(false).to_string()).unwrap();

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use environment::{Context, Environment, Environments, Symbol};
 use requirements::{
     EDGES, Propagation, ProviderBinding, ProviderEvidence, Requirement, Requirements, Scope,
-    propagate, providers, references, select_provider,
+    propagate, references, select_provider,
 };
 
 use serde_json::Map;
@@ -25,9 +25,49 @@ struct PeerRoles<'a> {
     packages: &'a Map<String, Value>,
     selected: HashMap<&'a str, graph::SelectedPeers<'a>>,
     exposed: &'a PeerRequirements,
+    nested_alias_peers: Option<OnceCell<HashSet<&'a str>>>,
 }
 
 impl PeerRoles<'_> {
+    // pnpm before 11.8 collects a nested dependency under its real name
+    // only when its alias is itself a peer name somewhere in the install.
+    fn nested_provider(&self, alias: &str, reference: &str) -> bool {
+        peer::canonical_binding(alias, reference).0 == alias
+            || self.nested_alias_peers.as_ref().is_none_or(|names| {
+                names
+                    .get_or_init(|| {
+                        self.packages
+                            .values()
+                            .flat_map(|package| {
+                                ["peerDependencies", "peerDependenciesMeta"]
+                                    .into_iter()
+                                    .filter_map(|field| graph::section(package, field))
+                                    .flat_map(|entries| entries.keys().map(String::as_str))
+                            })
+                            .collect()
+                    })
+                    .contains(alias)
+            })
+    }
+
+    // A transitive token records the provider seen by the children. A
+    // qualifying ordinary alias supplies that provider inside this package.
+    fn bind_transitive_aliases(
+        &self,
+        input: &InputSnapshot<'_>,
+        body: &Value,
+        bindings: &mut Scope,
+    ) {
+        if !input.transitive_aliases.is_empty() {
+            let local = self.providers(body);
+            for &name in &input.transitive_aliases {
+                if let (Some(bound), Some(provider)) = (bindings.get_mut(name), local.get(name)) {
+                    bound.clone_from(provider);
+                }
+            }
+        }
+    }
+
     fn direct(&self, key: &str, name: &str) -> bool {
         // A new edge has no selection yet. Its role follows the final
         // declaration, as it does in formats without per-instance bindings.
@@ -55,6 +95,7 @@ pub(super) fn rebuild(
     changes: PeerChanges,
     config: &WorkspaceConfig,
     exposed: &PeerRequirements,
+    peer_sources: &super::assembly::PeerSources,
     source: impl Fn(&str) -> Option<usize>,
 ) -> Result<Vec<String>, LockfileError> {
     let mut snapshots = std::mem::take(
@@ -88,6 +129,8 @@ pub(super) fn rebuild(
         packages,
         selected,
         exposed,
+        nested_alias_peers: (config.runner_semantics().peer_alias_by_real_name() == Some(false))
+            .then(OnceCell::new),
     };
     let original_roots: BTreeMap<_, _> = importers
         .iter()
@@ -128,7 +171,7 @@ pub(super) fn rebuild(
         let Some(original) = snapshots.get(key) else {
             continue;
         };
-        let edges = references(original)
+        let edges: Vec<_> = references(original)
             .map(|(group, name, reference)| {
                 let child = graph::snapshot_key(name, reference, Some(&snapshots));
                 let child = match snapshots.get_key_value(&child) {
@@ -148,6 +191,17 @@ pub(super) fn rebuild(
                 }
             })
             .collect();
+        let transitive_aliases = edges
+            .iter()
+            .filter_map(|edge| {
+                let (name, _) = peer::canonical_binding(edge.name, edge.reference);
+                (!edge.peer
+                    && edge.name != name
+                    && graph::transitive(original).any(|peer| peer == name)
+                    && roles.nested_provider(edge.name, edge.reference))
+                .then_some(name)
+            })
+            .collect();
         inputs.insert(
             key.as_str(),
             InputSnapshot {
@@ -155,6 +209,7 @@ pub(super) fn rebuild(
                 original,
                 observed,
                 edges,
+                transitive_aliases,
             },
         );
     }
@@ -162,6 +217,7 @@ pub(super) fn rebuild(
         snapshots: &snapshots,
         instances,
         roles: &roles,
+        peer_sources,
         required: &required,
         affected: &affected,
         retired: &retired,
@@ -238,6 +294,7 @@ struct InputSnapshot<'a> {
     original: &'a Value,
     observed: Vec<Symbol>,
     edges: Vec<InputEdge<'a>>,
+    transitive_aliases: BTreeSet<&'a str>,
 }
 struct InputEdge<'a> {
     group: &'a str,
@@ -306,6 +363,7 @@ struct Resolver<'a, 'm, 'd, F> {
     snapshots: &'a Map<String, Value>,
     instances: HashMap<&'a str, Vec<&'a str>>,
     roles: &'a PeerRoles<'a>,
+    peer_sources: &'a super::assembly::PeerSources,
     required: &'a Requirements,
     affected: &'a PeerRequirements,
     retired: &'a PeerRequirements,
@@ -507,6 +565,30 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
             }
             return Ok(None);
         };
+        let protected;
+        let scope = if self.peer_sources.requires(key) {
+            // A verified file/registry binding selects a complete source record.
+            // Keep its repaired direct peer when rebuilding the surrounding scope.
+            let providers: Vec<_> = input
+                .edges
+                .iter()
+                .filter(|edge| {
+                    let local = |raw: &str| {
+                        raw.starts_with("link:")
+                            || crate::model::pin::file_pin(edge.name, raw).is_some()
+                    };
+                    edge.peer
+                        && self.peer_sources.requires_binding(key, edge.name)
+                        && (local(edge.reference)
+                            || self.environments.get(scope, edge.name).is_some_and(local))
+                })
+                .map(|edge| (edge.name, edge.reference))
+                .collect();
+            protected = self.environments.overlay(scope, providers);
+            &protected
+        } else {
+            scope
+        };
         let names = input.names;
         let symbol = self.environments.symbol(key);
         let input_state = SnapshotContext {
@@ -532,7 +614,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
         let known = self.peers.binding_context_with(side, key, || {
             Cow::Borrowed(previous.get_or_init(|| {
                 let mut previous = self.environments.owned(scope);
-                previous.extend(providers(original));
+                previous.extend(self.roles.providers(original));
                 previous
             }))
         });
@@ -558,6 +640,8 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
         let original_key = self.peers.origin_key(key).to_owned();
         let original_bindings = self.peers.original_context(side, &original_key, &previous);
         let unbound = self.bind_providers(key, scope, input, &mut bindings)?;
+        self.roles
+            .bind_transitive_aliases(input, original, &mut bindings);
         // Resolve missing providers before memoization: their concrete context
         // can depend on enclosing peers absent from this node's old identity.
         state.provider_context = self.environments.overlay_context(
@@ -694,7 +778,7 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
     fn edge_scope(&mut self, scope: &Environment, body: &Value, bindings: &Scope) -> Environment {
         let inherited = bindings.iter().map(|(n, v)| (n.as_str(), v.as_str()));
         if references(body).any(|(_, n, v)| peer::canonical_binding(n, v).0 != n) {
-            let local = providers(body);
+            let local = self.roles.providers(body);
             self.environments.overlay(
                 scope,
                 inherited.chain(local.iter().map(|(n, v)| (n.as_str(), v.as_str()))),
@@ -815,6 +899,9 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                     changed = true;
                     body.to_mut()[group][name] = Value::String(next.into());
                 }
+            }
+            if changed {
+                self.roles.bind_transitive_aliases(input, body, bindings);
             }
             let next = encode(self.peers, bindings)?;
             changed |= desired != next;

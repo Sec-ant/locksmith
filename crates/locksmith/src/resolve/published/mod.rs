@@ -1,6 +1,6 @@
 //! Add published releases to the set of graph sources under final workspace policy.
 mod hook_witness;
-pub(crate) use hook_witness::hook_requires_dependency;
+pub(crate) use hook_witness::{HookWitness, admits_source_record, hook_requires_dependency};
 
 use std::{
     borrow::Cow,
@@ -38,6 +38,9 @@ struct OrdinaryDeclaration {
     /// A native duplicate prod/optional edge uses the prod selector and
     /// optional storage; promoted peers retain peer provenance.
     authored_group: &'static str,
+    /// Older native runners record the original peer instead of walking the promoted
+    /// registry alias when the parent scope supplies it.
+    supplied_peer: Option<(String, bool)>,
     overridden: bool,
 }
 
@@ -224,8 +227,20 @@ fn project_declarations(
                 name.clone(),
                 OrdinaryDeclaration {
                     group,
-                    specifier: spec.into_owned(),
                     authored_group,
+                    supplied_peer: (promoted
+                        && native_duplicate
+                        && !manifest::records_fallback_peers(config)
+                        && group == "dependencies"
+                        && own_name != Some(name)
+                        && pin::alias(&spec).is_some())
+                    .then(|| {
+                        (
+                            value.to_owned(),
+                            raw["peerDependenciesMeta"][name]["optional"] == true,
+                        )
+                    }),
+                    specifier: spec.into_owned(),
                     overridden: replacement.is_some(),
                 },
             );
@@ -881,11 +896,23 @@ impl PublicationProjectionCache {
 
     pub(crate) fn dependency(
         &mut self,
+        context: PublicationContext<'_, '_>,
+        package: &Value,
+        instance: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
+        self.dependency_with_supplied_peer(context, package, instance, name, reason, |_| Ok(false))
+    }
+
+    pub(crate) fn dependency_with_supplied_peer(
+        &mut self,
         (registry, config, rules): PublicationContext<'_, '_>,
         package: &Value,
         instance: &str,
         name: &str,
         reason: &str,
+        supplied: impl FnOnce(&str) -> Result<bool, LockfileError>,
     ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
         let path = ["snapshots", instance, name];
         let key = self
@@ -922,8 +949,19 @@ impl PublicationProjectionCache {
                 &individual
             }
         };
+        let mut role = projected.role(name);
+        if let Some(ExposedDependency::Ordinary {
+            specifier,
+            peer_metadata,
+            ..
+        }) = &mut role
+            && let Some(original) = projected.ordinary[name].supplied_peer.as_ref()
+            && supplied(specifier)?
+        {
+            *peer_metadata = Some(original.clone());
+        }
         Ok(EffectiveDependencyDeclaration {
-            role: projected.role(name).into(),
+            role: role.into(),
             peer_metadata_authoritative: projected.authored_peers.contains(name),
             overridden: projected
                 .ordinary

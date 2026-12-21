@@ -4,17 +4,31 @@ mod dedupe;
 pub(crate) mod directories;
 pub(crate) mod environment_selection;
 pub(crate) mod extensions;
+mod fold_peers;
 mod importers;
+mod locked_subtree;
 pub(crate) mod metadata;
+pub(crate) mod ordinary;
+mod platform;
 mod preference;
 pub(crate) mod published;
 mod rebuild;
+pub(crate) mod required_peers;
 mod rewrite;
 mod workspace_peers;
 
+pub(crate) use assembly::PeerSources;
+pub(crate) use locked_subtree::{adopted_paths, compatible_peer_releases, immutable_subtree};
+pub(crate) use platform::accepts_with as accepts_platform;
+pub(crate) use platform::{WorkspaceProjects, preserves_node_support, supplied_peer_change};
 pub(crate) use preference::{WitnessUse, importer_witness};
 
+#[cfg(test)]
 pub(crate) use workspace_peers::reconcile_workspace_peers;
+pub(crate) use workspace_peers::{
+    RangePolicy, SharedRootEdits, loses_adopted_local_provider, preserve_local_providers,
+    reconcile_workspace_peers_with_hook,
+};
 
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, model::error::missing, model::graph,
@@ -83,6 +97,16 @@ impl MergeTarget {
     }
 }
 
+/// Checks whether published records in an optional subtree fold have sufficient evidence.
+/// Returning `false` retains the workspace's original merged assignment.
+pub type FoldPublicationCheck<'a> = dyn Fn(&Lockfile) -> Result<bool, LockfileError> + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) struct MergeSelection<'a> {
+    pub(crate) bootstrap: Option<usize>,
+    pub(crate) accepts_fold: Option<&'a FoldPublicationCheck<'a>>,
+}
+
 /// Merge using final manifests/configuration and an explicit target preference.
 /// Sources matching the final resolution configuration are preferred, ordered by
 /// the target branch. Other inputs supply individually compatible packages when
@@ -92,13 +116,13 @@ impl MergeTarget {
 pub(crate) fn resolve(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
-    bootstrap: Option<usize>,
+    selection: MergeSelection<'_>,
     directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     resolve_sources(
         locks,
         context,
-        Bootstrap::Select(bootstrap),
+        Bootstrap::Select(selection),
         None,
         directories,
     )
@@ -169,14 +193,14 @@ impl<'a> MissingRequests<'a> {
 pub(crate) fn resolve_with_requests(
     locks: [&Lockfile; 3],
     context: &MergeContext<'_>,
-    bootstrap: Option<usize>,
+    selection: MergeSelection<'_>,
     directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, Vec<LockfileError>> {
     let mut additional = Vec::new();
     resolve_sources(
         locks,
         context,
-        Bootstrap::Select(bootstrap),
+        Bootstrap::Select(selection),
         Some(&mut additional),
         directories,
     )
@@ -234,7 +258,7 @@ pub(crate) fn converge_upgrade(
 }
 
 enum Bootstrap<'a> {
-    Select(Option<usize>),
+    Select(MergeSelection<'a>),
     Migration,
     ProjectOnly([&'a Value; 3]),
 }
@@ -243,7 +267,19 @@ enum Bootstrap<'a> {
 // changing the consumer cannot resolve contradictory evidence for that consumer.
 enum AttemptError {
     MayRetry(LockfileError),
-    ConflictingAliases(preference::ConflictingAliases),
+    Range(workspace_peers::PeerReconcileFailure),
+    ConflictingBindings(LockfileError),
+    SharedPeerSources(assembly::PeerSources),
+}
+
+impl From<workspace_peers::PeerReconcileFailure> for AttemptError {
+    fn from(failure: workspace_peers::PeerReconcileFailure) -> Self {
+        if failure.range_detail.is_some() {
+            Self::Range(failure)
+        } else {
+            Self::MayRetry(failure.into())
+        }
+    }
 }
 
 impl From<LockfileError> for AttemptError {
@@ -276,7 +312,7 @@ fn resolve_sources(
     }
     let original = project_documents(locks)?;
     let (docs, selected) = match bootstrap {
-        Bootstrap::Select(side) => (original, side),
+        Bootstrap::Select(selection) => (original, selection.bootstrap),
         Bootstrap::Migration => (original, Some(Source::Theirs as usize)),
         Bootstrap::ProjectOnly(projects) => (projects, None),
     };
@@ -444,7 +480,7 @@ fn resolve_sources(
             .documents()
             .map(|doc| (!doc.is_null()).then_some(doc)),
     );
-    let attempt = |preferences: &preference::Preferences,
+    let attempt = |preferences: &mut preference::Preferences,
                    additional: Option<&mut Vec<LockfileError>>| {
         let mut output = metadata.clone();
         let mut peers = peer::Merger::with_index(peer_index.clone());
@@ -484,10 +520,10 @@ fn resolve_sources(
             &mut output,
             context,
             &sources,
-            &peers,
+            (&peers, &assembly),
             branch_order,
-            &assembly,
             directories,
+            matches!(bootstrap, Bootstrap::Select(_)).then_some(&mut preferences.shared_roots),
         )?;
         let mut documents = BTreeMap::new();
         if let Some(env) = environment.clone() {
@@ -498,8 +534,58 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
-        if !repair && !prefer_baseline {
-            result.merge_peer_bindings(DocumentKind::Project, locks)?;
+        if let Bootstrap::Select(selection) = bootstrap {
+            result.merge_assembled_peer_bindings(locks)?;
+            preferences
+                .shared_roots
+                .retain_other_importers(&mut result, context.configuration)?;
+            let parents = [locks[1], locks[2]];
+            let required = PeerSources::adopted(Some(locks[0]), parents, &result, context)
+                .map_err(|conflict| AttemptError::ConflictingBindings(conflict.into()))?;
+            if !required.preserved(&result, parents) {
+                return Err(AttemptError::SharedPeerSources(required));
+            }
+            let mut original = (selection.accepts_fold.is_some()
+                || !required.is_empty()
+                || preferences.shared_roots.has_companions())
+            .then(|| result.clone());
+            let folded = context.fold_toward_target(
+                &mut result,
+                [locks[target], locks[context.target.other_index()]],
+            )?;
+            if folded
+                && original.is_some()
+                && (!required.preserved(&result, parents)
+                    || selection
+                        .accepts_fold
+                        .map(|check| check(&result))
+                        .transpose()?
+                        == Some(false))
+            {
+                result = original.take().expect("checked pre-fold merge");
+            }
+            if let Err(error) = preferences
+                .shared_roots
+                .validate_companions(&result, locks, context)
+            {
+                let Some(before) = original.filter(|_| folded) else {
+                    return Err(AttemptError::ConflictingBindings(error));
+                };
+                preferences
+                    .shared_roots
+                    .validate_companions(&before, locks, context)
+                    .map_err(AttemptError::ConflictingBindings)?;
+                result = before;
+            }
+            // A fold can move both paths onto the preferred parent's host.
+            // Only reselect a complete source record if the final paths are still split.
+            let split = preferences
+                .shared_roots
+                .merge_requirements(locks, &result, &assembly.sides, context)
+                .map_err(AttemptError::ConflictingBindings)?;
+            if !split.is_empty() {
+                return Err(AttemptError::SharedPeerSources(split));
+            }
         }
         result.set_preserve_baseline(prefer_baseline);
         // The immutable bootstrap document was fully checked by the selection.
@@ -510,31 +596,152 @@ fn resolve_sources(
     let mut preferences = preference::Preferences::default();
     let retry_indices = std::cell::OnceCell::new();
     let branches = docs;
+    let mut range_failure = None;
     loop {
         if let Some(errors) = additional.as_deref_mut() {
             errors.clear();
         }
-        match attempt(&preferences, additional.as_deref_mut()) {
+        let error = match attempt(&mut preferences, additional.as_deref_mut()) {
             Ok(lock) => return Ok(lock),
-            Err(AttemptError::ConflictingAliases(error)) => return Err(error.into()),
-            Err(AttemptError::MayRetry(error)) => {
-                if preferences.extend(&error, branches, context, &retry_indices) {
-                    continue;
+            Err(AttemptError::ConflictingBindings(error)) => {
+                return Err(explain_attempts(error, range_failure));
+            }
+            Err(AttemptError::SharedPeerSources(required)) => {
+                if let Err(error) = preferences.peer_sources.extend(required) {
+                    return Err(explain_attempts(error, range_failure));
                 }
-                if matches!(error, LockfileError::ResolutionRequired { .. })
-                    && sources.sibling_declarations.get() == SiblingDeclarations::Available
-                {
-                    // Preserve any complete graph supported by exact instances before
-                    // letting a sibling release witness a previously unresolved declaration.
-                    sources
-                        .sibling_declarations
-                        .set(SiblingDeclarations::Enabled);
-                    preferences = preference::Preferences::default();
-                    continue;
+                continue;
+            }
+            Err(AttemptError::Range(failure)) => {
+                if range_failure.is_none() {
+                    range_failure.clone_from(&failure.range_detail);
                 }
-                return Err(error);
+                failure.into()
+            }
+            Err(AttemptError::MayRetry(error)) => error,
+        };
+        if preferences.extend(&error, branches, context, &retry_indices) {
+            continue;
+        }
+        if matches!(error, LockfileError::ResolutionRequired { .. })
+            && sources.sibling_declarations.get() == SiblingDeclarations::Available
+        {
+            // Preserve any complete graph supported by exact instances before
+            // letting a sibling release witness a previously unresolved declaration.
+            sources
+                .sibling_declarations
+                .set(SiblingDeclarations::Enabled);
+            preferences = preference::Preferences::default();
+            continue;
+        }
+        return Err(explain_attempts(error, range_failure));
+    }
+}
+
+/// Retain the final error path and any actionable registry request. A different
+/// source attempt may also have found a concrete peer conflict worth reporting.
+fn explain_attempts(mut last: LockfileError, first: Option<String>) -> LockfileError {
+    if let Some(earlier) = first
+        && let LockfileError::ResolutionRequired { message, .. } = &mut last
+        && *message != earlier
+    {
+        message.push_str(". An earlier candidate failed the peer check. ");
+        message.push_str(&earlier);
+    }
+    last
+}
+
+impl MergeContext<'_> {
+    pub(crate) fn fold_toward_target(
+        &self,
+        result: &mut Lockfile,
+        parents: [&Lockfile; 2],
+    ) -> Result<bool, LockfileError> {
+        let projects =
+            WorkspaceProjects::new(self.manifests.iter().map(|(id, m)| (id.as_str(), m)));
+        let folded = fold_subtrees(
+            result,
+            parents[0],
+            Some([self.configurations[self.target.index()], self.configuration]),
+            self.registry,
+            Some(self.patches),
+            &projects,
+            None,
+        )?;
+        Ok(preserve_local_providers(
+            result,
+            parents,
+            Some(self.configuration),
+            &projects,
+            false,
+            None,
+            Some([
+                self.configurations[self.target.index()],
+                self.configurations[self.target.other_index()],
+            ]),
+        )? || folded)
+    }
+}
+
+/// Move adopted subtrees onto compatible instances already present in the
+/// preferred graph. A peer rewrite retires an instance absent from the target
+/// or reduces the number of added reachable snapshots across independent
+/// workspaces. The new identities can expose further ordinary edges to reuse.
+pub(crate) fn fold_subtrees(
+    result: &mut Lockfile,
+    target: &Lockfile,
+    configurations: Option<[&crate::WorkspaceConfig; 2]>,
+    registry: Option<&crate::RegistryMetadata>,
+    patches: Option<&BTreeMap<String, String>>,
+    projects: &WorkspaceProjects<'_>,
+    hook: Option<&published::HookWitness<'_>>,
+) -> Result<bool, LockfileError> {
+    #[cfg(feature = "bench-profile")]
+    let _span = crate::profile::span("fold_subtrees");
+    let kind = DocumentKind::Project;
+    let doc = result.project().expect("assembled project");
+    let preferred = target.project().expect("target project");
+    if std::ptr::eq(doc, preferred) || schema::is_v13(doc) != schema::is_v13(preferred) {
+        return Ok(false);
+    }
+    let supplied = configurations.map(|[_, config]| config);
+    let inferred;
+    let configs = match configurations {
+        Some(configs) => configs,
+        None => {
+            inferred = crate::WorkspaceConfig::from_lock_settings(
+                doc,
+                result.recorded_pnpm_version().as_ref(),
+            )?;
+            [&inferred; 2]
+        }
+    };
+    // autoDedupe selects the newer admissible ordinary release in the
+    // assembled graph. Preserve that choice when applying peer preferences.
+    let retain_ordinary = !configs[1].auto_dedupe_for(doc);
+    let mut changed = false;
+    let mut ordinary_target = ordinary::Target::new(target);
+    loop {
+        if retain_ordinary {
+            let previous = result.document_arc(kind).expect("assembled project");
+            if ordinary::fold_present(
+                &mut ordinary_target,
+                result,
+                configs,
+                registry,
+                patches,
+                projects,
+                |key| preferred["snapshots"].get(key).is_none(),
+            )? {
+                let project = result.document_mut(kind).expect("assembled project");
+                graph::prune_scoped(project, kind, &previous, supplied)?;
+                changed = true;
             }
         }
+        if !fold_peers::reuse(result, target, configs[1], supplied, projects, hook)? {
+            return Ok(changed);
+        }
+        changed = true;
     }
 }
 
@@ -543,11 +750,11 @@ fn finalize_project(
     output: &mut Value,
     context: &MergeContext<'_>,
     sources: &GraphSources<'_>,
-    peers: &peer::Merger<'_>,
+    (peers, assembly): (&peer::Merger<'_>, &assembly::Assembly),
     branch_order: [usize; 3],
-    assembly: &assembly::Assembly,
     directories: directories::Inputs<'_>,
-) -> Result<(), LockfileError> {
+    shared: Option<&mut SharedRootEdits>,
+) -> Result<(), AttemptError> {
     let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
     dedupe::reconcile(output, sources)?;
@@ -561,10 +768,12 @@ fn finalize_project(
             context.configuration,
         ]
         .map(|config| config.resolution.workspace_root_peers);
-        if let Some(reconciled) = reconcile_workspace_peers(
+        if let Some(reconciled) = reconcile_workspace_peers_with_hook(
             output,
             [docs[preferred], docs[other]],
             inherit,
+            None,
+            shared.map(|evidence| evidence.start_merge_attempt()),
             &|side, key, metadata| {
                 let source = [preferred, other][side];
                 let input = &sources.inputs[source];
@@ -577,6 +786,27 @@ fn finalize_project(
                                 .rules
                                 .same_parent_rules(&sources.final_rules, parent, version)
                         })
+            },
+            RangePolicy {
+                rules: &context.configuration.peer_rules,
+                matching: crate::PeerVersionMatching::for_pnpm(
+                    context.configuration.pnpm_version.as_ref(),
+                ),
+                manifest: &|id| context.manifests.get(id),
+                original_candidate: None,
+                bindings: &|side, key| {
+                    let (side, key) = if side < 2 {
+                        ([preferred, other][side], key)
+                    } else {
+                        (
+                            peers
+                                .origin_side(key)
+                                .or_else(|| assembly.sides.get(key).copied())?,
+                            peers.origin_key(key),
+                        )
+                    };
+                    peers.selected_peers(side, key)?.bindings
+                },
             },
         )? {
             *output = reconciled;

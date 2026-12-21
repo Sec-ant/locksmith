@@ -314,29 +314,35 @@ impl<'a> Fingerprint<'a> {
     }
 }
 
-/// Adjacent candidates often share long nested peer IDs. One SHA-256 state
-/// per worker lets those candidates start at an already hashed block boundary.
+/// Adjacent probes often omit a different tail of the same sorted peer IDs.
+/// Reuse the longest recorded prefix that matches the next probe.
 #[derive(Default)]
 struct Sha256Prefix {
     bytes: Vec<u8>,
-    state: Sha256,
+    states: Vec<Sha256>,
 }
 
 impl Sha256Prefix {
     fn digest(&mut self, text: &[u8]) -> [u8; 32] {
-        if text.len() < 512 {
+        const STRIDE: usize = 512;
+        if text.len() < STRIDE {
             return Sha256::digest(text).into();
         }
-        if self.bytes.is_empty() || !text.starts_with(&self.bytes) {
-            // Keep at most 8 KiB of complete SHA-256 blocks. The varying tail
-            // is typically near the end of a sorted peer list.
-            let len = (text.len() / 2).min(8192) / 64 * 64;
-            self.bytes.clear();
-            self.bytes.extend_from_slice(&text[..len]);
-            self.state = Sha256::new_with_prefix(&self.bytes);
+        let (chunks, _) = text[..text.len().min(8192)].as_chunks::<STRIDE>();
+        let shared = chunks
+            .iter()
+            .zip(self.bytes.as_chunks::<STRIDE>().0)
+            .take_while(|(current, previous)| current == previous)
+            .count();
+        self.states.truncate(shared);
+        self.bytes.truncate(shared * STRIDE);
+        let mut state = self.states.last().cloned().unwrap_or_default();
+        for chunk in &chunks[shared..] {
+            state.update(chunk);
+            self.states.push(state.clone());
+            self.bytes.extend_from_slice(chunk);
         }
-        self.state
-            .clone()
+        state
             .chain_update(&text[self.bytes.len()..])
             .finalize()
             .into()

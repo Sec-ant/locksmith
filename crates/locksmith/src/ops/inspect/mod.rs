@@ -1,9 +1,11 @@
 //! Read-only diagnostics and inspection for a validated project lockfile.
 mod impact;
 mod peer_diagnostics;
-pub use peer_diagnostics::{PeerRules, inspect_peers};
+pub use peer_diagnostics::inspect_peers;
 
-use crate::{Disposition, Lockfile, LockfileError, PeerStatus, Value, model::graph, model::pin};
+use crate::{
+    Disposition, Lockfile, LockfileError, PeerRules, PeerStatus, Value, model::graph, model::pin,
+};
 use node_semver::Version;
 
 use serde::Serialize;
@@ -33,11 +35,15 @@ fn serialize_peer_policy<S: serde::Serializer>(
     policy: &crate::PeerVersionMatching,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    use crate::PeerVersionMatching::{Pnpm12, Pnpm12Strict, Pnpm12UpdatedWildcards};
+    use crate::PeerVersionMatching::{
+        Pnpm12, Pnpm12BeforeTarballVersions, Pnpm12Initial, Pnpm12Strict, Pnpm12UpdatedWildcards,
+    };
     use serde::ser::SerializeMap;
 
     let mut fields = serializer.serialize_map(None)?;
-    if matches!(policy, Pnpm12Strict | Pnpm12UpdatedWildcards) {
+    if matches!(policy, Pnpm12Initial | Pnpm12BeforeTarballVersions) {
+        fields.serialize_entry("peerPolicy", &Pnpm12)?;
+    } else if matches!(policy, Pnpm12Strict | Pnpm12UpdatedWildcards) {
         fields.serialize_entry("peerPolicy", &Pnpm12)?;
         fields.serialize_entry("peerRangePolicy", policy)?;
     } else {
@@ -193,7 +199,7 @@ pub fn inspect(
     // parse semver only where a multiplicity or peer finding needs them.
     let mut releases = BTreeMap::<&str, Vec<(&str, Option<&str>, usize)>>::new();
     for (id, package) in graph::section(doc, "packages").into_iter().flatten() {
-        let (name, version) = peer_diagnostics::package_identity(id, package);
+        let (name, version) = pin::package_identity(id, package);
         releases.entry(name).or_default().push((
             id.as_str(),
             version,

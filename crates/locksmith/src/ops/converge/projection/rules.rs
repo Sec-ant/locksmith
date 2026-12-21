@@ -247,6 +247,8 @@ pub(super) fn catalogs(
                         && !affected.contains(&key)
                         && resolve::peer_names(docs[0], &key).is_empty();
                     let reference = pin::reference(name, &key);
+                    let mut retained_entry = entry.clone();
+                    retained_entry["version"] = pin.into();
                     let fits = |dep: &Value| {
                         dep["version"]
                             .as_str()
@@ -262,7 +264,7 @@ pub(super) fn catalogs(
                                     name,
                                     final_spec,
                                     p,
-                                    Some(installed),
+                                    Some(&retained_entry),
                                     configs[1],
                                 )
                             })
@@ -271,7 +273,6 @@ pub(super) fn catalogs(
                         .clone()
                         .all(|(id, _, dep)| fits(dep) || portable || retains_own_pin(id))
                     {
-                        entry["version"] = pin.into();
                         if portable {
                             for (id, _, dep) in users.clone() {
                                 if !fits(dep) && !retains_own_pin(id) {
@@ -284,6 +285,7 @@ pub(super) fn catalogs(
                                 }
                             }
                         }
+                        entry = retained_entry;
                     }
                 }
                 output["catalogs"][catalog][name] = entry;
@@ -400,7 +402,26 @@ pub(super) fn importer_choices(
                                     entry,
                                     configs[1],
                                 ),
-                                Some(specifier) => specifier.range_accepts(name, pin),
+                                Some(specifier) => {
+                                    // A dist-tag has no semver range. Its recorded
+                                    // catalog entry witnesses the consumer's release.
+                                    let recorded = dep["specifier"]
+                                        .as_str()
+                                        .and_then(catalog_name)
+                                        .filter(|&slot| Some(slot) == catalog)
+                                        .and_then(|slot| doc["catalogs"][slot].get(name));
+                                    let selector = specifier.target_range(name).1;
+                                    specifier.range_accepts(name, pin)
+                                        || pin::is_dist_tag(selector)
+                                            && !configs[1].valid_registry_range(selector)
+                                            && recorded.is_some_and(|record| {
+                                                specifier
+                                                    .entry_version(record)
+                                                    .is_some_and(|v| configs[1].valid_version(v))
+                                                    && specifier
+                                                        .matches_header_pin(doc, name, record, pin)
+                                            })
+                                }
                                 None => catalog::accepts_pin(name, effective, pin, doc, configs[1]),
                             };
                             fits || (!checkable_registry_selector(configs[1], effective)
@@ -542,7 +563,29 @@ impl PublicationRole {
         reference: Option<&str>,
         peers: &mut crate::peer::Merger<'_>,
     ) -> Result<(Option<std::borrow::Cow<'a, str>>, Self, bool), LockfileError> {
-        let declaration = cache.dependency(context, package, key, name, reason)?;
+        let declaration = cache.dependency_with_supplied_peer(
+            context,
+            package,
+            key,
+            name,
+            reason,
+            |specifier| {
+                let Some(reference) = reference else {
+                    return Ok(false);
+                };
+                if !peers.owners_supply_fallback(1, key, name, reference, specifier, context.1) {
+                    return Ok(false);
+                }
+                resolve::published::verified_peer_binding(key, name, Some(reference), || {
+                    peers.publication_bindings(
+                        1,
+                        key,
+                        name,
+                        context.1.resolution.workspace_root_peers,
+                    )
+                })
+            },
+        )?;
         declaration.check_peer_metadata(baseline, package, key, name)?;
         let overridden = declaration.overridden;
         let (specifier, role) = Self::constraint(declaration, key, name, reference, || {

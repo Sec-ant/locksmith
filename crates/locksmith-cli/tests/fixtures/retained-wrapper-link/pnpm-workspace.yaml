@@ -1,0 +1,6 @@
+packages: ["apps/app", "vendor/leaf"]
+minimumReleaseAge: 0
+overrides:
+  wrapper>leaf: link:./apps/app/vendor/leaf
+  wrapper@1.0.0>leaf: link:./vendor/leaf
+  other@1.0.0>leaf: link:./apps/app/vendor/leaf

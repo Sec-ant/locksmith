@@ -151,3 +151,43 @@ fn inspect_reads_an_in_tree_peer_provider_without_an_importer() {
         assert_eq!(peers["peers"][0]["reason"], "providerVersion");
     }
 }
+
+#[test]
+fn inspect_reads_a_peers_publish_directory_manifest_for_links_and_file_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "packages/host/package.json",
+        r#"{"name":"host","version":"1.1.0","publishConfig":{"directory":"dist"}}"#,
+    );
+    write_input(
+        root,
+        "packages/host/dist/package.json",
+        r#"{"name":"host","version":"2.0.0"}"#,
+    );
+    for reference in ["link:packages/host/dist", "file:packages/host/dist"] {
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":"1.0.0"}}},"packages/host":{"publishDirectory":"dist"}},
+            "packages":{"plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1"}}},
+            "snapshots":{"plugin@1.0.0":{"dependencies":{"host":reference}}}
+        });
+        if reference.starts_with("file:") {
+            let key = format!("host@{reference}");
+            doc["packages"][&key] =
+                json!({"resolution":{"type":"directory","directory":"packages/host/dist"}});
+            doc["snapshots"][key] = json!({});
+        }
+        write_input(root, "pnpm-lock.yaml", doc.to_string());
+        let out = Command::new(CLI)
+            .current_dir(root)
+            .args(["inspect", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", report(&out));
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["peers"][0]["status"], "outOfRange");
+        assert_eq!(result["peers"][0]["resolvedVersion"], "2.0.0");
+    }
+}

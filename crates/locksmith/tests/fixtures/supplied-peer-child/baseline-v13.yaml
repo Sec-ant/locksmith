@@ -1,0 +1,100 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"engine": "1.0.0",
+				"reader": "1.0.0",
+				"supplier": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"adapter@1.0.0": {
+			"integrity": "sha512-KtgY75s3WGHEh6XlRN5qBbEvTsaMan8lL+Y5wCYi5qyd22fM6hDjQb2BDwqienOMYmK2Vw7zA/tyhxtsiswHeA==",
+			"peerDependencies": {
+				"engine": {
+					"specifier": "^1 || ^2",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"bridge@1.0.0": {
+			"integrity": "sha512-aAqFQF0GutACaZ72GwJmw0br0kC/RWaKcbOp4osoSp8FNq+ExD8xdlCGuApt4W/IvRyaf9zk/Sowii1WkbJYNg==",
+			"peerDependencies": {
+				"extra-host": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"engine@1.0.0": {
+			"integrity": "sha512-tcaSzWqjsa2nuZQP0LAD38QLXqsot9wKVA33z3tceVOQW6YAwH0BXHIFk/gywqJ3+hgpF6BVnN2sdR2hn0doYw==",
+		},
+
+		"extra-host@1.0.0": {
+			"integrity": "sha512-fdC9V4BbVBqGPq55DE81BVyhII7duUcRFKvuvnjPDhFxAYnnAGMyY2lcshX+zLdmF6gPBH9XOxmTCgQJWT22kw==",
+		},
+
+		"parser@1.0.0": {
+			"integrity": "sha512-JPK4Kydu5Gn95PS47xGoaOO0YzNjBmeotJI3ZJ7c/XXTbFRPSlZ9kyGQTvzwU+IHwfEhXy5kyHWMCd06K/hP1A==",
+			"peerDependencies": {
+				"engine": {
+					"specifier": "^1 || ^2",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"reader@1.0.0": {
+			"integrity": "sha512-gj0BvFaY3jAShEOBVTobvSNQnSzBQO+yw0YEX9g3VTIS2sxm6kBmIg/S0l4mIT5ZBbsoMNpm0rTBk208dtDuzg==",
+			"peerDependencies": {
+				"adapter": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+				"engine": {
+					"specifier": "^1 || ^2",
+					"version": "1.0.0",
+				},
+				"extra-host": {
+					"version": "1.0.0",
+					"below": true,
+				},
+				"parser": {
+					"specifier": "^1",
+					"version": "1.0.0",
+				},
+			},
+			"dependencies": {
+				"bridge": "1.0.0",
+			},
+		},
+
+		"supplier@1.0.0": {
+			"integrity": "sha512-u4CYISYOxBDvpO+LPJqDEXwuUXHPG1t5nb4QXcspyDz8Co+D2G8P/B0c+eoJYgTIeX3PXUtTXkfD996DyOlVgA==",
+			"peerDependencies": {
+				"engine": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"parser": "1.0.0",
+			},
+		},
+	},
+}

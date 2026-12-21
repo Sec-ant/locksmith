@@ -173,6 +173,25 @@ fn nonsemver_workspace_match(
     Some(supported && (matches || legacy_fresh))
 }
 
+/// A named workspace request can refer to the member's configured publication directory.
+pub(crate) fn matches_workspace_member<'a>(
+    config: &WorkspaceConfig,
+    name: &str,
+    range: &str,
+    target: &str,
+    mut members: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> bool {
+    members.any(|(id, member)| {
+        member["name"] == name
+            && link_directory(id, member) == target
+            && nonsemver_workspace_match(config, range, member["version"].as_str(), true)
+                .unwrap_or_else(|| {
+                    matches!(range, "^" | "~")
+                        || local_version_matches(config, range, member["version"].as_str())
+                })
+    })
+}
+
 fn link_directory(id: &str, package: &Value) -> String {
     let publish = &package["publishConfig"];
     if publish["linkDirectory"] != false
@@ -304,36 +323,26 @@ impl<'a> FrozenWorkspace<'a> {
         } else {
             let (package, range) = workspace_request(name, request);
             pinned_name.is_none_or(|n| n == package)
-                && self
-                    .links
-                    .by_name
-                    .get(package)
-                    .into_iter()
-                    .flatten()
-                    .any(|&id| {
-                        let member = &self.links.manifests[id];
-                        !(self.external_members.contains(id)
-                            && self
-                                .links
-                                .config
-                                .runner_semantics()
-                                .excludes_external_workspace_members())
-                            && link_directory(id, member) == target
-                            && nonsemver_workspace_match(
-                                self.links.config,
-                                range,
-                                member["version"].as_str(),
-                                true,
-                            )
-                            .unwrap_or_else(|| {
-                                matches!(range, "^" | "~")
-                                    || local_version_matches(
-                                        self.links.config,
-                                        range,
-                                        member["version"].as_str(),
-                                    )
-                            })
-                    })
+                && matches_workspace_member(
+                    self.links.config,
+                    package,
+                    range,
+                    &target,
+                    self.links
+                        .by_name
+                        .get(package)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&id| {
+                            let excluded = self.external_members.contains(id)
+                                && self
+                                    .links
+                                    .config
+                                    .runner_semantics()
+                                    .excludes_external_workspace_members();
+                            (!excluded).then(|| (id, &self.links.manifests[id]))
+                        }),
+                )
         }
     }
 

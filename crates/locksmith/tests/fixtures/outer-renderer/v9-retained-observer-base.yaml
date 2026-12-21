@@ -1,0 +1,92 @@
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+importers:
+  .: {}
+  apps/aaa-stable:
+    dependencies:
+      engine:
+        specifier: 3.0.0
+        version: 3.0.0
+      host:
+        specifier: 1.0.0
+        version: 1.0.0(renderer@1.0.0)
+      plugin:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      renderer:
+        specifier: 1.0.0
+        version: 1.0.0(engine@3.0.0)
+  apps/feature:
+    dependencies:
+      engine:
+        specifier: 3.0.0
+        version: 3.0.0
+      outside:
+        specifier: npm:renderer@1.0.0
+        version: renderer@1.0.0(engine@3.0.0)
+  apps/guard:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+  apps/keeper:
+    dependencies:
+      engine:
+        specifier: 3.0.0
+        version: 3.0.0
+      outside:
+        specifier: npm:renderer@1.0.0
+        version: renderer@1.0.0(engine@3.0.0)
+packages:
+  engine@2.0.0:
+    resolution:
+      integrity: sha512-eSA7XoVOaS4iyY8h5DGUTTP3+aLNef6lYEIGUiBD2qUsLufL2yCj6Vbw5oQVrSFbPzM8938BMd84iBVnVjr9hw==
+  engine@3.0.0:
+    resolution:
+      integrity: sha512-wvgDumHH+1pIdIT44gmdwzUq45voaSvCKwshmw8Y5VCtpQmTXTdvryemPcwEFsTHeCEwi2eU955L9MFWci+uww==
+  host@1.0.0:
+    resolution:
+      integrity: sha512-HWEXYTiT5GImyPAI108mnFDNBtaW5y+z4SM6xYmlgd3Ei5WFbIqxr8aeBul+qVpfHSnZ/my4lXY5JbzENQuVgw==
+    peerDependencies:
+      renderer: '*'
+  kernel@1.0.0:
+    resolution:
+      integrity: sha512-mUxh+F78+YNH+ndJilWddFMRF6+NA6A1sVlZgbwdDjRk8VfrBSQQLkGcsHjKTQl74Z5APZD7Q5XqElD8bk+9Tw==
+    peerDependencies:
+      plugin: '1'
+  observer@1.0.0:
+    resolution:
+      integrity: sha512-f32+tWvyqqEk9KZVONLyWvX9gu5EUyZejyXgogbn+/CuRf2pQ98g3XvJgihg5GX1kmFVvt+AJkjftr/8+d+LuQ==
+  plugin@1.0.0:
+    resolution:
+      integrity: sha512-IFGAPPj634uQI6gF+3DqKIm7+KjufwSrUwdQuwgQDZbc3JRVzEmyHXRk8jjIA38rMUk3vT6RQEL4kyK/uZV3fw==
+    peerDependencies:
+      host: '*'
+  renderer@1.0.0:
+    resolution:
+      integrity: sha512-B0OvsSOEbtc2o4wJFc7Zbiusxf/re0KPFmPBc5v9iSILPzqTdLXY395ba29mxbSA8VjS9NlDwGhMD5EUSUiW6w==
+    peerDependencies:
+      engine: '*'
+snapshots:
+  engine@2.0.0: {}
+  engine@3.0.0: {}
+  host@1.0.0(renderer@1.0.0):
+    dependencies:
+      renderer: 1.0.0(engine@3.0.0)
+  kernel@1.0.0(plugin@1.0.0):
+    dependencies:
+      plugin: 1.0.0(host@1.0.0)
+  observer@1.0.0(plugin@1.0.0):
+    dependencies:
+      kernel: 1.0.0(plugin@1.0.0)
+    transitivePeerDependencies:
+    - plugin
+  plugin@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0(renderer@1.0.0)
+  renderer@1.0.0(engine@3.0.0):
+    dependencies:
+      engine: 3.0.0

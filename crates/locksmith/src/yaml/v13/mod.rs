@@ -11,6 +11,7 @@ mod graph;
 mod packages;
 mod projects;
 mod write;
+pub(crate) use write::projected_selections;
 
 use crate::{LockfileError, Map, Value, model::schema};
 use graph::Instances;
@@ -33,6 +34,10 @@ const RECORDS: [&str; 6] = [
 
 fn invalid(message: impl std::fmt::Display) -> LockfileError {
     LockfileError::InvalidDocument(format!("lockfile 13.0: {message}"))
+}
+
+pub(crate) fn duplicate_snapshot(key: &str) -> LockfileError {
+    invalid(format!("duplicate snapshot {key}"))
 }
 
 fn object(value: Value, name: &str) -> Result<Object> {

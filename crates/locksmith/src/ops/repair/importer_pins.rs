@@ -353,6 +353,45 @@ fn update_catalog(
     Ok(())
 }
 
+/// A compatible cached version can survive a declaration change only if the
+/// runner also accepts it with the final consumers' recorded releases.
+pub(super) fn restore_catalog_releases(
+    result: &mut Cow<'_, Value>,
+    metadata: &resolve::metadata::ResolvedMetadata<'_>,
+    config: &WorkspaceConfig,
+) -> Result<(), LockfileError> {
+    if !config.runner_semantics().checks_catalog_release(false) || result.get("catalogs").is_none()
+    {
+        return Ok(());
+    }
+    let mut updates = Vec::new();
+    for ((slot, name), consumers) in catalog::consumers(result) {
+        let Some(entry) = result["catalogs"][slot].get(name) else {
+            continue;
+        };
+        let spec = metadata.catalog(slot, name).expect("configured catalog");
+        let mut releases = consumers.iter().filter_map(|(_, _, dep)| {
+            spec.shared_registry_release(name, dep["version"].as_str().expect("repaired importer"))
+        });
+        let Some(release) = releases.next() else {
+            continue;
+        };
+        if releases.any(|other| other != release) {
+            return Err(missing(
+                &["catalogs", slot, name],
+                "importers select different registry releases",
+            ));
+        }
+        if entry["version"] != release {
+            updates.push((slot.to_owned(), name.to_owned(), release.to_owned()));
+        }
+    }
+    for (slot, name, release) in updates {
+        result.to_mut()["catalogs"][slot][name]["version"] = release.into();
+    }
+    Ok(())
+}
+
 fn prune_catalogs(
     doc: &Value,
     result: &mut Cow<'_, Value>,

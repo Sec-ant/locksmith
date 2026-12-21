@@ -12,6 +12,7 @@ const BASE: &str = "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\
 const OURS: &str = include_str!("../fixtures/concurrent-additions/ours.yaml");
 const THEIRS: &str = include_str!("../fixtures/concurrent-additions/theirs.yaml");
 
+mod auto_peer_installs;
 mod conflict_installs;
 mod converged_installs;
 mod extension_installs;

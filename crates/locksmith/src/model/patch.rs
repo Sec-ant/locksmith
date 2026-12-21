@@ -546,3 +546,18 @@ pub(crate) fn records_match(document: &Value, expected: Option<&Value>) -> bool 
                 })
         })
 }
+
+pub(crate) fn matches_workspace(
+    document: &Value,
+    config: &crate::WorkspaceConfig,
+    contents: &std::collections::BTreeMap<String, String>,
+) -> Result<bool, LockfileError> {
+    let matches = |encoding| {
+        let expected = records(config, contents, encoding)?;
+        Ok::<_, LockfileError>(records_match(document, expected.as_ref()))
+    };
+    Ok(matches(config.patch_encoding)?
+        || config.pnpm_version.is_none()
+            && (matches(crate::PatchEncoding::Md5Base32WithPath)?
+                || matches(crate::PatchEncoding::Sha256)?))
+}

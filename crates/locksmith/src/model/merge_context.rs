@@ -72,7 +72,8 @@ impl MergeTarget {
 pub struct MergeContext<'a> {
     /// Branch with priority when compatible pins tie.
     pub target: MergeTarget,
-    /// Final package manifests keyed by importer path, including `.`.
+    /// Effective workspace manifests after package extensions and readPackage,
+    /// keyed by importer path, including `.`.
     pub manifests: &'a BTreeMap<String, Value>,
     /// Effective configurations for the common ancestor, first branch and second branch, in that order.
     pub configurations: [&'a crate::WorkspaceConfig; 3],

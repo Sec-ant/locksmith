@@ -4,59 +4,26 @@ use node_semver::{Range, Version};
 use serde::Serialize;
 use std::borrow::Cow;
 
-/// Package-manager policy for comparing a peer declaration with its provider.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Hash)]
-#[non_exhaustive]
-#[serde(rename_all = "camelCase")]
-pub enum PeerVersionMatching {
-    /// Standard npm semver, including its prerelease filtering.
-    #[default]
-    Semver,
-    /// Yarn-compatible peer comparison used by the pnpm 10 resolver.
-    Pnpm10,
-    /// pnpm 9 applies configured exceptions to displayed warnings only.
-    Pnpm9,
-    /// JS resolver with scheme ranges.
-    Pnpm11,
-    /// Native resolver and install-time peer check.
-    Pnpm12,
-    /// Native resolver after the strict peer-range validation boundary.
-    Pnpm12Strict,
-    /// Native resolver with the updated wildcard comparator bounds.
-    Pnpm12UpdatedWildcards,
-    /// Report a definite result when all supported resolvers agree.
-    Unspecified,
-}
-impl PeerVersionMatching {
-    /// Select the matching policy for a pnpm release, or compare across supported policies when unspecified.
-    #[must_use]
-    pub fn for_pnpm(version: Option<&node_semver::Version>) -> Self {
-        match version.map(|v| v.major()) {
-            Some(9) => Self::Pnpm9,
-            Some(10) => Self::Pnpm10,
-            Some(11) => Self::Pnpm11,
-            Some(12 | 13)
-                if crate::model::config::RunnerSemantics::for_version(version)
-                    .updated_native_wildcards() =>
-            {
-                Self::Pnpm12UpdatedWildcards
-            }
-            Some(12)
-                if crate::model::config::RunnerSemantics::for_version(version)
-                    .strict_native_semver_ranges() =>
-            {
-                Self::Pnpm12Strict
-            }
-            Some(12) => Self::Pnpm12,
-            _ => Self::Unspecified,
-        }
-    }
+mod provider_version;
 
+pub(crate) use crate::model::config::PeerVersionMatching;
+
+impl PeerVersionMatching {
     fn native(self) -> bool {
         matches!(
             self,
-            Self::Pnpm12 | Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards
+            Self::Pnpm12
+                | Self::Pnpm12Initial
+                | Self::Pnpm12BeforeTarballVersions
+                | Self::Pnpm12Strict
+                | Self::Pnpm12UpdatedWildcards
         )
+    }
+
+    /// Native pnpm accepts a literal wildcard for a bound local package even
+    /// when its manifest version is absent or unparsable.
+    pub(crate) fn accepts_unversioned_provider(self, range: &str) -> bool {
+        self.native() && range == "*"
     }
 
     fn parse_range(self, text: &str) -> Option<Alternative> {
@@ -142,21 +109,33 @@ impl PeerRange {
         self.0.iter().all(|r| r.accepts(version, true))
     }
 
+    pub(crate) fn reports_out_of_range(&self, version: &Version) -> bool {
+        matches!(
+            self.check(version),
+            Some((PeerStatus::OutOfRange, Disposition::Rejected, _))
+        )
+    }
+
     pub(crate) fn check(
         &self,
         version: &Version,
     ) -> Option<(PeerStatus, Disposition, Option<UnknownReason>)> {
-        let mut outcomes = self.0.iter().map(|r| r.check(version));
-        let first = outcomes.next().expect("at least one resolver policy");
-        if outcomes.all(|other| other == first) {
-            first
-        } else {
-            Some((
-                PeerStatus::Unknown,
-                Disposition::Unknown,
-                Some(UnknownReason::PackageManager),
-            ))
-        }
+        consensus(self.0.iter().map(|r| r.check(version)))
+    }
+}
+
+type Outcome = Option<(PeerStatus, Disposition, Option<UnknownReason>)>;
+
+fn consensus(mut outcomes: impl Iterator<Item = Outcome>) -> Outcome {
+    let first = outcomes.next().expect("at least one resolver policy");
+    if outcomes.all(|other| other == first) {
+        first
+    } else {
+        Some((
+            PeerStatus::Unknown,
+            Disposition::Unknown,
+            Some(UnknownReason::PackageManager),
+        ))
     }
 }
 
@@ -169,13 +148,7 @@ struct ParsedRange {
 
 impl ParsedRange {
     fn new(wanted: &str, mode: PeerVersionMatching) -> Self {
-        let schemes = matches!(
-            mode,
-            PeerVersionMatching::Pnpm11
-                | PeerVersionMatching::Pnpm12
-                | PeerVersionMatching::Pnpm12Strict
-                | PeerVersionMatching::Pnpm12UpdatedWildcards
-        );
+        let schemes = mode == PeerVersionMatching::Pnpm11 || mode.native();
         // The older JS resolver strips exactly one leading workspace: prefix.
         let wanted = if schemes {
             wanted

@@ -1,3 +1,5 @@
+mod workspace_links;
+
 use super::{change, fixture, lock, parse};
 use locksmith::{Lockfile, LockfileError, ManifestChange, converge};
 use serde_json::{Value, json};

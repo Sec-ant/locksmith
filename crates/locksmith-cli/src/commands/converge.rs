@@ -236,7 +236,12 @@ pub(super) fn run(
         working.pnpm_version.as_ref(),
         ui,
         |registry| {
-            let result = locksmith::converge_in(
+            let converge = if work_hooks.reads_packages() {
+                locksmith::converge_in_with_read_package
+            } else {
+                locksmith::converge_in
+            };
+            let result = converge(
                 locksmith::FileRoots {
                     lockfile_dir: &lockfile_dir,
                     home_dir: home.as_deref(),
@@ -262,6 +267,33 @@ pub(super) fn run(
     )?;
     work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
+    if ui.verbose && !ui.quiet {
+        let base = baseline.project().expect("checked baseline project");
+        let [
+            (raw, raw_existing, raw_packages),
+            (kept, kept_existing, kept_packages),
+        ] = [&candidate, &result].map(|lock| {
+            let project = lock.project().expect("checked project");
+            let added = |section: &'static str| {
+                project[section]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|rows| rows.keys())
+                    .filter(move |key| base[section].get(*key).is_none())
+            };
+            let mut snapshots = 0;
+            let mut existing = 0;
+            for key in added("snapshots") {
+                snapshots += 1;
+                existing +=
+                    usize::from(base["packages"].get(locksmith::package_key(key)).is_some());
+            }
+            (snapshots, existing, added("packages").count())
+        });
+        ui.verbose(format!(
+            "convergence relative to baseline: snapshots added {raw} -> {kept}, of existing releases {raw_existing} -> {kept_existing}, packages added {raw_packages} -> {kept_packages}"
+        ));
+    }
     Ok((
         original_working,
         result,

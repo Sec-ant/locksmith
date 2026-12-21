@@ -70,7 +70,7 @@ Omit `--apply` to preview the Git commands. Use `--allow-network` to enable regi
 
 If a nested lockfile references sibling packages, run `locksmith driver setup --apply --workspace-root .` from their common ancestor inside the Git worktree. The default boundary is the directory containing each lockfile.
 
-During merges and rebases, Git calls the driver when the lockfile needs a three-way merge. The driver keeps a clean text merge when it can verify the records, dependency graph, workspace declarations and peer policy. This preserves compatible one-sided upgrades and comments. If the text conflicts, a check fails or an active `pnpmfile` requires hook execution, locksmith resolves dependencies using the original three lockfiles and the merged workspace. Mainline preference breaks ties during that resolution. For hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
+During merges and rebases, Git calls the driver when the lockfile needs a three-way merge. The driver validates a clean text merge against the merged workspace. New dependency subtrees can reuse compatible ordinary dependencies and automatically installed peers from the preferred branch. The driver preserves one-sided importer upgrades and returns the original text, including comments, when the graph needs no edits. If the text conflicts, a check fails or an active `pnpmfile` requires hook execution, locksmith resolves dependencies using the original three lockfiles and the merged workspace. Mainline preference breaks ties during that resolution. For hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
 
 By default, the driver treats `origin/HEAD` as mainline and falls back to `ours` on ties. Override the mainline ref per clone with:
 
@@ -89,7 +89,7 @@ pnpm exec locksmith converge origin/main --diff
 pnpm exec locksmith converge origin/main --write
 ```
 
-`converge` keeps the changes your edit requires and restores earlier versions and peer bindings wherever the new declarations still accept them. Both the baseline lockfile and the installed lockfile must match the manifests and settings they came from. Convergence includes generated workspace members that match the workspace globs and appear in either lockfile. When Git has no earlier manifest for an importer, the baseline importer supplies its post-override specifiers. Use `--check` in CI to exit with `1` if the lockfile can be converged further. See the [convergence design](/docs/design.md#4-converge) for selection rules and a worked example.
+`converge` keeps the changes your edit requires and restores earlier versions and peer bindings wherever the new declarations still accept them. Both the baseline lockfile and the installed lockfile must match the manifests and settings they came from. Convergence includes generated workspace members that match the workspace globs and appear in either lockfile. When Git has no earlier manifest for an importer, the baseline importer supplies its post-override specifiers. Use `--verbose` to compare the number of new snapshots and package releases before and after convergence, including how many new snapshots use a release already in the baseline. Use `--check` in CI to exit with `1` if the lockfile can be converged further. See the [convergence design](/docs/design.md#4-converge) for selection rules and a worked example.
 
 ## Repair an already merged lockfile
 
@@ -142,7 +142,7 @@ out of range  react-dom@18.3.1 requires react ^18.3.1, bound to react 19.0.0
   packages/ui -> react-dom@18.3.1(react@19.0.0)
 ```
 
-Inspection runs offline against the lockfile and adjacent workspace settings. It applies peer rules returned by the workspace's `updateConfig` hook and reads linked provider manifests from disk (including linked directories outside workspace members). For a standalone lockfile, pass `--pnpm-version` (for example `--pnpm-version 10.33.2`) to select the peer resolver policy explicitly.
+Inspection runs offline against the lockfile and adjacent workspace settings and applies peer rules returned by the workspace's `updateConfig` hook. For a linked provider or a local `file:` directory with no version in the lockfile, it reads `package.json` from the directory the consumer loads. This includes publish directories inside the inspection boundary, even when they are outside the workspace member list. For a standalone lockfile, pass `--pnpm-version` (for example `--pnpm-version 10.33.2`) to select the peer resolver policy explicitly.
 
 For pnpm 12, JSON reports keep `peerPolicy` set to `pnpm12`. The optional `peerRangePolicy` field distinguishes `pnpm12Strict` (12.22–12.27) from `pnpm12UpdatedWildcards` (12.28 and later in the 12.x line). Earlier versions use the original pnpm 12 rules and omit the field.
 

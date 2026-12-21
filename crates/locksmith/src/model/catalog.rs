@@ -160,8 +160,25 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
             if pin_matches(document, name, Some(self.effective), version, reference) {
                 return true;
             }
+            if self.shared_registry_release(name, reference).is_some() {
+                return false;
+            }
         }
         self.range_accepts(name, reference)
+    }
+
+    /// The release this runner compares with the catalog header on frozen install.
+    pub(crate) fn shared_registry_release<'p>(
+        self,
+        name: &str,
+        reference: &'p str,
+    ) -> Option<&'p str> {
+        let raw = pin::package_key(reference);
+        let target = pin::alias(self.effective).map_or(name, |(target, _)| target);
+        let release = pin::version_from_pin(name, target, raw)?;
+        (self.runner.checks_catalog_release(raw != release)
+            && crate::DependencyVersion::parse(release, self.runner).is_some())
+        .then_some(release)
     }
 
     pub(crate) fn target_range(self, name: &'a str) -> (&'a str, &'a str) {

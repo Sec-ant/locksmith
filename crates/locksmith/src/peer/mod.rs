@@ -14,6 +14,7 @@ mod index;
 mod providers;
 pub(crate) mod range;
 mod rebind;
+mod rules;
 mod three_way;
 
 pub(crate) use bindings::optional_requirement;
@@ -25,9 +26,9 @@ pub(crate) use identity::{
 pub(crate) use index::PeerIndex;
 use index::WorkspaceLinks;
 pub(crate) use providers::{
-    alias_version_order, bound_reference, canonical_binding, canonical_providers,
+    BindingName, alias_version_order, bound_reference, canonical_binding, canonical_providers,
     file_alias_needs_witness, importer_providers, importer_providers_from, importer_scope,
-    peer_provider_subset,
+    peer_provider_subset, snapshot_binding,
 };
 pub(crate) use rebind::same_releases;
 

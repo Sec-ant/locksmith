@@ -436,6 +436,7 @@ impl RepairInput {
             }
         }
         importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
+        importer_pins::restore_catalog_releases(&mut result, &metadata, context.configuration)?;
         if context.no_orphans {
             let scope = graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?;
             let closure = scope.into_closure();

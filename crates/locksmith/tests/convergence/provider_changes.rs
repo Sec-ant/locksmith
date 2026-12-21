@@ -1,6 +1,17 @@
+mod catalog_adapter;
 use super::{change, lock, parse};
 use locksmith::{LockfileError, converge};
 use serde_json::json;
+
+mod auto_peers;
+mod cyclic_scope;
+mod hashed_cycle_reader;
+mod migration_siblings;
+mod outer_renderer;
+mod platform;
+mod projected_reader;
+mod recorded_cycle;
+mod sibling_providers;
 
 #[test]
 fn convergence_minimizes_provider_changes_across_two_consumers() {
@@ -126,6 +137,70 @@ fn adding_a_consumer_preserves_unaffected_peer_bindings_below_a_shared_release()
     assert_eq!(
         doc["snapshots"]["parent@1.0.0"]["dependencies"]["adapter"],
         "1.0.0"
+    );
+}
+
+#[test]
+fn a_new_consumer_keeps_the_shared_tools_compatible_reader_and_its_server_feature() {
+    let tools = json!({"dependencies":{"tools":{"specifier":"1.0.0","version":"1.0.0"}}});
+    let make = |installed: bool| {
+        let engine = if installed { "1.0.0" } else { "2.0.0" };
+        let reader = format!("1.0.0(engine@{engine})");
+        let server = if installed {
+            "1.0.0(feature@1.0.0)"
+        } else {
+            "1.0.0"
+        };
+        let added = if installed { tools.clone() } else { json!({}) };
+        let mut graph = lock(
+            json!({"stable":tools,"added":added}),
+            json!({
+                "tools@1.0.0":{"dependencies":{"reader":reader,"server":server}},
+                (format!("reader@{reader}")):{"optionalDependencies":{"engine":engine}},
+                (format!("engine@{engine}")):{},
+                (format!("server@{server}")):{}
+            }),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        graph["packages"]["reader@1.0.0"]["peerDependencies"] = json!({"engine":"^1"});
+        graph["packages"]["reader@1.0.0"]["peerDependenciesMeta"] =
+            json!({"engine":{"optional":true}});
+        graph["packages"]["server@1.0.0"]["peerDependencies"] = json!({"feature":"^1"});
+        graph["packages"]["server@1.0.0"]["peerDependenciesMeta"] =
+            json!({"feature":{"optional":true}});
+        if installed {
+            graph["packages"]["feature@1.0.0"] =
+                json!({"resolution":{"integrity":"sha512-feature"}});
+            graph["snapshots"]["feature@1.0.0"] = json!({});
+            graph["snapshots"][format!("server@{server}")]["optionalDependencies"] =
+                json!({"feature":"1.0.0"});
+        }
+        parse(graph)
+    };
+    let (baseline, installed) = (make(false), make(true));
+    let before = json!({});
+    let after = json!({"dependencies":{"tools":"1.0.0"}});
+    let changes = [change("added", &before, &after)];
+    let output = converge(&baseline, &installed, &changes, Default::default()).unwrap();
+    output.validate(Default::default()).unwrap();
+    let project = output.project().unwrap();
+    for id in ["stable", "added"] {
+        assert_eq!(project["importers"][id], tools);
+    }
+    let children = &project["snapshots"]["tools@1.0.0"]["dependencies"];
+    for (name, peer) in [("reader", "engine"), ("server", "feature")] {
+        let selected = children[name].as_str().unwrap();
+        assert_eq!(
+            project["snapshots"][format!("{name}@{selected}")]["optionalDependencies"][peer],
+            "1.0.0"
+        );
+    }
+    assert!(
+        converge(&baseline, &output, &changes, Default::default())
+            .unwrap()
+            .documents_equal(&output)
     );
 }
 
@@ -1152,5 +1227,70 @@ fn installed_retry_preserves_only_witnessed_baseline_orphan_subtrees() {
             document["packages"][child], donor["packages"][child],
             "{source}"
         );
+    }
+}
+
+#[test]
+fn new_subtree_reuses_only_an_unconstrained_automatic_peer() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let mut config = WorkspaceConfig::default();
+    config.resolution.lock.dedupe_peers = true;
+    let options = ConvergeOptions {
+        configuration: Some(&config),
+        ..Default::default()
+    };
+    for (explicit, range) in [(false, ">=1"), (true, ">=1"), (false, "^2")] {
+        let before = json!({"dependencies":{"widget":"1.0.0"}});
+        let mut after = before.clone();
+        after["dependencies"]["bundle"] = "2.0.0".into();
+        let base = json!({
+            "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0(host@1.0.0)"}}}},
+            "packages":{"widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"host":range}},
+                        "host@1.0.0":{"resolution":{"integrity":"sha512-first"}}},
+            "snapshots":{"widget@1.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0"}},"host@1.0.0":{}}
+        });
+        let mut installed = base.clone();
+        let bundle = |host: &str| {
+            if explicit {
+                "2.0.0".to_owned()
+            } else {
+                format!("2.0.0(host@{host})")
+            }
+        };
+        installed["importers"]["."]["dependencies"]["bundle"] =
+            json!({"specifier":"2.0.0","version":bundle("2.0.0")});
+        installed["packages"]["host@2.0.0"] = json!({"resolution":{"integrity":"sha512-second"}});
+        installed["packages"]["bundle@2.0.0"] = json!({"resolution":{"integrity":"sha512-bundle"}});
+        installed["snapshots"]["host@2.0.0"] = json!({});
+        installed["snapshots"]["widget@1.0.0(host@2.0.0)"] =
+            json!({"dependencies":{"host":"2.0.0"}});
+        let mut subtree = json!({"dependencies":{"widget":"1.0.0(host@2.0.0)"}});
+        if explicit {
+            subtree["dependencies"]["host"] = "2.0.0".into();
+        } else {
+            subtree["transitivePeerDependencies"] = json!(["host"]);
+        }
+        installed["snapshots"][format!("bundle@{}", bundle("2.0.0"))] = subtree;
+        let result = converge(
+            &parse(base),
+            &parse(installed),
+            &[change(".", &before, &after)],
+            options,
+        )
+        .unwrap();
+        let doc = result.project().unwrap();
+        let keep_installed = explicit || range == "^2";
+        let host = if keep_installed { "2.0.0" } else { "1.0.0" };
+        let bundle = bundle(host);
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["bundle"]["version"],
+            bundle
+        );
+        assert_eq!(
+            doc["snapshots"][format!("bundle@{bundle}")]["dependencies"]["widget"],
+            format!("1.0.0(host@{host})")
+        );
+        assert_eq!(doc["packages"].get("host@2.0.0").is_some(), keep_installed);
     }
 }

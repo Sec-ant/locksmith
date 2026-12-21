@@ -1,0 +1,108 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"addMissingPeerTypes": true,
+		"autoDedupe": true,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {},
+
+		"apps/archive": {
+			"dependencies": {
+				"clock": "1.5.0",
+				"panel": "1.0.0",
+				"scroll": "1.1.0",
+			},
+		},
+
+		"apps/feature": {
+			"dependencies": {
+				"sdk": "1.0.0",
+			},
+		},
+
+		"apps/tools": {
+			"dependencies": {
+				"compat": "1.0.0",
+				"spare": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"clock@1.0.0": {
+			"integrity": "sha512-jnwupjk/7K4VkrcI3KaRtISIO6hQKAimwas9A4BM4hUnHBp1+sdPcgtgluAYaJCzv2vYRx2U0WGPsUTTJb4HcA==",
+		},
+
+		"clock@1.5.0": {
+			"integrity": "sha512-m5/AL9cwaqfgvJUsaKevlURb9qPOn9ajyxe0gugFxB/nnviCWe5NPfXO4FgSrh30Csy11zM+9fjH1bhcJH3u5A==",
+		},
+
+		"compat@1.0.0": {
+			"integrity": "sha512-/eRqCIVYHl0ElzIWozxwSCAYivk9uLu8Q1v2ZbjEj4xHWGXQvuetnvlCTYJZnIzvQBWRhjC5BOqJyVSt3xQeYA==",
+			"dependencies": {
+				"scroll": "1.0.0",
+			},
+		},
+
+		"panel@1.0.0": {
+			"integrity": "sha512-IoFqLwh6In1UwuWm+NKLGqIlV6lTjmBLAjFxNuGOjwWikAGAFL09ckRV3cIeSB6q7RrflCT6jaf5kQcTQRonxg==",
+			"peerDependencies": {
+				"@types/clock": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"@types/scroll": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"clock": {
+					"specifier": "*",
+					"version": "1.5.0",
+				},
+				"scroll": {
+					"specifier": "^1",
+					"version": "1.1.0",
+				},
+			},
+		},
+
+		"scroll@1.0.0": {
+			"integrity": "sha512-gH+Ha7VCXb7qpFO4lclkbdXwv0Rxt10v5zvWHcD4xqndImaldS1F3VqYJt8nui6YUoJUJRBrjtgfR1DhS53SjA==",
+		},
+
+		"scroll@1.1.0": {
+			"integrity": "sha512-ULdCYGsG6KVF26S+jlg91eO9hVSY7hGdIv9mB+HqDc4JfbV3xfW2LKHyo3UdYhjLZ5S1Ncg65qXv7nF646YK+w==",
+		},
+
+		"sdk@1.0.0": {
+			"integrity": "sha512-g7OoA6SaHwI74x1T7j/eMhvyg+ufWaFSjprPWKobfqdjHCjEv8eh5WzAy+R5lgqUof8G59byJOsQaSZImYjTfw==",
+			"peerDependencies": {
+				"clock": {
+					"version": "1.5.0",
+					"below": true,
+				},
+				"scroll": {
+					"version": "1.1.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"panel": "1.0.0",
+			},
+		},
+
+		"spare@1.0.0": {
+			"integrity": "sha512-zfTnr5t1Olc+5QRwg+KqbzLwfPSktkhZmoOcaB7ZtawwpO7vzGvNothNkXdvqqE5XHqlIGqFkjsenbpshI/cag==",
+			"dependencies": {
+				"clock": "1.0.0",
+			},
+		},
+	},
+}

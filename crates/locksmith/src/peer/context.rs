@@ -16,6 +16,111 @@ use super::{
 };
 
 impl<'a> Merger<'a> {
+    // An actual v13 selection can witness a shortened identity directly.
+    // The v9 encoding checks below only rule out a match. The caller still
+    // recovers the independently observed bindings before accepting it.
+    fn verifies_v9_suffix(&self, side: usize) -> bool {
+        self.documents[side].is_some_and(|doc| !crate::model::schema::is_v13(doc))
+    }
+
+    pub(crate) fn records_different_releases(
+        &self,
+        (left, a): (usize, &str),
+        (right, b): (usize, &str),
+        config: &crate::WorkspaceConfig,
+    ) -> bool {
+        if a == b || !self.verifies_v9_suffix(left) || !self.verifies_v9_suffix(right) {
+            return false;
+        }
+        let (Some(before), Some(after)) = (context(a), context(b)) else {
+            return false;
+        };
+        before.into_iter().any(|(name, v)| {
+            after.get(name).is_some_and(|w| {
+                let [p, q] = [v, *w].map(pin::package_key);
+                p != q
+                    && config.valid_version(p)
+                    && config.valid_version(q)
+                    && ![(left, v), (right, *w)].into_iter().any(|(side, token)| {
+                        self.index
+                            .links(side)
+                            .get(name)
+                            .is_some_and(|links| links.contains_key(token))
+                    })
+            })
+        })
+    }
+
+    /// A matching v9 digest still requires concrete provider evidence from
+    /// the snapshot's graph.
+    pub(crate) fn admits_hash(
+        &self,
+        side: usize,
+        key: &str,
+        known: &BTreeMap<String, String>,
+    ) -> bool {
+        if !self.verifies_v9_suffix(side) {
+            return true;
+        }
+        let suffix = &key[pin::package_key(key).len()..];
+        let Some(raw) = crate::model::patch::split_suffix(suffix)
+            .ok()
+            .and_then(|s| s.peers.strip_prefix('(')?.strip_suffix(')'))
+        else {
+            return true;
+        };
+        let Some(style) = HashStyle::recognize(raw) else {
+            return true;
+        };
+        let doc = self.documents[side].expect("source of the recorded snapshot");
+        [false, true].into_iter().any(|flat| {
+            bindings::matching_encoding(
+                &self.binding_graphs[side].cycles,
+                doc,
+                key,
+                known,
+                flat,
+                Some(style),
+                raw,
+            )
+            .is_some()
+        })
+    }
+
+    /// Concrete providers recorded for this instance. A flattened release can
+    /// admit multiple nested providers, which cannot witness a substitution.
+    pub(crate) fn recorded_bindings(
+        &mut self,
+        side: usize,
+        key: &str,
+    ) -> Option<std::rc::Rc<BTreeMap<String, String>>> {
+        let doc = self.documents[side]?;
+        let context = if self.binding_graphs[side]
+            .selections
+            .is_some_and(|table| table.contains_key(key))
+        {
+            bindings(
+                doc,
+                &mut self.binding_graphs[side],
+                key,
+                self.index.links(side),
+                None,
+            )?
+        } else {
+            let suffix = &key[pin::package_key(key).len()..];
+            bindings::observed_bindings(
+                doc,
+                &mut self.binding_graphs[side],
+                key,
+                suffix,
+                self.index.links(side),
+                None,
+                None,
+            )?
+        };
+        context.versions_only.is_empty().then_some(context.peers)
+    }
+
     /// Confirm a suffix against dependency records without treating the suffix
     /// itself as the source of its peer bindings.
     pub(crate) fn witnesses_recorded_peer_suffix(
@@ -162,6 +267,30 @@ impl<'a> Merger<'a> {
             bindings.remove(target);
         }
         Some(bindings)
+    }
+
+    /// Every direct consumer and forwarding parent supplies this alias with
+    /// the exact locked reference, using the workspace root when inherited.
+    pub(crate) fn owners_supply_fallback(
+        &mut self,
+        side: usize,
+        key: &str,
+        name: &str,
+        reference: &str,
+        specifier: &str,
+        config: &crate::WorkspaceConfig,
+    ) -> bool {
+        self.documents[side].is_some_and(|doc| {
+            !self.origins.contains_key(key)
+                && crate::model::catalog::accepts_pin(name, specifier, reference, doc, config)
+                && self.binding_graphs[side].owners_supply_fallback(
+                    doc,
+                    key,
+                    name,
+                    reference,
+                    config.resolution.workspace_root_peers,
+                )
+        })
     }
 
     /// Every direct consumer pins this release, or automatic installation

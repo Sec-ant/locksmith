@@ -26,21 +26,32 @@ impl ContextualMerge<'_> {
     /// # Errors
     /// Returns the contextual errors described by [`crate::merge`].
     pub fn merge(&self, context: &MergeContext<'_>) -> Result<Lockfile, LockfileError> {
-        self.merge_inner(context, Default::default())
+        self.merge_inner(context, Default::default(), self.selection(None))
+    }
+
+    fn selection<'a>(
+        &self,
+        accepts_fold: Option<&'a crate::FoldPublicationCheck<'a>>,
+    ) -> crate::resolve::MergeSelection<'a> {
+        crate::resolve::MergeSelection {
+            bootstrap: self.bootstrap,
+            accepts_fold,
+        }
     }
 
     fn merge_inner(
         &self,
         context: &MergeContext<'_>,
         directories: crate::resolve::directories::Inputs<'_>,
+        selection: crate::resolve::MergeSelection<'_>,
     ) -> Result<Lockfile, LockfileError> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] => crate::resolve::resolve([b, o, t], context, self.bootstrap, directories),
-            inputs => alternatives::resolve(inputs, context, self.bootstrap, directories),
+            ] => crate::resolve::resolve([b, o, t], context, selection, directories),
+            inputs => alternatives::resolve(inputs, context, selection, directories),
         }
     }
 
@@ -53,7 +64,7 @@ impl ContextualMerge<'_> {
         &self,
         context: &MergeContext<'_>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
-        self.requests(context, Default::default(), true)
+        self.requests(context, Default::default(), true, self.selection(None))
     }
 
     /// Merge using effective manifests for linked directories outside the member set.
@@ -68,6 +79,21 @@ impl ContextualMerge<'_> {
         lockfile_dir: &std::path::Path,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
+        self.merge_with_verified_subtrees(context, lockfile_dir, read_linked, None)
+    }
+
+    /// Merge with linked manifests and an optional publication check on subtree reuse.
+    /// A rejected fold keeps the normally resolved graph for the caller's final validation.
+    ///
+    /// # Errors
+    /// Propagates publication-check errors and the errors of [`Self::merge_with_linked_manifests`].
+    pub fn merge_with_verified_subtrees(
+        &self,
+        context: &MergeContext<'_>,
+        lockfile_dir: &std::path::Path,
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+        accepts_fold: Option<&crate::FoldPublicationCheck<'_>>,
+    ) -> Result<Lockfile, Vec<LockfileError>> {
         self.requests(
             context,
             crate::resolve::directories::Inputs {
@@ -75,6 +101,7 @@ impl ContextualMerge<'_> {
                 read_linked: Some(&read_linked),
             },
             context.registry.is_some(),
+            self.selection(accepts_fold),
         )
     }
 
@@ -83,26 +110,63 @@ impl ContextualMerge<'_> {
         context: &MergeContext<'_>,
         directories: crate::resolve::directories::Inputs<'_>,
         collect: bool,
+        selection: crate::resolve::MergeSelection<'_>,
     ) -> Result<Lockfile, Vec<LockfileError>> {
         match self.inputs {
             [
                 MergeInput::Parsed(b),
                 MergeInput::Parsed(o),
                 MergeInput::Parsed(t),
-            ] if collect => crate::resolve::resolve_with_requests(
-                [b, o, t],
-                context,
-                self.bootstrap,
-                directories,
-            ),
+            ] if collect => {
+                crate::resolve::resolve_with_requests([b, o, t], context, selection, directories)
+            }
             _ => self
-                .merge_inner(context, directories)
+                .merge_inner(context, directories, selection)
                 .map_err(|error| vec![error]),
         }
     }
 }
 
 impl MergeContext<'_> {
+    /// Validate Git's clean text merge and reuse compatible subtrees from
+    /// the preferred parent. Pass the common ancestor, ours, and theirs in that order.
+    /// A borrowed result preserves the original YAML.
+    /// `None` means the candidate needs resolution from the three inputs.
+    ///
+    /// # Errors
+    /// Returns a workspace or graph error when the candidate cannot be verified.
+    pub fn resolve_candidate<'a>(
+        &self,
+        candidate: &'a Lockfile,
+        [base, ours, theirs]: [&Lockfile; 3],
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+    ) -> Result<Option<Cow<'a, Lockfile>>, LockfileError> {
+        let parents = [ours, theirs];
+        let Some(required) =
+            self.witnessed_candidate(candidate, Some(base), parents, &read_linked)?
+        else {
+            return Ok(None);
+        };
+        let mut result = candidate.clone();
+        let sources = match self.target {
+            crate::MergeTarget::Ours => parents,
+            crate::MergeTarget::Theirs => [parents[1], parents[0]],
+        };
+        if !self.fold_toward_target(&mut result, sources)? || !required.preserved(&result, parents)
+        {
+            return Ok(Some(Cow::Borrowed(candidate)));
+        }
+        result.validate_workspace(
+            self.manifests,
+            &BTreeSet::new(),
+            self.configuration,
+            self.patches,
+            crate::ValidateOptions::default(),
+            read_linked,
+        )?;
+        Ok(Some(Cow::Owned(result)))
+    }
+
     /// Check a text merge against the final workspace and its parsed parents
     /// (ours, theirs). The caller still applies peer policy. A rejected candidate
     /// needs resolution from the original inputs.
@@ -112,18 +176,30 @@ impl MergeContext<'_> {
     pub fn accepts_candidate(
         &self,
         candidate: &Lockfile,
-        [ours, theirs]: [&Lockfile; 2],
+        parents: [&Lockfile; 2],
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<bool, LockfileError> {
+        Ok(self
+            .witnessed_candidate(candidate, None, parents, read_linked)?
+            .is_some())
+    }
+
+    fn witnessed_candidate(
+        &self,
+        candidate: &Lockfile,
+        ancestor: Option<&Lockfile>,
+        parents @ [ours, theirs]: [&Lockfile; 2],
+        read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
+    ) -> Result<Option<crate::resolve::PeerSources>, LockfileError> {
         if self.configuration.resolution.has_pnpmfile()
             || !ours.same_document(theirs, DocumentKind::Environment)
             || !candidate.same_document(ours, DocumentKind::Environment)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let [doc, left, right] = crate::resolve::project_documents([candidate, ours, theirs])?;
         if !self.inherited_records((candidate, doc), [(ours, left), (theirs, right)]) {
-            return Ok(false);
+            return Ok(None);
         }
         candidate.validate_workspace(
             self.manifests,
@@ -135,7 +211,16 @@ impl MergeContext<'_> {
         )?;
         // Required paths can appear or disappear even when neither parent
         // changed the snapshot itself.
-        graph::optional_flags_match(doc)
+        if !graph::optional_flags_match(doc)? {
+            return Ok(None);
+        }
+        let Ok(required) = crate::resolve::PeerSources::adopted(ancestor, parents, candidate, self)
+        else {
+            // A clean text merge can still splice two incompatible file peers.
+            // Ask the full resolver to report the conflicting source evidence.
+            return Ok(None);
+        };
+        Ok(required.preserved(candidate, parents).then_some(required))
     }
 
     // A whole record can still carry an old pin. Check the rules of the
@@ -394,7 +479,7 @@ fn three_way(
     }
     let mut merged = Lockfile::with_documents(documents, &[ours, theirs, base]);
     for kind in [DocumentKind::Environment, DocumentKind::Project] {
-        merged.merge_peer_bindings(kind, [base, ours, theirs])?;
+        merged.merge_peer_bindings(kind, [base, ours, theirs], false)?;
     }
     merged.rekey_merged_v13()?;
     Ok(merged)

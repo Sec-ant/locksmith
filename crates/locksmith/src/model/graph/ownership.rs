@@ -108,11 +108,63 @@ pub(crate) struct ReverseOwners<'doc> {
 }
 
 impl<'doc> ReverseOwners<'doc> {
+    pub(crate) fn parents_of(&self, key: &str) -> impl Iterator<Item = &'doc str> + '_ {
+        self.parents.get(key).into_iter().flatten().copied()
+    }
+
+    pub(crate) fn importers_of(&self, key: &str) -> impl Iterator<Item = &'doc str> + '_ {
+        self.roots.get(key).into_iter().flatten().copied()
+    }
+
+    pub(crate) fn with_selections(
+        document: &'doc Value,
+        selections: Option<&'doc super::PeerSelections>,
+    ) -> Self {
+        Self::from_roots(
+            document,
+            section(document, "importers"),
+            |_, _| true,
+            selections,
+            None,
+        )
+    }
+
+    /// Include callers in disconnected snapshot branches when deciding whether
+    /// deleting a physical record would change any retained reference.
+    pub(crate) fn including_orphans(
+        document: &'doc Value,
+        selections: Option<&'doc super::PeerSelections>,
+    ) -> Self {
+        Self::from_roots(
+            document,
+            section(document, "importers"),
+            |_, _| true,
+            selections,
+            section(document, "snapshots"),
+        )
+    }
+
     fn new(document: &'doc Value) -> Self {
         Self::through(document, |_, _| true)
     }
 
     pub(crate) fn through(document: &'doc Value, include: impl Fn(&str, &str) -> bool) -> Self {
+        Self::from_roots(
+            document,
+            section(document, "importers"),
+            include,
+            None,
+            None,
+        )
+    }
+
+    fn from_roots(
+        document: &'doc Value,
+        importers: Option<&'doc serde_json::Map<String, Value>>,
+        include: impl Fn(&str, &str) -> bool,
+        selections: Option<&'doc super::PeerSelections>,
+        snapshot_roots: Option<&'doc serde_json::Map<String, Value>>,
+    ) -> Self {
         let snapshots = section(document, "snapshots");
         let mut roots: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -122,7 +174,13 @@ impl<'doc> ReverseOwners<'doc> {
         let mut ignored = Vec::new();
         let mut root_edges = 0usize;
         let mut edges = 0usize;
-        for (id, record) in section(document, "importers").into_iter().flatten() {
+        if let Some(records) = snapshot_roots {
+            for key in records.keys() {
+                nodes.insert(key.as_str());
+                pending.push(key.as_str());
+            }
+        }
+        for (id, record) in importers.into_iter().flatten() {
             record_edges(
                 snapshots,
                 "importers",
@@ -141,6 +199,16 @@ impl<'doc> ReverseOwners<'doc> {
         }
         while let Some(key) = pending.pop() {
             let record = &snapshots.expect("resolved snapshot map")[key];
+            let mut add = |alias: &str, child: &'doc str| {
+                if !include(key, alias) {
+                    return;
+                }
+                parents.entry(child).or_default().push(key);
+                edges = edges.saturating_add(1);
+                if nodes.insert(child) {
+                    pending.push(child);
+                }
+            };
             record_edges(
                 snapshots,
                 "snapshots",
@@ -148,20 +216,22 @@ impl<'doc> ReverseOwners<'doc> {
                 record,
                 &mut scratch,
                 &mut ignored,
-                |alias, child| {
-                    if !include(key, alias) {
-                        return;
-                    }
-                    parents.entry(child).or_default().push(key);
-                    edges = edges.saturating_add(1);
-                    if nodes.insert(child) {
-                        pending.push(child);
-                    }
-                },
+                &mut add,
             );
+            for (name, binding) in selections
+                .and_then(|table| table.get(key))
+                .into_iter()
+                .flatten()
+            {
+                if let super::PeerBinding::Below(raw) = binding
+                    && let Some((child, _)) = SnapshotLocator::from_raw(raw)
+                        .and_then(|r| resolve_snapshot_record(name, r, snapshots, &mut scratch))
+                {
+                    add(name, child.into_str());
+                }
+            }
         }
-        let words = section(document, "importers")
-            .map_or(0, |roots| roots.len().div_ceil(u64::BITS as usize));
+        let words = importers.map_or(0, |roots| roots.len().div_ceil(u64::BITS as usize));
         let budget = nodes
             .len()
             .saturating_add(edges)
@@ -412,6 +482,7 @@ impl<'doc> BatchedOwners<'doc> {
 /// The staged graph continues to use the one-shot adaptive walk above.
 pub(crate) struct SourceOwnership<'doc> {
     document: &'doc Value,
+    selected_importers: Option<&'doc serde_json::Map<String, Value>>,
     index: Option<SourceIndex<'doc>>,
     queried: bool,
 }
@@ -513,8 +584,38 @@ impl<'doc> SourceOwnership<'doc> {
     pub(crate) fn new(document: &'doc Value) -> Self {
         Self {
             document,
+            selected_importers: None,
             index: None,
             queried: false,
+        }
+    }
+
+    /// A normalized v13 lock can select a provider only through a Below
+    /// binding. Preserve that edge when checking the owners of a final graph.
+    pub(crate) fn with_selections(
+        document: &'doc Value,
+        selections: Option<&'doc super::PeerSelections>,
+    ) -> Self {
+        let mut owners = Self::new(document);
+        if let Some(selections) = selections {
+            owners.index = Some(SourceIndex::Indexed {
+                reverse: Box::new(ReverseOwners::with_selections(document, Some(selections))),
+                batched: Default::default(),
+            });
+            owners.queried = true;
+        }
+        owners
+    }
+
+    /// Follow only edges selected from this source. Retained importer edges
+    /// already run the target subtree and are outside the adoption.
+    pub(crate) fn from_importers(
+        document: &'doc Value,
+        importers: &'doc serde_json::Map<String, Value>,
+    ) -> Self {
+        Self {
+            selected_importers: Some(importers),
+            ..Self::new(document)
         }
     }
 
@@ -523,6 +624,21 @@ impl<'doc> SourceOwnership<'doc> {
         targets: &BTreeSet<&'target str>,
         visit: impl FnMut(&'target str, &'doc str),
     ) {
+        if let Some(importers) = self.selected_importers {
+            self.index
+                .get_or_insert_with(|| SourceIndex::Indexed {
+                    reverse: Box::new(ReverseOwners::from_roots(
+                        self.document,
+                        Some(importers),
+                        |_, _| true,
+                        None,
+                        None,
+                    )),
+                    batched: Default::default(),
+                })
+                .visit(targets, visit);
+            return;
+        }
         // Large workspaces usually discover every disputed target in the
         // first pass. Preserve the existing transient, adaptive traversal
         // rather than retaining both source indexes on that common path.

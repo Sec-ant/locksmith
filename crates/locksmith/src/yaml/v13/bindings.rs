@@ -16,6 +16,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
+mod forwarded;
+use forwarded::Snapshot;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Bindings(BTreeMap<DocumentKind, Arc<Table>>);
@@ -75,6 +77,19 @@ impl Bindings {
             == other.table(kind).and_then(|table| table.get(key))
     }
 
+    pub(crate) fn same_forwarded_roles(
+        &self,
+        other: &Self,
+        kind: DocumentKind,
+        key: &str,
+        docs: [&Value; 2],
+    ) -> bool {
+        let [Some(left), Some(right)] = [self, other].map(|b| b.table(kind)) else {
+            return false;
+        };
+        Snapshot::new(docs[0], left, key).matches_path(Snapshot::new(docs[1], right, key))
+    }
+
     pub(crate) fn same_document(&self, other: &Self, kind: DocumentKind, doc: &Value) -> bool {
         self.0
             .get(&kind)
@@ -106,8 +121,13 @@ impl Bindings {
             })
     }
 
-    pub(crate) fn rekey(&mut self, kind: DocumentKind, doc: &mut Value) -> Result<()> {
-        if let Some(bindings) = super::write::rekey(doc, self.table(kind))? {
+    pub(crate) fn rekey(
+        &mut self,
+        kind: DocumentKind,
+        doc: &mut Value,
+        duplicate: fn(&str) -> LockfileError,
+    ) -> Result<()> {
+        if let Some(bindings) = super::write::rekey(doc, self.table(kind), duplicate)? {
             self.0.insert(kind, Arc::new(bindings));
         }
         Ok(())
@@ -118,14 +138,17 @@ impl Bindings {
         kind: DocumentKind,
         doc: &Value,
         inputs: [(Option<&Value>, &Self); 3],
-    ) -> Result<()> {
+        assembled: bool,
+    ) -> Result<bool> {
         let output = self.0.entry(kind).or_default();
         let tables = inputs.map(|(_, peers)| peers.table(kind));
         if tables.iter().flatten().all(|t| t.is_empty()) {
-            return Ok(());
+            return Ok(false);
         }
         let sources = inputs.map(|(source, _)| source);
+        let unbound = Table::new();
         let mut selected_keys = HashSet::new();
+        let mut changed = false;
         let paths = origins(doc, sources);
         let detached = entries(doc, "snapshots").map(|(key, _)| (key.as_str(), None));
         for (key, path) in paths.into_iter().map(|(k, p)| (k, Some(p))).chain(detached) {
@@ -160,10 +183,36 @@ impl Bindings {
                 // Missing consumer and present consumer with an unbound
                 // peer must differ when both sides add the consumer.
                 let decision = choose(base.then_some(b), Some(o), Some(t));
-                let selected = match decision {
+                let mut selected = match decision {
                     ThreeWay::Agreed(x) => x.flatten(),
                     ThreeWay::Conflict => return Err(disagreement(kind, key, name, [b, o, t])),
                 };
+                if assembled {
+                    match selected {
+                        Some(Binding::Direct)
+                            if graph::dependency(&doc["snapshots"][key], name).is_none()
+                                && unbound_in_matching_sources(kind, doc, &inputs, key, name) =>
+                        {
+                            // The resolver adopted a complete, unbound source instance.
+                            selected = None;
+                        }
+                        Some(Binding::Below(raw)) if doc["settings"]["dedupePeers"] == true => {
+                            let origins = std::array::from_fn::<_, 3, _>(|i| {
+                                Some(Snapshot::new(
+                                    sources[i]?,
+                                    tables[i].unwrap_or(&unbound),
+                                    source_keys[i]?,
+                                ))
+                            });
+                            if let Some(binding) =
+                                Snapshot::new(doc, output, key).forwarded_choice(name, raw, origins)
+                            {
+                                selected = Some(binding);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let old = previous.and_then(|p| p.get(name));
                 if seen && old != selected {
                     return Err(disagreement(kind, key, name, [b, old, selected]));
@@ -172,14 +221,44 @@ impl Bindings {
                     merged.insert(name.clone(), binding.clone());
                 }
             }
-            if merged.is_empty() {
-                Arc::make_mut(output).remove(key);
-            } else if previous != Some(&merged) {
-                Arc::make_mut(output).insert(key.into(), merged);
+            if previous != (!merged.is_empty()).then_some(&merged) {
+                changed = true;
+                if merged.is_empty() {
+                    Arc::make_mut(output).remove(key);
+                } else {
+                    Arc::make_mut(output).insert(key.into(), merged);
+                }
             }
         }
-        Ok(())
+        Ok(changed)
     }
+}
+
+// A missing direct edge alone cannot distinguish an unbound peer from a
+// Below assignment. Check the wire roles of the matching source records.
+fn unbound_in_matching_sources(
+    kind: DocumentKind,
+    doc: &Value,
+    inputs: &[(Option<&Value>, &Bindings); 3],
+    key: &str,
+    name: &str,
+) -> bool {
+    let release = pin::package_key(key);
+    let mut matching = inputs
+        .iter()
+        .filter(|(source, _)| {
+            source.is_some_and(|source| {
+                source["snapshots"].get(key) == doc["snapshots"].get(key)
+                    && graph::same_package(&source["packages"][release], &doc["packages"][release])
+            })
+        })
+        .peekable();
+    matching.peek().is_some()
+        && matching.all(|(_, bindings)| {
+            bindings
+                .table(kind)
+                .is_some_and(|table| table.get(key).and_then(|peers| peers.get(name)).is_none())
+        })
 }
 
 fn disagreement(
