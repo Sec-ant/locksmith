@@ -437,6 +437,40 @@ fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
 }
 
 #[test]
+fn explicit_runner_decodes_compact_patches_before_inspecting_or_validating() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let compact = json!({"lockfileVersion":"13.0","settings":{"patchedDependencies":{
+        "lib@>=1.0.0 <1.0.9007199254740991":"outer",
+        "lib@>=1.0.1 <1.0.9007199254740990":"inner"
+    }},"projects":{".":{"dependencies":{"lib":"1.1.0"}}},"packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}});
+    for yaml in [
+        compact.to_string(),
+        with_recorded_manager("12.29.0", &compact.to_string()),
+    ] {
+        write_input(root, "pnpm-lock.yaml", yaml);
+        for command in ["validate", "inspect"] {
+            for (runner, ok) in [("12.29.0", false), ("12.30.1", true)] {
+                let result = Command::new(CLI)
+                    .current_dir(root)
+                    .args([command, "--pnpm-version", runner])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    result.status.success(),
+                    ok,
+                    "{command} {runner}: {}",
+                    report(&result)
+                );
+                if !ok {
+                    assert!(report(&result).contains("competing patches"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn standalone_validation_uses_the_full_pnpm_version_for_patch_ranges() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

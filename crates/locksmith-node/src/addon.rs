@@ -13,7 +13,7 @@ use crate::worker::{Job, job};
 /// Parsed lockfile handle shared by the asynchronous inspection and editing APIs.
 #[derive(Debug)]
 #[napi(js_name = "Lockfile")]
-pub struct ParsedLockfile(Lockfile);
+pub struct ParsedLockfile(Lockfile, Option<locksmith::Version>);
 
 #[napi]
 impl ParsedLockfile {
@@ -47,38 +47,53 @@ impl ParsedLockfile {
 
 enum Input {
     Yaml(String),
-    Parsed(Lockfile),
+    Parsed(Lockfile, Option<locksmith::Version>),
 }
 
 impl From<Either<String, &ParsedLockfile>> for Input {
     fn from(value: Either<String, &ParsedLockfile>) -> Self {
         match value {
             Either::A(yaml) => Self::Yaml(yaml),
-            Either::B(parsed) => Self::Parsed(parsed.0.clone()),
+            Either::B(parsed) => Self::Parsed(parsed.0.clone(), parsed.1.clone()),
         }
     }
 }
 
 impl Input {
-    fn parse(self) -> Result<Lockfile> {
+    fn parse(self, version: Option<&locksmith::Version>) -> Result<Lockfile> {
         match self {
-            Self::Yaml(yaml) => Lockfile::try_from(yaml),
-            Self::Parsed(lock) => Ok(lock),
+            Self::Yaml(yaml) => Lockfile::parse_for_pnpm(yaml, version),
+            Self::Parsed(lock, _) => match version {
+                Some(version) => lock.with_pnpm_version(version),
+                None => Ok(lock),
+            },
         }
+    }
+
+    fn for_inspection(self, options: &PeerOptions) -> Result<(Lockfile, locksmith::PeerRules)> {
+        let config = options.configuration(|| match &self {
+            Self::Parsed(_, Some(version)) => Some(version.clone()),
+            _ => self.merge_input().recorded_pnpm_version(),
+        })?;
+        Ok((self.parse(config.pnpm_version.as_ref())?, config.peer_rules))
     }
 
     fn merge_input(&self) -> locksmith::MergeInput<'_> {
         match self {
             Self::Yaml(yaml) => yaml.as_str().into(),
-            Self::Parsed(lock) => lock.into(),
+            Self::Parsed(lock, _) => lock.into(),
         }
     }
 }
 
 /// Parse YAML once and return a reusable JavaScript lockfile handle.
 #[napi]
-pub fn parse(yaml: String) -> AsyncTask<Job<ParsedLockfile>> {
-    job(move || Lockfile::try_from(yaml).map(ParsedLockfile))
+pub fn parse(yaml: String, options: Option<Value>) -> AsyncTask<Job<ParsedLockfile>> {
+    job(move || {
+        let options: Validate = decode(options.unwrap_or_else(|| json!({})))?;
+        let lock = Lockfile::parse_for_pnpm(yaml, options.pnpm_version.as_ref())?;
+        Ok(ParsedLockfile(lock, options.pnpm_version))
+    })
 }
 
 /// Check every recorded dependency reference, and optionally forbid orphans or non-canonical output.
@@ -90,7 +105,9 @@ pub fn validate(
     let input = Input::from(lock);
     job(move || {
         let options: Validate = decode(options.unwrap_or_else(|| json!({})))?;
-        options.select(input.parse()?)?.validate(options.into())
+        input
+            .parse(options.pnpm_version.as_ref())?
+            .validate(options.into())
     })
 }
 
@@ -116,8 +133,8 @@ pub fn dependency_closure(
     let input = Input::from(lock);
     job(move || {
         let options: Validate = decode(options.unwrap_or_else(|| json!({})))?;
-        let closure = options
-            .select(input.parse()?)?
+        let closure = input
+            .parse(options.pnpm_version.as_ref())?
             .dependency_closure(&importer)?;
         Ok(DependencyClosure {
             importers: closure.importers.into_iter().collect(),
@@ -136,7 +153,8 @@ pub fn inspect_peers(
     let input = Input::from(lock);
     job(move || {
         let options: PeerOptions = decode(options.unwrap_or_else(|| json!({})))?;
-        options.peers(input.parse()?)
+        let (lock, rules) = input.for_inspection(&options)?;
+        options.peers(lock, rules)
     })
 }
 
@@ -149,7 +167,8 @@ pub fn inspect(
     let input = Input::from(lock);
     job(move || {
         let options: PeerOptions = decode(options.unwrap_or_else(|| json!({})))?;
-        options.report(input.parse()?)
+        let (lock, rules) = input.for_inspection(&options)?;
+        options.report(lock, rules)
     })
 }
 
@@ -191,8 +210,12 @@ pub fn converge(
         let changes: Changes = decode(changes)?;
         let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
         let canonical = options.canonical;
-        let (lock, pnpm_major) =
-            options.apply(&baseline.parse()?, &candidate.parse()?, &changes)?;
+        let [before, after] = options.runners()?;
+        let (lock, pnpm_major) = options.apply(
+            &baseline.parse(before.as_ref())?,
+            &candidate.parse(after.as_ref())?,
+            &changes,
+        )?;
         lock.to_yaml(FormatOptions {
             canonical,
             pnpm_major,

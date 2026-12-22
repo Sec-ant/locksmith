@@ -38,7 +38,11 @@ pub(super) fn from_file<P: AsRef<Path>>(
         .parse()
         .map_err(|_| "context.target must be ours or theirs")?;
     let root = manifests.get(".").ok_or("missing root manifest")?;
-    let inputs = Sources::read(files)?;
+    let [base, ours, theirs] = source_settings
+        .each_ref()
+        .map(locksmith::WorkspaceConfig::explicit_pnpm_version);
+    let versions = [base?, ours?, theirs?];
+    let inputs = Sources::read(files, versions.each_ref().map(Option::as_ref))?;
     let locks = inputs.inputs();
     let [base, ours, theirs] = [0, 1, 2].map(|i| {
         locksmith::WorkspaceConfig::from_pnpm_source(

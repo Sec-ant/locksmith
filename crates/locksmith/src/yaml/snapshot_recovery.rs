@@ -14,6 +14,7 @@ use crate::{DocumentKind, LockfileError, Value};
 type RecoveredDocuments = (BTreeMap<DocumentKind, Arc<Value>>, Vec<Arc<Source>>);
 pub(crate) fn parse_with_alternatives(
     text: &str,
+    patch_policy: crate::model::patch::RangePolicy,
     max_alternatives: usize,
     mut alternative: impl FnMut(DocumentKind, String, Vec<Value>),
 ) -> Result<RecoveredDocuments, LockfileError> {
@@ -55,7 +56,7 @@ pub(crate) fn parse_with_alternatives(
             Err(error) => return Err(error.into()),
         };
         verify_importer_keys(part, &parsed.value)?;
-        let (kind, hints) = document_kind(&mut parsed.value, &documents, Default::default())?;
+        let (kind, hints) = document_kind(&mut parsed.value, &documents, patch_policy)?;
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
             for value in &values {

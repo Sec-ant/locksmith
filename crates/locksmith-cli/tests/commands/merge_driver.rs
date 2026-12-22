@@ -466,6 +466,39 @@ fn a_range_link_uses_the_tracked_target_even_outside_the_member_list() {
 }
 
 #[test]
+fn driver_leaves_a_competing_compact_patch_selection_unmerged() {
+    let repo = Repo::new();
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.29.0"}"#);
+    let base = r#"{"lockfileVersion":"13.0","projects":{".":{}}}"#;
+    let main = json!({"lockfileVersion":"13.0",
+        "settings":{"patchedDependencies":{
+            "lib@>=1.0.0 <1.0.9007199254740991":"outer",
+            "lib@>=1.0.1 <1.0.9007199254740990":"inner"
+        }},
+        "projects":{".":{"dependencies":{"lib":"1.1.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}
+    });
+    let output = merge_lockfile_edits(
+        &repo,
+        base,
+        &main.to_string(),
+        &format!("# topic\n{base}\n"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+    assert!(
+        report(&output).contains("competing patches for lib@1.1.0"),
+        "{}",
+        report(&output)
+    );
+    assert_eq!(
+        repo.git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
+            .lines()
+            .count(),
+        3
+    );
+}
+
+#[test]
 fn an_unreadable_merge_input_does_not_overwrite_ours() {
     let repo = Repo::new();
     let path = "pnpm-lock.yaml";

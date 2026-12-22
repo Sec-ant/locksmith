@@ -1054,6 +1054,30 @@ fn patch_matching_prefers_exact_then_one_range_then_a_literal_wildcard() {
 }
 
 #[test]
+fn a_legacy_conflict_cannot_imply_a_patch_on_an_unpinned_compact_lock() {
+    let compact = json!({"lockfileVersion":"13.0",
+        "settings":{"patchedDependencies":{
+            "lib@>=1.0.0 <1.0.9007199254740991":"outer",
+            "lib@>=1.0.1 <1.0.9007199254740990":"inner"
+        }},
+        "projects":{".":{"dependencies":{"lib":"1.1.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}
+    });
+    let raw = compact.to_string();
+    let lock = Lockfile::parse(&raw).unwrap();
+    assert_eq!(
+        lock.workspace_closure().unwrap().snapshots,
+        BTreeSet::from(["lib@1.1.0".to_owned()])
+    );
+    assert!(lock.with_pnpm_version(&"12.29.0".parse().unwrap()).is_err());
+    let selected = Lockfile::parse_for_pnpm(raw, Some(&"12.30.1".parse().unwrap())).unwrap();
+    assert_eq!(
+        selected.workspace_closure().unwrap().snapshots,
+        BTreeSet::from(["lib@1.1.0".to_owned()])
+    );
+}
+
+#[test]
 fn disjoint_patch_ranges_do_not_compete_during_compact_decoding() {
     let compact = json!({"lockfileVersion":"13.0",
         "settings":{"patchedDependencies":{

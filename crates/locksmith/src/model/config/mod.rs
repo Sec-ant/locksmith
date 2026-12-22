@@ -183,6 +183,29 @@ pub struct WorkspaceConfig {
 }
 
 impl WorkspaceConfig {
+    /// Read an exact package manager override supplied by an API caller.
+    /// Call this before decoding a source whose bootstrap version may be stale.
+    ///
+    /// # Errors
+    /// Rejects overrides other than an exact `pnpm@version`.
+    pub fn explicit_pnpm_version(
+        raw: &Value,
+    ) -> Result<Option<node_semver::Version>, LockfileError> {
+        raw.get("packageManager")
+            .map(|manager| {
+                manager
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("pnpm@"))
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| {
+                        LockfileError::InvalidDocument(
+                            "packageManager must be an exact pnpm@version".into(),
+                        )
+                    })
+            })
+            .transpose()
+    }
+
     /// Decode an API context's effective settings. An explicit `packageManager` option
     /// selects the runner. Otherwise use the manifest declaration and the bootstrap lock.
     ///
@@ -193,23 +216,10 @@ impl WorkspaceConfig {
         manifest: Option<&Value>,
         recorded: Option<node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        let version = match raw.get("packageManager") {
-            Some(manager) => Some(
-                manager
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("pnpm@"))
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| {
-                        LockfileError::InvalidDocument(
-                            "packageManager must be an exact pnpm@version".into(),
-                        )
-                    })?,
-            ),
-            None => match manifest {
-                Some(root) => Self::project_pnpm_version(root, recorded),
-                None => recorded,
-            },
-        };
+        let version = Self::explicit_pnpm_version(raw)?.or_else(|| match manifest {
+            Some(root) => Self::project_pnpm_version(root, recorded),
+            None => recorded,
+        });
         match version {
             Some(version) => Self::from_pnpm_version(raw, &version),
             None => Self::from_pnpm(raw),

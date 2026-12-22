@@ -440,6 +440,36 @@ fn repair_uses_the_hook_setting_supported_by_each_pnpm_version() {
 }
 
 #[test]
+fn standalone_repair_checks_the_requested_runner_and_needs_a_duplicate_snapshot_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      app: {specifier: 1.0.0, version: 1.0.0}\npackages:\n  app@1.0.0: {resolution: {}}\nsnapshots:\n  app@1.0.0: {dependencies: {leaf: 1.0.0}}\n  app@1.0.0: {dependencies: {leaf: 2.0.0}}\n";
+    write_input(root, "candidate.yaml", source);
+    for (manager, code, issue) in [
+        ("pnpm@^12", 2, "exact pnpm@version"),
+        ("pnpm@12.30.1", 1, "app@1.0.0"),
+    ] {
+        write_input(
+            root,
+            "context.json",
+            json!({"manifests":{".":{"dependencies":{"app":"1.0.0"}}},"configuration":{"packageManager":manager}}),
+        );
+        let result = Command::new(CLI)
+            .current_dir(root)
+            .args(["repair", "candidate.yaml", "--context", "context.json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{}", report(&result));
+        assert!(result.stdout.is_empty());
+        assert!(report(&result).contains(issue), "{}", report(&result));
+        assert_eq!(
+            fs::read_to_string(root.join("candidate.yaml")).unwrap(),
+            source
+        );
+    }
+}
+
+#[test]
 fn repair_with_context_repairs_importers_for_pnpmfile_workspaces_and_standalone_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

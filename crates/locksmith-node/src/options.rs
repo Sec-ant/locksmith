@@ -24,20 +24,7 @@ pub(super) struct Validate {
     canonical: bool,
     #[serde(default)]
     pnpm_major: Option<u64>,
-    pnpm_version: Option<locksmith::Version>,
-}
-
-fn select_runner(lock: Lockfile, version: Option<&locksmith::Version>) -> Result<Lockfile> {
-    match version {
-        Some(version) => lock.with_pnpm_version(version),
-        None => Ok(lock),
-    }
-}
-
-impl Validate {
-    pub(super) fn select(&self, lock: Lockfile) -> Result<Lockfile> {
-        select_runner(lock, self.pnpm_version.as_ref())
-    }
+    pub(super) pnpm_version: Option<locksmith::Version>,
 }
 
 impl From<Validate> for locksmith::ValidateOptions {
@@ -197,6 +184,15 @@ pub(super) struct Converge {
 }
 
 impl Converge {
+    pub(super) fn runners(&self) -> Result<[Option<locksmith::Version>; 2]> {
+        let [before, after] =
+            [&self.baseline_configuration, &self.configuration].map(|input| match input {
+                Some(raw) => WorkspaceConfig::explicit_pnpm_version(raw),
+                None => Ok(None),
+            });
+        Ok([before?, after?])
+    }
+
     pub(super) fn apply(
         self,
         baseline: &Lockfile,
@@ -310,7 +306,8 @@ impl Repair {
             .parents
             .into_iter()
             .map(|p| {
-                let lock = Lockfile::try_from(p.yaml)?;
+                let version = WorkspaceConfig::explicit_pnpm_version(&p.configuration)?;
+                let lock = Lockfile::parse_for_pnpm(p.yaml, version.as_ref())?;
                 let config = WorkspaceConfig::from_pnpm_source(
                     &p.configuration,
                     root,
@@ -335,7 +332,8 @@ impl Repair {
             registry: registry.as_ref(),
             no_orphans: self.no_orphans,
         };
-        let input = locksmith::RepairInput::parse(yaml)?;
+        let input =
+            locksmith::RepairInput::parse_for_pnpm(yaml, configuration.pnpm_version.as_ref())?;
         let input = if self.rootless {
             input.allow_rootless()
         } else {
@@ -357,22 +355,25 @@ pub(super) struct PeerOptions {
 }
 
 impl PeerOptions {
-    fn policy(&self, lock: Lockfile) -> Result<(Lockfile, PeerRules)> {
+    pub(super) fn configuration(
+        &self,
+        version: impl FnOnce() -> Option<locksmith::Version>,
+    ) -> Result<WorkspaceConfig> {
         let empty = json!({});
         let raw = self.configuration.as_ref().unwrap_or(&empty);
-        let config = WorkspaceConfig::from_pnpm_context(
+        let recorded = if raw.get("packageManager").is_some() {
+            None
+        } else {
+            version()
+        };
+        WorkspaceConfig::from_pnpm_context(
             raw,
             self.manifests.as_ref().and_then(|ms| ms.get(".")),
-            lock.recorded_pnpm_version(),
-        )?;
-        Ok((
-            select_runner(lock, config.pnpm_version.as_ref())?,
-            config.peer_rules,
-        ))
+            recorded,
+        )
     }
 
-    pub(super) fn peers(self, lock: Lockfile) -> Result<Vec<Value>> {
-        let (lock, rules) = self.policy(lock)?;
+    pub(super) fn peers(self, lock: Lockfile, rules: PeerRules) -> Result<Vec<Value>> {
         lock.validate(locksmith::ValidateOptions::default())?;
         Ok(diagnostic::peers(locksmith::inspect_peers(
             &lock,
@@ -381,8 +382,11 @@ impl PeerOptions {
         )))
     }
 
-    pub(super) fn report(self, lock: Lockfile) -> Result<BTreeMap<String, Value>> {
-        let (lock, rules) = self.policy(lock)?;
+    pub(super) fn report(
+        self,
+        lock: Lockfile,
+        rules: PeerRules,
+    ) -> Result<BTreeMap<String, Value>> {
         let report = locksmith::inspect(&lock, &rules, self.manifests.as_ref())?;
         let Value::Object(report) = json!(report) else {
             unreachable!("inspection serializes as an object")

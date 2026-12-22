@@ -92,7 +92,7 @@ pub struct RepairInput {
 /// missing resolutions or ambiguous repairs return [`LockfileError::ResolutionRequired`].
 /// Graph and output errors are returned when the repair cannot be verified.
 pub fn repair(text: &str, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
-    RepairInput::parse(text)?.apply(context)
+    RepairInput::parse_for_pnpm(text, context.configuration.pnpm_version.as_ref())?.apply(context)
 }
 
 impl std::str::FromStr for RepairInput {
@@ -118,7 +118,18 @@ impl RepairInput {
     /// # Errors
     /// Malformed YAML, unsupported versions or conflicting duplicate records return an error.
     pub fn parse(text: &str) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, None).map(|lock| Self {
+        Self::parse_for_pnpm(text, None)
+    }
+
+    /// Use the selected pnpm version when decoding compact input for repair.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::parse`] under the specified runner.
+    pub fn parse_for_pnpm(
+        text: &str,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        Lockfile::parse_for_repair(text, None, version).map(|lock| Self {
             lock,
             rootless: false,
             lockfile_dir: None,
@@ -134,7 +145,7 @@ impl RepairInput {
         text: &str,
         reference: &Lockfile,
     ) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, reference.project()).map(|lock| Self {
+        Lockfile::parse_for_repair(text, reference.project(), None).map(|lock| Self {
             lock,
             rootless: false,
             lockfile_dir: None,

@@ -63,6 +63,15 @@ struct ReaderPolicy {
     pnpm9: bool,
 }
 
+impl From<&node_semver::Version> for ReaderPolicy {
+    fn from(version: &node_semver::Version) -> Self {
+        Self {
+            patches: patch::RangePolicy::for_version(Some(version)),
+            pnpm9: version.major() == 9,
+        }
+    }
+}
+
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
 #[derive(Debug, Clone)]
 pub struct Lockfile {
@@ -95,14 +104,7 @@ impl TryFrom<String> for Lockfile {
     type Error = LockfileError;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        let source = Arc::new(Source::parse(text)?);
-        Ok(Self {
-            documents: source.documents.clone(),
-            bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
-            sources: vec![source],
-            pnpm_override: None,
-            preserve_baseline: false,
-        })
+        Self::parse_for_pnpm(text, None)
     }
 }
 
@@ -123,7 +125,31 @@ impl Lockfile {
     /// # Errors
     /// Returns an error for invalid YAML, duplicate keys, unsupported versions or malformed lockfile structures.
     pub fn parse(text: &str) -> Result<Self, LockfileError> {
-        Self::try_from(text.to_owned())
+        Self::parse_for_pnpm(text, None)
+    }
+
+    /// Decode using an exact pnpm release, or the bootstrap pin when omitted.
+    /// Compact v13 documents need this choice before deriving snapshot keys.
+    ///
+    /// # Errors
+    /// Returns the same input errors as [`Self::parse`], including conflicting
+    /// patch rules under the selected pnpm release.
+    pub fn parse_for_pnpm(
+        text: impl Into<String>,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        let pnpm_override = version.map(ReaderPolicy::from);
+        let source = Arc::new(Source::parse(
+            text.into(),
+            pnpm_override.map(|p| p.patches).unwrap_or_default(),
+        )?);
+        Ok(Self {
+            documents: source.documents.clone(),
+            bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
+            sources: vec![source],
+            pnpm_override,
+            preserve_baseline: false,
+        })
     }
 
     /// Borrow the workspace graph, if the lock contains a project document.
@@ -180,17 +206,18 @@ impl Lockfile {
         mut self,
         version: &node_semver::Version,
     ) -> Result<Self, LockfileError> {
-        let policy = patch::RangePolicy::for_version(Some(version));
-        if self.needs_patch_rekey(policy) {
+        let policy = ReaderPolicy::from(version);
+        if self.needs_patch_rekey(policy.patches) {
             let kind = DocumentKind::Project;
             let doc = self.documents.get_mut(&kind).expect("v13 project");
-            self.bindings
-                .rekey(kind, Arc::make_mut(doc), policy, v13::duplicate_snapshot)?;
+            self.bindings.rekey(
+                kind,
+                Arc::make_mut(doc),
+                policy.patches,
+                v13::duplicate_snapshot,
+            )?;
         }
-        self.pnpm_override = Some(ReaderPolicy {
-            patches: policy,
-            pnpm9: version.major() == 9,
-        });
+        self.pnpm_override = Some(policy);
         Ok(self)
     }
 
@@ -924,14 +951,19 @@ impl Lockfile {
 
     pub(crate) fn parse_with_alternatives(
         text: &str,
+        version: Option<&node_semver::Version>,
         max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let (documents, sources) =
-            crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
+        let (documents, sources) = crate::yaml::parse_with_alternatives(
+            text,
+            patch::RangePolicy::for_version(version),
+            max_alternatives,
+            alternative,
+        )?;
         Ok(Self {
             preserve_baseline: false,
-            pnpm_override: None,
+            pnpm_override: version.map(ReaderPolicy::from),
             documents,
             bindings: v13::Bindings::from_sources(&sources),
             sources,
@@ -1082,15 +1114,16 @@ impl Lockfile {
     pub(crate) fn parse_for_repair(
         text: &str,
         reference: Option<&Value>,
+        version: Option<&node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        let error = match Self::parse(text) {
+        let error = match Self::parse_for_pnpm(text, version) {
             Err(error @ LockfileError::Parse(_)) => error,
             result => return result,
         };
         let Some(output) = edit::strip_duplicates(text, reference)? else {
             return Err(error);
         };
-        Self::try_from(output)
+        Self::parse_for_pnpm(output, version)
     }
 
     pub(crate) fn edit_project(&self, after: &Value) -> Result<Self, LockfileError> {
@@ -1200,7 +1233,7 @@ snapshots:
             "snapshots": {"cfg@1.0.0": {"dependencies": {"dep": "1.0.0"}}}
         });
         assert!(matches!(
-            Lockfile::parse_for_repair(env_only, Some(&witness)),
+            Lockfile::parse_for_repair(env_only, Some(&witness), None),
             Err(LockfileError::ResolutionRequired { .. })
         ));
     }

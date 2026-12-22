@@ -139,7 +139,8 @@ pub(super) fn from_file(
     let explicit_parents: Vec<ParentEvidence> = file_parents
         .into_iter()
         .map(|parent| -> Result<_> {
-            let lock = Lockfile::try_from(parent.yaml)?;
+            let version = WorkspaceConfig::explicit_pnpm_version(&parent.configuration)?;
+            let lock = Lockfile::parse_for_pnpm(parent.yaml, version.as_ref())?;
             let cfg = WorkspaceConfig::from_pnpm_source(
                 &parent.configuration,
                 root,
@@ -242,19 +243,21 @@ impl EffectiveWorkspace {
             registry: None,
             no_orphans,
         };
-        let (input, recovered) = match RepairInput::parse(&text) {
-            Err(error)
-                if matches!(&error, LockfileError::ResolutionRequired { path, .. }
+        let (input, recovered) =
+            match RepairInput::parse_for_pnpm(&text, self.config.pnpm_version.as_ref()) {
+                Err(error)
+                    if matches!(&error, LockfileError::ResolutionRequired { path, .. }
                 if matches!(path.as_slice(), [section, _] if section == "snapshots")) =>
-            {
-                let Some(git) = git.as_mut() else {
-                    return Err(error.into());
-                };
-                let merge = recover_merge_snapshots(git, &text, &workspace, ui)?.ok_or(error)?;
-                (merge.input, Some(merge.parents))
-            }
-            parsed => (parsed?, None),
-        };
+                {
+                    let Some(git) = git.as_mut() else {
+                        return Err(error.into());
+                    };
+                    let merge =
+                        recover_merge_snapshots(git, &text, &workspace, ui)?.ok_or(error)?;
+                    (merge.input, Some(merge.parents))
+                }
+                parsed => (parsed?, None),
+            };
         let input = input.with_lockfile_dir(self.lockfile_dir.clone());
         let input = if self.rootless {
             input.allow_rootless()

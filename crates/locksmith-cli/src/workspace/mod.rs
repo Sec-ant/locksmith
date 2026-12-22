@@ -257,6 +257,25 @@ impl Project {
     }
 }
 
+/// Compact references have to be interpreted with the workspace runner
+/// before the project graph exists. A devEngines declaration can depend on
+/// the bootstrap version even when packageManager also pins a release.
+pub(super) fn parse_project_lock(
+    text: String,
+    root: &Value,
+    requested: Option<node_semver::Version>,
+) -> Result<(locksmith::Lockfile, Option<node_semver::Version>)> {
+    let version = requested.or_else(|| {
+        let recorded = root["devEngines"]
+            .get("packageManager")
+            .and_then(|_| locksmith::MergeInput::from(text.as_str()).recorded_pnpm_version());
+        locksmith::WorkspaceConfig::project_pnpm_version(root, recorded)
+    });
+    let lock = locksmith::Lockfile::parse_for_pnpm(text, version.as_ref())?;
+    let version = version.or_else(|| lock.recorded_pnpm_version());
+    Ok((lock, version))
+}
+
 pub fn pnpm_version(root: &Value) -> Option<node_semver::Version> {
     locksmith::WorkspaceConfig::project_pnpm_version(root, None)
 }

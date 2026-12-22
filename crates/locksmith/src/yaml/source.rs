@@ -215,11 +215,7 @@ impl Source {
         }
     }
 
-    pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
-        Self::parse_with_patch_policy(text, Default::default())
-    }
-
-    pub(crate) fn parse_with_patch_policy(
+    pub(crate) fn parse(
         text: String,
         patch_policy: crate::model::patch::RangePolicy,
     ) -> Result<Self, LockfileError> {

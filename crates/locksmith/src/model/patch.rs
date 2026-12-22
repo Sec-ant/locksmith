@@ -557,7 +557,9 @@ fn select_release<'a>(
         .flatten();
     let mut wildcard = None;
     let mut matched = None;
-    let mut legacy_only = None;
+    let mut conflict = false;
+    let mut inferred = None;
+    let mut inferred_count = 0;
     for (range, patch) in rules {
         if range.trim() == "*" {
             wildcard = Some(patch);
@@ -574,28 +576,33 @@ fn select_release<'a>(
             }
             continue;
         }
-        // A pre-12.30 native runner can drop a large comparator. Without a
-        // runner pin, keep those matches separate from complete npm matches.
-        let slot = if npm.as_ref().is_some_and(|v| {
+        let matches_npm = npm.as_ref().is_some_and(|v| {
             super::manifest::NpmRange::parse(range).is_some_and(|r| r.satisfies(v))
-        }) {
-            &mut matched
-        } else if native.as_ref().is_some_and(|v| {
-            range
+        });
+        if !matches_npm {
+            let Some(v) = native.as_ref() else { continue };
+            if !range
                 .parse::<node_semver::Range>()
                 .is_ok_and(|r| v.satisfies(&r))
-        }) {
-            &mut legacy_only
-        } else {
-            continue;
-        };
-        *slot = Some(if slot.is_some() {
-            Err(CompetingPatches)
-        } else {
-            Ok(patch)
-        });
+            {
+                continue;
+            }
+            // A pre-12.30 runner can drop a large comparator. Only a unique
+            // native match can imply a binding when the runner is unknown.
+            if policy == RangePolicy::Unspecified {
+                inferred_count += 1;
+                inferred = Some(patch);
+                continue;
+            }
+        }
+        conflict |= matched.replace(patch).is_some();
     }
-    Ok(matched.or(legacy_only).transpose()?.or(wildcard))
+    if conflict {
+        return Err(CompetingPatches);
+    }
+    Ok(matched
+        .or(inferred.filter(|_| inferred_count == 1))
+        .or(wildcard))
 }
 
 pub(crate) fn records(

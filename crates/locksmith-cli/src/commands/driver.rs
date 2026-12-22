@@ -473,7 +473,12 @@ fn resolve<'a>(
     let (locks, candidate) = std::thread::scope(|scope| -> Result<_> {
         let worker = candidate
             .map(|yaml| scope.spawn(move || Lockfile::parse(yaml).ok().map(|lock| (yaml, lock))));
-        let locks = Sources::read(files)?;
+        let locks = Sources::read(
+            files,
+            sources
+                .each_ref()
+                .map(|source| source.pnpm_version.as_ref()),
+        )?;
         let parsed = worker.and_then(|job| job.join().expect("lockfile parser panicked"));
         Ok((locks, parsed))
     })?;

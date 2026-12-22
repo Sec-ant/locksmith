@@ -7,7 +7,7 @@ use std::{
 
 use anstyle::{AnsiColor, Style};
 use locksmith::{
-    Disposition, Inspection, Lockfile, PeerRules, PeerStatus, PeerVersionMatching, UnknownReason,
+    Disposition, Inspection, PeerRules, PeerStatus, PeerVersionMatching, UnknownReason,
 };
 
 use crate::{
@@ -23,9 +23,7 @@ pub(super) fn run(
     workspace_root: Option<&Path>,
     ui: &Ui,
 ) -> Result<()> {
-    let lock = Lockfile::try_from(
-        fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?,
-    )?;
+    let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let dir = super::lockfile_parent(file).canonicalize()?;
     let depth = workspace::parent_depth(&dir, workspace_root)?;
     let boundary = workspace_root.unwrap_or(&dir);
@@ -50,9 +48,7 @@ pub(super) fn run(
         workspace::read_regular_file(&resolved).map_err(failure)
     };
     let root = workspace::read_manifest(".", read)?.unwrap_or_default();
-    let version = override_version.or_else(|| {
-        locksmith::WorkspaceConfig::project_pnpm_version(&root, lock.recorded_pnpm_version())
-    });
+    let (lock, version) = workspace::parse_project_lock(text, &root, override_version)?;
     let matching = PeerVersionMatching::for_pnpm(version.as_ref());
     let mut project = workspace::Project::for_version(root, version, depth, |p, hook| {
         if hook {
@@ -64,10 +60,6 @@ pub(super) fn run(
     // Inspection uses effective peer policy and reads linked provider versions from disk.
     crate::hooks::Hooks::working(&mut project, &dir, workspace_root, depth, ui)?;
     let rules = PeerRules::from_pnpm(&project.config, matching)?;
-    let lock = match project.pnpm_version.as_ref() {
-        Some(version) => lock.with_pnpm_version(version)?,
-        None => lock,
-    };
     let mut manifests = BTreeMap::new();
     for id in lock.linked_peer_projects() {
         // A provider manifest is optional version evidence. Keep unrelated

@@ -25,8 +25,7 @@ pub(crate) fn verify_document(
     if crate::model::schema::is_v13(expected) {
         // Rebuild the peer-qualified graph from the emitted selectors. Raw
         // wire equality cannot detect a missing or ambiguous "with".
-        let decoded =
-            super::source::Source::parse_with_patch_policy(text.to_string(), patch_policy)?;
+        let decoded = super::source::Source::parse(text.to_string(), patch_policy)?;
         return if decoded.documents.len() == 1
             && bindings.matches(kind, expected, &decoded)
             && decoded.documents.values().any(|actual| {

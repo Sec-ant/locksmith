@@ -174,10 +174,16 @@ pub(super) fn run(
             let parallel = candidate_text
                 .as_ref()
                 .is_some_and(|text| crate::lockfiles::parallel_parse(text.len() as u64));
-            let baseline = scope.spawn(move || Lockfile::try_from(baseline_text));
+            let base_runner = base_config.pnpm_version.as_ref();
+            let baseline =
+                scope.spawn(move || Lockfile::parse_for_pnpm(baseline_text, base_runner));
             let manifests =
                 || workspace_manifests(&project, &working, blobs, tree, prefix, max_depth);
-            let candidate = || candidate_text.map(Lockfile::try_from).transpose();
+            let candidate = || {
+                candidate_text
+                    .map(|text| Lockfile::parse_for_pnpm(text, config.pnpm_version.as_ref()))
+                    .transpose()
+            };
             let (manifests, candidate) = if parallel {
                 let worker = scope.spawn(candidate);
                 (

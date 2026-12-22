@@ -16,17 +16,21 @@ pub(super) fn parallel_parse(bytes: u64) -> bool {
 
 type ReadResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-fn read_source(path: &Path) -> ReadResult<Lockfile> {
+fn read_source((path, version): (&Path, Option<&node_semver::Version>)) -> ReadResult<Lockfile> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Lockfile::try_from(text)?)
+    Ok(Lockfile::parse_for_pnpm(text, version)?)
 }
 
-pub(super) fn read_three<P: AsRef<Path>>(files: [&P; 3]) -> ReadResult<[Lockfile; 3]> {
+pub(super) fn read_three<P: AsRef<Path>>(
+    files: [&P; 3],
+    versions: [Option<&node_semver::Version>; 3],
+) -> ReadResult<[Lockfile; 3]> {
     #[cfg(feature = "bench-profile")]
     let _span = locksmith::profile::span("merge_input_parsing");
-    let paths = files.map(AsRef::as_ref);
+    let paths = [0, 1, 2].map(|i| (files[i].as_ref(), versions[i]));
     // The base size approximates each of the three lockfiles from the same workspace.
     if paths[0]
+        .0
         .metadata()
         .is_ok_and(|file| parallel_parse(file.len().saturating_mul(3)))
     {
@@ -60,8 +64,11 @@ pub(super) enum Sources {
 }
 
 impl Sources {
-    pub(super) fn read<P: AsRef<Path>>(files: [&P; 3]) -> Result<Self> {
-        match read_three(files) {
+    pub(super) fn read<P: AsRef<Path>>(
+        files: [&P; 3],
+        versions: [Option<&node_semver::Version>; 3],
+    ) -> Result<Self> {
+        match read_three(files, versions) {
             Ok(locks) => Ok(Self::Parsed(locks)),
             Err(e)
                 if matches!(

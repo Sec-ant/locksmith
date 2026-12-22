@@ -110,6 +110,29 @@ const patchProject = applied => {
     packages: { 'lib@1.1.0': { resolution: {} } }, snapshots: { [`lib@${ref}`]: {} },
   });
 };
+const nestedPatches = JSON.stringify({
+  lockfileVersion: '13.0', settings: { patchedDependencies: {
+    'lib@>=1.0.0 <1.0.9007199254740991': 'outer', 'lib@>=1.0.1 <1.0.9007199254740990': 'inner',
+  } },
+  projects: { '.': { dependencies: { lib: '1.1.0' } } }, packages: { 'lib@1.1.0': { integrity: 'sha512-lib' } },
+});
+const npmRanges = { pnpmVersion: '12.30.1' };
+const readWithNewRunner = await parse(nestedPatches, npmRanges);
+const oldPin = JSON.stringify(bootstrap).replaceAll('12.21.0', '12.29.0');
+const overriddenInput = `---\n${oldPin}\n---\n${nestedPatches}\n`;
+const overridden = await parse(overriddenInput, npmRanges);
+await validate(overriddenInput, npmRanges);
+assert.deepEqual(await inspectPeers(overridden), []);
+assert.equal((await api.inspect(overridden)).peerRangePolicy, 'pnpm12NpmRanges');
+assert.deepEqual((await dependencyClosure(overriddenInput, '.', npmRanges)).snapshots, ['lib@1.1.0']);
+assert.deepEqual(await overridden.document('environment'), JSON.parse(oldPin));
+await validate(nestedPatches, npmRanges);
+assert.deepEqual((await dependencyClosure(nestedPatches, '.', npmRanges)).snapshots, ['lib@1.1.0']);
+assert.deepEqual((await dependencyClosure(readWithNewRunner, '.')).snapshots, ['lib@1.1.0']);
+const explicitRunner = { configuration: { packageManager: 'pnpm@12.30.1' } };
+assert.deepEqual(await inspectPeers(nestedPatches, explicitRunner), []);
+assert.deepEqual((await api.inspect(nestedPatches, explicitRunner)).peers, []);
+await assert.rejects(parse(nestedPatches, { pnpmVersion: '12.29.0' }), /competing patches/);
 const compactPatch = await parse(JSON.stringify({
   lockfileVersion: '13.0', settings: { patchedDependencies: { 'lib@>=1.0.0 <1.0.9007199254740991': 'selected' } },
   projects: { '.': { dependencies: { lib: '1.1.0' } } }, packages: { 'lib@1.1.0': { integrity: 'sha512-lib' } },
