@@ -254,6 +254,17 @@ impl WorkspaceConfig {
                 && self.v13_defaults(doc))
     }
 
+    pub(crate) fn resolution_platforms(&self) -> Option<&[Value]> {
+        self.resolution
+            .parameters
+            .get("resolvePlatforms")?
+            .as_array()
+            .filter(|targets| {
+                !targets.is_empty() && self.runner_semantics().records_resolve_platforms()
+            })
+            .map(Vec::as_slice)
+    }
+
     pub(crate) fn check_recorded_settings(&self, doc: &Value) -> Result<(), LockfileError> {
         self.check_recorded_peer_suffix(doc)?;
         let settings = &doc["settings"];

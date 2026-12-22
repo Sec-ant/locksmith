@@ -270,7 +270,7 @@ impl<'a> FrozenWorkspace<'a> {
         };
         let Some(request) = effective.strip_prefix("workspace:").map(str::trim) else {
             if let Some(path) = version.strip_prefix("link:")
-                && self.links.links_workspace_packages()
+                && links_workspace_packages(self.links.config)
                 && self
                     .links
                     .config
@@ -381,6 +381,38 @@ impl<'a> FrozenWorkspace<'a> {
     }
 }
 
+fn links_workspace_packages(config: &WorkspaceConfig) -> bool {
+    config
+        .resolution
+        .parameters
+        .get("linkWorkspacePackages")
+        .is_some_and(|v| v == true || v == "deep")
+}
+
+/// Match an implicit link using either the indexed workspace or the supplied
+/// after-manifests during convergence, without copying the manifests.
+pub(crate) fn implicit_member<'s, 'm, I: Iterator<Item = &'m Value>>(
+    config: &'s WorkspaceConfig,
+    name: &'s str,
+    specifier: &'s str,
+    members: impl FnOnce(&'s str) -> I,
+) -> bool {
+    if !links_workspace_packages(config)
+        || !config.supports_omitted_workspace_link(specifier.starts_with("catalog:"))
+    {
+        return false;
+    }
+    let Some(specifier) = config.catalog_specifier(name, specifier) else {
+        return false;
+    };
+    if specifier.starts_with("workspace:") {
+        return false;
+    }
+    let (package, selector) = config.registry_request(name, specifier);
+    members(package)
+        .any(|member| local_version_matches(config, selector, member["version"].as_str()))
+}
+
 impl<'a> WorkspaceLinks<'a> {
     pub(crate) fn new(manifests: &'a BTreeMap<String, Value>, config: &'a WorkspaceConfig) -> Self {
         let mut by_name = HashMap::<_, Vec<_>>::new();
@@ -415,36 +447,18 @@ impl<'a> WorkspaceLinks<'a> {
             })
     }
 
-    fn links_workspace_packages(&self) -> bool {
-        self.config
-            .resolution
-            .parameters
-            .get("linkWorkspacePackages")
-            .is_some_and(|v| v == true || v == "deep")
+    pub(crate) fn can_omit(&self, name: &str, specifier: &str) -> bool {
+        implicit_member(self.config, name, specifier, |package| {
+            self.by_name
+                .get(package)
+                .into_iter()
+                .flatten()
+                .map(|&id| &self.manifests[id])
+        })
     }
 
-    pub(crate) fn can_omit(&self, name: &str, specifier: &str) -> bool {
-        if !self.links_workspace_packages()
-            || !self
-                .config
-                .supports_omitted_workspace_link(specifier.starts_with("catalog:"))
-        {
-            return false;
-        }
-        let Ok(specifier) = self.catalog_specifier(name, specifier) else {
-            return false;
-        };
-        if specifier.starts_with("workspace:") {
-            return false;
-        }
-        let (package, selector) = self.config.registry_request(name, specifier);
-        self.by_name.get(package).into_iter().flatten().any(|&id| {
-            local_version_matches(
-                self.config,
-                selector,
-                self.manifests[id]["version"].as_str(),
-            )
-        })
+    pub(crate) fn implicit_optional(&self, id: &str, name: &str, specifier: &str) -> bool {
+        self.can_omit(name, specifier) && !injected(name, &self.manifests[id], self.config)
     }
 
     pub(crate) fn resolve(
@@ -457,7 +471,8 @@ impl<'a> WorkspaceLinks<'a> {
         let specifier = self.catalog_specifier(name, specifier)?;
         let workspace = specifier.strip_prefix("workspace:").map(str::trim);
         let explicit_link = specifier.strip_prefix("link:");
-        if workspace.is_none() && explicit_link.is_none() && !self.links_workspace_packages() {
+        if workspace.is_none() && explicit_link.is_none() && !links_workspace_packages(self.config)
+        {
             return Ok(None);
         }
         if injected(name, manifest, self.config) && explicit_link.is_none() {

@@ -164,6 +164,8 @@ With a complete Git clone, locksmith works offline by default. In a partial clon
 
 Contextual `merge`, `converge`, `repair`, `validate --workspace`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
 
+When `supportedArchitectures.resolve` matches the lockfile, pnpm's frozen check and `validate --workspace` allow missing optional dependencies. `converge` can preserve an unchanged omission from the baseline. For a new or changed declaration, or when `merge` or `repair` has no earlier manifest to compare, use `--allow-network` if locksmith requests the selected release. Its platform requirements determine whether the dependency can be omitted.
+
 ## Node.js API
 
 Workspace helpers invoke the bundled CLI and return YAML or reports without modifying the working tree:

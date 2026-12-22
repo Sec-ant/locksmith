@@ -169,6 +169,108 @@ fn corrected_member_links<'a>(
     forced
 }
 
+/// A frozen platform lock alone cannot distinguish a new dependency from
+/// an earlier deliberate omission. Compare the two effective declarations.
+pub(super) fn check_platform_edits(
+    baseline: &Lockfile,
+    installed: &Value,
+    changes: &[ManifestChange<'_>],
+    config: &crate::WorkspaceConfig,
+    options: ConvergeOptions<'_>,
+) -> Result<(), LockfileError> {
+    let (Some(targets), Some(base)) = (config.resolution_platforms(), baseline.project()) else {
+        return Ok(());
+    };
+    let before = options.baseline_configuration.unwrap_or(config);
+    let earlier = manifest::Overrides::new(base, before);
+    let current = manifest::Overrides::new(installed, config);
+    for change in changes {
+        let id = change.importer;
+        let Some(after) = change
+            .after
+            .filter(|m| m.get("optionalDependencies").is_some())
+        else {
+            continue;
+        };
+        let previous = change
+            .before
+            .map(|m| manifest::declarations(m, &earlier, id))
+            .transpose()?;
+        for (name, (group, spec)) in manifest::declarations(after, &current, id)? {
+            if group != "optionalDependencies"
+                || installed["importers"][id][group].get(name).is_some()
+            {
+                continue;
+            }
+            if !crate::model::workspace_links::injected(name, after, config)
+                && crate::model::workspace_links::implicit_member(config, name, &spec, |package| {
+                    changes
+                        .iter()
+                        .filter_map(|c| c.after)
+                        .filter(move |member| member["name"] == package)
+                })
+            {
+                if config.resolution.lock.exclude_links_from_lockfile {
+                    continue;
+                }
+                return Err(manifest::mismatch(
+                    id,
+                    "candidate",
+                    format!("missing workspace link for {name}"),
+                ));
+            }
+            if base["settings"]["resolvePlatforms"]
+                .as_array()
+                .map(Vec::as_slice)
+                == Some(targets)
+                && base["importers"][id][group].get(name).is_none()
+                && previous
+                    .as_ref()
+                    .and_then(|deps| deps.get(name))
+                    .is_some_and(|(old_group, old)| {
+                        *old_group == group
+                            && before
+                                .catalog_specifier(name, old)
+                                .zip(config.catalog_specifier(name, &spec))
+                                .is_some_and(|(old, new)| old == new)
+                    })
+            {
+                continue;
+            }
+            match options.registry.and_then(|registry| {
+                manifest::excluded_on_all_targets(config, registry, targets, name, &spec)
+            }) {
+                Some(true) => continue,
+                Some(false) => {
+                    return Err(manifest::mismatch(
+                        id,
+                        "candidate",
+                        format!("missing optional dependency {name} for the configured platforms"),
+                    ));
+                }
+                None => {
+                    return Err(crate::resolve::published::need_publication(
+                        &["importers", id, group, name],
+                        config.catalog_specifier(name, &spec).and_then(|s| {
+                            crate::RegistryRequest::version(
+                                name,
+                                config.registry_specifier(s),
+                                config.runner_semantics(),
+                            )
+                        }),
+                        config,
+                        options.registry,
+                        format!(
+                            "the selected release of {name} is needed to check its supported platforms"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn manifest_edits<'a>(
     [base, donor]: [&'a Value; 2],
     rules: [&manifest::Overrides<'_>; 2],

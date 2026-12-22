@@ -100,6 +100,8 @@ pub(super) fn select(
             context.configuration,
             id,
             &sources.documents(),
+            context.registry,
+            &selector.workspace_packages,
         );
         let mut record = importer_metadata(id, package, sources, &overrides, &declarations)?;
         let mut roots = BTreeMap::new();

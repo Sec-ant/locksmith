@@ -217,38 +217,84 @@ pub(crate) fn declarations<'a>(
     Ok(result)
 }
 
-/// A platform-filtered installation can omit an optional entirely. Preserve
-/// the omission only for a recorded importer under the same resolution
-/// targets. A pin in any matching input still needs normal reconciliation.
+/// A frozen lock can omit an optional on a platform-filtered install. When
+/// assembling a new graph, require evidence for the specific release too.
 pub(crate) fn account_for_platforms(
     declarations: &mut Declarations<'_>,
     config: &WorkspaceConfig,
     importer: &str,
     sources: &[&Value],
+    registry: Option<&crate::RegistryMetadata>,
+    links: &super::workspace_links::WorkspaceLinks<'_>,
 ) {
-    let Some(targets) = config
-        .resolution
-        .parameters
-        .get("resolvePlatforms")
-        .filter(|_| config.runner_semantics().records_resolve_platforms())
-    else {
+    let Some(targets) = config.resolution_platforms() else {
         return;
     };
-    let records = sources
-        .iter()
-        .filter(|doc| doc["settings"]["resolvePlatforms"] == *targets)
-        .filter_map(|doc| doc["importers"].get(importer))
-        .collect::<Vec<_>>();
-    if !records.is_empty() {
-        declarations.retain(|name, (group, _)| {
-            *group != "optionalDependencies"
-                || records.iter().any(|record| {
-                    schema::DEPENDENCY_GROUPS
-                        .iter()
-                        .any(|field| record[*field].get(*name).is_some())
-                })
-        });
-    }
+    declarations.retain(|name, (group, spec)| {
+        if *group != "optionalDependencies"
+            || sources.iter().any(|doc| {
+                schema::DEPENDENCY_GROUPS
+                    .iter()
+                    .any(|field| doc["importers"][importer][*field].get(*name).is_some())
+            })
+        {
+            return true;
+        }
+        if links.implicit_optional(importer, name, spec) {
+            return !config.resolution.lock.exclude_links_from_lockfile;
+        }
+        registry.and_then(|r| excluded_on_all_targets(config, r, targets, name, spec)) != Some(true)
+    });
+}
+
+pub(crate) fn excluded_on_all_targets(
+    config: &WorkspaceConfig,
+    registry: &crate::RegistryMetadata,
+    targets: &[Value],
+    name: &str,
+    spec: &str,
+) -> Option<bool> {
+    let (package, selector) = config.registry_request(name, config.catalog_specifier(name, spec)?);
+    let key = registry.selected_direct(package, selector)?;
+    let manifest = &registry.releases[key].manifest;
+    let excludes = |field: &str, target: &str| {
+        let constraint = &manifest[field];
+        let rules = constraint
+            .as_array()
+            .map_or(std::slice::from_ref(constraint), Vec::as_slice);
+        let mut has_allowlist = false;
+        let mut allowed = false;
+        for rule in rules.iter().filter_map(Value::as_str) {
+            if let Some(excluded) = rule.strip_prefix('!') {
+                if excluded == target {
+                    return true;
+                }
+            } else {
+                has_allowlist = true;
+                allowed |= rule == "any" || rule == target;
+            }
+        }
+        has_allowlist && !allowed
+    };
+    Some(targets.iter().all(|target| {
+        target
+            .as_str()
+            .and_then(|t| t.split_once('-'))
+            .is_some_and(|(os, rest)| {
+                let (cpu, suffix) = rest.split_once('-').unwrap_or((rest, ""));
+                excludes("os", os)
+                    || excludes("cpu", cpu)
+                    || os == "linux"
+                        && excludes(
+                            "libc",
+                            if suffix.starts_with("musl") {
+                                "musl"
+                            } else {
+                                "glibc"
+                            },
+                        )
+            })
+    }))
 }
 
 /// Runner policy for published optional release and promoted peer declarations.
@@ -512,7 +558,17 @@ pub(crate) fn check_manifest(
         expected
             .retain(|name, (_, spec)| actual.contains_key(name) || !ws.links.can_omit(name, spec));
     }
-    account_for_platforms(&mut expected, overrides.config, importer, &[document]);
+    // Match pnpm's frozen check. Mutations verify new omissions separately.
+    if let Some(targets) = overrides.config.resolution_platforms()
+        && document["settings"]["resolvePlatforms"]
+            .as_array()
+            .map(Vec::as_slice)
+            == Some(targets)
+    {
+        expected.retain(|name, (group, _)| {
+            *group != "optionalDependencies" || actual.contains_key(name)
+        });
+    }
     if actual != expected {
         let name = expected
             .keys()

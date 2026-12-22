@@ -247,6 +247,7 @@ fn converge_project(
             ));
         }
         config.check_recorded_settings(project)?;
+        manifest_changes::check_platform_edits(baseline, project, changes, config, options)?;
     }
     if let Some((before, after)) = options.baseline_configuration.zip(options.configuration)
         && before.requires_bootstrap_reconciliation(after, baseline, candidate)

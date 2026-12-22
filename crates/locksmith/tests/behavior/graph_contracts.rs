@@ -376,10 +376,252 @@ fn aliases_peers_optional_dependencies_cycles_and_files_are_traversed() {
 }
 
 #[test]
+fn a_local_optional_link_is_independent_of_the_published_packages_platforms() {
+    use locksmith::{
+        ConvergeOptions, ManifestChange, MergeContext, MergeTarget, RegistryMetadata,
+        RegistryRequest, RepairContext, WorkspaceConfig, converge, repair,
+    };
+    let before = json!({"name":"app","private":true});
+    let after = json!({"name":"app","private":true,"optionalDependencies":{"lib":"^1"}});
+    let lib = json!({"name":"lib","version":"1.0.0"});
+    let manifests = BTreeMap::from([
+        (".".into(), json!({})),
+        ("app".into(), after.clone()),
+        ("lib".into(), lib.clone()),
+    ]);
+    let mut published = RegistryMetadata::default();
+    published
+        .insert(
+            &RegistryRequest::Version {
+                name: "lib".into(),
+                selector: "^1".into(),
+            },
+            json!({"name":"lib","version":"1.0.0","os":["win32"],"dist":{
+            "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "tarball":"https://example.org/lib/-/lib-1.0.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    for (exclude, pinned) in [(false, false), (true, false), (true, true)] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({
+                "linkWorkspacePackages":true,"excludeLinksFromLockfile":exclude,
+                "supportedArchitectures":{"resolve":["linux-x64"]}
+            }),
+            &"12.30.1".parse().unwrap(),
+        )
+        .unwrap();
+        let mut doc = json!({"lockfileVersion":"9.0","settings":{
+            "autoInstallPeers":true,"excludeLinksFromLockfile":exclude,"resolvePlatforms":["linux-x64"]
+        },"importers":{".":{},"app":{},"lib":{}}});
+        if pinned {
+            // An already pinned registry version can outrank the local
+            // member even when new links would be omitted.
+            doc["importers"]["app"]["optionalDependencies"] =
+                json!({"lib":{"specifier":"^1","version":"1.1.0"}});
+            doc["packages"] = json!({"lib@1.1.0":{"resolution":{"integrity":"sha512-registered"}}});
+            doc["snapshots"] = json!({"lib@1.1.0":{"optional":true}});
+        }
+        let text = doc.to_string();
+        let baseline = Lockfile::parse(&text).unwrap();
+        if !exclude {
+            doc["importers"]["app"]["optionalDependencies"] =
+                json!({"lib":{"specifier":"^1","version":"link:../lib"}});
+        }
+        let installed = lock(doc);
+        let changes = [
+            ManifestChange {
+                importer: "app",
+                before: Some(if pinned { &after } else { &before }),
+                after: Some(&after),
+            },
+            ManifestChange {
+                importer: "lib",
+                before: Some(&lib),
+                after: Some(&lib),
+            },
+        ];
+        if exclude && !pinned {
+            let unknown = json!({"name":"app","private":true,"optionalDependencies":{"lib":"catalog:missing"}});
+            let mut missing = changes;
+            missing[0].after = Some(&unknown);
+            assert!(
+                converge(
+                    &baseline,
+                    &baseline,
+                    &missing,
+                    ConvergeOptions {
+                        configuration: Some(&config),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        for registry in [None, Some(&published)] {
+            let options = ConvergeOptions {
+                configuration: Some(&config),
+                registry,
+                ..Default::default()
+            };
+            let resolved = converge(&baseline, &installed, &changes, options).unwrap();
+            if !exclude {
+                assert!(converge(&baseline, &baseline, &changes, options).is_err());
+            }
+            let fixed = repair(
+                &text,
+                &RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &BTreeMap::new(),
+                    parents: &[],
+                    registry,
+                    no_orphans: false,
+                },
+            )
+            .unwrap();
+            let merged = merge(
+                &baseline,
+                &baseline,
+                &baseline,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&config; 3],
+                    configuration: &config,
+                    patches: &BTreeMap::new(),
+                    registry,
+                }),
+            )
+            .unwrap();
+            for output in [resolved, fixed, merged] {
+                assert_eq!(
+                    output.project().unwrap()["importers"]["app"],
+                    installed.project().unwrap()["importers"]["app"],
+                    "exclude={exclude}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_existing_importer_cannot_hide_new_or_changed_optionals_behind_resolve_platforms() {
+    use locksmith::{
+        ConvergeOptions, ManifestChange, MergeContext, MergeTarget, RegistryMetadata,
+        RegistryRequest, RepairContext, WorkspaceConfig, converge, repair,
+    };
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"supportedArchitectures":{"resolve":["linux-x64","darwin-arm64"]}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let text = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false,
+        "resolvePlatforms":["darwin-arm64","linux-x64"]},"importers":{".":{}}}).to_string();
+    let input = Lockfile::parse(&text).unwrap();
+    let manifest = json!({"optionalDependencies":{"addon":"^2"}});
+    let selection = |os| {
+        let mut registry = RegistryMetadata::default();
+        registry
+            .insert(
+                &RegistryRequest::Version {
+                    name: "addon".into(),
+                    selector: "^2".into(),
+                },
+                json!({"name":"addon","version":"2.0.0","os":os,"dist":{
+                "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+                "tarball":"https://example.org/addon/-/addon-2.0.0.tgz"}}),
+                "https://example.org/",
+                false,
+            )
+            .unwrap();
+        registry
+    };
+    let supported = selection(json!(["linux"]));
+    let excluded = selection(json!(["win32"]));
+    let reconcile = |registry| {
+        let manifests = BTreeMap::from([(".".into(), manifest.clone())]);
+        let patches = BTreeMap::new();
+        [
+            repair(
+                &text,
+                &RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &patches,
+                    parents: &[],
+                    registry,
+                    no_orphans: false,
+                },
+            ),
+            merge(
+                &input,
+                &input,
+                &input,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&config; 3],
+                    configuration: &config,
+                    patches: &patches,
+                    registry,
+                }),
+            ),
+        ]
+    };
+    for outcome in reconcile(None) {
+        assert!(
+            matches!(outcome,Err(LockfileError::ResolutionRequired {request:Some(request),..})
+            if *request == RegistryRequest::Version{name:"addon".into(),selector:"^2".into()})
+        );
+    }
+    for outcome in reconcile(Some(&supported)) {
+        assert_eq!(
+            outcome.unwrap().project().unwrap()["importers"]["."]["optionalDependencies"]["addon"]
+                ["version"],
+            "2.0.0"
+        );
+    }
+    for outcome in reconcile(Some(&excluded)) {
+        assert_eq!(
+            outcome.unwrap().project().unwrap()["importers"],
+            input.project().unwrap()["importers"]
+        );
+    }
+    let check = |before: &serde_json::Value, registry| {
+        converge(
+            &input,
+            &input,
+            &[ManifestChange {
+                importer: ".",
+                before: Some(before),
+                after: Some(&manifest),
+            }],
+            ConvergeOptions {
+                configuration: Some(&config),
+                registry,
+                ..Default::default()
+            },
+        )
+    };
+    for before in [json!({}), json!({"optionalDependencies":{"addon":"^1"}})] {
+        assert!(check(&before, None).is_err());
+        assert!(check(&before, Some(&supported)).is_err());
+        check(&before, Some(&excluded)).unwrap();
+    }
+    check(&manifest, None).unwrap();
+    assert!(matches!(
+        check(&json!({"optionalDependencies":42}), None),
+        Err(LockfileError::InvalidManifest(_))
+    ));
+}
+
+#[test]
 fn repair_and_merge_preserve_a_platform_omission_but_keep_an_installed_optional() {
     use locksmith::{MergeContext, MergeTarget, RepairContext, WorkspaceConfig, repair};
     let config = WorkspaceConfig::from_pnpm_version(
-        &json!({"supportedArchitectures":{"resolve":["linux-x64"]}}),
+        &json!({"supportedArchitectures":{"resolve":["darwin-arm64","linux-x64-musl"]}}),
         &"12.30.1".parse().unwrap(),
     )
     .unwrap();
@@ -388,13 +630,47 @@ fn repair_and_merge_preserve_a_platform_omission_but_keep_an_installed_optional(
         json!({"optionalDependencies":{"skipped":"^1","installed":"^1"}}),
     )]);
     let patches = BTreeMap::new();
+    let mut registry = locksmith::RegistryMetadata::default();
+    registry
+        .insert(
+            &locksmith::RegistryRequest::Version {
+                name: "skipped".into(),
+                selector: "^1".into(),
+            },
+            json!({"name":"skipped","version":"1.0.0","cpu":["!arm64"],"libc":["glibc"],"dist":{
+            "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "tarball":"https://example.org/skipped/-/skipped-1.0.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
     let text=json!({"lockfileVersion":"9.0",
-        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false,"resolvePlatforms":["linux-x64"]},
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false,"resolvePlatforms":["darwin-arm64","linux-x64-musl"]},
         "importers":{".":{"optionalDependencies":{"installed":{"specifier":"^1","version":"1.0.0"}}}},
         "packages":{"installed@1.0.0":{"resolution":{"integrity":"sha512-present"}}},
         "snapshots":{"installed@1.0.0":{"optional":true}}
     }).to_string();
     let input = Lockfile::parse(&text).unwrap();
+    let same = &manifests["."];
+    let changed = locksmith::ManifestChange {
+        importer: ".",
+        before: Some(same),
+        after: Some(same),
+    };
+    let options = locksmith::ConvergeOptions {
+        configuration: Some(&config),
+        ..Default::default()
+    };
+    locksmith::converge(&input, &input, &[changed], options).unwrap();
+    let empty = json!({});
+    let removed = locksmith::ManifestChange {
+        importer: ".",
+        before: Some(same),
+        after: Some(&empty),
+    };
+    let mut no_pins = input.project().unwrap().clone();
+    no_pins["importers"]["."] = json!({});
+    locksmith::converge(&input, &lock(no_pins), &[removed], options).unwrap();
     let fixed = repair(
         &text,
         &RepairContext {
@@ -402,7 +678,7 @@ fn repair_and_merge_preserve_a_platform_omission_but_keep_an_installed_optional(
             configuration: &config,
             patches: &patches,
             parents: &[],
-            registry: None,
+            registry: Some(&registry),
             no_orphans: false,
         },
     )
@@ -418,7 +694,7 @@ fn repair_and_merge_preserve_a_platform_omission_but_keep_an_installed_optional(
             configurations: [&config; 3],
             configuration: &config,
             patches: &patches,
-            registry: None,
+            registry: Some(&registry),
         }),
     )
     .unwrap();
@@ -440,7 +716,7 @@ fn repair_and_merge_preserve_a_platform_omission_but_keep_an_installed_optional(
             configuration: &config,
             patches: &patches,
             parents: &[],
-            registry: None,
+            registry: Some(&registry),
             no_orphans: false,
         },
     );
