@@ -23,7 +23,10 @@ pub(in crate::ops::converge) fn restore(
     options: ConvergeOptions<'_>,
     conflicts: &[Conflict],
 ) -> Result<Lockfile, LockfileError> {
-    let Some(registry) = options.registry else {
+    let Some(registry) = options
+        .registry
+        .filter(|r| !after.resolution.has_pnpmfile() || r.hook_processed)
+    else {
         return Ok(result);
     };
     let installed = native.project().expect("recovered installation");
@@ -40,10 +43,11 @@ pub(in crate::ops::converge) fn restore(
     let overrides = super::super::projection::override_names([base, installed]);
     let policy = config::ResolutionCompatibility::for_documents(before, after, base, installed);
     let rules = manifest::Overrides::new(installed, after);
-    let projects = inputs.workspace_projects();
+    let projects = inputs.projects;
     let peers = peer_names([base, installed], inputs.manifests);
     let mut publication = HashMap::new();
-    loop {
+    let mut progress = true;
+    while progress {
         let current = result.project().expect("checked project");
         let blocked = incompatible_subgraphs(
             base,
@@ -151,7 +155,7 @@ pub(in crate::ops::converge) fn restore(
         let counts = reader_counts(&result);
         retain_complete(&mut owners, &counts);
         if owners.is_empty() {
-            return Ok(result);
+            break;
         }
 
         // Verify the entire newly reachable release and every changed parent. Unchanged
@@ -201,27 +205,22 @@ pub(in crate::ops::converge) fn restore(
             graph::prune_scoped(&mut doc, DocumentKind::Project, current, Some(after))?;
         }
         let next = baseline.installed_project(doc, native);
-        let mut seen = HashSet::new();
-        if !expected
+        let mut restored = HashSet::new();
+        let mut retained = HashSet::new();
+        progress = expected
             .into_iter()
-            .all(|key| resolve::immutable_subtree(baseline, &next, key, &mut seen))
-        {
-            return Ok(result);
-        }
-        let mut seen = HashSet::new();
-        if !protected
-            .iter()
-            .all(|key| resolve::immutable_subtree(native, &next, key, &mut seen))
-            || !resolve::required_peers::recovery::keeps_native_peers(
+            .all(|key| resolve::immutable_subtree(baseline, &next, key, &mut restored))
+            && protected
+                .iter()
+                .all(|key| resolve::immutable_subtree(native, &next, key, &mut retained))
+            && resolve::required_peers::recovery::keeps_native_peers(
                 [native, &next],
                 after,
-                &projects,
-            )
-        {
-            return Ok(result);
-        }
-        result = next;
+                projects,
+            );
+        result = if progress { next } else { result };
     }
+    Ok(result)
 }
 
 fn target<'a>(doc: &'a Value, alias: &str, raw: &str) -> Option<&'a str> {

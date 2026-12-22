@@ -235,25 +235,21 @@ pub(crate) fn keep_recorded_keys(
     shared: &[crate::Conflict],
 ) -> bool {
     let parents: HashSet<_> = shared.iter().map(|c| c.path[1].as_str()).collect();
-    if shared.iter().any(|c| {
-        !graph::same_snapshot(
+    if !shared.iter().all(|c| {
+        graph::same_snapshot(
             &output["snapshots"][&c.path[1]],
             c.theirs.as_ref().expect("chosen snapshot"),
         )
+    }) || !corrections.iter().all(|(old, corrected)| {
+        let target = &native["snapshots"][corrected];
+        graph::same_snapshot(&output["snapshots"][old], target)
+            && output["snapshots"]
+                .get(corrected)
+                .is_none_or(|body| graph::same_snapshot(body, target))
     }) {
         return false;
     }
     let mut updates = Vec::new();
-    for (old, corrected) in corrections {
-        let target = &native["snapshots"][corrected];
-        if !graph::same_snapshot(&output["snapshots"][old], target)
-            || output["snapshots"]
-                .get(corrected)
-                .is_some_and(|b| !graph::same_snapshot(b, target))
-        {
-            return false;
-        }
-    }
     let mut witnessed = HashSet::new();
     for section in ["snapshots", "importers"] {
         for (owner, body) in graph::section(output, section).into_iter().flatten() {

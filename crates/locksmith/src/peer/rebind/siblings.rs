@@ -174,7 +174,7 @@ impl<'a> Merger<'a> {
         changes: &BTreeMap<String, String>,
         declared: &BTreeMap<String, String>,
         previous: &BTreeMap<String, String>,
-    ) -> BTreeMap<String, String> {
+    ) -> Option<BTreeMap<String, String>> {
         let doc = self.documents[side].expect("retained peer source");
         let parent = &doc["snapshots"][key];
         let direct = self.source_peer_edges(side, key);
@@ -267,6 +267,6 @@ impl<'a> Merger<'a> {
                 result.insert(name.clone(), pin::reference(name, &selected));
             }
         }
-        result
+        (!result.is_empty()).then_some(result)
     }
 }

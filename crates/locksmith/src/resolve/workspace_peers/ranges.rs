@@ -290,19 +290,17 @@ impl<'doc, 'policy> RangeChecks<'doc, 'policy> {
                             let r = pin::package_key(k);
                             (r, package(r))
                         });
-                        let Some(provider) = self.provider(name, raw, record) else {
-                            continue;
-                        };
-                        if required_peers::accepts(provider, range, self.policy.matching)
-                            != Some(false)
-                            || self.policy.rules.allows_binding(
-                                pin::package_identity(release, publication),
-                                name,
-                                Some(raw),
-                                provider.parsed().as_ref(),
-                            )
-                            || !self.direct(output, side, key, name, raw)
-                        {
+                        let rejected = self.provider(name, raw, record).is_some_and(|provider| {
+                            required_peers::accepts(provider, range, self.policy.matching)
+                                == Some(false)
+                                && !self.policy.rules.allows_binding(
+                                    pin::package_identity(release, publication),
+                                    name,
+                                    Some(raw),
+                                    provider.parsed().as_ref(),
+                                )
+                        });
+                        if !rejected || !self.direct(output, side, key, name, raw) {
                             continue;
                         }
                     } else if self.policy.rules.allows_binding(
@@ -511,25 +509,21 @@ impl<'doc, 'policy> RangeChecks<'doc, 'policy> {
                 let release = pin::package_key(k);
                 (release, &doc["packages"][release])
             });
-            if publication["peerDependenciesMeta"][name]["optional"] == true {
-                let Some(instance) = required_peers::instance(doc, ".", name, raw, &mut scratch)
-                else {
-                    return false;
-                };
-                let identity = (instance, record.map(|(_, pkg)| &pkg["resolution"]));
-                if optional_provider
-                    .as_ref()
-                    .is_some_and(|first| first != &identity)
+            let optional = publication["peerDependenciesMeta"][name]["optional"] == true;
+            if optional {
+                let identity = required_peers::instance(doc, ".", name, raw, &mut scratch)
+                    .map(|instance| (instance, record.map(|(_, pkg)| &pkg["resolution"])));
+                if identity.is_none()
+                    || optional_provider.is_some() && identity != optional_provider
                 {
                     return false;
                 }
-                optional_provider = Some(identity);
+                optional_provider = identity;
             }
             // Both incoming sources can bind the required peer even when one
             // already reports a range warning. Removing it would also remove
             // the package the consumer actually loads.
-            let bound_required =
-                missing && publication["peerDependenciesMeta"][name]["optional"] != true;
+            let bound_required = missing && !optional;
             let qualifies = if bound_required {
                 required_peers::instance(doc, ".", name, raw, &mut scratch).is_some()
             } else {

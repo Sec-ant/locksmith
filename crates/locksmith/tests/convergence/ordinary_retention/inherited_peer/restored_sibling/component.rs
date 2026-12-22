@@ -132,3 +132,58 @@ fn the_installed_component_cannot_change_a_separate_retained_sdk() {
         );
     }
 }
+
+#[test]
+fn an_adopted_proxy_pair_requires_a_retained_witness_for_its_shared_agent() {
+    let [base, installed] = [true, false].map(|before| {
+        let mut doc = workspace(before, false).project().unwrap().clone();
+        doc["snapshots"]["proxy-agent@6.4.0"]["dependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agent-base");
+        parse(doc)
+    });
+    let before = json!({});
+    let after = json!({"dependencies":{"jsdom":"26.1.0"}});
+    let registry = proxy_registry();
+    let result = converge(
+        &base,
+        &installed,
+        &[change("api", &before, &after)],
+        ConvergeOptions {
+            registry: Some(&registry),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(&result, Err(locksmith::LockfileError::ResolutionRequired { path, .. })
+        if path == &["snapshots","http-proxy-agent@7.0.2","dependencies","agent-base"]),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_linked_helper_cannot_certify_an_immutable_proxy_component() {
+    let [base, native] = [true, false].map(|before| {
+        let mut doc = workspace(before, false).project().unwrap().clone();
+        doc["snapshots"]["proxy-agent@6.4.0"]["dependencies"]["helper"] = "link:../helper".into();
+        parse(doc)
+    });
+    let before = json!({});
+    let after = json!({"dependencies":{"jsdom":"26.1.0"}});
+    let registry = proxy_registry();
+    let result = converge(
+        &base,
+        &native,
+        &[change("api", &before, &after)],
+        ConvergeOptions {
+            registry: Some(&registry),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(&result, Err(locksmith::LockfileError::ResolutionRequired { path, .. })
+        if path == &["snapshots","http-proxy-agent@7.0.2"]),
+        "{result:?}"
+    );
+}

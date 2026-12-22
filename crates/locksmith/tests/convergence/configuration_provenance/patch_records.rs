@@ -271,6 +271,51 @@ fn a_shared_ordinary_child_during_patch_reencoding_uses_only_an_approved_reader(
                 .documents_equal(&result)
         );
     }
+    // Without the formatter, restoring the native linter cannot split the
+    // logger. An unrelated release still stays at its original compatible pin.
+    for formatter in [false, true] {
+        let [(base, old), (native, new)] = [false, true].map(|fresh| {
+            let (lock, mut manifest) = source(fresh, true);
+            let mut doc = lock.project().unwrap().clone();
+            let deps = &mut doc["importers"]["."]["dependencies"];
+            deps["local"] = json!({"specifier":"link:vendor/local","version":"link:vendor/local"});
+            manifest["dependencies"]["local"] = "link:vendor/local".into();
+            if !formatter {
+                deps.as_object_mut().unwrap().remove("formatter");
+                manifest["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("formatter");
+            }
+            if fresh {
+                deps["sibling"]["version"] = "1.0.1".into();
+                doc["packages"]["sibling@1.0.1"] =
+                    json!({"resolution":{"integrity":"sha512-sibling-1.0.1"}});
+                doc["snapshots"]["sibling@1.0.1"] = json!({});
+            }
+            (parse(doc), manifest)
+        });
+        let result = converge(
+            &base,
+            &native,
+            &[change(".", &old, &new)],
+            ConvergeOptions {
+                configuration: Some(&config),
+                patches: Some(&patches),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let doc = result.project().unwrap();
+        let deps = &doc["importers"]["."]["dependencies"];
+        assert_eq!(deps["sibling"]["version"], "1.0.0");
+        assert_eq!(deps["local"]["version"], "link:vendor/local");
+        let linter = format!("linter@{}", deps["linter"]["version"].as_str().unwrap());
+        assert_eq!(
+            doc["snapshots"][linter]["dependencies"]["parser"],
+            deps["parser"]["version"]
+        );
+    }
     // With the same reader identity the checked installation keeps the old
     // ordinary pin too. The patch header cannot supply the missing range.
     let (same_reader, _) = source(true, false);

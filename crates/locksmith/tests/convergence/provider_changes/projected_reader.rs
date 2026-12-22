@@ -121,3 +121,56 @@ fn a_forwarded_peer_and_an_upgraded_root_keep_their_shared_ordinary_child() {
         }
     }
 }
+
+#[test]
+fn reuniting_a_compiler_does_not_align_an_unrelated_runtime_or_a_local_child() {
+    let [(base, before), (native, after)] = [false, true].map(|fresh| {
+        let (lock, manifest) = input(fresh, true);
+        let mut doc = lock.project().unwrap().clone();
+        // Only the root and lib load Vitest. The app still loads its own tsx
+        // with a local child that is unrelated to the new registry helper.
+        doc["importers"]["app"]["devDependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("vitest");
+        doc["snapshots"]["tsx@4.22.4"]["dependencies"]["tools"] = "link:tools".into();
+        doc["snapshots"]["tsx@4.22.4"]["dependencies"]["helper"] = "1.0.0".into();
+        doc["packages"]["helper@1.0.0"] = json!({"resolution":{"integrity":SRI}});
+        doc["snapshots"]["helper@1.0.0"] = json!({});
+        if fresh {
+            doc["snapshots"]["tsx@4.23.15"]["dependencies"]["tools"] = "1.0.0".into();
+            doc["snapshots"]["tsx@4.23.15"]["dependencies"]["helper"] = "1.1.0".into();
+            for key in ["tools@1.0.0", "helper@1.1.0"] {
+                doc["packages"][key] = json!({"resolution":{"integrity":SRI}});
+                doc["snapshots"][key] = json!({});
+            }
+        }
+        (parse(doc), manifest)
+    });
+    let changes = [change(".", &before, &after)];
+    let result = converge(&base, &native, &changes, Default::default()).unwrap();
+    let doc = result.project().unwrap();
+    assert_eq!(
+        doc["importers"]["app"]["devDependencies"]["tsx"]["version"],
+        "4.22.4"
+    );
+    assert_eq!(
+        doc["snapshots"]["tsx@4.22.4"]["dependencies"]["tools"],
+        "link:tools"
+    );
+    assert_eq!(
+        doc["snapshots"]["tsx@4.23.15"]["dependencies"]["tools"],
+        "1.0.0"
+    );
+    let host = doc["importers"]["."]["devDependencies"]["vitest"]["version"]
+        .as_str()
+        .unwrap();
+    let loader = doc["snapshots"][format!("vitest@{host}")]["dependencies"]["vite"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        doc["snapshots"][format!("vite@{loader}")]["optionalDependencies"]["esbuild"],
+        doc["snapshots"]["tsx@4.23.15"]["dependencies"]["esbuild"]
+    );
+    result.validate(Default::default()).unwrap();
+}

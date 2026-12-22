@@ -25,9 +25,8 @@ pub(crate) fn restore(
     let preserves = |from: &Lockfile, to: &Lockfile| {
         SharedRootEdits::keeps_ordinary_relations([baseline, native, from, to])
     };
-    let mut working = if preserves(selected, previous) {
-        previous.clone()
-    } else {
+    let mut working = previous.clone();
+    if !preserves(selected, previous) {
         // Some roots of the checked installation were retained independently.
         // Moving their complete native closures together can recover the
         // sharing that this restoration lost, while preserving its other choices.
@@ -51,64 +50,52 @@ pub(crate) fn restore(
                 previous,
                 config,
             )?;
-            if !preserves(previous, &restored) || !preserves(selected, &restored) {
-                return None;
-            }
+            (preserves(previous, &restored) && preserves(selected, &restored)).then_some(())?;
             for (id, group, name) in slots {
                 let raw = installed["importers"][id][*group][name]["version"].as_str()?;
                 let key = resolved(installed, name, raw, &mut String::new())?;
                 let mut closure = HashSet::new();
-                if !immutable_subtree(native, &restored, key, &mut closure)
-                    || !same_scope(installed, &restored, id, &closure, config)
-                {
-                    return None;
-                }
+                (immutable_subtree(native, &restored, key, &mut closure)
+                    && same_scope(installed, &restored, id, &closure, config))
+                .then_some(())?;
             }
             Some(restored)
         };
-        let mut restored = rebuild(&roots)?;
+        working = rebuild(&roots)?;
         // Keep a previously accepted pin whenever its native replacement
         // is unnecessary to preserve the two checked assignments.
         for slot in roots.clone() {
             roots.remove(&slot);
-            if let Some(smaller) = rebuild(&roots) {
-                restored = smaller;
-            } else {
+            working = rebuild(&roots).unwrap_or_else(|| {
                 roots.insert(slot);
-            }
+                working
+            });
         }
-        restored
-    };
+    }
     let mut scratch = String::new();
     for (id, importer) in graph::section(base, "importers").into_iter().flatten() {
-        let mut roots = BTreeMap::new();
-        for (group, alias, raw) in importer_edges(id, importer) {
-            let staged_entry = &staged["importers"][id][group][alias];
-            let native_entry = &installed["importers"][id][group][alias];
-            if staged_entry != &importer[group][alias]
-                || staged_entry["specifier"] != native_entry["specifier"]
-            {
-                continue;
-            }
-            let Some(key) = resolved(base, alias, raw, &mut scratch) else {
-                continue;
-            };
-            let Some(other) = native_entry["version"]
-                .as_str()
-                .and_then(|pin| resolved(installed, alias, pin, &mut scratch))
-            else {
-                continue;
-            };
-            if pin::package_key(key) == pin::package_key(other)
-                && patch::hash_in_key(key) == patch::hash_in_key(other)
-                && graph::same_package(
-                    &base["packages"][pin::package_key(key)],
-                    &installed["packages"][pin::package_key(other)],
-                )
-            {
-                roots.insert((id.clone(), group, alias.to_owned()), key);
-            }
-        }
+        let roots: BTreeMap<_, _> = importer_edges(id, importer)
+            .into_iter()
+            .filter_map(|(group, alias, raw)| {
+                let staged_entry = &staged["importers"][id][group][alias];
+                let native_entry = &installed["importers"][id][group][alias];
+                let [key, other] = super::shared::reader_children::targets(
+                    [base, installed],
+                    alias,
+                    [raw, native_entry["version"].as_str()?],
+                    &mut scratch,
+                )?;
+                (staged_entry == &importer[group][alias]
+                    && staged_entry["specifier"] == native_entry["specifier"]
+                    && pin::package_key(key) == pin::package_key(other)
+                    && patch::hash_in_key(key) == patch::hash_in_key(other)
+                    && graph::same_package(
+                        &base["packages"][pin::package_key(key)],
+                        &installed["packages"][pin::package_key(other)],
+                    ))
+                .then_some(((id.clone(), group, alias.to_owned()), key))
+            })
+            .collect();
         for ((_, group, alias), &key) in &roots {
             let current = working.project().expect("restored project");
             let current_pin = current["importers"][id][*group][alias]["version"].as_str();
@@ -125,17 +112,15 @@ pub(crate) fn restore(
                 .filter(|(_, root)| closure.contains(**root))
                 .map(|(slot, _)| slot.clone())
                 .collect();
-            let Some(proposal) = restore_importer_closures(
+            if let Some(proposal) = restore_importer_closures(
                 &component,
                 ImporterReference::FromSource,
                 baseline,
                 selected,
                 &working,
                 config,
-            ) else {
-                continue;
-            };
-            if same_scope(staged, &proposal, id, &closure, config) && preserves(&working, &proposal)
+            ) && same_scope(staged, &proposal, id, &closure, config)
+                && preserves(&working, &proposal)
             {
                 working = proposal;
             }

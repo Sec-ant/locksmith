@@ -22,31 +22,17 @@ pub(super) fn fold_ordinary_children(
     if parents.is_empty() || config.auto_dedupe_for(result.project().expect("assembled project")) {
         return Ok(());
     }
-    let previous = result.clone();
-    if ordinary::fold_present(
-        &mut ordinary::Target::new(baseline),
-        result,
-        [options.baseline_configuration.unwrap_or(config), config],
-        options.registry,
-        options.patches,
+    let fold = ordinary::Fold {
+        configurations: [options.baseline_configuration.unwrap_or(config), config],
+        supplied: options.configuration,
+        registry: options.registry,
+        patches: options.patches,
         projects,
-        |key| parents.contains(key),
-    )? {
-        if let Some(hook) = hook
-            && !hook.admits_fold(&previous, result)?
-        {
-            *result = previous;
-        } else {
-            graph::prune_scoped(
-                result
-                    .document_mut(DocumentKind::Project)
-                    .expect("assembled project"),
-                DocumentKind::Project,
-                previous.project().expect("previous assembly"),
-                options.configuration,
-            )?;
-        }
-    }
+        hook,
+    };
+    ordinary::fold_present(&mut ordinary::Target::new(baseline), result, &fold, |key| {
+        parents.contains(key)
+    })?;
     Ok(())
 }
 

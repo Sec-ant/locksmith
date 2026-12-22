@@ -128,14 +128,14 @@ fn check_independent_workspaces(reader_uses_badge: bool) {
             json!({"specifier":FIRST,"version":badge});
         manifests.get_mut("apps/build").unwrap()["dependencies"]["badge"] = FIRST.into();
         for id in ["apps/other", "tools/editor"] {
-            doc["importers"][id] = json!({});
+            doc["importers"][id] = json!({"devDependencies":{"local":{"specifier":"link:../local","version":"link:../local"}}});
             if let Some(alias) = other {
                 doc["importers"][id]["dependencies"][alias] =
                     doc["importers"]["apps/build"]["dependencies"][alias].clone();
             }
             manifests.insert(
                 id.into(),
-                json!({"dependencies":{"badge":FIRST,"marker":FIRST}}),
+                json!({"dependencies":{"badge":FIRST,"marker":FIRST}, "devDependencies":{"local":"link:../local"}}),
             );
         }
         (parse(doc), manifests)

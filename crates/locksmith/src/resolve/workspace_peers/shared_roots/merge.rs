@@ -133,7 +133,9 @@ impl SharedRootEdits {
         let mut checks = None;
         let mut needed = PeerSources::default();
         let mut closures = super::super::NativeClosureCache::default();
-        for (slot, wanted) in proposed.required {
+        // Only carry requirements whose actual importer paths adopted this
+        // branch. A retained importer must witness both sides of the split.
+        let adopted_slots = proposed.required.into_iter().filter_map(|(slot, wanted)| {
             let (key, group, alias) = &slot;
             let providers = parents.map(|doc| {
                 binding(doc, key, group, alias, &mut scratch).expect("shared source peer")
@@ -153,7 +155,7 @@ impl SharedRootEdits {
                     }),
                 )
             });
-            let Some(importers) = scope(key, &|id, root| {
+            let importers = scope(key, &|id, root| {
                 paths.get_or_init(|| RootUses::new(docs)).shared_when(
                     key,
                     [providers[0], providers[1], &wanted],
@@ -164,9 +166,12 @@ impl SharedRootEdits {
                             && supplier_branch[side] != supplier_branch[1 - side]
                     },
                 )
-            }) else {
-                continue;
-            };
+            })?;
+            Some((slot, wanted, providers, side, importers))
+        });
+        let mut scratch = String::new();
+        for (slot, wanted, providers, side, importers) in adopted_slots {
+            let (key, group, alias) = &slot;
             let excluded = self
                 .merge_excluded
                 .as_ref()
@@ -225,22 +230,19 @@ impl SharedRootEdits {
                 if output["snapshots"][key][g][n] == *raw {
                     return true;
                 }
-                let Some(raw) = raw.as_str() else {
-                    return false;
-                };
-                let Some(provider) = resolved(parents[side], n, raw, &mut scratch) else {
-                    return false;
-                };
-                if resolved(output, n, raw, &mut scratch) != Some(provider) {
-                    // A jointly selected importer can introduce its known peer context.
-                    return companion
-                        .as_ref()
-                        .is_some_and(|plan| plan.supplies(provider));
-                }
-                if !closures.0[side].contains(provider) {
-                    closures.certify_installed(output, parents, side, provider);
-                }
-                closures.0[side].contains(provider)
+                let raw = raw.as_str().expect("checked snapshot reference");
+                resolved(parents[side], n, raw, &mut scratch).is_some_and(|provider| {
+                    if resolved(output, n, raw, &mut scratch) != Some(provider) {
+                        // A jointly selected importer can introduce its known peer context.
+                        return companion
+                            .as_ref()
+                            .is_some_and(|plan| plan.supplies(provider));
+                    }
+                    if !closures.0[side].contains(provider) {
+                        closures.certify_installed(output, parents, side, provider);
+                    }
+                    closures.0[side].contains(provider)
+                })
             });
             if !available {
                 if companion.is_some() {

@@ -151,12 +151,8 @@ pub(super) fn reuse(
             swap.project(result, target, &mut peers, &mut verified, supplied, hook)?
             && additions(next.project().expect("project lock"))
                 < *original_cost.get_or_init(|| additions(doc))
+            && super::super::accepts_fold(result, &next, hook)?
         {
-            if let Some(witness) = hook
-                && !witness.admits_fold(result, &next)?
-            {
-                continue;
-            }
             *result = next;
             return Ok(true);
         }

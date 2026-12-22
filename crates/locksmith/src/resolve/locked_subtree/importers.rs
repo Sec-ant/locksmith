@@ -1,9 +1,6 @@
 //! Copy complete approved importer subtrees while protecting every independent caller.
 use super::{resolved, verified_subtree};
-use crate::{
-    DocumentKind, Lockfile, WorkspaceConfig,
-    model::{graph, pin},
-};
+use crate::{DocumentKind, Lockfile, WorkspaceConfig, model::graph};
 use std::collections::{BTreeSet, HashSet};
 
 pub(in crate::resolve) type ImporterSlots = BTreeSet<(String, &'static str, String)>;
@@ -37,17 +34,12 @@ pub(in crate::resolve) fn restore_importer_closures(
         let key = resolved(source, alias, raw, &mut scratch)?;
         let old = match reference {
             ImporterReference::Keep => {
-                let old = resolved(output, alias, raw, &mut scratch)?;
-                if old != key {
-                    return None;
-                }
-                old
+                resolved(output, alias, raw, &mut scratch).filter(|old| *old == key)?
             }
             ImporterReference::FromSource => {
                 let entry = &output["importers"][id][*group][alias];
-                if entry["specifier"] != source["importers"][id][*group][alias]["specifier"] {
-                    return None;
-                }
+                (entry["specifier"] == source["importers"][id][*group][alias]["specifier"])
+                    .then_some(())?;
                 edits.push((id, *group, alias, raw));
                 resolved(output, alias, entry["version"].as_str()?, &mut scratch)?
             }
@@ -63,14 +55,7 @@ pub(in crate::resolve) fn restore_importer_closures(
     {
         let doc = staged.document_mut(kind).expect("converged project");
         for key in donor {
-            let pkg = pin::package_key(key);
-            if let Some(existing) = doc["packages"].get(pkg) {
-                if !graph::same_package(existing, &source["packages"][pkg]) {
-                    return None;
-                }
-            } else {
-                doc["packages"][pkg] = source["packages"][pkg].clone();
-            }
+            super::restore_package(doc, source, key)?;
             if doc["snapshots"].get(key) != source["snapshots"].get(key)
                 || !native.same_project_peers(previous, key)
             {
@@ -100,9 +85,7 @@ pub(in crate::resolve) fn restore_importer_closures(
                 continue;
             }
             let old = resolved(output, alias, raw, &mut scratch);
-            if old != resolved(after, alias, raw, &mut scratch) {
-                return None;
-            }
+            (old == resolved(after, alias, raw, &mut scratch)).then_some(())?;
             if let Some(key) = old
                 && !roots.contains(&(id.clone(), group, alias.to_owned()))
                 && !verified_subtree(previous, &staged, key, &mut external)
@@ -187,18 +170,18 @@ fn linked_subtrees<'a>(
         }
         while let Some((from, path)) = pending.pop() {
             let ids = links.each_ref().map(|l| l.resolve(&from, path));
-            if ids[0] != ids[1] {
-                return false;
-            }
             let id = &ids[0];
-            if !importers.insert(id.clone()) {
+            if ids[0] == ids[1] && !importers.insert(id.clone()) {
                 continue;
             }
             let project = old["importers"].get(id);
             let other = new["importers"].get(id);
-            if ["dependencies", "optionalDependencies", "dependenciesMeta"]
-                .into_iter()
-                .any(|group| project.and_then(|p| p.get(group)) != other.and_then(|p| p.get(group)))
+            if ids[0] != ids[1]
+                || ["dependencies", "optionalDependencies", "dependenciesMeta"]
+                    .into_iter()
+                    .any(|group| {
+                        project.and_then(|p| p.get(group)) != other.and_then(|p| p.get(group))
+                    })
                 || project.is_some() != other.is_some()
             {
                 return false;

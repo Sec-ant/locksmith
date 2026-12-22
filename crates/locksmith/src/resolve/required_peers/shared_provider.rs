@@ -207,6 +207,13 @@ pub(crate) fn improves_shared_provider(
     }
     if evidence.improved.is_empty()
         || !evidence.still_unmet.is_subset(&evidence.improved)
+        || !crate::resolve::platform::accepts_with((doc, old), (doc, new), |required| {
+            let mut owners = graph::SourceOwnership::with_selections(
+                doc,
+                assembled.peer_selections(DocumentKind::Project),
+            );
+            projects.admits(&mut owners, old, required)
+        })
         || evidence.improved.iter().any(|m| {
             let witnesses = &evidence.reporters[m];
             witnesses.first().map(|w| w.0) == witnesses.last().map(|w| w.0)
@@ -345,7 +352,8 @@ fn accepts(
 ) -> Option<bool> {
     let source = super::linked::Instance::Snapshot(provider);
     let identity = super::provider_identity(&source, name, doc, projects);
-    if identity.name != name {
+    let expected = pin::alias(range).map_or(name, |(target, _)| target);
+    if identity.name != expected {
         return None;
     }
     super::accepts(identity, range, mode)

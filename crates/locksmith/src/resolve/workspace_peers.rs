@@ -242,28 +242,41 @@ fn collect_disputes<'a>(
     inputs: [&'a Value; 2],
     eligible: &mut BTreeSet<(String, &'static str, String)>,
 ) -> Vec<Dispute<'a>> {
-    instance_disputes(current, inputs, eligible, |metadata, alias| {
-        metadata["peerDependencies"].get(alias).is_some()
-    })
+    instance_disputes(current, inputs, eligible, DisputeScope::Peers)
+}
+
+enum DisputeScope {
+    Peers,
+    All,
 }
 
 fn instance_disputes<'a>(
     current: &'a Value,
     inputs: [&'a Value; 2],
     eligible: &mut BTreeSet<(String, &'static str, String)>,
-    accepts: impl Fn(&Value, &str) -> bool,
+    scope: DisputeScope,
 ) -> Vec<Dispute<'a>> {
     let mut disputes = Vec::new();
+    let records = inputs.map(|doc| &doc["snapshots"]);
+    let packages = &current["packages"];
     for (key, body) in graph::section(current, "snapshots").into_iter().flatten() {
-        let [Some(a), Some(b)] = inputs.map(|d| d["snapshots"].get(key)) else {
+        let peers = match scope {
+            DisputeScope::All => None,
+            DisputeScope::Peers => {
+                let Some(names) = packages[pin::package_key(key)].get("peerDependencies") else {
+                    continue;
+                };
+                Some(names)
+            }
+        };
+        let [Some(a), Some(b)] = records.map(|d| d.get(key)) else {
             continue;
         };
         if a == b {
             continue;
         }
-        let metadata = &current["packages"][pin::package_key(key)];
         for (group, name, value) in graph::dep_edges(body) {
-            if !accepts(metadata, name) {
+            if peers.is_some_and(|names| names.get(name).is_none()) {
                 continue;
             }
             let Some((left, right)) = a[group][name].as_str().zip(b[group][name].as_str()) else {

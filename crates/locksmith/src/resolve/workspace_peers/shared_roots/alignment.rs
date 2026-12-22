@@ -27,57 +27,54 @@ pub(super) fn visit<'a, const N: usize>(
     };
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
-    for (id, imp) in graph::section(docs[N - 1], "importers")
+    let mut enqueue = |owner, name: &str, refs, pending: &mut Vec<_>| {
+        let Some(keys) = aligned(name, refs) else {
+            return true;
+        };
+        if !visit(owner, keys) {
+            return false;
+        }
+        if seen.insert(keys) {
+            pending.push(keys);
+        }
+        true
+    };
+    let mut accepted = graph::section(docs[N - 1], "importers")
         .into_iter()
         .flatten()
-    {
-        for group in schema::DEPENDENCY_GROUPS {
-            for (name, _) in graph::section(imp, group).into_iter().flatten() {
-                let refs = docs.map(|d| d["importers"][id][group][name]["version"].as_str());
-                if let Some(keys) = aligned(name, refs) {
-                    if !visit(Owner::Importer(id), keys) {
-                        return false;
-                    }
-                    if seen.insert(keys) {
-                        pending.push(keys);
-                    }
-                }
-            }
-        }
-    }
-    while let Some(parent) = pending.pop() {
+        .all(|(id, imp)| {
+            schema::DEPENDENCY_GROUPS.into_iter().all(|group| {
+                graph::section(imp, group)
+                    .into_iter()
+                    .flatten()
+                    .all(|(name, _)| {
+                        let refs =
+                            docs.map(|d| d["importers"][id][group][name]["version"].as_str());
+                        enqueue(Owner::Importer(id), name, refs, &mut pending)
+                    })
+            })
+        });
+    while accepted && let Some(parent) = pending.pop() {
         let bodies: [&Value; N] = std::array::from_fn(|i| &docs[i]["snapshots"][parent[i]]);
-        let mut edge = |name: &str, raw: [Option<&str>; N]| {
-            if let Some(keys) = aligned(name, raw) {
-                if !visit(Owner::Snapshot(parent), keys) {
-                    return false;
-                }
-                if seen.insert(keys) {
-                    pending.push(keys);
-                }
-            }
-            true
-        };
-        for (group, name, _) in graph::dep_edges(bodies[N - 1]) {
-            if !edge(name, bodies.map(|b| b[group][name].as_str())) {
-                return false;
-            }
-        }
-        if let Some(tables) = wires
-            && let Some(roles) = tables[N - 1].and_then(|m| m.get(parent[N - 1]))
-        {
-            for name in roles.keys() {
-                let raw = std::array::from_fn(|i| match tables[i]?.get(parent[i])?.get(name)? {
-                    graph::PeerBinding::Below(v) => Some(v.as_str()),
-                    _ => None,
-                });
-                if !edge(name, raw) {
-                    return false;
-                }
-            }
-        }
+        let mut edge = |name: &str, raw| enqueue(Owner::Snapshot(parent), name, raw, &mut pending);
+        let ordinary = graph::dep_edges(bodies[N - 1])
+            .map(|(group, name, _)| (name, bodies.map(|b| b[group][name].as_str())));
+        let below = wires.into_iter().flat_map(|tables| {
+            tables[N - 1]
+                .and_then(|m| m.get(parent[N - 1]))
+                .into_iter()
+                .flatten()
+                .filter_map(move |(name, role)| {
+                    role.below()?;
+                    Some((
+                        name,
+                        std::array::from_fn(|i| tables[i]?.get(parent[i])?.get(name)?.below()),
+                    ))
+                })
+        });
+        accepted = ordinary.chain(below).all(|(name, refs)| edge(name, refs));
     }
-    true
+    accepted
 }
 
 impl SharedRootEdits {
@@ -91,15 +88,10 @@ impl SharedRootEdits {
             Some(locks.map(|l| l.peer_selections(DocumentKind::Project))),
             |_, [b, c, o, proposed]| {
                 let from = [b, c, o];
-                if forward
-                    .insert(from, proposed)
-                    .is_some_and(|prior| prior != proposed)
-                {
-                    return false;
-                }
                 let others = reverse.entry(proposed).or_default();
-                if !others.contains(&from)
-                    && others.iter().any(|&[x, y, z]| x != b && y != c && z != o)
+                if *forward.entry(from).or_insert(proposed) != proposed
+                    || !others.contains(&from)
+                        && others.iter().any(|&[x, y, z]| x != b && y != c && z != o)
                 {
                     return false;
                 }

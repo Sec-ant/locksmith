@@ -88,14 +88,13 @@ impl RootCycle {
             return None;
         }
         let mut owners = graph::SourceOwnership::new(docs[1]);
-        if !platform::accepts_with((docs[0], old), (docs[1], new), |ranges| {
+        platform::accepts_with((docs[0], old), (docs[1], new), |ranges| {
             // paired_roots below requires this exact implementation directly in
             // every required importer group using the wrapper. matches checks it again.
             projects.admits(&mut owners, wrapper, ranges)
                 || platform::paired_engine_covers(docs[1], new_release, ranges)
-        }) {
-            return None;
-        }
+        })
+        .then_some(())?;
         let before = paired_roots(locks[0], wrapper, old)?;
         let roots = paired_roots(locks[1], wrapper, new)?;
         (before == roots).then(|| Self {

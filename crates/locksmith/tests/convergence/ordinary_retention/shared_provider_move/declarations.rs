@@ -374,3 +374,78 @@ fn an_independently_supplied_branch_keeps_its_provider_while_another_group_moves
         "3.0.0"
     );
 }
+
+#[test]
+fn an_aliased_peer_only_credits_the_declared_provider() {
+    let input = |version: &str, target: &str| {
+        let mut doc = workspace(version, version, version, version);
+        for (reader, release, range) in [("reporter", "1.0.0", "^2"), ("checker", version, "^3")] {
+            let key = format!("{reader}@{release}");
+            doc["packages"][&key]["peerDependencies"] =
+                json!({"runtime":format!("npm:{target}@{range}")});
+            doc["snapshots"][format!("{key}(engine@{version})")]["dependencies"] =
+                json!({"runtime":format!("engine@{version}")});
+        }
+        super::parse(doc)
+    };
+    let config =
+        locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &"11.28.12".parse().unwrap())
+            .unwrap();
+    let before = super::manifest("1.0.0");
+    let after = super::manifest("2.0.0");
+    for (target, engine) in [("engine", "2.0.0"), ("unrelated", "1.0.0")] {
+        let lock = locksmith::converge(
+            &input("1.0.0", target),
+            &input("2.0.0", target),
+            &[super::change(".", &before, &after)],
+            locksmith::ConvergeOptions {
+                configuration: Some(&config),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            lock.project().unwrap()["snapshots"]["shared@1.0.0"]["dependencies"]["tools"],
+            format!("1.0.0(engine@{engine})")
+        );
+    }
+}
+
+#[test]
+fn repairing_an_engine_peer_keeps_the_platforms_supported_by_a_required_checker() {
+    let base = workspace("1.0.0", "1.0.0", "1.0.0", "1.0.0");
+    let mut installed = workspace("2.0.0", "2.0.0", "2.0.0", "2.0.0");
+    installed["packages"]["checker@2.0.0"]["os"] = json!(["linux"]);
+    let output = run(&base, &installed);
+    let tools = &output.project().unwrap()["snapshots"]["shared@1.0.0"]["dependencies"]["tools"];
+    assert_eq!(tools, "1.0.0(engine@1.0.0)");
+}
+
+#[test]
+fn a_shared_checker_can_require_a_newer_node_only_when_the_owner_supports_it() {
+    let base = super::parse(workspace("1.0.0", "1.0.0", "1.0.0", "1.0.0"));
+    let mut native = workspace("2.0.0", "2.0.0", "2.0.0", "2.0.0");
+    native["packages"]["checker@2.0.0"]["engines"] = json!({"node":">=20"});
+    let installed = super::parse(native);
+    for (node, expected) in [
+        (">=18", "1.0.0(engine@1.0.0)"),
+        (">=20", "1.0.0(engine@2.0.0)"),
+    ] {
+        let [before, after] = ["1.0.0", "2.0.0"].map(|version| {
+            let mut manifest = super::manifest(version);
+            manifest["engines"] = json!({"node":node});
+            manifest
+        });
+        let result = locksmith::converge(
+            &base,
+            &installed,
+            &[super::change(".", &before, &after)],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["shared@1.0.0"]["dependencies"]["tools"],
+            expected
+        );
+    }
+}

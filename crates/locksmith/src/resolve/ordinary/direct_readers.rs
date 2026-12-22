@@ -60,11 +60,9 @@ impl MissingDeclaration {
         let mut previous_readers = Readers::new(previous);
         self.edges.iter().all(|edge| {
             let release = pin::package_key(&edge.native_reader);
-            let Some(reader) = previous_readers.unique.get(release).copied().flatten() else {
-                return false;
-            };
             let doc = previous_readers.doc;
-            if reader != edge.native_reader
+            let reader = edge.native_reader.as_str();
+            if previous_readers.unique.get(release).copied().flatten() != Some(reader)
                 || !native.same_project_peers(previous, reader)
                 || !graph::same_package(&source["packages"][release], &doc["packages"][release])
                 || doc["snapshots"][reader][&edge.group][&edge.alias]
@@ -113,12 +111,6 @@ impl MissingDeclaration {
     }
 }
 
-pub(crate) enum Decision {
-    Unchanged,
-    Restore(Lockfile),
-    Missing(MissingDeclaration),
-}
-
 struct Proposal<'a> {
     records: Writes,
     native_root: Option<&'a str>,
@@ -137,23 +129,28 @@ fn upgrades<'a>(
     config: &WorkspaceConfig,
 ) -> Upgrades<'a> {
     let mut changes = Upgrades::new();
+    let baseline = &docs[0]["importers"];
     for (id, importer) in graph::section(docs[2], "importers").into_iter().flatten() {
+        let prior = &baseline[id];
         for group in schema::DEPENDENCY_GROUPS {
-            for (name, selected) in graph::section(importer, group).into_iter().flatten() {
-                let baseline_record = &docs[0]["importers"][id][group][name];
-                let installed_record = &docs[1]["importers"][id][group][name];
-                if installed_record != selected
-                    || baseline_record.get("version") == installed_record.get("version")
-                {
+            let Some(deps) = graph::section(importer, group) else {
+                continue;
+            };
+            let old = &prior[group];
+            for (name, selected) in deps {
+                let baseline_record = &old[name];
+                if baseline_record.get("version") == selected.get("version") {
                     continue;
                 }
-                let Some((old_pin, new_pin)) = baseline_record["version"]
-                    .as_str()
-                    .zip(installed_record["version"].as_str())
-                else {
+                let installed_record = &docs[1]["importers"][id][group][name];
+                if installed_record != selected {
                     continue;
-                };
-                let Some(spec) = installed_record["specifier"].as_str() else {
+                }
+                let (Some(old_pin), Some(new_pin), Some(spec)) = (
+                    baseline_record["version"].as_str(),
+                    installed_record["version"].as_str(),
+                    installed_record["specifier"].as_str(),
+                ) else {
                     continue;
                 };
                 let Some((prior, installed)) =
@@ -289,13 +286,26 @@ impl<'a> Evidence<'a, '_> {
             return Ok(false);
         };
         let [baseline, installed, output] = self.sources.each_ref().map(|s| s.doc);
+        // reader_instances has already verified a named registry release.
+        let (owner, version) =
+            pin::package_parts(pin::package_key(keys[2])).expect("registry reader");
         let [
             Some(baseline_target),
             Some(native_target),
             Some(selected_target),
         ] = [0, 1, 2].map(|i| {
             let d = self.sources[i].doc;
-            instance(d, name, d["snapshots"][keys[i]][group][name].as_str()?)
+            let record = &d["snapshots"][keys[i]];
+            if graph::declares_peer(d, &d["packages"][pin::package_key(keys[i])], name)
+                || self.locks[i]
+                    .project_peer_selection(keys[i])
+                    .and_then(|choice| choice.get(name))
+                    .is_some()
+                || graph::transitive(record).any(|p| p == name)
+            {
+                return None;
+            }
+            instance(d, name, record[group][name].as_str()?)
         })
         else {
             return Ok(false);
@@ -304,22 +314,8 @@ impl<'a> Evidence<'a, '_> {
             || selected_target != baseline_target
             || !named(baseline, baseline_target, name)
             || !named(installed, native_target, name)
-            || [0, 1, 2].into_iter().any(|i| {
-                let d = self.sources[i].doc;
-                let record = &d["snapshots"][keys[i]];
-                graph::declares_peer(d, &d["packages"][pin::package_key(keys[i])], name)
-                    || self.locks[i]
-                        .project_peer_selection(keys[i])
-                        .is_some_and(|choice| choice.contains_key(name))
-                    || graph::transitive(record).any(|p| p == name)
-            })
+            || !self.rules[1].same_applicable_rules(&self.rules[0], name, owner, version)
         {
-            return Ok(false);
-        }
-        let Some((owner, version)) = pin::package_parts(pin::package_key(keys[2])) else {
-            return Ok(false);
-        };
-        if !self.rules[1].same_applicable_rules(&self.rules[0], name, owner, version) {
             return Ok(false);
         }
         let scopes = self.sources[2].scopes(keys[2]).clone();
@@ -468,11 +464,8 @@ impl<'a> Evidence<'a, '_> {
                                 .next()
                                 .is_some()
                     })
-                {
-                    continue;
-                }
-                if super::local_peer_names(output, &output["snapshots"][selected_key])
-                    .contains(name.as_str())
+                    || super::local_peer_names(output, &output["snapshots"][selected_key])
+                        .contains(name.as_str())
                     || super::local_peer_names(installed, &installed["snapshots"][native_key])
                         .contains(name.as_str())
                 {
@@ -495,62 +488,40 @@ impl<'a> Evidence<'a, '_> {
             let key = entry.into_str();
             let new = &installed["snapshots"][key];
             let release = pin::package_key(key);
-            let Some(old) = output["snapshots"].get(key) else {
-                // The installed reader references a record the current result
-                // already removed. The parent rewrite restores it from the
-                // checked installation; only reject a conflicting package.
-                if !installed["packages"][release]["resolution"]["integrity"].is_string()
-                    || output["packages"]
-                        .get(release)
-                        .is_some_and(|p| !graph::same_package(p, &installed["packages"][release]))
-                {
-                    return Ok(None);
-                }
+            let package = &installed["packages"][release];
+            let old = output["snapshots"].get(key);
+            if old.is_some_and(|body| graph::same_snapshot(body, new)) {
+                // The complete immutable-subtree check below also verifies
+                // the artifacts and peer selections of unchanged descendants.
                 continue;
-            };
-            if !output["packages"][release]["resolution"]["integrity"].is_string()
-                || !graph::same_package(
-                    &output["packages"][release],
-                    &installed["packages"][release],
-                )
-                || !self.locks[1].same_project_peers(self.locks[2], key)
-            {
-                return Ok(None);
-            }
-            if graph::same_snapshot(old, new) {
-                continue;
-            }
-            if self.sources[0].doc["snapshots"].get(key).is_none() {
-                // A newly selected release has no baseline instance to compare.
-                // It belongs to the installed closure; use its checked body and
-                // let restore_written_subtrees supply any missing descendants.
-                if !output["packages"][release]["resolution"]["integrity"].is_string()
-                    || !graph::same_package(
-                        &output["packages"][release],
-                        &installed["packages"][release],
-                    )
-                    || !self.locks[1].same_project_peers(self.locks[2], key)
-                {
-                    return Ok(None);
-                }
-                writes.insert(key.to_owned(), new.clone());
-                continue;
-            }
-            if self.reader_instances(key) != Some([key; 3])
-                || !self.locks[0].same_project_peers(self.locks[2], key)
-            {
-                return Ok(None);
             }
             let mut diff = Vec::new();
-            if !graph::matching_snapshot_edges(new, old, |group, name, native_ref, before| {
-                if native_ref != before {
-                    diff.push((group, name));
-                }
-                true
-            }) {
+            let existing = old.filter(|_| self.sources[0].doc["snapshots"].get(key).is_some());
+            if !package["resolution"]["integrity"].is_string()
+                || output["packages"]
+                    .get(release)
+                    .is_some_and(|p| !graph::same_package(p, package))
+                || old.is_some() && !self.locks[1].same_project_peers(self.locks[2], key)
+                || existing.is_some_and(|body| {
+                    self.reader_instances(key) != Some([key; 3])
+                        || !self.locks[0].same_project_peers(self.locks[2], key)
+                        || !graph::matching_snapshot_edges(
+                            new,
+                            body,
+                            |group, name, native_ref, before| {
+                                if native_ref != before {
+                                    diff.push((group, name));
+                                }
+                                true
+                            },
+                        )
+                })
+            {
                 return Ok(None);
             }
-            let mut next = old.clone();
+            // The installation supplies a missing record in full. For a retained
+            // reader, prove every changed edge and preserve the other fields.
+            let mut next = existing.unwrap_or(new).clone();
             for (group, name) in diff {
                 if !self.witnessed_edge([key; 3], group, name, false)? {
                     return Ok(None);
@@ -566,94 +537,34 @@ impl<'a> Evidence<'a, '_> {
     }
 }
 
-/// The proposed snapshot bodies reference the installed subtree. Restore any
-/// missing ordinary descendants from the checked installation so the final
-/// immutability check can compare complete subtrees rather than dangling keys.
-fn restore_written_subtrees(installed: &Value, doc: &mut Value, writes: &Writes) {
-    let mut pending = Vec::new();
-    for body in writes.values() {
-        for (_group, name, value) in graph::dep_edges(body) {
-            if let Some(target) = value
-                .as_str()
-                .and_then(|raw| instance(installed, name, raw))
-            {
-                pending.push(target.to_owned());
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    while let Some(key) = pending.pop() {
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let Some(body) = installed["snapshots"].get(&key) else {
-            continue;
-        };
-        let release = pin::package_key(&key);
-        let Some(package) = installed["packages"].get(release) else {
-            continue;
-        };
-        if !package["resolution"]["integrity"].is_string() {
-            continue;
-        }
-        if let Some(existing) = doc["packages"].get(release)
-            && !graph::same_package(existing, package)
-        {
-            continue;
-        }
-        if let Some(existing) = doc["snapshots"].get(&key)
-            && !graph::same_snapshot(existing, body)
-        {
-            continue;
-        }
-        if doc["snapshots"].get(&key).is_none() {
-            doc["snapshots"][&key] = body.clone();
-        }
-        if doc["packages"].get(release).is_none() {
-            doc["packages"][release] = package.clone();
-        }
-        for (_group, name, value) in graph::dep_edges(body) {
-            if let Some(target) = value
-                .as_str()
-                .and_then(|raw| instance(installed, name, raw))
-            {
-                pending.push(target.to_owned());
-            }
-        }
-    }
-}
-
 pub(crate) fn preserve(
     locks: [&Lockfile; 2],
     result: &mut Lockfile,
     sources: SourceContext<'_>,
 ) -> Result<(), LockfileError> {
-    if let Decision::Restore(next) = assess(locks, result, sources, false)? {
-        *result = next;
-    }
-    Ok(())
+    assess(locks, result, sources, false).map(|_| ())
 }
 
 /// Inspect the fully selected lock, after all native and peer recoveries have run.
 pub(crate) fn final_choice(
     locks: [&Lockfile; 2],
-    result: &Lockfile,
+    result: &mut Lockfile,
     sources: SourceContext<'_>,
-) -> Result<Decision, LockfileError> {
+) -> Result<Option<MissingDeclaration>, LockfileError> {
     assess(locks, result, sources, true)
 }
 
 fn assess(
     locks: [&Lockfile; 2],
-    result: &Lockfile,
+    result: &mut Lockfile,
     sources: SourceContext<'_>,
     final_check: bool,
-) -> Result<Decision, LockfileError> {
+) -> Result<Option<MissingDeclaration>, LockfileError> {
     let [before, config] = sources.configurations;
     let [baseline, installed] = locks;
     let docs = [baseline, installed, result].map(|lock| lock.project().expect("assembled project"));
     if !final_check && sources.registry.is_none() && config.overrides.is_none() {
-        return Ok(Decision::Unchanged);
+        return Ok(None);
     }
     if std::ptr::eq(docs[1], docs[2])
         || sources
@@ -665,7 +576,7 @@ fn assess(
                     && !cfg.has_identity_pnpmfile(doc.get("pnpmfileChecksum"))
             })
     {
-        return Ok(Decision::Unchanged);
+        return Ok(None);
     }
     let mut roots = upgrades(docs, before, config);
     if !final_check && sources.registry.is_none() {
@@ -678,7 +589,7 @@ fn assess(
         roots.retain(|name, _| aliases.contains(name));
     }
     if roots.is_empty() {
-        return Ok(Decision::Unchanged);
+        return Ok(None);
     }
     let potential: Vec<_> = graph::section(docs[2], "snapshots")
         .into_iter()
@@ -695,7 +606,7 @@ fn assess(
         .map(|(key, _)| key.as_str())
         .collect();
     if potential.is_empty() {
-        return Ok(Decision::Unchanged);
+        return Ok(None);
     }
     let mut evidence = Evidence {
         sources: [baseline, installed, result].map(Readers::new),
@@ -743,7 +654,7 @@ fn assess(
         }
     }
     if writes.is_empty() {
-        return Ok(Decision::Unchanged);
+        return Ok(None);
     }
     let missing: Vec<_> = evidence
         .pending
@@ -757,8 +668,9 @@ fn assess(
         .collect();
     let mut next = result.clone();
     let doc = next.document_mut(DocumentKind::Project).unwrap();
-    restore_written_subtrees(docs[1], doc, &writes);
     for (k, v) in writes {
+        crate::resolve::locked_subtree::restore_package(doc, docs[1], &k)
+            .expect("verified reader artifact");
         doc["snapshots"][k] = v;
     }
     if sources.no_orphans {
@@ -768,7 +680,6 @@ fn assess(
     }
     let mut seen = HashSet::new();
     let whole_ok = whole
-        .clone()
         .into_iter()
         .all(|k| immutable_subtree(installed, &next, k, &mut seen));
     let rel_ok = crate::resolve::SharedRootEdits::keeps_ordinary_relations([
@@ -776,12 +687,12 @@ fn assess(
     ]);
     if whole_ok && rel_ok {
         if !missing.is_empty() {
-            return Ok(Decision::Missing(MissingDeclaration {
+            return Ok(Some(MissingDeclaration {
                 edges: missing,
                 permits_native: !evidence.incompatible,
             }));
         }
-        return Ok(Decision::Restore(next));
+        *result = next;
     }
-    Ok(Decision::Unchanged)
+    Ok(None)
 }

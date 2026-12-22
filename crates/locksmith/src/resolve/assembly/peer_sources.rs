@@ -139,16 +139,17 @@ impl PeerSources {
         let mut required = Self::default();
         let mut disputed = BTreeMap::new();
         let mut names = BTreeSet::new();
+        let packages = &docs[1]["packages"];
+        let records = docs.map(|doc| &doc["snapshots"]);
         for key in graph::section(output, "snapshots")
             .into_iter()
             .flatten()
             .map(|(key, _)| key)
         {
-            let [ours, theirs] = docs.map(|doc| doc["snapshots"].get(key));
-            if ours == theirs
-                || docs[1]["packages"][pin::package_key(key)]
-                    .get("peerDependencies")
-                    .is_none()
+            if packages[pin::package_key(key)]
+                .get("peerDependencies")
+                .is_none()
+                || records[0].get(key) == records[1].get(key)
             {
                 continue;
             }
@@ -273,13 +274,13 @@ impl<'a> Importer<'a> {
     ) {
         let release = pin::package_key(key);
         let package = &self.output["packages"][release];
-        let Some((parent, version)) = pin::manifest_identity(release, package) else {
-            return;
-        };
+        let identity = pin::manifest_identity(release, package);
         for (group, name, value) in graph::dep_edges(&self.output["snapshots"][key]) {
-            if !names.contains(name) || graph::declares_peer(self.output, package, name) {
+            let Some((parent, version)) = identity.filter(|_| {
+                names.contains(name) && !graph::declares_peer(self.output, package, name)
+            }) else {
                 continue;
-            }
+            };
             hosts.remove(name.as_str());
             let after = value.as_str().expect("assembled dependency");
             let Some(before) = self.native["snapshots"][key][group][name].as_str() else {

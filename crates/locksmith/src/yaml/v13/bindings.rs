@@ -22,6 +22,15 @@ use forwarded::Snapshot;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Bindings(BTreeMap<DocumentKind, Arc<Table>>);
 
+fn assign(table: &mut Arc<Table>, key: &str, peers: Option<Peers>) {
+    let table = Arc::make_mut(table);
+    if let Some(peers) = peers {
+        table.insert(key.to_owned(), peers);
+    } else {
+        table.remove(key);
+    }
+}
+
 impl Bindings {
     pub(crate) fn from_sources(sources: &[Arc<Source>]) -> Self {
         Self(
@@ -64,11 +73,7 @@ impl Bindings {
             if current.get(key) == selected {
                 continue;
             }
-            if let Some(peers) = selected {
-                Arc::make_mut(current).insert(key.clone(), peers.clone());
-            } else {
-                Arc::make_mut(current).remove(key);
-            }
+            assign(current, key, selected.cloned());
         }
     }
 
@@ -84,10 +89,11 @@ impl Bindings {
         key: &str,
         docs: [&Value; 2],
     ) -> bool {
-        let [Some(left), Some(right)] = [self, other].map(|b| b.table(kind)) else {
-            return false;
-        };
-        Snapshot::new(docs[0], left, key).matches_path(Snapshot::new(docs[1], right, key))
+        self.table(kind)
+            .zip(other.table(kind))
+            .is_some_and(|(left, right)| {
+                Snapshot::new(docs[0], left, key).matches_path(Snapshot::new(docs[1], right, key))
+            })
     }
 
     pub(crate) fn same_document(&self, other: &Self, kind: DocumentKind, doc: &Value) -> bool {
@@ -223,11 +229,7 @@ impl Bindings {
             }
             if previous != (!merged.is_empty()).then_some(&merged) {
                 changed = true;
-                if merged.is_empty() {
-                    Arc::make_mut(output).remove(key);
-                } else {
-                    Arc::make_mut(output).insert(key.into(), merged);
-                }
+                assign(output, key, (!merged.is_empty()).then_some(merged));
             }
         }
         Ok(changed)

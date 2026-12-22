@@ -81,6 +81,7 @@ pub(crate) fn restored_required_peer(
 /// The preferred graph stays immutable while the other graph is folded.
 pub(crate) struct Target<'a> {
     lock: &'a Lockfile,
+    prior: PriorInstances<'a>,
     bindings: HashMap<String, Option<Bindings>>,
 }
 
@@ -88,6 +89,7 @@ impl<'a> Target<'a> {
     pub(crate) fn new(lock: &'a Lockfile) -> Self {
         Self {
             lock,
+            prior: PriorInstances::new(lock.project().expect("target project")),
             bindings: HashMap::new(),
         }
     }
@@ -115,47 +117,89 @@ pub(crate) fn retain_children(
     )
 }
 
+pub(crate) struct Fold<'a> {
+    pub(crate) configurations: [&'a WorkspaceConfig; 2],
+    pub(crate) supplied: Option<&'a WorkspaceConfig>,
+    pub(crate) registry: Option<&'a RegistryMetadata>,
+    pub(crate) patches: Option<&'a BTreeMap<String, String>>,
+    pub(crate) projects: &'a super::WorkspaceProjects<'a>,
+    pub(crate) hook: Option<&'a super::published::HookWitness<'a>>,
+}
+
 /// Reuse a target release already selected elsewhere in the final graph.
 /// Package records, snapshot bodies and v13 peer selections then come from
-/// the same assembled graph. The caller refreshes reachability after an edit.
+/// the same assembled graph. Check the complete edit before publishing it.
 pub(crate) fn fold_present(
     target: &mut Target<'_>,
     result: &mut Lockfile,
-    configurations: [&WorkspaceConfig; 2],
-    registry: Option<&RegistryMetadata>,
-    patches: Option<&BTreeMap<String, String>>,
-    projects: &super::WorkspaceProjects<'_>,
+    fold: &Fold<'_>,
     include_parent: impl Fn(&str) -> bool,
 ) -> Result<bool, LockfileError> {
     let current = result.project().expect("assembled project");
+    // A new peer context often changes only peer edges. Walk both graphs
+    // only for an ordinary edge with an alternative pin or a publication.
+    let preferred = target.lock.project().expect("target project");
+    let v13 = crate::model::schema::is_v13(current);
+    let candidates = graph::section(current, "snapshots")
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| include_parent(key))
+        .filter(|(key, body)| {
+            let release = pin::package_key(key);
+            let package = &current["packages"][release];
+            package["resolution"]["integrity"].is_string()
+                && graph::dep_edges(body).any(|(group, alias, raw)| {
+                    if !v13 && graph::declares_peer(current, package, alias) {
+                        return false;
+                    }
+                    fold.registry
+                        .is_some_and(|r| r.releases.contains_key(release))
+                        || target.prior.sources(key).any(|(_, previous)| {
+                            previous[group][alias].as_str().is_some_and(|old| {
+                                instance(preferred, alias, old)
+                                    != raw.as_str().and_then(|v| instance(current, alias, v))
+                            })
+                        })
+                })
+        })
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Ok(false);
+    }
     let reachable = graph::reachable_snapshots_from(
         current,
         graph::section(current, "importers").into_iter().flatten(),
     );
-    let parents = reachable
-        .iter()
-        .map(|key| key.as_str())
-        .filter(|key| include_parent(key));
+    let parents = candidates
+        .into_iter()
+        .filter(|key| reachable.contains(*key));
     let edits = select(
         (target, result),
         parents,
-        configurations,
-        registry,
-        patches,
+        fold.configurations,
+        fold.registry,
+        fold.patches,
         Source::Present(&reachable),
-        projects,
+        fold.projects,
     )?
     .snapshots;
     if edits.is_empty() {
         return Ok(false);
     }
-    let output = result
+    let mut next = result.clone();
+    let output = next
         .document_mut(DocumentKind::Project)
         .expect("assembled project");
     for (key, body) in edits {
         output["snapshots"][key] = body;
     }
-    Ok(true)
+    graph::prune_scoped(output, DocumentKind::Project, current, fold.supplied)?;
+    let accepted = super::accepts_fold(result, &next, fold.hook)?;
+    if accepted {
+        *result = next;
+    }
+    Ok(accepted)
 }
 
 #[derive(Clone, Copy)]
@@ -219,25 +263,32 @@ fn select<'key>(
         }
         Source::Present(_) => super::platform::InstallGroups::new([current, current], None, None),
     };
-    let mut pinned_importers = HashMap::<&str, HashSet<&str>>::new();
-    for (id, importer) in graph::section(current, "importers").into_iter().flatten() {
-        for group in crate::model::schema::DEPENDENCY_GROUPS {
-            for (name, entry) in graph::section(importer, group).into_iter().flatten() {
-                let Some(raw) = entry["version"].as_str() else {
-                    continue;
-                };
-                let Some(new) = instance(current, name, raw) else {
-                    continue;
-                };
-                let old = target["importers"][id][group][name]["version"]
-                    .as_str()
-                    .and_then(|raw| instance(target, name, raw));
-                if old.is_some_and(|old| old != new) {
-                    pinned_importers.entry(name).or_default().insert(id);
+    // Most adoptions have no ordinary edge that can change. Only resolve
+    // importer pins once the first such edge needs an ownership check.
+    let pinned_importers = OnceCell::new();
+    let independently_pinned = |alias: &str| {
+        pinned_importers
+            .get_or_init(|| {
+                let mut changed = HashMap::<&str, HashSet<&str>>::new();
+                for (id, importer) in graph::section(current, "importers").into_iter().flatten() {
+                    for group in crate::model::schema::DEPENDENCY_GROUPS {
+                        for (name, entry) in graph::section(importer, group).into_iter().flatten() {
+                            let old = &target["importers"][id][group][name]["version"];
+                            if let Some((old, new)) = old.as_str().zip(entry["version"].as_str())
+                                && let Some((a, b)) =
+                                    instance(target, name, old).zip(instance(current, name, new))
+                                && a != b
+                            {
+                                changed.entry(name).or_default().insert(id);
+                            }
+                        }
+                    }
                 }
-            }
-        }
-    }
+                changed
+            })
+            .get(alias)
+            .is_some_and(|ids| ids.len() >= 2)
+    };
     let mut portable = |parent: Option<&str>, child: &str, to: (usize, &str)| {
         platforms.accepts_with((1, child), to, |needed| {
             parent.is_some_and(|parent| {
@@ -248,7 +299,7 @@ fn select<'key>(
     let rules = Overrides::new(current, config);
     let previous_rules = Overrides::new(target, before);
     let policy = ResolutionCompatibility::for_documents(before, config, target, current);
-    let prior = PriorInstances::new(target);
+    let prior = &preferred.prior;
     let mut publications = PublicationProjectionCache::with_patches(
         patch::ManifestNeutralPatches::from_recorded(config, patches, current),
     );
@@ -303,22 +354,20 @@ fn select<'key>(
             .get(release)
             .is_some_and(|previous| graph::same_package(previous, package))
             && policy.unchanged(release);
-        if !same_parent && registry.is_none() {
-            continue;
-        }
-        let sibling_peers = OnceCell::new();
         let previous = target["snapshots"].get(key);
         // A reconstructed key can hide a different provider behind the same
         // shortened peer suffix. Only use this parent's original ordinary pins
         // when its artifact and its concrete peer bindings still agree.
-        if matches!(source, Source::Present(_))
-            && previous.is_some()
-            && (!same_parent
-                || !locks[0].same_project_peers(locks[1], key)
-                || !contexts.same(0, key, key, config))
+        if !same_parent && registry.is_none()
+            || matches!(source, Source::Present(_))
+                && previous.is_some()
+                && (!same_parent
+                    || !locks[0].same_project_peers(locks[1], key)
+                    || !contexts.same(0, key, key, config))
         {
             continue;
         }
+        let sibling_peers = OnceCell::new();
         let changed_names = OnceCell::new();
         let changing = || {
             changed_names.get_or_init(|| {
@@ -410,7 +459,7 @@ fn select<'key>(
                 || (matches!(source, Source::Present(_)) && eligible(child))
                 || !contexts.ordinary_edge(1, key, name)
                 || target["snapshots"][key][group].get(name) == Some(value)
-                || pinned_importers.get(name.as_str()).is_some_and(|ids| ids.len() >= 2)
+                || independently_pinned(name)
             {
                 continue;
             }

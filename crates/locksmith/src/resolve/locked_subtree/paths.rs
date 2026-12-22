@@ -111,8 +111,7 @@ pub(in crate::resolve) fn matches_paths(
     component: &HashSet<&str>,
 ) -> bool {
     let [doc, source] = [current, other].map(|l| l.project().expect("project graph"));
-    let roles = |k: &str| current.project_peer_selection(k);
-    let alt = |k: &str| other.project_peer_selection(k);
+    let [roles, alt] = [current, other].map(|lock| move |k: &str| lock.project_peer_selection(k));
     let graph = Graph::new(doc, &roles);
     let native = Graph::new(source, &alt);
     let mut pending: Vec<_> = graph::section(doc, "importers")
@@ -143,12 +142,12 @@ pub(in crate::resolve) fn matches_paths(
             }
         }
         graph.edges(node, |group, name, raw| {
-            if let Some(next) = graph.resolve(node, name, raw, &mut scratch) {
-                pending.push((
+            pending.extend(graph.resolve(node, name, raw, &mut scratch).map(|next| {
+                (
                     next,
                     agrees && native.selects(node, group, name, raw, next, &mut scratch),
-                ));
-            }
+                )
+            }));
         });
     }
     true

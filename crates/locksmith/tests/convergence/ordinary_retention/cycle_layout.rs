@@ -150,3 +150,38 @@ fn an_ordinary_back_edge_does_not_witness_a_shortened_resolver_peer() {
     );
     assert!(matches!(result, Err(LockfileError::Conflicts(_))));
 }
+
+#[test]
+fn only_an_optional_peer_may_be_absent_from_the_closed_cycle() {
+    let [(base, before), (native, after)] = [false, true].map(|fresh| material(fresh, false));
+    for optional in [true, false] {
+        let [base, native] = [(&base, "1.0.0"), (&native, "1.1.0")].map(|(lock, version)| {
+            let mut doc = lock.project().unwrap().clone();
+            let helper = &mut doc["packages"][format!("helper@{version}")];
+            helper["peerDependencies"]["formatter"] = "^1".into();
+            if optional {
+                helper["peerDependenciesMeta"]["formatter"] = json!({"optional":true});
+            }
+            parse(doc)
+        });
+        let result = converge(
+            &base,
+            &native,
+            &[change("tools", &before, &after)],
+            Default::default(),
+        );
+        if optional {
+            let out = result.unwrap();
+            let doc = out.project().unwrap();
+            let plugin = &doc["importers"]["."]["dependencies"]["plugin"]["version"];
+            let key = format!("plugin@{}", plugin.as_str().unwrap());
+            assert_eq!(
+                doc["snapshots"][key]["dependencies"]["helper"],
+                base.project().unwrap()["snapshots"]
+                    [format!("plugin@{}", plugin.as_str().unwrap())]["dependencies"]["helper"]
+            );
+        } else {
+            assert!(matches!(result, Err(LockfileError::Conflicts(_))));
+        }
+    }
+}

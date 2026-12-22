@@ -2,7 +2,7 @@
 use super::super::{Contexts, inherited::ChildWitness, instance, registry_instance};
 use crate::{
     Conflict, DocumentKind, Lockfile, LockfileError, Value, WorkspaceConfig,
-    model::{graph, pin},
+    model::graph,
     resolve::locked_subtree::{adopted_paths, immutable_subtree, paths::matches_paths},
 };
 use std::collections::{BTreeSet, HashSet};
@@ -139,14 +139,10 @@ fn restore(
     };
     let mut donor = HashSet::new();
     let mut previous = HashSet::new();
-    for root in anchors {
-        if !immutable_subtree(native, native, root, &mut donor)
-            || !immutable_subtree(base, base, root, &mut previous)
-        {
-            return Err(failure());
-        }
-    }
-    if donor.iter().any(|key| excluded[1].contains(*key))
+    if !anchors.iter().all(|root| {
+        immutable_subtree(native, native, root, &mut donor)
+            && immutable_subtree(base, base, root, &mut previous)
+    }) || donor.iter().any(|key| excluded[1].contains(*key))
         || previous.iter().any(|key| excluded[0].contains(*key))
     {
         return Err(failure());
@@ -158,25 +154,19 @@ fn restore(
     {
         let doc = trial.document_mut(kind).expect("assembled project");
         for &key in &donor {
-            let pkg = pin::package_key(key);
-            if doc["packages"]
-                .get(pkg)
-                .is_some_and(|body| !graph::same_package(body, &source["packages"][pkg]))
-            {
-                return Err(failure());
-            }
-            if doc["packages"].get(pkg).is_none() {
-                doc["packages"][pkg] = source["packages"][pkg].clone();
-            }
+            crate::resolve::locked_subtree::restore_package(doc, source, key)
+                .ok_or_else(failure)?;
             if doc["snapshots"].get(key) != source["snapshots"].get(key)
                 || !native.same_project_peers(assembled, key)
             {
-                if let Some(existing) = doc["snapshots"].get(key)
-                    && !(graph::same_snapshot(existing, &old["snapshots"][key])
-                        && assembled.same_project_peers(base, key))
-                {
-                    return Err(failure());
-                }
+                doc["snapshots"]
+                    .get(key)
+                    .is_none_or(|existing| {
+                        graph::same_snapshot(existing, &old["snapshots"][key])
+                            && assembled.same_project_peers(base, key)
+                    })
+                    .then_some(())
+                    .ok_or_else(failure)?;
                 doc["snapshots"][key] = source["snapshots"][key].clone();
                 changed.push(key.to_owned());
             }
@@ -184,18 +174,15 @@ fn restore(
     }
     trial.adopt_project_peers(native, &changed);
     let mut verified = HashSet::new();
+    donor.extend(previous);
     if !anchors
         .iter()
         .chain(adopted_owners)
         .all(|key| immutable_subtree(native, &trial, key, &mut verified))
+        || !matches_paths(&trial, base, anchors)
+        || !matches_paths(native, &trial, &donor)
+        || !matches_paths(&trial, native, &donor)
     {
-        return Err(failure());
-    }
-    if !matches_paths(&trial, base, anchors) {
-        return Err(failure());
-    }
-    donor.extend(previous);
-    if !matches_paths(native, &trial, &donor) || !matches_paths(&trial, native, &donor) {
         return Err(failure());
     }
     Ok(trial)
@@ -222,23 +209,21 @@ fn new_caller_needs(
     (group, alias, target): (&str, &str, &str),
     unresolved: bool,
 ) -> bool {
-    if !same_reader_edge([native, out], parent, reader) {
-        return false;
-    }
     let reader_target = selected(out, reader, group, alias);
-    graph::dep_edges(&native["snapshots"][parent]).any(|(g, n, raw)| {
-        let Some(sibling) = raw.as_str().and_then(|r| instance(native, n, r)) else {
-            return false;
-        };
-        if sibling == reader {
-            return false;
-        }
-        let Some((child_group, r)) = graph::dependency(&native["snapshots"][sibling], alias) else {
-            return false;
-        };
-        instance(native, alias, r) == Some(target)
-            && (unresolved
-                || selected(out, parent, g, n).and_then(|k| selected(out, k, child_group, alias))
-                    != reader_target)
-    })
+    same_reader_edge([native, out], parent, reader)
+        && graph::dep_edges(&native["snapshots"][parent]).any(|(g, n, raw)| {
+            let Some((child_group, r)) = raw
+                .as_str()
+                .and_then(|r| instance(native, n, r))
+                .filter(|child| *child != reader)
+                .and_then(|child| graph::dependency(&native["snapshots"][child], alias))
+            else {
+                return false;
+            };
+            instance(native, alias, r) == Some(target)
+                && (unresolved
+                    || selected(out, parent, g, n)
+                        .and_then(|k| selected(out, k, child_group, alias))
+                        != reader_target)
+        })
 }

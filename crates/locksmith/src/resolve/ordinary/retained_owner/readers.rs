@@ -37,9 +37,7 @@ pub(super) fn still_shared(
         let Some(key) = key.filter(|key| targets.contains(*key)) else {
             return true;
         };
-        required
-            .insert(slot, key)
-            .is_none_or(|previous| previous == key)
+        *required.entry(slot).or_insert(key) == key
     }) && bindings(result, final_owners, &readers, |slot, key| {
         required
             .get(&slot)

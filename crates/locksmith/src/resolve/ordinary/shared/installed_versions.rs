@@ -200,12 +200,12 @@ fn only_inherited_bindings(
         if left == right {
             return left.is_some() || a == b;
         }
-        let Some((left, right)) = left.zip(right) else {
+        let Some((left, right)) = left
+            .zip(right)
+            .filter(|&(a, b)| same_artifact([prior, installed], a, b))
+        else {
             return false;
         };
-        if !same_artifact([prior, installed], left, right) {
-            return false;
-        }
         let Some((before, after)) = contexts.bindings(0, left).zip(contexts.bindings(1, right))
         else {
             return false;

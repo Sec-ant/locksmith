@@ -99,35 +99,34 @@ impl<'a> Merger<'a> {
                 changes.to_mut().remove(name);
             }
         }
-        if !changes.is_empty() {
-            let checkpoint = self
-                .provisional
-                .as_ref()
-                .expect("active importer pass")
-                .len();
-            let implicit = self.implicit_peer_changes(
+        let checkpoint = self
+            .provisional
+            .as_ref()
+            .expect("active importer pass")
+            .len();
+        if !changes.is_empty()
+            && let Some(implicit) = self.implicit_peer_changes(
                 side,
                 key,
                 &source,
                 &changes,
                 declared,
                 previous_providers,
-            );
-            if !implicit.is_empty() {
-                let mut selected = changes.as_ref().clone();
-                selected.extend(implicit);
-                if let Some(rebound) = self.recontextualize_bindings(
-                    (side, key),
-                    source.clone(),
-                    hash_in_key(key),
-                    &selected,
-                    previous_providers,
-                    RebindStage::Record,
-                ) {
-                    return Some(rebound);
-                }
-                self.rollback_to(checkpoint);
+            )
+        {
+            let mut selected = changes.as_ref().clone();
+            selected.extend(implicit);
+            if let Some(rebound) = self.recontextualize_bindings(
+                (side, key),
+                source.clone(),
+                hash_in_key(key),
+                &selected,
+                previous_providers,
+                RebindStage::Record,
+            ) {
+                return Some(rebound);
             }
+            self.rollback_to(checkpoint);
         }
         self.recontextualize_bindings(
             (side, key),

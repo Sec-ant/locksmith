@@ -96,22 +96,24 @@ impl<'a> Snapshot<'a> {
     // Different variants forwarded by the same ordinary subtree do not
     // change which child that subtree actually loads.
     pub(super) fn matches_path(self, other: Self) -> bool {
-        let (Some(a), Some(b)) = (self.table.get(self.key), other.table.get(other.key)) else {
-            return false;
-        };
         self.doc["settings"]["dedupePeers"] == true
             && other.doc["settings"]["dedupePeers"] == true
-            && a.len() == b.len()
-            && a.iter().all(|(name, left)| {
-                let Some(right) = b.get(name) else {
-                    return false;
-                };
-                left == right
-                    || left.below().zip(right.below()).is_some_and(|(x, y)| {
-                        pin::package_key(x) == pin::package_key(y)
-                            && self.forwarded(name) == Some(x)
-                            && other.forwarded(name) == Some(y)
-                    })
-            })
+            && self
+                .table
+                .get(self.key)
+                .zip(other.table.get(other.key))
+                .is_some_and(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter().all(|(name, left)| {
+                            b.get(name).is_some_and(|right| {
+                                left == right
+                                    || left.below().zip(right.below()).is_some_and(|(x, y)| {
+                                        pin::package_key(x) == pin::package_key(y)
+                                            && self.forwarded(name) == Some(x)
+                                            && other.forwarded(name) == Some(y)
+                                    })
+                            })
+                        })
+                })
     }
 }

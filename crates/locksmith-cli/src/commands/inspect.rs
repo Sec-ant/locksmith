@@ -31,6 +31,9 @@ pub(super) fn run(
     let boundary = workspace_root.unwrap_or(&dir);
     let read = |relative: &str| -> Result<Option<String>> {
         let path = dir.join(relative);
+        let failure = |e: io::Error| -> Box<dyn std::error::Error> {
+            io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()
+        };
         let resolved = match path.canonicalize() {
             Ok(resolved) if resolved.starts_with(boundary) => resolved,
             Ok(_) => return Ok(None),
@@ -42,10 +45,9 @@ pub(super) fn run(
             {
                 return Ok(None);
             }
-            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+            Err(e) => return Err(failure(e)),
         };
-        workspace::read_regular_file(&resolved)
-            .map_err(|e| format!("{}: {e}", resolved.display()).into())
+        workspace::read_regular_file(&resolved).map_err(failure)
     };
     let root = workspace::read_manifest(".", read)?.unwrap_or_default();
     let version = override_version.or_else(|| {
@@ -64,8 +66,15 @@ pub(super) fn run(
     let rules = PeerRules::from_pnpm(&project.config, matching)?;
     let mut manifests = BTreeMap::new();
     for id in lock.linked_peer_projects() {
-        if let Some(manifest) = workspace::read_manifest(&id, read)? {
-            manifests.insert(id, manifest);
+        // A provider manifest is optional version evidence. Keep unrelated
+        // diagnostics when the file cannot be read, but report invalid input.
+        match workspace::read_manifest(&id, read) {
+            Ok(Some(manifest)) => {
+                manifests.insert(id, manifest);
+            }
+            Ok(None) => {}
+            Err(error) if error.is::<io::Error>() => ui.warning(error),
+            Err(error) => return Err(error),
         }
     }
     let report = locksmith::inspect(&lock, &rules, Some(&manifests))?;

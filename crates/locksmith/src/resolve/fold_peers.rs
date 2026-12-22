@@ -149,12 +149,8 @@ pub(super) fn reuse(
         if let Some(next) = project(
             result, target, config, supplied, &index, &mut peers, source, dest, &consumers,
             projects,
-        )? {
-            if let Some(witness) = hook
-                && !witness.admits_fold(result, &next)?
-            {
-                continue;
-            }
+        )? && super::accepts_fold(result, &next, hook)?
+        {
             *result = next;
             return Ok(true);
         }

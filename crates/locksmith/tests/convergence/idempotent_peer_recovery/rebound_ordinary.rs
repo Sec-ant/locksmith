@@ -10,6 +10,15 @@ const SEPARATE: &str = include_str!("../../fixtures/rebound-ordinary-child/separ
 const NEW_EDITOR: &str = include_str!("../../fixtures/rebound-ordinary-child/new-editor.yaml");
 
 fn reconcile(installed: &str, decoder: &str, registry: Option<&RegistryMetadata>) -> Lockfile {
+    reconcile_with_hook(installed, decoder, registry, false)
+}
+
+fn reconcile_with_hook(
+    installed: &str,
+    decoder: &str,
+    registry: Option<&RegistryMetadata>,
+    read_package: bool,
+) -> Lockfile {
     let baseline = Lockfile::parse(BASE).unwrap();
     let native = Lockfile::parse(installed).unwrap();
     let root = json!({"name":"fixture-root","version":"1.0.0","private":true});
@@ -28,16 +37,25 @@ fn reconcile(installed: &str, decoder: &str, registry: Option<&RegistryMetadata>
     )
     .unwrap();
     let run = |input| {
-        converge(
-            &baseline,
-            input,
-            &changes,
-            ConvergeOptions {
-                configuration: Some(&config),
-                registry,
-                ..Default::default()
-            },
-        )
+        let options = ConvergeOptions {
+            configuration: Some(&config),
+            registry,
+            ..Default::default()
+        };
+        if read_package {
+            locksmith::converge_in_with_read_package(
+                locksmith::FileRoots {
+                    lockfile_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+                    home_dir: None,
+                },
+                &baseline,
+                input,
+                &changes,
+                options,
+            )
+        } else {
+            converge(&baseline, input, &changes, options)
+        }
         .unwrap()
     };
     let first = run(&native);
@@ -110,4 +128,11 @@ fn a_new_editor_release_uses_its_own_published_codec_range() {
         snapshots["compat@1.0.0"]["dependencies"]["iconv-lite"],
         "0.7.2"
     );
+}
+
+#[test]
+fn a_rebound_editor_cannot_publish_a_codec_the_hook_did_not_witness() {
+    let result = reconcile_with_hook(INSTALLED, "1.0.0", None, true);
+    let native = Lockfile::parse(INSTALLED).unwrap();
+    assert!(result.documents_equal(&native));
 }

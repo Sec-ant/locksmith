@@ -339,9 +339,6 @@ pub(crate) fn admits_source_record(
     config: &WorkspaceConfig,
     rules: &manifest::Overrides<'_>,
 ) -> Result<bool, LockfileError> {
-    if config.resolution.has_pnpmfile() && !registry.hook_processed {
-        return Ok(false);
-    }
     match verify_publication_record(
         registry,
         doc,

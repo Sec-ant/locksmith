@@ -157,20 +157,18 @@ fn only_below<'a>(owners: &graph::ReverseOwners<'a>, keys: &[&'a str], anchor: &
     {
         return false;
     }
-    let mut reached = false;
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<_> = keys.iter().copied().collect();
     let mut pending = keys.to_vec();
     while let Some(key) = pending.pop() {
         if key == anchor {
-            reached = true;
-        } else if seen.insert(key) {
-            if owners.importers_of(key).next().is_some() {
-                return false;
-            }
-            pending.extend(owners.parents_of(key));
+            continue;
         }
+        if owners.importers_of(key).next().is_some() {
+            return false;
+        }
+        pending.extend(owners.parents_of(key).filter(|parent| seen.insert(*parent)));
     }
-    reached
+    seen.contains(anchor)
 }
 
 fn ordinary_drift(

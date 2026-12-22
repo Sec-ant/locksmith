@@ -24,26 +24,28 @@ pub(super) fn witnessed(docs: [&Value; 2], parent: (&str, &str), old: &str, new:
     let mut metadata = prior.clone();
     metadata["resolution"] = installed["resolution"].clone();
     graph::same_package(&metadata, installed)
-        && mixed_cycle_peers(docs[0], parent, old)
+        && peer::explicit_bindings(old)
+            .is_some_and(|tokens| mixed_cycle_peers(docs[0], parent, old, &tokens))
         && same_closure(docs, old, new)
 }
 
-fn mixed_cycle_peers(doc: &Value, (parent, parent_name): (&str, &str), child: &str) -> bool {
-    let Some(tokens) = peer::explicit_bindings(child) else {
-        return false;
-    };
+fn mixed_cycle_peers(
+    doc: &Value,
+    (parent, parent_name): (&str, &str),
+    child: &str,
+    tokens: &std::collections::BTreeMap<&str, &str>,
+) -> bool {
     let body = &doc["snapshots"][child];
     let package = &doc["packages"][pin::package_key(child)];
     let mut scratch = String::new();
     let mut nested = false;
     let mut cyclic = false;
-    for (name, token) in &tokens {
-        let Some((_, raw)) = graph::dependency(body, name) else {
+    for (name, token) in tokens {
+        let Some((_, raw)) =
+            graph::dependency(body, name).filter(|_| graph::declares_peer(doc, package, name))
+        else {
             return false;
         };
-        if !graph::declares_peer(doc, package, name) {
-            return false;
-        }
         if *token == raw {
             nested |= pin::context_tokens(raw).is_some_and(|peers| !peers.is_empty());
             continue;
@@ -53,10 +55,9 @@ fn mixed_cycle_peers(doc: &Value, (parent, parent_name): (&str, &str), child: &s
         if *token != pin::package_key(raw) {
             return false;
         }
-        let Some(provider) = locked_subtree::resolved(doc, name, raw, &mut scratch) else {
-            return false;
-        };
-        let Some((_, back)) = graph::dependency(&doc["snapshots"][provider], parent_name) else {
+        let Some((provider, (_, back))) = locked_subtree::resolved(doc, name, raw, &mut scratch)
+            .and_then(|key| Some((key, graph::dependency(&doc["snapshots"][key], parent_name)?)))
+        else {
             return false;
         };
         if !graph::declares_peer(
@@ -107,15 +108,16 @@ fn same_closure([base, native]: [&Value; 2], old: &str, new: &str) -> bool {
             &base["snapshots"][left],
             &native["snapshots"][right],
             |_, alias, a, b| {
-                let Some(child) = locked_subtree::resolved(base, alias, a, &mut scratch) else {
-                    return false;
-                };
                 let other = locked_subtree::resolved(native, alias, b, &mut scratch);
                 // Only the selected release may be renamed. An independently
                 // reachable instance of the new release must not be coalesced.
-                if child == new || other != Some(if child == old { new } else { child }) {
+                let Some(child) =
+                    locked_subtree::resolved(base, alias, a, &mut scratch).filter(|&child| {
+                        child != new && other == Some(if child == old { new } else { child })
+                    })
+                else {
                     return false;
-                }
+                };
                 pending.push(child);
                 true
             },

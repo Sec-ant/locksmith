@@ -86,12 +86,10 @@ fn without_unclaimed_links(
     let projected = assembled.project().expect("assembled project");
     let overrides = manifest::Overrides::new(donor, after);
     let mut corrected = None;
-    for change in inputs.manifests {
+    for (id, final_manifest, selected) in inputs.manifests.iter().filter_map(|change| {
         let id = change.importer;
-        let (Some(final_manifest), Some(selected)) = (change.after, projected["importers"].get(id))
-        else {
-            continue;
-        };
+        Some((id, change.after?, projected["importers"].get(id)?))
+    }) {
         let expected = manifest::declarations(final_manifest, &overrides, id)?;
         for group in schema::DEPENDENCY_GROUPS {
             for (alias, pin) in graph::section(&donor["importers"][id], group)
@@ -463,12 +461,12 @@ fn restorations<'a>(
     let locks = [base, donor];
     let mut children =
         resolve::ordinary::shared::InstalledChildren::new([baseline, candidate], locks, after);
-    let projects = inputs.workspace_projects();
+    let projects = inputs.projects;
     let mut peer_checks = resolve::required_peers::PeerChecks::new(
         candidate.project().expect("checked installation"),
         base,
         after,
-        &projects,
+        projects,
     );
     for (section, groups, shared_pass) in [
         ("importers", schema::DEPENDENCY_GROUPS.as_slice(), false),

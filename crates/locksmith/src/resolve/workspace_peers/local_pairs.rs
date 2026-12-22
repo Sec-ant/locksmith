@@ -1,17 +1,16 @@
 //! A parent's own bound peer can supply the same exported instance to its child.
 use super::{Dispute, shared_roots::RootUses};
 use crate::{
-    DocumentKind, Lockfile, Value,
-    model::{graph, patch, pin, schema},
-    peer,
-    resolve::{locked_subtree::resolved, published::verified_peer_binding},
+    Lockfile, Value,
+    model::{graph, patch, pin},
+    resolve::locked_subtree::{DirectBindings, resolved},
 };
 use std::cell::OnceCell;
 
 pub(super) struct LocalPairs<'a> {
     locks: [&'a Lockfile; 3],
     docs: [&'a Value; 3],
-    bindings: Option<peer::Merger<'a>>,
+    bindings: DirectBindings<'a>,
     paths: OnceCell<RootUses<'a>>,
 }
 
@@ -20,7 +19,7 @@ impl<'a> LocalPairs<'a> {
         Self {
             docs: locks.map(|lock| lock.project().expect("project graph")),
             locks,
-            bindings: None,
+            bindings: DirectBindings::new(locks.map(Some)),
             paths: OnceCell::new(),
         }
     }
@@ -28,27 +27,8 @@ impl<'a> LocalPairs<'a> {
     fn direct(&mut self, side: usize, key: &str, alias: &str) -> Option<&'a str> {
         let doc = self.docs[side];
         let (_, raw) = graph::dependency(&doc["snapshots"][key], alias)?;
-        if !graph::declares_peer(doc, &doc["packages"][pin::package_key(key)], alias) {
-            return None;
-        }
-        let direct = if schema::is_v13(doc) {
-            self.locks[side].project_peer_selection(key)?.get(alias)
-                == Some(&graph::PeerBinding::Direct)
-        } else {
-            verified_peer_binding(key, alias, Some(raw), || {
-                self.bindings
-                    .get_or_insert_with(|| {
-                        peer::Merger::from_locks(DocumentKind::Project, self.locks.map(Some))
-                    })
-                    .recorded_bindings(side, key)
-                    .map(|bindings| (*bindings).clone())
-            })
-            .ok()
-                == Some(true)
-        };
-        if !direct {
-            return None;
-        }
+        graph::declares_peer(doc, &doc["packages"][pin::package_key(key)], alias).then_some(())?;
+        self.bindings.matches(side, key, alias, raw).then_some(())?;
         resolved(doc, alias, raw, &mut String::new())
     }
 
@@ -61,17 +41,18 @@ impl<'a> LocalPairs<'a> {
             if alias == edge.name {
                 continue;
             }
-            let Some(child) = raw
+            let child = raw
                 .as_str()
-                .and_then(|r| resolved(installed, alias, r, &mut scratch))
-            else {
+                .and_then(|r| resolved(installed, alias, r, &mut scratch));
+            let Some(child) = child.filter(|&key| {
+                output["snapshots"][parent][group][alias]
+                    .as_str()
+                    .and_then(|r| resolved(output, alias, r, &mut scratch))
+                    == Some(key)
+            }) else {
                 continue;
             };
-            if output["snapshots"][parent][group][alias]
-                .as_str()
-                .and_then(|r| resolved(output, alias, r, &mut scratch))
-                != Some(child)
-                || graph::dependency(&installed["snapshots"][child], edge.name).is_none()
+            if graph::dependency(&installed["snapshots"][child], edge.name).is_none()
                 || self.direct(1, child, edge.name) != Some(native)
                 || self.direct(2, child, edge.name) != Some(native)
                 || self.direct(1, parent, edge.name) != Some(native)
@@ -92,16 +73,11 @@ impl<'a> LocalPairs<'a> {
                 .paths
                 .get_or_init(|| RootUses::new([base, installed, output]));
             for previous in paths.original_parents(parent) {
-                if !same_artifact(base, previous, installed, parent) {
-                    continue;
-                }
-                let Some(prior_child) = base["snapshots"][previous][group][alias]
-                    .as_str()
-                    .and_then(|r| resolved(base, alias, r, &mut scratch))
-                else {
-                    continue;
-                };
-                if same_artifact(base, prior_child, installed, child)
+                if same_artifact(base, previous, installed, parent)
+                    && let Some(prior_child) = base["snapshots"][previous][group][alias]
+                        .as_str()
+                        .and_then(|r| resolved(base, alias, r, &mut scratch))
+                    && same_artifact(base, prior_child, installed, child)
                     && let Some(prior) = self.direct(0, previous, edge.name)
                     && self.direct(0, prior_child, edge.name) == Some(prior)
                     && self

@@ -106,17 +106,14 @@ impl Suppliers<'_> {
                     .and_then(Value::as_str);
                 if l != r
                     && let Some(range) = range
+                    && !pin::package_parts(pin::package_key(r)).is_some_and(|(target, version)| {
+                        target == alias
+                            && version
+                                .parse()
+                                .is_ok_and(|v| PeerRange::new(range, mode).accepts(&v))
+                    })
                 {
-                    let Some((target, version)) = pin::package_parts(pin::package_key(r)) else {
-                        return false;
-                    };
-                    if target != alias
-                        || !version
-                            .parse()
-                            .is_ok_and(|v| PeerRange::new(range, mode).accepts(&v))
-                    {
-                        return false;
-                    }
+                    return false;
                 }
                 if self.roots.contains(&edge) {
                     return true;

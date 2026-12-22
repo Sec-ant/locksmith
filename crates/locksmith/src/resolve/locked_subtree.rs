@@ -7,6 +7,19 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// A restored snapshot needs its immutable package record. Preserve the
+/// existing spelling when the destination already has the same artifact.
+pub(super) fn restore_package(output: &mut Value, source: &Value, key: &str) -> Option<()> {
+    let release = pin::package_key(key);
+    let package = &source["packages"][release];
+    if let Some(existing) = output["packages"].get(release) {
+        graph::same_package(existing, package).then_some(())?;
+    } else {
+        output["packages"][release] = package.clone();
+    }
+    Some(())
+}
+
 pub(super) fn resolved<'a>(
     doc: &'a Value,
     alias: &str,
@@ -20,6 +33,57 @@ pub(super) fn resolved<'a>(
         scratch,
     )
     .map(|(key, _)| key.into_str())
+}
+
+/// A v13 binding has an explicit role. Older formats encode the same
+/// evidence in the peer suffix or its recorded hash expansion.
+pub(super) fn direct_binding(
+    lock: &Lockfile,
+    key: &str,
+    name: &str,
+    raw: &str,
+    hashed: impl FnOnce() -> Option<std::collections::BTreeMap<String, String>>,
+) -> bool {
+    if schema::is_v13(lock.project().expect("project graph")) {
+        lock.project_peer_selection(key)
+            .and_then(|roles| roles.get(name))
+            == Some(&graph::PeerBinding::Direct)
+    } else {
+        super::published::verified_peer_binding(key, name, Some(raw), hashed)
+            .is_ok_and(|direct| direct)
+    }
+}
+
+/// Share the decoded hash suffixes across all comparisons of the same inputs.
+pub(super) struct DirectBindings<'a> {
+    locks: [Option<&'a Lockfile>; 3],
+    merger: Option<crate::peer::Merger<'a>>,
+}
+
+impl<'a> DirectBindings<'a> {
+    pub(super) fn new(locks: [Option<&'a Lockfile>; 3]) -> Self {
+        Self {
+            locks,
+            merger: None,
+        }
+    }
+
+    pub(super) fn matches(&mut self, side: usize, key: &str, name: &str, raw: &str) -> bool {
+        direct_binding(
+            self.locks[side].expect("binding source"),
+            key,
+            name,
+            raw,
+            || {
+                self.merger
+                    .get_or_insert_with(|| {
+                        crate::peer::Merger::from_locks(DocumentKind::Project, self.locks)
+                    })
+                    .recorded_bindings(side, key)
+                    .map(|bindings| (*bindings).clone())
+            },
+        )
+    }
 }
 
 /// Visit importer roots that select the same concrete instance in a parent

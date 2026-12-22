@@ -75,6 +75,21 @@ pub(crate) fn preserve_local_providers(
         if conflicts.is_empty() {
             return Ok(!seen.is_empty());
         }
+        // A sibling witness requires a snapshot supplying the disputed
+        // dependency as an ordinary edge. Importer pins alone cannot do it.
+        let names: HashSet<_> = conflicts.iter().map(|peer| peer.name).collect();
+        if !graph::section(doc, "snapshots")
+            .into_iter()
+            .flatten()
+            .any(|(key, body)| {
+                graph::dep_edges(body).any(|(_, name, _)| {
+                    names.contains(name.as_str())
+                        && !graph::declares_peer(doc, &doc["packages"][pin::package_key(key)], name)
+                })
+            })
+        {
+            return Ok(!seen.is_empty());
+        }
         let parents = graph::ReverseOwners::through(doc, |_, _| true);
         let mut edits = Vec::new();
         let mut scratch = String::new();

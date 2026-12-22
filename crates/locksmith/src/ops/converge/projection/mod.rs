@@ -45,26 +45,26 @@ pub(super) fn needs_installed_peer_contexts(
 ) -> bool {
     let doc = projected.project().expect("projected project");
     let mut verified = HashSet::new();
-    let mut retained = false;
-    for key in
-        graph::reachable_snapshots_from(doc, graph::section(doc, "importers").into_iter().flatten())
-    {
-        let key = key.into_str();
-        if hook.has_peer_identity(
-            key,
-            &doc["snapshots"][key],
-            projected.project_peer_selection(key),
-        ) {
-            continue;
-        }
-        if hook.installed["snapshots"].get(key).is_some()
-            || !crate::resolve::immutable_subtree(baseline, projected, key, &mut verified)
-        {
-            return false;
-        }
-        retained = true;
-    }
-    retained
+    let live = graph::reachable_snapshots_from(
+        doc,
+        graph::section(doc, "importers").into_iter().flatten(),
+    );
+    let mut missing = live
+        .iter()
+        .map(|key| key.as_str())
+        .filter(|&key| {
+            !hook.has_peer_identity(
+                key,
+                &doc["snapshots"][key],
+                projected.project_peer_selection(key),
+            )
+        })
+        .peekable();
+    missing.peek().is_some()
+        && missing.all(|key| {
+            hook.installed["snapshots"].get(key).is_none()
+                && crate::resolve::immutable_subtree(baseline, projected, key, &mut verified)
+        })
 }
 use bindings::{Binding, Contributions, Edits};
 

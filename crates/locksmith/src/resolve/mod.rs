@@ -683,6 +683,18 @@ impl MergeContext<'_> {
     }
 }
 
+/// Check every newly exposed publication before committing a graph rewrite.
+fn accepts_fold(
+    before: &Lockfile,
+    after: &Lockfile,
+    hook: Option<&published::HookWitness<'_>>,
+) -> Result<bool, LockfileError> {
+    match hook {
+        Some(witness) => witness.admits_fold(before, after),
+        None => Ok(true),
+    }
+}
+
 /// Move adopted subtrees onto compatible instances already present in the
 /// preferred graph. A peer rewrite retires an instance absent from the target
 /// or reduces the number of added reachable snapshots across independent
@@ -698,7 +710,6 @@ pub(crate) fn fold_subtrees(
 ) -> Result<bool, LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("fold_subtrees");
-    let kind = DocumentKind::Project;
     let doc = result.project().expect("assembled project");
     let preferred = target.project().expect("target project");
     if std::ptr::eq(doc, preferred) || schema::is_v13(doc) != schema::is_v13(preferred) {
@@ -721,22 +732,19 @@ pub(crate) fn fold_subtrees(
     let retain_ordinary = !configs[1].auto_dedupe_for(doc);
     let mut changed = false;
     let mut ordinary_target = ordinary::Target::new(target);
+    let fold = ordinary::Fold {
+        configurations: configs,
+        supplied,
+        registry,
+        patches,
+        projects,
+        hook,
+    };
     loop {
         if retain_ordinary {
-            let previous = result.document_arc(kind).expect("assembled project");
-            if ordinary::fold_present(
-                &mut ordinary_target,
-                result,
-                configs,
-                registry,
-                patches,
-                projects,
-                |key| preferred["snapshots"].get(key).is_none(),
-            )? {
-                let project = result.document_mut(kind).expect("assembled project");
-                graph::prune_scoped(project, kind, &previous, supplied)?;
-                changed = true;
-            }
+            changed |= ordinary::fold_present(&mut ordinary_target, result, &fold, |key| {
+                preferred["snapshots"].get(key).is_none()
+            })?;
         }
         if !fold_peers::reuse(result, target, configs[1], supplied, projects, hook)? {
             return Ok(changed);

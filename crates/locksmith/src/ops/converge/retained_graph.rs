@@ -25,7 +25,7 @@ pub(super) fn from_edges(
     rebound: super::root_providers::ReboundGraph,
     (native_evidence, reselect): (Option<&mut Option<super::NativeEvidence>>, &mut bool),
 ) -> Result<Lockfile, LockfileError> {
-    let projects = &inputs.workspace_projects();
+    let projects = inputs.projects;
     let baseline = base.project().expect("converge checked project document");
     let original = original_lock.project().expect("original project document");
     let current = donor.project().expect("converge checked project document");
@@ -529,7 +529,6 @@ pub(super) fn from_edges(
     {
         conflicts.extend(corrected_conflicts);
     }
-    restore_missing_children(output, current, original);
     graph::complete(
         output,
         DocumentKind::Project,
@@ -627,6 +626,29 @@ pub(super) fn from_edges(
         projects,
         inputs.hook,
     )?;
+    // Rebinding can recreate a baseline key that the hook never observed.
+    // Keep the checked installation instead of treating a synthetic context
+    // as fresh publication evidence on a later convergence.
+    if let Some(hook) = inputs.hook
+        && restored_parents.iter().any(|key| {
+            result.project().expect("assembled project")["snapshots"]
+                .get(key)
+                .is_some_and(|body| {
+                    !hook.has_peer_identity(key, body, result.project_peer_selection(key))
+                })
+        })
+    {
+        let checked = original_lock
+            .checked_project_with_config(Some(options.baseline_configuration.unwrap_or(config)))?;
+        return super::installed::converge(
+            &checked,
+            recorded_candidate,
+            inputs,
+            config,
+            options,
+            Some(super::NativeEvidence::RetainedComponent),
+        );
+    }
     crate::resolve::ordinary::direct_readers::preserve(
         [original_lock, donor],
         &mut result,
@@ -738,96 +760,6 @@ fn shared_conflict(section: &str, key: &str, old: &Value, new: &Value) -> Confli
         base: Some(old.clone()),
         ours: Some(old.clone()),
         theirs: Some(new.clone()),
-    }
-}
-
-/// Restore an ordinary snapshot referenced by a selected parent when the
-/// installed candidate has that exact child but the baseline did not. The
-/// record is only copied if the candidate package is immutable and the
-/// snapshot does not introduce peer instances outside the selected graph.
-fn restore_missing_children(output: &mut Value, current: &Value, baseline: &Value) {
-    let mut pending = Vec::new();
-    {
-        let keys: Vec<String> = graph::section(output, "snapshots")
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            for (_group, name, value) in graph::dep_edges(&output["snapshots"][&key]) {
-                if let Some(raw) = value.as_str() {
-                    let target =
-                        graph::snapshot_key(name, raw, graph::section(output, "snapshots"));
-                    if output["snapshots"].get(&target).is_none()
-                        && current["snapshots"].get(&target).is_some()
-                    {
-                        pending.push(target);
-                    }
-                }
-            }
-        }
-        for importer in graph::section(output, "importers")
-            .into_iter()
-            .flatten()
-            .map(|(_, v)| v)
-        {
-            for group in crate::model::schema::DEPENDENCY_GROUPS {
-                for (name, entry) in graph::section(importer, group).into_iter().flatten() {
-                    if let Some(raw) = entry["version"].as_str() {
-                        let target =
-                            graph::snapshot_key(name, raw, graph::section(output, "snapshots"));
-                        if output["snapshots"].get(&target).is_none()
-                            && current["snapshots"].get(&target).is_some()
-                        {
-                            pending.push(target);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    while let Some(key) = pending.pop() {
-        if output["snapshots"].get(&key).is_some() || baseline["snapshots"].get(&key).is_some() {
-            continue;
-        }
-        let Some(body) = current["snapshots"].get(&key) else {
-            continue;
-        };
-        if key.contains('(') {
-            continue;
-        }
-        let release = pin::package_key(&key);
-        let Some(package) = current["packages"].get(release) else {
-            continue;
-        };
-        if !package["resolution"]["integrity"].is_string()
-            || package.get("peerDependencies").is_some()
-        {
-            continue;
-        }
-        if let Some(existing) = output["packages"].get(release) {
-            if !graph::same_package(existing, package) {
-                continue;
-            }
-        } else if let Some(prior) = baseline["packages"].get(release)
-            && !graph::same_package(prior, package)
-        {
-            continue;
-        }
-        output["snapshots"][&key] = body.clone();
-        if output["packages"].get(release).is_none() {
-            output["packages"][release] = package.clone();
-        }
-        for (_group, name, value) in graph::dep_edges(body) {
-            if let Some(raw) = value.as_str() {
-                let target = graph::snapshot_key(name, raw, graph::section(output, "snapshots"));
-                if output["snapshots"].get(&target).is_none()
-                    && current["snapshots"].get(&target).is_some()
-                {
-                    pending.push(target);
-                }
-            }
-        }
     }
 }
 

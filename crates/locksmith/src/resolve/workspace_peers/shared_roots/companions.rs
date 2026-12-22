@@ -3,7 +3,10 @@ mod external;
 use super::SharedRootEdits;
 use crate::{
     DocumentKind, Lockfile, LockfileError, MergeContext, Value,
-    model::{error::missing, graph, pin, schema},
+    model::{
+        error::{missing, require},
+        graph, pin, schema,
+    },
     peer,
     resolve::{
         WitnessUse, WorkspaceProjects, importer_witness,
@@ -69,22 +72,18 @@ impl SharedRootEdits {
                     if staged.project().expect("assembled project")["snapshots"]
                         .get(key)
                         .is_none()
+                        && let Some(complete) = restore_missing(&staged, previous, key)
                     {
-                        let Some(complete) = restore_missing(&staged, previous, key) else {
-                            continue;
-                        };
                         staged = complete;
                     }
-                    if resolved(
+                    let preserved = resolved(
                         staged.project().expect("assembled project"),
                         alias,
                         raw,
                         &mut scratch,
                     ) == Some(key)
-                        && verified_subtree(previous, &staged, key, &mut verified)
-                    {
-                        changes.push((id, group, alias, raw));
-                    }
+                        && verified_subtree(previous, &staged, key, &mut verified);
+                    changes.extend(preserved.then_some((id, group, alias, raw)));
                 }
             }
         }
@@ -117,37 +116,29 @@ impl SharedRootEdits {
 /// Add only missing records from the previously accepted graph. Existing
 /// records and their raw alias targets keep their current meaning.
 fn restore_missing(result: &Lockfile, previous: &Lockfile, root: &str) -> Option<Lockfile> {
-    use super::super::{Records, RetainedReferences, install_closure, witnessed_closure};
+    use super::super::{Records, RetainedReferences, install_closure};
 
     let kind = DocumentKind::Project;
     let output = result.project().expect("assembled project");
     let prior = previous.project().expect("accepted project");
+    // Collect the entire original closure, including v13 below bindings.
+    // Recheck it against the combined graph after installing only missing records.
+    let mut closure = HashSet::new();
+    let key = graph::section(prior, "snapshots")?.get_key_value(root)?.0;
+    verified_subtree(previous, previous, key, &mut closure).then_some(())?;
     let mut snapshots = Records::new();
     let mut packages = Records::new();
-    let mut checked = HashSet::new();
-    let mut pending = vec![root.to_owned()];
-    let mut scratch = String::new();
-    while let Some(key) = pending.pop() {
-        if checked.contains(&key) {
-            continue;
+    for key in closure
+        .into_iter()
+        .filter(|key| output["snapshots"].get(*key).is_none())
+    {
+        snapshots.insert(key.to_owned(), prior["snapshots"][key].clone());
+        let release = pin::package_key(key);
+        if output["packages"].get(release).is_none() {
+            packages
+                .entry(release.to_owned())
+                .or_insert_with(|| prior["packages"][release].clone());
         }
-        // Both comparisons use the accepted graph, so an existing edge must
-        // have the same concrete source in order to join these records.
-        let (bodies, releases, visited) =
-            witnessed_closure(output, [prior; 2], 0, &key, None, &|_, _, _| true)?;
-        for key in visited.into_keys() {
-            if checked.insert(key.clone()) {
-                for (alias, role) in previous.project_peer_selection(&key).into_iter().flatten() {
-                    if let graph::PeerBinding::Below(raw) = role
-                        && let Some(child) = resolved(prior, alias, raw, &mut scratch)
-                    {
-                        pending.push(child.into());
-                    }
-                }
-            }
-        }
-        snapshots.extend(bodies);
-        packages.extend(releases);
     }
     let mut retained = RetainedReferences::from_graph(output);
     for (key, roles) in result.peer_selections(kind).into_iter().flatten() {
@@ -159,9 +150,9 @@ fn restore_missing(result: &Lockfile, previous: &Lockfile, root: &str) -> Option
             }
         }
     }
-    if !retained.preserves_targets(output, &snapshots, None) {
-        return None;
-    }
+    retained
+        .preserves_targets(output, &snapshots, None)
+        .then_some(())?;
     let mut staged = result.clone();
     staged.adopt_project_peers(previous, snapshots.keys());
     install_closure(
@@ -343,13 +334,10 @@ impl Plan {
         }
         owners.iter().all(|&id| {
             let owner = super::Owner::Importer(id);
-            let Some(readers) = readers.get(&owner) else {
-                return false;
-            };
             let Some(changes) = self.0.get(id) else {
-                return true;
+                return readers.contains_key(&owner);
             };
-            let Some(suppliers) = suppliers.get(&owner) else {
+            let Some((readers, suppliers)) = readers.get(&owner).zip(suppliers.get(&owner)) else {
                 return false;
             };
             let mut supplied = false;
@@ -475,25 +463,24 @@ impl Companions {
             let affected = self.importers.get(id);
             if let Some((side, changed)) = affected {
                 for pin in changed.values() {
-                    if root(after, id, pin.group, &pin.alias, &mut scratch) != Some(&pin.provider)
-                        || !verified_subtree(
-                            inputs[side + 1],
-                            result,
-                            &pin.provider,
-                            &mut source_subtrees[*side],
-                        )
-                    {
-                        return Err(missing(
-                            &["importers", id, pin.group, &pin.alias],
-                            "the merger did not retain the importer's complete recorded provider",
-                        ));
-                    }
+                    require(
+                        root(after, id, pin.group, &pin.alias, &mut scratch) == Some(&pin.provider)
+                            && verified_subtree(
+                                inputs[side + 1],
+                                result,
+                                &pin.provider,
+                                &mut source_subtrees[*side],
+                            ),
+                        &["importers", id, pin.group, &pin.alias],
+                        "the merger did not retain the importer's complete recorded provider",
+                    )?;
                 }
-            } else if &after["importers"][id] != importer {
-                return Err(missing(
+            } else {
+                require(
+                    &after["importers"][id] == importer,
                     &["importers", id],
                     "reselecting a shared reader would change another importer",
-                ));
+                )?;
             }
             for group in schema::DEPENDENCY_GROUPS {
                 for (alias, entry) in graph::section(importer, group).into_iter().flatten() {
@@ -526,28 +513,24 @@ impl Companions {
                         },
                         _ => entry == new,
                     };
-                    if !accepted {
-                        return Err(missing(
-                            &["importers", id, group, alias],
-                            "the shared importer selection would change an independent instance or introduce an unmet peer",
-                        ));
-                    }
+                    require(
+                        accepted,
+                        &["importers", id, group, alias],
+                        "the shared importer selection would change an independent instance or introduce an unmet peer",
+                    )?;
                 }
             }
         }
-        for (key, side) in &self.readers {
+        self.readers.iter().try_for_each(|(key, side)| {
             let native = inputs[side + 1];
-            if !graph::same_snapshot(
-                &native.project().expect("merge parent")["snapshots"][key],
-                &after["snapshots"][key],
-            ) || !native.same_project_peers(result, key)
-            {
-                return Err(missing(
-                    &["snapshots", key],
-                    "the shared reader requires one complete recorded peer assignment",
-                ));
-            }
-        }
-        Ok(())
+            require(
+                graph::same_snapshot(
+                    &native.project().expect("merge parent")["snapshots"][key],
+                    &after["snapshots"][key],
+                ) && native.same_project_peers(result, key),
+                &["snapshots", key],
+                "the shared reader requires one complete recorded peer assignment",
+            )
+        })
     }
 }

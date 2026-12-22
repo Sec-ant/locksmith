@@ -26,15 +26,14 @@ impl<'a> BaselinePeer<'a> {
         staged: &'a Value,
         recorded: &'a Value,
     ) -> Option<Self> {
-        if baseline.get("patchedDependencies") != staged.get("patchedDependencies") {
-            return None;
-        }
+        let patches = baseline.get("patchedDependencies");
+        let catalogs_changed = before.catalogs != after.catalogs;
+        (patches == staged.get("patchedDependencies")
+            && (!catalogs_changed || patches == recorded.get("patchedDependencies")))
+        .then_some(())?;
         let mut changed_catalog_names = HashSet::new();
         let mut comparison = Cow::Borrowed(before);
-        if before.catalogs != after.catalogs {
-            if baseline.get("patchedDependencies") != recorded.get("patchedDependencies") {
-                return None;
-            }
+        if catalogs_changed {
             comparison.to_mut().catalogs.clone_from(&after.catalogs);
             for (catalog, entries) in before.catalogs.iter().chain(&after.catalogs) {
                 let earlier = before.catalogs.get(catalog);
@@ -66,15 +65,13 @@ impl<'a> BaselinePeer<'a> {
     pub(super) fn admits(&self, key: &str) -> bool {
         let release = pin::package_key(key);
         let package = &self.baseline["packages"][release];
-        let Some((name, version)) = pin::manifest_identity(release, package) else {
-            return false;
-        };
-        self.rules[0].same_parent_rules(&self.rules[1], name, version)
-            && (self.changed_catalog_names.is_empty()
-                || !self
-                    .blocked
-                    .get_or_init(|| self.affected_closures())
-                    .contains(key))
+        pin::manifest_identity(release, package).is_some_and(|(name, version)| {
+            self.rules[0].same_parent_rules(&self.rules[1], name, version)
+        }) && (self.changed_catalog_names.is_empty()
+            || !self
+                .blocked
+                .get_or_init(|| self.affected_closures())
+                .contains(key))
     }
 
     fn affected_closures(&self) -> BTreeSet<String> {

@@ -162,3 +162,247 @@ fn a_shared_reader_with_a_foreign_workspace_owner_cannot_be_redirected_by_one_ro
     assert_eq!(selected(&input.run(Some("^1.0.0"))), "1.0.0");
     assert_eq!(selected(&input.run(None)), "1.0.0");
 }
+
+#[test]
+fn upgrading_a_shared_root_preserves_the_complete_new_dependency_tree() {
+    let source = Sources {
+        declared_override: true,
+        ..Default::default()
+    };
+    let [(base, before), (installed, after)] = [false, true].map(|upgrade| {
+        let (lock, manifest) = source.material(upgrade);
+        let mut doc = lock.project().unwrap().clone();
+        let release = if upgrade { "1.1.0" } else { "1.0.0" };
+        doc["snapshots"][format!("ordinary-child@{release}")] =
+            json!({"dependencies":{"runtime":release}});
+        doc["packages"][format!("runtime@{release}")] =
+            json!({"resolution":{"integrity":integrity("runtime",release)}});
+        doc["snapshots"][format!("runtime@{release}")] = json!({});
+        (parse(doc), manifest)
+    });
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"overrides":{"reader>ordinary-child":"^1.0.0"}}))
+            .unwrap();
+    let changes = [change(".", &before, &after)];
+    for no_orphans in [false, true] {
+        let options = ConvergeOptions {
+            configuration: Some(&config),
+            no_orphans,
+            ..Default::default()
+        };
+        let result = converge(&base, &installed, &changes, options).unwrap();
+        assert_eq!(selected(&result), "1.1.0");
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["ordinary-child@1.1.0"]["dependencies"]["runtime"],
+            "1.1.0"
+        );
+        result.validate(Default::default()).unwrap();
+        assert!(
+            converge(&base, &result, &changes, options)
+                .unwrap()
+                .documents_equal(&result)
+        );
+    }
+}
+
+#[test]
+fn a_retained_required_reader_keeps_its_recorded_optional_flag() {
+    let inputs = Sources {
+        has_root: false,
+        ..Default::default()
+    };
+    let (base, before) = inputs.material(false);
+    let mut doc = base.project().unwrap().clone();
+    doc["snapshots"]["reader@1.0.0"]["optional"] = true.into();
+    let base = parse(doc.clone());
+    doc["snapshots"]["reader@1.0.0"]
+        .as_object_mut()
+        .unwrap()
+        .remove("optional");
+    doc["importers"]["."]["dependencies"]["extra"] = json!({"specifier":"1.0.0","version":"1.0.0"});
+    doc["packages"]["extra@1.0.0"] = json!({"resolution":{"integrity":integrity("extra","1.0.0")}});
+    doc["snapshots"]["extra@1.0.0"] = json!({});
+    let mut after = before.clone();
+    after["dependencies"]["extra"] = "1.0.0".into();
+    let result = converge(
+        &base,
+        &parse(doc),
+        &[change(".", &before, &after)],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.project().unwrap()["snapshots"]["reader@1.0.0"]["optional"],
+        true
+    );
+}
+
+#[test]
+fn a_shared_upgrade_preserves_an_independent_v13_forwarded_peer() {
+    let material = |version: &str| {
+        let mut wire: Value = serde_json::from_str(include_str!(
+            "../fixtures/v13-retained-descendant/base.yaml"
+        ))
+        .unwrap();
+        wire["projects"]["."]["dependencies"]["ordinary-child"] = version.into();
+        wire["packages"]["reader@1.0.0"]["integrity"] = integrity("reader", "1.0.0").into();
+        wire["packages"]["reader@1.0.0"]["dependencies"]["ordinary-child"] = version.into();
+        wire["packages"][format!("ordinary-child@{version}")] =
+            json!({"integrity":integrity("ordinary-child",version)});
+        let manifest = wire["projects"]["."].clone();
+        (parse(wire), manifest)
+    };
+    let (base, before) = material("1.0.0");
+    let (installed, after) = material("1.1.0");
+    let mut registry = RegistryMetadata::default();
+    registry.insert(&RegistryRequest::Manifest{name:"reader".into(),version:"1.0.0".into()},
+        json!({"name":"reader","version":"1.0.0","dist":{"integrity":integrity("reader","1.0.0"),"tarball":"https://registry.npmjs.org/reader/-/reader-1.0.0.tgz"},"dependencies":{"bridge":"1.0.0","ordinary-child":"^1"}}),
+        "https://registry.npmjs.org/",false).unwrap();
+    let result = converge(
+        &base,
+        &installed,
+        &[change(".", &before, &after)],
+        ConvergeOptions {
+            registry: Some(&registry),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wire: Value = serde_saphyr::from_str(&result.to_yaml(Default::default()).unwrap()).unwrap();
+    assert_eq!(
+        wire["packages"]["reader@1.0.0"]["peerDependencies"]["tag"]["below"],
+        true
+    );
+    assert_eq!(
+        wire["packages"]["reader@1.0.0"]["dependencies"]["ordinary-child"],
+        "1.1.0"
+    );
+}
+
+#[test]
+fn a_shared_root_requests_missing_metadata_but_rejects_a_different_publication() {
+    let source = Sources::default();
+    let (base, before) = source.material(false);
+    let (installed, after) = source.material(true);
+    let changes = [change(".", &before, &after)];
+    let config = WorkspaceConfig::default();
+    let run = |registry: &RegistryMetadata| {
+        converge(
+            &base,
+            &installed,
+            &changes,
+            ConvergeOptions {
+                configuration: Some(&config),
+                registry: Some(registry),
+                ..Default::default()
+            },
+        )
+    };
+    // Unrelated patch metadata cannot witness an unverified range.
+    assert!(matches!(
+        converge(
+            &base,
+            &installed,
+            &changes,
+            ConvergeOptions {
+                configuration: Some(&config),
+                patches: Some(&Default::default()),
+                ..Default::default()
+            }
+        ),
+        Err(locksmith::LockfileError::ResolutionRequired { .. })
+    ));
+    let request = RegistryRequest::Manifest {
+        name: "reader".into(),
+        version: "1.0.0".into(),
+    };
+    let mut registry = RegistryMetadata::default();
+    assert!(
+        matches!(run(&registry), Err(locksmith::LockfileError::ResolutionRequired{request:Some(wanted),..}) if *wanted == request)
+    );
+    registry.skip_manifest("reader", "1.0.0");
+    assert!(matches!(
+        run(&registry),
+        Err(locksmith::LockfileError::ResolutionRequired { request: None, .. })
+    ));
+    for (hash, group) in [
+        (integrity("reader", "1.0.0"), "optionalDependencies"),
+        (integrity("reader", "2.0.0"), "dependencies"),
+    ] {
+        let mut registry = RegistryMetadata::default();
+        registry.insert(&request, json!({"name":"reader","version":"1.0.0","dist":{"integrity":hash,"tarball":"https://registry.npmjs.org/reader/-/reader-1.0.0.tgz"},(group):{"ordinary-child":"^1"}}),
+            "https://registry.npmjs.org/",false).unwrap();
+        assert_eq!(selected(&run(&registry).unwrap()), "1.0.0");
+    }
+}
+
+#[test]
+fn permission_to_upgrade_one_child_does_not_replace_an_entire_reader() {
+    let source = Sources {
+        declared_override: true,
+        ..Default::default()
+    };
+    for added in [false, true] {
+        let [(base, before), (installed, after)] = [false, true].map(|fresh| {
+            let (lock, manifest) = source.material(fresh);
+            let mut doc = lock.project().unwrap().clone();
+            if fresh || !added {
+                let version = if fresh { "1.1.0" } else { "1.0.0" };
+                doc["snapshots"]["reader@1.0.0"]["dependencies"]["helper"] = version.into();
+                doc["packages"][format!("helper@{version}")] =
+                    json!({"resolution":{"integrity":integrity("helper",version)}});
+                doc["snapshots"][format!("helper@{version}")] = json!({});
+            }
+            (parse(doc), manifest)
+        });
+        let config =
+            WorkspaceConfig::from_pnpm(&json!({"overrides":{"reader>ordinary-child":"^1.0.0"}}))
+                .unwrap();
+        let result = converge(
+            &base,
+            &installed,
+            &[change(".", &before, &after)],
+            ConvergeOptions {
+                configuration: Some(&config),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["reader@1.0.0"],
+            base.project().unwrap()["snapshots"]["reader@1.0.0"]
+        );
+    }
+}
+
+#[test]
+fn a_shared_upgrade_cannot_claim_the_contents_of_a_linked_reader_subtree() {
+    let source = Sources {
+        declared_override: true,
+        ..Default::default()
+    };
+    let [(base, before), (installed, after)] = [false, true].map(|fresh| {
+        let (lock, manifest) = source.material(fresh);
+        let mut doc = lock.project().unwrap().clone();
+        doc["snapshots"]["reader@1.0.0"]["dependencies"]["external"] = "link:../external".into();
+        (parse(doc), manifest)
+    });
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"overrides":{"reader>ordinary-child":"^1.0.0"}}))
+            .unwrap();
+    let result = converge(
+        &base,
+        &installed,
+        &[change(".", &before, &after)],
+        ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(selected(&result), "1.0.0");
+    assert_eq!(
+        result.project().unwrap()["snapshots"]["reader@1.0.0"]["dependencies"]["external"],
+        "link:../external"
+    );
+}

@@ -221,31 +221,32 @@ fn optional_updates<'a>(
 /// Keep pnpm's recorded optionality for a snapshot whose body and edges are
 /// unchanged. pnpm can retain an optional flag on a directly declared package
 /// while reachability alone would mark it required.
-fn restore_baseline_optional(document: &mut Value, baseline: &Value) {
-    let (Ok(base_required), Ok(doc_required)) =
-        (required_snapshots(baseline), required_snapshots(document))
-    else {
-        return;
-    };
-    let Some(base_snaps) = section(baseline, "snapshots") else {
-        return;
-    };
-    let Some(doc_snaps) = document.get_mut("snapshots").and_then(Value::as_object_mut) else {
-        return;
-    };
-    for (key, base_record) in base_snaps {
-        let Some(doc_record) = doc_snaps.get_mut(key) else {
-            continue;
-        };
-        if !super::same_snapshot(base_record, doc_record)
-            || base_required.contains(key) != doc_required.contains(key)
-        {
-            continue;
-        }
-        let Some(record) = doc_record.as_object_mut() else {
-            continue;
-        };
-        match base_record.get("optional") {
+fn restore_baseline_optional(document: &mut Value, baseline: &Value) -> Result<(), LockfileError> {
+    // Recompute reachability only if a retained snapshot would change flags.
+    let mut changed = section(baseline, "snapshots")
+        .into_iter()
+        .flatten()
+        .filter(|(key, prior)| {
+            document["snapshots"].get(*key).is_some_and(|current| {
+                prior.get("optional") != current.get("optional")
+                    && super::same_snapshot(prior, current)
+            })
+        })
+        .map(|(key, prior)| (key, prior.get("optional")))
+        .peekable();
+    if changed.peek().is_none() {
+        return Ok(());
+    }
+    let base_required = required_snapshots(baseline)?;
+    let doc_required = required_snapshots(document)?;
+    let updates: Vec<_> = changed
+        .filter(|(key, _)| base_required.contains(*key) == doc_required.contains(*key))
+        .collect();
+    for (key, flag) in updates {
+        let record = document["snapshots"][key]
+            .as_object_mut()
+            .expect("validated snapshot");
+        match flag {
             Some(value) => {
                 record.insert("optional".into(), value.clone());
             }
@@ -254,6 +255,7 @@ fn restore_baseline_optional(document: &mut Value, baseline: &Value) {
             }
         }
     }
+    Ok(())
 }
 
 fn clear_optional_flags(document: &mut Value, live: Option<&HashSet<String>>) {
@@ -356,7 +358,7 @@ fn prune_scoped_to(
         clear_optional_flags(document, live_snaps.as_ref());
     }
     if let Some(baseline) = baseline_doc {
-        restore_baseline_optional(document, baseline);
+        restore_baseline_optional(document, baseline)?;
     }
     if !old_snapshots.is_empty() {
         let retained =

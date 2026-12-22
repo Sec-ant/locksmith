@@ -194,22 +194,36 @@ fn a_linked_workspace_keeps_the_same_runtime_dependency_as_its_reader() {
         doc["snapshots"]["reader@1.0.0"]["dependencies"]["workspace-tool"] =
             json!("link:packages/tool");
         doc["snapshots"]["reader@1.0.0"]["dependencies"]["unrelated"] = json!(release);
-        doc["importers"]["packages/tool"] =
-            json!({"dependencies":{"unrelated":{"specifier":"^1","version":release}}});
-        (parse(doc), manifest)
+        // The tool explicitly upgrades engine while unrelated still permits
+        // its old release. Both are also loaded through the reader.
+        let engine = if upgraded { "2.0.0" } else { "1.0.0" };
+        doc["importers"]["packages/tool"] = json!({"dependencies":{"unrelated":{"specifier":"^1","version":release},
+                "engine":{"specifier":engine,"version":engine}}});
+        (
+            parse(doc),
+            manifest,
+            json!({"dependencies":{"unrelated":"^1","engine":engine}}),
+        )
     };
-    let (old, before) = wired(false);
-    let (native, after) = wired(true);
+    let (old, before, old_tool) = wired(false);
+    let (native, after, new_tool) = wired(true);
     let result = converge(
         &old,
         &native,
-        &[change(".", &before, &after)],
+        &[
+            change(".", &before, &after),
+            change("packages/tool", &old_tool, &new_tool),
+        ],
         Default::default(),
     )
     .unwrap();
     let (a, b) = sessions(&result);
     assert_eq!(a, b);
     let project = result.project().unwrap();
+    assert_eq!(
+        project["importers"]["packages/tool"]["dependencies"]["engine"]["version"],
+        "2.0.0"
+    );
     assert_eq!(
         project["snapshots"]["reader@1.0.0"]["dependencies"]["unrelated"],
         project["importers"]["packages/tool"]["dependencies"]["unrelated"]["version"]
@@ -313,7 +327,13 @@ fn a_workspace_loaded_by_the_reader_keeps_its_shared_session() {
             } else {
                 json!({"session":{"specifier":"1.0.0","version":pin}})
             };
-            d["importers"]["packages/tool"] = json!({"dependencies":dep});
+            // A tool's development dependencies are outside its exported runtime.
+            d["importers"]["packages/tool"] = json!({"dependencies":dep, "devDependencies":{
+                "unrelated":{"specifier":"^1","version":if upgraded {"1.1.0"} else {"1.0.0"}},
+                "debug":{"specifier":"workspace:*","version":if upgraded {"link:../debug-new"} else {"link:../debug"}}
+            }});
+            d["importers"]["packages/debug"] = json!({});
+            d["importers"]["packages/debug-new"] = json!({});
             (parse(d), manifest)
         };
         let (base, before) = input(false);
@@ -335,6 +355,14 @@ fn a_workspace_loaded_by_the_reader_keeps_its_shared_session() {
         assert_eq!(
             d["importers"]["other"]["devDependencies"]["other"]["version"],
             "link:"
+        );
+        assert_eq!(
+            d["importers"]["packages/tool"]["devDependencies"]["unrelated"]["version"],
+            "1.0.0"
+        );
+        assert_eq!(
+            d["importers"]["packages/tool"]["devDependencies"]["debug"]["version"],
+            "link:../debug"
         );
         let value = if through_observer {
             &d["snapshots"]["observer@1.0.0"]["dependencies"]["session"]

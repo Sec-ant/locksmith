@@ -25,19 +25,20 @@ pub(super) fn upgraded_root<'d>(
     };
     let docs = locks.map(|lock| lock.project().expect("checked project"));
     let right = &docs[1]["importers"][importer][root.group][&root.name];
-    let Some(reference) = right["version"].as_str() else {
-        return Ok(None);
-    };
     // A retained pin may move to another dependency group in the final manifest.
     let same_root = super::super::importer_dependency(docs[0], importer, &root.name).is_some_and(
         |(_, prior)| prior["version"] == root.reference && prior["specifier"] == right["specifier"],
     );
-    if !same_root || docs.iter().any(|doc| schema::is_v13(doc)) {
-        return Ok(None);
-    }
     let mut scratch = String::new();
-    let Some(pair @ [old, new]) =
-        targets(docs, &root.name, [&root.reference, reference], &mut scratch)
+    let Some((reference, pair @ [old, new])) = right["version"]
+        .as_str()
+        .filter(|_| same_root && !docs.iter().any(|doc| schema::is_v13(doc)))
+        .and_then(|reference| {
+            Some((
+                reference,
+                targets(docs, &root.name, [&root.reference, reference], &mut scratch)?,
+            ))
+        })
     else {
         return Ok(None);
     };
@@ -77,20 +78,18 @@ pub(super) fn upgraded_root<'d>(
             links.push((name, b.to_owned()));
             return true;
         }
-        let Some(edge @ [l, r]) = targets(docs, name, [a, b], &mut scratch) else {
-            return false;
-        };
-        if l == r {
+        let edge = targets(docs, name, [a, b], &mut scratch);
+        if let Some([l, r]) = edge
+            && l == r
+        {
             return crate::resolve::immutable_subtree(locks[0], locks[1], l, &mut verified);
         }
-        let [Some((_, prior)), Some((_, selected))] =
-            docs.map(|doc| super::super::importer_dependency(doc, importer, name))
-        else {
-            return false;
+        let declaration = |doc: &'d Value| {
+            let (_, dep) = super::super::importer_dependency(doc, importer, name)?;
+            Some((dep, dep["specifier"].as_str()?))
         };
-        let Some((old_spec, new_spec)) = prior["specifier"]
-            .as_str()
-            .zip(selected["specifier"].as_str())
+        let (Some(edge), [Some((prior, old_spec)), Some((selected, new_spec))]) =
+            (edge, docs.map(declaration))
         else {
             return false;
         };
@@ -119,7 +118,7 @@ pub(super) fn upgraded_root<'d>(
         }
         if !added.is_empty()
             && let Some(wrapper) = peers.recorded_bindings(1, pair[1])
-            && let Some(provider) = peers.recorded_bindings(1, r)
+            && let Some(provider) = peers.recorded_bindings(1, edge[1])
         {
             // A newly forwarded name must identify the same concrete peer in
             // the wrapper and in a child already selected by this importer.

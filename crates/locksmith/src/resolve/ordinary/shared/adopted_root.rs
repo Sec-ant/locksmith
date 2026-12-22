@@ -8,12 +8,11 @@ use crate::{
         manifest::{OverrideTarget, Overrides},
         patch, pin, schema,
     },
-    peer,
     resolve::{
         WorkspaceProjects,
+        locked_subtree::DirectBindings,
         locked_subtree::immutable_subtree,
         platform,
-        published::verified_peer_binding,
         required_peers::{self, PeerChecks},
     },
 };
@@ -99,7 +98,7 @@ fn fixes_peer(
     let bodies = [0, 1].map(|i| &docs[i]["snapshots"][keys[i]]);
     let packages = [0, 1].map(|i| &docs[i]["packages"][pin::package_key(keys[i])]);
     let mode = PeerVersionMatching::for_pnpm(config.pnpm_version.as_ref());
-    let mut merger = None;
+    let mut bindings = DirectBindings::new([Some(base), Some(installed), None]);
     graph::section(packages[1], "peerDependencies")
         .into_iter()
         .flatten()
@@ -125,27 +124,7 @@ fn fixes_peer(
             if old != new || !immutable_subtree(base, installed, old, &mut HashSet::new()) {
                 return false;
             }
-            if !(0..2).all(|i| {
-                if schema::is_v13(docs[i]) {
-                    return locks[i]
-                        .project_peer_selection(keys[i])
-                        .and_then(|roles| roles.get(name))
-                        == Some(&graph::PeerBinding::Direct);
-                }
-                verified_peer_binding(keys[i], name, Some([a, b][i]), || {
-                    merger
-                        .get_or_insert_with(|| {
-                            peer::Merger::from_locks(
-                                DocumentKind::Project,
-                                [Some(base), Some(installed), None],
-                            )
-                        })
-                        .recorded_bindings(i, keys[i])
-                        .map(|m| (*m).clone())
-                })
-                .ok()
-                    == Some(true)
-            }) {
+            if !(0..2).all(|i| bindings.matches(i, keys[i], name, [a, b][i])) {
                 return false;
             }
             let release = pin::package_key(new);

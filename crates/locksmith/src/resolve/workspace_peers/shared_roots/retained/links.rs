@@ -26,8 +26,7 @@ pub(super) fn shared_consumers(
     [base, native]: [&Lockfile; 2],
 ) -> Option<LinkedConsumers> {
     let [old, source] = [base, native].map(|l| l.project().expect("checked project"));
-    let br = |key: &str| base.project_peer_selection(key);
-    let cr = |key: &str| native.project_peer_selection(key);
+    let [br, cr] = [base, native].map(|lock| move |key: &str| lock.project_peer_selection(key));
     let b = Graph::new(old, &br);
     let c = Graph::new(source, &cr);
     let mut pending = Vec::new();
@@ -45,15 +44,15 @@ pub(super) fn shared_consumers(
     let mut pairs = HashMap::<_, HashSet<usize>>::new();
     let mut slots = HashMap::new();
     while let Some(((before, current), which)) = pending.pop() {
-        if !seen.insert((before, current, which)) {
+        if !seen.insert((before, current, which))
+            || matches!((before, current), (Node::Snapshot(a), Node::Snapshot(n))
+                if pin::package_parts(a).map(|x| x.0) != pin::package_parts(n).map(|x| x.0))
+        {
             continue;
         }
         if let (Node::Snapshot(a), Node::Snapshot(n)) = (before, current)
             && a != n
         {
-            if pin::package_parts(a).map(|x| x.0) != pin::package_parts(n).map(|x| x.0) {
-                continue;
-            }
             if let Some(slot) = which {
                 pairs.entry((a, n)).or_default().insert(slot);
             } else {
@@ -61,42 +60,33 @@ pub(super) fn shared_consumers(
             }
         }
         c.edges(current, |group, alias, r| {
-            let Some(raw) = b.raw(before, group, alias) else {
-                return;
-            };
-            let Some(a) = b.resolve(before, alias, raw, &mut scratch) else {
-                return;
-            };
-            let Some(n) = c.resolve(current, alias, r, &mut scratch) else {
-                return;
-            };
-            let next = match (a, n) {
-                (Node::Importer(i), Node::Importer(j))
-                    if i == j && workspace_links::same_link_target(raw, r) =>
-                {
-                    None
-                }
-                (Node::Snapshot(_), Node::Snapshot(_)) => {
-                    if let Node::Importer(id) = current {
-                        let Some(g) = group else {
-                            return;
-                        };
-                        if g == "devDependencies" {
-                            return;
-                        }
-                        let num = slots.len();
-                        Some(
-                            *slots
-                                .entry((id.to_owned(), g, alias.to_owned()))
-                                .or_insert(num),
-                        )
-                    } else {
-                        which
+            let aligned = b.raw(before, group, alias).and_then(|raw| {
+                let a = b.resolve(before, alias, raw, &mut scratch)?;
+                let n = c.resolve(current, alias, r, &mut scratch)?;
+                let slot = match (a, n) {
+                    (Node::Importer(i), Node::Importer(j))
+                        if i == j && workspace_links::same_link_target(raw, r) =>
+                    {
+                        None
                     }
-                }
-                _ => return,
-            };
-            pending.push(((a, n), next));
+                    (Node::Snapshot(_), Node::Snapshot(_)) => {
+                        if let Node::Importer(id) = current {
+                            let g = group.filter(|g| *g != "devDependencies")?;
+                            let index = slots.len();
+                            Some(
+                                *slots
+                                    .entry((id.to_owned(), g, alias.to_owned()))
+                                    .or_insert(index),
+                            )
+                        } else {
+                            which
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(((a, n), slot))
+            });
+            pending.extend(aligned);
         });
     }
     let wanted: HashSet<_> = direct
@@ -147,21 +137,14 @@ impl LinkedConsumers {
             let installed = source["importers"][id][*g][alias]["version"]
                 .as_str()
                 .and_then(|r| resolved(source, alias, r, &mut scratch));
-            if installed == Some(key) && verified_subtree(native, previous, installed?, &mut kept) {
-                continue;
+            if installed != Some(key) || !verified_subtree(native, previous, key, &mut kept) {
+                let original = old["importers"][id][*g][alias]["version"].as_str()?;
+                resolved(old, alias, original, &mut scratch).filter(|original| *original == key)?;
+                verified_subtree(base, previous, key, &mut verified).then_some(())?;
+                expanded.insert(slot.clone());
             }
-            let original = old["importers"][id][*g][alias]["version"]
-                .as_str()
-                .and_then(|r| resolved(old, alias, r, &mut scratch));
-            if original != Some(key) || !verified_subtree(base, previous, key, &mut verified) {
-                return None;
-            }
-            expanded.insert(slot.clone());
         }
-
-        if expanded.len() == self.roots.len() {
-            return None;
-        }
+        (expanded.len() > self.roots.len()).then_some(())?;
         let restored = restore_importer_closures(
             &expanded,
             ImporterReference::FromSource,

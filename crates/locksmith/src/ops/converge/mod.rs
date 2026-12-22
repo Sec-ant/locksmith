@@ -68,6 +68,7 @@ impl ConvergeOptions<'_> {
 
 #[derive(Clone, Copy)]
 struct ChangeSet<'a> {
+    projects: &'a crate::resolve::WorkspaceProjects<'a>,
     hook: Option<&'a crate::resolve::published::HookWitness<'a>>,
     manifests: &'a [ManifestChange<'a>],
     recorded: &'a BTreeSet<String>,
@@ -75,14 +76,6 @@ struct ChangeSet<'a> {
 }
 
 impl ChangeSet<'_> {
-    fn workspace_projects(&self) -> crate::resolve::WorkspaceProjects<'_> {
-        crate::resolve::WorkspaceProjects::new(
-            self.manifests
-                .iter()
-                .filter_map(|change| Some((change.importer, change.after?))),
-        )
-    }
-
     fn check_baseline(
         &self,
         rules: &manifest::Overrides<'_>,
@@ -209,47 +202,6 @@ fn converge_project(
     file_roots: Option<crate::FileRoots<'_>>,
     reads_packages: bool,
 ) -> Result<Lockfile, LockfileError> {
-    let mut current = converge_project_once(
-        baseline,
-        candidate,
-        changes,
-        options,
-        file_roots,
-        reads_packages,
-    )?;
-    // A pass can expose another admissible reduction (for example an
-    // ordinary child or a baseline orphan that became unreachable). Repeat a
-    // bounded number of times until the output is a fixed point so that
-    // feeding it back produces the same lockfile.
-    for _ in 0..2 {
-        if current.documents_equal(candidate) {
-            break;
-        }
-        let next = converge_project_once(
-            baseline,
-            &current,
-            changes,
-            options,
-            file_roots,
-            reads_packages,
-        )?;
-        let stable = next.documents_equal(&current);
-        current = next;
-        if stable {
-            break;
-        }
-    }
-    Ok(current)
-}
-
-fn converge_project_once(
-    baseline: &Lockfile,
-    candidate: &Lockfile,
-    changes: &[ManifestChange<'_>],
-    options: ConvergeOptions<'_>,
-    file_roots: Option<crate::FileRoots<'_>>,
-    reads_packages: bool,
-) -> Result<Lockfile, LockfileError> {
     let empty_recorded = BTreeSet::new();
     let inferred;
     let hook = if reads_packages && let Some(installed) = candidate.project() {
@@ -270,6 +222,11 @@ fn converge_project_once(
         None
     };
     let inputs = ChangeSet {
+        projects: &crate::resolve::WorkspaceProjects::new(
+            changes
+                .iter()
+                .filter_map(|change| Some((change.importer, change.after?))),
+        ),
         hook: hook.as_ref(),
         manifests: changes,
         recorded: options.recorded_baselines.unwrap_or(&empty_recorded),
@@ -346,13 +303,13 @@ fn converge_project_once(
         if !shared.constrain_splits(
             [baseline, candidate, &result].map(|lock| lock.project().expect("project graph")),
         ) {
-            use crate::resolve::ordinary::direct_readers::{self, Decision};
+            use crate::resolve::ordinary::direct_readers;
             let edited_importers = inputs
                 .manifests
                 .iter()
                 .filter(|change| change.before != change.after)
                 .map(|change| change.importer);
-            let result = crate::resolve::ordinary::shared::projected_reader::restore(
+            let mut result = crate::resolve::ordinary::shared::projected_reader::restore(
                 [baseline, candidate, &result],
                 edited_importers,
                 [options.baseline_configuration, options.configuration],
@@ -360,24 +317,24 @@ fn converge_project_once(
             .unwrap_or(result);
             let default = crate::WorkspaceConfig::default();
             let config = options.configuration.unwrap_or(&default);
-            return match direct_readers::final_choice(
-                [baseline, candidate],
-                &result,
-                options.reader_sources(config),
-            )? {
-                Decision::Unchanged => Ok(result),
-                Decision::Restore(qualified) => Ok(qualified),
-                Decision::Missing(needed) => match patch_header::recover(
-                    &needed,
-                    [baseline, candidate],
-                    &result,
-                    inputs,
-                    options,
-                )? {
-                    Some(approved) => Ok(approved),
-                    None => Err(needed.into_error(options.registry, config)),
-                },
-            };
+            let locks = [baseline, candidate];
+            let sources = options.reader_sources(config);
+            if let Some(needed) = direct_readers::final_choice(locks, &mut result, sources)? {
+                let unresolved = if let Some(mut recovered) =
+                    patch_header::recover(&needed, locks, &result, inputs, options)?
+                {
+                    let remaining = direct_readers::final_choice(locks, &mut recovered, sources)?;
+                    result = recovered;
+                    remaining
+                        .or_else(|| (!needed.approved_in(candidate, &result)).then_some(needed))
+                } else {
+                    Some(needed)
+                };
+                if let Some(error) = unresolved {
+                    return Err(error.into_error(options.registry, config));
+                }
+            }
+            return Ok(result);
         }
     }
 }
@@ -413,32 +370,44 @@ fn converge_selected(
         // A restored provider can make a previously rejected baseline release
         // usable. Select against the resulting graph until both choices agree.
         let mut previous = vec![candidate.clone()];
-        loop {
-            let next = resolve(&result, &mut recovery)?;
-            if next.documents_equal(&result) {
-                break;
-            }
-            if previous.iter().any(|lock| next.documents_equal(lock)) {
-                return Err(crate::model::error::missing(
-                    &["snapshots"],
-                    "peer recovery did not reach a stable graph",
-                ));
-            }
+        let mut next = resolve(&result, &mut recovery)?;
+        while !next.documents_equal(&result)
+            && !previous.iter().any(|lock| next.documents_equal(lock))
+        {
             previous.push(result);
             result = next;
+            next = resolve(&result, &mut recovery)?;
         }
+        crate::model::error::require(
+            next.documents_equal(&result),
+            &["snapshots"],
+            "peer recovery did not reach a stable graph",
+        )?;
     }
     let restored_local = crate::resolve::preserve_local_providers(
         &mut result,
         [baseline, candidate],
         options.configuration,
-        &inputs.workspace_projects(),
+        inputs.projects,
         options.no_orphans,
         inputs.hook,
         None,
     )?;
     let local_split = crate::resolve::loses_adopted_local_provider([baseline, candidate], &result);
-    let roots = crate::resolve::SharedRootEdits::retained_splits([baseline, candidate, &result]);
+    // A split in the initial assignment can be repaired once. A split in the
+    // recovered installation has no further independent source of evidence.
+    let check_sharing = |lock: &Lockfile, can_recover: bool| -> Result<_, LockfileError> {
+        let roots = crate::resolve::SharedRootEdits::retained_splits([baseline, candidate, lock]);
+        if let Some((id, group, alias)) = roots.first() {
+            crate::model::error::require(
+                can_recover,
+                &["importers", id, group, alias],
+                "the checked installation recovery would split a descendant shared by two importer roots",
+            )?;
+        }
+        Ok(roots)
+    };
+    let roots = check_sharing(&result, true)?;
     if local_split || !roots.is_empty() {
         let inferred;
         let config = if let Some(config) = options.configuration {
@@ -500,34 +469,22 @@ fn converge_selected(
                         inputs,
                         config,
                     )?;
-                    if !linked.matches(candidate, &full) {
-                        let (id, group, alias) = roots.first().expect("source closure mismatch");
-                        return Err(crate::model::error::missing(
-                            &["importers", id, group, alias],
-                            "the checked installation does not retain this dependency's complete workspace runtime",
-                        ));
-                    }
+                    let (id, group, alias) = roots.first().expect("linked consumer root");
+                    crate::model::error::require(
+                        linked.matches(candidate, &full),
+                        &["importers", id, group, alias],
+                        "the checked installation does not retain this dependency's complete workspace runtime",
+                    )?;
                     full
                 };
-                if local_split {
-                    native
-                } else {
-                    linked
-                        .restore([baseline, candidate], &native, &result, config)
-                        .unwrap_or(native)
-                }
+                (!local_split)
+                    .then(|| linked.restore([baseline, candidate], &native, &result, config))
+                    .flatten()
+                    .unwrap_or(native)
             } else {
                 recovered
             };
-            if let Some((id, group, alias)) =
-                crate::resolve::SharedRootEdits::retained_splits([baseline, candidate, &recovered])
-                    .first()
-            {
-                return Err(crate::model::error::missing(
-                    &["importers", id, group, alias],
-                    "the checked installation recovery would split a descendant shared by two importer roots",
-                ));
-            }
+            check_sharing(&recovered, false)?;
             recovered
         };
         if options.no_orphans {
@@ -540,7 +497,7 @@ fn converge_selected(
             options
                 .configuration
                 .expect("checked installation configuration"),
-            &inputs.workspace_projects(),
+            inputs.projects,
         )
     {
         return Err(LockfileError::Conflicts(conflicts));
@@ -806,7 +763,7 @@ fn finish_converged_project(
             configuration.map(|config| [options.baseline_configuration.unwrap_or(config), config]),
             options.registry,
             options.patches,
-            &inputs.workspace_projects(),
+            inputs.projects,
             inputs.hook,
         )?;
         if recovery.reselect {
@@ -1257,6 +1214,7 @@ mod finishing_contracts {
                 ..Default::default()
             },
             ChangeSet {
+                projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
                 recorded: &BTreeSet::new(),
@@ -1302,6 +1260,7 @@ mod finishing_contracts {
             ..Default::default()
         };
         let inputs = ChangeSet {
+            projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
             hook: None,
             manifests: &[],
             recorded: &BTreeSet::new(),
@@ -1390,6 +1349,7 @@ mod finishing_contracts {
                 ..Default::default()
             },
             ChangeSet {
+                projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
                 recorded: &BTreeSet::new(),
@@ -1426,6 +1386,7 @@ mod finishing_contracts {
                 &incompatible,
                 ConvergeOptions::default(),
                 ChangeSet {
+                    projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                     hook: None,
                     manifests: &[],
                     recorded: &BTreeSet::new(),
@@ -1456,6 +1417,7 @@ mod finishing_contracts {
                 ..Default::default()
             },
             ChangeSet {
+                projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
                 recorded: &BTreeSet::new(),
@@ -1484,6 +1446,7 @@ mod finishing_contracts {
             &incompatible,
             ConvergeOptions::default(),
             ChangeSet {
+                projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
                 recorded: &BTreeSet::new(),
@@ -1516,6 +1479,7 @@ mod finishing_contracts {
             &candidate,
             ConvergeOptions::default(),
             ChangeSet {
+                projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
                 recorded: &BTreeSet::new(),

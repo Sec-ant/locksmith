@@ -97,20 +97,24 @@ fn corrected_member_links<'a>(
 ) -> BTreeSet<(&'a str, &'a str)> {
     let mut forced = BTreeSet::new();
     let unknown_targets = std::cell::OnceCell::new();
+    let importers = &donor["importers"];
     for (&id, change) in manifests {
-        let previous = &base["importers"][id];
-        let installed = &donor["importers"][id];
-        if change.after.is_none() || previous == installed {
+        if change.after.is_none() {
             continue;
         }
+        let installed = &importers[id];
         for group in schema::DEPENDENCY_GROUPS {
             for (name, entry) in graph::section(installed, group).into_iter().flatten() {
-                let prior = &previous[group][name]["version"];
-                if prior == &entry["version"] {
+                let Some(new) = entry["version"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("link:"))
+                else {
                     continue;
-                }
-                let [Some(old), Some(new)] =
-                    [prior, &entry["version"]].map(|v| v.as_str()?.strip_prefix("link:"))
+                };
+                let Some(old) = base["importers"][id][group][name]["version"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("link:"))
+                    .filter(|&old| old != new)
                 else {
                     continue;
                 };
@@ -186,13 +190,20 @@ fn manifest_edits<'a>(
         }
         check_baseline_manifest(baseline_rules, change, baseline_configuration, inputs)?;
         let recorded = inputs.recorded.contains(change.importer);
+        let choices = root_choices.and_then(|r| r.get(change.importer));
+        if !recorded
+            && choices.is_none()
+            && change.before.is_some()
+            && change.before == change.after
+        {
+            continue;
+        }
         let metadata = METADATA
             .iter()
             .any(|key| get(change.before, key) != get(change.after, key))
             || get(change.before, "scripts").and_then(|v| v.get("prepare"))
                 != get(change.after, "scripts").and_then(|v| v.get("prepare"));
         let same_project = change.before.is_some() && change.after.is_some() && !metadata;
-        let choices = root_choices.and_then(|r| r.get(change.importer));
         if same_project
             && choices.is_none()
             && !recorded

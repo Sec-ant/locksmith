@@ -3,12 +3,8 @@
 use super::{Plan, root};
 use crate::{
     DocumentKind, Lockfile,
-    model::{graph, pin, schema},
-    peer,
-    resolve::{
-        locked_subtree::{resolved, verified_subtree},
-        published::verified_peer_binding,
-    },
+    model::{graph, pin},
+    resolve::locked_subtree::{DirectBindings, resolved, verified_subtree},
 };
 use std::{
     cell::OnceCell,
@@ -32,52 +28,46 @@ impl Plan {
         let release = pin::package_key(reader);
         let mut scratch = String::new();
         let scopes = OnceCell::new();
+        let mut bindings = DirectBindings::new([Some(accepted), Some(native), None]);
+        let authorized = |name: &str, old: &str, new: &str, scratch: &mut String| {
+            self.0.iter().all(|(id, roots)| {
+                roots.iter().any(|pin| {
+                    pin.alias == name
+                        && pin.provider == new
+                        && base["importers"][id][pin.group][name]["specifier"]
+                            == source["importers"][id][pin.group][name]["specifier"]
+                        && root(base, id, pin.group, name, scratch) == Some(old)
+                        && root(before, id, pin.group, name, scratch) == Some(old)
+                })
+            }) && scopes
+                .get_or_init(|| {
+                    [accepted, native].map(|lock| {
+                        graph::ReverseOwners::with_selections(
+                            lock.project().expect("merge project"),
+                            lock.peer_selections(DocumentKind::Project),
+                        )
+                    })
+                })
+                .iter()
+                .all(|owners| {
+                    owners.agreed_provider(reader, name, pin::package_key(new)) == Some(new)
+                })
+        };
         let mut changed = false;
-        let witnessed =
-            graph::matching_snapshot_edges(
-                &before["snapshots"][reader],
-                &source["snapshots"][reader],
-                |_, name, from, to| {
-                    if from == to {
-                        return true;
-                    }
-                    changed = true;
-                    if !graph::declares_peer(source, &source["packages"][release], name)
-                        || ![(accepted, from), (native, to)]
-                            .into_iter()
-                            .all(|(lock, raw)| direct_peer(lock, reader, name, raw))
-                    {
-                        return false;
-                    }
-                    let Some((old, new)) = resolved(before, name, from, &mut scratch)
-                        .zip(resolved(source, name, to, &mut scratch))
-                    else {
-                        return false;
-                    };
-                    self.0.iter().all(|(id, roots)| {
-                        roots.iter().any(|pin| {
-                            pin.alias == name
-                                && pin.provider == new
-                                && base["importers"][id][pin.group][name]["specifier"]
-                                    == source["importers"][id][pin.group][name]["specifier"]
-                                && root(base, id, pin.group, name, &mut scratch) == Some(old)
-                                && root(before, id, pin.group, name, &mut scratch) == Some(old)
-                        })
-                    }) && scopes
-                        .get_or_init(|| {
-                            [accepted, native].map(|lock| {
-                                graph::ReverseOwners::with_selections(
-                                    lock.project().expect("merge project"),
-                                    lock.peer_selections(DocumentKind::Project),
-                                )
-                            })
-                        })
-                        .iter()
-                        .all(|owners| {
-                            owners.agreed_provider(reader, name, pin::package_key(new)) == Some(new)
-                        })
-                },
-            );
+        let witnessed = graph::matching_snapshot_edges(
+            &before["snapshots"][reader],
+            &source["snapshots"][reader],
+            |_, name, from, to| {
+                changed |= from != to;
+                from == to
+                    || graph::declares_peer(source, &source["packages"][release], name)
+                        && bindings.matches(0, reader, name, from)
+                        && bindings.matches(1, reader, name, to)
+                        && resolved(before, name, from, &mut scratch)
+                            .zip(resolved(source, name, to, &mut scratch))
+                            .is_some_and(|(old, new)| authorized(name, old, new, &mut scratch))
+            },
+        );
         if !changed || !witnessed {
             return None;
         }
@@ -101,12 +91,11 @@ impl Plan {
                 true,
                 &mut Vec::new(),
             ) {
-                let Some(key) = resolved(before, alias, raw, &mut scratch) else {
+                let Some(key) = resolved(before, alias, raw, &mut scratch)
+                    .filter(|k| !verified_subtree(accepted, &expected, k, &mut unchanged))
+                else {
                     continue;
                 };
-                if verified_subtree(accepted, &expected, key, &mut unchanged) {
-                    continue;
-                }
                 reaches_change = true;
                 if source["importers"][id][group][alias]["specifier"]
                     != importer[group][alias]["specifier"]
@@ -116,26 +105,8 @@ impl Plan {
                     return None;
                 }
             }
-            if !reaches_change {
-                return None;
-            }
+            reaches_change.then_some(())?;
         }
         Some(expected)
-    }
-}
-
-fn direct_peer(lock: &Lockfile, reader: &str, name: &str, raw: &str) -> bool {
-    if schema::is_v13(lock.project().expect("merge project")) {
-        lock.project_peer_selection(reader)
-            .and_then(|peers| peers.get(name))
-            == Some(&graph::PeerBinding::Direct)
-    } else {
-        verified_peer_binding(reader, name, Some(raw), || {
-            peer::Merger::from_locks(DocumentKind::Project, [Some(lock), None, None])
-                .recorded_bindings(0, reader)
-                .map(|bindings| (*bindings).clone())
-        })
-        .ok()
-            == Some(true)
     }
 }
