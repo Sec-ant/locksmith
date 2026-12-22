@@ -210,7 +210,7 @@ pub fn converge(
         let changes: Changes = decode(changes)?;
         let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
         let canonical = options.canonical;
-        let [before, after] = options.runners()?;
+        let [before, after] = options.runners([baseline.merge_input(), candidate.merge_input()])?;
         let (lock, pnpm_major) = options.apply(
             &baseline.parse(before.as_ref())?,
             &candidate.parse(after.as_ref())?,

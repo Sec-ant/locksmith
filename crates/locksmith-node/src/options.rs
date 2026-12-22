@@ -184,13 +184,25 @@ pub(super) struct Converge {
 }
 
 impl Converge {
-    pub(super) fn runners(&self) -> Result<[Option<locksmith::Version>; 2]> {
+    pub(super) fn runners(
+        &self,
+        [baseline, candidate]: [locksmith::MergeInput<'_>; 2],
+    ) -> Result<[Option<locksmith::Version>; 2]> {
         let [before, after] =
             [&self.baseline_configuration, &self.configuration].map(|input| match input {
                 Some(raw) => WorkspaceConfig::explicit_pnpm_version(raw),
                 None => Ok(None),
             });
-        Ok([before?, after?])
+        let [mut before, after] = [before?, after?];
+        // Without a separate baseline configuration or a bootstrap migration,
+        // the final runner also governs compact patch keys in the baseline.
+        if self.baseline_configuration.is_none()
+            && after.is_some()
+            && baseline.recorded_pnpm_version() == candidate.recorded_pnpm_version()
+        {
+            before.clone_from(&after);
+        }
+        Ok([before, after])
     }
 
     pub(super) fn apply(

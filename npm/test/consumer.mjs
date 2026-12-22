@@ -142,6 +142,19 @@ await validate(nestedPatches, npmRanges);
 assert.deepEqual((await dependencyClosure(nestedPatches, '.', npmRanges)).snapshots, ['lib@1.1.0']);
 assert.deepEqual((await dependencyClosure(readWithNewRunner, '.')).snapshots, ['lib@1.1.0']);
 const explicitRunner = { configuration: { packageManager: 'pnpm@12.30.1' } };
+// A single configuration governs both locks unless the bootstrap pin changes.
+for (const baseline of [overriddenInput, overridden]) {
+  for (const candidate of [overriddenInput, overridden]) {
+    assert.equal(await converge(baseline, candidate, [], explicitRunner), overriddenInput);
+  }
+}
+for (const baselineConfiguration of [{}, { packageManager: 'pnpm@12.29.0' }]) {
+  await assert.rejects(converge(overriddenInput, overriddenInput, [], {
+    ...explicitRunner, baselineConfiguration,
+  }), /competing patches/);
+}
+const updatedPin = overriddenInput.replaceAll('12.29.0', '12.30.1');
+await assert.rejects(converge(overriddenInput, updatedPin, [], explicitRunner), /competing patches/);
 assert.deepEqual(await inspectPeers(nestedPatches, explicitRunner), []);
 assert.deepEqual((await api.inspect(nestedPatches, explicitRunner)).peers, []);
 await assert.rejects(parse(nestedPatches, { pnpmVersion: '12.29.0' }), /competing patches/);
