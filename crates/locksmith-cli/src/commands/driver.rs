@@ -342,16 +342,23 @@ struct HookWitnesses<'a> {
 }
 
 impl<'a> HookWitnesses<'a> {
-    fn new(sources: &'a Sources, config: &'a locksmith::WorkspaceConfig) -> Self {
+    fn new(sources: &'a Sources, context: &MergeContext<'a>) -> Self {
         let locks = match sources {
             Sources::Parsed(locks) => locks.each_ref().map(|lock| Some(Cow::Borrowed(lock))),
-            Sources::Yaml(text) => text
-                .each_ref()
-                .map(|yaml| Lockfile::parse(yaml).ok().map(Cow::Owned)),
+            // Recovery can leave one input ambiguous. The other sources
+            // must use the same patch identities as contextual resolution.
+            Sources::Yaml(text) => [0, 1, 2].map(|side| {
+                Lockfile::parse_for_pnpm(
+                    &text[side],
+                    context.configurations[side].pnpm_version.as_ref(),
+                )
+                .ok()
+                .map(Cow::Owned)
+            }),
         };
         Self {
             locks,
-            inputs: crate::hooks::ParentInputs::new(config),
+            inputs: crate::hooks::ParentInputs::new(context.configuration),
             eligible: Default::default(),
         }
     }
@@ -587,7 +594,7 @@ fn resolve<'a>(
     let check_publications = |result: &Lockfile| {
         missing_hook_record(result, &context, &hooks, |checksum| {
             parents
-                .get_or_init(|| HookWitnesses::new(&locks, context.configuration))
+                .get_or_init(|| HookWitnesses::new(&locks, &context))
                 .matching(checksum, &context, revisions, &tree, path)
         })
     };

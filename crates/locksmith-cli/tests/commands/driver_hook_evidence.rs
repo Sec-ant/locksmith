@@ -50,6 +50,69 @@ fn recovering_duplicate_snapshots_requires_an_independent_publication_witness() 
 }
 
 #[test]
+fn duplicate_bootstrap_recovery_checks_compact_hook_evidence_with_its_source_runner() {
+    let repo = Repo::new();
+    let hook = "exports.hooks={readPackage(p){if(p.name==='widget')p.dependencies.child='1.0.0';return p}};\n";
+    let selector = "lib@>=1.0.0 <1.0.9007199254740991";
+    repo.write(".pnpmfile.cjs", hook);
+    repo.write("lib.patch", "old\n");
+    let config = json!({"packages":[],"pmOnFail":"ignore","lockfile":{"format":"v13"},"patchedDependencies":{selector:"lib.patch"}});
+    repo.write("pnpm-workspace.yaml", &config.to_string());
+    let write = |side: &str, adds_lib: bool, duplicate: bool| {
+        let dependencies = if adds_lib {
+            json!({"lib":"1.1.0"})
+        } else {
+            json!({})
+        };
+        repo.write(
+            "package.json",
+            &json!({"private":true,"packageManager":"pnpm@12.30.1","dependencies":dependencies})
+                .to_string(),
+        );
+        let packages = if adds_lib {
+            json!({"lib@1.1.0":{"integrity":"sha512-lib"}})
+        } else {
+            json!({})
+        };
+        let doc = json!({"lockfileVersion":"13.0","settings":{"autoDedupe":false,"autoInstallPeers":true,
+            "dedupeInjectedDeps":true,"dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false,
+            "patchedDependencies":{selector:"01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"},
+            "pnpmfileChecksum":sha256_hook(hook)},
+            "projects":{".":{"dependencies":dependencies}},"packages":packages});
+        let project = format!("# {side}\n{doc}\n");
+        // The only parent with the transformed release declares its runner
+        // in package.json but carries no bootstrap document.
+        let mut raw = if adds_lib {
+            project
+        } else {
+            with_recorded_manager("12.30.1", &project)
+        };
+        if duplicate {
+            raw = raw.replacen(r#""snapshots":{"#, r#""snapshots":{"pnpm@12.30.1":{},"#, 1);
+        }
+        repo.write("pnpm-lock.yaml", &raw);
+    };
+    write("base", false, true);
+    repo.commit("record duplicate bootstrap records");
+    repo.git(&["branch", "-f", "topic", "HEAD"]);
+    write("main", false, false);
+    repo.commit("deduplicate the bootstrap");
+    repo.git(&["switch", "topic"]);
+    write("topic", true, false);
+    repo.commit("add the only publication witness");
+    repo.git(&["switch", "main"]);
+    let result = repo.cmd("git", &["merge", "--no-commit", "topic"]);
+    assert!(result.status.success(), "{}", report(&result));
+    let out = Lockfile::parse(&repo.git(&["show", ":pnpm-lock.yaml"])).unwrap();
+    assert!(
+        out.workspace_closure()
+            .unwrap()
+            .snapshots
+            .contains("lib@1.1.0")
+    );
+}
+
+#[test]
 fn a_git_merge_keeps_an_installed_peer_when_its_fold_lacks_hook_evidence() {
     let read = "exports.hooks={readPackage(p){if(p.name==='bundle')p.dependencies.marker='1.0.0';return p}};\n";
     let final_only = "exports.hooks={afterAllResolved(lock){return lock}};\n";
