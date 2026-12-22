@@ -45,6 +45,7 @@ impl PeerVersionMatching {
                 if normalized.has_wide_bounds() {
                     return Some(Alternative {
                         wide: Some(Box::new(normalized)),
+                        explicit_prerelease: NpmRange::explicit_prerelease(text),
                         ..Default::default()
                     });
                 }
@@ -214,11 +215,17 @@ impl ParsedRange {
             let mut wide = self
                 .arms
                 .iter()
-                .filter_map(|arm| arm.wide.as_deref())
+                .filter_map(|arm| Some((arm.wide.as_deref()?, arm.explicit_prerelease)))
                 .peekable();
             if wide.peek().is_some()
                 && let Ok(v) = js_semver::Version::parse(&version.to_string())
-                && wide.any(|range| range.includes_prerelease(&v))
+                && wide.any(|(range, explicit)| {
+                    range.includes_prerelease(&v)
+                        || !inspection
+                            && !explicit
+                            && version.is_prerelease()
+                            && range.satisfies(&js_semver::Version::new(v.major, v.minor, v.patch))
+                })
             {
                 return true;
             }

@@ -747,6 +747,21 @@ fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
 }
 
 #[test]
+fn a_legacy_prerelease_lower_bound_is_not_replaced_by_the_stable_core() {
+    let rules = PeerRules {
+        version_matching: PeerVersionMatching::Pnpm10,
+        ..Default::default()
+    };
+    let lock = lock(&binding(
+        ">=2.0.0-rc.02 <3.0.0",
+        "2.0.0-rc.1",
+        json!({"resolution":{}}),
+    ));
+    let report = inspect(&lock, &rules, None).unwrap();
+    assert_eq!(report.peers[0].requirement.status, PeerStatus::OutOfRange);
+}
+
+#[test]
 fn pnpm_12_30_peer_reports_distinguish_wildcards_builds_and_wide_components() {
     for (wanted, pin, accepted) in [
         ("* >=0.0.0", "0.0.0-rc.1", true),

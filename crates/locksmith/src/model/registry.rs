@@ -56,13 +56,16 @@ impl DependencyRange {
                 text,
                 runner.npm_range_syntax()?,
             )?),
-            RangeGrammar::Native => match text.parse() {
-                Ok(range) => RangeKind::Native(range),
-                Err(_) if runner.npm_compatible_ranges() => {
-                    RangeKind::WideNative(NpmRange::parse(text).filter(NpmRange::has_wide_bounds)?)
+            RangeGrammar::Native => {
+                if runner.npm_compatible_ranges()
+                    && NpmRange::may_have_wide_bounds(text)
+                    && let Some(range) = NpmRange::parse(text).filter(NpmRange::has_wide_bounds)
+                {
+                    RangeKind::WideNative(range)
+                } else {
+                    RangeKind::Native(text.parse().ok()?)
                 }
-                Err(_) => return None,
-            },
+            }
         }))
     }
 
@@ -603,6 +606,12 @@ mod legacy_release_contract {
                 supported
             );
             assert_eq!(DependencyVersion::parse(max, policy).is_some(), supported);
+            let compound = DependencyRange::parse(&format!(">=1.0.0 <{max}"), policy).unwrap();
+            assert!(compound.matches(&DependencyVersion::parse("1.0.0", policy).unwrap()));
+            assert_eq!(
+                compound.matches(&DependencyVersion::parse("1.1.0", policy).unwrap()),
+                !supported
+            );
             assert!(DependencyRange::parse(overflow, policy).is_none());
             assert!(DependencyVersion::parse(overflow, policy).is_none());
             if supported {

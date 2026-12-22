@@ -504,6 +504,25 @@ impl NpmRange {
         })
     }
 
+    /// Avoid a second parse for ordinary registry ranges. A loose native
+    /// parse can succeed after dropping just the oversized comparator.
+    pub(crate) fn may_have_wide_bounds(text: &str) -> bool {
+        let digits = node_semver::MAX_SAFE_INTEGER.ilog10() as usize + 1;
+        text.len() >= digits
+            && text
+                .as_bytes()
+                .split(|b| !b.is_ascii_digit())
+                .any(|n| n.len() >= digits)
+    }
+
+    pub(crate) fn explicit_prerelease(text: &str) -> bool {
+        text.contains('-')
+            && text.split(npm_whitespace).any(|term| {
+                parse_npm_version(term.trim_start_matches(['<', '>', '=', '~', '^']))
+                    .is_some_and(|v| !v.pre_release.is_empty())
+            })
+    }
+
     pub(crate) fn has_wide_bounds(&self) -> bool {
         self.parsed.iter().flatten().flatten().any(|bound| {
             let v = &bound.version;
