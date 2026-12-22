@@ -565,7 +565,7 @@ fn resolution_platform(entry: &str) -> Result<String, LockfileError> {
     } else {
         let Some((head, rest)) = entry
             .split_once('-')
-            .filter(|(head, rest)| !head.is_empty() && !rest.is_empty() && !rest.starts_with('-'))
+            .filter(|(head, _)| !head.is_empty() && !entry.ends_with('-') && !entry.contains("--"))
         else {
             return Err(LockfileError::InvalidDocument(format!(
                 "invalid supportedArchitectures.resolve target {entry:?}"
@@ -588,10 +588,26 @@ fn resolution_platform(entry: &str) -> Result<String, LockfileError> {
         "aarch64" => "arm64",
         cpu => cpu,
     };
-    Ok(match (os, suffix) {
-        (_, "") | ("linux", "glibc" | "gnu") => format!("{os}-{cpu}"),
-        _ => format!("{os}-{cpu}-{suffix}"),
-    })
+    let mut platform = format!("{os}-{cpu}");
+    let mut family = None;
+    for part in suffix.split('-').filter(|part| !part.is_empty()) {
+        // Linux omits its default libc from the tag, even next to a
+        // manylinux floor, Node ABI or N-API version.
+        let implicit = matches!(part, "gnu" | "glibc");
+        let glibc = implicit || part.starts_with("manylinux_");
+        if (glibc || part == "musl" || part.starts_with("musllinux_"))
+            && (os != "linux" || family.replace(glibc).is_some_and(|old| old != glibc))
+        {
+            return Err(LockfileError::InvalidDocument(format!(
+                "invalid supportedArchitectures.resolve target {entry:?}"
+            )));
+        }
+        if !implicit {
+            platform.push('-');
+            platform.push_str(part);
+        }
+    }
+    Ok(platform)
 }
 
 // The lock records patch hashes. Installation and advisory metadata
