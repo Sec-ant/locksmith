@@ -858,6 +858,10 @@ fn only_matching_resolution_platforms_can_explain_an_omitted_project_optional() 
         json!(["linux-amd64-gnu-"]),
         json!(["linux-x64-gnu-musl-napi8"]),
         json!(["linux-x64-musllinux_1_1-gnu"]),
+        json!(["linux-x64-napi8-musl"]),
+        json!(["linux-x64-node115-musllinux_1_1"]),
+        json!(["linux-x64-napi8-manylinux_2_28"]),
+        json!(["linux-x64-musl-napi8-musl"]),
         json!(["darwin-arm64-gnu-napi8"]),
     ] {
         assert!(matches!(
@@ -875,6 +879,10 @@ fn only_matching_resolution_platforms_can_explain_an_omitted_project_optional() 
             "linux-x64-manylinux_2_28-node115",
         ),
         ("linux-amd64-musl-napi8", "linux-x64-musl-napi8"),
+        (
+            "linux-amd64-musllinux_1_1-napi8",
+            "linux-x64-musllinux_1_1-napi8",
+        ),
         ("linux-x86", "linux-ia32"),
         ("darwin-aarch64", "darwin-arm64"),
         ("aarch64-unknown-linux-musl", "linux-arm64-musl"),

@@ -600,19 +600,23 @@ fn resolution_platform(entry: &str) -> Result<String, LockfileError> {
     };
     let mut platform = format!("{os}-{cpu}");
     let mut family = None;
+    let mut has_suffix = false;
     for part in suffix.split('-').filter(|part| !part.is_empty()) {
-        // Linux omits its default libc from the tag, even next to a
-        // manylinux floor, Node ABI or N-API version.
+        // pnpm drops gnu and glibc aliases wherever they appear. A libc
+        // component kept in the tag must precede any ABI or N-API version.
         let implicit = matches!(part, "gnu" | "glibc");
         let glibc = implicit || part.starts_with("manylinux_");
         if (glibc || part == "musl" || part.starts_with("musllinux_"))
-            && (os != "linux" || family.replace(glibc).is_some_and(|old| old != glibc))
+            && (os != "linux"
+                || (!implicit && has_suffix)
+                || family.replace(glibc).is_some_and(|old| old != glibc))
         {
             return Err(LockfileError::InvalidDocument(format!(
                 "invalid supportedArchitectures.resolve target {entry:?}"
             )));
         }
         if !implicit {
+            has_suffix = true;
             platform.push('-');
             platform.push_str(part);
         }

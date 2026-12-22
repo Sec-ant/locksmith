@@ -93,6 +93,18 @@ const platformContext = {
 await assert.rejects(repair(platformLock, platformContext), { code: 'RESOLUTION_REQUIRED' });
 const omitted = await repair(platformLock, { ...platformContext, effectiveRegistryManifests: true });
 assert.equal((await (await parse(omitted)).document('project')).importers['.'].optionalDependencies?.widget, undefined);
+const repairMusl = target => repair(JSON.stringify({
+  lockfileVersion: '9.0', settings: { resolvePlatforms: [target] }, importers: { '.': {} },
+}), {
+  manifests: platformContext.manifests,
+  configuration: { packageManager: 'pnpm@12.30.1', supportedArchitectures: { resolve: [target] } },
+  registry: [{ ...platformContext.registry[0], manifest: { name: 'widget', version: '1.0.0', libc: ['musl'], dist: rawRelease.manifest.dist } }],
+});
+await assert.rejects(repairMusl('linux-x64-napi8-musl'), { code: 'INVALID_DOCUMENT' });
+for (const target of ['linux-x64-musl-napi8', 'linux-x64-musllinux_1_1-napi8']) {
+  const result = await parse(await repairMusl(target));
+  assert.equal((await result.document('project')).importers['.'].optionalDependencies.widget.version, '1.0.0');
+}
 const rootlessYaml = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
 const rootlessContext = { manifests: { app: {} }, configuration: {} };
 await assert.rejects(repair(rootlessYaml, rootlessContext), /missing root package manifest/);
