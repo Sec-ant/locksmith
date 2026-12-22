@@ -527,11 +527,17 @@ fn select_hash<'a>(
                 let Some(rules) = index.by_name.get(name) else {
                     return Ok(None);
                 };
-                select_release(version, policy, rules.iter().copied())?
+                select_release(
+                    version,
+                    policy,
+                    schema::is_v13(metadata),
+                    rules.iter().copied(),
+                )?
             }
             None => select_release(
                 version,
                 policy,
+                schema::is_v13(metadata),
                 patches.iter().filter_map(|(selector, patch)| {
                     let (package, range) = pin::selector(selector);
                     (package == name).then_some((range.unwrap_or("*"), patch))
@@ -547,6 +553,7 @@ fn select_hash<'a>(
 fn select_release<'a>(
     version: &str,
     policy: RangePolicy,
+    compact: bool,
     rules: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> Result<Option<&'a Value>, CompetingPatches> {
     let npm = (policy != RangePolicy::Native)
@@ -597,7 +604,10 @@ fn select_release<'a>(
         }
         conflict |= matched.replace(patch).is_some();
     }
-    if conflict {
+    // v9 explicitly records the binding. Ambiguous native evidence cannot
+    // validate its absence. Compact v13 only records the rules and derives
+    // the binding when the caller chooses a runner.
+    if conflict || (!compact && matched.is_none() && inferred_count > 1) {
         return Err(CompetingPatches);
     }
     Ok(matched

@@ -358,7 +358,8 @@ impl RepairInput {
         let mut changed_directory_edges = false;
         let mut restored_peers = graph::PeerSelections::new();
         loop {
-            let scope = match graph::RawGraph::new(&result, DocumentKind::Project)
+            let scope = match lock
+                .raw_graph_for(&result, DocumentKind::Project)
                 .check_scope(&roots, Some(context.configuration))
             {
                 Ok(scope) => scope,
@@ -371,7 +372,7 @@ impl RepairInput {
                         &mut changed_links,
                         &mut restored_peers,
                     )?;
-                    graph::RawGraph::new(&result, DocumentKind::Project)
+                    lock.raw_graph_for(&result, DocumentKind::Project)
                         .check_scope(&roots, Some(context.configuration))?
                 }
             };
@@ -454,7 +455,8 @@ impl RepairInput {
         importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
         importer_pins::restore_catalog_releases(&mut result, &metadata, context.configuration)?;
         if context.no_orphans {
-            let scope = graph::RawGraph::new(&result, DocumentKind::Project)
+            let scope = lock
+                .raw_graph_for(&result, DocumentKind::Project)
                 .check_scope(&roots, Some(context.configuration))?;
             let closure = scope.into_closure();
             let has_project_orphans = graph::section(&result, "snapshots")

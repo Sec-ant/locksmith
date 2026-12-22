@@ -108,7 +108,7 @@ When a record is missing, `repair` recovers it from agreeing parent commits or, 
 
 Run `locksmith validate [FILE]` (defaults to `pnpm-lock.yaml`) to check YAML structure, duplicate keys, and internal references offline.
 
-Standalone validation uses the pnpm version recorded in the bootstrap document for patch selection. pnpm 12.30 accepts larger numeric bounds in patch ranges. If the lockfile omits the runner version, pass the exact version with `--pnpm-version 12.30.1`. Without a version, validation also requires patches that earlier native runners would apply.
+Standalone validation uses the pnpm version recorded in the bootstrap document for patch selection. pnpm 12.30 accepts larger numeric bounds in patch ranges. If the lockfile omits the runner version, pass the exact version with `--pnpm-version 12.30.1`. For an unpinned v9 lockfile, validation requires any binding implied by a unique legacy match and rejects an unpatched snapshot if multiple legacy selectors could apply.
 
 Add `--workspace` to also verify that workspace members, dependency declarations, recorded settings, patches, and active `pnpmfile` outputs match the lockfile:
 

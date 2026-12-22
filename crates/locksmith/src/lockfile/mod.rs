@@ -173,9 +173,17 @@ impl Lockfile {
     }
 
     pub(crate) fn raw_graph(&self, kind: DocumentKind) -> Option<graph::RawGraph<'_>> {
-        self.document(kind).map(|document| {
-            graph::RawGraph::new(document, kind).with_patch_policy(self.patch_policy())
-        })
+        self.document(kind)
+            .map(|document| self.raw_graph_for(document, kind))
+    }
+
+    /// Check a changed document under the same reader policy as its source.
+    pub(crate) fn raw_graph_for<'doc>(
+        &self,
+        document: &'doc Value,
+        kind: DocumentKind,
+    ) -> graph::RawGraph<'doc> {
+        graph::RawGraph::new(document, kind).with_patch_policy(self.patch_policy())
     }
 
     pub(crate) fn checked_graph<'doc, 'cfg>(
@@ -616,7 +624,7 @@ impl Lockfile {
         let mut checked_project = None;
         let mut issues = Vec::new();
         for (&kind, document) in &self.documents {
-            let raw = graph::RawGraph::new(document, kind).with_patch_policy(self.patch_policy());
+            let raw = self.raw_graph_for(document, kind);
             match raw.check(config) {
                 Ok(graph) => {
                     if options.no_orphans {

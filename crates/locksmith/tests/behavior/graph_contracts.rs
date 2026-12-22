@@ -1062,6 +1062,34 @@ fn patch_matching_prefers_exact_then_one_range_then_a_literal_wildcard() {
 }
 
 #[test]
+fn an_unpinned_v9_lock_cannot_silently_drop_conflicting_native_patch_bindings() {
+    let doc = json!({"lockfileVersion":"9.0",
+        "patchedDependencies":{
+            "lib@>=1.0.0 <1.0.9007199254740991":"outer",
+            "lib@>=1.0.1 <1.0.9007199254740990":"inner"
+        },
+        "importers":{".":{"dependencies":{"lib":{"specifier":"1.1.0","version":"1.1.0"}}}},
+        "packages":{"lib@1.1.0":{"resolution":{}}},
+        "snapshots":{"lib@1.1.0":{}}
+    });
+    let raw = doc.to_string();
+    for (runner, valid) in [
+        (None, false),
+        (Some("12.29.0"), false),
+        (Some("12.30.1"), true),
+    ] {
+        let version = runner.map(|v| v.parse().unwrap());
+        let input = Lockfile::parse_for_pnpm(&raw, version.as_ref()).unwrap();
+        assert_eq!(
+            input.validate(Default::default()).is_ok(),
+            valid,
+            "{runner:?}"
+        );
+        assert_eq!(input.dependency_closure(".").is_ok(), valid, "{runner:?}");
+    }
+}
+
+#[test]
 fn a_legacy_conflict_cannot_imply_a_patch_on_an_unpinned_compact_lock() {
     let compact = json!({"lockfileVersion":"13.0",
         "settings":{"patchedDependencies":{
@@ -1307,6 +1335,24 @@ fn a_large_patch_bound_is_enforced_only_by_the_runner_that_recognizes_it() {
             "snapshots":{format!("lib@{reference}"):{}}
         });
         let lock = Lockfile::parse(&doc.to_string()).unwrap();
+        let mut unpinned = config.clone();
+        unpinned.pnpm_version = None;
+        let input =
+            locksmith::RepairInput::parse_for_pnpm(&doc.to_string(), config.pnpm_version.as_ref())
+                .unwrap();
+        for no_orphans in [false, true] {
+            let repaired = input
+                .apply(&locksmith::RepairContext {
+                    manifests: &manifests,
+                    configuration: &unpinned,
+                    patches: &patches,
+                    parents: &[],
+                    registry: None,
+                    no_orphans,
+                })
+                .unwrap();
+            assert_eq!(repaired.project(), lock.project());
+        }
         lock.validate_workspace(
             &manifests,
             &BTreeSet::new(),
