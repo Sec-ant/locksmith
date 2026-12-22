@@ -138,6 +138,80 @@ fn a_checked_unconditional_project_override_can_supply_the_reader_range_offline(
     };
     assert_eq!(selected(&input.run(None)), "1.1.0");
 }
+
+#[test]
+fn an_independent_plugin_reuses_the_old_provider_only_if_another_root_keeps_it() {
+    // pnpm 11 and 12 install the plugin with 1.2.0. The app and its reader
+    // upgrade together to 2.0.0, so neither still supplies 1.0.0.
+    let source = Sources {
+        installed_root: "2.0.0",
+        ..Default::default()
+    };
+    let overrides = json!({"reader>ordinary-child":">=1.0.0 <3.0.0"});
+    let config = WorkspaceConfig::from_pnpm(&json!({
+        "resolvePeersFromWorkspaceRoot":false, "overrides":overrides
+    }))
+    .unwrap();
+    for (keep_old, expected) in [(false, "1.2.0"), (true, "1.0.0")] {
+        let [(base, before), (installed, after)] = [false, true].map(|fresh| {
+            let (lock, manifest) = source.material(fresh);
+            let mut doc = lock.project().unwrap().clone();
+            doc["overrides"] = overrides.clone();
+            doc["importers"]["app"] = doc["importers"]["."].take();
+            doc["importers"]["."] = json!({});
+            doc["importers"]["feature"] = json!({});
+            if keep_old {
+                doc["importers"]["legacy"] = json!({"dependencies":{
+                    "ordinary-child":{"specifier":"1.0.0","version":"1.0.0"}
+                }});
+                doc["packages"]["ordinary-child@1.0.0"] =
+                    json!({"resolution":{"integrity":integrity("ordinary-child","1.0.0")}});
+                doc["snapshots"]["ordinary-child@1.0.0"] = json!({});
+            }
+            if fresh {
+                let plugin = "1.0.0(ordinary-child@1.2.0)";
+                doc["importers"]["feature"]["dependencies"]["plugin"] =
+                    json!({"specifier":"1.0.0","version":plugin});
+                doc["packages"]["plugin@1.0.0"] = json!({
+                    "resolution":{"integrity":integrity("plugin","1.0.0")},
+                    "peerDependencies":{"ordinary-child":"^1.0.0"}
+                });
+                doc["packages"]["ordinary-child@1.2.0"] =
+                    json!({"resolution":{"integrity":integrity("ordinary-child","1.2.0")}});
+                doc["snapshots"]["ordinary-child@1.2.0"] = json!({});
+                doc["snapshots"][format!("plugin@{plugin}")] =
+                    json!({"dependencies":{"ordinary-child":"1.2.0"}});
+            }
+            (parse(doc), manifest)
+        });
+        let empty = json!({});
+        let feature = json!({"dependencies":{"plugin":"1.0.0"}});
+        let changes = [
+            change("app", &before, &after),
+            change("feature", &empty, &feature),
+        ];
+        let options = ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        };
+        let result = converge(&base, &installed, &changes, options).unwrap();
+        let doc = result.project().unwrap();
+        let plugin = doc["importers"]["feature"]["dependencies"]["plugin"]["version"]
+            .as_str()
+            .unwrap();
+        assert_eq!(selected(&result), "2.0.0");
+        assert_eq!(
+            doc["snapshots"][format!("plugin@{plugin}")]["dependencies"]["ordinary-child"],
+            expected
+        );
+        assert!(
+            converge(&base, &result, &changes, options)
+                .unwrap()
+                .documents_equal(&result)
+        );
+    }
+}
+
 #[test]
 fn an_independently_selected_reader_and_a_reader_without_a_supplier_keep_their_historical_pin() {
     let independent = Sources {
