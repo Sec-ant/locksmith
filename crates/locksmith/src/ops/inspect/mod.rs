@@ -36,14 +36,18 @@ fn serialize_peer_policy<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     use crate::PeerVersionMatching::{
-        Pnpm12, Pnpm12BeforeTarballVersions, Pnpm12Initial, Pnpm12Strict, Pnpm12UpdatedWildcards,
+        Pnpm12, Pnpm12BeforeTarballVersions, Pnpm12Initial, Pnpm12NpmRanges, Pnpm12Strict,
+        Pnpm12UpdatedWildcards,
     };
     use serde::ser::SerializeMap;
 
     let mut fields = serializer.serialize_map(None)?;
     if matches!(policy, Pnpm12Initial | Pnpm12BeforeTarballVersions) {
         fields.serialize_entry("peerPolicy", &Pnpm12)?;
-    } else if matches!(policy, Pnpm12Strict | Pnpm12UpdatedWildcards) {
+    } else if matches!(
+        policy,
+        Pnpm12Strict | Pnpm12UpdatedWildcards | Pnpm12NpmRanges
+    ) {
         fields.serialize_entry("peerPolicy", &Pnpm12)?;
         fields.serialize_entry("peerRangePolicy", policy)?;
     } else {

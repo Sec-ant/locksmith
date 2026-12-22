@@ -27,6 +27,8 @@ pub enum PeerVersionMatching {
     Pnpm12Strict,
     /// Native resolver with the updated wildcard comparator bounds.
     Pnpm12UpdatedWildcards,
+    /// Native resolver with npm-compatible peer ranges and integer bounds.
+    Pnpm12NpmRanges,
     /// Report a definite result when all supported resolvers agree.
     Unspecified,
 }
@@ -38,6 +40,12 @@ impl PeerVersionMatching {
             Some(9) => Self::Pnpm9,
             Some(10) => Self::Pnpm10,
             Some(11) => Self::Pnpm11,
+            Some(12)
+                if crate::model::config::RunnerSemantics::for_version(version)
+                    .npm_compatible_ranges() =>
+            {
+                Self::Pnpm12NpmRanges
+            }
             Some(12 | 13)
                 if crate::model::config::RunnerSemantics::for_version(version)
                     .updated_native_wildcards() =>

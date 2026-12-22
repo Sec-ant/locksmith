@@ -13,11 +13,17 @@ fn specifier<'a>(pin: &'a Object, id: &str, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing specifier for {id}/{name}")))
 }
 
-fn catalog_version(spec: &str) -> Option<&str> {
-    match spec.strip_prefix("npm:") {
-        Some(alias) => pin::package_parts(alias).map(|(_, v)| v),
-        None => Some(spec),
-    }
+// Only exact releases and protocol references carry their own resolution.
+// In particular, a dist-tag or range must have an explicit version.
+fn implied_release(spec: &str) -> Option<&str> {
+    let version = match spec.strip_prefix("npm:") {
+        Some(alias) => pin::package_parts(alias)?.1,
+        None => spec,
+    };
+    (version.contains(':')
+        || version.parse::<node_semver::Version>().is_ok()
+        || crate::model::manifest::npm_version_valid(version))
+    .then_some(version)
 }
 
 pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
@@ -31,7 +37,7 @@ pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
                 .ok_or_else(|| invalid(format!("expected catalog {catalog} mapping")))?
             {
                 if let Some(spec) = pin.as_str() {
-                    let version = catalog_version(spec)
+                    let version = implied_release(spec)
                         .ok_or_else(|| invalid(format!("missing version for {catalog}/{name}")))?;
                     *pin = json!({"specifier":spec,"version":version});
                 } else if !pin["specifier"].is_string() || !pin["version"].is_string() {
@@ -45,6 +51,7 @@ pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
 
 struct Implied<'a> {
     catalogs: Option<&'a Value>,
+    packages: Option<&'a Object>,
     injected: BTreeMap<String, String>,
     linked: BTreeMap<String, String>,
 }
@@ -63,6 +70,7 @@ impl<'a> Implied<'a> {
         );
         Self {
             catalogs: root.get("catalogs"),
+            packages: root.get("packages").and_then(Value::as_object),
             injected,
             linked,
         }
@@ -85,6 +93,16 @@ impl<'a> Implied<'a> {
                 None => version.into(),
             });
         }
+        // pnpm 12.30.0 wrote runtime: on the project but tool: on the
+        // package. Use that key only when the document actually contains it.
+        if let Some(runtime) = spec.strip_prefix("runtime:")
+            && self
+                .packages
+                .is_some_and(|p| p.contains_key(&format!("{name}@tool:{runtime}")))
+        {
+            return Some(format!("tool:{runtime}"));
+        }
+        implied_release(spec)?;
         Some(spec.strip_prefix("npm:").unwrap_or(spec).to_owned())
     }
 }
@@ -130,7 +148,7 @@ pub(super) fn expand(root: &mut Object) -> Result<Object> {
                     pin.insert("version".into(), version.into());
                 }
                 let mut flags = Object::new();
-                for key in ["injected", "optional"] {
+                for key in schema::PROJECT_FLAGS {
                     if let Some(flag) = pin.remove(key) {
                         match flag.as_bool() {
                             Some(true) => {
@@ -222,7 +240,7 @@ pub(super) fn compact(root: &Object, projects: &mut Object, separate_meta: bool)
                 if let Some(with) = dep.get_mut("with") {
                     compact.insert("with".into(), with.take());
                 }
-                for flag in ["injected", "optional"] {
+                for flag in schema::PROJECT_FLAGS {
                     if meta.get(name).is_some_and(|m| m[flag] == true) {
                         compact.insert(flag.into(), true.into());
                     }
@@ -250,7 +268,7 @@ pub(super) fn compact_catalogs(catalogs: &mut Value) {
             .flat_map(|c| c.values_mut())
         {
             if let Some(spec) = dep["specifier"].as_str()
-                && catalog_version(spec).is_some_and(|v| dep["version"] == v)
+                && implied_release(spec).is_some_and(|v| dep["version"] == v)
             {
                 *dep = spec.into();
             }

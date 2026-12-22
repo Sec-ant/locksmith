@@ -79,7 +79,11 @@ pub(super) fn scan(
                 }
                 None => graph::PeerProvider::from_manifest(name, None),
             };
-            let parsed = provider.parsed();
+            let parsed = provider.parsed().or_else(|| {
+                (rules.version_matching == PeerVersionMatching::Pnpm12NpmRanges)
+                    .then(|| pin::extended_version(provider.raw_version?))
+                    .flatten()
+            });
             let (mut status, mut disposition, mut reason) = if binding.is_none() {
                 (PeerStatus::Missing, Disposition::Rejected, None)
             } else if let Some(v) = provider.version(parsed.as_ref()) {

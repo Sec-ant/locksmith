@@ -117,10 +117,16 @@ impl<'a> RunnerSemantics<'a> {
         }
     }
 
+    /// pnpm 12.30 accepts npm's full integer domain and normalizes authored
+    /// ranges like npm. The earlier pnpm 13 alpha predates these changes.
+    pub(crate) fn npm_compatible_ranges(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 0))
+    }
+
     /// JavaScript syntax follows the resolver and hook dependencies in the
     /// tagged pnpm lockfiles, not the semver package shipped outside the bundle.
     pub(crate) fn npm_range_syntax(self) -> Option<NpmRangeSyntax> {
-        if self.range_grammar() != RangeGrammar::Npm {
+        if self.range_grammar() != RangeGrammar::Npm && !self.npm_compatible_ranges() {
             return None;
         }
         Some(if self.before((10, 29, 0)) {
@@ -222,7 +228,7 @@ impl<'a> RunnerSemantics<'a> {
 
     /// Whether native npm-exact releases can be omitted as unresolvable optional dependencies.
     pub fn native_optional_release_grammar(self) -> bool {
-        self.major(12)
+        self.major(12) && !self.npm_compatible_ranges()
     }
 
     /// Whether a nested provider alias can qualify by its published name alone.
@@ -249,6 +255,11 @@ impl<'a> RunnerSemantics<'a> {
         } else {
             self.backported((11, 22, 0), (12, 26, 0))
         }
+    }
+
+    /// pnpm 12.30 expands a catalog wildcard to one override per package.
+    pub(crate) fn catalog_wildcards(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 0))
     }
 
     /// Whether range overrides match catalog expansions.
@@ -319,6 +330,16 @@ impl<'a> RunnerSemantics<'a> {
     // Lockfile metadata and attestation.
     pub(crate) fn defaults_to_v13(self) -> bool {
         self.major_at_least(13)
+    }
+
+    /// pnpm 12.30 records tool metadata inline in the v13 format.
+    pub(crate) fn v13_tools(self) -> bool {
+        self.version.is_none() || self.major(12) && self.at_least((12, 30, 0))
+    }
+
+    /// Project specifiers followed the package key spelling in 12.30.1.
+    pub(crate) fn writes_tool_specifiers(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 1))
     }
 
     /// The first v13 writer only stored selected versions for directory children.

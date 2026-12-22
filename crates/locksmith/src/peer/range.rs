@@ -1,5 +1,6 @@
 //! Peer ranges use npm comparator sets. pnpm policies also allow prereleases
 //! against their release core and, from pnpm 11, ranges inside scheme specs.
+use crate::model::manifest::NpmRange;
 use node_semver::{Range, Version};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -17,6 +18,7 @@ impl PeerVersionMatching {
                 | Self::Pnpm12BeforeTarballVersions
                 | Self::Pnpm12Strict
                 | Self::Pnpm12UpdatedWildcards
+                | Self::Pnpm12NpmRanges
         )
     }
 
@@ -24,17 +26,29 @@ impl PeerVersionMatching {
     /// when its manifest version is absent or unparsable.
     pub(crate) fn accepts_unversioned_provider(self, range: &str) -> bool {
         self.native() && range == "*"
+            || self == Self::Pnpm12NpmRanges && NpmRange::parse(range).is_some_and(|r| r.is_any())
     }
 
     fn parse_range(self, text: &str) -> Option<Alternative> {
-        if matches!(self, Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards)
-            && crate::model::manifest::NpmRange::parse_with_syntax(
-                text,
-                crate::model::config::NpmRangeSyntax::OrderedWildcards,
-            )
-            .is_none()
-        {
-            return None;
+        if matches!(
+            self,
+            Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards | Self::Pnpm12NpmRanges
+        ) {
+            let normalized = NpmRange::parse(text)?;
+            if self == Self::Pnpm12NpmRanges {
+                if normalized.is_any() {
+                    return Alternative::parse("*", Some(Self::Pnpm12UpdatedWildcards));
+                }
+                // Peer reports compare the authored spelling after validating
+                // it. A valid partial with build metadata can still fail that
+                // comparison. Only the wider numeric bounds need a new parser.
+                if normalized.has_wide_bounds() {
+                    return Some(Alternative {
+                        wide: Some(Box::new(normalized)),
+                        ..Default::default()
+                    });
+                }
+            }
         }
         Alternative::parse(text, self.native().then_some(self))
     }
@@ -88,7 +102,14 @@ impl PeerRange {
     pub(crate) fn new(wanted: &str, mode: PeerVersionMatching) -> Self {
         use PeerVersionMatching::*;
         let policies: &[_] = match mode {
-            Unspecified => &[Pnpm10, Pnpm11, Pnpm12, Pnpm12Strict, Pnpm12UpdatedWildcards],
+            Unspecified => &[
+                Pnpm10,
+                Pnpm11,
+                Pnpm12,
+                Pnpm12Strict,
+                Pnpm12UpdatedWildcards,
+                Pnpm12NpmRanges,
+            ],
             _ => std::slice::from_ref(&mode),
         };
         Self(
@@ -189,6 +210,19 @@ impl ParsedRange {
     }
 
     fn accepts(&self, version: &Version, inspection: bool) -> bool {
+        if self.mode == PeerVersionMatching::Pnpm12NpmRanges {
+            let mut wide = self
+                .arms
+                .iter()
+                .filter_map(|arm| arm.wide.as_deref())
+                .peekable();
+            if wide.peek().is_some()
+                && let Ok(v) = js_semver::Version::parse(&version.to_string())
+                && wide.any(|range| range.includes_prerelease(&v))
+            {
+                return true;
+            }
+        }
         if self.mode.native() && inspection {
             return self.arms.iter().any(|arm| {
                 let primary = arm
@@ -318,7 +352,10 @@ fn comparator_terms(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
 }
 
 fn native_primary(text: &str, mode: PeerVersionMatching) -> Option<Vec<Range>> {
-    let updated = mode == PeerVersionMatching::Pnpm12UpdatedWildcards;
+    let updated = matches!(
+        mode,
+        PeerVersionMatching::Pnpm12UpdatedWildcards | PeerVersionMatching::Pnpm12NpmRanges
+    );
     let mut terms = comparator_terms(text).peekable();
     let mut bounds: Vec<Range> = Vec::new();
     while let Some(term) = terms.next() {
@@ -472,7 +509,10 @@ fn native_inspection_range(text: &str) -> Option<Range> {
     terms.try_fold(first, |range, term| range.intersect(&term?))
 }
 
+#[derive(Default)]
 struct Alternative {
+    // npm can express bounds above nodejs-semver 7's numeric limit.
+    wide: Option<Box<NpmRange>>,
     // None denotes an empty npm intersection or a native-only parsed arm.
     range: Option<Range>,
     partial_ceiling: Option<Version>,
@@ -490,7 +530,12 @@ impl Alternative {
             // Native inspection has an independently parsed comparator set.
             // Do not treat a native-only arm as an opaque wildcard or use
             // native disjunctions to choose new, unresolved package pins.
-            Err(_) if native_primary.is_some() => None,
+            Err(_)
+                if native_primary.is_some()
+                    || native == Some(PeerVersionMatching::Pnpm12NpmRanges) =>
+            {
+                None
+            }
             Err(_) => return None,
         };
         let mut partial_ceiling: Option<Version> = None;
@@ -523,6 +568,7 @@ impl Alternative {
             }
         }
         Some(Self {
+            wide: None,
             range,
             partial_ceiling,
             explicit_prerelease,

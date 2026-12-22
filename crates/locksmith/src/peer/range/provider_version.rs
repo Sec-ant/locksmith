@@ -113,8 +113,13 @@ impl ParsedRange {
 }
 
 fn comparable_arm(mode: PeerVersionMatching, arm: &str) -> &str {
-    let nonempty_range = |s: &str| !s.trim().is_empty() && mode.parse_range(s).is_some();
-    if arm.trim().is_empty() {
+    let nonempty_range = |s: &str| {
+        !s.trim().is_empty()
+            && !(mode == PeerVersionMatching::Pnpm12NpmRanges
+                && mode.accepts_unversioned_provider(s))
+            && mode.parse_range(s).is_some()
+    };
+    if arm.trim().is_empty() || mode.accepts_unversioned_provider(arm) {
         return "*";
     }
     if let Some(body) = arm.strip_prefix("workspace:") {

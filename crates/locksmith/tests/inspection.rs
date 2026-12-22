@@ -728,6 +728,8 @@ fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
         ("12.27.0", Some("pnpm12Strict")),
         ("12.28.0", Some("pnpm12UpdatedWildcards")),
         ("12.29.0", Some("pnpm12UpdatedWildcards")),
+        ("12.30.0", Some("pnpm12NpmRanges")),
+        ("12.30.1", Some("pnpm12NpmRanges")),
         ("13.0.0-alpha.0", Some("pnpm12UpdatedWildcards")),
     ] {
         let rules = PeerRules {
@@ -741,6 +743,46 @@ fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
             detail,
             "{version}"
         );
+    }
+}
+
+#[test]
+fn pnpm_12_30_peer_reports_distinguish_wildcards_builds_and_wide_components() {
+    for (wanted, pin, accepted) in [
+        ("* >=0.0.0", "0.0.0-rc.1", true),
+        ("==*", "1.2.3-rc.1", true),
+        ("^v*", "0.0.0-rc.1", true),
+        ("1.2+build", "1.2.3", false),
+        ("1.2.3+build", "1.2.3", true),
+        ("1.0.9007199254740991", "1.0.9007199254740991", true),
+        ("1.0.9007199254740991", "1.0.900719925474100", false),
+        (">=1.0.900719925474100", "1.1.0-rc.0", true),
+        ("1.x", "1.0.900719925474100-rc.1", true),
+        ("workspace:x", "file:host.tgz", true),
+    ] {
+        let package = if pin.starts_with("file:") {
+            json!({"version":"not-semver","resolution":{"tarball":pin}})
+        } else {
+            json!({"resolution":{}})
+        };
+        let input = lock(&binding(wanted, pin, package));
+        let rules = PeerRules {
+            version_matching: PeerVersionMatching::for_pnpm(Some(&"12.30.1".parse().unwrap())),
+            ..Default::default()
+        };
+        let report = inspect(&input, &rules, None).unwrap();
+        assert_eq!(
+            report.peers.is_empty(),
+            accepted,
+            "{pin} with {wanted}: {:?}",
+            report.peers
+        );
+        if !accepted {
+            assert_eq!(
+                report.peers[0].requirement.disposition,
+                Disposition::Rejected
+            );
+        }
     }
 }
 

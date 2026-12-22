@@ -194,6 +194,23 @@ pub(crate) fn declarations<'a>(
             result.insert(name.as_str(), (group, effective));
         }
     }
+    let runner = overrides.config.runner_semantics();
+    if schema::is_v13(overrides.document) && runner.v13_tools() {
+        for (name, (group, spec)) in &mut result {
+            if let Some(version) = spec.strip_prefix("runtime:") {
+                // Frozen installs accept either spelling. When a declaration
+                // is new, use the target runner's spelling.
+                let recorded =
+                    &overrides.document["importers"][importer][*group][*name]["specifier"];
+                if recorded
+                    .as_str()
+                    .map_or(runner.writes_tool_specifiers(), |s| s.starts_with("tool:"))
+                {
+                    *spec = Cow::Owned(format!("tool:{version}"));
+                }
+            }
+        }
+    }
     if settings.exclude_links_from_lockfile {
         result.retain(|_, (_, specifier)| !specifier.starts_with("link:"));
     }
@@ -230,7 +247,7 @@ pub(crate) fn unresolvable_optional_specifier(specifier: &str, config: &Workspac
     // expression is not a peer range. Keep dist-tags and non-range protocols
     // out of this check; require positive range evidence in another JS stage.
     use crate::model::config::NpmRangeSyntax;
-    config.runner_semantics().npm_range_syntax().is_some()
+    config.runner_semantics().javascript_resolver()
         && pin::alias(config.registry_specifier(specifier)).is_some_and(|(_, selector)| {
             !config.valid_range(selector)
                 && !pin::is_dist_tag(selector)
@@ -324,9 +341,11 @@ pub(crate) fn dependencies_meta<'a>(
         if !declarations.contains_key(name.as_str()) {
             continue;
         }
-        let flags: serde_json::Map<_, _> = ["injected", "optional"]
+        let flags: serde_json::Map<_, _> = schema::PROJECT_FLAGS
             .into_iter()
-            .filter(|flag| flags[*flag] == true)
+            .filter(|flag| {
+                flags[*flag] == true && (*flag != "tool" || config.runner_semantics().v13_tools())
+            })
             .map(|flag| (flag.into(), Value::Bool(true)))
             .collect();
         if !flags.is_empty() {
@@ -1230,6 +1249,72 @@ pub fn root_override<'a>(
     })
 }
 
+/// Expand catalog targets before interpreting the ordinary override rules.
+/// An expanded selector cannot compete with another rule for the same
+/// package at the same parent priority, even when their ranges differ.
+fn expand_catalog_targets<'a>(
+    config: &'a WorkspaceConfig,
+    overrides: &'a [(String, String)],
+) -> Result<Cow<'a, [(String, String)]>, LockfileError> {
+    if !config.runner_semantics().catalog_wildcards()
+        || !overrides
+            .iter()
+            .any(|(k, v)| k.contains('*') && schema::catalog_name(v).is_some())
+    {
+        return Ok(Cow::Borrowed(overrides));
+    }
+    let mut expanded = Vec::new();
+    let mut seen = HashMap::new();
+    for (selector, value) in overrides {
+        let rule = selector.trim();
+        let (parent, target, _) = override_selector(rule);
+        let scope = parent.map(|p| pin::selector(p).0);
+        let mut record = |name, from_catalog| {
+            if let Some(wildcard) = seen.insert((scope, name), from_catalog)
+                && (wildcard || from_catalog)
+            {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "catalog wildcard overlaps another override for {name} in {selector:?}"
+                )));
+            }
+            Ok(())
+        };
+        if let Some(catalog) = schema::catalog_name(value).filter(|_| target.contains('*')) {
+            let names = config
+                .catalogs
+                .get(catalog)
+                .into_iter()
+                .flat_map(|c| c.keys())
+                .filter(|n| {
+                    super::registry::valid_name(n)
+                        && super::config::matches_patterns(std::iter::once(target), n)
+                });
+            let start = expanded.len();
+            let (_, suffix) = rule[parent.map_or(0, str::len)..]
+                .split_once(target)
+                .expect("the target is part of the override selector");
+            for name in names {
+                record(name.as_str(), true)?;
+                let key = match parent {
+                    Some(p) => format!("{p}>{name}{suffix}"),
+                    None => format!("{name}{suffix}"),
+                };
+                expanded.push((key, value.clone()));
+            }
+            if expanded.len() == start {
+                return Err(missing(
+                    &["overrides", selector],
+                    format!("catalog {catalog:?} has no package matching {target:?}"),
+                ));
+            }
+        } else {
+            record(target, false)?;
+            expanded.push((selector.clone(), value.clone()));
+        }
+    }
+    Ok(Cow::Owned(expanded))
+}
+
 /// Resolve catalog and root-manifest references while preserving selector order.
 pub(crate) fn effective_overrides(
     config: &crate::WorkspaceConfig,
@@ -1239,7 +1324,7 @@ pub(crate) fn effective_overrides(
         return Ok(None);
     };
     let mut rules = serde_json::Map::new();
-    for (selector, replacement) in overrides {
+    for (selector, replacement) in expand_catalog_targets(config, overrides)?.iter() {
         let rule = selector.trim();
         let semantics = config.runner_semantics();
         let group_selector = schema::OverrideGroup::split(rule).1;

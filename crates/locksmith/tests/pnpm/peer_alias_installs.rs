@@ -401,6 +401,18 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
             }
         }
     }
+    if runner >= &(12, 30, 0).into() {
+        ranges.extend(
+            [
+                "==*",
+                "1.2+build",
+                "1.2.3 - 2.3.4 +build",
+                "1.0.900719925474100",
+                "1.0.9007199254740991",
+            ]
+            .map(str::to_owned),
+        );
+    }
     let ranges: Vec<_> = ranges.into_iter().collect();
     for version in [
         "0.0.0-alpha.1",

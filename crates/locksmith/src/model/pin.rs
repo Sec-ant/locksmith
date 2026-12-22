@@ -244,6 +244,29 @@ impl WorkspaceConfig {
     }
 }
 
+/// nodejs-semver 7 limits numeric components below npm's safe integer
+/// maximum. Keep its version representation for comparing wider releases.
+pub(crate) fn extended_version(text: &str) -> Option<node_semver::Version> {
+    use node_semver::Identifier;
+    let version = super::manifest::parse_npm_version(text)?;
+    let identifiers = |s: String| {
+        s.split_terminator('.')
+            .map(|id| {
+                id.parse()
+                    .map(Identifier::Numeric)
+                    .unwrap_or_else(|_| Identifier::AlphaNumeric(id.to_owned()))
+            })
+            .collect()
+    };
+    Some(node_semver::Version::new(
+        version.major,
+        version.minor,
+        version.patch,
+        identifiers(version.pre_release.to_string()),
+        identifiers(version.build.to_string()),
+    ))
+}
+
 pub(crate) fn matches_version(range: &str, version: Option<&str>) -> bool {
     let range = range.parse::<node_semver::Range>();
     let version = version.and_then(|s| s.parse::<node_semver::Version>().ok());

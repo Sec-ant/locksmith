@@ -489,11 +489,56 @@ fn injected_workspace_paths_keep_literal_parentheses_before_the_peer_suffix() {
 }
 
 #[test]
+fn catalog_wildcards_are_expanded_in_catalog_order_without_overlapping_rules() {
+    let check = |version: &str, rules, recorded| {
+        let config = locksmith::WorkspaceConfig::from_pnpm_version(&json!({
+            "catalog":{"@suite/b":"1.3.0","@suite/a":"1.0.0","@suite/b@2":"3.0.0","other":"3.0.0"},
+            "catalogs":{"next":{"@suite/a":"2.0.0"}},
+            "overrides":rules
+        }), &version.parse().unwrap()).unwrap();
+        let input =
+            lock(json!({"lockfileVersion":"9.0","overrides":recorded,"importers":{".":{}}}));
+        input.validate_workspace(
+            &BTreeMap::from([(".".into(), json!({}))]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+    };
+    let rules = json!({"pkg@*>@suite/*@^2:prod":"catalog:","other>@suite/a":"3.0.0"});
+    let expanded = json!({"pkg@*>@suite/a@^2:prod":"1.0.0","pkg@*>@suite/b@^2:prod":"1.3.0","other>@suite/a":"3.0.0"});
+    check("12.30.0", rules.clone(), expanded.clone()).unwrap();
+    assert!(check("12.29.0", rules, expanded).is_err());
+    check(
+        "12.30.1",
+        json!({"@suite/*":"catalog:next"}),
+        json!({"@suite/a":"2.0.0"}),
+    )
+    .unwrap();
+    for conflicting in [
+        json!({"@suite/*":"catalog:next","@suite/a":"2.0.0"}),
+        json!({"pkg@^2>@suite/a":"1.0.0","pkg>@suite/*":"catalog:"}),
+    ] {
+        assert!(matches!(
+            check("12.30.1", conflicting, json!({})),
+            Err(LockfileError::InvalidDocument(_))
+        ));
+    }
+    assert!(matches!(
+        check("12.30.1", json!({"pkg>@missing/*":"catalog:"}), json!({})),
+        Err(LockfileError::ResolutionRequired { .. })
+    ));
+}
+
+#[test]
 fn native_override_ranking_and_applicability_have_distinct_wildcard_bounds() {
     for (version, selected) in [
         ("12.22.0", "3.0.0"),
         ("12.27.0", "3.0.0"),
         ("12.28.0", "2.0.0"),
+        ("12.30.1", "2.0.0"),
     ] {
         for (declared, selected) in [("1.0.0", selected), ("3.0.0", "3.0.0")] {
             let manifests =
