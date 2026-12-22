@@ -762,6 +762,34 @@ fn a_legacy_prerelease_lower_bound_is_not_replaced_by_the_stable_core() {
 }
 
 #[test]
+fn peer_reports_follow_the_runner_on_either_side_of_the_numeric_limit() {
+    for (wanted, old, new) in [
+        ("==*", true, false),
+        ("= =*", false, false),
+        ("npm:host@1.2+build", true, true),
+        ("1.2.3 - 2.3.4 +build", false, true),
+        (">=2.0.0 <2.0.9007199254740991", false, true),
+    ] {
+        let input = lock(&binding(wanted, "1.1.0", json!({"resolution":{}})));
+        for (version, rejected) in [("12.29.0", old), ("12.30.1", new)] {
+            let rules = PeerRules {
+                version_matching: PeerVersionMatching::for_pnpm(Some(&version.parse().unwrap())),
+                ..Default::default()
+            };
+            let report = inspect(&input, &rules, None).unwrap();
+            assert_eq!(
+                report
+                    .peers
+                    .iter()
+                    .any(|group| group.requirement.disposition == Disposition::Rejected),
+                rejected,
+                "{version} {wanted}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pnpm_12_30_peer_reports_distinguish_wildcards_builds_and_wide_components() {
     for (wanted, pin, accepted) in [
         ("* >=0.0.0", "0.0.0-rc.1", true),

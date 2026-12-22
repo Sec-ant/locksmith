@@ -30,25 +30,25 @@ impl PeerVersionMatching {
     }
 
     fn parse_range(self, text: &str) -> Option<Alternative> {
-        if matches!(
-            self,
-            Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards | Self::Pnpm12NpmRanges
-        ) {
+        if self == Self::Pnpm12NpmRanges {
             let normalized = NpmRange::parse(text)?;
-            if self == Self::Pnpm12NpmRanges {
-                if normalized.is_any() {
-                    return Alternative::parse("*", Some(Self::Pnpm12UpdatedWildcards));
-                }
-                // Peer reports compare the authored spelling after validating
-                // it. A valid partial with build metadata can still fail that
-                // comparison. Only the wider numeric bounds need a new parser.
-                if normalized.has_wide_bounds() {
-                    return Some(Alternative {
-                        wide: Some(Box::new(normalized)),
-                        explicit_prerelease: NpmRange::explicit_prerelease(text),
-                        ..Default::default()
-                    });
-                }
+            if normalized.is_any() {
+                return Alternative::parse("*", Some(Self::Pnpm12UpdatedWildcards));
+            }
+            if normalized.has_wide_bounds() {
+                return Some(Alternative {
+                    wide: Some(Box::new(normalized)),
+                    explicit_prerelease: NpmRange::explicit_prerelease(text),
+                    ..Default::default()
+                });
+            }
+        } else if matches!(self, Self::Pnpm12Strict | Self::Pnpm12UpdatedWildcards) {
+            // Older native runners validate the range before comparing its
+            // original spelling. They can reject a valid partial with a build.
+            if text.contains('+') || NpmRange::may_have_wide_bounds(text) {
+                crate::model::manifest::native_strict_range(text)?;
+            } else {
+                NpmRange::parse(text)?;
             }
         }
         Alternative::parse(text, self.native().then_some(self))
@@ -363,13 +363,22 @@ fn native_primary(text: &str, mode: PeerVersionMatching) -> Option<Vec<Range>> {
         mode,
         PeerVersionMatching::Pnpm12UpdatedWildcards | PeerVersionMatching::Pnpm12NpmRanges
     );
-    let mut terms = comparator_terms(text).peekable();
+    // The native parser can skip a standalone equals sign. An attached
+    // second equals sign stays part of the comparator it is trying to read.
+    let input = text
+        .strip_prefix('=')
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .unwrap_or(text);
+    let mut terms = comparator_terms(input).peekable();
     let mut bounds: Vec<Range> = Vec::new();
     while let Some(term) = terms.next() {
         let (operator, body) = Operator::split(&term);
         // The native fork represents a wildcard major by an explicit
         // stable zero lower bound, except for ordered comparisons.
-        let body = body.trim_start_matches('=').trim_start_matches('v');
+        let body = body
+            .strip_prefix('=')
+            .unwrap_or(body)
+            .trim_start_matches('v');
         // A hyphen pair contains a meaningful opposite endpoint; keep
         // it intact rather than treating its left endpoint as an open range.
         let wildcard_major = !term.contains(" - ")
@@ -539,7 +548,14 @@ impl Alternative {
             // native disjunctions to choose new, unresolved package pins.
             Err(_)
                 if native_primary.is_some()
-                    || native == Some(PeerVersionMatching::Pnpm12NpmRanges) =>
+                    || matches!(
+                        native,
+                        Some(
+                            PeerVersionMatching::Pnpm12Strict
+                                | PeerVersionMatching::Pnpm12UpdatedWildcards
+                                | PeerVersionMatching::Pnpm12NpmRanges
+                        )
+                    ) =>
             {
                 None
             }

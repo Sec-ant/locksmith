@@ -1323,11 +1323,13 @@ fn new_subtree_reuses_only_an_unconstrained_automatic_peer() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
     let mut config = WorkspaceConfig::default();
     config.resolution.lock.dedupe_peers = true;
-    let options = ConvergeOptions {
-        configuration: Some(&config),
-        ..Default::default()
-    };
-    for (explicit, range) in [(false, ">=1"), (true, ">=1"), (false, "^2")] {
+    for (explicit, range, recorded, keep_installed) in [
+        (false, ">=1", None, false),
+        (true, ">=1", None, true),
+        (false, "^2", None, true),
+        (false, "<2.0.9007199254740991", Some("12.29.0"), true),
+        (false, "<2.0.9007199254740991", Some("12.30.1"), false),
+    ] {
         let before = json!({"dependencies":{"widget":"1.0.0"}});
         let mut after = before.clone();
         after["dependencies"]["bundle"] = "2.0.0".into();
@@ -1360,15 +1362,28 @@ fn new_subtree_reuses_only_an_unconstrained_automatic_peer() {
             subtree["transitivePeerDependencies"] = json!(["host"]);
         }
         installed["snapshots"][format!("bundle@{}", bundle("2.0.0"))] = subtree;
+        let read = |doc: serde_json::Value| {
+            let Some(version) = recorded else {
+                return parse(doc);
+            };
+            let manager = format!("pnpm@{version}");
+            let env = json!({"lockfileVersion":"9.0",
+                "importers":{".":{"packageManagerDependencies":{"pnpm":{"specifier":version,"version":version}}}},
+                "packages":{&manager:{"resolution":{}}},"snapshots":{&manager:{}}
+            });
+            locksmith::Lockfile::parse(&format!("---\n{env}\n---\n{doc}\n")).unwrap()
+        };
         let result = converge(
-            &parse(base),
-            &parse(installed),
+            &read(base),
+            &read(installed),
             &[change(".", &before, &after)],
-            options,
+            ConvergeOptions {
+                configuration: recorded.is_none().then_some(&config),
+                ..Default::default()
+            },
         )
         .unwrap();
         let doc = result.project().unwrap();
-        let keep_installed = explicit || range == "^2";
         let host = if keep_installed { "2.0.0" } else { "1.0.0" };
         let bundle = bundle(host);
         assert_eq!(

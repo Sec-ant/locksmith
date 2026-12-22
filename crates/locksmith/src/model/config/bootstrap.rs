@@ -68,13 +68,18 @@ impl WorkspaceConfig {
         project: &Value,
         version: Option<&node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        Ok(Self {
+        let mut config = Self {
             resolution: super::ResolutionSettings {
                 lock: LockSettings::from_document(project, version)?,
                 ..Default::default()
             },
+            pnpm_version: version.cloned(),
             ..Default::default()
-        })
+        };
+        if version.is_some() {
+            config.peer_rules.version_matching = super::PeerVersionMatching::for_pnpm(version);
+        }
+        Ok(config)
     }
 
     pub(crate) fn matches_config_dependencies(&self, environment: Option<&Value>) -> bool {

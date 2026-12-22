@@ -853,7 +853,11 @@ fn parse_arm(arm: &str, syntax: NpmRangeSyntax, domain: ComparatorDomain) -> Opt
         // either side. The endpoint replacement determines whether
         // additional leading prefix whitespace can be discarded.
         let lower = lower.trim_start_matches(' ');
-        let upper = upper.strip_suffix(' ').unwrap_or(upper);
+        let upper = if domain == ComparatorDomain::Npm {
+            upper.strip_suffix(' ').unwrap_or(upper)
+        } else {
+            upper
+        };
         for (op, endpoint, is_upper) in [(">=", lower, false), ("<=", upper, true)] {
             let endpoint = hyphen_endpoint(version_build(endpoint)?, is_upper)?;
             atoms.push(format!("{op}{endpoint}"));
