@@ -41,7 +41,10 @@ pub(crate) fn verify_document(
 }
 
 pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> {
-    if let Some(result) = super::fast::verify(text, expected) {
+    // Multi-document output prefixes each document with its own marker.
+    // Keep the original text for YAML features the streaming reader defers.
+    let body = text.strip_prefix("---\n").unwrap_or(text);
+    if let Some(result) = super::fast::verify(body, expected) {
         return result;
     }
     let opts =
