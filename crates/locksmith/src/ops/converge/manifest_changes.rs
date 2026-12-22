@@ -892,7 +892,7 @@ fn assemble(
         let graphs = [&base_graph, &donor_graph];
         let locals = local_changes(graphs, &edits, &candidate_rules)?;
         let mut selected = select_edges(graphs, &edits, locals, configured)?;
-        selected.keep_required_providers(candidate, config);
+        selected.keep_required_providers(candidate, config, configured.map(|_| base))?;
         let SelectedEdges {
             mut output,
             mut retained,

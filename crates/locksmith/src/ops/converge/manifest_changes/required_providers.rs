@@ -1,8 +1,8 @@
 //! Keep an installed importer provider when an adopted consumer requires it.
-use super::{SelectedEdges, importer_dependency};
+use super::{SelectedEdges, importer_dependency, projection::ProjectionError};
 use crate::{
     Lockfile, PeerVersionMatching, Value, WorkspaceConfig,
-    model::{catalog, graph, pin},
+    model::{catalog, graph, pin, schema},
     peer::{self, range::PeerRange},
     resolve::{DirectBindings, resolved_snapshot},
 };
@@ -15,7 +15,8 @@ impl SelectedEdges<'_> {
         &mut self,
         candidate: &Lockfile,
         config: &WorkspaceConfig,
-    ) {
+        projected: Option<&Value>,
+    ) -> Result<(), ProjectionError> {
         let doc = candidate.project().expect("candidate project");
         let mut bindings = DirectBindings::new([Some(candidate), None, None]);
         let mut pending = Vec::new();
@@ -58,6 +59,17 @@ impl SelectedEdges<'_> {
                 {
                     continue;
                 }
+                // A retained catalog release is shared by every consumer of
+                // its slot. Recover the checked installation as a group rather
+                // than switching one importer under the old catalog header.
+                if let Some(selected) = projected
+                    && let Some(slot) = provider["specifier"]
+                        .as_str()
+                        .and_then(schema::catalog_name)
+                    && selected["catalogs"][slot][name] != doc["catalogs"][slot][name]
+                {
+                    return Err(ProjectionError::MixedPeers);
+                }
                 let importer = self.output.get_mut(owner).expect("selected provider");
                 if self.unchanged.remove(owner) {
                     self.retained.insert(owner.to_owned(), importer.clone());
@@ -72,6 +84,7 @@ impl SelectedEdges<'_> {
                 pending.push((owner.to_owned(), target));
             }
         }
+        Ok(())
     }
 }
 

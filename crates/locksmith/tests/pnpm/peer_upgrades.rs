@@ -5,6 +5,79 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+#[ignore = "requires PNPM_BIN and loopback registry"]
+fn raised_peer_minimum_survives_convergence_and_a_clean_frozen_install() {
+    use super::generated_installs::{native_install, with_registry};
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    let runner = super::pnpm_version();
+    if runner < &(12, 29, 0).into() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let settings = json!({"packages":[],"minimumReleaseAge":0});
+    let config = cfg(&settings);
+    let packages = ["1.0.0","1.1.0"].into_iter().flat_map(|version| [
+        json!({"name":"host","version":version}),
+        json!({"name":"consumer","version":version,"peerDependencies":{"host":format!("^{version}")}}),
+        json!({"name":"wrapper","version":version,"dependencies":{"consumer":version}}),
+    ]).collect();
+    with_registry(packages, root.path(), |registry| {
+        for name in ["consumer", "wrapper"] {
+            if name == "wrapper" && runner < &(12, 30, 0).into() {
+                continue;
+            }
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("pnpm-workspace.yaml"), settings.to_string()).unwrap();
+            let install = |range: &str, version: &str| {
+                let manifest =
+                    json!({"name":"app","private":true,"dependencies":{"host":range,name:version}});
+                fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+                (manifest, native_install(&dir, &store, registry, false))
+            };
+            install("1.0.0", "1.0.0");
+            let (before, baseline) = install("^1", "1.0.0");
+            let (after, native) = install("^1", "1.1.0");
+            let host = |lock: &Lockfile| {
+                lock.project().unwrap()["importers"]["."]["dependencies"]["host"]["version"].clone()
+            };
+            assert_eq!(host(&baseline), "1.0.0");
+            assert_eq!(host(&native), "1.1.0");
+            let result = converge(
+                &baseline,
+                &native,
+                &[ManifestChange {
+                    importer: ".",
+                    before: Some(&before),
+                    after: Some(&after),
+                }],
+                ConvergeOptions {
+                    configuration: Some(&config),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(host(&result), host(&native));
+            fs::write(
+                dir.join("pnpm-lock.yaml"),
+                result.to_yaml(Default::default()).unwrap(),
+            )
+            .unwrap();
+            fs::remove_dir_all(dir.join("node_modules")).unwrap();
+            native_install(&dir, &store, registry, true);
+            super::assert_success(
+                Command::new(std::env::var_os("PNPM_BIN").unwrap())
+                    .current_dir(&dir)
+                    .args(["peers", "check", "--json"])
+                    .output()
+                    .unwrap(),
+            );
+        }
+    });
+}
+
+#[test]
 #[ignore = "requires PNPM_BIN, Node.js and registry access"]
 fn newly_required_peers_keep_each_workspace_provider_context() {
     use locksmith::{MergeContext, MergeTarget, merge};

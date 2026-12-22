@@ -230,6 +230,80 @@ fn a_new_consumer_can_reuse_an_exact_catalog_release_without_adding_a_catalog_re
 }
 
 #[test]
+fn a_raised_peer_minimum_moves_the_catalog_and_all_of_its_consumers_together() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"catalog":{"host":"^1.0.0"}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&config),
+        configuration: Some(&config),
+        ..Default::default()
+    };
+    let legacy = json!({"dependencies":{"host":"catalog:","other":"^1"}});
+    let app = json!({"dependencies":{"host":"catalog:","plugin":"1.0.0"}});
+    let make = |existing: bool, wants: Option<&str>| {
+        let version = if wants.is_some() { "1.1.0" } else { "1.0.0" };
+        let host = json!({"specifier":"catalog:","version":version});
+        let mut projects = json!({"app":{},"legacy":{"dependencies":{
+            "host":host,"other":{"specifier":"^1","version":version}
+        }}});
+        if existing || wants.is_some() {
+            projects["app"]["dependencies"]["host"] = host;
+        }
+        let mut snapshots = json!({format!("host@{version}"): {}, format!("other@{version}"):{}});
+        if wants.is_some() {
+            let reference = format!("1.0.0(host@{version})");
+            projects["app"]["dependencies"]["plugin"] =
+                json!({"specifier":"1.0.0","version":reference});
+            snapshots[format!("plugin@{reference}")] = json!({"dependencies":{"host":version}});
+        }
+        let mut doc = lock(projects, snapshots).project().unwrap().clone();
+        doc["catalogs"] = json!({"default":{"host":{"specifier":"^1.0.0","version":version}}});
+        if let Some(range) = wants {
+            doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"host":range});
+        }
+        parse(doc)
+    };
+    for existing in [false, true] {
+        let before = if existing {
+            json!({"dependencies":{"host":"catalog:"}})
+        } else {
+            json!({})
+        };
+        let changes = [
+            change("app", &before, &app),
+            change("legacy", &legacy, &legacy),
+        ];
+        let baseline = make(existing, None);
+        for (range, expected) in [("^1.1.0", "1.1.0"), ("^1.0.0", "1.0.0")] {
+            let candidate = make(existing, Some(range));
+            let result = converge(&baseline, &candidate, &changes, options).unwrap();
+            let doc = result.project().unwrap();
+            assert_eq!(doc["catalogs"]["default"]["host"]["version"], expected);
+            for id in ["app", "legacy"] {
+                assert_eq!(
+                    doc["importers"][id]["dependencies"]["host"]["version"],
+                    expected
+                );
+            }
+            assert_eq!(
+                doc["importers"]["legacy"]["dependencies"]["other"]["version"],
+                "1.0.0"
+            );
+            assert_eq!(
+                doc["importers"]["app"]["dependencies"]["plugin"]["version"],
+                format!("1.0.0(host@{expected})")
+            );
+            let again = converge(&baseline, &result, &changes, options).unwrap();
+            assert_eq!(again.project(), result.project());
+        }
+    }
+}
+
+#[test]
 fn a_catalog_consumer_keeps_its_compatible_pin_when_the_cached_release_changes() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
 
