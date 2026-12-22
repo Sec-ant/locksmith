@@ -375,3 +375,44 @@ fn merging_an_added_importer_uses_the_install_group_of_its_final_manifest() {
         );
     }
 }
+
+#[test]
+fn a_v13_forwarded_compiler_must_support_the_linking_project() {
+    let make = |fresh| {
+        let entry = if fresh { "2.0.0" } else { "1.0.0" };
+        let child = if fresh { "1.1.0" } else { "1.0.0" };
+        let mut wire = json!({
+            "lockfileVersion":"13.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "projects":{".":{"dependencies":{"entry":entry}},"broad":{}},
+            "packages":{
+                format!("entry@{entry}"):{"integrity":"sha512-entry","dependencies":{"compiler":"1.0.0"}},
+                "compiler@1.0.0":{"integrity":"sha512-compiler","dependencies":{"runtime":child}},
+                format!("runtime@{child}"):{"integrity":"sha512-runtime","engines":{"node":if fresh {">=18"}else{">=22"}}}
+            }
+        });
+        if fresh {
+            wire["projects"]["broad"]["dependencies"] = json!({"bridge":"1.0.0"});
+            wire["packages"]["bridge@1.0.0"] = json!({"integrity":"sha512-bridge",
+                "peerDependencies":{"compiler":{"version":"1.0.0","below":true}}});
+        }
+        parse(wire)
+    };
+    let base = make(false);
+    let native = make(true);
+    let before = json!({"dependencies":{"entry":"1.0.0"},"engines":{"node":">=22"}});
+    let after = json!({"dependencies":{"entry":"2.0.0"},"engines":{"node":">=22"}});
+    for (node, expected) in [(">=18", "1.1.0"), (">=22", "1.0.0")] {
+        let project = json!({"dependencies":{"bridge":"1.0.0"},"engines":{"node":node}});
+        let empty = json!({});
+        let changes = [
+            change(".", &before, &after),
+            change("broad", &empty, &project),
+        ];
+        let result = converge(&base, &native, &changes, Default::default()).unwrap();
+        assert_eq!(
+            result.project().unwrap()["snapshots"]["compiler@1.0.0"]["dependencies"]["runtime"],
+            expected
+        );
+    }
+}

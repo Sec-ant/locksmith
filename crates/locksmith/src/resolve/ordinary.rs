@@ -244,6 +244,7 @@ fn select<'key>(
 ) -> Result<ChildEdits, LockfileError> {
     let locks = [preferred.lock, donor];
     let docs @ [target, current] = locks.map(|lock| lock.project().expect("project graph"));
+    let selections = donor.peer_selections(DocumentKind::Project);
     let mut ownership = match source {
         Source::Baseline(
             _,
@@ -253,15 +254,21 @@ fn select<'key>(
         ) => graph::SourceOwnership::from_importers(
             current,
             edges.as_object().expect("selected importer edges"),
+            selections,
         ),
-        _ => graph::SourceOwnership::new(current),
+        _ => graph::SourceOwnership::with_selections(current, selections),
     };
     let mut platforms = super::platform::PlatformChecks::new(docs);
     let mut groups = match source {
-        Source::Baseline(_, roots) => {
-            super::platform::InstallGroups::new(docs, roots.edges, Some(roots.final_importers))
+        Source::Baseline(_, roots) => super::platform::InstallGroups::new(
+            docs,
+            roots.edges,
+            Some(roots.final_importers),
+            selections,
+        ),
+        Source::Present(_) => {
+            super::platform::InstallGroups::new([current, current], None, None, selections)
         }
-        Source::Present(_) => super::platform::InstallGroups::new([current, current], None, None),
     };
     // Most adoptions have no ordinary edge that can change. Only resolve
     // importer pins once the first such edge needs an ownership check.

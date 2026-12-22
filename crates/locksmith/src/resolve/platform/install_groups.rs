@@ -12,6 +12,7 @@ pub(in crate::resolve) struct InstallGroups<'doc, 'roots> {
     documents: [&'doc Value; 2],
     roots: Option<&'roots Value>,
     final_importers: Option<&'roots Map<String, Value>>,
+    selections: Option<&'doc graph::PeerSelections>,
     uncovered: HashMap<String, HashSet<pin::SnapshotKey<&'doc str>>>,
 }
 
@@ -20,9 +21,11 @@ impl<'doc, 'roots> InstallGroups<'doc, 'roots> {
         documents: [&'doc Value; 2],
         roots: Option<&'roots Value>,
         final_importers: Option<&'roots Map<String, Value>>,
+        selections: Option<&'doc graph::PeerSelections>,
     ) -> Self {
         Self {
             documents,
+            selections,
             roots,
             final_importers,
             uncovered: HashMap::new(),
@@ -109,7 +112,7 @@ impl<'doc, 'roots> InstallGroups<'doc, 'roots> {
                 }
             }
         }
-        graph::reachable_from_references(current, roots)
+        graph::reachable_from_references(current, roots, self.selections)
     }
 }
 

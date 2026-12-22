@@ -483,6 +483,7 @@ impl<'doc> BatchedOwners<'doc> {
 pub(crate) struct SourceOwnership<'doc> {
     document: &'doc Value,
     selected_importers: Option<&'doc serde_json::Map<String, Value>>,
+    selections: Option<&'doc super::PeerSelections>,
     index: Option<SourceIndex<'doc>>,
     queried: bool,
 }
@@ -585,6 +586,7 @@ impl<'doc> SourceOwnership<'doc> {
         Self {
             document,
             selected_importers: None,
+            selections: None,
             index: None,
             queried: false,
         }
@@ -596,26 +598,22 @@ impl<'doc> SourceOwnership<'doc> {
         document: &'doc Value,
         selections: Option<&'doc super::PeerSelections>,
     ) -> Self {
-        let mut owners = Self::new(document);
-        if let Some(selections) = selections {
-            owners.index = Some(SourceIndex::Indexed {
-                reverse: Box::new(ReverseOwners::with_selections(document, Some(selections))),
-                batched: Default::default(),
-            });
-            owners.queried = true;
+        Self {
+            selections,
+            ..Self::new(document)
         }
-        owners
     }
 
-    /// Follow only edges selected from this source. Retained importer edges
-    /// already run the target subtree and are outside the adoption.
+    /// Limit ownership to importer edges adopted from this source, keeping
+    /// its v13 forwarding information for every selected root.
     pub(crate) fn from_importers(
         document: &'doc Value,
         importers: &'doc serde_json::Map<String, Value>,
+        selections: Option<&'doc super::PeerSelections>,
     ) -> Self {
         Self {
             selected_importers: Some(importers),
-            ..Self::new(document)
+            ..Self::with_selections(document, selections)
         }
     }
 
@@ -624,14 +622,15 @@ impl<'doc> SourceOwnership<'doc> {
         targets: &BTreeSet<&'target str>,
         visit: impl FnMut(&'target str, &'doc str),
     ) {
-        if let Some(importers) = self.selected_importers {
+        if self.selected_importers.is_some() || self.selections.is_some() {
             self.index
                 .get_or_insert_with(|| SourceIndex::Indexed {
                     reverse: Box::new(ReverseOwners::from_roots(
                         self.document,
-                        Some(importers),
+                        self.selected_importers
+                            .or_else(|| section(self.document, "importers")),
                         |_, _| true,
-                        None,
+                        self.selections,
                         None,
                     )),
                     batched: Default::default(),

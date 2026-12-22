@@ -1228,6 +1228,7 @@ fn reachable_snapshots_from_impl<'a, 'b>(
 pub(crate) fn reachable_from_references<'a, 'b>(
     document: &'a Value,
     roots: impl IntoIterator<Item = (&'b str, pin::SnapshotLocator<'b>)>,
+    selections: Option<&PeerSelections>,
 ) -> HashSet<pin::SnapshotKey<&'a str>> {
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
@@ -1236,7 +1237,19 @@ pub(crate) fn reachable_from_references<'a, 'b>(
     for (name, reference) in roots {
         traversal.follow(name, reference);
     }
-    traversal.reachable(false)
+    while let Some((key, snapshot)) = traversal.pop() {
+        traversal.follow_snapshot(key, snapshot, false);
+        for (name, binding) in selections
+            .and_then(|roles| roles.get(key))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(raw) = binding.below().and_then(pin::SnapshotLocator::from_raw) {
+                traversal.follow(name, raw);
+            }
+        }
+    }
+    traversal.visited
 }
 
 impl<'a> Traversal<'a> {

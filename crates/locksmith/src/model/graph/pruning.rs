@@ -221,7 +221,11 @@ fn optional_updates<'a>(
 /// Keep pnpm's recorded optionality for a snapshot whose body and edges are
 /// unchanged. pnpm can retain an optional flag on a directly declared package
 /// while reachability alone would mark it required.
-fn restore_baseline_optional(document: &mut Value, baseline: &Value) -> Result<(), LockfileError> {
+fn restore_baseline_optional(
+    document: &mut Value,
+    baseline: &Value,
+    live: Option<&HashSet<String>>,
+) -> Result<(), LockfileError> {
     // Recompute reachability only if a retained snapshot would change flags.
     let mut changed = section(baseline, "snapshots")
         .into_iter()
@@ -239,8 +243,24 @@ fn restore_baseline_optional(document: &mut Value, baseline: &Value) -> Result<(
     }
     let base_required = required_snapshots(baseline)?;
     let doc_required = required_snapshots(document)?;
+    // Required reachability alone cannot distinguish an orphan from a
+    // snapshot newly reached through optional dependencies.
+    let mut base_live = None;
     let updates: Vec<_> = changed
-        .filter(|(key, _)| base_required.contains(*key) == doc_required.contains(*key))
+        .filter(|(key, _)| {
+            let required = doc_required.contains(*key);
+            required == base_required.contains(*key)
+                && (required
+                    || live.is_none_or(|keys| keys.contains(*key))
+                        == base_live
+                            .get_or_insert_with(|| {
+                                super::reachable_snapshots_from(
+                                    baseline,
+                                    section(baseline, "importers").into_iter().flatten(),
+                                )
+                            })
+                            .contains(key.as_str()))
+        })
         .collect();
     for (key, flag) in updates {
         let record = document["snapshots"][key]
@@ -358,7 +378,7 @@ fn prune_scoped_to(
         clear_optional_flags(document, live_snaps.as_ref());
     }
     if let Some(baseline) = baseline_doc {
-        restore_baseline_optional(document, baseline)?;
+        restore_baseline_optional(document, baseline, live_snaps.as_ref())?;
     }
     if !old_snapshots.is_empty() {
         let retained =

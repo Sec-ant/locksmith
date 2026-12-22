@@ -504,3 +504,38 @@ fn deleting_the_root_removes_its_dependencies_and_keeps_remaining_members() {
     .unwrap();
     assert_eq!(result.project(), donor.project());
 }
+
+#[test]
+fn an_orphan_adopted_by_an_optional_root_becomes_optional_with_its_children() {
+    let tree = json!({"plugin@1.0.0":{"dependencies":{"child":"1.0.0"}},"child@1.0.0":{}});
+    let baseline = lock(json!({".":{}}), tree.clone());
+    let mut installed = tree;
+    for body in installed.as_object_mut().unwrap().values_mut() {
+        body["optional"] = true.into();
+    }
+    let candidate = lock(
+        json!({".":{"optionalDependencies":{
+            "plugin":{"specifier":"1.0.0","version":"1.0.0"}
+        }}}),
+        installed,
+    );
+    let before = json!({});
+    let after = json!({"optionalDependencies":{"plugin":"1.0.0"}});
+    let changes = [change(".", &before, &after)];
+    for no_orphans in [false, true] {
+        let options = locksmith::ConvergeOptions {
+            no_orphans,
+            ..Default::default()
+        };
+        let result = converge(&baseline, &candidate, &changes, options).unwrap();
+        let snapshots = &result.project().unwrap()["snapshots"];
+        for key in ["plugin@1.0.0", "child@1.0.0"] {
+            assert_eq!(snapshots[key]["optional"], true);
+        }
+        assert!(
+            converge(&baseline, &result, &changes, options)
+                .unwrap()
+                .documents_equal(&result)
+        );
+    }
+}
