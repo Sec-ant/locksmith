@@ -216,6 +216,13 @@ impl Source {
     }
 
     pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
+        Self::parse_with_patch_policy(text, Default::default())
+    }
+
+    pub(crate) fn parse_with_patch_policy(
+        text: String,
+        patch_policy: crate::model::patch::RangePolicy,
+    ) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
         let normalized = match normalize_text(&text) {
             std::borrow::Cow::Borrowed(_) => Arc::clone(&text),
@@ -246,7 +253,7 @@ impl Source {
                 };
                 (parsed.value, layout)
             };
-            let (kind, hints) = document_kind(&mut value, &documents)?;
+            let (kind, hints) = document_kind(&mut value, &documents, patch_policy)?;
             if value["lockfileVersion"] == "13.0" {
                 layout = Layout {
                     text: Arc::clone(&text),
@@ -431,6 +438,7 @@ pub(crate) fn render<'out>(
     document: &Value,
     sources: &[Arc<Source>],
     bindings: &super::v13::Bindings,
+    patch_policy: crate::model::patch::RangePolicy,
     preserve_baseline: bool,
     output: &'out mut String,
 ) -> Result<&'out str, LockfileError> {
@@ -474,7 +482,7 @@ pub(crate) fn render<'out>(
         if kind == DocumentKind::Environment || !output.is_empty() {
             output.push_str("---\n");
         }
-        super::v13::render(document, kind, sources, bindings, output)?;
+        super::v13::render(document, kind, sources, bindings, patch_policy, output)?;
         return Ok(&output[start..]);
     }
     if kind == DocumentKind::Environment || !output.is_empty() {

@@ -36,6 +36,13 @@ impl LockSettings {
     }
 }
 
+pub(crate) fn bootstrap_version(environment: &Value) -> Option<node_semver::Version> {
+    environment["importers"]["."]["packageManagerDependencies"]["pnpm"]["version"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 pub(crate) fn locked_config_resolution<'a>(
     env: &'a Value,
     name: &str,

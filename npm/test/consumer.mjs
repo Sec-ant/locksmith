@@ -103,6 +103,34 @@ const bootstrap = {
   importers: { '.': { packageManagerDependencies: { pnpm: { specifier: '12.21.0', version: '12.21.0' } } } },
   packages: { 'pnpm@12.21.0': { resolution: {} } }, snapshots: { 'pnpm@12.21.0': {} },
 };
+const patchProject = applied => {
+  const ref = applied ? '1.1.0(patch_hash=selected)' : '1.1.0';
+  return JSON.stringify({ lockfileVersion: '9.0', patchedDependencies: { 'lib@>=1.0.0 <1.0.9007199254740991': 'selected' },
+    importers: { '.': { dependencies: { lib: { specifier: '1.1.0', version: ref } } } },
+    packages: { 'lib@1.1.0': { resolution: {} } }, snapshots: { [`lib@${ref}`]: {} },
+  });
+};
+const compactPatch = await parse(JSON.stringify({
+  lockfileVersion: '13.0', settings: { patchedDependencies: { 'lib@>=1.0.0 <1.0.9007199254740991': 'selected' } },
+  projects: { '.': { dependencies: { lib: '1.1.0' } } }, packages: { 'lib@1.1.0': { integrity: 'sha512-lib' } },
+}));
+for (const [pnpmVersion, applied] of [['12.29.0', true], ['12.30.1', false]]) {
+  const manager = JSON.stringify(bootstrap).replaceAll('12.21.0', pnpmVersion);
+  const parsed = await parse(`---\n${manager}\n---\n${patchProject(applied)}\n`);
+  const expected = [applied ? 'lib@1.1.0(patch_hash=selected)' : 'lib@1.1.0'];
+  await validate(parsed);
+  assert.deepEqual((await dependencyClosure(parsed, '.')).snapshots, expected);
+  await validate(compactPatch, { pnpmVersion });
+  assert.deepEqual((await dependencyClosure(compactPatch, '.', { pnpmVersion })).snapshots, expected);
+  await validate(patchProject(applied), { pnpmVersion });
+  assert.deepEqual((await dependencyClosure(patchProject(applied), '.', { pnpmVersion })).snapshots, expected);
+  await assert.rejects(validate(patchProject(!applied), { pnpmVersion }), { code: 'INVALID_GRAPH' });
+  await assert.rejects(dependencyClosure(patchProject(!applied), '.', { pnpmVersion }), { code: 'INVALID_GRAPH' });
+  const configuration = { packageManager: `pnpm@${pnpmVersion}` };
+  assert.deepEqual(await inspectPeers(patchProject(applied), { configuration }), []);
+  assert.deepEqual((await api.inspect(patchProject(applied), { configuration })).peers, []);
+}
+await assert.rejects(validate(patchProject(true), { pnpmVersion: '^12' }), { code: 'INVALID_DOCUMENT' });
 const managed = `---\n${JSON.stringify(bootstrap)}\n---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\n`;
 const modernContext = { ...context, manifests: { '.': modernRoot } };
 for (const [input, code] of [

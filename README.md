@@ -108,6 +108,8 @@ When a record is missing, `repair` recovers it from agreeing parent commits or, 
 
 Run `locksmith validate [FILE]` (defaults to `pnpm-lock.yaml`) to check YAML structure, duplicate keys, and internal references offline.
 
+Standalone validation uses the pnpm version recorded in the bootstrap document for patch selection. pnpm 12.30 accepts larger numeric bounds in patch ranges. If the lockfile omits the runner version, pass the exact version with `--pnpm-version 12.30.1`. Without a version, validation also requires patches that earlier native runners would apply.
+
 Add `--workspace` to also verify that workspace members, dependency declarations, recorded settings, patches, and active `pnpmfile` outputs match the lockfile:
 
 ```sh
@@ -178,7 +180,7 @@ const yaml = await convergeWorkspace('origin/main', { cwd: process.cwd() })
 
 `convergeWorkspace(ref, options?)` compares a Git ref against an installed worktree. `repairWorkspace(ref?, options?)` repairs a committed lockfile (`HEAD` by default). Both accept `cwd`, `signal`, `allowNetwork`, `noOrphans`, and `canonical`. `inspectWorkspace({ cwd?, signal? })` inspects a workspace on disk, and `getCliPath()` returns the bundled CLI executable path.
 
-For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, `inspect(lock, options?)`, `inspectPeers(lock, options?)`, `dependencyClosure(lock, importer)`, and `lockfile.toYaml(options?)` call the Rust engine directly. Supply workspace manifests, effective pnpm settings, patch contents, and registry evidence in the context; pass raw YAML to contextual `merge` or `repair` to allow duplicate-key recovery. `FormatOptions` and `ValidateOptions` accept `canonical` and `pnpmMajor`, and `validate` also accepts `noOrphans`.
+For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, `inspect(lock, options?)`, `inspectPeers(lock, options?)`, `dependencyClosure(lock, importer, options?)`, and `lockfile.toYaml(options?)` call the Rust engine directly. Supply workspace manifests, effective pnpm settings, patch contents, and registry evidence in the context. Pass raw YAML to contextual `merge` or `repair` to allow duplicate-key recovery. `FormatOptions` and `ValidateOptions` accept `canonical` and `pnpmMajor`, and `validate` also accepts `noOrphans`. Both `validate` and `dependencyClosure` accept `{ pnpmVersion: "12.30.1" }` to override the bootstrap pin for patch selection.
 
 Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expose `code` and `details`, including conflict paths and requests for missing registry metadata. Both ESM and CommonJS are supported. See the [TypeScript API](/npm/index.d.ts).
 
@@ -186,7 +188,7 @@ Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expo
 
 Add the library with `cargo add es-locksmith` and import it as `locksmith` ([crates.io](https://crates.io/crates/es-locksmith)).
 
-Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
+Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Use `lock.with_pnpm_version(&version)?` to select patch rules and canonical ordering for a standalone lockfile. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
 
 Use `converge_in` with `FileRoots` to compare absolute `file:` selectors with pins relative to the lockfile directory. Providing the home directory also allows matching transitive `~/` selectors on pnpm 9–10, 11.x before 11.29, and 12.x before 12.23. The CLI supplies these directories automatically.
 

@@ -159,12 +159,7 @@ impl RepairInput {
         {
             return Self::parse(text);
         }
-        let witness = resolve::resolve_project(
-            locks,
-            resolve::project_documents(locks)?,
-            context,
-            Default::default(),
-        )?;
+        let witness = resolve::resolve_project(locks, None, context, Default::default())?;
         Self::parse_with_snapshot_reference(text, &witness)
     }
 
@@ -283,24 +278,32 @@ impl RepairInput {
         effective_manifests: bool,
         read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
     ) -> Result<Lockfile, LockfileError> {
-        let parents: Vec<_> = if can_witness_parents(context.configuration) {
-            context
-                .parents
-                .iter()
-                .map(|p| {
-                    (*p).into().filter(|(lock, source)| {
-                        compatible_hook_extensions(context.configuration, source)
-                            && lock.project().is_none_or(|doc| {
-                                source.matches_pnpmfile(doc.get("pnpmfileChecksum"))
-                            })
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let context = &context.with_parents(&parents);
-        let lock = &self.lock;
+        let mut parents = Vec::new();
+        if can_witness_parents(context.configuration) {
+            for parent in context.parents {
+                let source = (*parent).into().filter(|(lock, source)| {
+                    compatible_hook_extensions(context.configuration, source)
+                        && lock
+                            .project()
+                            .is_none_or(|doc| source.matches_pnpmfile(doc.get("pnpmfileChecksum")))
+                });
+                parents.push(match source {
+                    Some((lock, config)) => Some((lock.for_workspace(Some(config))?, config)),
+                    None => None,
+                });
+            }
+        }
+        let slots: Vec<_> = parents
+            .iter()
+            .map(|parent| {
+                parent
+                    .as_ref()
+                    .map(|(lock, config)| (lock.as_ref(), *config))
+            })
+            .collect();
+        let context = &context.with_parents(&slots);
+        let selected = self.lock.for_workspace(Some(context.configuration))?;
+        let lock = selected.as_ref();
         let doc = lock
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;

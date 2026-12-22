@@ -25,6 +25,23 @@ use crate::{
     model::patch, model::pin, model::schema, model::schema::check_package_peers,
 };
 
+/// A standalone lock can select patch rules from its bootstrap pin without
+/// implying any workspace catalog or manifest settings.
+#[derive(Clone, Copy)]
+pub(crate) struct Policy<'cfg> {
+    pub(crate) workspace: Option<&'cfg crate::WorkspaceConfig>,
+    pub(crate) patches: patch::RangePolicy,
+}
+
+impl<'cfg> From<Option<&'cfg crate::WorkspaceConfig>> for Policy<'cfg> {
+    fn from(workspace: Option<&'cfg crate::WorkspaceConfig>) -> Self {
+        Self {
+            workspace,
+            patches: patch::RangePolicy::Unspecified.with_config(workspace),
+        }
+    }
+}
+
 // A v13 declaration can coexist with an ordinary fallback of the same name.
 // The role belongs to the selected instance, even when it has no bindings.
 #[derive(Clone, Copy)]
@@ -484,7 +501,7 @@ fn closure(
     document: &Value,
     kind: DocumentKind,
     roots: &BTreeSet<String>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: patch::RangePolicy,
 ) -> Result<DependencyClosure, LockfileError> {
     closure_with_snapshots(
         document,
@@ -492,7 +509,7 @@ fn closure(
         kind,
         roots,
         &BTreeSet::new(),
-        config,
+        policy,
     )
 }
 
@@ -501,15 +518,15 @@ type PackageSet<'a> = HashSet<pin::PackageKey<&'a str>>;
 
 /// Zero-allocation traversal from caller-selected importer edges, returning
 /// borrowed `(snapshots, packages)` keys from `document`.
-pub(crate) fn closure_refs_from_edges<'a>(
+pub(crate) fn closure_refs_from_edges<'a, 'cfg>(
     document: &'a Value,
     importers: &Value,
     inherited: Option<(&'a Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<(SnapshotSet<'a>, PackageSet<'a>), LockfileError> {
     let mut issues = Vec::new();
-    let patches = patch::index(document, config);
+    let patches = patch::index_with_policy(document, policy.into().patches);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -570,14 +587,14 @@ pub(crate) fn closure_refs_from_edges<'a>(
 
 /// Traverse references from a caller-selected set of importer edges while
 /// borrowing the package graph. Used to combine baseline and candidate edges.
-pub(crate) fn closure_from_edges(
+pub(crate) fn closure_from_edges<'cfg>(
     document: &Value,
     importers: &Value,
     inherited: Option<(&Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<DependencyClosure, LockfileError> {
-    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots, config)?;
+    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots, policy)?;
     Ok(DependencyClosure {
         importers: BTreeSet::new(),
         snapshots: snaps
@@ -596,10 +613,10 @@ pub(crate) fn closure_from_edges(
 pub(super) fn closure_all_refs<'a>(
     document: &'a Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: patch::RangePolicy,
 ) -> Result<(SnapshotSet<'a>, PackageSet<'a>, bool), LockfileError> {
     let mut issues = Vec::new();
-    let patches = patch::index(document, config);
+    let patches = patch::index_with_policy(document, policy);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -658,14 +675,14 @@ fn closure_with_snapshots(
     kind: DocumentKind,
     roots: &BTreeSet<String>,
     snapshot_roots: &BTreeSet<String>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: patch::RangePolicy,
 ) -> Result<DependencyClosure, LockfileError> {
     let mut reached = DependencyClosure::default();
     let mut issues = Vec::new();
     let mut importers: VecDeque<_> = roots.iter().cloned().collect();
     let mut queued_importers = roots.clone();
     let links = LinkedProjects::new(importer_records);
-    let patches = patch::index(document, config);
+    let patches = patch::index_with_policy(document, policy);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -1034,17 +1051,17 @@ pub(super) fn check_importer_rules(
 fn validate_with_unresolved_snapshots(
     document: &Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
     unresolved: &[String],
 ) -> Vec<ValidationIssue> {
     if !document.is_object() {
         return vec![issue(kind, &[], "expected a mapping")];
     }
-    let patches = patch::index(document, config);
+    let patches = patch::index_with_policy(document, policy.patches);
     let mut issues = Vec::new();
     let unresolved_set: Option<HashSet<&str>> =
         (unresolved.len() > 8).then(|| unresolved.iter().map(String::as_str).collect());
-    check_importer_rules(document, kind, config, &mut issues);
+    check_importer_rules(document, kind, policy.workspace, &mut issues);
     for (key, importer) in section(document, "importers").into_iter().flatten() {
         check_references(document, importer, kind, "importers", key, &mut issues);
     }

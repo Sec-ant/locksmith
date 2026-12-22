@@ -458,7 +458,15 @@ fn three_way(
             if schema::is_v13(&document) {
                 context.peers.close_cycles(&mut document);
             }
-            graph::complete(&mut document, kind, None, None, &mut context.conflicts)?;
+            let policy = graph::Policy {
+                workspace: None,
+                patches: ours.merged_patch_policy(
+                    documents
+                        .get(&DocumentKind::Environment)
+                        .map(std::sync::Arc::as_ref),
+                ),
+            };
+            graph::complete(&mut document, kind, None, policy, &mut context.conflicts)?;
             if kind == DocumentKind::Project && context.conflicts.is_empty() {
                 graph::refresh_merged_optional(
                     &mut document,

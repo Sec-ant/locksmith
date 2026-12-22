@@ -13,6 +13,8 @@ export interface FormatOptions {
   pnpmMajor?: number
 }
 export interface ValidateOptions {
+  /** Exact pnpm version for patch selection and default key ordering. Defaults to the bootstrap pin. */
+  pnpmVersion?: string
   /** Fail if any snapshots or packages are unreachable from importers. */
   noOrphans?: boolean
   /** Fail if key order or YAML formatting diverges from canonical pnpm output. */
@@ -104,7 +106,7 @@ export type LockfileError = Error & (
 
 export function parse(yaml: string): Promise<Lockfile>
 export function validate(lock: LockInput, options?: ValidateOptions): Promise<void>
-export function dependencyClosure(lock: LockInput, importer: string): Promise<DependencyClosure>
+export function dependencyClosure(lock: LockInput, importer: string, options?: Pick<ValidateOptions, 'pnpmVersion'>): Promise<DependencyClosure>
 export interface Inspection {
   summary: { workspaces: number; packages: number; snapshots: number; reachableSnapshots: number }
   peerPolicy: 'semver' | 'pnpm9' | 'pnpm10' | 'pnpm11' | 'pnpm12' | 'unspecified'

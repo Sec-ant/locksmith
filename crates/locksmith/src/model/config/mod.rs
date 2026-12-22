@@ -18,7 +18,7 @@ pub use runner::{
     PeerOverridePolicy, RangeGrammar, RunnerSemantics, WorkspaceGlobPolicy, WorkspaceSettingsPolicy,
 };
 
-pub(crate) use bootstrap::locked_config_resolution;
+pub(crate) use bootstrap::{bootstrap_version, locked_config_resolution};
 pub(crate) use record_reuse::{
     EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
     extension_fields, matches_patterns, optional_patterns,

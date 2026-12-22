@@ -90,7 +90,7 @@ pub fn validate(
     let input = Input::from(lock);
     job(move || {
         let options: Validate = decode(options.unwrap_or_else(|| json!({})))?;
-        input.parse()?.validate(options.into())
+        options.select(input.parse()?)?.validate(options.into())
     })
 }
 
@@ -111,10 +111,14 @@ pub struct DependencyClosure {
 pub fn dependency_closure(
     lock: Either<String, &ParsedLockfile>,
     importer: String,
+    options: Option<Value>,
 ) -> AsyncTask<Job<DependencyClosure>> {
     let input = Input::from(lock);
     job(move || {
-        let closure = input.parse()?.dependency_closure(&importer)?;
+        let options: Validate = decode(options.unwrap_or_else(|| json!({})))?;
+        let closure = options
+            .select(input.parse()?)?
+            .dependency_closure(&importer)?;
         Ok(DependencyClosure {
             importers: closure.importers.into_iter().collect(),
             packages: closure.packages.into_iter().collect(),
@@ -132,7 +136,7 @@ pub fn inspect_peers(
     let input = Input::from(lock);
     job(move || {
         let options: PeerOptions = decode(options.unwrap_or_else(|| json!({})))?;
-        options.peers(&input.parse()?)
+        options.peers(input.parse()?)
     })
 }
 
@@ -145,7 +149,7 @@ pub fn inspect(
     let input = Input::from(lock);
     job(move || {
         let options: PeerOptions = decode(options.unwrap_or_else(|| json!({})))?;
-        options.report(&input.parse()?)
+        options.report(input.parse()?)
     })
 }
 

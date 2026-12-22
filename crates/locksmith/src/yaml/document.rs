@@ -121,13 +121,24 @@ pub(crate) fn document_ranges(text: &str) -> Vec<Range<usize>> {
 pub(super) fn document_kind(
     value: &mut Map<String, Value>,
     documents: &BTreeMap<DocumentKind, Arc<Value>>,
+    mut patch_policy: crate::model::patch::RangePolicy,
 ) -> Result<(DocumentKind, super::v13::Hints), LockfileError> {
     let version = value
         .get("lockfileVersion")
         .ok_or_else(|| LockfileError::InvalidDocument("missing lockfileVersion".into()))?;
     let pins = if version.as_str() == Some("13.0") || version.as_f64() == Some(13.0) {
         value.insert("lockfileVersion".into(), Value::String("13.0".into()));
-        super::v13::decode(value)?
+        if patch_policy == crate::model::patch::RangePolicy::Unspecified
+            && value
+                .get("settings")
+                .is_some_and(|v| v.get("patchedDependencies").is_some())
+            && let Some(env) = documents.get(&DocumentKind::Environment)
+        {
+            patch_policy = crate::model::patch::RangePolicy::for_version(
+                crate::model::config::bootstrap_version(env).as_ref(),
+            );
+        }
+        super::v13::decode(value, patch_policy)?
     } else if version.as_str() == Some("9.0") || version.as_f64() == Some(9.0) {
         // Compare one semantic value while keeping the spelling in the source layout.
         value.insert("lockfileVersion".into(), Value::String("9.0".into()));

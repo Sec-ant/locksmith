@@ -55,7 +55,7 @@ pub(crate) fn parse_with_alternatives(
             Err(error) => return Err(error.into()),
         };
         verify_importer_keys(part, &parsed.value)?;
-        let (kind, hints) = document_kind(&mut parsed.value, &documents)?;
+        let (kind, hints) = document_kind(&mut parsed.value, &documents, Default::default())?;
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
             for value in &values {

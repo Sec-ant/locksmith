@@ -9,7 +9,7 @@ use crate::{
     Value,
     model::{
         graph::{PeerCycles, declares_peer},
-        pin, schema,
+        patch, pin, schema,
     },
 };
 use serde_json::json;
@@ -509,6 +509,7 @@ impl Instances {
 fn instances<'a>(
     doc: &'a Value,
     bindings: Option<&super::Table>,
+    patch_policy: patch::RangePolicy,
 ) -> Result<(Instances, HashMap<&'a str, usize>)> {
     let cycles = PeerCycles::default();
     let mut groups: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
@@ -525,7 +526,10 @@ fn instances<'a>(
         )?;
         groups.entry(package).or_default().push((key, data));
     }
-    let mut graph = Instances::default();
+    let mut graph = Instances {
+        patch_policy,
+        ..Default::default()
+    };
     let mut index = HashMap::new();
     for (package, mut variants) in groups {
         variants.sort_unstable_by_key(|(k, _)| *k);
@@ -547,9 +551,10 @@ fn instances<'a>(
 pub(super) fn rekey(
     doc: &mut Value,
     bindings: Option<&super::Table>,
+    patch_policy: patch::RangePolicy,
     duplicate: fn(&str) -> crate::LockfileError,
 ) -> Result<Option<super::Table>> {
-    let (mut graph, index) = instances(doc, bindings)?;
+    let (mut graph, index) = instances(doc, bindings, patch_policy)?;
     graph.add_projects(
         schema::section(doc, "importers")
             .cloned()
@@ -574,6 +579,7 @@ pub(super) fn encode(
     doc: &Value,
     sources: &[&Hints],
     bindings: Option<&super::Table>,
+    patch_policy: patch::RangePolicy,
 ) -> Result<Value> {
     // Snapshot values move into the instance table. Keep the source keys
     // borrowed for the duration of the pass, without cloning the section.
@@ -585,7 +591,7 @@ pub(super) fn encode(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let mut metadata = take_map(&mut root, "packages")?;
-    let (mut graph, index) = instances(doc, bindings)?;
+    let (mut graph, index) = instances(doc, bindings, patch_policy)?;
     graph.add_projects(take_map(&mut root, "importers")?);
     let wanted = graph.shorten(&index)?;
     graph.disambiguate(doc, &index, &wanted)?;

@@ -25,7 +25,7 @@ impl Instances {
                 entries(record, PEERS).map(move |(name, _)| (package, name.as_str()))
             }))
         };
-        let patches = patch::index(document, None);
+        let patches = patch::index_with_policy(document, self.patch_policy);
         // The hash threshold belongs to the file. Limit expansion separately:
         // repeated references can double the length at every layer of a DAG.
         let mut remaining = crate::yaml::v13::EXPANSION_LIMIT;

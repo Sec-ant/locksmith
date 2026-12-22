@@ -2,7 +2,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{
-    DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
+    DEPENDENCIES, Policy, Traversal, check_importer_rules, check_package_record, closure_all_refs,
     closure_with_snapshots, reachable_refs, section,
 };
 use crate::{
@@ -16,16 +16,16 @@ pub(crate) fn complete(
     document: &mut Value,
     kind: DocumentKind,
     baseline: Option<&Value>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
     conflicts: &mut Vec<crate::Conflict>,
 ) -> Result<(), LockfileError> {
     if conflicts.iter().all(|conflict| {
         conflict.path.len() == 2 && ["packages", "snapshots"].contains(&conflict.path[0].as_str())
     }) {
         if let Some(baseline) = baseline {
-            prune_scoped(document, kind, baseline, config)?;
+            prune_scoped(document, kind, baseline, policy)?;
         } else {
-            prune(document, kind, config)?;
+            prune(document, kind, policy)?;
         }
         conflicts.retain(|conflict| {
             document
@@ -40,22 +40,23 @@ pub(crate) fn complete(
 pub(crate) fn prune(
     document: &mut Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
 ) -> Result<(), LockfileError> {
-    let (snaps, pkgs, _) = closure_all_refs(document, kind, config)?;
+    let (snaps, pkgs, _) = closure_all_refs(document, kind, policy.patches)?;
     let drop_snaps = collect_unreached(document, "snapshots", &snaps);
     let drop_pkgs = collect_unreached(document, "packages", &pkgs);
-    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, policy.workspace)
 }
 
 /// Prune all unreachable `snapshots` and `packages` from `importers`, refreshing
 /// optional flags on `Project` documents. Returns whether any record was removed.
-pub(crate) fn prune_orphans(
+pub(crate) fn prune_orphans<'cfg>(
     document: &mut Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<bool, LockfileError> {
-    let (snaps, pkgs, saw_optional) = closure_all_refs(document, kind, config)?;
+    let policy = policy.into();
+    let (snaps, pkgs, saw_optional) = closure_all_refs(document, kind, policy.patches)?;
     let drop_snaps = collect_unreached(document, "snapshots", &snaps);
     let drop_pkgs = collect_unreached(document, "packages", &pkgs);
     let has_orphans = !drop_snaps.is_empty() || !drop_pkgs.is_empty();
@@ -73,7 +74,7 @@ pub(crate) fn prune_orphans(
             clear_optional_flags(document, live_snaps.as_ref());
         }
     }
-    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)?;
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, policy.workspace)?;
     Ok(has_orphans)
 }
 
@@ -303,13 +304,18 @@ fn clear_optional_flags(document: &mut Value, live: Option<&HashSet<String>>) {
 
 /// Retaining old orphans also retains the records they reference. This avoids
 /// unrelated cleanup while still removing records orphaned by the selected edit.
-pub(crate) fn prune_scoped(
+pub(crate) fn prune_scoped<'cfg>(
     document: &mut Value,
     kind: DocumentKind,
     baseline: &Value,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<(), LockfileError> {
-    prune_scoped_to(document, kind, OrphanScope::Baseline(baseline), config)
+    prune_scoped_to(
+        document,
+        kind,
+        OrphanScope::Baseline(baseline),
+        policy.into(),
+    )
 }
 
 enum OrphanScope<'a> {
@@ -324,13 +330,14 @@ fn prune_scoped_to(
     document: &mut Value,
     kind: DocumentKind,
     scope: OrphanScope<'_>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
 ) -> Result<(), LockfileError> {
     let baseline_doc = match &scope {
         OrphanScope::Baseline(baseline) => Some(*baseline),
         OrphanScope::Compatible { .. } => None,
     };
-    let (reached_snaps, reached_pkgs, saw_optional) = closure_all_refs(document, kind, config)?;
+    let (reached_snaps, reached_pkgs, saw_optional) =
+        closure_all_refs(document, kind, policy.patches)?;
     let mut drop_snaps = collect_unreached(document, "snapshots", &reached_snaps);
     let mut drop_pkgs = collect_unreached(document, "packages", &reached_pkgs);
     // If nothing in `document` is unreachable and every baseline snapshot/package is
@@ -361,7 +368,8 @@ fn prune_scoped_to(
             if skip_baseline {
                 (BTreeSet::new(), BTreeSet::new())
             } else {
-                let (before_snaps, before_pkgs, _) = closure_all_refs(baseline, kind, config)?;
+                let (before_snaps, before_pkgs, _) =
+                    closure_all_refs(baseline, kind, policy.patches)?;
                 (
                     collect_unreached_set(baseline, "snapshots", &before_snaps),
                     collect_unreached_set(baseline, "packages", &before_pkgs),
@@ -387,7 +395,7 @@ fn prune_scoped_to(
             kind,
             &BTreeSet::new(),
             &old_snapshots,
-            config,
+            policy.patches,
         )?;
         drop_snaps.retain(|k| !retained.snapshots.contains(k));
         drop_pkgs.retain(|k| !retained.packages.contains(k));
@@ -409,7 +417,7 @@ fn prune_scoped_to(
         }
         drop_pkgs.retain(|k| !old_packages.contains(k));
     }
-    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, policy.workspace)
 }
 
 /// An installed-graph retry starts with a different source of records from a
@@ -576,7 +584,7 @@ pub(crate) fn restore_baseline_orphans(
             snapshots: roots,
             packages,
         },
-        config,
+        config.into(),
     )
 }
 

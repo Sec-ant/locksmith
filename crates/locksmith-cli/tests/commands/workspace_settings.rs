@@ -437,6 +437,43 @@ fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
 }
 
 #[test]
+fn standalone_validation_uses_the_full_pnpm_version_for_patch_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let doc = json!({"lockfileVersion":"9.0",
+        "patchedDependencies":{"lib@>=1.0.0 <1.0.9007199254740991":"selected"},
+        "importers":{".":{"dependencies":{"lib":{"specifier":"1.1.0","version":"1.1.0"}}}},
+        "packages":{"lib@1.1.0":{"resolution":{}}},"snapshots":{"lib@1.1.0":{}}
+    });
+    for text in [
+        doc.to_string(),
+        with_recorded_manager("12.29.0", &doc.to_string()),
+    ] {
+        write_input(root, "pnpm-lock.yaml", text);
+        for (args, status) in [
+            (&["validate"][..], 1),
+            (&["validate", "--pnpm-version", "12.29.0"], 1),
+            (&["validate", "--pnpm-version", "12.30.1"], 0),
+        ] {
+            let output = Command::new(CLI)
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "{args:?}: {}",
+                report(&output)
+            );
+            if status == 1 {
+                assert!(report(&output).contains("patchedDependencies"));
+            }
+        }
+    }
+}
+
+#[test]
 fn validate_compares_patch_declarations_and_contents() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

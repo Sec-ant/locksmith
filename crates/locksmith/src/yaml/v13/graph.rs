@@ -16,6 +16,7 @@ pub(super) struct Instances {
     pub(super) nodes: Vec<(String, Value)>,
     pub(super) packages: HashMap<String, std::ops::Range<usize>>,
     pub(super) roots: usize,
+    pub(super) patch_policy: crate::model::patch::RangePolicy,
 }
 
 pub(super) type Targets = Vec<BTreeMap<String, usize>>;

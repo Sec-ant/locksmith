@@ -202,6 +202,10 @@ fn converge_project(
     file_roots: Option<crate::FileRoots<'_>>,
     reads_packages: bool,
 ) -> Result<Lockfile, LockfileError> {
+    let selected_base =
+        baseline.for_workspace(options.baseline_configuration.or(options.configuration))?;
+    let selected_candidate = candidate.for_workspace(options.configuration)?;
+    let (baseline, candidate) = (selected_base.as_ref(), selected_candidate.as_ref());
     let empty_recorded = BTreeSet::new();
     let inferred;
     let hook = if reads_packages && let Some(installed) = candidate.project() {

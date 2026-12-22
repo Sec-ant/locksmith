@@ -131,9 +131,11 @@ impl Bindings {
         &mut self,
         kind: DocumentKind,
         doc: &mut Value,
+        patch_policy: crate::model::patch::RangePolicy,
         duplicate: fn(&str) -> LockfileError,
     ) -> Result<()> {
-        if let Some(bindings) = super::write::rekey(doc, self.table(kind), duplicate)? {
+        if let Some(bindings) = super::write::rekey(doc, self.table(kind), patch_policy, duplicate)?
+        {
             self.0.insert(kind, Arc::new(bindings));
         }
         Ok(())

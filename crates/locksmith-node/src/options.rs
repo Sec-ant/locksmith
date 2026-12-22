@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::diagnostic::{self, Result};
 use locksmith::{
-    Lockfile, LockfileError, PeerRules, PeerVersionMatching, RegistryMetadata, RegistryRequest,
-    Value, WorkspaceConfig,
+    Lockfile, LockfileError, PeerRules, RegistryMetadata, RegistryRequest, Value, WorkspaceConfig,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
@@ -25,6 +24,20 @@ pub(super) struct Validate {
     canonical: bool,
     #[serde(default)]
     pnpm_major: Option<u64>,
+    pnpm_version: Option<locksmith::Version>,
+}
+
+fn select_runner(lock: Lockfile, version: Option<&locksmith::Version>) -> Result<Lockfile> {
+    match version {
+        Some(version) => lock.with_pnpm_version(version),
+        None => Ok(lock),
+    }
+}
+
+impl Validate {
+    pub(super) fn select(&self, lock: Lockfile) -> Result<Lockfile> {
+        select_runner(lock, self.pnpm_version.as_ref())
+    }
 }
 
 impl From<Validate> for locksmith::ValidateOptions {
@@ -344,7 +357,7 @@ pub(super) struct PeerOptions {
 }
 
 impl PeerOptions {
-    fn rules(&self, lock: &Lockfile) -> Result<PeerRules> {
+    fn policy(&self, lock: Lockfile) -> Result<(Lockfile, PeerRules)> {
         let empty = json!({});
         let raw = self.configuration.as_ref().unwrap_or(&empty);
         let config = WorkspaceConfig::from_pnpm_context(
@@ -352,23 +365,25 @@ impl PeerOptions {
             self.manifests.as_ref().and_then(|ms| ms.get(".")),
             lock.recorded_pnpm_version(),
         )?;
-        let matching = PeerVersionMatching::for_pnpm(config.pnpm_version.as_ref());
-        PeerRules::from_pnpm(raw, matching)
+        Ok((
+            select_runner(lock, config.pnpm_version.as_ref())?,
+            config.peer_rules,
+        ))
     }
 
-    pub(super) fn peers(self, lock: &Lockfile) -> Result<Vec<Value>> {
+    pub(super) fn peers(self, lock: Lockfile) -> Result<Vec<Value>> {
+        let (lock, rules) = self.policy(lock)?;
         lock.validate(locksmith::ValidateOptions::default())?;
-        let rules = self.rules(lock)?;
         Ok(diagnostic::peers(locksmith::inspect_peers(
-            lock,
+            &lock,
             &rules,
             self.manifests.as_ref(),
         )))
     }
 
-    pub(super) fn report(self, lock: &Lockfile) -> Result<BTreeMap<String, Value>> {
-        let rules = self.rules(lock)?;
-        let report = locksmith::inspect(lock, &rules, self.manifests.as_ref())?;
+    pub(super) fn report(self, lock: Lockfile) -> Result<BTreeMap<String, Value>> {
+        let (lock, rules) = self.policy(lock)?;
+        let report = locksmith::inspect(&lock, &rules, self.manifests.as_ref())?;
         let Value::Object(report) = json!(report) else {
             unreachable!("inspection serializes as an object")
         };

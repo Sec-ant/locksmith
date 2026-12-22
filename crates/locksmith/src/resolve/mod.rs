@@ -141,7 +141,7 @@ pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], Lo
 
 pub(crate) fn resolve_project(
     locks: [&Lockfile; 3],
-    projects: [&Value; 3],
+    projects: Option<[&Value; 3]>,
     context: &MergeContext<'_>,
     directories: directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
@@ -263,7 +263,7 @@ pub(crate) fn converge_upgrade(
 enum Bootstrap<'a> {
     Select(MergeSelection<'a>),
     Migration,
-    ProjectOnly([&'a Value; 3]),
+    ProjectOnly(Option<[&'a Value; 3]>),
 }
 
 // An alternate input can supply missing evidence. Once providers have settled,
@@ -313,11 +313,15 @@ fn resolve_sources(
             return Err(LockfileError::InvalidManifest(id.clone()));
         }
     }
+    let [base, ours, theirs] =
+        std::array::from_fn(|i| locks[i].for_workspace(Some(context.configurations[i])));
+    let selected = [base?, ours?, theirs?];
+    let locks = selected.each_ref().map(|lock| lock.as_ref());
     let original = project_documents(locks)?;
     let (docs, selected) = match bootstrap {
         Bootstrap::Select(selection) => (original, selection.bootstrap),
         Bootstrap::Migration => (original, Some(Source::Theirs as usize)),
-        Bootstrap::ProjectOnly(projects) => (projects, None),
+        Bootstrap::ProjectOnly(projects) => (projects.unwrap_or(original), None),
     };
     let mut order = [
         context.target.index(),
@@ -537,6 +541,13 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        if let Some(version) = &context.configuration.pnpm_version
+            && result
+                .project()
+                .is_some_and(|doc| doc.get("patchedDependencies").is_some())
+        {
+            result = result.with_pnpm_version(version)?;
+        }
         if let Bootstrap::Select(selection) = bootstrap {
             result.merge_assembled_peer_bindings(locks)?;
             preferences
@@ -845,7 +856,11 @@ fn finalize_project(
         },
     )?
     .apply(output);
-    graph::prune(output, DocumentKind::Project, Some(context.configuration))?;
+    graph::prune(
+        output,
+        DocumentKind::Project,
+        Some(context.configuration).into(),
+    )?;
     if let Some(times) = metadata::publication_times(
         output,
         branch_order.map(|i| docs[i]),

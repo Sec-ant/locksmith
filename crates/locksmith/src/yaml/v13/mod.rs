@@ -13,7 +13,10 @@ mod projects;
 mod write;
 pub(crate) use write::projected_selections;
 
-use crate::{LockfileError, Map, Value, model::schema};
+use crate::{
+    LockfileError, Map, Value,
+    model::{patch, schema},
+};
 use graph::Instances;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,7 +86,7 @@ pub(super) struct Hints {
 
 const EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
 
-pub(super) fn decode(root: &mut Object) -> Result<Hints> {
+pub(super) fn decode(root: &mut Object, patch_policy: patch::RangePolicy) -> Result<Hints> {
     for field in ["importers", "snapshots"].into_iter().chain(RECORDS) {
         if root.contains_key(field) {
             return Err(invalid(format!("unexpected top-level {field}")));
@@ -106,7 +109,10 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
                 .any(|project| project.get("dependenciesMeta").is_some())
         });
     let projects = projects::expand(root)?;
-    let mut graph = Instances::default();
+    let mut graph = Instances {
+        patch_policy,
+        ..Default::default()
+    };
     let mut packages = Object::new();
     let mut separate_specifiers = BTreeSet::new();
     let mut remaining = EXPANSION_LIMIT;
@@ -171,10 +177,16 @@ pub(crate) fn render(
     kind: crate::DocumentKind,
     sources: &[std::sync::Arc<super::source::Source>],
     bindings: &Bindings,
+    patch_policy: patch::RangePolicy,
     out: &mut String,
 ) -> Result<()> {
     flow::render(
-        write::encode(doc, &hints(kind, sources), bindings.table(kind))?,
+        write::encode(
+            doc,
+            &hints(kind, sources),
+            bindings.table(kind),
+            patch_policy,
+        )?,
         out,
     );
     Ok(())

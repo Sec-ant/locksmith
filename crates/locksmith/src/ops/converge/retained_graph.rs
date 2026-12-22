@@ -37,7 +37,7 @@ pub(super) fn from_edges(
         adopted,
         None,
         &candidate_peers,
-        options.configuration,
+        donor.graph_policy(options.configuration),
     )?;
     let default_config = crate::WorkspaceConfig::default();
     let crate::resolve::ordinary::ChildEdits {
@@ -75,7 +75,7 @@ pub(super) fn from_edges(
         retained,
         graph::section(baseline, "importers").map(|m| (m, unchanged)),
         &baseline_peers,
-        options.baseline_configuration.or(options.configuration),
+        base.graph_policy(options.baseline_configuration.or(options.configuration)),
     )?;
     let snapshots = [baseline, current].map(|doc| graph::section(doc, "snapshots"));
     let mut conflicts = Vec::new();
@@ -523,6 +523,7 @@ pub(super) fn from_edges(
         generated::retain_unwitnessed(&mut rebound_conflicts, [original_lock, donor], &result);
     }
     conflicts.extend(rebound_conflicts);
+    let policy = result.graph_policy(options.configuration);
     let output = result
         .document_mut(DocumentKind::Project)
         .expect("assembled project");
@@ -540,11 +541,11 @@ pub(super) fn from_edges(
         output,
         DocumentKind::Project,
         (!options.no_orphans).then_some(original),
-        options.configuration,
+        policy,
         &mut conflicts,
     )?;
     if options.no_orphans {
-        graph::prune_orphans(output, DocumentKind::Project, options.configuration)?;
+        graph::prune_orphans(output, DocumentKind::Project, policy)?;
     }
     let mut node_checks = Vec::new();
     for (retired, ranges, conflict) in peer_choices {

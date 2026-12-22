@@ -403,25 +403,59 @@ pub(crate) fn desired_hash<'a>(
     docs: [&Value; 4],
     config: &crate::WorkspaceConfig,
 ) -> Result<Option<&'a str>, CompetingPatches> {
-    select_hash(key, metadata, docs, None, legacy_bounds(config))
+    select_hash(
+        key,
+        metadata,
+        docs,
+        None,
+        RangePolicy::for_version(config.pnpm_version.as_ref()),
+    )
 }
 
-fn legacy_bounds(config: &crate::WorkspaceConfig) -> bool {
-    let runner = config.runner_semantics();
-    runner.native_resolver() && !runner.npm_compatible_ranges()
+/// The same lockfile format can use native or npm-compatible patch selectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RangePolicy {
+    #[default]
+    Unspecified,
+    Native,
+    Npm,
+}
+
+impl RangePolicy {
+    pub(crate) fn for_version(version: Option<&node_semver::Version>) -> Self {
+        let runner = crate::RunnerSemantics::for_version(version);
+        if version.is_none() {
+            Self::Unspecified
+        } else if runner.native_resolver() && !runner.npm_compatible_ranges() {
+            Self::Native
+        } else {
+            Self::Npm
+        }
+    }
+
+    pub(crate) fn with_config(self, config: Option<&crate::WorkspaceConfig>) -> Self {
+        match config.and_then(|c| c.pnpm_version.as_ref()) {
+            Some(version) => Self::for_version(Some(version)),
+            None => self,
+        }
+    }
 }
 
 pub(crate) struct PatchIndex<'a> {
     by_name: HashMap<&'a str, Vec<(&'a str, &'a Value)>>,
-    legacy_native_bounds: bool,
+    policy: RangePolicy,
 }
 
 pub(crate) fn index<'a>(
     document: &'a Value,
     config: Option<&crate::WorkspaceConfig>,
 ) -> PatchIndex<'a> {
+    index_with_policy(document, RangePolicy::Unspecified.with_config(config))
+}
+
+pub(crate) fn index_with_policy(document: &Value, policy: RangePolicy) -> PatchIndex<'_> {
     let mut index = PatchIndex {
-        legacy_native_bounds: config.is_some_and(legacy_bounds),
+        policy,
         by_name: HashMap::new(),
     };
     for (selector, patch) in document
@@ -431,9 +465,11 @@ pub(crate) fn index<'a>(
         .flatten()
     {
         let (name, range) = pin::selector(selector);
-        if let Some(range) = range {
-            index.by_name.entry(name).or_default().push((range, patch));
-        }
+        index
+            .by_name
+            .entry(name)
+            .or_default()
+            .push((range.unwrap_or("*"), patch));
     }
     index
 }
@@ -444,7 +480,7 @@ pub(crate) fn desired_hash_with_index<'a>(
     docs: [&Value; 4],
     index: &PatchIndex<'a>,
 ) -> Result<Option<&'a str>, CompetingPatches> {
-    select_hash(key, metadata, docs, Some(index), index.legacy_native_bounds)
+    select_hash(key, metadata, docs, Some(index), index.policy)
 }
 
 fn select_hash<'a>(
@@ -452,7 +488,7 @@ fn select_hash<'a>(
     metadata: &'a Value,
     docs: [&Value; 4],
     index: Option<&PatchIndex<'a>>,
-    legacy_native_bounds: bool,
+    policy: RangePolicy,
 ) -> Result<Option<&'a str>, CompetingPatches> {
     let package = pin::package_key(key);
     let Some(patches) = metadata
@@ -486,73 +522,80 @@ fn select_hash<'a>(
     if declared.is_none()
         && let Some((name, version)) = package.rsplit_once('@')
     {
-        let native_version = version.parse::<node_semver::Version>().ok();
-        let matches = |(range, patch): (&str, &'a Value)| {
-            // A loose parse can silently discard a comparator above the old
-            // numeric limit. Match the complete npm range in that domain.
-            if !legacy_native_bounds
-                && (native_version.is_none()
-                    || super::manifest::NpmRange::may_have_wide_bounds(range))
-                && let Some(wide) = super::manifest::NpmRange::parse(range)
-                    .filter(|r| native_version.is_none() || r.has_wide_bounds())
-            {
-                let version = super::manifest::parse_npm_version(version)?;
-                return wide.satisfies(&version).then_some((None, patch));
+        declared = match index {
+            Some(index) => {
+                let Some(rules) = index.by_name.get(name) else {
+                    return Ok(None);
+                };
+                select_release(version, policy, rules.iter().copied())?
             }
-            // pnpm 12.30 permits build metadata on partial selectors.
-            let range = if range.contains('+') {
-                super::manifest::native_strict_range(range)?
-            } else {
-                range.parse::<node_semver::Range>().ok()?
-            };
-            native_version
-                .as_ref()
-                .is_some_and(|v| v.satisfies(&range))
-                .then_some((Some(range), patch))
+            None => select_release(
+                version,
+                policy,
+                patches.iter().filter_map(|(selector, patch)| {
+                    let (package, range) = pin::selector(selector);
+                    (package == name).then_some((range.unwrap_or("*"), patch))
+                }),
+            )?,
         };
-        let matching: Vec<_> = match index {
-            Some(index) => index
-                .by_name
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter_map(matches)
-                .collect(),
-            None => patches
-                .iter()
-                .filter_map(|(selector, patch)| {
-                    let range = selector.strip_prefix(name)?.strip_prefix('@')?;
-                    matches((range, patch))
-                })
-                .collect(),
-        };
-        if matching.is_empty() {
-            declared = patches.get(name);
-        } else if let [(_, patch)] = matching.as_slice() {
-            declared = Some(*patch);
-        } else {
-            // A range outside the old parser's domain requires a unique
-            // match, as in pnpm 12.30. Retain precedence for legacy ranges.
-            let mut narrowest = matching
-                .iter()
-                .filter(|(range, _)| {
-                    matching.iter().all(|(other, _)| {
-                        other
-                            .as_ref()
-                            .zip(range.as_ref())
-                            .is_some_and(|(a, b)| a.allows_all(b))
-                    })
-                })
-                .map(|(_, patch)| *patch);
-            declared = narrowest.next();
-            if declared.is_none() || narrowest.any(|p| Some(p) != declared) {
-                return Err(CompetingPatches);
-            }
-        }
     }
-    let declared = declared.and_then(|v| v.as_str().or_else(|| v.get("hash")?.as_str()));
-    Ok(declared)
+    Ok(declared.and_then(|v| v.as_str().or_else(|| v.get("hash")?.as_str())))
+}
+
+/// Exact pins take precedence. Only a literal star (or a bare package name)
+/// is a fallback. Two matching ranges require an explicit pin in pnpm.
+fn select_release<'a>(
+    version: &str,
+    policy: RangePolicy,
+    rules: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> Result<Option<&'a Value>, CompetingPatches> {
+    let npm = (policy != RangePolicy::Native)
+        .then(|| super::manifest::parse_npm_version(version))
+        .flatten();
+    let native = (policy != RangePolicy::Npm)
+        .then(|| version.parse::<node_semver::Version>().ok())
+        .flatten();
+    let mut wildcard = None;
+    let mut matched = None;
+    let mut legacy_only = None;
+    for (range, patch) in rules {
+        if range.trim() == "*" {
+            wildcard = Some(patch);
+            continue;
+        }
+        if super::manifest::npm_version_valid(range) {
+            // Before 12.30 the native resolver looked up the original
+            // spelling of the exact version, including a leading v.
+            if npm.is_some()
+                && range.strip_prefix('v').unwrap_or(range)
+                    == version.strip_prefix('v').unwrap_or(version)
+            {
+                return Ok(Some(patch));
+            }
+            continue;
+        }
+        // A pre-12.30 native runner can drop a large comparator. Without a
+        // runner pin, keep those matches separate from complete npm matches.
+        let slot = if npm.as_ref().is_some_and(|v| {
+            super::manifest::NpmRange::parse(range).is_some_and(|r| r.satisfies(v))
+        }) {
+            &mut matched
+        } else if native.as_ref().is_some_and(|v| {
+            range
+                .parse::<node_semver::Range>()
+                .is_ok_and(|r| v.satisfies(&r))
+        }) {
+            &mut legacy_only
+        } else {
+            continue;
+        };
+        *slot = Some(if slot.is_some() {
+            Err(CompetingPatches)
+        } else {
+            Ok(patch)
+        });
+    }
+    Ok(matched.or(legacy_only).transpose()?.or(wildcard))
 }
 
 pub(crate) fn records(

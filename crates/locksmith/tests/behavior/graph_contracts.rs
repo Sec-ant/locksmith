@@ -903,8 +903,21 @@ fn pnpm_12_30_checks_patch_identifiers_and_detailed_entries() {
     ] {
         assert!(settings("12.30.1", bad.clone()).is_err(), "{bad}");
     }
+    // A recorded hash alone cannot authorize a binding to an invalid selector.
+    let invalid = lock(json!({"lockfileVersion":"9.0","importers":{".":{}},
+        "patchedDependencies":{"lib@x.1.0":"selected"},
+        "packages":{"lib@1.1.0":{"resolution":{}}},"snapshots":{"lib@1.1.0(patch_hash=selected)":{}}}));
+    assert!(matches!(
+        invalid
+            .with_pnpm_version(&"12.30.1".parse().unwrap())
+            .unwrap()
+            .validate(Default::default()),
+        Err(LockfileError::InvalidGraph(_))
+    ));
     for (selector, version, patched) in [
         ("lib@1.2+build", "1.2.3", true),
+        ("lib@==*", "1.1.0", true),
+        ("lib@1.0.0 - 2.0.0 +build", "1.1.0", true),
         ("lib@^1.0.900719925474100", "1.1.0", true),
         ("lib@^1.0.900719925474100+build", "1.1.0", true),
         ("lib@^1.0.900719925474100", "1.0.0", false),
@@ -923,7 +936,307 @@ fn pnpm_12_30_checks_patch_identifiers_and_detailed_entries() {
         let input = lock(json!({"lockfileVersion":"9.0","importers":{".":{}},
             "patchedDependencies":{selector:"selected"},
             "packages":{key:{"resolution":{}}},"snapshots":{reference:{}}}));
-        input.validate(Default::default()).unwrap();
+        input
+            .with_pnpm_version(&"12.30.1".parse().unwrap())
+            .unwrap()
+            .validate(Default::default())
+            .unwrap();
+    }
+}
+
+#[test]
+fn standalone_validation_and_closures_use_the_bootstrap_patch_policy() {
+    let selector = "lib@>=1.0.0 <1.0.9007199254740991";
+    let compact = json!({"lockfileVersion":"13.0","settings":{"patchedDependencies":{selector:"selected"}},
+        "projects":{".":{"dependencies":{"lib":"1.1.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}
+    });
+    let project = |patched: bool| {
+        let reference = if patched {
+            "1.1.0(patch_hash=selected)"
+        } else {
+            "1.1.0"
+        };
+        json!({"lockfileVersion":"9.0","patchedDependencies":{selector:"selected"},
+            "importers":{".":{"dependencies":{"lib":{"specifier":"1.1.0","version":reference}}}},
+            "packages":{"lib@1.1.0":{"resolution":{"integrity":"sha512-lib"}}},
+            "snapshots":{format!("lib@{reference}"):{}}
+        })
+    };
+    for (version, applied) in [("12.29.0", true), ("12.30.1", false)] {
+        let manager = format!("pnpm@{version}");
+        let env = json!({"lockfileVersion":"9.0",
+            "importers":{".":{"packageManagerDependencies":{"pnpm":{"specifier":version,"version":version}}}},
+            "packages":{&manager:{"resolution":{}}},"snapshots":{&manager:{}}
+        });
+        let read = |doc: &serde_json::Value| {
+            Lockfile::parse(&format!("---\n{env}\n---\n{doc}\n")).unwrap()
+        };
+        let expected = if applied {
+            "lib@1.1.0(patch_hash=selected)"
+        } else {
+            "lib@1.1.0"
+        };
+        for document in [&project(applied), &compact] {
+            let lock = read(document);
+            lock.validate(Default::default()).unwrap();
+            let closure = lock.dependency_closure(".").unwrap();
+            assert_eq!(closure.snapshots, BTreeSet::from([expected.to_owned()]));
+            assert_eq!(closure, lock.workspace_closure().unwrap());
+            let merged = merge(&lock, &lock, &lock, None).unwrap();
+            assert_eq!(merged.workspace_closure().unwrap(), closure);
+            let rendered = lock
+                .to_yaml(locksmith::FormatOptions {
+                    canonical: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                Lockfile::parse(&rendered).unwrap().project(),
+                lock.project()
+            );
+        }
+        let wrong = read(&project(!applied));
+        assert!(matches!(
+            wrong.validate(Default::default()),
+            Err(LockfileError::InvalidGraph(_))
+        ));
+        assert!(wrong.dependency_closure(".").is_err());
+        assert!(wrong.workspace_closure().is_err());
+    }
+    assert!(lock(project(false)).validate(Default::default()).is_err());
+    lock(project(true)).validate(Default::default()).unwrap();
+}
+
+#[test]
+fn patch_matching_prefers_exact_then_one_range_then_a_literal_wildcard() {
+    let select = |runner: &str, selectors, hash: &str| {
+        let input = lock(json!({"lockfileVersion":"9.0","importers":{".":{}},
+            "patchedDependencies":selectors,
+            "packages":{"lib@1.1.0":{"resolution":{}}},
+            "snapshots":{format!("lib@1.1.0(patch_hash={hash})"):{}}
+        }));
+        input
+            .with_pnpm_version(&runner.parse().unwrap())
+            .unwrap()
+            .validate(Default::default())
+    };
+    let exact = json!({"lib@>=1":"range","lib@v1.1.0":"exact"});
+    select("12.29.0", exact.clone(), "range").unwrap();
+    select("12.30.1", exact, "exact").unwrap();
+    select("12.30.1", json!({"lib@*":"all","lib@==*":"range"}), "range").unwrap();
+    for runner in ["12.29.0", "12.30.1"] {
+        select(runner, json!({"lib@*":"all","lib@^2":"other"}), "all").unwrap();
+        select(
+            runner,
+            json!({"lib@>=1":"range","lib@1.1.0+build":"other"}),
+            "range",
+        )
+        .unwrap();
+        let overlapping = json!({"lib@>=1":"broad","lib@^1":"narrow"});
+        assert!(matches!(
+            select(runner, overlapping, "narrow"),
+            Err(LockfileError::InvalidGraph(_))
+        ));
+    }
+}
+
+#[test]
+fn disjoint_patch_ranges_do_not_compete_during_compact_decoding() {
+    let compact = json!({"lockfileVersion":"13.0",
+        "settings":{"patchedDependencies":{
+            "lib@>=1.0.0 <1.0.9007199254740991":"below",
+            "lib@>=1.0.9007199254740991":"above"
+        }},
+        "projects":{".":{"dependencies":{"lib":"1.1.0"}},"older":{"dependencies":{"lib":"0.9.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib"},"lib@0.9.0":{"integrity":"sha512-older"}}
+    });
+    let raw = compact.to_string();
+    let input = Lockfile::parse(&raw).unwrap();
+    assert_eq!(
+        input.dependency_closure("older").unwrap().snapshots,
+        BTreeSet::from(["lib@0.9.0".to_owned()])
+    );
+    let selected = input
+        .with_pnpm_version(&"12.30.1".parse().unwrap())
+        .unwrap();
+    selected.validate(Default::default()).unwrap();
+    assert_eq!(
+        selected.dependency_closure(".").unwrap().snapshots,
+        BTreeSet::from(["lib@1.1.0(patch_hash=above)".to_owned()])
+    );
+    assert_eq!(selected.to_yaml(Default::default()).unwrap(), raw);
+}
+
+#[test]
+fn a_compact_lock_without_a_bootstrap_uses_the_workspace_patch_selection() {
+    let selector = "lib@>=1.0.0 <1.0.9007199254740991";
+    let hash = "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee";
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"1.1.0"}}))]);
+    let patches = BTreeMap::from([("lib.patch".into(), "old\n".into())]);
+    let compact = json!({"lockfileVersion":"13.0",
+        "settings":{"autoDedupe":false,"autoInstallPeers":true,"excludeLinksFromLockfile":false,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"linkWorkspacePackages":false,"patchedDependencies":{selector:hash}},
+        "projects":{".":{"dependencies":{"lib":"1.1.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}});
+    let raw = compact.to_string();
+    let lock = Lockfile::parse(&raw).unwrap();
+    for (runner, applied) in [("12.29.0", true), ("12.30.1", false)] {
+        let version = runner.parse().unwrap();
+        let config = locksmith::WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"},"patchedDependencies":{selector:"lib.patch"}}),
+            &version,
+        )
+        .unwrap();
+        let selected = lock.clone().with_pnpm_version(&version).unwrap();
+        assert_eq!(selected.to_yaml(Default::default()).unwrap(), raw);
+        assert!(
+            selected
+                .validate(locksmith::ValidateOptions {
+                    canonical: true,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        let expected = if applied {
+            format!("lib@1.1.0(patch_hash={hash})")
+        } else {
+            "lib@1.1.0".into()
+        };
+        assert_eq!(
+            selected.workspace_closure().unwrap().snapshots,
+            BTreeSet::from([expected])
+        );
+        lock.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+        let merged = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&locksmith::MergeContext {
+                target: locksmith::MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        let repaired = locksmith::repair(
+            &raw,
+            &locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        let converged = locksmith::converge(
+            &lock,
+            &lock,
+            &[],
+            locksmith::ConvergeOptions {
+                configuration: Some(&config),
+                patches: Some(&patches),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for output in [merged, repaired, converged] {
+            assert_eq!(
+                output.workspace_closure().unwrap(),
+                selected.workspace_closure().unwrap()
+            );
+            let text = output
+                .to_yaml(locksmith::FormatOptions {
+                    canonical: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let read = Lockfile::parse(&text)
+                .unwrap()
+                .with_pnpm_version(&version)
+                .unwrap();
+            assert_eq!(read.project(), selected.project());
+        }
+    }
+}
+
+#[test]
+fn compact_parent_patch_bindings_can_restore_a_missing_snapshot() {
+    let selector = "lib@>=1.0.0 <1.0.9007199254740991";
+    let hash = "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee";
+    let config = locksmith::WorkspaceConfig::from_pnpm_version(
+        &json!({"patchedDependencies":{selector:"lib.patch"}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"lib":"1.1.0","host":"1.0.0"}}),
+    )]);
+    let patches = BTreeMap::from([("lib.patch".into(), "old\n".into())]);
+    let parent = lock(json!({"lockfileVersion":"13.0",
+        "settings":{"autoDedupe":false,"autoInstallPeers":true,"excludeLinksFromLockfile":false,"dedupeInjectedDeps":true,"dedupePeerDependents":true,"linkWorkspacePackages":false,"patchedDependencies":{selector:hash}},
+        "projects":{".":{"dependencies":{"lib":"1.1.0","host":"1.0.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib","dependencies":{"host":"1.0.0"}},
+            "host@1.0.0":{"integrity":"sha512-host"}}}));
+    let current = json!({"lockfileVersion":"9.0","patchedDependencies":{selector:hash},
+        "importers":{".":{"dependencies":{"lib":{"specifier":"1.1.0","version":"1.1.0"},"host":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"lib@1.1.0":{"resolution":{"integrity":"sha512-lib"}},
+            "host@1.0.0":{"resolution":{"integrity":"sha512-host"}}},
+        "snapshots":{"host@1.0.0":{}}
+    });
+    let key = "lib@1.1.0";
+    let duplicated = format!(
+        "lockfileVersion: '9.0'\nsnapshots:\n  {key}: {{dependencies: {{host: 1.0.0}}}}\n  {key}: {{dependencies: {{host: 2.0.0}}}}\n"
+    );
+    for source in [
+        &parent
+            .clone()
+            .with_pnpm_version(&"12.30.1".parse().unwrap())
+            .unwrap(),
+        &parent,
+    ] {
+        let restored = locksmith::repair(
+            &current.to_string(),
+            &locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[(source, &config)],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            restored.project().unwrap()["snapshots"][key]["dependencies"]["host"],
+            "1.0.0"
+        );
+        locksmith::RepairInput::parse_with_merge_witness(
+            &duplicated,
+            [source; 3],
+            &locksmith::MergeContext {
+                target: locksmith::MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            },
+        )
+        .unwrap();
     }
 }
 

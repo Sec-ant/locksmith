@@ -64,6 +64,10 @@ pub(super) fn run(
     // Inspection uses effective peer policy and reads linked provider versions from disk.
     crate::hooks::Hooks::working(&mut project, &dir, workspace_root, depth, ui)?;
     let rules = PeerRules::from_pnpm(&project.config, matching)?;
+    let lock = match project.pnpm_version.as_ref() {
+        Some(version) => lock.with_pnpm_version(version)?,
+        None => lock,
+    };
     let mut manifests = BTreeMap::new();
     for id in lock.linked_peer_projects() {
         // A provider manifest is optional version evidence. Keep unrelated
