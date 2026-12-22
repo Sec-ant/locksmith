@@ -415,3 +415,84 @@ fn a_retained_reader_loads_the_complete_new_session_adapter() {
         native.project().unwrap()["packages"]["adapter@2.0.0"]
     );
 }
+
+#[test]
+fn recovering_a_linked_session_keeps_the_linters_explicit_parser_upgrade() {
+    let overrides = json!({"linter>parser":"*"});
+    let config = locksmith::WorkspaceConfig::from_pnpm(&json!({"overrides":overrides})).unwrap();
+    // The reader loads the shared parser either directly or through a linter
+    // whose optional console peer becomes available in the installation.
+    for through_linter in [false, true] {
+        let [(base, before), (installed, after)] = [false, true].map(|fresh| {
+            let (lock, mut manifest) = source(fresh, true);
+            let mut doc = lock.project().unwrap().clone();
+            let parser = if fresh { "2.0.0" } else { "1.0.0" };
+            let linter = if fresh {
+                "1.0.0(console@1.0.0)"
+            } else {
+                "1.0.0"
+            };
+            doc["overrides"] = overrides.clone();
+            manifest["dependencies"]["parser"] = parser.into();
+            manifest["dependencies"]["linter"] = "1.0.0".into();
+            let root = &mut doc["importers"]["."]["dependencies"];
+            root["parser"] = json!({"specifier":parser,"version":parser});
+            root["linter"] = json!({"specifier":"1.0.0","version":linter});
+            let reader = &mut doc["snapshots"]["reader@1.0.0"]["dependencies"];
+            reader["tools"] = "link:tools".into();
+            if through_linter {
+                reader["linter"] = linter.into();
+            } else {
+                reader["parser"] = parser.into();
+            }
+            doc["importers"]["tools"] = json!({"dependencies":{
+                "session":{"specifier":"1.0.0","version":format!("1.0.0(engine@{parser})")}
+            }});
+            doc["packages"][format!("parser@{parser}")] =
+                json!({"resolution":{"integrity":format!("sha512-parser-{parser}")}});
+            doc["snapshots"][format!("parser@{parser}")] = json!({});
+            doc["packages"]["linter@1.0.0"] = json!({
+                "resolution":{"integrity":"sha512-linter"},
+                "peerDependencies":{"console":"*"},
+                "peerDependenciesMeta":{"console":{"optional":true}}
+            });
+            let key = format!("linter@{linter}");
+            doc["snapshots"][&key] = json!({"dependencies":{"parser":parser}});
+            if fresh {
+                doc["packages"]["console@1.0.0"] =
+                    json!({"resolution":{"integrity":"sha512-console"}});
+                doc["snapshots"]["console@1.0.0"] = json!({"optional":true});
+                doc["snapshots"][key]["optionalDependencies"] = json!({"console":"1.0.0"});
+            }
+            (parse(doc), manifest)
+        });
+        let tools = json!({"dependencies":{"session":"1.0.0"}});
+        let edits = [
+            change(".", &before, &after),
+            change("tools", &tools, &tools),
+        ];
+        for no_orphans in [false, true] {
+            let options = locksmith::ConvergeOptions {
+                configuration: Some(&config),
+                no_orphans,
+                ..Default::default()
+            };
+            let result = converge(&base, &installed, &edits, options).unwrap();
+            let doc = result.project().unwrap();
+            let root = &doc["importers"]["."]["dependencies"];
+            let key = format!("linter@{}", root["linter"]["version"].as_str().unwrap());
+            assert_eq!(root["parser"]["version"], "2.0.0");
+            assert_eq!(
+                doc["snapshots"][key]["dependencies"]["parser"],
+                root["parser"]["version"]
+            );
+            let (reader, entry) = sessions(&result);
+            assert_eq!(reader, entry);
+            let again = converge(&base, &result, &edits, options).unwrap();
+            assert!(
+                again.documents_equal(&result),
+                "through_linter={through_linter}, no_orphans={no_orphans}"
+            );
+        }
+    }
+}

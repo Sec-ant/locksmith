@@ -242,17 +242,21 @@ struct Evidence<'a, 'c> {
     baseline_subtrees: HashSet<&'a str>,
 }
 impl<'a> Evidence<'a, '_> {
-    /// Each source must identify a single reader instance with this release and patch.
+    /// Another peer context does not invalidate an exact snapshot match.
+    /// Crossing contexts requires a unique instance of the release in each graph.
     fn reader_instances(&self, key: &'a str) -> Option<[&'a str; 3]> {
         let release = pin::package_key(key);
-        let [Some(baseline_key), Some(native_key), Some(output_key)] = self
-            .sources
-            .each_ref()
-            .map(|s| s.unique.get(release).copied().flatten())
-        else {
-            return None;
-        };
-        let [base, native, output] = self.sources.each_ref().map(|s| s.doc);
+        let docs @ [base, native, output] = self.sources.each_ref().map(|s| s.doc);
+        let [baseline_key, native_key, output_key] =
+            if docs.iter().all(|doc| doc["snapshots"].get(key).is_some()) {
+                [key; 3]
+            } else {
+                let [before, installed, selected] = self
+                    .sources
+                    .each_ref()
+                    .map(|s| s.unique.get(release).copied().flatten());
+                [before?, installed?, selected?]
+            };
         (output_key == key
             && self.policy.unchanged(release)
             && (output_key == baseline_key || output_key == native_key)

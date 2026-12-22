@@ -200,6 +200,7 @@ fn an_independent_plugin_reuses_the_old_provider_only_if_another_root_keeps_it()
             .as_str()
             .unwrap();
         assert_eq!(selected(&result), "2.0.0");
+        assert_eq!(plugin, format!("1.0.0(ordinary-child@{expected})"));
         assert_eq!(
             doc["snapshots"][format!("plugin@{plugin}")]["dependencies"]["ordinary-child"],
             expected
@@ -235,6 +236,62 @@ fn a_shared_reader_with_a_foreign_workspace_owner_cannot_be_redirected_by_one_ro
     };
     assert_eq!(selected(&input.run(Some("^1.0.0"))), "1.0.0");
     assert_eq!(selected(&input.run(None)), "1.0.0");
+}
+
+#[test]
+fn a_second_peer_context_keeps_its_own_ordinary_child() {
+    let source = Sources {
+        declared_override: true,
+        ..Default::default()
+    };
+    let other = "reader@1.0.0(console@1.0.0)";
+    let [(base, before), (installed, after)] = [false, true].map(|fresh| {
+        let (lock, manifest) = source.material(fresh);
+        let mut doc = lock.project().unwrap().clone();
+        doc["importers"]["tools"] = json!({"dependencies":{
+            "reader":{"specifier":"1.0.0","version":"1.0.0(console@1.0.0)"},
+            "console":{"specifier":"1.0.0","version":"1.0.0"}
+        }});
+        let reader = &mut doc["packages"]["reader@1.0.0"];
+        reader["peerDependencies"] = json!({"console":"*"});
+        reader["peerDependenciesMeta"] = json!({"console":{"optional":true}});
+        for name in ["console", "ordinary-child"] {
+            let key = format!("{name}@1.0.0");
+            doc["packages"][&key] = json!({"resolution":{"integrity":integrity(name,"1.0.0")}});
+            doc["snapshots"][key] = json!({});
+        }
+        doc["snapshots"][other] = json!({
+            "dependencies":{"ordinary-child":"1.0.0"},
+            "optionalDependencies":{"console":"1.0.0"}
+        });
+        (parse(doc), manifest)
+    });
+    let config =
+        WorkspaceConfig::from_pnpm(&json!({"overrides":{"reader>ordinary-child":"^1.0.0"}}))
+            .unwrap();
+    let tools = json!({"dependencies":{"reader":"1.0.0","console":"1.0.0"}});
+    let result = converge(
+        &base,
+        &installed,
+        &[
+            change(".", &before, &after),
+            change("tools", &tools, &tools),
+        ],
+        ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(selected(&result), "1.1.0");
+    assert_eq!(
+        result.project().unwrap()["importers"]["tools"],
+        base.project().unwrap()["importers"]["tools"]
+    );
+    assert_eq!(
+        result.project().unwrap()["snapshots"][other],
+        base.project().unwrap()["snapshots"][other]
+    );
 }
 
 #[test]
