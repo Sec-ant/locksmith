@@ -32,7 +32,13 @@ pub(super) fn from_edges(
     let recorded = recorded_candidate.project().expect("installed project");
     let [mut baseline_peers, candidate_peers] = rebound.peer_roots;
     let [retained_packages, adopted_packages] = rebound.packages;
-    let mut selected = graph::closure_from_edges(current, adopted, None, &candidate_peers)?;
+    let mut selected = graph::closure_from_edges(
+        current,
+        adopted,
+        None,
+        &candidate_peers,
+        options.configuration,
+    )?;
     let default_config = crate::WorkspaceConfig::default();
     let crate::resolve::ordinary::ChildEdits {
         snapshots: mut edits,
@@ -69,6 +75,7 @@ pub(super) fn from_edges(
         retained,
         graph::section(baseline, "importers").map(|m| (m, unchanged)),
         &baseline_peers,
+        options.baseline_configuration.or(options.configuration),
     )?;
     let snapshots = [baseline, current].map(|doc| graph::section(doc, "snapshots"));
     let mut conflicts = Vec::new();

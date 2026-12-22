@@ -36,8 +36,13 @@ pub(in crate::ops::converge) fn restore(
     let baseline = checked.lockfile();
     let base = checked.project().document();
     let protected = conflicts.iter().map(|c| c.path[1].clone()).collect();
-    let (closure, _) =
-        graph::closure_refs_from_edges(installed, &serde_json::json!({}), None, &protected)?;
+    let (closure, _) = graph::closure_refs_from_edges(
+        installed,
+        &serde_json::json!({}),
+        None,
+        &protected,
+        Some(after),
+    )?;
     let fixed: HashSet<_> = closure.into_iter().map(|k| k.into_str()).collect();
     let before = options.baseline_configuration.unwrap_or(after);
     let overrides = super::super::projection::override_names([base, installed]);

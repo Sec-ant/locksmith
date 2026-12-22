@@ -172,6 +172,7 @@ impl<'a> FixedLinks<'a> {
                     && !*checked_artifacts.entry(key).or_insert_with(|| {
                         recorded_artifact(
                             self.original,
+                            self.overrides.configuration(),
                             package,
                             key,
                             name,
@@ -225,6 +226,7 @@ impl<'a> FixedLinks<'a> {
 
 fn recorded_artifact<'a>(
     original: &'a Value,
+    config: &WorkspaceConfig,
     package: &Value,
     key: &str,
     name: &str,
@@ -241,7 +243,8 @@ fn recorded_artifact<'a>(
         key.strip_prefix(&artifact)?
     };
     let patch::SnapshotSuffix { patch_hash, peers } = patch::split_suffix(suffix).ok()?;
-    if patch_hash.is_some() && patch::desired_hash(key, original, [original; 4]).ok()? != patch_hash
+    if patch_hash.is_some()
+        && patch::desired_hash(key, original, [original; 4], config).ok()? != patch_hash
     {
         return None;
     }

@@ -1395,7 +1395,7 @@ pub(crate) fn locked_record(
     }
     // A leaf's explicit peer bindings identify its snapshot without resolving
     // the rest of the graph. Hashed and transitive scopes need the resolver.
-    let hash = desired_hash(key, doc, [doc; 4]).map_err(|_| {
+    let hash = desired_hash(key, doc, [doc; 4], config).map_err(|_| {
         missing(
             &["patchedDependencies", release],
             "competing patch selectors",
@@ -1559,8 +1559,13 @@ pub(super) fn records(
         )?;
         output["packages"][key] = package;
         if needs_snapshot {
-            let hash = desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-                .map_err(|_| missing(&["patchedDependencies", key], "competing patch selectors"))?;
+            let hash = desired_hash(
+                key,
+                metadata,
+                [docs[0], docs[1], docs[2], &Value::Null],
+                config,
+            )
+            .map_err(|_| missing(&["patchedDependencies", key], "competing patch selectors"))?;
             let instance = hash.map_or_else(|| key.clone(), |h| format!("{key}(patch_hash={h})"));
             // A version selection identifies the release; it need not rebuild a
             // snapshot already witnessed under the target resolution policy.
@@ -1614,8 +1619,12 @@ pub(super) fn records(
         index.get(request.name())?.iter().find_map(|key| {
             let value = reference(name, key);
             (catalogs.accepts_pin_from(name, spec, &value, metadata, metadata, config)
-                && desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-                    == Ok(patch::hash_in_key(key)))
+                && desired_hash(
+                    key,
+                    metadata,
+                    [docs[0], docs[1], docs[2], &Value::Null],
+                    config,
+                ) == Ok(patch::hash_in_key(key)))
             .then_some(value)
         })
     };
@@ -1670,9 +1679,13 @@ pub(super) fn records(
                         )
                     })
                 })?;
-                let hash =
-                    desired_hash(locator, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-                        .ok()?;
+                let hash = desired_hash(
+                    locator,
+                    metadata,
+                    [docs[0], docs[1], docs[2], &Value::Null],
+                    config,
+                )
+                .ok()?;
                 let locator =
                     hash.map_or_else(|| locator.clone(), |h| format!("{locator}(patch_hash={h})"));
                 Some(reference(name, &locator))

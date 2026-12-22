@@ -677,6 +677,7 @@ fn restorations<'a>(
                                 && !hook_witnesses_missing_subtree(
                                     witness,
                                     base,
+                                    before,
                                     donor,
                                     old_key,
                                     &mut hook_records,
@@ -707,6 +708,7 @@ fn restorations<'a>(
 fn hook_witnesses_missing_subtree<'a>(
     witness: &resolve::published::HookWitness<'_>,
     base: &'a Value,
+    config: &WorkspaceConfig,
     installed: &Value,
     root: &str,
     cache: &mut std::collections::HashMap<&'a str, bool>,
@@ -729,6 +731,7 @@ fn hook_witnesses_missing_subtree<'a>(
         &serde_json::json!({}),
         None,
         &BTreeSet::from([root.clone()]),
+        Some(config),
     )?;
     // The first lookup request is observable by the caller.
     let mut missing: Vec<_> = closure

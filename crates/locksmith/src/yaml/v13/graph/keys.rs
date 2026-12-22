@@ -25,7 +25,7 @@ impl Instances {
                 entries(record, PEERS).map(move |(name, _)| (package, name.as_str()))
             }))
         };
-        let patches = patch::index(document);
+        let patches = patch::index(document, None);
         // The hash threshold belongs to the file. Limit expansion separately:
         // repeated references can double the length at every layer of a DAG.
         let mut remaining = crate::yaml::v13::EXPANSION_LIMIT;
@@ -35,7 +35,7 @@ impl Instances {
             let (package, record) = &self.nodes[i];
             let mut key = package.clone();
             if let Some(hash) =
-                patch::desired_hash_with_index(package, document, [document; 4], Some(&patches))
+                patch::desired_hash_with_index(package, document, [document; 4], &patches)
                     .map_err(|_| invalid(format!("competing patches for {package}")))?
             {
                 key.push_str(&format!("(patch_hash={hash})"));

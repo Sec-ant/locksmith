@@ -486,8 +486,13 @@ impl<'a> Evidence<'a, '_> {
             }));
         }
         let roots = std::collections::BTreeSet::from([native_key.to_owned()]);
-        let (closure, _) =
-            graph::closure_refs_from_edges(installed, &serde_json::json!({}), None, &roots)?;
+        let (closure, _) = graph::closure_refs_from_edges(
+            installed,
+            &serde_json::json!({}),
+            None,
+            &roots,
+            Some(self.config),
+        )?;
         for entry in closure {
             let key = entry.into_str();
             let new = &installed["snapshots"][key];

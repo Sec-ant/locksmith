@@ -845,7 +845,7 @@ fn finalize_project(
         },
     )?
     .apply(output);
-    graph::prune(output, DocumentKind::Project, None)?;
+    graph::prune(output, DocumentKind::Project, Some(context.configuration))?;
     if let Some(times) = metadata::publication_times(
         output,
         branch_order.map(|i| docs[i]),
@@ -1035,7 +1035,7 @@ impl<'a> GraphSources<'a> {
         key: &str,
         metadata: &'m Value,
     ) -> Result<Option<&'m str>, patch::CompetingPatches> {
-        patch::desired_hash(key, metadata, self.documents())
+        patch::desired_hash(key, metadata, self.documents(), self.configuration)
     }
 
     fn documents(&self) -> [&'a Value; 4] {

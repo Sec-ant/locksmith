@@ -37,7 +37,7 @@ pub(super) fn reuse(
     let doc = result.project().expect("assembled project");
     let base = target.project().expect("target project");
 
-    let Some(index) = Index::new(doc, base, result.peer_selections(PROJECT)) else {
+    let Some(index) = Index::new(doc, base, result.peer_selections(PROJECT), config) else {
         return scoped::reuse(result, target, config, supplied, projects, hook);
     };
     let mut peers = peer::Merger::from_locks(PROJECT, [Some(result), Some(target), None]);
@@ -289,6 +289,7 @@ impl<'a> Index<'a> {
         doc: &'a Value,
         base: &'a Value,
         wire: Option<&'a graph::PeerSelections>,
+        config: &WorkspaceConfig,
     ) -> Option<Self> {
         let snapshots = graph::section(doc, "snapshots")?;
         let packages = graph::section(doc, "packages")?;
@@ -302,7 +303,7 @@ impl<'a> Index<'a> {
         if names.is_empty() {
             return None;
         }
-        let patches = patch::index(doc);
+        let patches = patch::index(doc, Some(config));
         let mut existing = HashMap::<_, Vec<_>>::new();
         let mut added = Vec::new();
         for key in snapshots.keys().map(String::as_str) {
@@ -313,7 +314,7 @@ impl<'a> Index<'a> {
             if !names.contains(name)
                 || version.parse::<node_semver::Version>().is_err()
                 || !doc["packages"][pkg]["resolution"]["integrity"].is_string()
-                || patch::desired_hash_with_index(key, doc, [doc; 4], Some(&patches)).ok()
+                || patch::desired_hash_with_index(key, doc, [doc; 4], &patches).ok()
                     != Some(patch::hash_in_key(key))
             {
                 continue;

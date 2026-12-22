@@ -401,14 +401,29 @@ pub(crate) fn desired_hash<'a>(
     key: &str,
     metadata: &'a Value,
     docs: [&Value; 4],
+    config: &crate::WorkspaceConfig,
 ) -> Result<Option<&'a str>, CompetingPatches> {
-    desired_hash_with_index(key, metadata, docs, None)
+    select_hash(key, metadata, docs, None, legacy_bounds(config))
 }
 
-pub(crate) type PatchIndex<'a> = HashMap<&'a str, Vec<(&'a str, &'a Value)>>;
+fn legacy_bounds(config: &crate::WorkspaceConfig) -> bool {
+    let runner = config.runner_semantics();
+    runner.native_resolver() && !runner.npm_compatible_ranges()
+}
 
-pub(crate) fn index(document: &Value) -> PatchIndex<'_> {
-    let mut index = PatchIndex::new();
+pub(crate) struct PatchIndex<'a> {
+    by_name: HashMap<&'a str, Vec<(&'a str, &'a Value)>>,
+    legacy_native_bounds: bool,
+}
+
+pub(crate) fn index<'a>(
+    document: &'a Value,
+    config: Option<&crate::WorkspaceConfig>,
+) -> PatchIndex<'a> {
+    let mut index = PatchIndex {
+        legacy_native_bounds: config.is_some_and(legacy_bounds),
+        by_name: HashMap::new(),
+    };
     for (selector, patch) in document
         .get("patchedDependencies")
         .and_then(Value::as_object)
@@ -417,7 +432,7 @@ pub(crate) fn index(document: &Value) -> PatchIndex<'_> {
     {
         let (name, range) = pin::selector(selector);
         if let Some(range) = range {
-            index.entry(name).or_default().push((range, patch));
+            index.by_name.entry(name).or_default().push((range, patch));
         }
     }
     index
@@ -427,7 +442,17 @@ pub(crate) fn desired_hash_with_index<'a>(
     key: &str,
     metadata: &'a Value,
     docs: [&Value; 4],
+    index: &PatchIndex<'a>,
+) -> Result<Option<&'a str>, CompetingPatches> {
+    select_hash(key, metadata, docs, Some(index), index.legacy_native_bounds)
+}
+
+fn select_hash<'a>(
+    key: &str,
+    metadata: &'a Value,
+    docs: [&Value; 4],
     index: Option<&PatchIndex<'a>>,
+    legacy_native_bounds: bool,
 ) -> Result<Option<&'a str>, CompetingPatches> {
     let package = pin::package_key(key);
     let Some(patches) = metadata
@@ -461,21 +486,33 @@ pub(crate) fn desired_hash_with_index<'a>(
     if declared.is_none()
         && let Some((name, version)) = package.rsplit_once('@')
     {
-        let version = version.parse::<node_semver::Version>().ok();
+        let native_version = version.parse::<node_semver::Version>().ok();
         let matches = |(range, patch): (&str, &'a Value)| {
+            // A loose parse can silently discard a comparator above the old
+            // numeric limit. Match the complete npm range in that domain.
+            if !legacy_native_bounds
+                && (native_version.is_none()
+                    || super::manifest::NpmRange::may_have_wide_bounds(range))
+                && let Some(wide) = super::manifest::NpmRange::parse(range)
+                    .filter(|r| native_version.is_none() || r.has_wide_bounds())
+            {
+                let version = super::manifest::parse_npm_version(version)?;
+                return wide.satisfies(&version).then_some((None, patch));
+            }
             // pnpm 12.30 permits build metadata on partial selectors.
             let range = if range.contains('+') {
                 super::manifest::native_strict_range(range)?
             } else {
                 range.parse::<node_semver::Range>().ok()?
             };
-            version
+            native_version
                 .as_ref()
                 .is_some_and(|v| v.satisfies(&range))
-                .then_some((range, patch))
+                .then_some((Some(range), patch))
         };
         let matching: Vec<_> = match index {
             Some(index) => index
+                .by_name
                 .get(name)
                 .into_iter()
                 .flatten()
@@ -492,10 +529,21 @@ pub(crate) fn desired_hash_with_index<'a>(
         };
         if matching.is_empty() {
             declared = patches.get(name);
+        } else if let [(_, patch)] = matching.as_slice() {
+            declared = Some(*patch);
         } else {
+            // A range outside the old parser's domain requires a unique
+            // match, as in pnpm 12.30. Retain precedence for legacy ranges.
             let mut narrowest = matching
                 .iter()
-                .filter(|(range, _)| matching.iter().all(|(other, _)| other.allows_all(range)))
+                .filter(|(range, _)| {
+                    matching.iter().all(|(other, _)| {
+                        other
+                            .as_ref()
+                            .zip(range.as_ref())
+                            .is_some_and(|(a, b)| a.allows_all(b))
+                    })
+                })
                 .map(|(_, patch)| *patch);
             declared = narrowest.next();
             if declared.is_none() || narrowest.any(|p| Some(p) != declared) {

@@ -826,6 +826,10 @@ fn pnpm_12_30_checks_patch_identifiers_and_detailed_entries() {
     }
     for (selector, version, patched) in [
         ("lib@1.2+build", "1.2.3", true),
+        ("lib@^1.0.900719925474100", "1.1.0", true),
+        ("lib@^1.0.900719925474100+build", "1.1.0", true),
+        ("lib@^1.0.900719925474100", "1.0.0", false),
+        ("lib@>=1.0.0 <1.0.9007199254740991", "1.1.0", false),
         ("lib@1.2+build", "1.3.0", false),
         ("lib@^1.2.3+build || ^2.0.0", "1.2.3", true),
         ("lib@^1.2.3+build || ^2.0.0", "2.1.0", true),
@@ -841,6 +845,92 @@ fn pnpm_12_30_checks_patch_identifiers_and_detailed_entries() {
             "patchedDependencies":{selector:"selected"},
             "packages":{key:{"resolution":{}}},"snapshots":{reference:{}}}));
         input.validate(Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn a_large_patch_bound_is_enforced_only_by_the_runner_that_recognizes_it() {
+    let selector = "lib@>=1.0.0 <1.0.9007199254740991";
+    let hash = "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee";
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"lib":"1.1.0"}}))]);
+    let patches = BTreeMap::from([("lib.patch".into(), "old\n".into())]);
+    for (runner, applies) in [("12.29.0", true), ("12.30.1", false)] {
+        let config = locksmith::WorkspaceConfig::from_pnpm_version(
+            &json!({"patchedDependencies":{selector:"lib.patch"}}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let reference = if applies {
+            format!("1.1.0(patch_hash={hash})")
+        } else {
+            "1.1.0".to_owned()
+        };
+        let doc = json!({"lockfileVersion":"9.0","patchedDependencies":{selector:hash},
+            "importers":{".":{"dependencies":{"lib":{"specifier":"1.1.0","version":reference}}}},
+            "packages":{"lib@1.1.0":{"resolution":{"integrity":"sha512-lib"}}},
+            "snapshots":{format!("lib@{reference}"):{}}
+        });
+        let lock = Lockfile::parse(&doc.to_string()).unwrap();
+        lock.validate_workspace(
+            &manifests,
+            &BTreeSet::new(),
+            &config,
+            &patches,
+            Default::default(),
+            |_| Ok(None),
+        )
+        .unwrap();
+        let output = locksmith::repair(
+            &doc.to_string(),
+            &locksmith::RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(lock.project(), output.project());
+        let merged = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&locksmith::MergeContext {
+                target: locksmith::MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(merged.project().unwrap()["snapshots"], doc["snapshots"]);
+
+        let mut changed = doc.clone();
+        changed["importers"]["."]["dependencies"]["extra"] =
+            json!({"specifier":"link:./extra","version":"link:extra"});
+        let candidate = Lockfile::parse(&changed.to_string()).unwrap();
+        let mut after = manifests["."].clone();
+        after["dependencies"]["extra"] = "link:./extra".into();
+        let output = locksmith::converge(
+            &lock,
+            &candidate,
+            &[locksmith::ManifestChange {
+                importer: ".",
+                before: Some(&manifests["."]),
+                after: Some(&after),
+            }],
+            locksmith::ConvergeOptions {
+                configuration: Some(&config),
+                patches: Some(&patches),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(output.project().unwrap()["snapshots"], doc["snapshots"]);
     }
 }
 

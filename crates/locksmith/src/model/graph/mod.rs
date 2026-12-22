@@ -484,6 +484,7 @@ fn closure(
     document: &Value,
     kind: DocumentKind,
     roots: &BTreeSet<String>,
+    config: Option<&crate::WorkspaceConfig>,
 ) -> Result<DependencyClosure, LockfileError> {
     closure_with_snapshots(
         document,
@@ -491,6 +492,7 @@ fn closure(
         kind,
         roots,
         &BTreeSet::new(),
+        config,
     )
 }
 
@@ -504,9 +506,10 @@ pub(crate) fn closure_refs_from_edges<'a>(
     importers: &Value,
     inherited: Option<(&'a Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
+    config: Option<&crate::WorkspaceConfig>,
 ) -> Result<(SnapshotSet<'a>, PackageSet<'a>), LockfileError> {
     let mut issues = Vec::new();
-    let patches = patch::index(document);
+    let patches = patch::index(document, config);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -572,8 +575,9 @@ pub(crate) fn closure_from_edges(
     importers: &Value,
     inherited: Option<(&Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
+    config: Option<&crate::WorkspaceConfig>,
 ) -> Result<DependencyClosure, LockfileError> {
-    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots)?;
+    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots, config)?;
     Ok(DependencyClosure {
         importers: BTreeSet::new(),
         snapshots: snaps
@@ -589,12 +593,13 @@ pub(crate) fn closure_from_edges(
 
 /// Zero-allocation reachability over all importers in `document`, returning
 /// borrowed `(reachable_snapshots, reachable_packages, saw_optional_edge)`.
-pub(super) fn closure_all_refs(
-    document: &Value,
+pub(super) fn closure_all_refs<'a>(
+    document: &'a Value,
     kind: DocumentKind,
-) -> Result<(SnapshotSet<'_>, PackageSet<'_>, bool), LockfileError> {
+    config: Option<&crate::WorkspaceConfig>,
+) -> Result<(SnapshotSet<'a>, PackageSet<'a>, bool), LockfileError> {
     let mut issues = Vec::new();
-    let patches = patch::index(document);
+    let patches = patch::index(document, config);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -653,13 +658,14 @@ fn closure_with_snapshots(
     kind: DocumentKind,
     roots: &BTreeSet<String>,
     snapshot_roots: &BTreeSet<String>,
+    config: Option<&crate::WorkspaceConfig>,
 ) -> Result<DependencyClosure, LockfileError> {
     let mut reached = DependencyClosure::default();
     let mut issues = Vec::new();
     let mut importers: VecDeque<_> = roots.iter().cloned().collect();
     let mut queued_importers = roots.clone();
     let links = LinkedProjects::new(importer_records);
-    let patches = patch::index(document);
+    let patches = patch::index(document, config);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -858,7 +864,7 @@ fn check_snapshot(
         Err(message) => message,
         Ok(actual)
             if (actual.is_some() || document.get("patchedDependencies").is_some())
-                && patch::desired_hash_with_index(key, document, [document; 4], Some(patches))
+                && patch::desired_hash_with_index(key, document, [document; 4], patches)
                     != Ok(actual) =>
         {
             "snapshot patch hash differs from the applicable patchedDependencies selector"
@@ -1034,7 +1040,7 @@ fn validate_with_unresolved_snapshots(
     if !document.is_object() {
         return vec![issue(kind, &[], "expected a mapping")];
     }
-    let patches = patch::index(document);
+    let patches = patch::index(document, config);
     let mut issues = Vec::new();
     let unresolved_set: Option<HashSet<&str>> =
         (unresolved.len() > 8).then(|| unresolved.iter().map(String::as_str).collect());

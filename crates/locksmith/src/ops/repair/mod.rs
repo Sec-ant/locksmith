@@ -344,21 +344,23 @@ impl RepairInput {
         let mut changed_directory_edges = false;
         let mut restored_peers = graph::PeerSelections::new();
         loop {
-            let scope =
-                match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
-                    Ok(scope) => scope,
-                    Err(_) => {
-                        visit_reachable(
-                            &mut result,
-                            Some(&evidence),
-                            links.as_ref(),
-                            &roots,
-                            &mut changed_links,
-                            &mut restored_peers,
-                        )?;
-                        graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
-                    }
-                };
+            let scope = match graph::RawGraph::new(&result, DocumentKind::Project)
+                .check_scope(&roots, Some(context.configuration))
+            {
+                Ok(scope) => scope,
+                Err(_) => {
+                    visit_reachable(
+                        &mut result,
+                        Some(&evidence),
+                        links.as_ref(),
+                        &roots,
+                        &mut changed_links,
+                        &mut restored_peers,
+                    )?;
+                    graph::RawGraph::new(&result, DocumentKind::Project)
+                        .check_scope(&roots, Some(context.configuration))?
+                }
+            };
             if let Some(links) = &links
                 && links.needs_repair(&scope)?
             {
@@ -438,7 +440,8 @@ impl RepairInput {
         importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
         importer_pins::restore_catalog_releases(&mut result, &metadata, context.configuration)?;
         if context.no_orphans {
-            let scope = graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?;
+            let scope = graph::RawGraph::new(&result, DocumentKind::Project)
+                .check_scope(&roots, Some(context.configuration))?;
             let closure = scope.into_closure();
             let has_project_orphans = graph::section(&result, "snapshots")
                 .is_some_and(|map| map.keys().any(|k| !closure.snapshots.contains(k)))

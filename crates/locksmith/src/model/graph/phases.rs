@@ -36,14 +36,15 @@ impl<'doc> RawGraph<'doc> {
         self,
         roots: &BTreeSet<String>,
     ) -> Result<DependencyClosure, LockfileError> {
-        self.check_scope(roots).map(ScopedGraph::into_closure)
+        self.check_scope(roots, None).map(ScopedGraph::into_closure)
     }
 
     pub(crate) fn check_scope(
         self,
         roots: &BTreeSet<String>,
+        config: Option<&WorkspaceConfig>,
     ) -> Result<ScopedGraph<'doc>, LockfileError> {
-        let closure = closure(self.document, self.kind, roots)?;
+        let closure = closure(self.document, self.kind, roots, config)?;
         Ok(ScopedGraph { raw: self, closure })
     }
 
@@ -214,7 +215,7 @@ mod tests {
         let raw = RawGraph::new(&doc, DocumentKind::Project);
         let config = WorkspaceConfig::default();
         let roots = BTreeSet::from([".".to_owned()]);
-        let scoped = raw.check_scope(&roots).unwrap();
+        let scoped = raw.check_scope(&roots, Some(&config)).unwrap();
         assert!(std::ptr::eq(scoped.document(), &doc));
         assert_eq!(
             scoped.closure().importers,
@@ -275,6 +276,7 @@ mod tests {
             &doc["importers"],
             None,
             &BTreeSet::from(["link:legacy".to_owned()]),
+            None,
         )
         .unwrap();
         assert!(instances.contains("link:legacy"));
@@ -292,6 +294,7 @@ mod tests {
             &missing["importers"],
             None,
             &BTreeSet::from(["link:legacy".to_owned()]),
+            None,
         )
         .unwrap_err();
         assert!(matches!(error, LockfileError::InvalidGraph(issues)

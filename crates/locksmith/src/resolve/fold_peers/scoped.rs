@@ -73,7 +73,7 @@ pub(super) fn reuse(
         config.resolution.lock.dedupe_peers,
         supplied.map(|c| c.linked_peer_encoding),
     );
-    let patches = patch::index(doc);
+    let patches = patch::index(doc, Some(config));
     let rules = Overrides::new(doc, config);
     let mut ownership = graph::SourceOwnership::new(doc);
     let mut required_peers =
@@ -103,7 +103,7 @@ pub(super) fn reuse(
             pin::package_parts(pin::package_key(k))
                 .is_some_and(|(n, v)| n == name && v.parse::<node_semver::Version>().is_ok())
                 && doc["packages"][pin::package_key(k)]["resolution"]["integrity"].is_string()
-                && patch::desired_hash_with_index(k, doc, [doc; 4], Some(&patches)).ok()
+                && patch::desired_hash_with_index(k, doc, [doc; 4], &patches).ok()
                     == Some(patch::hash_in_key(k))
         }) || !retained.contains(dest)
             || !verified_subtree(result, target, dest, &mut verified)
