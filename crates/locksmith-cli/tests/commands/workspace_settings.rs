@@ -411,6 +411,32 @@ fn validate_detects_added_changed_and_removed_package_extensions() {
 }
 
 #[test]
+fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
+    let repo = Repo::new();
+    let version = "12.30.1";
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.30.1"}"#);
+    let patch = "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+new\n";
+    let hash = "39d1d17e986e1d5203cab3cb5cf582396a95b3b12c3d7ae535677c53afca149c";
+    repo.write("pnpm-workspace.yaml","packages: []\npatchedDependencies:\n  rules:\n    'lib@1.2+build': {path: lib.patch, unused: warn}\n");
+    repo.write("lib.patch", patch);
+    let doc = json!({"lockfileVersion":"9.0","importers":{".":{}},"patchedDependencies":{"lib@1.2+build":hash}});
+    repo.write(
+        "pnpm-lock.yaml",
+        &with_recorded_manager(version, &doc.to_string()),
+    );
+    repo.commit("record a detailed patch rule");
+    let result = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(result.status.success(), "{}", report(&result));
+    repo.write("lib.patch", &patch.replace("+new", "+changed"));
+    let result = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(
+        !result.status.success() && report(&result).contains("lib.patch"),
+        "{}",
+        report(&result)
+    );
+}
+
+#[test]
 fn validate_compares_patch_declarations_and_contents() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

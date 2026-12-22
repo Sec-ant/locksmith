@@ -60,8 +60,7 @@ impl SelectedEdges<'_> {
                     continue;
                 }
                 // A retained catalog release is shared by every consumer of
-                // its slot. Recover the checked installation as a group rather
-                // than switching one importer under the old catalog header.
+                // its slot. Recover their checked installation together.
                 if let Some(selected) = projected
                     && let Some(slot) = provider["specifier"]
                         .as_str()

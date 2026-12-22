@@ -94,7 +94,13 @@ pub(super) fn select(
             .iter()
             .filter(|(id, _)| id.as_str() != "."),
     ) {
-        let declarations = manifest::declarations(package, &overrides, id)?;
+        let mut declarations = manifest::declarations(package, &overrides, id)?;
+        manifest::account_for_platforms(
+            &mut declarations,
+            context.configuration,
+            id,
+            &sources.documents(),
+        );
         let mut record = importer_metadata(id, package, sources, &overrides, &declarations)?;
         let mut roots = BTreeMap::new();
         for (name, (group, specifier)) in &declarations {

@@ -376,6 +376,199 @@ fn aliases_peers_optional_dependencies_cycles_and_files_are_traversed() {
 }
 
 #[test]
+fn repair_and_merge_preserve_a_platform_omission_but_keep_an_installed_optional() {
+    use locksmith::{MergeContext, MergeTarget, RepairContext, WorkspaceConfig, repair};
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"supportedArchitectures":{"resolve":["linux-x64"]}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"optionalDependencies":{"skipped":"^1","installed":"^1"}}),
+    )]);
+    let patches = BTreeMap::new();
+    let text=json!({"lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false,"resolvePlatforms":["linux-x64"]},
+        "importers":{".":{"optionalDependencies":{"installed":{"specifier":"^1","version":"1.0.0"}}}},
+        "packages":{"installed@1.0.0":{"resolution":{"integrity":"sha512-present"}}},
+        "snapshots":{"installed@1.0.0":{"optional":true}}
+    }).to_string();
+    let input = Lockfile::parse(&text).unwrap();
+    let fixed = repair(
+        &text,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(fixed.project(), input.project());
+    let merged = merge(
+        &input,
+        &input,
+        &input,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &patches,
+            registry: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        merged.project().unwrap()["importers"],
+        input.project().unwrap()["importers"]
+    );
+
+    // No input has resolved this new project for those platforms.
+    let mut added = manifests;
+    added.insert(
+        "new".into(),
+        json!({"optionalDependencies":{"unresolved":"1.0.0"}}),
+    );
+    let result = repair(
+        &text,
+        &RepairContext {
+            manifests: &added,
+            configuration: &config,
+            patches: &patches,
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    );
+    assert!(
+        matches!(result,Err(LockfileError::ResolutionRequired{path,..})
+        if path == ["importers","new","optionalDependencies","unresolved"])
+    );
+}
+
+#[test]
+fn only_matching_resolution_platforms_can_explain_an_omitted_project_optional() {
+    let validate = |settings: serde_json::Value, platforms: serde_json::Value, manifest| {
+        let config = locksmith::WorkspaceConfig::from_pnpm_version(
+            &json!({"supportedArchitectures":settings}),
+            &"12.30.1".parse().unwrap(),
+        )?;
+        let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{}}});
+        if !platforms.is_null() {
+            doc["settings"] = json!({"resolvePlatforms":platforms});
+        }
+        lock(doc).validate_workspace(
+            &BTreeMap::from([(".".into(), manifest)]),
+            &BTreeSet::new(),
+            &config,
+            &BTreeMap::new(),
+            Default::default(),
+            |_| Ok(None),
+        )
+    };
+    let optional = json!({"optionalDependencies":{"addon":"^1"}});
+    let targets = json!({"resolve":["linux-x64","darwin-arm64","linux-x64"],"fetch":["linux-x64"]});
+    let recorded = json!(["darwin-arm64", "linux-x64"]);
+    validate(targets.clone(), recorded.clone(), optional.clone()).unwrap();
+    assert!(
+        validate(
+            targets.clone(),
+            recorded.clone(),
+            json!({"dependencies":{"addon":"^1"}})
+        )
+        .is_err()
+    );
+    assert!(validate(targets, json!(["linux-x64"]), optional.clone()).is_err());
+    assert!(validate(json!({}), recorded, optional.clone()).is_err());
+    assert!(
+        validate(
+            json!({"fetch":["linux-x64"]}),
+            json!(null),
+            optional.clone()
+        )
+        .is_err()
+    );
+    for bad in [
+        json!([]),
+        json!(["all"]),
+        json!(["-apple-darwin"]),
+        json!(["-unknown-linux-gnu"]),
+        json!(["-pc-windows-msvc"]),
+        json!(["linux--musl"]),
+    ] {
+        assert!(matches!(
+            validate(json!({"resolve":bad}), json!(null), optional.clone()),
+            Err(LockfileError::InvalidDocument(_))
+        ));
+    }
+    for (target, tag) in [
+        ("linux-x86_64", "linux-x64"),
+        ("linux-amd64-glibc", "linux-x64"),
+        ("linux-x86", "linux-ia32"),
+        ("darwin-aarch64", "darwin-arm64"),
+        ("aarch64-unknown-linux-musl", "linux-arm64-musl"),
+        ("x86_64-unknown-linux-gnu", "linux-x64"),
+        ("arm64-apple-darwin", "darwin-arm64"),
+        ("x86_64-pc-windows-msvc", "win32-x64"),
+    ] {
+        validate(json!({"resolve":[target]}), json!([tag]), optional.clone()).unwrap();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    validate(
+        json!({"resolve":["current"]}),
+        json!(["linux-x64"]),
+        optional,
+    )
+    .unwrap();
+}
+
+#[test]
+fn pnpm_12_30_checks_patch_identifiers_and_detailed_entries() {
+    let settings = |version: &str, patches| {
+        locksmith::WorkspaceConfig::from_pnpm_version(
+            &json!({"patchedDependencies":patches}),
+            &version.parse().unwrap(),
+        )
+    };
+    let detailed = json!({"rules":{"lib@1.2+build":{"path":"lib.patch","unused":"error","fixes":["GHSA-2345-6789-cfgh"]},"other":"other.patch"},"unused":"warn"});
+    assert!(settings("12.29.0", detailed.clone()).is_err());
+    let config = settings("12.30.0", detailed).unwrap();
+    assert_eq!(config.patches.unwrap()["lib@1.2+build"], "lib.patch");
+    for bad in [
+        json!({"lib@v1.2.3":"a","lib@1.2.3":"b"}),
+        json!({"lib@01.02.03":"a"}),
+        json!({"lib":{"path":"a","unused":"later"}}),
+        json!({"lib":{"path":"a","unknown":true}}),
+        json!({"rules":{"lib":"a"},"other":"b"}),
+        json!({"rules":{"lib":"a"},"unused":"sometimes"}),
+    ] {
+        assert!(settings("12.30.1", bad.clone()).is_err(), "{bad}");
+    }
+    for (selector, version, patched) in [
+        ("lib@1.2+build", "1.2.3", true),
+        ("lib@1.2+build", "1.3.0", false),
+        ("lib@^1.2.3+build || ^2.0.0", "1.2.3", true),
+        ("lib@^1.2.3+build || ^2.0.0", "2.1.0", true),
+        ("lib@^1.2.3+build || ^2.0.0", "3.0.0", false),
+    ] {
+        let key = format!("lib@{version}");
+        let reference = if patched {
+            format!("{key}(patch_hash=selected)")
+        } else {
+            key.clone()
+        };
+        let input = lock(json!({"lockfileVersion":"9.0","importers":{".":{}},
+            "patchedDependencies":{selector:"selected"},
+            "packages":{key:{"resolution":{}}},"snapshots":{reference:{}}}));
+        input.validate(Default::default()).unwrap();
+    }
+}
+
+#[test]
 fn each_snapshot_must_use_the_patch_for_its_own_release() {
     let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{}},
         "patchedDependencies":{"pkg@^1":"one","pkg@2.0.0":"two"},

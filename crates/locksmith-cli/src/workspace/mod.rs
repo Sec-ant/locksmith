@@ -478,18 +478,16 @@ fn hook_candidates_with_depth(
 
 pub use locksmith::pnpmfile_paths as hook_paths_with_depth;
 
-pub fn file_inputs_with_depth(config: &Value, max_parent_depth: usize) -> Result<Vec<String>> {
-    let mut paths = hook_paths_with_depth(config, max_parent_depth)?;
-    if let Some(patches) = config.get("patchedDependencies") {
-        for path in patches
-            .as_object()
-            .ok_or("patchedDependencies expects a mapping")?
-            .values()
+pub fn file_inputs_with_depth(project: &Project, max_parent_depth: usize) -> Result<Vec<String>> {
+    let mut paths = hook_paths_with_depth(&project.config, max_parent_depth)?;
+    if project.config.get("patchedDependencies").is_some() {
+        for path in project
+            .configuration()?
+            .patches
+            .iter()
+            .flat_map(|rules| rules.values())
         {
-            paths.push(workspace_file_path(
-                path.as_str().ok_or("patch path must be a string")?,
-                max_parent_depth,
-            )?);
+            paths.push(workspace_file_path(path, max_parent_depth)?);
         }
     }
     Ok(paths)

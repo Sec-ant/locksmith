@@ -60,7 +60,8 @@ pub(super) fn repair<'a>(
         if !old.is_object() {
             return Err(missing(&["importers", id], "expected an importer mapping"));
         }
-        let desired = manifest::declarations(manifest, &overrides, id)?;
+        let mut desired = manifest::declarations(manifest, &overrides, id)?;
+        manifest::account_for_platforms(&mut desired, context.configuration, id, &[doc]);
         let meta = manifest::dependencies_meta(id, manifest, old, &desired, &overrides)?;
         let mut next = Cow::Borrowed(old);
         for group in schema::DEPENDENCY_GROUPS {

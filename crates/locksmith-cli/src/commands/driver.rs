@@ -37,7 +37,7 @@ fn project_conflicts(
             Members::new_with_depth(project, depth, Path::new(prefix))
                 .map_err(|e| format!("{prefix}pnpm-workspace.yaml: {e}"))?,
         );
-        for file in workspace::file_inputs_with_depth(&project.config, depth)? {
+        for file in workspace::file_inputs_with_depth(project, depth)? {
             inputs.insert(workspace::repo_relative(prefix, &file, depth)?);
         }
     }

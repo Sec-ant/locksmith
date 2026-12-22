@@ -217,6 +217,40 @@ pub(crate) fn declarations<'a>(
     Ok(result)
 }
 
+/// A platform-filtered installation can omit an optional entirely. Preserve
+/// the omission only for a recorded importer under the same resolution
+/// targets. A pin in any matching input still needs normal reconciliation.
+pub(crate) fn account_for_platforms(
+    declarations: &mut Declarations<'_>,
+    config: &WorkspaceConfig,
+    importer: &str,
+    sources: &[&Value],
+) {
+    let Some(targets) = config
+        .resolution
+        .parameters
+        .get("resolvePlatforms")
+        .filter(|_| config.runner_semantics().records_resolve_platforms())
+    else {
+        return;
+    };
+    let records = sources
+        .iter()
+        .filter(|doc| doc["settings"]["resolvePlatforms"] == *targets)
+        .filter_map(|doc| doc["importers"].get(importer))
+        .collect::<Vec<_>>();
+    if !records.is_empty() {
+        declarations.retain(|name, (group, _)| {
+            *group != "optionalDependencies"
+                || records.iter().any(|record| {
+                    schema::DEPENDENCY_GROUPS
+                        .iter()
+                        .any(|field| record[*field].get(*name).is_some())
+                })
+        });
+    }
+}
+
 /// Runner policy for published optional release and promoted peer declarations.
 /// These boundaries also change the evidence that can be transferred between
 /// lockfiles, even when the override selection itself is identical.
@@ -478,6 +512,7 @@ pub(crate) fn check_manifest(
         expected
             .retain(|name, (_, spec)| actual.contains_key(name) || !ws.links.can_omit(name, spec));
     }
+    account_for_platforms(&mut expected, overrides.config, importer, &[document]);
     if actual != expected {
         let name = expected
             .keys()

@@ -282,6 +282,18 @@ impl WorkspaceConfig {
         if semantics.native_resolver() {
             config.normalize_native_extensions();
         }
+        if semantics.structured_patches() {
+            super::patch::check_selectors(
+                config.patches.iter().flat_map(|entries| entries.keys()),
+            )?;
+        } else if value["patchedDependencies"]
+            .as_object()
+            .is_some_and(|m| m.values().any(Value::is_object))
+        {
+            return Err(LockfileError::InvalidDocument(
+                "structured patchedDependencies require pnpm 12.30 or newer".into(),
+            ));
+        }
         config.peer_rules.version_matching = PeerVersionMatching::for_pnpm(Some(v));
         // Only an unpinned runner needs to infer the default from a lockfile.
         config.resolution.parameters.remove("autoDedupe");
@@ -395,6 +407,18 @@ impl WorkspaceConfig {
         .into_iter()
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
+        if let Some(targets) = decode::<Vec<String>>(&value["supportedArchitectures"], "resolve")? {
+            let targets = targets
+                .iter()
+                .map(|s| resolution_platform(s))
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+            if targets.is_empty() {
+                return Err(LockfileError::InvalidDocument(
+                    "supportedArchitectures.resolve must not be empty".into(),
+                ));
+            }
+            parameters.insert("resolvePlatforms".into(), serde_json::json!(targets));
+        }
         if value["autoDedupe"] == false {
             parameters.insert("autoDedupe".into(), Value::Bool(false));
         }
@@ -500,7 +524,7 @@ impl WorkspaceConfig {
             pnpm_version: None,
             pm_on_fail: decode(value, "pmOnFail")?,
             linked_peer_encoding: LinkedPeerEncoding::default(),
-            patches: decode::<Option<_>>(value, "patchedDependencies")?.flatten(),
+            patches: patch_paths(value)?,
             patch_encoding: PatchEncoding::default(),
             extension_checksum: None,
         })
@@ -519,6 +543,105 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+/// pnpm records the sorted set of resolution targets. Fetch-only platform
+/// filters do not authorize omitting a dependency from the lockfile.
+fn resolution_platform(entry: &str) -> Result<String, LockfileError> {
+    let (os, cpu, suffix) = if entry == "current" {
+        const OS: &str = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(windows) {
+            "win32"
+        } else {
+            std::env::consts::OS
+        };
+        const LIBC: &str = if cfg!(all(target_os = "linux", target_env = "musl")) {
+            "musl"
+        } else {
+            ""
+        };
+        (OS, std::env::consts::ARCH, LIBC)
+    } else {
+        let Some((head, rest)) = entry
+            .split_once('-')
+            .filter(|(head, rest)| !head.is_empty() && !rest.is_empty() && !rest.starts_with('-'))
+        else {
+            return Err(LockfileError::InvalidDocument(format!(
+                "invalid supportedArchitectures.resolve target {entry:?}"
+            )));
+        };
+        match rest {
+            "apple-darwin" => ("darwin", head, ""),
+            "unknown-linux-gnu" => ("linux", head, "gnu"),
+            "unknown-linux-musl" => ("linux", head, "musl"),
+            "pc-windows-msvc" => ("win32", head, ""),
+            _ => {
+                let (cpu, suffix) = rest.split_once('-').unwrap_or((rest, ""));
+                (head, cpu, suffix)
+            }
+        }
+    };
+    let cpu = match cpu {
+        "x86_64" | "amd64" => "x64",
+        "x86" => "ia32",
+        "aarch64" => "arm64",
+        cpu => cpu,
+    };
+    Ok(match (os, suffix) {
+        (_, "") | ("linux", "glibc" | "gnu") => format!("{os}-{cpu}"),
+        _ => format!("{os}-{cpu}-{suffix}"),
+    })
+}
+
+// The lock records patch hashes. Installation and advisory metadata
+// belong to pnpm, but the project must still supply every patch path.
+fn patch_paths(value: &Value) -> Result<Option<BTreeMap<String, String>>, LockfileError> {
+    let Some(group) = value.get("patchedDependencies").filter(|g| !g.is_null()) else {
+        return Ok(None);
+    };
+    let invalid =
+        || LockfileError::InvalidDocument("invalid pnpm configuration patchedDependencies".into());
+    let valid_policy = |v: &Value| matches!(v.as_str(), Some("error" | "warn" | "ignore"));
+    let entries = if let Some(rules) = group.get("rules").and_then(Value::as_object) {
+        if !group
+            .as_object()
+            .expect("patch section")
+            .iter()
+            .all(|(k, v)| k == "rules" || k == "unused" && valid_policy(v))
+        {
+            return Err(invalid());
+        }
+        rules
+    } else {
+        group.as_object().ok_or_else(invalid)?
+    };
+    let paths = entries
+        .iter()
+        .map(|(selector, entry)| {
+            let path = if let Some(path) = entry.as_str() {
+                path
+            } else {
+                let detail = entry.as_object().ok_or_else(invalid)?;
+                for (key, value) in detail {
+                    let valid = match key.as_str() {
+                        "path" => value.is_string(),
+                        "unused" => valid_policy(value),
+                        "fixes" => value
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().all(Value::is_string)),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(invalid());
+                    }
+                }
+                entry["path"].as_str().ok_or_else(invalid)?
+            };
+            Ok((selector.clone(), path.to_owned()))
+        })
+        .collect::<Result<_, LockfileError>>()?;
+    Ok(Some(paths))
 }
 
 /// pnpm 12.24 accepts an embedded package map and optional policy fields.

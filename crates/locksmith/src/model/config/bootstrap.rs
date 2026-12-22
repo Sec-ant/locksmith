@@ -258,6 +258,15 @@ impl WorkspaceConfig {
         self.check_recorded_peer_suffix(doc)?;
         let settings = &doc["settings"];
         let semantics = self.runner_semantics();
+        if semantics.records_resolve_platforms()
+            && settings.get("resolvePlatforms")
+                != self.resolution.parameters.get("resolvePlatforms")
+        {
+            return Err(missing(
+                &["settings", "resolvePlatforms"],
+                "resolution platforms differ from supportedArchitectures.resolve",
+            ));
+        }
         let disabled = Value::Bool(false);
         let missing_peer_types = Value::Bool(self.v13_defaults(doc));
         for (key, expected, supported) in [

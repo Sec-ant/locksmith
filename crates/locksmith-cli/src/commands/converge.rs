@@ -148,7 +148,7 @@ pub(super) fn run(
         hooks.dedup();
         hooks
     } else {
-        workspace::file_inputs_with_depth(&project.config, max_depth)?
+        workspace::file_inputs_with_depth(&project, max_depth)?
     };
     files.push(".npmrc".into());
     for path in files {

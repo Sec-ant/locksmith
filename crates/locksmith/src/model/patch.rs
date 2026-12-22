@@ -372,6 +372,29 @@ pub(crate) fn split_suffix(suffix: &str) -> Result<SnapshotSuffix<'_>, &'static 
     Ok(parts)
 }
 
+pub(super) fn check_selectors<'a>(
+    selectors: impl Iterator<Item = &'a String>,
+) -> Result<(), LockfileError> {
+    let mut exact = HashSet::new();
+    for key in selectors {
+        let (name, Some(spec)) = pin::selector(key) else {
+            continue;
+        };
+        if super::manifest::npm_version_valid(spec) {
+            if !exact.insert((name, spec.strip_prefix('v').unwrap_or(spec))) {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "duplicate patch version for {key}"
+                )));
+            }
+        } else if super::manifest::NpmRange::parse(spec).is_none() {
+            return Err(LockfileError::InvalidDocument(format!(
+                "invalid patch version range for {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CompetingPatches;
 pub(crate) fn desired_hash<'a>(
@@ -440,7 +463,12 @@ pub(crate) fn desired_hash_with_index<'a>(
     {
         let version = version.parse::<node_semver::Version>().ok();
         let matches = |(range, patch): (&str, &'a Value)| {
-            let range = range.parse::<node_semver::Range>().ok()?;
+            // pnpm 12.30 permits build metadata on partial selectors.
+            let range = if range.contains('+') {
+                super::manifest::native_strict_range(range)?
+            } else {
+                range.parse::<node_semver::Range>().ok()?
+            };
             version
                 .as_ref()
                 .is_some_and(|v| v.satisfies(&range))

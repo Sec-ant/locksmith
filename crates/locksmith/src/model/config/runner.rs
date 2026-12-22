@@ -361,6 +361,11 @@ impl<'a> RunnerSemantics<'a> {
         self.modern_or_unknown((12, 23, 0))
     }
 
+    /// Resolution targets can prune optional dependencies from 12.26.
+    pub(crate) fn records_resolve_platforms(self) -> bool {
+        self.modern_or_unknown((12, 26, 0))
+    }
+
     /// Whether frozen checks include resolution settings (12.10).
     pub fn checks_resolution_settings(self) -> bool {
         self.modern_or_unknown((12, 10, 0))
@@ -429,6 +434,11 @@ impl<'a> RunnerSemantics<'a> {
         } else {
             ExtensionChecksum::Sha256
         }
+    }
+
+    /// Detailed patch entries and strict selector validation arrived in 12.30.
+    pub(crate) fn structured_patches(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 0))
     }
 
     /// Encoding of patch records.
