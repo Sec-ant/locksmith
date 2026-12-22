@@ -14,6 +14,94 @@ mod recorded_cycle;
 mod sibling_providers;
 
 #[test]
+fn a_raised_peer_minimum_keeps_only_the_required_provider_upgrade() {
+    for (nested, inherited) in [(false, false), (true, false), (true, true)] {
+        let project = if inherited { "app" } else { "." };
+        let root = if nested { "renderer" } else { "react-dom" };
+        let manifest = |version: &str| {
+            let mut deps = json!({root:version,"other":"^1.0.0"});
+            if !inherited {
+                deps["react"] = "^18.0.0".into();
+            }
+            json!({"dependencies": deps})
+        };
+        let make = |version: &str, range: &str, other: &str| {
+            let reference = format!("{version}(react@{version})");
+            let mut doc = lock(
+                json!({".":{"dependencies":{
+                    "react":{"specifier":"^18.0.0","version":version},
+                    root:{"specifier":version,"version":reference},
+                    "other":{"specifier":"^1.0.0","version":other}
+                }}}),
+                json!({
+                    format!("react@{version}"): {},
+                    format!("react-dom@{reference}"): {"dependencies":{"react":version}},
+                    format!("other@{other}"): {}
+                }),
+            )
+            .project()
+            .unwrap()
+            .clone();
+            if inherited {
+                let consumer = doc["importers"]["."]["dependencies"]
+                    .as_object_mut()
+                    .unwrap();
+                let react = consumer.remove("react").unwrap();
+                doc["importers"]["app"] = doc["importers"]["."].take();
+                doc["importers"]["."] = json!({"dependencies":{"react":react}});
+            }
+            doc["packages"][format!("react-dom@{version}")]["peerDependencies"] =
+                json!({"react":range});
+            if nested {
+                doc["packages"][format!("renderer@{version}")] =
+                    json!({"resolution":{"integrity":"sha512-renderer"}});
+                doc["snapshots"][format!("renderer@{reference}")] = json!({"dependencies":{"react-dom":reference},"transitivePeerDependencies":["react"]});
+            }
+            parse(doc)
+        };
+        let before = manifest("18.2.0");
+        let after = manifest("18.3.1");
+        let baseline = make("18.2.0", "^18.2.0", "1.0.0");
+        let changes = [change(project, &before, &after)];
+        for (range, allowed, expected) in [
+            ("^18.3.1", false, "18.3.1"),
+            ("^18.2.0", false, "18.2.0"),
+            ("^18.3.1", true, "18.2.0"),
+        ] {
+            let installed = make("18.3.1", range, "1.1.0");
+            let config = locksmith::WorkspaceConfig::from_pnpm_version(
+                &json!({
+                    "peerDependencyRules":{"allowAny":if allowed {vec!["react"]} else {vec![]}}
+                }),
+                &"12.30.1".parse().unwrap(),
+            )
+            .unwrap();
+            let options = locksmith::ConvergeOptions {
+                configuration: Some(&config),
+                ..Default::default()
+            };
+            let result = converge(&baseline, &installed, &changes, options).unwrap();
+            let output = result.project().unwrap();
+            assert_eq!(
+                output["importers"]["."]["dependencies"]["react"]["version"], expected,
+                "{root} {range}"
+            );
+            assert_eq!(
+                output["importers"][project]["dependencies"]["other"]["version"],
+                "1.0.0"
+            );
+            let consumer = format!("react-dom@18.3.1(react@{expected})");
+            assert_eq!(
+                output["snapshots"][consumer]["dependencies"]["react"],
+                expected
+            );
+            let repeated = converge(&baseline, &result, &changes, options).unwrap();
+            assert_eq!(repeated.project().unwrap(), output);
+        }
+    }
+}
+
+#[test]
 fn convergence_minimizes_provider_changes_across_two_consumers() {
     let versions = ["1.0.0", "2.0.0"];
     let assignments = versions.map(|a| versions.map(|b| [a, b])).concat();

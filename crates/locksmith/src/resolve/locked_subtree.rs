@@ -20,7 +20,7 @@ pub(super) fn restore_package(output: &mut Value, source: &Value, key: &str) -> 
     Some(())
 }
 
-pub(super) fn resolved<'a>(
+pub(crate) fn resolved<'a>(
     doc: &'a Value,
     alias: &str,
     raw: &str,
@@ -55,20 +55,20 @@ pub(super) fn direct_binding(
 }
 
 /// Share the decoded hash suffixes across all comparisons of the same inputs.
-pub(super) struct DirectBindings<'a> {
+pub(crate) struct DirectBindings<'a> {
     locks: [Option<&'a Lockfile>; 3],
     merger: Option<crate::peer::Merger<'a>>,
 }
 
 impl<'a> DirectBindings<'a> {
-    pub(super) fn new(locks: [Option<&'a Lockfile>; 3]) -> Self {
+    pub(crate) fn new(locks: [Option<&'a Lockfile>; 3]) -> Self {
         Self {
             locks,
             merger: None,
         }
     }
 
-    pub(super) fn matches(&mut self, side: usize, key: &str, name: &str, raw: &str) -> bool {
+    pub(crate) fn matches(&mut self, side: usize, key: &str, name: &str, raw: &str) -> bool {
         direct_binding(
             self.locks[side].expect("binding source"),
             key,

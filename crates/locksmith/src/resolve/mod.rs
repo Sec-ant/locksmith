@@ -18,7 +18,10 @@ mod rewrite;
 mod workspace_peers;
 
 pub(crate) use assembly::PeerSources;
-pub(crate) use locked_subtree::{adopted_paths, compatible_peer_releases, immutable_subtree};
+pub(crate) use locked_subtree::{
+    DirectBindings, adopted_paths, compatible_peer_releases, immutable_subtree,
+    resolved as resolved_snapshot,
+};
 pub(crate) use platform::accepts_with as accepts_platform;
 pub(crate) use platform::{WorkspaceProjects, preserves_node_support, supplied_peer_change};
 pub(crate) use preference::{WitnessUse, importer_witness};

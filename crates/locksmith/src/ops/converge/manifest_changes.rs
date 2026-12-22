@@ -555,6 +555,8 @@ struct SelectedEdges<'a> {
     local_donor: BTreeSet<String>,
 }
 
+mod required_providers;
+
 fn select_edges<'a>(
     graphs: [&LocalGraph<'a>; 2],
     edits: &ManifestEdits,
@@ -889,6 +891,8 @@ fn assemble(
         let donor_graph = LocalGraph::new(donor);
         let graphs = [&base_graph, &donor_graph];
         let locals = local_changes(graphs, &edits, &candidate_rules)?;
+        let mut selected = select_edges(graphs, &edits, locals, configured)?;
+        selected.keep_required_providers(candidate, config);
         let SelectedEdges {
             mut output,
             mut retained,
@@ -896,7 +900,7 @@ fn assemble(
             mut unchanged,
             mut local_base,
             mut local_donor,
-        } = select_edges(graphs, &edits, locals, configured)?;
+        } = selected;
         let generated = root_providers::bind(
             [&baseline, candidate],
             &mut output,
