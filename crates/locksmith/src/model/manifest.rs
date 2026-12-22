@@ -254,6 +254,9 @@ pub(crate) fn excluded_on_all_targets(
     name: &str,
     spec: &str,
 ) -> Option<bool> {
+    if config.resolution.has_pnpmfile() && !registry.hook_processed {
+        return None;
+    }
     let (package, selector) = config.registry_request(name, config.catalog_specifier(name, spec)?);
     let key = registry.selected_direct(package, selector)?;
     let manifest = &registry.releases[key].manifest;

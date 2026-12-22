@@ -376,6 +376,85 @@ fn aliases_peers_optional_dependencies_cycles_and_files_are_traversed() {
 }
 
 #[test]
+fn a_read_package_hook_controls_platform_evidence_for_an_optional_release() {
+    use locksmith::{
+        ConvergeOptions, ManifestChange, RegistryMetadata, RegistryRequest, RepairContext,
+        RepairInput, WorkspaceConfig, converge,
+    };
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"pnpmfileChecksum":"active","supportedArchitectures":{"resolve":["linux-x64"]}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let raw = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false,"resolvePlatforms":["linux-x64"]},
+        "pnpmfileChecksum":"active","importers":{".":{}}
+    }).to_string();
+    let lock = Lockfile::parse(&raw).unwrap();
+    let input = RepairInput::parse(&raw).unwrap();
+    let manifest = json!({"optionalDependencies":{"addon":"^1"}});
+    let manifests = BTreeMap::from([(".".into(), manifest.clone())]);
+    let patch_files = BTreeMap::new();
+    let request = RegistryRequest::Version {
+        name: "addon".into(),
+        selector: "^1".into(),
+    };
+    let original = json!({"name":"addon","version":"1.2.3","os":["win32"],"dist":{
+        "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        "tarball":"https://example.org/addon/-/addon-1.2.3.tgz"}});
+    for (processed, os) in [(false, "win32"), (true, "win32"), (true, "linux")] {
+        let mut registry = if processed {
+            RegistryMetadata::for_pnpmfile()
+        } else {
+            RegistryMetadata::default()
+        };
+        let mut release = original.clone();
+        release["os"] = json!([os]);
+        registry
+            .insert(&request, release, "https://example.org/", false)
+            .unwrap();
+        if processed {
+            registry.record_original(original.clone()).unwrap();
+        }
+        let repaired = input.apply_effective(&RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patch_files,
+            parents: &[],
+            registry: Some(&registry),
+            no_orphans: false,
+        });
+        if !processed {
+            assert!(matches!(
+                repaired,
+                Err(LockfileError::ResolutionRequired { request: None, .. })
+            ));
+        } else {
+            let repaired = repaired.unwrap();
+            let dependency =
+                &repaired.project().unwrap()["importers"]["."]["optionalDependencies"]["addon"];
+            assert_eq!(dependency.get("version").is_some(), os == "linux");
+        }
+        let result = converge(
+            &lock,
+            &lock,
+            &[ManifestChange {
+                importer: ".",
+                before: Some(&json!({})),
+                after: Some(&manifest),
+            }],
+            ConvergeOptions {
+                configuration: Some(&config),
+                registry: Some(&registry),
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.is_ok(), processed && os == "win32");
+    }
+}
+
+#[test]
 fn a_local_optional_link_is_independent_of_the_published_packages_platforms() {
     use locksmith::{
         ConvergeOptions, ManifestChange, MergeContext, MergeTarget, RegistryMetadata,

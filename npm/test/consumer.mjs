@@ -81,6 +81,18 @@ for (const processed of [false, true]) {
 }
 const effective = await repair(pinned, { ...publicationContext, effectiveRegistryManifests: true });
 assert.deepEqual((await (await parse(effective)).document('project')).snapshots['widget@1.0.0'], { dependencies: { child: '1.0.0' } });
+const platformLock = JSON.stringify({ lockfileVersion: '9.0', pnpmfileChecksum: hookDigest,
+  settings: { resolvePlatforms: ['linux-x64'] }, importers: { '.': {} } });
+const rawRelease = publicationContext.registry[0];
+const platformContext = {
+  manifests: { '.': { optionalDependencies: { widget: '^1' } } }, effectiveManifests: true,
+  configuration: { ...publicationContext.configuration, packageManager: 'pnpm@12.30.1', supportedArchitectures: { resolve: ['linux-x64'] } },
+  registry: [{ ...rawRelease, request: { kind: 'version', name: 'widget', selector: '^1' },
+    manifest: { ...rawRelease.manifest, os: ['win32'] } }],
+};
+await assert.rejects(repair(platformLock, platformContext), { code: 'RESOLUTION_REQUIRED' });
+const omitted = await repair(platformLock, { ...platformContext, effectiveRegistryManifests: true });
+assert.equal((await (await parse(omitted)).document('project')).importers['.'].optionalDependencies?.widget, undefined);
 const rootlessYaml = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
 const rootlessContext = { manifests: { app: {} }, configuration: {} };
 await assert.rejects(repair(rootlessYaml, rootlessContext), /missing root package manifest/);
