@@ -224,6 +224,19 @@ fn an_auto_host_uses_its_installing_workspaces_renderer_when_a_card_has_its_own_
     ] {
         let before = manifests(&base);
         let after = manifests(&donor);
+        let input = donor.project().unwrap();
+        let declared = &input["importers"][FEATURE]["dependencies"];
+        let direct_renderer = declared.get("renderer");
+        // The host takes the feature's direct renderer unless dedupePeers
+        // flattens the host or the feature supplies only an engine.
+        let release = if let Some(pin) = direct_renderer.filter(|_| !flat) {
+            pin["specifier"].as_str().unwrap()
+        } else {
+            let card = reference("card", &declared["card"]["version"]);
+            let deps = &input["snapshots"][format!("card@{card}")]["dependencies"];
+            let local = deps.get("renderer").or_else(|| deps.get("inside")).unwrap();
+            reference("renderer", local).split_once('(').unwrap().0
+        };
         let mut settings = json!({"resolvePeersFromWorkspaceRoot":false});
         if flat {
             settings["dedupePeers"] = true.into();
@@ -274,14 +287,12 @@ fn an_auto_host_uses_its_installing_workspaces_renderer_when_a_card_has_its_own_
             assert_eq!(edges("renderer", local)["engine"], "4.0.0");
             let outer = feature.get("renderer").map(|entry| &entry["version"]);
             assert_eq!(
-                outer.is_some(),
-                after[FEATURE]["dependencies"].get("renderer").is_some()
+                outer.map(|pin| reference("renderer", pin)),
+                direct_renderer.map(|entry| reference("renderer", &entry["version"]))
             );
             if let Some(pin) = outer {
                 assert_eq!(edges("renderer", pin)["engine"], "3.0.0");
             }
-            let wanted = if flat { local } else { outer.unwrap_or(local) };
-            let (release, _) = reference("renderer", wanted).split_once('(').unwrap();
             // An importer can supply only engine@3. The renderer used by the
             // auto host must then load that engine even when card installs the
             // same renderer release (directly or as an npm alias) with engine@4.
