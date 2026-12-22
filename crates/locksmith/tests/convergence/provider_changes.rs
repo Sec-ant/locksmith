@@ -873,6 +873,59 @@ fn a_shared_peer_context_can_keep_the_installed_assignment_and_restore_independe
 }
 
 #[test]
+fn a_package_extension_preserves_the_installed_reporter_when_its_artifact_changed() {
+    use locksmith::{ConvergeOptions, Lockfile, WorkspaceConfig};
+    let (base, installed, _, after) = shared_peer_installs();
+    // Like a coverage plugin and test runner, one shared peer key can
+    // refer to two concrete instances with different transitive providers.
+    let with_coverage = |lock: &Lockfile, integrity: &str| {
+        let mut doc = lock.project().unwrap().clone();
+        let deps = &mut doc["importers"]["tools"]["dependencies"];
+        let reporter = deps["reporter"]["version"].clone();
+        deps["coverage"] = json!({"specifier":"1.0.0","version":"1.0.0(reporter@1.0.0)"});
+        doc["packages"]["reporter@1.0.0"]["resolution"]["integrity"] = integrity.into();
+        doc["packages"]["coverage@1.0.0"] = json!({"resolution":{"integrity":"sha512-coverage"},
+            "peerDependencies":{"reporter":"1.0.0"}});
+        doc["snapshots"]["coverage@1.0.0(reporter@1.0.0)"] =
+            json!({"dependencies":{"reporter":reporter}});
+        parse(doc)
+    };
+    let base = with_coverage(&base, "sha512-old");
+    let installed = with_coverage(&installed, "sha512-new");
+    let before = WorkspaceConfig::default();
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        ..Default::default()
+    };
+    let result = converge(&base, &installed, &[], options).unwrap();
+    let doc = result.project().unwrap();
+    let native = installed.project().unwrap();
+    assert_eq!(
+        doc["importers"]["a"]["dependencies"]["stable"]["version"],
+        base.project().unwrap()["importers"]["a"]["dependencies"]["stable"]["version"]
+    );
+    assert_eq!(
+        doc["packages"]["reporter@1.0.0"],
+        native["packages"]["reporter@1.0.0"]
+    );
+    let provider = &native["importers"]["tools"]["dependencies"]["reporter"]["version"];
+    assert_eq!(
+        &doc["importers"]["tools"]["dependencies"]["reporter"]["version"],
+        provider
+    );
+    assert_eq!(
+        &doc["snapshots"]["coverage@1.0.0(reporter@1.0.0)"]["dependencies"]["reporter"],
+        provider
+    );
+    assert!(
+        converge(&base, &result, &[], options)
+            .unwrap()
+            .documents_equal(&result)
+    );
+}
+
+#[test]
 fn restoring_a_deleted_dependency_keeps_the_installed_subtree() {
     use locksmith::{ConvergeOptions, WorkspaceConfig};
     let (baseline, candidate, _, after) = shared_peer_installs();

@@ -355,6 +355,7 @@ fn converge_selected(
         |installed: &Lockfile, recovery: &mut InstalledRecovery| -> Result<_, LockfileError> {
             #[cfg(feature = "bench-profile")]
             let selection_span = crate::profile::span("converge_selection");
+            recovery.selected_install = false;
             let mut result = select(baseline, [installed, candidate], inputs, options, recovery)?;
             #[cfg(feature = "bench-profile")]
             drop(selection_span);
@@ -518,6 +519,9 @@ fn converge_selected(
 #[derive(Default)]
 struct InstalledRecovery {
     reselect: bool,
+    // This selection already used the checked installation with the original
+    // baseline and no extra recovery evidence. Reset on each pass.
+    selected_install: bool,
     unchanged_fold: Option<Lockfile>,
     native_conflicts: Option<Vec<crate::Conflict>>,
     keep_native: bool,
@@ -647,18 +651,22 @@ fn finish_converged_project(
             let Some(after) = configuration else {
                 return Err(error.into());
             };
-            let checked = baseline.checked_project_with_config(Some(
-                options.baseline_configuration.unwrap_or(after),
-            ))?;
-            *result = installed::from_assembled(
-                &checked,
-                candidate,
-                result,
-                inputs,
-                after,
-                options,
-                installed::Completion::ExactSnapshots,
-            )?;
+            // A complete installation needs no snapshots from assembly. If
+            // selection already used it, the projected overrides also match.
+            if !recovery.selected_install {
+                let checked = baseline.checked_project_with_config(Some(
+                    options.baseline_configuration.unwrap_or(after),
+                ))?;
+                *result = installed::from_assembled(
+                    &checked,
+                    candidate,
+                    result,
+                    inputs,
+                    after,
+                    options,
+                    installed::Completion::ExactSnapshots,
+                )?;
+            }
             // Restoring portable pins can change which importers reach a
             // shared peer. The checked installation now witnesses those
             // owners and scopes, including the bindings that can return to
@@ -667,14 +675,20 @@ fn finish_converged_project(
             // PeerReconcileFailure means a baseline choice lacks a compatible
             // witness here. The installed assignment already passed the
             // candidate, manifest and configuration checks above.
-            let reconciled = reconcile(
-                restored,
-                restored,
-                inputs.hook,
-                [baseline, &*result, &*result].map(|l| l.peer_selections(DocumentKind::Project)),
-            )
-            .ok()
-            .flatten();
+            let reconciled = if recovery.selected_install && std::ptr::eq(installed, restored) {
+                // The failed attempt already used this graph in both roles.
+                None
+            } else {
+                reconcile(
+                    restored,
+                    restored,
+                    inputs.hook,
+                    [baseline, &*result, &*result]
+                        .map(|l| l.peer_selections(DocumentKind::Project)),
+                )
+                .ok()
+                .flatten()
+            };
             if let Some(next) = &reconciled
                 && schema::is_v13(next)
             {
@@ -949,7 +963,11 @@ fn select(
             // A stale patch changes the identity of every instance to which
             // it applies. Restore independent closures on the checked installation.
             Ok(_) | Err(projection::ProjectionError::MixedPeers) => {
-                return installed::converge(&checked, candidate, inputs, after, options, None);
+                let (lock, complete) =
+                    installed::select(&checked, candidate, inputs, after, options, None)?;
+                recovery.selected_install =
+                    complete && matches!(source, std::borrow::Cow::Borrowed(_));
+                return Ok(lock);
             }
         }
     } else {
@@ -1014,7 +1032,10 @@ fn select(
             ))?;
             &checked
         };
-        let result = installed::converge(baseline, candidate, inputs, config, options, evidence)?;
+        let (result, complete) =
+            installed::select(baseline, candidate, inputs, config, options, evidence)?;
+        recovery.selected_install =
+            complete && evidence.is_none() && matches!(source, std::borrow::Cow::Borrowed(_));
         if evidence == Some(NativeEvidence::NodeSupport)
             && let Some(conflicts) = recovery.native_conflicts.as_deref()
         {

@@ -872,13 +872,16 @@ impl Lockfile {
     }
 
     pub(crate) fn same_document(&self, other: &Self, kind: DocumentKind) -> bool {
-        let doc = self.document(kind);
-        let second = other.document(kind);
-        doc == second
-            && doc.zip(second).is_none_or(|(a, b)| {
-                schema::same_override_order(a, b)
+        match (self.document(kind), other.document(kind)) {
+            (Some(a), Some(b)) => {
+                // A stable recovery can return a borrowed graph. Its v13
+                // bindings are stored separately and still need comparison.
+                (std::ptr::eq(a, b) || (a == b && schema::same_override_order(a, b)))
                     && (!schema::is_v13(a) || self.bindings.same_document(&other.bindings, kind, a))
-            })
+            }
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn peer_selections(&self, kind: DocumentKind) -> Option<&graph::PeerSelections> {

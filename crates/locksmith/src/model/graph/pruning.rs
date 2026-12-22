@@ -152,7 +152,7 @@ pub(crate) fn optional_flags_match(document: &Value) -> Result<bool, LockfileErr
 
 /// When no optional dependency edge exists in the reachable graph, every live
 /// snapshot is required and must not carry an `optional` flag.
-fn required_snapshots(document: &Value) -> Result<HashSet<String>, LockfileError> {
+fn required_snapshots(document: &Value) -> Result<super::SnapshotSet<'_>, LockfileError> {
     let snapshots = section(document, "snapshots");
     let mut traversal = Traversal {
         snapshots,
@@ -200,11 +200,7 @@ fn required_snapshots(document: &Value) -> Result<HashSet<String>, LockfileError
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));
     }
-    Ok(traversal
-        .visited
-        .into_iter()
-        .map(|key| key.into_str().to_owned())
-        .collect())
+    Ok(traversal.visited)
 }
 
 fn optional_updates<'a>(
@@ -213,7 +209,7 @@ fn optional_updates<'a>(
 ) -> Result<impl Iterator<Item = (&'a str, bool)>, LockfileError> {
     let required = required_snapshots(document)?;
     Ok(snapshots.iter().filter_map(move |(key, record)| {
-        let required = required.contains(key);
+        let required = required.contains(key.as_str());
         let expected = (!required).then_some(&Value::Bool(true));
         (record.get("optional") != expected).then_some((key.as_str(), required))
     }))
@@ -249,8 +245,8 @@ fn restore_baseline_optional(
     let mut base_live = None;
     let updates: Vec<_> = changed
         .filter(|(key, _)| {
-            let required = doc_required.contains(*key);
-            required == base_required.contains(*key)
+            let required = doc_required.contains(key.as_str());
+            required == base_required.contains(key.as_str())
                 && (required
                     || live.is_none_or(|keys| keys.contains(*key))
                         == base_live
@@ -453,8 +449,17 @@ pub(crate) fn restore_baseline_orphans(
     let mut packages = collect_unreached_set(baseline, "packages", &pkgs);
     packages.retain(|key| document["packages"].get(key).is_some() || compatible(key));
     let candidate = document.as_ref();
-    let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
     let (live, live_packages) = reachable_refs(candidate, true);
+    // Reachable keys belong to the checked graph. Equal counts therefore
+    // rule out donor-only orphans when there is nothing to restore.
+    if roots.is_empty()
+        && packages.is_empty()
+        && live.len() == section(candidate, "snapshots").map_or(0, serde_json::Map::len)
+        && live_packages.len() == section(candidate, "packages").map_or(0, serde_json::Map::len)
+    {
+        return Ok(());
+    }
+    let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
     let patches = patch::index(candidate, config);
     let mut blocked = BTreeSet::new();
     let mut changed_shared = Vec::new();

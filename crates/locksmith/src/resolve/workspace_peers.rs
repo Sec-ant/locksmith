@@ -402,9 +402,17 @@ pub(crate) fn reconcile_workspace_peers_with_hook(
         let docs = [inputs[0], inputs[1], &*current];
         let targets = owners.keys().copied().collect();
         source_ownership(inputs, &targets, &mut source_owners, &mut source_indexes);
-        graph::for_each_snapshot_owner(&current, &targets, |key, id| {
-            owners.get_mut(key).expect("requested target").insert(id);
-        });
+        // A checked installation can be both the source and the output.
+        // The first edit detaches the output and requires a fresh owner walk.
+        if let Some(side) = inputs.iter().position(|doc| std::ptr::eq(*doc, &*current)) {
+            for (key, set) in &mut owners {
+                set.clone_from(&source_owners[*key][side]);
+            }
+        } else {
+            graph::for_each_snapshot_owner(&current, &targets, |key, id| {
+                owners.get_mut(key).expect("requested target").insert(id);
+            });
+        }
         if seen.is_empty() {
             initial_owners = owners
                 .iter()

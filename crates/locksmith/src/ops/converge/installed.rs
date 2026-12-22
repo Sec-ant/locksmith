@@ -22,6 +22,19 @@ pub(super) fn converge(
     options: ConvergeOptions<'_>,
     evidence: Option<NativeEvidence>,
 ) -> Result<Lockfile, LockfileError> {
+    select(baseline, candidate, inputs, after, options, evidence).map(|(result, _)| result)
+}
+
+/// Report whether the original installation passed validation intact.
+/// A repaired candidate must be checked again against the assembled graph.
+pub(super) fn select(
+    baseline: &crate::lockfile::CheckedProjectLockfile<'_, '_>,
+    candidate: &Lockfile,
+    inputs: ChangeSet<'_>,
+    after: &WorkspaceConfig,
+    options: ConvergeOptions<'_>,
+    evidence: Option<NativeEvidence>,
+) -> Result<(Lockfile, bool), LockfileError> {
     with_candidate(baseline, candidate, inputs, after, options, evidence, None)
 }
 
@@ -50,6 +63,7 @@ pub(super) fn from_assembled(
             None,
             Some((assembled, completion)),
         )
+        .map(|(result, _)| result)
     };
     let recovered = match recover(candidate) {
         Err(
@@ -150,7 +164,7 @@ fn with_candidate(
     options: ConvergeOptions<'_>,
     evidence: Option<NativeEvidence>,
     assembled: Option<(&Lockfile, Completion)>,
-) -> Result<Lockfile, LockfileError> {
+) -> Result<(Lockfile, bool), LockfileError> {
     let recovered;
     let checked = match candidate.checked_project_with_config(Some(after)) {
         Err(LockfileError::InvalidGraph(issues)) => {
@@ -178,7 +192,9 @@ fn with_candidate(
         }
         checked => checked?,
     };
-    converge_checked(baseline, &checked, inputs, after, options, evidence)
+    let complete = std::ptr::eq(checked.lockfile(), candidate);
+    let result = converge_checked(baseline, &checked, inputs, after, options, evidence)?;
+    Ok((result, complete))
 }
 
 fn converge_checked(
@@ -617,6 +633,12 @@ fn restorations<'a>(
                             continue;
                         }
                     }
+                    // Reject an unwitnessed child before indexing all incompatible subtrees.
+                    if scoped_child
+                        && !children.accepts(key, group, name, [&targets[0], &targets[1]])
+                    {
+                        continue;
+                    }
                     let absent = donor["snapshots"].get(old_key).is_none();
                     if absent || !ordinary || scoped_child {
                         let incompatible = blocked.get_or_insert_with(|| {
@@ -632,16 +654,11 @@ fn restorations<'a>(
                         });
                         if incompatible.contains(old_key)
                             || (scoped_child
-                                && (!children.accepts(
-                                    key,
-                                    group,
-                                    name,
-                                    [&targets[0], &targets[1]],
-                                ) || !peer_checks.preserves(
+                                && !peer_checks.preserves(
                                     &targets[1],
                                     old_key,
                                     resolve::required_peers::Adopter::Parent(key),
-                                )))
+                                ))
                         {
                             continue;
                         }
