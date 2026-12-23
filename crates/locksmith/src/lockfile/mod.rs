@@ -264,6 +264,23 @@ impl Lockfile {
         Ok(())
     }
 
+    /// Apply the same catalog and patch rules as [`Self::parse_convergence_baseline`]
+    /// to a parsed baseline. A prior reader override is not a bootstrap pin.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported catalog shorthand or invalid patch bindings.
+    pub fn with_baseline_pnpm_version(
+        self,
+        version: &node_semver::Version,
+    ) -> Result<Self, LockfileError> {
+        if patch::RangePolicy::for_version(self.recorded_pnpm_version().as_ref())
+            != patch::RangePolicy::Native
+        {
+            self.check_source_catalogs(version)?;
+        }
+        self.with_pnpm_version(version)
+    }
+
     /// Select the runner for standalone graph checks, dependency closures and
     /// canonical ordering. The bootstrap document and its recorded pin are unchanged.
     /// Compact v13 references derive their patch binding from the selected runner.
@@ -849,13 +866,19 @@ impl Lockfile {
             let pnpm9 = self.canonical_pnpm9(options.pnpm_major);
             return self.render_canonical(pnpm9).map(|(output, _)| output);
         }
+        let policy = self.patch_policy();
         for (i, source) in self.sources.iter().enumerate() {
+            // Both whole-source reuse paths require a compatible catalog encoding.
+            if self
+                .documents
+                .keys()
+                .any(|&kind| source.incompatible_catalog(kind, policy).is_some())
+            {
+                continue;
+            }
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
-                    source
-                        .incompatible_catalog(*kind, self.patch_policy())
-                        .is_none()
-                        && self.bindings.matches(*kind, document, source)
+                    self.bindings.matches(*kind, document, source)
                         && source.documents.get(kind).is_some_and(|orig| {
                             Arc::ptr_eq(document, orig)
                                 || (document == orig

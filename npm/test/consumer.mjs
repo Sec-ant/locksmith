@@ -220,6 +220,15 @@ for (const input of [shorthand, await parse(shorthand)]) {
   await assert.rejects(merge(input, input, input, catalogMerge), invalid);
   await validate(input, { pnpmVersion: '12.29.0' });
 }
+// Parsing with an older override cannot substitute for a historical bootstrap.
+for (const pin of ['', oldPin.replaceAll('12.29.0', '12.30.1')]) {
+  const source = yaml => yaml.replace(`---\n${oldPin}\n---\n`, pin ? `---\n${pin}\n---\n` : '');
+  const raw = source(shorthand);
+  const forced = await parse(raw, { pnpmVersion: '12.29.0' });
+  for (const input of [raw, forced]) {
+    await assert.rejects(converge(input, source(paired), [], { configuration: catalogRunner }), { code: 'INVALID_DOCUMENT' });
+  }
+}
 const pairedHandle = await parse(paired);
 await validate(await merge(pairedHandle, pairedHandle, pairedHandle, catalogMerge), npmRanges);
 const updatedPin = overriddenInput.replaceAll('12.29.0', '12.30.1');

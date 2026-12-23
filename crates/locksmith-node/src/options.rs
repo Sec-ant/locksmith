@@ -289,7 +289,7 @@ impl Converge {
         let baseline = match (baseline, prior.as_ref()) {
             (input, Some(version)) if before.is_none() => match input {
                 Input::Yaml(text) => Lockfile::parse_convergence_baseline(text, version)?,
-                Input::Parsed(lock, _) => lock.with_pnpm_version(version)?,
+                Input::Parsed(lock, _) => lock.with_baseline_pnpm_version(version)?,
             },
             (input, version) => input.parse(version)?,
         };

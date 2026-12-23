@@ -81,6 +81,13 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
                 "specifier":"catalog:tools","version":"link:../lib"
             }}}}
         });
+        // Patch overrides can rekey a v13 snapshot without changing the YAML
+        // patch declaration. Its catalog still needs the destination spelling.
+        if spec == "^1" {
+            project["settings"]["patchedDependencies"] = json!({"leaf@1.0.0":"patched"});
+            project["packages"] = json!({"leaf@1.0.0":{"integrity":"sha512-leaf"}});
+            project["projects"]["."]["dependencies"]["leaf"] = json!("1.0.0");
+        }
         let input = format!("---\n{manager}\n---\n{project}\n");
         let legacy = Lockfile::parse(&input).unwrap();
         let standalone = Lockfile::parse_for_pnpm(project.to_string(), Some(&old)).unwrap();
@@ -102,6 +109,9 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
                 .to_string()
         );
         let baseline = Lockfile::parse_convergence_baseline(&input, &current).unwrap();
+        let parsed = legacy.clone().with_baseline_pnpm_version(&current).unwrap();
+        assert!(parsed.documents_equal(&baseline));
+        assert!(standalone.with_baseline_pnpm_version(&current).is_err());
         assert!(baseline.documents_equal(&upgraded));
         for canonical in [false, true] {
             let options = FormatOptions {
@@ -116,7 +126,9 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         assert!(Lockfile::parse_for_pnpm(&canonical, Some(&current)).is_err());
         assert!(Lockfile::parse_convergence_baseline(project.to_string(), &current).is_err());
         let new_pin = input.replace("12.29.0", "12.30.1");
-        assert!(Lockfile::parse_convergence_baseline(new_pin, &current).is_err());
+        assert!(Lockfile::parse_convergence_baseline(&new_pin, &current).is_err());
+        let forced = Lockfile::parse_for_pnpm(new_pin, Some(&old)).unwrap();
+        assert!(forced.with_baseline_pnpm_version(&current).is_err());
         // An implicit registry consumer would have no concrete release.
         project["projects"]["other"] = json!({"dependencies":{"lib":"catalog:tools"}});
         assert!(Lockfile::parse_for_pnpm(project.to_string(), Some(&old)).is_err());
