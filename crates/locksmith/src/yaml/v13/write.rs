@@ -622,7 +622,7 @@ pub(super) fn encode(
     for key in RECORDS {
         if let Some(mut record) = root.remove(key) {
             if key == "catalogs" {
-                projects::compact_catalogs(&mut record);
+                projects::compact_catalogs(&mut record, root.get("projects"), patch_policy);
             }
             settings.insert(key.into(), record);
         }

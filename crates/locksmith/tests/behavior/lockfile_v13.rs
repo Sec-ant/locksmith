@@ -68,6 +68,41 @@ fn three_way_merge_keeps_both_additions_in_a_compact_document() {
 }
 
 #[test]
+fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
+    let old = "12.29.0".parse().unwrap();
+    let current = "12.30.1".parse().unwrap();
+    let manager = json!({"lockfileVersion":"9.0","importers":{".":{"packageManagerDependencies":{
+        "pnpm":{"specifier":"12.29.0","version":"12.29.0"}
+    }}},"packages":{"pnpm@12.29.0":{"resolution":{}}},"snapshots":{"pnpm@12.29.0":{}}});
+    for spec in ["latest", "^1", "*"] {
+        let mut project = json!({"lockfileVersion":"13.0",
+            "settings":{"catalogs":{"tools":{"lib":spec}}},
+            "projects":{".":{"dependencies":{"lib":"link:lib"}},"lib":{},"app":{"optionalDependencies":{"lib":{
+                "specifier":"catalog:tools","version":"link:../lib"
+            }}}}
+        });
+        let input = format!("---\n{manager}\n---\n{project}\n");
+        let legacy = Lockfile::parse(&input).unwrap();
+        let standalone = Lockfile::parse_for_pnpm(project.to_string(), Some(&old)).unwrap();
+        assert_eq!(standalone.project(), legacy.project());
+        assert_eq!(
+            legacy.project().unwrap()["catalogs"]["tools"]["lib"]["version"],
+            spec
+        );
+        let canonical = roundtrip(&legacy);
+        assert!(Lockfile::parse_for_pnpm(&canonical, Some(&current)).is_err());
+        assert!(Lockfile::parse_for_pnpm(&input, Some(&current)).is_err());
+        // An implicit registry consumer would have no concrete release.
+        project["projects"]["other"] = json!({"dependencies":{"lib":"catalog:tools"}});
+        assert!(Lockfile::parse_for_pnpm(project.to_string(), Some(&old)).is_err());
+        project["projects"].as_object_mut().unwrap().remove("other");
+        project["settings"]["catalogs"]["tools"]["lib"] = json!({"specifier":spec,"version":spec});
+        let explicit = Lockfile::parse_for_pnpm(project.to_string(), Some(&current)).unwrap();
+        assert_eq!(explicit.project(), legacy.project());
+    }
+}
+
+#[test]
 fn rejects_malformed_compact_records_instead_of_dropping_information() {
     for mut invalid in [
         json!({"importers":{}}),

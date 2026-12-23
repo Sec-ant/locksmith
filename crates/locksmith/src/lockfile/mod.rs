@@ -277,10 +277,10 @@ impl Lockfile {
     }
 
     fn patch_policy(&self) -> patch::RangePolicy {
-        if self
-            .project()
-            .is_some_and(|doc| doc.get("patchedDependencies").is_some())
-        {
+        if self.project().is_some_and(|doc| {
+            doc.get("patchedDependencies").is_some()
+                || (doc.get("catalogs").is_some() && schema::is_v13(doc))
+        }) {
             self.merged_patch_policy(self.environment())
         } else {
             patch::RangePolicy::Unspecified

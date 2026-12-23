@@ -129,9 +129,9 @@ pub(super) fn document_kind(
     let pins = if version.as_str() == Some("13.0") || version.as_f64() == Some(13.0) {
         value.insert("lockfileVersion".into(), Value::String("13.0".into()));
         if patch_policy == crate::model::patch::RangePolicy::Unspecified
-            && value
-                .get("settings")
-                .is_some_and(|v| v.get("patchedDependencies").is_some())
+            && value.get("settings").is_some_and(|v| {
+                v.get("patchedDependencies").is_some() || v.get("catalogs").is_some()
+            })
             && let Some(env) = documents.get(&DocumentKind::Environment)
         {
             patch_policy = crate::model::patch::RangePolicy::for_version(

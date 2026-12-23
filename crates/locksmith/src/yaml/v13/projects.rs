@@ -26,8 +26,47 @@ fn implied_release(spec: &str) -> Option<&str> {
     .then_some(version)
 }
 
-pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
-    if let Some(catalogs) = root.get_mut("catalogs") {
+// Before pnpm 12.30 a catalog used only by explicit workspace links
+// could store the range or tag as a scalar. No registry pin is implied.
+fn linked_entries(
+    projects: Option<&Value>,
+    policy: crate::model::patch::RangePolicy,
+) -> BTreeMap<(&str, &str), bool> {
+    let mut linked = BTreeMap::new();
+    if policy == crate::model::patch::RangePolicy::Native {
+        for project in projects
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|p| p.values())
+        {
+            for group in GROUPS {
+                for (name, dep) in super::entries(project, group) {
+                    if let Some(slot) = dep
+                        .as_str()
+                        .or_else(|| dep["specifier"].as_str())
+                        .and_then(schema::catalog_name)
+                    {
+                        *linked.entry((slot, name.as_str())).or_insert(true) &= dep["version"]
+                            .as_str()
+                            .is_some_and(|v| v.starts_with("link:"));
+                    }
+                }
+            }
+        }
+    }
+    linked
+}
+
+fn catalog_version(spec: &str, linked: bool) -> Option<&str> {
+    implied_release(spec).or_else(|| (linked && !spec.starts_with("npm:")).then_some(spec))
+}
+
+pub(super) fn expand_catalogs(
+    root: &mut Object,
+    policy: crate::model::patch::RangePolicy,
+) -> Result<()> {
+    if let Some(mut catalogs) = root.shift_remove("catalogs") {
+        let linked = linked_entries(root.get("projects"), policy);
         for (catalog, deps) in catalogs
             .as_object_mut()
             .ok_or_else(|| invalid("expected catalogs mapping"))?
@@ -37,7 +76,8 @@ pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
                 .ok_or_else(|| invalid(format!("expected catalog {catalog} mapping")))?
             {
                 if let Some(spec) = pin.as_str() {
-                    let version = implied_release(spec)
+                    let local = linked.get(&(catalog.as_str(), name.as_str())) == Some(&true);
+                    let version = catalog_version(spec, local)
                         .ok_or_else(|| invalid(format!("missing version for {catalog}/{name}")))?;
                     *pin = json!({"specifier":spec,"version":version});
                 } else if !pin["specifier"].is_string() || !pin["version"].is_string() {
@@ -45,6 +85,7 @@ pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
                 }
             }
         }
+        root.insert("catalogs".into(), catalogs);
     }
     Ok(())
 }
@@ -256,19 +297,17 @@ pub(super) fn compact(root: &Object, projects: &mut Object, separate_meta: bool)
     Ok(())
 }
 
-pub(super) fn compact_catalogs(catalogs: &mut Value) {
-    for catalog in catalogs
-        .as_object_mut()
-        .into_iter()
-        .flat_map(|c| c.values_mut())
-    {
-        for dep in catalog
-            .as_object_mut()
-            .into_iter()
-            .flat_map(|c| c.values_mut())
-        {
+pub(super) fn compact_catalogs(
+    catalogs: &mut Value,
+    projects: Option<&Value>,
+    policy: crate::model::patch::RangePolicy,
+) {
+    let linked = linked_entries(projects, policy);
+    for (slot, catalog) in catalogs.as_object_mut().into_iter().flatten() {
+        for (name, dep) in catalog.as_object_mut().into_iter().flatten() {
+            let local = linked.get(&(slot.as_str(), name.as_str())) == Some(&true);
             if let Some(spec) = dep["specifier"].as_str()
-                && implied_release(spec).is_some_and(|v| dep["version"] == v)
+                && catalog_version(spec, local).is_some_and(|v| dep["version"] == v)
             {
                 *dep = spec.into();
             }

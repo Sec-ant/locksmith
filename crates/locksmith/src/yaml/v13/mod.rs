@@ -99,7 +99,7 @@ pub(super) fn decode(root: &mut Object, patch_policy: patch::RangePolicy) -> Res
         }
     }
     put(root, "settings", settings);
-    projects::expand_catalogs(root)?;
+    projects::expand_catalogs(root, patch_policy)?;
     let separate_meta = root
         .get("projects")
         .and_then(Value::as_object)
