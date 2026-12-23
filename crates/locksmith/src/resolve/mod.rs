@@ -779,6 +779,7 @@ fn finalize_project(
 ) -> Result<(), AttemptError> {
     let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
+    crate::model::catalog::record_linked_tags(output, context.configuration);
     dedupe::reconcile(output, sources)?;
     if !sources.repair {
         let mut branches = [Source::Ours as usize, Source::Theirs as usize];

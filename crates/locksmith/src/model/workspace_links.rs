@@ -389,28 +389,86 @@ fn links_workspace_packages(config: &WorkspaceConfig) -> bool {
         .is_some_and(|v| v == true || v == "deep")
 }
 
-/// Match an implicit link using either the indexed workspace or the supplied
-/// after-manifests during convergence, without copying the manifests.
+fn implicit_request<'s>(
+    config: &'s WorkspaceConfig,
+    name: &'s str,
+    specifier: &'s str,
+) -> Option<(&'s str, &'s str)> {
+    if !links_workspace_packages(config)
+        || !config.supports_omitted_workspace_link(specifier.starts_with("catalog:"))
+    {
+        return None;
+    }
+    let specifier = config.catalog_specifier(name, specifier)?;
+    (!specifier.starts_with("workspace:")).then(|| config.registry_request(name, specifier))
+}
+
+/// Compare the workspace member with the actual selected release, whether
+/// the release came from a retained pin or a fresh registry selection.
+pub(crate) fn prefers_member(config: &WorkspaceConfig, member: &Value, release: &str) -> bool {
+    let parse = |v: &str| v.parse::<node_semver::Version>().ok();
+    let local = member["version"].as_str().and_then(parse);
+    let published = release
+        .rsplit_once('@')
+        .and_then(|(_, version)| parse(version));
+    local.zip(published).is_some_and(|(local, published)| {
+        local >= published
+            || config
+                .resolution
+                .parameters
+                .get("preferWorkspacePackages")
+                .is_some_and(|v| v == true)
+    })
+}
+
+/// A tag can keep a witnessed link, but a new tag needs a registry
+/// selection before the member and the published version can be compared.
+#[derive(Clone, Copy)]
+pub(crate) enum LinkEvidence<'a> {
+    Unspecified,
+    Recorded,
+    Published(&'a str),
+}
+
+impl<'a> LinkEvidence<'a> {
+    fn publication(
+        config: &WorkspaceConfig,
+        package: &str,
+        selector: &str,
+        registry: Option<&'a crate::RegistryMetadata>,
+    ) -> Self {
+        registry
+            .filter(|r| r.hook_processed || !config.resolution.has_pnpmfile())
+            .and_then(|r| r.selected_direct(package, selector))
+            .map_or(Self::Unspecified, |key| Self::Published(key))
+    }
+
+    fn accepts(self, config: &WorkspaceConfig, selector: &str, member: &Value) -> bool {
+        let fits = config.version_matches(selector, member["version"].as_str());
+        let eligible = fits
+            || (!matches!(self, Self::Unspecified)
+                && pin::is_dist_tag(selector)
+                && !config.valid_range(selector));
+        eligible
+            && match self {
+                Self::Published(key) => prefers_member(config, member, key),
+                _ => true,
+            }
+    }
+}
+
 pub(crate) fn implicit_member<'s, 'm, I: Iterator<Item = &'m Value>>(
     config: &'s WorkspaceConfig,
     name: &'s str,
     specifier: &'s str,
+    registry: Option<&crate::RegistryMetadata>,
     members: impl FnOnce(&'s str) -> I,
 ) -> bool {
-    if !links_workspace_packages(config)
-        || !config.supports_omitted_workspace_link(specifier.starts_with("catalog:"))
-    {
-        return false;
-    }
-    let Some(specifier) = config.catalog_specifier(name, specifier) else {
+    let Some((package, selector)) = implicit_request(config, name, specifier) else {
         return false;
     };
-    if specifier.starts_with("workspace:") {
-        return false;
-    }
-    let (package, selector) = config.registry_request(name, specifier);
-    members(package)
-        .any(|member| local_version_matches(config, selector, member["version"].as_str()))
+    let evidence = LinkEvidence::publication(config, package, selector, registry);
+    members(package).any(|member| evidence.accepts(config, selector, member))
 }
 
 impl<'a> WorkspaceLinks<'a> {
@@ -447,18 +505,72 @@ impl<'a> WorkspaceLinks<'a> {
             })
     }
 
+    fn members(&self, name: &str) -> impl Iterator<Item = &'a Value> + '_ {
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&id| &self.manifests[id])
+    }
+
     pub(crate) fn can_omit(&self, name: &str, specifier: &str) -> bool {
-        implicit_member(self.config, name, specifier, |package| {
-            self.by_name
-                .get(package)
-                .into_iter()
-                .flatten()
-                .map(|&id| &self.manifests[id])
+        implicit_request(self.config, name, specifier).is_some_and(|(package, selector)| {
+            self.members(package).any(|member| {
+                local_version_matches(self.config, selector, member["version"].as_str())
+            })
         })
     }
 
-    pub(crate) fn implicit_optional(&self, id: &str, name: &str, specifier: &str) -> bool {
-        self.can_omit(name, specifier) && !injected(name, &self.manifests[id], self.config)
+    pub(crate) fn implicit_optional(
+        &self,
+        id: &str,
+        name: &str,
+        specifier: &str,
+        registry: Option<&crate::RegistryMetadata>,
+    ) -> bool {
+        !injected(name, &self.manifests[id], self.config)
+            && implicit_member(self.config, name, specifier, registry, |package| {
+                self.members(package)
+            })
+    }
+
+    pub(crate) fn link_evidence<'r>(
+        &self,
+        id: &str,
+        group: &str,
+        name: &str,
+        specifier: &str,
+        sources: &[&Value],
+        registry: Option<&'r crate::RegistryMetadata>,
+    ) -> LinkEvidence<'r> {
+        if group != "optionalDependencies" || self.config.resolution_platforms().is_none() {
+            return LinkEvidence::Unspecified;
+        }
+        let Some((package, selector)) = implicit_request(self.config, name, specifier) else {
+            return LinkEvidence::Unspecified;
+        };
+        if !self.by_name.contains_key(package) || injected(name, &self.manifests[id], self.config) {
+            return LinkEvidence::Unspecified;
+        }
+        for doc in sources {
+            for field in super::schema::DEPENDENCY_GROUPS {
+                if let Some(pin) = doc["importers"][id][field].get(name) {
+                    return if pin["specifier"] == specifier
+                        && pin["version"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("link:"))
+                        && super::schema::catalog_name(specifier).is_none_or(|slot| {
+                            doc["catalogs"][slot][name]["specifier"].as_str()
+                                == self.config.catalog_specifier(name, specifier)
+                        }) {
+                        LinkEvidence::Recorded
+                    } else {
+                        LinkEvidence::Unspecified
+                    };
+                }
+            }
+        }
+        LinkEvidence::publication(self.config, package, selector, registry)
     }
 
     pub(crate) fn resolve(
@@ -467,6 +579,7 @@ impl<'a> WorkspaceLinks<'a> {
         specifier: &str,
         importer: &str,
         manifest: &Value,
+        evidence: LinkEvidence<'_>,
     ) -> Result<Option<(String, Option<&'a Value>)>, LockfileError> {
         let specifier = self.catalog_specifier(name, specifier)?;
         let workspace = specifier.strip_prefix("workspace:").map(str::trim);
@@ -488,7 +601,9 @@ impl<'a> WorkspaceLinks<'a> {
                 workspace_request(name, request)
             } else {
                 let (name, range) = self.config.registry_request(name, specifier);
-                if !self.config.valid_range(range) {
+                if !(self.config.valid_range(range)
+                    || !matches!(evidence, LinkEvidence::Unspecified) && pin::is_dist_tag(range))
+                {
                     return Ok(None);
                 }
                 (name, range)
@@ -524,7 +639,7 @@ impl<'a> WorkspaceLinks<'a> {
                         || (!self.config.valid_range(range) && pin::is_dist_tag(range))
                 })
             } else {
-                self.config.version_matches(range, version)
+                evidence.accepts(self.config, range, package)
             };
             if !fits {
                 return Ok(None);
@@ -618,7 +733,13 @@ mod tests {
             ] {
                 assert_eq!(
                     links
-                        .resolve("leaf", specifier, ".", &manifests["."])
+                        .resolve(
+                            "leaf",
+                            specifier,
+                            ".",
+                            &manifests["."],
+                            LinkEvidence::Unspecified
+                        )
                         .unwrap()
                         .map(|(pin, _)| pin),
                     expected.then(|| "link:packages/leaf".to_owned()),

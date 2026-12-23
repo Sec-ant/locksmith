@@ -8,7 +8,7 @@ use crate::{
         graph, patch,
         pin::{self, reference},
         schema,
-        workspace_links::{injected, same_link_pin},
+        workspace_links::{LinkEvidence, injected, prefers_member, same_link_pin},
     },
 };
 
@@ -46,7 +46,9 @@ impl PinSelector<'_, '_> {
         let docs = sources.documents();
         let configuration = context.configuration;
         let specifier = configuration.registry_specifier(specifier);
-        let resolved = workspace_packages.resolve(name, specifier, id, package)?;
+        let evidence =
+            workspace_packages.link_evidence(id, group, name, specifier, &docs, context.registry);
+        let resolved = workspace_packages.resolve(name, specifier, id, package, evidence)?;
         let local = resolved.as_ref().map(|(link, _)| link);
         let target = context.target.index();
         if specifier.starts_with("workspace:") && !injected(name, package, context.configuration) {
@@ -64,20 +66,8 @@ impl PinSelector<'_, '_> {
         }
         let preferred_local = |key: &pin::SnapshotKey<String>| -> Option<Pin> {
             let (link, package) = resolved.as_ref()?;
-            let workspace_version = package.as_ref()?["version"]
-                .as_str()?
-                .parse::<node_semver::Version>()
-                .ok()?;
-            let release = key.package();
-            let (_, version) = release.as_str().rsplit_once('@')?;
-            let locked = version.parse::<node_semver::Version>().ok()?;
-            let prefer = context
-                .configuration
-                .resolution
-                .parameters
-                .get("preferWorkspacePackages")
-                .is_some_and(|v| v == true);
-            (workspace_version >= locked || prefer).then(|| Pin::link(target, link.clone()))
+            prefers_member(configuration, package.as_ref()?, key.package().as_str())
+                .then(|| Pin::link(target, link.clone()))
         };
         // A configuration edit elsewhere in the workspace need not displace
         // the mainline's direct pin. Assembly still verifies its entire closure.
@@ -115,9 +105,15 @@ impl PinSelector<'_, '_> {
         } else {
             None
         };
+        // Keep the release that outranked the workspace member. An older
+        // transitive pin cannot stand in for that direct selection.
         dependency.release = retained
             .as_ref()
-            .map(|key| pin::PackageKey::from_record(key.as_str()));
+            .map(|key| pin::PackageKey::from_record(key.as_str()))
+            .or(match evidence {
+                LinkEvidence::Published(key) => Some(pin::PackageKey::from_record(key)),
+                _ => None,
+            });
         let selected = self
             .locked_pin(dependency, local, preferred)
             .or_else(|| match dependency.release {

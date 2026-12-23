@@ -586,6 +586,237 @@ fn a_local_optional_link_is_independent_of_the_published_packages_platforms() {
 }
 
 #[test]
+fn a_new_optional_tag_needs_a_selected_release_before_omitting_a_workspace_link() {
+    use locksmith::{
+        ConvergeOptions, ManifestChange, MergeContext, MergeTarget, RegistryMetadata,
+        RegistryRequest, RepairContext, WorkspaceConfig, converge, repair,
+    };
+    let app = json!({"name":"app"});
+    let files = BTreeMap::new();
+    for exclude in [false, true] {
+        // An older transitive release may satisfy ^1 but cannot displace
+        // the direct selection that outranks the workspace member.
+        let text = json!({"lockfileVersion":"9.0","settings":{
+            "autoInstallPeers":true,"excludeLinksFromLockfile":exclude,"resolvePlatforms":["linux-x64"]
+        },"importers":{".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}},"app":{},"lib":{}},
+          "packages":{"parent@1.0.0":{"resolution":{"integrity":"parent"}},"lib@1.0.0":{"resolution":{"integrity":"lib"}}},
+          "snapshots":{"parent@1.0.0":{"dependencies":{"lib":"1.0.0"}},"lib@1.0.0":{}}
+        }).to_string();
+        let input = Lockfile::parse(&text).unwrap();
+        for (spec, local, prefer, selected) in [
+            ("latest", "1.0.0", false, "1.1.0"),
+            ("^1", "1.0.1", false, "1.1.0"),
+            ("catalog:", "1.2.0", false, "link:../lib"),
+            ("npm:lib@preview", "1.2.0", false, "link:../lib"),
+            ("preview", "1.2.0", false, "link:../lib"),
+            ("latest", "1.0.0", true, "link:../lib"),
+        ] {
+            let mut settings = json!({"linkWorkspacePackages":true, "preferWorkspacePackages":prefer,
+                "excludeLinksFromLockfile":exclude,"supportedArchitectures":{"resolve":["linux-x64"]}});
+            if spec == "catalog:" {
+                settings["catalog"] = json!({"lib":"preview"});
+            }
+            let name = if spec.starts_with("npm:") {
+                "alias"
+            } else {
+                "lib"
+            };
+            let config =
+                WorkspaceConfig::from_pnpm_version(&settings, &"12.30.1".parse().unwrap()).unwrap();
+            let after = json!({"name":"app","optionalDependencies":{name:spec}});
+            let lib = json!({"name":"lib","version":local});
+            let manifests = BTreeMap::from([
+                (".".into(), json!({"dependencies":{"parent":"1.0.0"}})),
+                ("app".into(), after.clone()),
+                ("lib".into(), lib.clone()),
+            ]);
+            let changes = [
+                ManifestChange {
+                    importer: "app",
+                    before: Some(&app),
+                    after: Some(&after),
+                },
+                ManifestChange {
+                    importer: "lib",
+                    before: Some(&lib),
+                    after: Some(&lib),
+                },
+            ];
+            let request = RegistryRequest::Version {
+                name: "lib".into(),
+                selector: match spec {
+                    "catalog:" | "npm:lib@preview" => "preview",
+                    _ => spec,
+                }
+                .into(),
+            };
+            let mut published = RegistryMetadata::default();
+            published
+                .insert(
+                    &request,
+                    json!({"name":"lib","version":"1.1.0","os":["linux"],"dist":{
+                        "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+                        "tarball":"https://example.org/lib/-/lib-1.1.0.tgz"}}),
+                    "https://example.org/",
+                    false,
+                )
+                .unwrap();
+            let reconcile = |seed: &Lockfile, registry| {
+                [
+                    repair(
+                        &seed.to_yaml(Default::default()).unwrap(),
+                        &RepairContext {
+                            manifests: &manifests,
+                            configuration: &config,
+                            patches: &files,
+                            parents: &[],
+                            registry,
+                            no_orphans: false,
+                        },
+                    ),
+                    merge(
+                        seed,
+                        seed,
+                        seed,
+                        Some(&MergeContext {
+                            target: MergeTarget::Ours,
+                            manifests: &manifests,
+                            configurations: [&config; 3],
+                            configuration: &config,
+                            patches: &files,
+                            registry,
+                        }),
+                    ),
+                ]
+            };
+            let converge_empty = |registry| {
+                converge(
+                    &input,
+                    &input,
+                    &changes,
+                    ConvergeOptions {
+                        configuration: Some(&config),
+                        registry,
+                        ..Default::default()
+                    },
+                )
+            };
+            if spec == "latest" && !prefer {
+                for result in reconcile(&input, None)
+                    .into_iter()
+                    .chain([converge_empty(None)])
+                {
+                    assert!(
+                        matches!(result, Err(LockfileError::ResolutionRequired {request:Some(wanted),..}) if *wanted == request)
+                    );
+                }
+            }
+            let omit = exclude && selected.starts_with("link:");
+            let converged = converge_empty(Some(&published));
+            if omit {
+                assert_eq!(converged.unwrap().project(), input.project());
+            } else {
+                assert!(matches!(
+                    converged,
+                    Err(LockfileError::ManifestMismatch { .. })
+                ));
+            }
+            for result in reconcile(&input, Some(&published)) {
+                let lock = result.unwrap();
+                let doc = lock.project().unwrap();
+                if !selected.starts_with("link:") {
+                    assert_eq!(
+                        doc["snapshots"][format!("lib@{selected}")]["optional"],
+                        true
+                    );
+                }
+                if spec == "catalog:" && !omit {
+                    assert_eq!(
+                        doc["catalogs"]["default"]["lib"]["version"],
+                        settings["catalog"]["lib"]
+                    );
+                }
+                for repeated in reconcile(&lock, Some(&published)) {
+                    assert!(
+                        repeated.unwrap().documents_equal(&lock),
+                        "{spec} {local} {prefer} {exclude}"
+                    );
+                }
+                let dep = &doc["importers"]["app"]["optionalDependencies"][name];
+                assert_eq!(
+                    dep["version"].as_str(),
+                    (!omit).then_some(selected),
+                    "{spec} {local} {prefer} {exclude}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adding_a_registry_optional_keeps_an_uncached_local_catalog_pin() {
+    use locksmith::{RegistryMetadata, RegistryRequest, RepairContext, WorkspaceConfig, repair};
+
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"linkWorkspacePackages":true,"supportedArchitectures":{"resolve":["linux-x64"]},
+            "catalog":{"sdk":"^1","other":"^1"}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let original = json!({"lockfileVersion":"9.0","settings":{
+        "resolvePlatforms":["linux-x64"],"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+        "catalogs":{"default":{"other":{"specifier":"^1","version":"1.0.0"}}},
+        "importers":{".":{"dependencies":{"sdk":{"specifier":"catalog:","version":"link:sdk"}}},"sdk":{}}
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"sdk":"catalog:"},"optionalDependencies":{"addon":"latest"}}),
+        ),
+        ("sdk".into(), json!({"name":"sdk","version":"1.0.0"})),
+    ]);
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Version {
+                name: "addon".into(),
+                selector: "latest".into(),
+            },
+            json!({"name":"addon","version":"1.2.0","os":["linux"],"dist":{
+            "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "tarball":"https://example.org/addon/-/addon-1.2.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: Some(&registry),
+        no_orphans: false,
+    };
+    let output = repair(&original.to_string(), &ctx).unwrap();
+    let doc = output.project().unwrap();
+    assert_eq!(doc["catalogs"], original["catalogs"]);
+    assert_eq!(
+        doc["importers"]["."]["dependencies"],
+        original["importers"]["."]["dependencies"]
+    );
+    assert_eq!(
+        doc["importers"]["."]["optionalDependencies"]["addon"]["version"],
+        "1.2.0"
+    );
+    assert_eq!(doc["snapshots"]["addon@1.2.0"]["optional"], true);
+    assert!(
+        repair(&output.to_yaml(Default::default()).unwrap(), &ctx)
+            .unwrap()
+            .documents_equal(&output)
+    );
+}
+
+#[test]
 fn an_existing_importer_cannot_hide_new_or_changed_optionals_behind_resolve_platforms() {
     use locksmith::{
         ConvergeOptions, ManifestChange, MergeContext, MergeTarget, RegistryMetadata,

@@ -266,6 +266,39 @@ pub(crate) fn consumers(document: &Value) -> Consumers<'_> {
     consumers
 }
 
+/// A linked tag has no registry version to record. pnpm writes the
+/// declaration itself when every consumer of this catalog entry is local.
+pub(crate) fn record_linked_tags(doc: &mut Value, config: &WorkspaceConfig) {
+    if doc.get("catalogs").is_none() || config.resolution_platforms().is_none() {
+        return;
+    }
+    let mut updates = Vec::new();
+    for ((slot, name), users) in consumers(doc) {
+        let entry = &doc["catalogs"][slot][name];
+        let Some(spec) = entry["specifier"].as_str() else {
+            continue;
+        };
+        let (_, selector) = config.registry_request(name, spec);
+        if entry["version"] != spec
+            && pin::is_dist_tag(selector)
+            && !config.valid_range(selector)
+            && users
+                .iter()
+                .any(|(_, group, _)| *group == "optionalDependencies")
+            && users.iter().all(|(_, _, dep)| {
+                dep["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("link:"))
+            })
+        {
+            updates.push((slot.to_owned(), name.to_owned(), spec.to_owned()));
+        }
+    }
+    for (slot, name, spec) in updates {
+        doc["catalogs"][slot][name]["version"] = Value::String(spec);
+    }
+}
+
 pub(crate) fn link_entry_fits(
     specifier: &str,
     entry: &Value,

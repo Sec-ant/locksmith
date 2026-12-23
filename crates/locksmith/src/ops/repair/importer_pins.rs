@@ -110,7 +110,8 @@ pub(super) fn repair<'a>(
                 .and_then(|dep| dep["version"].as_str())
                 .is_some_and(|pin| pin.starts_with("link:"));
             let workspace_link = if prior_link {
-                links.resolve(name, &spec, id, manifest)?
+                let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
+                links.resolve(name, &spec, id, manifest, source)?
             } else {
                 None
             };
@@ -248,7 +249,43 @@ pub(super) fn repair<'a>(
         }
     }
     prune_catalogs(doc, &mut result, context, &used_catalogs)?;
+    if let Cow::Owned(project) = &mut result {
+        catalog::record_linked_tags(project, context.configuration);
+    }
     Ok(result)
+}
+
+/// Derive optionality for newly materialized records below new optional
+/// pins. Retained records keep pnpm's existing path annotations.
+pub(super) fn refresh_optional_pins(
+    original: &Value,
+    project: &mut Value,
+) -> Result<(), LockfileError> {
+    let mut pins = Vec::new();
+    for (id, importer) in graph::section(project, "importers").into_iter().flatten() {
+        let group = "optionalDependencies";
+        for (name, dep) in graph::section(importer, group).into_iter().flatten() {
+            if dep["version"] != original["importers"][id][group][name]["version"]
+                && let Some(locator) = dep["version"]
+                    .as_str()
+                    .and_then(pin::SnapshotLocator::from_raw)
+            {
+                pins.push((name.as_str(), locator));
+            }
+        }
+    }
+    if !pins.is_empty() {
+        let affected: std::collections::HashSet<_> =
+            graph::reachable_from_references(project, pins, None)
+                .into_iter()
+                .filter(|key| original["snapshots"].get(key.as_str()).is_none())
+                .map(|key| key.into_str().to_owned())
+                .collect();
+        if !affected.is_empty() {
+            graph::refresh_optional_in(project, Some(&affected))?;
+        }
+    }
+    Ok(())
 }
 
 // A missing package can leave multiple provisional catalog versions. Select one

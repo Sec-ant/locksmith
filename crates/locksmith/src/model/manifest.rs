@@ -240,7 +240,7 @@ pub(crate) fn account_for_platforms(
         {
             return true;
         }
-        if links.implicit_optional(importer, name, spec) {
+        if links.implicit_optional(importer, name, spec, registry) {
             return !config.resolution.lock.exclude_links_from_lockfile;
         }
         registry.and_then(|r| excluded_on_all_targets(config, r, targets, name, spec)) != Some(true)

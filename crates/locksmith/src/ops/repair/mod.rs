@@ -479,6 +479,8 @@ impl RepairInput {
             let live = (!context.no_orphans)
                 .then(|| graph::reachable(&result).snapshots.into_iter().collect());
             graph::refresh_optional_in(result.to_mut(), live.as_ref())?;
+        } else if let Cow::Owned(project) = &mut result {
+            importer_pins::refresh_optional_pins(doc, project)?;
         }
         resolve::metadata::check_transitive_file_overrides(
             &result,

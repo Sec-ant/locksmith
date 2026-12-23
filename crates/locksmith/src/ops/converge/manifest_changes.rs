@@ -203,12 +203,18 @@ pub(super) fn check_platform_edits(
                 continue;
             }
             if !crate::model::workspace_links::injected(name, after, config)
-                && crate::model::workspace_links::implicit_member(config, name, &spec, |package| {
-                    changes
-                        .iter()
-                        .filter_map(|c| c.after)
-                        .filter(move |member| member["name"] == package)
-                })
+                && crate::model::workspace_links::implicit_member(
+                    config,
+                    name,
+                    &spec,
+                    options.registry,
+                    |package| {
+                        changes
+                            .iter()
+                            .filter_map(|c| c.after)
+                            .filter(move |member| member["name"] == package)
+                    },
+                )
             {
                 if config.resolution.lock.exclude_links_from_lockfile {
                     continue;
