@@ -182,6 +182,8 @@ const yaml = await convergeWorkspace('origin/main', { cwd: process.cwd() })
 
 For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, `inspect(lock, options?)`, `inspectPeers(lock, options?)`, `dependencyClosure(lock, importer, options?)`, and `lockfile.toYaml(options?)` call the Rust engine directly. Supply workspace manifests, effective pnpm settings, patch contents, and registry evidence in the context. Pass raw YAML to contextual `merge` or `repair` to allow duplicate-key recovery. `FormatOptions` and `ValidateOptions` accept `canonical` and `pnpmMajor`, and `validate` also accepts `noOrphans`. Pass `{ pnpmVersion: "12.30.1" }` to `parse`, `validate`, or `dependencyClosure` to select patch rules before decoding compact references.
 
+For `converge`, the workspace's `packageManager` setting takes precedence over an exact root declaration, followed by the parsed handle's `pnpmVersion` and the recorded bootstrap pin. With matching bootstrap pins, the candidate configuration applies to both inputs unless you supply `baselineConfiguration`. If the effective runner differs from the pin retained in the returned YAML, pass its `pnpmVersion` when reading that YAML again.
+
 Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expose `code` and `details`, including conflict paths and requests for missing registry metadata. Both ESM and CommonJS are supported. See the [TypeScript API](/npm/index.d.ts).
 
 ## Rust API

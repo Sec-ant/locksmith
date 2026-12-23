@@ -27,14 +27,19 @@ impl Input {
         }
     }
 
+    fn runner_hint(&self, recorded: Option<locksmith::Version>) -> Option<locksmith::Version> {
+        match self {
+            Self::Parsed(_, Some(version)) => Some(version.clone()),
+            _ => recorded,
+        }
+    }
+
     pub(super) fn for_inspection(
         self,
         options: &PeerOptions,
     ) -> Result<(Lockfile, locksmith::PeerRules)> {
-        let config = options.configuration(|| match &self {
-            Self::Parsed(_, Some(version)) => Some(version.clone()),
-            _ => self.merge_input().recorded_pnpm_version(),
-        })?;
+        let config = options
+            .configuration(|| self.runner_hint(self.merge_input().recorded_pnpm_version()))?;
         Ok((self.parse(config.pnpm_version.as_ref())?, config.peer_rules))
     }
 
@@ -228,7 +233,11 @@ impl Converge {
         let [baseline_version, candidate_version] =
             [baseline.merge_input(), candidate.merge_input()]
                 .map(locksmith::MergeInput::recorded_pnpm_version);
+        // Only recorded pins identify a bootstrap migration. A handle's
+        // explicit runner takes precedence over its pin when inferring settings.
         let migration = baseline_version != candidate_version;
+        let baseline_version = baseline.runner_hint(baseline_version);
+        let candidate_version = candidate.runner_hint(candidate_version);
         let empty = json!({});
         let final_settings = self.configuration.as_ref().or(migration.then_some(&empty));
         let baseline_settings = self.baseline_configuration.or_else(|| {
@@ -246,7 +255,7 @@ impl Converge {
                 WorkspaceConfig::from_pnpm_context(
                     raw,
                     root.and_then(|c| c.before.as_ref()),
-                    baseline_version,
+                    baseline_version.clone(),
                 )
             })
             .transpose()?;
@@ -261,20 +270,12 @@ impl Converge {
             .transpose()?;
         // Compact patch selectors need the effective runner before decoding.
         // Without workspace settings, a manifest may still name the runner.
-        // When it leaves the version open, retain the handle's explicit selection.
-        let runner = |input: &Input, config: Option<&WorkspaceConfig>| {
-            if let Some(config) = config {
-                return config.pnpm_version.clone();
-            }
-            let manifest = root?.after.as_ref()?;
-            let recorded = match input {
-                Input::Parsed(_, Some(version)) => Some(version.clone()),
-                _ => candidate_version.clone(),
-            };
-            WorkspaceConfig::project_pnpm_version(manifest, recorded)
+        let runner = |config: Option<&WorkspaceConfig>, hint| match config {
+            Some(config) => config.pnpm_version.clone(),
+            None => WorkspaceConfig::project_pnpm_version(root?.after.as_ref()?, hint),
         };
-        let prior = runner(&baseline, before.as_ref().or(after.as_ref()));
-        let selected = runner(&candidate, after.as_ref());
+        let prior = runner(before.as_ref().or(after.as_ref()), baseline_version);
+        let selected = runner(after.as_ref(), candidate_version);
         let baseline = baseline.parse(prior.as_ref())?;
         let candidate = candidate.parse(selected.as_ref())?;
         let registry = registry(self.registry, false)?;

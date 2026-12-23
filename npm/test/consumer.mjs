@@ -162,7 +162,14 @@ for (const [changes, options] of [
   }
 }
 const noManager = rootChanges({ dependencies: modernManifest.dependencies });
-assert.equal(await converge(overridden, overridden, noManager), overriddenInput);
+for (const options of [undefined, { configuration: {} }, { baselineConfiguration: {}, configuration: {} }]) {
+  const out = await converge(overridden, overridden, noManager, options);
+  assert.equal(out, overriddenInput);
+  await validate(out, npmRanges);
+}
+await assert.rejects(converge(overridden, overridden, noManager, {
+  configuration: { packageManager: 'pnpm@12.29.0' },
+}), /competing patches/);
 await assert.rejects(converge(overriddenInput, overriddenInput, rootChanges(modernManifest), {
   configuration: {},
 }), { code: 'RESOLUTION_REQUIRED' });
