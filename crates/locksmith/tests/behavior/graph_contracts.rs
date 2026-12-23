@@ -1047,6 +1047,25 @@ fn patch_matching_prefers_exact_then_one_range_then_a_literal_wildcard() {
     select("12.30.1", json!({"lib@*":"all","lib@==*":"range"}), "range").unwrap();
     for runner in ["12.29.0", "12.30.1"] {
         select(runner, json!({"lib@*":"all","lib@^2":"other"}), "all").unwrap();
+        // Frozen pnpm validates against the explicit wildcard even when
+        // the bare selector was written last in the lockfile.
+        for rules in [
+            json!({"lib":"bare","lib@*":"star"}),
+            json!({"lib@*":"star","lib":"bare"}),
+        ] {
+            select(runner, rules.clone(), "star").unwrap();
+            assert!(select(runner, rules.clone(), "bare").is_err());
+            let compact = json!({"lockfileVersion":"13.0","settings":{"patchedDependencies":rules},
+                "projects":{".":{"dependencies":{"lib":"1.1.0"}}},
+                "packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}});
+            let parsed =
+                Lockfile::parse_for_pnpm(compact.to_string(), Some(&runner.parse().unwrap()))
+                    .unwrap();
+            assert_eq!(
+                parsed.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
+                "1.1.0(patch_hash=star)"
+            );
+        }
         select(
             runner,
             json!({"lib@>=1":"range","lib@1.1.0+build":"other"}),

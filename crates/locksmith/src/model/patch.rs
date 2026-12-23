@@ -441,8 +441,10 @@ impl RangePolicy {
     }
 }
 
+type PatchRule<'a> = (Option<&'a str>, &'a Value);
+
 pub(crate) struct PatchIndex<'a> {
-    by_name: HashMap<&'a str, Vec<(&'a str, &'a Value)>>,
+    by_name: HashMap<&'a str, Vec<PatchRule<'a>>>,
     policy: RangePolicy,
 }
 
@@ -465,11 +467,7 @@ pub(crate) fn index_with_policy(document: &Value, policy: RangePolicy) -> PatchI
         .flatten()
     {
         let (name, range) = pin::selector(selector);
-        index
-            .by_name
-            .entry(name)
-            .or_default()
-            .push((range.unwrap_or("*"), patch));
+        index.by_name.entry(name).or_default().push((range, patch));
     }
     index
 }
@@ -540,7 +538,7 @@ fn select_hash<'a>(
                 schema::is_v13(metadata),
                 patches.iter().filter_map(|(selector, patch)| {
                     let (package, range) = pin::selector(selector);
-                    (package == name).then_some((range.unwrap_or("*"), patch))
+                    (package == name).then_some((range, patch))
                 }),
             )?,
         };
@@ -548,13 +546,13 @@ fn select_hash<'a>(
     Ok(declared.and_then(|v| v.as_str().or_else(|| v.get("hash")?.as_str())))
 }
 
-/// Exact pins take precedence. Only a literal star (or a bare package name)
-/// is a fallback. Two matching ranges require an explicit pin in pnpm.
+/// Frozen pnpm prefers an exact version, a single matching range, then
+/// an explicit star over a bare package name, regardless of YAML order.
 fn select_release<'a>(
     version: &str,
     policy: RangePolicy,
     compact: bool,
-    rules: impl Iterator<Item = (&'a str, &'a Value)>,
+    rules: impl Iterator<Item = PatchRule<'a>>,
 ) -> Result<Option<&'a Value>, CompetingPatches> {
     let npm = (policy != RangePolicy::Native)
         .then(|| super::manifest::parse_npm_version(version))
@@ -562,12 +560,17 @@ fn select_release<'a>(
     let native = (policy != RangePolicy::Npm)
         .then(|| version.parse::<node_semver::Version>().ok())
         .flatten();
+    let mut bare = None;
     let mut wildcard = None;
     let mut matched = None;
     let mut conflict = false;
     let mut inferred = None;
     let mut inferred_count = 0;
     for (range, patch) in rules {
+        let Some(range) = range else {
+            bare = Some(patch);
+            continue;
+        };
         if range.trim() == "*" {
             wildcard = Some(patch);
             continue;
@@ -612,7 +615,8 @@ fn select_release<'a>(
     }
     Ok(matched
         .or(inferred.filter(|_| inferred_count == 1))
-        .or(wildcard))
+        .or(wildcard)
+        .or(bare))
 }
 
 pub(crate) fn records(
