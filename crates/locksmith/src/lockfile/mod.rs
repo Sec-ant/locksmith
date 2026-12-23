@@ -87,6 +87,9 @@ pub struct Lockfile {
     bindings: v13::Bindings,
     preserve_baseline: bool,
     pnpm_override: Option<ReaderPolicy>,
+    // A runner change can detach the project to rekey snapshots without
+    // changing its source encoding. A project edit ends that association.
+    rekeyed_from: Option<Arc<Value>>,
 }
 
 /// A checked lockfile with a required project graph. Configuration-dependent
@@ -180,6 +183,7 @@ impl Lockfile {
             bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
             sources: vec![source],
             pnpm_override,
+            rekeyed_from: None,
             preserve_baseline: false,
         })
     }
@@ -248,12 +252,16 @@ impl Lockfile {
     ) -> Result<(), LockfileError> {
         let policy = patch::RangePolicy::for_version(Some(version));
         for (&kind, doc) in &self.documents {
+            let original = match kind {
+                DocumentKind::Project => self.rekeyed_from.as_ref().unwrap_or(doc),
+                DocumentKind::Environment => doc,
+            };
             for source in &self.sources {
                 if let Some(path) = source.incompatible_catalog(kind, policy)
                     && source
                         .documents
                         .get(&kind)
-                        .is_some_and(|raw| Arc::ptr_eq(raw, doc))
+                        .is_some_and(|raw| Arc::ptr_eq(raw, original))
                 {
                     return Err(LockfileError::InvalidDocument(format!(
                         "lockfile 13.0: missing version for {path}"
@@ -295,6 +303,14 @@ impl Lockfile {
         if self.needs_patch_rekey(policy.patches) {
             let kind = DocumentKind::Project;
             let doc = self.documents.get_mut(&kind).expect("v13 project");
+            if self.rekeyed_from.is_none() && doc.get("catalogs").is_some() {
+                self.rekeyed_from = self
+                    .sources
+                    .iter()
+                    .filter_map(|source| source.documents.get(&kind))
+                    .find(|raw| Arc::ptr_eq(raw, doc))
+                    .cloned();
+            }
             self.bindings.rekey(
                 kind,
                 Arc::make_mut(doc),
@@ -949,6 +965,9 @@ impl Lockfile {
     }
 
     pub(crate) fn document_mut(&mut self, kind: DocumentKind) -> Option<&mut Value> {
+        if kind == DocumentKind::Project {
+            self.rekeyed_from = None;
+        }
         self.documents.get_mut(&kind).map(Arc::make_mut)
     }
 
@@ -1063,6 +1082,7 @@ impl Lockfile {
         Ok(Self {
             preserve_baseline: false,
             pnpm_override: version.map(ReaderPolicy::from),
+            rekeyed_from: None,
             documents,
             bindings: v13::Bindings::from_sources(&sources),
             sources,
@@ -1182,6 +1202,7 @@ impl Lockfile {
             }
         }
         let mut bindings = v13::Bindings::default();
+        let mut rekeyed_from = None;
         for (&kind, doc) in &documents {
             if !schema::is_v13(doc) {
                 continue;
@@ -1195,6 +1216,9 @@ impl Lockfile {
                     .is_some_and(|original| Arc::ptr_eq(original, doc))
             }) {
                 bindings.inherit(kind, &source.bindings);
+                if kind == DocumentKind::Project {
+                    rekeyed_from = source.rekeyed_from.clone();
+                }
             } else {
                 for input in inputs {
                     bindings.inherit(kind, &input.bindings);
@@ -1207,6 +1231,7 @@ impl Lockfile {
             sources,
             preserve_baseline: false,
             pnpm_override: inputs.first().and_then(|input| input.pnpm_override),
+            rekeyed_from,
         }
     }
 

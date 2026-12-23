@@ -111,7 +111,16 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         let baseline = Lockfile::parse_convergence_baseline(&input, &current).unwrap();
         let parsed = legacy.clone().with_baseline_pnpm_version(&current).unwrap();
         assert!(parsed.documents_equal(&baseline));
-        assert!(standalone.with_baseline_pnpm_version(&current).is_err());
+        // Switching readers changes derived patch keys, not the catalog bytes
+        // supplied by the caller. Only serialization produces a new encoding.
+        let switched = standalone.with_pnpm_version(&current).unwrap();
+        assert!(switched.check_source_catalogs(&current).is_err());
+        let rendered = switched.to_yaml(Default::default()).unwrap();
+        Lockfile::parse_for_pnpm(rendered, Some(&current))
+            .unwrap()
+            .check_source_catalogs(&current)
+            .unwrap();
+        assert!(switched.with_baseline_pnpm_version(&current).is_err());
         assert!(baseline.documents_equal(&upgraded));
         for canonical in [false, true] {
             let options = FormatOptions {
@@ -140,6 +149,46 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         explicit.check_source_catalogs(&current).unwrap();
         assert_eq!(explicit.project(), legacy.project());
     }
+}
+
+#[test]
+fn editing_a_rekeyed_project_preserves_its_compact_bootstrap_and_updates_catalog_encoding() {
+    use locksmith::{ManifestChange, converge};
+    let old = "12.29.0".parse().unwrap();
+    let current = "12.30.1".parse().unwrap();
+    let bootstrap = json!({"lockfileVersion":"13.0","projects":{".":{"configDependencies":{}}}});
+    let before = json!({"dependencies":{"lib":"catalog:","leaf":"1.0.0"}});
+    let after = json!({"dependencies":{"lib":"catalog:","leaf":"1.0.0","added":"1.0.0"}});
+    let mut project = json!({"lockfileVersion":"13.0",
+        "settings":{"patchedDependencies":{"leaf@1.0.0":"patched"},"catalogs":{"default":{"lib":"^1"}}},
+        "projects":{".":{"dependencies":{"lib":{"specifier":"catalog:","version":"link:lib"},"leaf":"1.0.0"}},"lib":{}},
+        "packages":{"leaf@1.0.0":{"integrity":"sha512-leaf"}}});
+    let source = |project: &serde_json::Value, version| {
+        Lockfile::parse_for_pnpm(format!("---\n{bootstrap}\n---\n{project}\n"), Some(version))
+            .unwrap()
+    };
+    let base = source(&project, &old).with_pnpm_version(&current).unwrap();
+    assert!(base.check_source_catalogs(&current).is_err());
+    project["projects"]["."]["dependencies"]["added"] = json!("1.0.0");
+    project["packages"]["added@1.0.0"] = json!({"integrity":"sha512-added"});
+    project["settings"]["catalogs"]["default"]["lib"] = json!({"specifier":"^1","version":"^1"});
+    let candidate = source(&project, &current);
+    let result = converge(
+        &base,
+        &candidate,
+        &[ManifestChange {
+            importer: ".",
+            before: Some(&before),
+            after: Some(&after),
+        }],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.environment(), base.environment());
+    result.check_source_catalogs(&current).unwrap();
+    let rendered = result.to_yaml(Default::default()).unwrap();
+    let parsed = Lockfile::parse_for_pnpm(rendered, Some(&current)).unwrap();
+    assert!(parsed.documents_equal(&candidate));
 }
 
 #[test]
