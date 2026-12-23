@@ -128,6 +128,14 @@ fn a_legacy_sha256_patch_record_keeps_its_binding_when_only_the_record_format_ch
             ..Default::default()
         };
         let result = converge(&baseline, &native, &changes, options).unwrap();
+        // Supplying the same workspace on both sides must preserve the
+        // binding decision even when pnpm rewrites the patch header.
+        let explicit = ConvergeOptions {
+            baseline_configuration: Some(&config),
+            ..options
+        };
+        let checked = converge(&baseline, &native, &changes, explicit).unwrap();
+        assert!(checked.documents_equal(&result));
         result
             .validate_workspace(
                 &manifests,

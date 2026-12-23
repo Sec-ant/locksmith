@@ -91,6 +91,7 @@ pub struct Lockfile {
 
 /// A checked lockfile with a required project graph. Configuration-dependent
 /// project operations cannot accidentally consume only an environment document.
+#[derive(Clone, Copy)]
 pub(crate) struct CheckedProjectLockfile<'doc, 'cfg> {
     lockfile: &'doc Lockfile,
     project: graph::CheckedGraph<'doc, 'cfg>,

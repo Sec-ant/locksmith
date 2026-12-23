@@ -344,32 +344,33 @@ fn converge_project(
     }
 }
 
-fn converge_selected(
-    baseline: &Lockfile,
+fn converge_selected<'base>(
+    baseline: &'base Lockfile,
     candidate: &Lockfile,
     inputs: ChangeSet<'_>,
-    options: ConvergeOptions<'_>,
+    options: ConvergeOptions<'base>,
     shared: &mut crate::resolve::SharedRootEdits,
 ) -> Result<Lockfile, LockfileError> {
-    let mut resolve =
-        |installed: &Lockfile, recovery: &mut InstalledRecovery| -> Result<_, LockfileError> {
-            #[cfg(feature = "bench-profile")]
-            let selection_span = crate::profile::span("converge_selection");
-            recovery.selected_install = false;
-            let mut result = select(baseline, [installed, candidate], inputs, options, recovery)?;
-            #[cfg(feature = "bench-profile")]
-            drop(selection_span);
-            finish_converged_project(
-                recovery,
-                &mut result,
-                (baseline, candidate),
-                installed,
-                options,
-                inputs,
-                shared,
-            )?;
-            Ok(result)
-        };
+    let mut resolve = |installed: &Lockfile,
+                       recovery: &mut InstalledRecovery<'base>|
+     -> Result<_, LockfileError> {
+        #[cfg(feature = "bench-profile")]
+        let selection_span = crate::profile::span("converge_selection");
+        recovery.selected_install = false;
+        let mut result = select(baseline, [installed, candidate], inputs, options, recovery)?;
+        #[cfg(feature = "bench-profile")]
+        drop(selection_span);
+        finish_converged_project(
+            recovery,
+            &mut result,
+            (baseline, candidate),
+            installed,
+            options,
+            inputs,
+            shared,
+        )?;
+        Ok(result)
+    };
     let mut recovery = InstalledRecovery::default();
     let mut result = resolve(candidate, &mut recovery)?;
     if recovery.reselect && !result.documents_equal(candidate) {
@@ -517,7 +518,8 @@ fn converge_selected(
 }
 
 #[derive(Default)]
-struct InstalledRecovery {
+struct InstalledRecovery<'base> {
+    checked_baseline: Option<crate::lockfile::CheckedProjectLockfile<'base, 'base>>,
     reselect: bool,
     // This selection already used the checked installation with the original
     // baseline and no extra recovery evidence. Reset on each pass.
@@ -525,6 +527,30 @@ struct InstalledRecovery {
     unchanged_fold: Option<Lockfile>,
     native_conflicts: Option<Vec<crate::Conflict>>,
     keep_native: bool,
+}
+
+impl<'base> InstalledRecovery<'base> {
+    // Peer recovery can change the selected installation and run selection
+    // again. The original baseline and its configuration stay immutable.
+    fn checked_baseline(
+        &mut self,
+        baseline: &'base Lockfile,
+        config: &'base crate::WorkspaceConfig,
+    ) -> Result<crate::lockfile::CheckedProjectLockfile<'base, 'base>, LockfileError> {
+        if let Some(checked) = self.checked_baseline {
+            debug_assert!(std::ptr::eq(checked.lockfile(), baseline));
+            debug_assert!(
+                checked
+                    .project()
+                    .configuration()
+                    .is_some_and(|c| std::ptr::eq(c, config))
+            );
+            return Ok(checked);
+        }
+        let checked = baseline.checked_project_with_config(Some(config))?;
+        self.checked_baseline = Some(checked);
+        Ok(checked)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -564,12 +590,12 @@ fn installed_scope(
     })
 }
 
-fn finish_converged_project(
-    recovery: &mut InstalledRecovery,
+fn finish_converged_project<'base>(
+    recovery: &mut InstalledRecovery<'base>,
     result: &mut Lockfile,
-    (baseline, recorded_candidate): (&Lockfile, &Lockfile),
+    (baseline, recorded_candidate): (&'base Lockfile, &Lockfile),
     candidate: &Lockfile,
-    options: ConvergeOptions<'_>,
+    options: ConvergeOptions<'base>,
     inputs: ChangeSet<'_>,
     shared: &mut crate::resolve::SharedRootEdits,
 ) -> Result<(), LockfileError> {
@@ -654,9 +680,8 @@ fn finish_converged_project(
             // A complete installation needs no snapshots from assembly. If
             // selection already used it, the projected overrides also match.
             if !recovery.selected_install {
-                let checked = baseline.checked_project_with_config(Some(
-                    options.baseline_configuration.unwrap_or(after),
-                ))?;
+                let checked = recovery
+                    .checked_baseline(baseline, options.baseline_configuration.unwrap_or(after))?;
                 *result = installed::from_assembled(
                     &checked,
                     candidate,
@@ -898,12 +923,12 @@ fn converge_migration(
     )
 }
 
-fn select(
-    baseline: &Lockfile,
+fn select<'base>(
+    baseline: &'base Lockfile,
     [candidate, recorded_candidate]: [&Lockfile; 2],
     inputs: ChangeSet<'_>,
-    options: ConvergeOptions<'_>,
-    recovery: &mut InstalledRecovery,
+    options: ConvergeOptions<'base>,
+    recovery: &mut InstalledRecovery<'base>,
 ) -> Result<Lockfile, LockfileError> {
     use crate::model::patch;
     let mut source = std::borrow::Cow::Borrowed(baseline);
@@ -948,7 +973,13 @@ fn select(
             )
         })?;
         let inferred = options.baseline_configuration.is_none();
-        let checked = baseline.checked_project_with_config(Some(before))?;
+        let checked = match &source {
+            std::borrow::Cow::Borrowed(original) => recovery.checked_baseline(original, before)?,
+            // A rewritten patch header changes the snapshot validation rules.
+            std::borrow::Cow::Owned(patched) => {
+                patched.checked_project_with_config(Some(before))?
+            }
+        };
         match projection::apply(
             &checked,
             candidate,
