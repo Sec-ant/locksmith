@@ -178,6 +178,40 @@ fn runner_migration_keeps_local_catalog_pins_readable_by_the_destination() {
 }
 
 #[test]
+fn a_merge_witness_does_not_change_the_runner_for_compact_repair() {
+    use locksmith::{MergeContext, MergeTarget, RepairInput};
+    let raw = json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":true,
+        "catalogs":{"default":{"lib":"^1"}}
+    },"projects":{".":{"dependencies":{"lib":{"specifier":"catalog:","version":"link:lib"}}},"lib":{}}}).to_string();
+    let version = "12.29.0".parse().unwrap();
+    let input = Lockfile::parse_for_pnpm(&raw, Some(&version)).unwrap();
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"dependencies":{"lib":"catalog:"}})),
+        ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+    ]);
+    let mut settings =
+        json!({"linkWorkspacePackages":true,"catalog":{"lib":"^1"},"lockfile":{"format":"v13"}});
+    for global_hook in [false, true] {
+        if global_hook {
+            settings["globalPnpmfile"] = "policy.cjs".into();
+        }
+        let config = WorkspaceConfig::from_pnpm_version(&settings, &version).unwrap();
+        let patches = BTreeMap::new();
+        let merge = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &patches,
+            registry: None,
+        };
+        RepairInput::parse_with_merge_witness(&raw, [&input; 3], &merge).unwrap();
+    }
+}
+
+#[test]
 fn rejects_malformed_compact_records_instead_of_dropping_information() {
     for mut invalid in [
         json!({"importers":{}}),

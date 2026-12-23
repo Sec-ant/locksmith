@@ -129,11 +129,7 @@ impl RepairInput {
         text: &str,
         version: Option<&node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, None, version).map(|lock| Self {
-            lock,
-            rootless: false,
-            lockfile_dir: None,
-        })
+        Self::decode(text, None, version)
     }
 
     /// Use a reconciled lock to select an existing copy of a conflicting
@@ -145,7 +141,15 @@ impl RepairInput {
         text: &str,
         reference: &Lockfile,
     ) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, reference.project(), None).map(|lock| Self {
+        Self::decode(text, reference.project(), None)
+    }
+
+    fn decode(
+        text: &str,
+        reference: Option<&Value>,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        Lockfile::parse_for_repair(text, reference, version).map(|lock| Self {
             lock,
             rootless: false,
             lockfile_dir: None,
@@ -162,16 +166,17 @@ impl RepairInput {
         locks: [&Lockfile; 3],
         context: &MergeContext<'_>,
     ) -> Result<Self, LockfileError> {
+        let version = context.configuration.pnpm_version.as_ref();
         if !can_witness_parents(context.configuration)
             || !context
                 .configurations
                 .iter()
                 .all(|source| compatible_hook_extensions(context.configuration, source))
         {
-            return Self::parse(text);
+            return Self::parse_for_pnpm(text, version);
         }
         let witness = resolve::resolve_project(locks, None, context, Default::default())?;
-        Self::parse_with_snapshot_reference(text, &witness)
+        Self::decode(text, witness.project(), version)
     }
 
     /// Supply the absolute lockfile directory for comparing local file overrides.
