@@ -1,3 +1,9 @@
+## 0.6.4 (2026-12-23)
+
+### Fixes
+
+- Reuse compatible dependency subtrees in `converge`, contextual merges and the Git driver. Keep provider upgrades required by new peers and support pnpm 12.30 ranges, catalog overrides and v13 tool references.
+
 ## 0.6.3 (2026-12-13)
 
 ### Features
