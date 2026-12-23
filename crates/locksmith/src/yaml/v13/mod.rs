@@ -81,6 +81,7 @@ pub(super) struct Hints {
     bindings: std::sync::Arc<Table>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
+    pub(super) legacy_catalogs: bool,
     separate_specifiers: BTreeSet<String>,
 }
 
@@ -99,7 +100,7 @@ pub(super) fn decode(root: &mut Object, patch_policy: patch::RangePolicy) -> Res
         }
     }
     put(root, "settings", settings);
-    projects::expand_catalogs(root, patch_policy)?;
+    let legacy_catalogs = projects::expand_catalogs(root, patch_policy)?;
     let separate_meta = root
         .get("projects")
         .and_then(Value::as_object)
@@ -139,6 +140,7 @@ pub(super) fn decode(root: &mut Object, patch_policy: patch::RangePolicy) -> Res
     graph.add_projects(projects);
     Ok(Hints {
         bindings: graph.restore(root)?.into(),
+        legacy_catalogs,
         separate_meta: separate_meta || !separate_specifiers.is_empty(),
         separate_specifiers,
     })

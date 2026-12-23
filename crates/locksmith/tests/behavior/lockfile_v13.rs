@@ -90,6 +90,19 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
             spec
         );
         let canonical = roundtrip(&legacy);
+        // Normalized documents compare equal across these versions, but the
+        // older source spelling is invalid for the target reader.
+        let upgraded = legacy.clone().with_pnpm_version(&current).unwrap();
+        for canonical in [false, true] {
+            let rendered = upgraded
+                .to_yaml(FormatOptions {
+                    canonical,
+                    ..Default::default()
+                })
+                .unwrap();
+            let reread = Lockfile::parse_for_pnpm(rendered, Some(&current)).unwrap();
+            assert!(reread.documents_equal(&legacy));
+        }
         assert!(Lockfile::parse_for_pnpm(&canonical, Some(&current)).is_err());
         assert!(Lockfile::parse_for_pnpm(&input, Some(&current)).is_err());
         // An implicit registry consumer would have no concrete release.
@@ -99,6 +112,68 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         project["settings"]["catalogs"]["tools"]["lib"] = json!({"specifier":spec,"version":spec});
         let explicit = Lockfile::parse_for_pnpm(project.to_string(), Some(&current)).unwrap();
         assert_eq!(explicit.project(), legacy.project());
+    }
+}
+
+#[test]
+fn runner_migration_keeps_local_catalog_pins_readable_by_the_destination() {
+    use locksmith::{ConvergeOptions, ManifestChange, converge};
+    for spec in ["latest", "^1"] {
+        let settings = json!({"linkWorkspacePackages":true,"lockfile":{"format":"v13"},
+            "supportedArchitectures":{"resolve":["linux-x64"]},"catalog":{"lib":spec}});
+        let inputs = ["12.29.0","12.30.1"].map(|v| {
+            let config = WorkspaceConfig::from_pnpm_version(&settings,&v.parse().unwrap()).unwrap();
+            let manager=json!({"lockfileVersion":"9.0","importers":{".":{"packageManagerDependencies":{
+                "pnpm":{"specifier":v,"version":v}
+            }}},"packages":{format!("pnpm@{v}"):{"resolution":{}}},"snapshots":{format!("pnpm@{v}"): {}}});
+            let entry=if v=="12.29.0" {json!(spec)} else {json!({"specifier":spec,"version":spec})};
+            let project=json!({"lockfileVersion":"13.0","settings":{
+                "autoInstallPeers":true,"excludeLinksFromLockfile":false,"resolvePlatforms":["linux-x64"],
+                "catalogs":{"default":{"lib":entry}}
+            },"projects":{".":{},"lib":{},"app":{"optionalDependencies":{"lib":{
+                "specifier":"catalog:","version":"link:../lib"
+            }}}}});
+            let lock = Lockfile::parse(&format!("---\n{manager}\n---\n{project}\n")).unwrap();
+            (lock,config,json!({"packageManager":format!("pnpm@{v}")}))
+        });
+        let app = json!({"optionalDependencies":{"lib":"catalog:"}});
+        let member = json!({"name":"lib","version":"1.2.0"});
+        for (old, new) in [(&inputs[0], &inputs[1]), (&inputs[1], &inputs[0])] {
+            let changes = [
+                ManifestChange {
+                    importer: ".",
+                    before: Some(&old.2),
+                    after: Some(&new.2),
+                },
+                ManifestChange {
+                    importer: "app",
+                    before: Some(&app),
+                    after: Some(&app),
+                },
+                ManifestChange {
+                    importer: "lib",
+                    before: Some(&member),
+                    after: Some(&member),
+                },
+            ];
+            let options = ConvergeOptions {
+                baseline_configuration: Some(&old.1),
+                configuration: Some(&new.1),
+                ..Default::default()
+            };
+            let result = converge(&old.0, &new.0, &changes, options).unwrap();
+            assert!(result.documents_equal(&new.0));
+            for canonical in [true, false] {
+                let output = result
+                    .to_yaml(FormatOptions {
+                        canonical,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let read = Lockfile::parse_for_pnpm(output, new.1.pnpm_version.as_ref()).unwrap();
+                assert!(read.documents_equal(&new.0));
+            }
+        }
     }
 }
 

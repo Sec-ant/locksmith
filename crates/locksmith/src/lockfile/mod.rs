@@ -229,16 +229,21 @@ impl Lockfile {
         Ok(self)
     }
 
-    /// Compact references have no patch suffix on disk. Only reinterpret
-    /// them when the supplied runner differs from the one used to decode them.
+    pub(crate) fn has_versioned_selectors(&self) -> bool {
+        self.project().is_some_and(|doc| {
+            doc.get("patchedDependencies").is_some()
+                || (doc.get("catalogs").is_some() && schema::is_v13(doc))
+        })
+    }
+
+    /// The selected runner controls compact patch bindings and whether
+    /// a linked catalog can reuse its original shorthand.
     pub(crate) fn for_workspace(
         &self,
         config: Option<&WorkspaceConfig>,
     ) -> Result<std::borrow::Cow<'_, Self>, LockfileError> {
         if let Some(version) = config.and_then(|c| c.pnpm_version.as_ref())
-            && self
-                .project()
-                .is_some_and(|doc| doc.get("patchedDependencies").is_some())
+            && self.has_versioned_selectors()
             && self.patch_policy() != patch::RangePolicy::for_version(Some(version))
         {
             return self
@@ -277,10 +282,7 @@ impl Lockfile {
     }
 
     fn patch_policy(&self) -> patch::RangePolicy {
-        if self.project().is_some_and(|doc| {
-            doc.get("patchedDependencies").is_some()
-                || (doc.get("catalogs").is_some() && schema::is_v13(doc))
-        }) {
+        if self.has_versioned_selectors() {
             self.merged_patch_policy(self.environment())
         } else {
             patch::RangePolicy::Unspecified
@@ -790,7 +792,8 @@ impl Lockfile {
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
-                    self.bindings.matches(*kind, document, source)
+                    source.supports_catalogs(*kind, self.patch_policy())
+                        && self.bindings.matches(*kind, document, source)
                         && source.documents.get(kind).is_some_and(|orig| {
                             Arc::ptr_eq(document, orig)
                                 || (document == orig

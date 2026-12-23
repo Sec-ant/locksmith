@@ -191,6 +191,18 @@ fn v13_range(text: &str, normalized: &str, mut range: Range<usize>) -> Range<usi
 }
 
 impl Source {
+    pub(crate) fn supports_catalogs(
+        &self,
+        kind: DocumentKind,
+        policy: crate::model::patch::RangePolicy,
+    ) -> bool {
+        policy == crate::model::patch::RangePolicy::Native
+            || self
+                .v13
+                .get(&kind)
+                .is_none_or(|hints| !hints.legacy_catalogs)
+    }
+
     // A duplicate v9 snapshot invalidates only its own document. The v13
     // companion has no alternatives and can keep its layout and selections.
     pub(super) fn recovered_v13(
@@ -450,6 +462,7 @@ pub(crate) fn render<'out>(
         ((kind == DocumentKind::Environment
             || schema::is_v13(document)
             || (raw.starts_with("---") && has_document_prefix(raw)))
+            && source.supports_catalogs(kind, patch_policy)
             && bindings.matches(kind, document, source)
             && original.as_ref() == document
             && schema::same_override_order(original, document))

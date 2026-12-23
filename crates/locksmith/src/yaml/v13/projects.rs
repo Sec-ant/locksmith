@@ -57,14 +57,17 @@ fn linked_entries(
     linked
 }
 
-fn catalog_version(spec: &str, linked: bool) -> Option<&str> {
-    implied_release(spec).or_else(|| (linked && !spec.starts_with("npm:")).then_some(spec))
+fn catalog_version(spec: &str, linked: bool) -> Option<(&str, bool)> {
+    implied_release(spec)
+        .map(|version| (version, false))
+        .or_else(|| (linked && !spec.starts_with("npm:")).then_some((spec, true)))
 }
 
 pub(super) fn expand_catalogs(
     root: &mut Object,
     policy: crate::model::patch::RangePolicy,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut legacy_shorthand = false;
     if let Some(mut catalogs) = root.shift_remove("catalogs") {
         let linked = linked_entries(root.get("projects"), policy);
         for (catalog, deps) in catalogs
@@ -77,8 +80,9 @@ pub(super) fn expand_catalogs(
             {
                 if let Some(spec) = pin.as_str() {
                     let local = linked.get(&(catalog.as_str(), name.as_str())) == Some(&true);
-                    let version = catalog_version(spec, local)
+                    let (version, legacy) = catalog_version(spec, local)
                         .ok_or_else(|| invalid(format!("missing version for {catalog}/{name}")))?;
+                    legacy_shorthand |= legacy;
                     *pin = json!({"specifier":spec,"version":version});
                 } else if !pin["specifier"].is_string() || !pin["version"].is_string() {
                     return Err(invalid(format!("invalid catalog entry {catalog}/{name}")));
@@ -87,7 +91,7 @@ pub(super) fn expand_catalogs(
         }
         root.insert("catalogs".into(), catalogs);
     }
-    Ok(())
+    Ok(legacy_shorthand)
 }
 
 struct Implied<'a> {
@@ -307,7 +311,7 @@ pub(super) fn compact_catalogs(
         for (name, dep) in catalog.as_object_mut().into_iter().flatten() {
             let local = linked.get(&(slot.as_str(), name.as_str())) == Some(&true);
             if let Some(spec) = dep["specifier"].as_str()
-                && catalog_version(spec, local).is_some_and(|v| dep["version"] == v)
+                && catalog_version(spec, local).is_some_and(|(v, _)| dep["version"] == v)
             {
                 *dep = spec.into();
             }

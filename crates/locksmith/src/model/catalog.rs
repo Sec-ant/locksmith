@@ -266,36 +266,59 @@ pub(crate) fn consumers(document: &Value) -> Consumers<'_> {
     consumers
 }
 
-/// A linked tag has no registry version to record. pnpm writes the
-/// declaration itself when every consumer of this catalog entry is local.
-pub(crate) fn record_linked_tags(doc: &mut Value, config: &WorkspaceConfig) {
-    if doc.get("catalogs").is_none() || config.resolution_platforms().is_none() {
+/// A workspace link has no registry version. Preserve the installed
+/// declaration during a runner migration and record the tag itself when
+/// a fresh optional resolves to a member rather than its published release.
+pub(crate) fn record_linked_catalogs(
+    doc: &mut Value,
+    config: &WorkspaceConfig,
+    installed: Option<&Value>,
+) {
+    let platforms = config.resolution_platforms().is_some();
+    if config.catalogs.is_empty() || (installed.is_none() && !platforms) {
         return;
     }
     let mut updates = Vec::new();
     for ((slot, name), users) in consumers(doc) {
+        if !users.iter().all(|(_, _, dep)| {
+            dep["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("link:"))
+        }) {
+            continue;
+        }
         let entry = &doc["catalogs"][slot][name];
-        let Some(spec) = entry["specifier"].as_str() else {
+        let original = installed.map(|input| &input["catalogs"][slot][name]);
+        let Some(spec) = entry["specifier"]
+            .as_str()
+            .or_else(|| original?["specifier"].as_str())
+        else {
             continue;
         };
         let (_, selector) = config.registry_request(name, spec);
-        if entry["version"] != spec
-            && pin::is_dist_tag(selector)
-            && !config.valid_range(selector)
+        let migrated = original.is_some_and(|old| {
+            old["specifier"] == spec
+                && old["version"] == spec
+                && config
+                    .catalogs
+                    .get(slot)
+                    .and_then(|deps| deps.get(name))
+                    .is_some_and(|declared| declared == spec)
+        });
+        let tagged = platforms
             && users
                 .iter()
                 .any(|(_, group, _)| *group == "optionalDependencies")
-            && users.iter().all(|(_, _, dep)| {
-                dep["version"]
-                    .as_str()
-                    .is_some_and(|v| v.starts_with("link:"))
-            })
-        {
+            && pin::is_dist_tag(selector)
+            && !config.valid_range(selector);
+        if entry["version"] != spec && (migrated || tagged) {
             updates.push((slot.to_owned(), name.to_owned(), spec.to_owned()));
         }
     }
     for (slot, name, spec) in updates {
-        doc["catalogs"][slot][name]["version"] = Value::String(spec);
+        let pin = &mut doc["catalogs"][slot][name];
+        pin["specifier"] = Value::String(spec.clone());
+        pin["version"] = Value::String(spec);
     }
 }
 

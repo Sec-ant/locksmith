@@ -250,7 +250,7 @@ pub(super) fn repair<'a>(
     }
     prune_catalogs(doc, &mut result, context, &used_catalogs)?;
     if let Cow::Owned(project) = &mut result {
-        catalog::record_linked_tags(project, context.configuration);
+        catalog::record_linked_catalogs(project, context.configuration, None);
     }
     Ok(result)
 }

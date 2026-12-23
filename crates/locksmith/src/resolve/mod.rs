@@ -542,9 +542,7 @@ fn resolve_sources(
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
         if let Some(version) = &context.configuration.pnpm_version
-            && result
-                .project()
-                .is_some_and(|doc| doc.get("patchedDependencies").is_some())
+            && result.has_versioned_selectors()
         {
             result = result.with_pnpm_version(version)?;
         }
@@ -779,7 +777,13 @@ fn finalize_project(
 ) -> Result<(), AttemptError> {
     let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
-    crate::model::catalog::record_linked_tags(output, context.configuration);
+    crate::model::catalog::record_linked_catalogs(
+        output,
+        context.configuration,
+        sources
+            .prefer_baseline
+            .then_some(docs[Source::Theirs as usize]),
+    );
     dedupe::reconcile(output, sources)?;
     if !sources.repair {
         let mut branches = [Source::Ours as usize, Source::Theirs as usize];
