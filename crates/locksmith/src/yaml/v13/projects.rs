@@ -66,8 +66,8 @@ fn catalog_version(spec: &str, linked: bool) -> Option<(&str, bool)> {
 pub(super) fn expand_catalogs(
     root: &mut Object,
     policy: crate::model::patch::RangePolicy,
-) -> Result<bool> {
-    let mut legacy_shorthand = false;
+) -> Result<Option<String>> {
+    let mut legacy_shorthand = None;
     if let Some(mut catalogs) = root.shift_remove("catalogs") {
         let linked = linked_entries(root.get("projects"), policy);
         for (catalog, deps) in catalogs
@@ -82,7 +82,9 @@ pub(super) fn expand_catalogs(
                     let local = linked.get(&(catalog.as_str(), name.as_str())) == Some(&true);
                     let (version, legacy) = catalog_version(spec, local)
                         .ok_or_else(|| invalid(format!("missing version for {catalog}/{name}")))?;
-                    legacy_shorthand |= legacy;
+                    if legacy && legacy_shorthand.is_none() {
+                        legacy_shorthand = Some(format!("{catalog}/{name}"));
+                    }
                     *pin = json!({"specifier":spec,"version":version});
                 } else if !pin["specifier"].is_string() || !pin["version"].is_string() {
                     return Err(invalid(format!("invalid catalog entry {catalog}/{name}")));

@@ -93,6 +93,14 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         // Normalized documents compare equal across these versions, but the
         // older source spelling is invalid for the target reader.
         let upgraded = legacy.clone().with_pnpm_version(&current).unwrap();
+        legacy.check_source_catalogs(&old).unwrap();
+        let error = legacy.check_source_catalogs(&current).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            Lockfile::parse_for_pnpm(&input, Some(&current))
+                .unwrap_err()
+                .to_string()
+        );
         let baseline = Lockfile::parse_convergence_baseline(&input, &current).unwrap();
         assert!(baseline.documents_equal(&upgraded));
         for canonical in [false, true] {
@@ -106,7 +114,6 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
             assert!(reread.documents_equal(&legacy));
         }
         assert!(Lockfile::parse_for_pnpm(&canonical, Some(&current)).is_err());
-        assert!(Lockfile::parse_for_pnpm(&input, Some(&current)).is_err());
         assert!(Lockfile::parse_convergence_baseline(project.to_string(), &current).is_err());
         let new_pin = input.replace("12.29.0", "12.30.1");
         assert!(Lockfile::parse_convergence_baseline(new_pin, &current).is_err());
@@ -118,6 +125,7 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         project["projects"].as_object_mut().unwrap().remove("other");
         project["settings"]["catalogs"]["tools"]["lib"] = json!({"specifier":spec,"version":spec});
         let explicit = Lockfile::parse_for_pnpm(project.to_string(), Some(&current)).unwrap();
+        explicit.check_source_catalogs(&current).unwrap();
         assert_eq!(explicit.project(), legacy.project());
     }
 }

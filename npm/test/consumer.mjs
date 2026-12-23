@@ -183,23 +183,45 @@ for (const baselineConfiguration of [{}, { packageManager: 'pnpm@12.29.0' }]) {
 }
 const linkedCatalog = entry => `---\n${oldPin}\n---\n${JSON.stringify({
   lockfileVersion: '13.0',
-  settings: { catalogs: { default: { lib: entry } } },
+  settings: { autoDedupe: false, autoInstallPeers: true, dedupeInjectedDeps: true, dedupePeerDependents: true,
+    excludeLinksFromLockfile: false, linkWorkspacePackages: true, catalogs: { default: { lib: entry } } },
   projects: { '.': {}, lib: {}, app: { optionalDependencies: { lib: { specifier: 'catalog:', version: 'link:../lib' } } } },
 })}\n`;
 const catalogRunner = {
-  packageManager: 'pnpm@12.30.1', linkWorkspacePackages: true, catalog: { lib: 'latest' }, lockfile: { format: 'v13' },
+  packageManager: 'pnpm@12.30.1', pmOnFail: 'ignore', linkWorkspacePackages: true, catalog: { lib: '^1' }, lockfile: { format: 'v13' },
 };
-const shorthand = linkedCatalog('latest');
-const paired = linkedCatalog({ specifier: 'latest', version: 'latest' });
-const fromParsed = await converge(await parse(shorthand), paired, [], { configuration: catalogRunner });
-const fromYaml = await converge(shorthand, paired, [], { configuration: catalogRunner });
-assert.equal(fromYaml, fromParsed);
-await validate(fromYaml, npmRanges);
-assert.deepEqual(await (await parse(fromYaml, npmRanges)).document('project'), await (await parse(paired)).document('project'));
-await assert.rejects(converge(paired, shorthand, [], { configuration: catalogRunner }), { code: 'INVALID_DOCUMENT' });
-await assert.rejects(converge(shorthand, paired, [], {
-  configuration: catalogRunner, baselineConfiguration: catalogRunner,
-}), { code: 'INVALID_DOCUMENT' });
+const shorthand = linkedCatalog('^1');
+const paired = linkedCatalog({ specifier: '^1', version: '^1' });
+for (const spec of ['^1', 'latest']) {
+  const before = linkedCatalog(spec);
+  const after = linkedCatalog({ specifier: spec, version: spec });
+  const options = { configuration: { ...catalogRunner, catalog: { lib: spec } } };
+  const fromParsed = await converge(await parse(before), after, [], options);
+  const fromYaml = await converge(before, after, [], options);
+  assert.equal(fromYaml, fromParsed);
+  await validate(fromYaml, npmRanges);
+  assert.deepEqual(await (await parse(fromYaml, npmRanges)).document('project'), await (await parse(after)).document('project'));
+}
+const catalogMerge = {
+  target: 'ours', configuration: catalogRunner, configurations: Array(3).fill(catalogRunner),
+  manifests: { '.': { packageManager: 'pnpm@12.29.0' }, app: { optionalDependencies: { lib: 'catalog:' } },
+    lib: { name: 'lib', version: '1.0.0' } },
+};
+for (const input of [shorthand, await parse(shorthand)]) {
+  const invalid = { code: 'INVALID_DOCUMENT' };
+  await assert.rejects(converge(paired, input, [], { configuration: catalogRunner }), invalid);
+  await assert.rejects(converge(input, paired, [], {
+    configuration: catalogRunner, baselineConfiguration: catalogRunner,
+  }), invalid);
+  await assert.rejects(validate(input, npmRanges), invalid);
+  await assert.rejects(dependencyClosure(input, '.', npmRanges), invalid);
+  await assert.rejects(api.inspect(input, { configuration: catalogRunner }), invalid);
+  await assert.rejects(inspectPeers(input, { configuration: catalogRunner }), invalid);
+  await assert.rejects(merge(input, input, input, catalogMerge), invalid);
+  await validate(input, { pnpmVersion: '12.29.0' });
+}
+const pairedHandle = await parse(paired);
+await validate(await merge(pairedHandle, pairedHandle, pairedHandle, catalogMerge), npmRanges);
 const updatedPin = overriddenInput.replaceAll('12.29.0', '12.30.1');
 await assert.rejects(converge(overriddenInput, updatedPin, [], explicitRunner), /competing patches/);
 assert.deepEqual(await inspectPeers(nestedPatches, explicitRunner), []);

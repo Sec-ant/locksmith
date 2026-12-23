@@ -21,7 +21,10 @@ impl Input {
         match self {
             Self::Yaml(yaml) => Lockfile::parse_for_pnpm(yaml, version),
             Self::Parsed(lock, _) => match version {
-                Some(version) => lock.with_pnpm_version(version),
+                Some(version) => {
+                    lock.check_source_catalogs(version)?;
+                    lock.with_pnpm_version(version)
+                }
                 None => Ok(lock),
             },
         }
@@ -186,6 +189,13 @@ impl Merge {
             self.configurations.each_ref(),
             &self.configuration,
         )?;
+        for (input, branch) in [base, ours, theirs].into_iter().zip(&branches) {
+            if let locksmith::MergeInput::Parsed(lock) = input
+                && let Some(version) = &branch.pnpm_version
+            {
+                lock.check_source_catalogs(version)?;
+            }
+        }
         let pnpm_major = config.pnpm_version.as_ref().map(|v| v.major());
         let registry = registry(self.registry, false)?;
         let lock = merge.merge(&locksmith::MergeContext {
@@ -277,9 +287,10 @@ impl Converge {
         let prior = runner(before.as_ref().or(after.as_ref()), baseline_version);
         let selected = runner(after.as_ref(), candidate_version);
         let baseline = match (baseline, prior.as_ref()) {
-            (Input::Yaml(text), Some(version)) if before.is_none() => {
-                Lockfile::parse_convergence_baseline(text, version)?
-            }
+            (input, Some(version)) if before.is_none() => match input {
+                Input::Yaml(text) => Lockfile::parse_convergence_baseline(text, version)?,
+                Input::Parsed(lock, _) => lock.with_pnpm_version(version)?,
+            },
             (input, version) => input.parse(version)?,
         };
         let candidate = candidate.parse(selected.as_ref())?;

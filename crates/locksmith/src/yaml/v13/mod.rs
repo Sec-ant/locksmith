@@ -81,7 +81,8 @@ pub(super) struct Hints {
     bindings: std::sync::Arc<Table>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
-    pub(super) legacy_catalogs: bool,
+    // Retain the first abbreviated range or tag for runner-specific diagnostics.
+    pub(super) legacy_catalog: Option<String>,
     separate_specifiers: BTreeSet<String>,
 }
 
@@ -104,7 +105,7 @@ pub(super) fn decode(
         }
     }
     put(root, "settings", settings);
-    let legacy_catalogs = projects::expand_catalogs(root, catalog_policy)?;
+    let legacy_catalog = projects::expand_catalogs(root, catalog_policy)?;
     let separate_meta = root
         .get("projects")
         .and_then(Value::as_object)
@@ -144,7 +145,7 @@ pub(super) fn decode(
     graph.add_projects(projects);
     Ok(Hints {
         bindings: graph.restore(root)?.into(),
-        legacy_catalogs,
+        legacy_catalog,
         separate_meta: separate_meta || !separate_specifiers.is_empty(),
         separate_specifiers,
     })

@@ -184,6 +184,8 @@ For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(b
 
 For `converge`, the workspace's `packageManager` setting takes precedence over an exact root declaration, followed by the parsed handle's `pnpmVersion` and the recorded bootstrap pin. With matching bootstrap pins, the candidate configuration applies to both inputs unless you supply `baselineConfiguration`. If the effective runner differs from the pin retained in the returned YAML, pass its `pnpmVersion` when reading that YAML again.
 
+When upgrading to pnpm 12.30, generate the candidate with the selected version of pnpm. A v13 catalog range or tag needs an explicit version even when every consumer links to a workspace package. With matching bootstrap pins and no `baselineConfiguration`, `converge` can read the older link-only shorthand from a baseline pinned to a pre-12.30 native runner. The same input rules apply to YAML and parsed handles.
+
 Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expose `code` and `details`, including conflict paths and requests for missing registry metadata. Both ESM and CommonJS are supported. See the [TypeScript API](/npm/index.d.ts).
 
 ## Rust API

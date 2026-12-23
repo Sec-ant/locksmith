@@ -236,6 +236,34 @@ impl Lockfile {
             .and_then(crate::model::config::bootstrap_version)
     }
 
+    /// Check the original v13 catalog encoding when reusing a parsed input.
+    /// A migration can instead use [`Self::with_pnpm_version`] to render the
+    /// normalized graph in the destination format.
+    ///
+    /// # Errors
+    /// Returns an error when this runner requires an explicit catalog version.
+    pub fn check_source_catalogs(
+        &self,
+        version: &node_semver::Version,
+    ) -> Result<(), LockfileError> {
+        let policy = patch::RangePolicy::for_version(Some(version));
+        for (&kind, doc) in &self.documents {
+            for source in &self.sources {
+                if let Some(path) = source.incompatible_catalog(kind, policy)
+                    && source
+                        .documents
+                        .get(&kind)
+                        .is_some_and(|raw| Arc::ptr_eq(raw, doc))
+                {
+                    return Err(LockfileError::InvalidDocument(format!(
+                        "lockfile 13.0: missing version for {path}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Select the runner for standalone graph checks, dependency closures and
     /// canonical ordering. The bootstrap document and its recorded pin are unchanged.
     /// Compact v13 references derive their patch binding from the selected runner.
@@ -824,7 +852,9 @@ impl Lockfile {
         for (i, source) in self.sources.iter().enumerate() {
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
-                    source.supports_catalogs(*kind, self.patch_policy())
+                    source
+                        .incompatible_catalog(*kind, self.patch_policy())
+                        .is_none()
                         && self.bindings.matches(*kind, document, source)
                         && source.documents.get(kind).is_some_and(|orig| {
                             Arc::ptr_eq(document, orig)
