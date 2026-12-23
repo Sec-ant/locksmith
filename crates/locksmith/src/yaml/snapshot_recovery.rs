@@ -8,7 +8,7 @@ use serde::{
 use serde_json::Map;
 
 use super::document::{document_kind, document_options, document_ranges, normalize_text};
-use super::source::Source;
+use super::source::{Source, SourceRole};
 use crate::{DocumentKind, LockfileError, Value};
 
 type RecoveredDocuments = (BTreeMap<DocumentKind, Arc<Value>>, Vec<Arc<Source>>);
@@ -56,7 +56,12 @@ pub(crate) fn parse_with_alternatives(
             Err(error) => return Err(error.into()),
         };
         verify_importer_keys(part, &parsed.value)?;
-        let (kind, hints) = document_kind(&mut parsed.value, &documents, patch_policy)?;
+        let (kind, hints) = document_kind(
+            &mut parsed.value,
+            &documents,
+            patch_policy,
+            SourceRole::Current,
+        )?;
         crate::model::schema::check_document_declarations(kind, &parsed.value)?;
         for (key, values) in parsed.alternatives {
             for value in &values {

@@ -93,21 +93,28 @@ fn a_link_only_catalog_can_use_the_older_pnpm_shorthand() {
         // Normalized documents compare equal across these versions, but the
         // older source spelling is invalid for the target reader.
         let upgraded = legacy.clone().with_pnpm_version(&current).unwrap();
+        let baseline = Lockfile::parse_convergence_baseline(&input, &current).unwrap();
+        assert!(baseline.documents_equal(&upgraded));
         for canonical in [false, true] {
-            let rendered = upgraded
-                .to_yaml(FormatOptions {
-                    canonical,
-                    ..Default::default()
-                })
-                .unwrap();
+            let options = FormatOptions {
+                canonical,
+                ..Default::default()
+            };
+            let rendered = upgraded.to_yaml(options).unwrap();
+            assert_eq!(baseline.to_yaml(options).unwrap(), rendered);
             let reread = Lockfile::parse_for_pnpm(rendered, Some(&current)).unwrap();
             assert!(reread.documents_equal(&legacy));
         }
         assert!(Lockfile::parse_for_pnpm(&canonical, Some(&current)).is_err());
         assert!(Lockfile::parse_for_pnpm(&input, Some(&current)).is_err());
+        assert!(Lockfile::parse_convergence_baseline(project.to_string(), &current).is_err());
+        let new_pin = input.replace("12.29.0", "12.30.1");
+        assert!(Lockfile::parse_convergence_baseline(new_pin, &current).is_err());
         // An implicit registry consumer would have no concrete release.
         project["projects"]["other"] = json!({"dependencies":{"lib":"catalog:tools"}});
         assert!(Lockfile::parse_for_pnpm(project.to_string(), Some(&old)).is_err());
+        let mixed = format!("---\n{manager}\n---\n{project}\n");
+        assert!(Lockfile::parse_convergence_baseline(mixed, &current).is_err());
         project["projects"].as_object_mut().unwrap().remove("other");
         project["settings"]["catalogs"]["tools"]["lib"] = json!({"specifier":spec,"version":spec});
         let explicit = Lockfile::parse_for_pnpm(project.to_string(), Some(&current)).unwrap();

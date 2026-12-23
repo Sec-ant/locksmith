@@ -18,6 +18,12 @@ use serde_saphyr::Spanned;
 
 use crate::{DocumentKind, LockfileError, Value, model::schema};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceRole {
+    Current,
+    Baseline,
+}
+
 #[derive(Debug)]
 pub(crate) struct Source {
     pub(crate) text: Arc<String>,
@@ -230,6 +236,7 @@ impl Source {
     pub(crate) fn parse(
         text: String,
         patch_policy: crate::model::patch::RangePolicy,
+        role: SourceRole,
     ) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
         let normalized = match normalize_text(&text) {
@@ -261,7 +268,7 @@ impl Source {
                 };
                 (parsed.value, layout)
             };
-            let (kind, hints) = document_kind(&mut value, &documents, patch_policy)?;
+            let (kind, hints) = document_kind(&mut value, &documents, patch_policy, role)?;
             if value["lockfileVersion"] == "13.0" {
                 layout = Layout {
                     text: Arc::clone(&text),

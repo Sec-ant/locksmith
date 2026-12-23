@@ -11,8 +11,15 @@ use std::{
 };
 
 use crate::{
-    DocumentKind, LockfileError, Value, WorkspaceConfig, model::graph, model::manifest,
-    model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source, yaml::v13,
+    DocumentKind, LockfileError, Value, WorkspaceConfig,
+    model::graph,
+    model::manifest,
+    model::patch,
+    model::pin,
+    model::schema,
+    yaml::edit,
+    yaml::source::{Source, SourceRole},
+    yaml::v13,
 };
 
 /// Validation options for [`Lockfile::validate`] and [`Lockfile::validate_workspace`].
@@ -138,10 +145,34 @@ impl Lockfile {
         text: impl Into<String>,
         version: Option<&node_semver::Version>,
     ) -> Result<Self, LockfileError> {
+        Self::read(text.into(), version, SourceRole::Current)
+    }
+
+    /// Decode a convergence baseline that shares the candidate's runner.
+    /// An older bootstrap pin can explain link-only v13 catalog shorthand,
+    /// while patch bindings still use the selected runner. For an explicit
+    /// baseline configuration use [`Self::parse_for_pnpm`] with its own version.
+    ///
+    /// # Errors
+    /// Returns the same input errors as [`Self::parse_for_pnpm`] for unsupported
+    /// or malformed records, including unresolved registry catalog entries.
+    pub fn parse_convergence_baseline(
+        text: impl Into<String>,
+        version: &node_semver::Version,
+    ) -> Result<Self, LockfileError> {
+        Self::read(text.into(), Some(version), SourceRole::Baseline)
+    }
+
+    fn read(
+        text: String,
+        version: Option<&node_semver::Version>,
+        role: SourceRole,
+    ) -> Result<Self, LockfileError> {
         let pnpm_override = version.map(ReaderPolicy::from);
         let source = Arc::new(Source::parse(
-            text.into(),
+            text,
             pnpm_override.map(|p| p.patches).unwrap_or_default(),
+            role,
         )?);
         Ok(Self {
             documents: source.documents.clone(),

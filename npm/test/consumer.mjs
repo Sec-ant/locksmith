@@ -181,6 +181,25 @@ for (const baselineConfiguration of [{}, { packageManager: 'pnpm@12.29.0' }]) {
     ...explicitRunner, baselineConfiguration,
   }), /competing patches/);
 }
+const linkedCatalog = entry => `---\n${oldPin}\n---\n${JSON.stringify({
+  lockfileVersion: '13.0',
+  settings: { catalogs: { default: { lib: entry } } },
+  projects: { '.': {}, lib: {}, app: { optionalDependencies: { lib: { specifier: 'catalog:', version: 'link:../lib' } } } },
+})}\n`;
+const catalogRunner = {
+  packageManager: 'pnpm@12.30.1', linkWorkspacePackages: true, catalog: { lib: 'latest' }, lockfile: { format: 'v13' },
+};
+const shorthand = linkedCatalog('latest');
+const paired = linkedCatalog({ specifier: 'latest', version: 'latest' });
+const fromParsed = await converge(await parse(shorthand), paired, [], { configuration: catalogRunner });
+const fromYaml = await converge(shorthand, paired, [], { configuration: catalogRunner });
+assert.equal(fromYaml, fromParsed);
+await validate(fromYaml, npmRanges);
+assert.deepEqual(await (await parse(fromYaml, npmRanges)).document('project'), await (await parse(paired)).document('project'));
+await assert.rejects(converge(paired, shorthand, [], { configuration: catalogRunner }), { code: 'INVALID_DOCUMENT' });
+await assert.rejects(converge(shorthand, paired, [], {
+  configuration: catalogRunner, baselineConfiguration: catalogRunner,
+}), { code: 'INVALID_DOCUMENT' });
 const updatedPin = overriddenInput.replaceAll('12.29.0', '12.30.1');
 await assert.rejects(converge(overriddenInput, updatedPin, [], explicitRunner), /competing patches/);
 assert.deepEqual(await inspectPeers(nestedPatches, explicitRunner), []);

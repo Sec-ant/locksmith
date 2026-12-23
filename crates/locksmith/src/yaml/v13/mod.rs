@@ -87,7 +87,11 @@ pub(super) struct Hints {
 
 const EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
 
-pub(super) fn decode(root: &mut Object, patch_policy: patch::RangePolicy) -> Result<Hints> {
+pub(super) fn decode(
+    root: &mut Object,
+    patch_policy: patch::RangePolicy,
+    catalog_policy: patch::RangePolicy,
+) -> Result<Hints> {
     for field in ["importers", "snapshots"].into_iter().chain(RECORDS) {
         if root.contains_key(field) {
             return Err(invalid(format!("unexpected top-level {field}")));
@@ -100,7 +104,7 @@ pub(super) fn decode(root: &mut Object, patch_policy: patch::RangePolicy) -> Res
         }
     }
     put(root, "settings", settings);
-    let legacy_catalogs = projects::expand_catalogs(root, patch_policy)?;
+    let legacy_catalogs = projects::expand_catalogs(root, catalog_policy)?;
     let separate_meta = root
         .get("projects")
         .and_then(Value::as_object)

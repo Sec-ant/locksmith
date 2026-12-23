@@ -276,7 +276,12 @@ impl Converge {
         };
         let prior = runner(before.as_ref().or(after.as_ref()), baseline_version);
         let selected = runner(after.as_ref(), candidate_version);
-        let baseline = baseline.parse(prior.as_ref())?;
+        let baseline = match (baseline, prior.as_ref()) {
+            (Input::Yaml(text), Some(version)) if before.is_none() => {
+                Lockfile::parse_convergence_baseline(text, version)?
+            }
+            (input, version) => input.parse(version)?,
+        };
         let candidate = candidate.parse(selected.as_ref())?;
         let registry = registry(self.registry, false)?;
         let changes: Vec<_> = changes
