@@ -859,6 +859,7 @@ fn restored_optional_dependency_transitions_between_ordinary_and_peer_roles() {
                     let doc = native.project().unwrap();
                     let runner = super::pnpm_version();
                     let modern = runner.major() >= 12
+                        && runner < &(12, 30, 0).into()
                         && (runner < &(12, 22, 0).into()
                             || selector.parse::<node_semver::Version>().is_err());
                     let bound_key = "consumer@1.0.0(leaf@0.5.0)";
@@ -1290,7 +1291,7 @@ fn fixed_optional_override_omission_matches_native_without_publication() {
 
 #[test]
 #[ignore = "requires PNPM_BIN and loopback registry"]
-fn unchanged_exact_optional_override_resolves_only_in_legacy_runner() {
+fn unchanged_exact_optional_override_follows_the_runners_numeric_limit() {
     use super::generated_installs::{native_install, with_registry};
     use locksmith::{
         MergeContext, MergeTarget, RegistryMetadata, RegistryRequest, WorkspaceConfig, merge,
@@ -1323,7 +1324,8 @@ fn unchanged_exact_optional_override_resolves_only_in_legacy_runner() {
             .unwrap();
             let native = native_install(&dir, &root.path().join("store"), registry, false);
             let doc = native.project().unwrap();
-            let modern = super::pnpm_version().major() == 12;
+            let modern =
+                super::pnpm_version().major() == 12 && super::pnpm_version() < &(12, 30, 0).into();
             assert_eq!(
                 doc["snapshots"][key]["optionalDependencies"]["leaf"].as_str(),
                 (!modern).then_some(release)
@@ -1384,7 +1386,7 @@ fn unchanged_exact_optional_override_resolves_only_in_legacy_runner() {
             }
             if !modern {
                 // No locked candidate: registry selection must identify exactly
-                // the JS-only version and produce the same native snapshot.
+                // the extended version and produce the same native snapshot.
                 let mut leaf = leaf.clone();
                 leaf["dist"] = json!({"integrity":doc["packages"][&leaf_key]["resolution"]["integrity"],
                 "tarball":format!("{registry}/leaf/-/leaf-{release}.tgz")});

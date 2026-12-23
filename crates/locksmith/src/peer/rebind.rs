@@ -1,4 +1,6 @@
 //! Rebind locked snapshots and track generated records across provisional passes.
+mod siblings;
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -14,16 +16,22 @@ use super::{
     canonical_providers, file_alias_needs_witness, identity::context,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebindStage {
+    Identity,
+    Record,
+}
+
 impl<'a> Merger<'a> {
     pub(crate) fn configure_context(
         &mut self,
         order: [usize; 4],
         dedupe_peers: bool,
-        linked_peer_encoding: LinkedPeerEncoding,
+        linked_peer_encoding: impl Into<Option<LinkedPeerEncoding>>,
     ) {
         self.preferred_sources = Some(order);
         self.dedupe_peers = dedupe_peers;
-        self.linked_peer_encoding = Some(linked_peer_encoding);
+        self.linked_peer_encoding = linked_peer_encoding.into();
     }
     pub(crate) fn recontextualize(
         &mut self,
@@ -42,12 +50,12 @@ impl<'a> Merger<'a> {
             .as_ref()
             .map_or((side, key), |(side, key)| (*side, key.as_str()));
         self.recontextualize_bindings(
-            side,
-            key,
+            (side, key),
             source,
             patch,
             &canonical_providers(providers),
             previous_providers,
+            RebindStage::Record,
         )
     }
 
@@ -60,12 +68,12 @@ impl<'a> Merger<'a> {
     ) -> Option<String> {
         let source = self.original_bindings(side, key, previous_providers)?;
         self.recontextualize_bindings(
-            side,
-            key,
+            (side, key),
             source,
             hash_in_key(key),
             &canonical_providers(providers),
             previous_providers,
+            RebindStage::Record,
         )
     }
 
@@ -91,24 +99,53 @@ impl<'a> Merger<'a> {
                 changes.to_mut().remove(name);
             }
         }
+        let checkpoint = self
+            .provisional
+            .as_ref()
+            .expect("active importer pass")
+            .len();
+        if !changes.is_empty()
+            && let Some(implicit) = self.implicit_peer_changes(
+                side,
+                key,
+                &source,
+                &changes,
+                declared,
+                previous_providers,
+            )
+        {
+            let mut selected = changes.as_ref().clone();
+            selected.extend(implicit);
+            if let Some(rebound) = self.recontextualize_bindings(
+                (side, key),
+                source.clone(),
+                hash_in_key(key),
+                &selected,
+                previous_providers,
+                RebindStage::Record,
+            ) {
+                return Some(rebound);
+            }
+            self.rollback_to(checkpoint);
+        }
         self.recontextualize_bindings(
-            side,
-            key,
+            (side, key),
             source,
             hash_in_key(key),
             &changes,
             previous_providers,
+            RebindStage::Record,
         )
     }
 
     fn recontextualize_bindings(
         &mut self,
-        side: usize,
-        key: &str,
+        (side, key): (usize, &str),
         source: Bindings,
         patch: Option<&str>,
         providers: &BTreeMap<String, String>,
         previous_providers: &BTreeMap<String, String>,
+        stage: RebindStage,
     ) -> Option<String> {
         let mut target = std::rc::Rc::unwrap_or_clone(source.peers);
         for (name, binding) in &mut target {
@@ -118,7 +155,7 @@ impl<'a> Merger<'a> {
                 *binding = provider.clone();
             }
         }
-        self.rebind_to_patch(side, key, &target, previous_providers, patch)
+        self.rebind_to_patch(side, key, &target, previous_providers, patch, stage)
     }
 
     // Only the settled importer pass owns generated records. Intermediate
@@ -220,7 +257,14 @@ impl<'a> Merger<'a> {
         target: &BTreeMap<String, String>,
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<String> {
-        self.rebind_to_patch(side, key, target, previous_providers, hash_in_key(key))
+        self.rebind_to_patch(
+            side,
+            key,
+            target,
+            previous_providers,
+            hash_in_key(key),
+            RebindStage::Record,
+        )
     }
 
     fn rebind_to_patch(
@@ -230,6 +274,7 @@ impl<'a> Merger<'a> {
         target: &BTreeMap<String, String>,
         previous_providers: &BTreeMap<String, String>,
         patch: Option<&str>,
+        stage: RebindStage,
     ) -> Option<String> {
         let source = self.original_bindings(side, key, previous_providers)?;
         let verified = self
@@ -247,15 +292,17 @@ impl<'a> Merger<'a> {
             } else {
                 key.into()
             };
-            let body = self.documents[side]?.get("snapshots")?.get(key)?;
-            self.save_rebound(side, key, target, &desired, body.clone())?;
+            if stage == RebindStage::Record {
+                let body = self.documents[side]?.get("snapshots")?.get(key)?;
+                self.save_rebound(side, key, target, &desired, body.clone())?;
+            }
             return Some(desired);
         }
         if source.peers.keys().ne(target.keys()) {
             return None;
         }
         let desired = self.rebound_identity(side, key, &source, target, patch);
-        if !self.rebinding.insert(desired.clone()) {
+        if stage == RebindStage::Identity || !self.rebinding.insert(desired.clone()) {
             // The identity is determined before traversing the body. A back
             // edge can reference it while the owning frame finishes the node.
             return Some(desired);
@@ -294,13 +341,87 @@ impl<'a> Merger<'a> {
         previous_providers: &BTreeMap<String, String>,
     ) -> Option<()> {
         let doc = self.documents[side]?;
+        let original = &doc["snapshots"][key];
+        let checkpoint = self
+            .provisional
+            .as_ref()
+            .expect("active rebound journal")
+            .len();
+        let publish = |peers: &mut Self, body: Value, bindings: &BTreeMap<String, String>| {
+            Self::check_bindings([doc], pin::package_key(key), bindings, &body)?;
+            peers.save_rebound(side, key, bindings, desired, body)
+        };
+        // The same shortened key can represent a provider reached through two
+        // children. Settle their concrete bindings before writing either body.
+        let relations = self.sibling_relations(side, key);
+        let mut siblings = siblings::Targets::new();
+        if !relations.is_empty() {
+            for _ in 0..=graph::dep_edges(original).count() {
+                let mut bindings = Cow::Borrowed(target);
+                let projected = self.rebind_children(
+                    side,
+                    key,
+                    source,
+                    &mut bindings,
+                    previous_providers,
+                    (&siblings, RebindStage::Identity),
+                );
+                self.rollback_to(checkpoint);
+                let Some(projected) = projected else {
+                    break;
+                };
+                let updates = siblings::targets(&relations, &projected, desired);
+                if updates != siblings {
+                    siblings = updates;
+                    continue;
+                }
+                if !siblings.is_empty() {
+                    let mut bindings = Cow::Borrowed(target);
+                    if let Some(body) = self.rebind_children(
+                        side,
+                        key,
+                        source,
+                        &mut bindings,
+                        previous_providers,
+                        (&siblings, RebindStage::Record),
+                    ) && publish(self, body, &bindings).is_some()
+                    {
+                        return Some(());
+                    }
+                }
+                break;
+            }
+        }
+        // A conflicting or cyclic sibling assignment can leave a prior record
+        // in use. Restore the ordinary children while the enclosing scope settles.
+        self.rollback_to(checkpoint);
+        let mut bindings = Cow::Borrowed(target);
+        let body = self.rebind_children(
+            side,
+            key,
+            source,
+            &mut bindings,
+            previous_providers,
+            (&siblings::Targets::new(), RebindStage::Record),
+        )?;
+        publish(self, body, &bindings)
+    }
+
+    fn rebind_children(
+        &mut self,
+        side: usize,
+        key: &str,
+        source: &Bindings,
+        target: &mut Cow<'_, BTreeMap<String, String>>,
+        previous_providers: &BTreeMap<String, String>,
+        (siblings, stage): (&siblings::Targets<'_>, RebindStage),
+    ) -> Option<Value> {
+        let doc = self.documents[side]?;
         let original = doc.get("snapshots")?.get(key)?;
         let mut body = original.clone();
         let flat = source.flat || self.dedupe_peers;
         let source = &source.peers;
-        let mut target = Cow::Borrowed(target);
         let mut child_scope = None;
-        let package = pin::package_key(key);
         let direct = self.source_peer_edges(side, key);
         let changed: BTreeSet<&str> = source
             .iter()
@@ -320,7 +441,7 @@ impl<'a> Merger<'a> {
                                     name,
                                     value.as_str()?,
                                     &binding,
-                                    &target,
+                                    target,
                                 )?;
                                 if target.get(name) != Some(&binding) {
                                     target.to_mut().insert(name.clone(), binding.clone());
@@ -336,7 +457,8 @@ impl<'a> Merger<'a> {
                     }
                     let child =
                         graph::snapshot_key(name, reference, graph::section(doc, "snapshots"));
-                    if !affected_by(doc, &child, &changed) {
+                    let local = siblings.get(&(group, name.as_str()));
+                    if local.is_none() && !affected_by(doc, &child, &changed) {
                         continue;
                     }
                     if child_scope.is_none() {
@@ -350,10 +472,12 @@ impl<'a> Merger<'a> {
                         child_scope = Some(scope);
                     }
                     let scope = child_scope.as_ref().expect("inherited provider scope");
-                    let old = self.source_context(side, &child, scope)?;
-                    let mut next = old.clone();
+                    let original = self.original_bindings(side, &child, scope)?;
+                    let mut next = original.peers.as_ref().clone();
                     for (peer, binding) in &mut next {
-                        if changed.contains(peer.as_str())
+                        if let Some(provider) = local.and_then(|local| local.get(peer.as_str())) {
+                            *binding = provider.clone();
+                        } else if changed.contains(peer.as_str())
                             && source
                                 .get(peer)
                                 .is_some_and(|v| v == binding || v == pin::package_key(binding))
@@ -362,15 +486,21 @@ impl<'a> Merger<'a> {
                             *binding = new.clone();
                         }
                     }
-                    if next != old {
-                        let child = self.recontextualize_source(side, &child, &next, scope)?;
+                    if next != *original.peers {
+                        let child = self.recontextualize_bindings(
+                            (side, &child),
+                            original,
+                            hash_in_key(&child),
+                            &canonical_providers(&next),
+                            scope,
+                            stage,
+                        )?;
                         *value = Value::String(pin::reference(name, &child));
                     }
                 }
             }
         }
-        Self::check_bindings([doc], package, &target, &body)?;
-        self.save_rebound(side, key, &target, desired, body)
+        Some(body)
     }
 
     // Flattened identities specify a version, while dependency edges still
@@ -616,7 +746,7 @@ pub(crate) fn same_releases(a: &Value, b: &Value) -> bool {
                         else {
                             return false;
                         };
-                        pin::package_key(reference) == pin::package_key(other)
+                        pin::package_or_link(reference) == pin::package_or_link(other)
                             && hash_in_key(reference) == hash_in_key(other)
                     })
             })

@@ -9,7 +9,7 @@ use crate::{
     Value,
     model::{
         graph::{PeerCycles, declares_peer},
-        pin, schema,
+        patch, pin, schema,
     },
 };
 use serde_json::json;
@@ -247,6 +247,43 @@ fn split_snapshot<'a>(
     Ok(data.into())
 }
 
+/// Recover the same wire roles the writer uses for a newly composed snapshot.
+/// Existing instances keep their explicit choices, including ambiguous aliases.
+pub(crate) fn projected_selections<'a>(
+    doc: &Value,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<super::Table> {
+    let mut table = super::Table::new();
+    let cycles = PeerCycles::default();
+    for key in keys {
+        let Some(snapshot) = doc["snapshots"].get(key) else {
+            continue;
+        };
+        let wire = split_snapshot(
+            &cycles,
+            doc,
+            key,
+            snapshot.clone(),
+            &doc["packages"][pin::package_key(key)],
+            None,
+        )?;
+        let peers: super::Peers = entries(&wire, PEERS)
+            .map(|(name, dep)| {
+                let binding = if dep["below"] == true {
+                    Binding::Below(version(dep).expect("resolved below binding").to_owned())
+                } else {
+                    Binding::Direct
+                };
+                (name.clone(), binding)
+            })
+            .collect();
+        if !peers.is_empty() {
+            table.insert(key.clone(), peers);
+        }
+    }
+    Ok(table)
+}
+
 fn name_reference(dep: &mut Value, label: &Value) {
     if dep.is_string() {
         *dep = json!({"version":dep.take()});
@@ -472,6 +509,7 @@ impl Instances {
 fn instances<'a>(
     doc: &'a Value,
     bindings: Option<&super::Table>,
+    patch_policy: patch::RangePolicy,
 ) -> Result<(Instances, HashMap<&'a str, usize>)> {
     let cycles = PeerCycles::default();
     let mut groups: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
@@ -488,7 +526,10 @@ fn instances<'a>(
         )?;
         groups.entry(package).or_default().push((key, data));
     }
-    let mut graph = Instances::default();
+    let mut graph = Instances {
+        patch_policy,
+        ..Default::default()
+    };
     let mut index = HashMap::new();
     for (package, mut variants) in groups {
         variants.sort_unstable_by_key(|(k, _)| *k);
@@ -510,8 +551,10 @@ fn instances<'a>(
 pub(super) fn rekey(
     doc: &mut Value,
     bindings: Option<&super::Table>,
+    patch_policy: patch::RangePolicy,
+    duplicate: fn(&str) -> crate::LockfileError,
 ) -> Result<Option<super::Table>> {
-    let (mut graph, index) = instances(doc, bindings)?;
+    let (mut graph, index) = instances(doc, bindings, patch_policy)?;
     graph.add_projects(
         schema::section(doc, "importers")
             .cloned()
@@ -521,7 +564,12 @@ pub(super) fn rekey(
     let keys = graph.keys(doc, &wanted.providers)?;
     if index.iter().any(|(&old, &i)| old != keys[i]) {
         return graph
-            .materialize(doc.as_object_mut().expect("document mapping"), wanted, keys)
+            .materialize(
+                doc.as_object_mut().expect("document mapping"),
+                wanted,
+                keys,
+                duplicate,
+            )
             .map(Some);
     }
     Ok(None)
@@ -531,6 +579,7 @@ pub(super) fn encode(
     doc: &Value,
     sources: &[&Hints],
     bindings: Option<&super::Table>,
+    patch_policy: patch::RangePolicy,
 ) -> Result<Value> {
     // Snapshot values move into the instance table. Keep the source keys
     // borrowed for the duration of the pass, without cloning the section.
@@ -542,7 +591,7 @@ pub(super) fn encode(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let mut metadata = take_map(&mut root, "packages")?;
-    let (mut graph, index) = instances(doc, bindings)?;
+    let (mut graph, index) = instances(doc, bindings, patch_policy)?;
     graph.add_projects(take_map(&mut root, "importers")?);
     let wanted = graph.shorten(&index)?;
     graph.disambiguate(doc, &index, &wanted)?;
@@ -573,7 +622,7 @@ pub(super) fn encode(
     for key in RECORDS {
         if let Some(mut record) = root.remove(key) {
             if key == "catalogs" {
-                projects::compact_catalogs(&mut record);
+                projects::compact_catalogs(&mut record, root.get("projects"), patch_policy);
             }
             settings.insert(key.into(), record);
         }

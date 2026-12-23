@@ -25,6 +25,23 @@ use crate::{
     model::patch, model::pin, model::schema, model::schema::check_package_peers,
 };
 
+/// A standalone lock can select patch rules from its bootstrap pin without
+/// implying any workspace catalog or manifest settings.
+#[derive(Clone, Copy)]
+pub(crate) struct Policy<'cfg> {
+    pub(crate) workspace: Option<&'cfg crate::WorkspaceConfig>,
+    pub(crate) patches: patch::RangePolicy,
+}
+
+impl<'cfg> From<Option<&'cfg crate::WorkspaceConfig>> for Policy<'cfg> {
+    fn from(workspace: Option<&'cfg crate::WorkspaceConfig>) -> Self {
+        Self {
+            workspace,
+            patches: patch::RangePolicy::Unspecified.with_config(workspace),
+        }
+    }
+}
+
 // A v13 declaration can coexist with an ordinary fallback of the same name.
 // The role belongs to the selected instance, even when it has no bindings.
 #[derive(Clone, Copy)]
@@ -123,6 +140,69 @@ pub(crate) fn matching_child_instances(
 // A registry can update its deprecation notice after publishing the immutable artifact.
 pub(crate) fn same_package(a: &Value, b: &Value) -> bool {
     a == b || a["resolution"]["integrity"].is_string() && differs_only_in(a, b, "deprecated")
+}
+
+/// A peer can get its version from a manifest or a registry release key.
+/// Some pnpm versions compare a local tarball by its locator.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) struct PeerProvider<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) raw_version: Option<&'a str>,
+    pub(crate) local_tarball: Option<&'a str>,
+    from_key: bool,
+}
+
+impl<'a> PeerProvider<'a> {
+    pub(crate) fn from_manifest(name: &'a str, manifest: Option<&'a Value>) -> Self {
+        Self {
+            name: manifest.and_then(|m| m["name"].as_str()).unwrap_or(name),
+            raw_version: manifest.and_then(|m| m["version"].as_str()),
+            local_tarball: None,
+            from_key: false,
+        }
+    }
+
+    pub(crate) fn from_snapshot(
+        name: &'a str,
+        release: &'a str,
+        package: &'a Value,
+        manifest: impl FnOnce(&str) -> Option<&'a Value>,
+    ) -> Self {
+        if let Some(dir) = unversioned_directory(package) {
+            return Self::from_manifest(name, manifest(&linked_importer(".", dir)));
+        }
+        let (name, raw_version) = pin::package_identity(release, package);
+        let local_tarball = pin::package_parts(release)
+            .map(|(_, locator)| locator)
+            .filter(|locator| {
+                locator.starts_with("file:") && package["resolution"]["tarball"].is_string()
+            });
+        Self {
+            name,
+            raw_version,
+            local_tarball,
+            from_key: !package["version"].is_string(),
+        }
+    }
+
+    pub(crate) fn parsed(&self) -> Option<node_semver::Version> {
+        self.raw_version.and_then(|v| v.parse().ok())
+    }
+
+    /// A non-semver manifest value is evidence. An opaque lockfile key alone
+    /// does not establish which version the package actually supplied.
+    pub(crate) fn version(&self, parsed: Option<&node_semver::Version>) -> Option<&'a str> {
+        self.raw_version
+            .filter(|_| !self.from_key || parsed.is_some())
+    }
+}
+
+/// pnpm may record a local directory without its manifest version.
+pub(crate) fn unversioned_directory(package: &Value) -> Option<&str> {
+    if package["resolution"]["type"] == "directory" && !package["version"].is_string() {
+        return package["resolution"]["directory"].as_str();
+    }
+    None
 }
 
 /// Compare snapshot records, ignoring optionality derived from the paths that reach them.
@@ -242,7 +322,7 @@ fn reference_groups(source: &str, include_dev: bool) -> &'static [&'static str] 
     }
 }
 
-fn for_each_checked_reference<'a>(
+pub(crate) fn for_each_checked_reference<'a>(
     value: &'a Value,
     source: &str,
     include_dev: bool,
@@ -352,6 +432,13 @@ pub(crate) struct LinkedProjects<'a> {
     owners: std::cell::OnceCell<std::collections::HashMap<String, Option<&'a str>>>,
 }
 
+pub(crate) fn importer_publish_directory(id: &str, record: &Value) -> Option<String> {
+    record["publishDirectory"]
+        .as_str()
+        .filter(|_| record["linkDirectory"] != false)
+        .map(|directory| linked_importer(id, directory))
+}
+
 impl<'a> LinkedProjects<'a> {
     pub(crate) fn new(importers: Option<&'a Value>) -> Self {
         Self {
@@ -373,16 +460,10 @@ impl<'a> LinkedProjects<'a> {
         if importers.contains_key(&target) {
             return target;
         }
-        let publish_directory = |id: &str, record: &Value| {
-            record["publishDirectory"]
-                .as_str()
-                .filter(|_| record["linkDirectory"] != false)
-                .map(|directory| linked_importer(id, directory))
-        };
         let owners = self.owners.get_or_init(|| {
             let mut owners = std::collections::HashMap::new();
             for (id, record) in importers {
-                if let Some(directory) = publish_directory(id, record) {
+                if let Some(directory) = importer_publish_directory(id, record) {
                     owners
                         .entry(directory)
                         .and_modify(|owner| *owner = None)
@@ -401,7 +482,7 @@ impl<'a> LinkedProjects<'a> {
             ancestor = ancestor.rsplit_once('/').map_or(".", |(parent, _)| parent);
             if importers
                 .get(ancestor)
-                .and_then(|record| publish_directory(ancestor, record))
+                .and_then(|record| importer_publish_directory(ancestor, record))
                 .as_deref()
                 == Some(&target)
             {
@@ -420,6 +501,7 @@ fn closure(
     document: &Value,
     kind: DocumentKind,
     roots: &BTreeSet<String>,
+    policy: patch::RangePolicy,
 ) -> Result<DependencyClosure, LockfileError> {
     closure_with_snapshots(
         document,
@@ -427,6 +509,7 @@ fn closure(
         kind,
         roots,
         &BTreeSet::new(),
+        policy,
     )
 }
 
@@ -435,14 +518,15 @@ type PackageSet<'a> = HashSet<pin::PackageKey<&'a str>>;
 
 /// Zero-allocation traversal from caller-selected importer edges, returning
 /// borrowed `(snapshots, packages)` keys from `document`.
-pub(crate) fn closure_refs_from_edges<'a>(
+pub(crate) fn closure_refs_from_edges<'a, 'cfg>(
     document: &'a Value,
     importers: &Value,
     inherited: Option<(&'a Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<(SnapshotSet<'a>, PackageSet<'a>), LockfileError> {
     let mut issues = Vec::new();
-    let patches = patch::index(document);
+    let patches = patch::index_with_policy(document, policy.into().patches);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -503,13 +587,14 @@ pub(crate) fn closure_refs_from_edges<'a>(
 
 /// Traverse references from a caller-selected set of importer edges while
 /// borrowing the package graph. Used to combine baseline and candidate edges.
-pub(crate) fn closure_from_edges(
+pub(crate) fn closure_from_edges<'cfg>(
     document: &Value,
     importers: &Value,
     inherited: Option<(&Map<String, Value>, &HashSet<String>)>,
     snapshots: &BTreeSet<String>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<DependencyClosure, LockfileError> {
-    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots)?;
+    let (snaps, pkgs) = closure_refs_from_edges(document, importers, inherited, snapshots, policy)?;
     Ok(DependencyClosure {
         importers: BTreeSet::new(),
         snapshots: snaps
@@ -525,12 +610,13 @@ pub(crate) fn closure_from_edges(
 
 /// Zero-allocation reachability over all importers in `document`, returning
 /// borrowed `(reachable_snapshots, reachable_packages, saw_optional_edge)`.
-pub(super) fn closure_all_refs(
-    document: &Value,
+pub(super) fn closure_all_refs<'a>(
+    document: &'a Value,
     kind: DocumentKind,
-) -> Result<(SnapshotSet<'_>, PackageSet<'_>, bool), LockfileError> {
+    policy: patch::RangePolicy,
+) -> Result<(SnapshotSet<'a>, PackageSet<'a>, bool), LockfileError> {
     let mut issues = Vec::new();
-    let patches = patch::index(document);
+    let patches = patch::index_with_policy(document, policy);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -589,13 +675,14 @@ fn closure_with_snapshots(
     kind: DocumentKind,
     roots: &BTreeSet<String>,
     snapshot_roots: &BTreeSet<String>,
+    policy: patch::RangePolicy,
 ) -> Result<DependencyClosure, LockfileError> {
     let mut reached = DependencyClosure::default();
     let mut issues = Vec::new();
     let mut importers: VecDeque<_> = roots.iter().cloned().collect();
     let mut queued_importers = roots.clone();
     let links = LinkedProjects::new(importer_records);
-    let patches = patch::index(document);
+    let patches = patch::index_with_policy(document, policy);
     let mut traversal = Traversal {
         snapshots: section(document, "snapshots"),
         ..Traversal::default()
@@ -794,7 +881,7 @@ fn check_snapshot(
         Err(message) => message,
         Ok(actual)
             if (actual.is_some() || document.get("patchedDependencies").is_some())
-                && patch::desired_hash_with_index(key, document, [document; 4], Some(patches))
+                && patch::desired_hash_with_index(key, document, [document; 4], patches)
                     != Ok(actual) =>
         {
             "snapshot patch hash differs from the applicable patchedDependencies selector"
@@ -964,17 +1051,17 @@ pub(super) fn check_importer_rules(
 fn validate_with_unresolved_snapshots(
     document: &Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
     unresolved: &[String],
 ) -> Vec<ValidationIssue> {
     if !document.is_object() {
         return vec![issue(kind, &[], "expected a mapping")];
     }
-    let patches = patch::index(document);
+    let patches = patch::index_with_policy(document, policy.patches);
     let mut issues = Vec::new();
     let unresolved_set: Option<HashSet<&str>> =
         (unresolved.len() > 8).then(|| unresolved.iter().map(String::as_str).collect());
-    check_importer_rules(document, kind, config, &mut issues);
+    check_importer_rules(document, kind, policy.workspace, &mut issues);
     for (key, importer) in section(document, "importers").into_iter().flatten() {
         check_references(document, importer, kind, "importers", key, &mut issues);
     }
@@ -1157,14 +1244,45 @@ fn reachable_snapshots_from_impl<'a, 'b>(
     importers: impl IntoIterator<Item = (&'b String, &'b Value)>,
     checked: bool,
 ) -> SnapshotSet<'a> {
-    let mut traversal = Traversal::from_importers(document, importers, checked);
+    Traversal::from_importers(document, importers, checked).reachable(checked)
+}
+
+/// Follow selected importer references without copying their importer records.
+pub(crate) fn reachable_from_references<'a, 'b>(
+    document: &'a Value,
+    roots: impl IntoIterator<Item = (&'b str, pin::SnapshotLocator<'b>)>,
+    selections: Option<&PeerSelections>,
+) -> HashSet<pin::SnapshotKey<&'a str>> {
+    let mut traversal = Traversal {
+        snapshots: section(document, "snapshots"),
+        ..Default::default()
+    };
+    for (name, reference) in roots {
+        traversal.follow(name, reference);
+    }
     while let Some((key, snapshot)) = traversal.pop() {
-        traversal.follow_snapshot(key, snapshot, checked);
+        traversal.follow_snapshot(key, snapshot, false);
+        for (name, binding) in selections
+            .and_then(|roles| roles.get(key))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(raw) = binding.below().and_then(pin::SnapshotLocator::from_raw) {
+                traversal.follow(name, raw);
+            }
+        }
     }
     traversal.visited
 }
 
 impl<'a> Traversal<'a> {
+    fn reachable(mut self, checked: bool) -> SnapshotSet<'a> {
+        while let Some((key, snapshot)) = self.pop() {
+            self.follow_snapshot(key, snapshot, checked);
+        }
+        self.visited
+    }
+
     pub(crate) fn from_importers<'b>(
         document: &'a Value,
         importers: impl IntoIterator<Item = (&'b String, &'b Value)>,

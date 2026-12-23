@@ -332,7 +332,7 @@ pub struct ValidateArgs {
     #[arg(long)]
     pub canonical: bool,
 
-    /// Use this exact pnpm version for canonical key ordering
+    /// Use this exact pnpm version for patch selection, workspace settings and canonical key ordering
     #[arg(long, value_name = "VERSION")]
     pub pnpm_version: Option<node_semver::Version>,
 

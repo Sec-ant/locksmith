@@ -1,0 +1,161 @@
+{
+  "lockfileVersion": "13.0",
+  "settings": {
+    "autoDedupe": false,
+    "autoInstallPeers": true,
+    "dedupeInjectedDeps": true,
+    "dedupePeerDependents": true,
+    "dedupePeers": true,
+    "excludeLinksFromLockfile": false,
+    "linkWorkspacePackages": false
+  },
+  "projects": {
+    ".": {
+      "dependencies": {
+        "reader": "1.0.0",
+        "archive": "1.0.0",
+        "entry": "1.0.0",
+        "tag": "1.0.0"
+      }
+    }
+  },
+  "packages": {
+    "reader@1.0.0": {
+      "dependencies": {
+        "bridge": "1.0.0"
+      },
+      "peerDependencies": {
+        "tag": {
+          "version": "1.0.0",
+          "below": true
+        }
+      },
+      "integrity": "sha512-QYMkWl/7/ila+EPV6DdZ7O4lOli3kPBxG973VSyV61N97vPpdVA9x/+JBL/a6lSs3Gqx5jEQ3m3ZpMt1kCllcQ=="
+    },
+    "bridge@1.0.0": {
+      "peerDependencies": {
+        "holder": {
+          "specifier": "1",
+          "version": "1.0.0",
+          "with": {
+            "engine": "1.0.0"
+          }
+        },
+        "tag": {
+          "specifier": "1",
+          "version": "1.0.0"
+        }
+      },
+      "integrity": "sha512-W5dUlWZWil9VwyO+nrtL1e9vnYOEQTa/Cf0cQO2xkgMoxDZZUT3SdO46Zq+LWEeyKbLoQBy+Bl611DMffzFcbw=="
+    },
+    "holder@1.0.0": {
+      "peerDependencies": {
+        "engine": "*"
+      },
+      "snapshots": [
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "1.0.0"
+            }
+          },
+          "dependencies": {
+            "session": {
+              "version": "1.0.0",
+              "with": {
+                "engine": "1.0.0"
+              }
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "2.0.0"
+            }
+          },
+          "dependencies": {
+            "session": {
+              "version": "1.0.0",
+              "with": {
+                "engine": "2.0.0"
+              }
+            }
+          }
+        }
+      ],
+      "integrity": "sha512-T0KRrGe0K2v6MbRoanjY9kEPAv/m/PAD4C1s84aBF6wyEehl2oiSr0V0HEGeEk3VCBtWzcSfbzYUgQgtTfiyRQ=="
+    },
+    "session@1.0.0": {
+      "peerDependencies": {
+        "engine": "*"
+      },
+      "snapshots": [
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "1.0.0"
+            }
+          }
+        },
+        {
+          "peerDependencies": {
+            "engine": {
+              "version": "2.0.0"
+            }
+          }
+        }
+      ],
+      "integrity": "sha512-yqOwab14ILiArE000bjeJSjGZtv4uusWVRxZxR3U141RjLFEBK9sbKxI0fDKuL/2rA+cn6Sc0z3DfYUZB37wsg=="
+    },
+    "archive@1.0.0": {
+      "dependencies": {
+        "early": "1.0.0",
+        "late": "1.0.0"
+      },
+      "integrity": "sha512-CTQcYA1HzZFV18OzYnOFxe5efwRNpvGdvXgx9Z8PnocBVTf/6AAv0j/3UeHvWeRjSyifN8NWstU5L+d8p38PAA=="
+    },
+    "early@1.0.0": {
+      "dependencies": {
+        "holder": {
+          "version": "1.0.0",
+          "with": {
+            "engine": "1.0.0"
+          }
+        }
+      },
+      "integrity": "sha512-+vinYhabpiYcTamq3VxCp3R85ya9zr9EMiwHQxi7isK7kzNwvBmA8DmHHCayFJqFOij6ZmxrcjrRvxF4T76zww=="
+    },
+    "late@1.0.0": {
+      "dependencies": {
+        "holder": {
+          "version": "1.0.0",
+          "with": {
+            "engine": "2.0.0"
+          }
+        }
+      },
+      "integrity": "sha512-F+1t8Cavoqx0Y0wAHUgtzCaHPiUXk9nEoM82qF4rIPGCITMAt6kDyl1lhpn0C40NeTGGtfC8ahd4Cfu/kK/4uw=="
+    },
+    "tag@1.0.0": {
+      "integrity": "sha512-yWnyAiOKPcYifgE/e2nPsUcIst6xycHSOkLtx3+jvvtouvZ6xIWUwsYlxT45uq8dXtHbORtUFzxpM2r6OpcDiw=="
+    },
+    "engine@1.0.0": {
+      "integrity": "sha512-Ng9BfHAtUJbEvTNOmm3Y2jBiaBc+5fwxlhXrH8Nl+K2S2Q/ldV7wyN+jwk8FIwEkk9rYYZHCOQRmJ5Ak5gBP2A=="
+    },
+    "engine@2.0.0": {
+      "integrity": "sha512-aFwsajPtAs2ezJIrJWtJs4EzRuyDr86N+EopEe3vX+k3C2M4J1vL/iqnYD6TAyANjBDGdh7qPyIO48CXwriXWA=="
+    },
+    "entry@1.0.0": {
+      "dependencies": {
+        "session": {
+          "version": "1.0.0",
+          "with": {
+            "engine": "1.0.0"
+          }
+        }
+      },
+      "integrity": "sha512-emBYRorES+A7PqKFzKERQvfSFDjSGlnlH1IjLvUpb8/9SD3TUdHY8qZ1Bn7IfrJkVBvXNnURGp+/89HJqvN7dw=="
+    }
+  }
+}

@@ -8,7 +8,7 @@ use crate::{
         graph, patch,
         pin::{self, reference},
         schema,
-        workspace_links::{injected, same_link_pin},
+        workspace_links::{LinkEvidence, injected, prefers_member, same_link_pin},
     },
 };
 
@@ -35,7 +35,7 @@ impl PinSelector<'_, '_> {
         specifier: &str,
         id: &str,
         package: &Value,
-        alternative: bool,
+        preferred: Option<usize>,
     ) -> Result<Pin, LockfileError> {
         let Self {
             context,
@@ -46,8 +46,11 @@ impl PinSelector<'_, '_> {
         let docs = sources.documents();
         let configuration = context.configuration;
         let specifier = configuration.registry_specifier(specifier);
-        let resolved = workspace_packages.resolve(name, specifier, id, package)?;
+        let evidence =
+            workspace_packages.link_evidence(id, group, name, specifier, &docs, context.registry);
+        let resolved = workspace_packages.resolve(name, specifier, id, package, evidence)?;
         let local = resolved.as_ref().map(|(link, _)| link);
+        let target = context.target.index();
         if specifier.starts_with("workspace:") && !injected(name, package, context.configuration) {
             let link = local.ok_or_else(|| {
                 missing(
@@ -55,29 +58,20 @@ impl PinSelector<'_, '_> {
                     format!("no locked resolution satisfies {specifier}"),
                 )
             })?;
-            return Ok(Pin::link(context.target.index(), link.clone()));
+            let reference = docs[target]["importers"][id][group][name]["version"]
+                .as_str()
+                .filter(|prior| same_link_pin(prior, link))
+                .unwrap_or(link);
+            return Ok(Pin::link(target, reference.to_owned()));
         }
-        let target = context.target.index();
         let preferred_local = |key: &pin::SnapshotKey<String>| -> Option<Pin> {
             let (link, package) = resolved.as_ref()?;
-            let workspace_version = package.as_ref()?["version"]
-                .as_str()?
-                .parse::<node_semver::Version>()
-                .ok()?;
-            let release = key.package();
-            let (_, version) = release.as_str().rsplit_once('@')?;
-            let locked = version.parse::<node_semver::Version>().ok()?;
-            let prefer = context
-                .configuration
-                .resolution
-                .parameters
-                .get("preferWorkspacePackages")
-                .is_some_and(|v| v == true);
-            (workspace_version >= locked || prefer).then(|| Pin::link(target, link.clone()))
+            prefers_member(configuration, package.as_ref()?, key.package().as_str())
+                .then(|| Pin::link(target, link.clone()))
         };
         // A configuration edit elsewhere in the workspace need not displace
         // the mainline's direct pin. Assembly still verifies its entire closure.
-        if !alternative
+        if preferred.is_none()
             && context.configurations[target].matches_pnpm(context.configuration)
             && !sources.inputs[target].matches_configuration
             && sources.inputs[target].unchanged_rules
@@ -111,11 +105,17 @@ impl PinSelector<'_, '_> {
         } else {
             None
         };
+        // Keep the release that outranked the workspace member. An older
+        // transitive pin cannot stand in for that direct selection.
         dependency.release = retained
             .as_ref()
-            .map(|key| pin::PackageKey::from_record(key.as_str()));
+            .map(|key| pin::PackageKey::from_record(key.as_str()))
+            .or(match evidence {
+                LinkEvidence::Fresh(Some(key)) => Some(pin::PackageKey::from_record(key)),
+                _ => None,
+            });
         let selected = self
-            .locked_pin(dependency, local, alternative)
+            .locked_pin(dependency, local, preferred)
             .or_else(|| match dependency.release {
                 Some(key) => self.publication_pin(name, key),
                 None => self.published_pin(name, specifier),
@@ -190,12 +190,11 @@ impl PinSelector<'_, '_> {
         &self,
         dependency: ImporterDependency<'_>,
         local: Option<&String>,
-        alternative: bool,
+        preferred: Option<usize>,
     ) -> Option<Pin> {
         let mut order = self.sources.order;
-        let other = self.context.target.other_index();
-        if alternative {
-            order.sort_by_key(|side| *side != other);
+        if let Some(side) = preferred {
+            order.sort_by_key(|choice| *choice != side);
         }
         let mut unpatched = None;
         for pass in [
@@ -215,8 +214,7 @@ impl PinSelector<'_, '_> {
                     return Some(pin);
                 }
                 // An alternate branch can witness an artifact through a transitive edge.
-                if alternative
-                    && side == other
+                if preferred == Some(side)
                     && let Some(pin) = self.alternative_pin(dependency, side, pass)
                 {
                     return Some(pin);

@@ -1,0 +1,78 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"archive": "1.0.0",
+				"entry": "1.0.0",
+				"tag": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"archive@1.0.0": {
+			"integrity": "sha512-f65YepqHLc6L565z9DiYNadhvyLE1kT+drTS9eebpPIYHolX2ChJRozthBUD8CdjNCm8sErfbQq6GTSNCLOGcw==",
+			"dependencies": {
+				"bridge": "1.0.0",
+				"other": "1.0.0",
+				"tag": "1.0.0",
+				"widget": "1.0.0",
+			},
+		},
+
+		"bridge@1.0.0": {
+			"integrity": "sha512-MB2BRMq2JrhOEkJW3/Y+3tH6oZMzFvPTk6TDdZbdDLXijWZ3Yd4rn8YdjrOg0yTdd8Uqj2nglkS0yeIsoXwXKA==",
+			"peerDependencies": {
+				"tag": {
+					"specifier": "1",
+					"version": "1.0.0",
+				},
+				"widget": {
+					"specifier": "1",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"entry@1.0.0": {
+			"integrity": "sha512-Hi6xZfEsAzCnNL9lHU1iIbZBGodXRcwEg9cskjlY0TP4bphNUl11nle90ghhOC/OMcH229LcNGoLtHeOTvCD3g==",
+		},
+
+		"other@1.0.0": {
+			"integrity": "sha512-pfS1o+K6Ml8NFyAJq7USrjBRJusu85kTFa7UYI/ATBDzcPFRxs9dQ+QZUo+JSFu5ja0FNFlWGO+F2qoet/8Mbg==",
+			"peerDependencies": {
+				"engine": "^3",
+			},
+		},
+
+		"reader@1.0.0": {
+			"integrity": "sha512-F6EHtXKUliE0JboniWbWZgqGIrqQJCkB6h0Opi0ZtSuVMpjmYAfZ9m71D+c/lKIB7Xhb6Zx5+Eo17/9f43S4Zg==",
+			"peerDependencies": {
+				"engine": "2.4.8",
+			},
+		},
+
+		"tag@1.0.0": {
+			"integrity": "sha512-CpfValZZgSPKAN8uKtAarKP+Dzx2bNPIX/LIRZOX+03gTF6H51zuwtR/+VDk+KGtRdbwtM0yINYtsS1C3h/Gog==",
+		},
+
+		"widget@1.0.0": {
+			"integrity": "sha512-lBb8rweLBI9Y26qCMFsugqQplmSfeOJcgFpGNk/ZZae5embnYx9ogylwgjc9hFbWZauXYJ3PSGB+oSciRWEKEA==",
+			"dependencies": {
+				"reader": "1.0.0",
+			},
+		},
+	},
+}

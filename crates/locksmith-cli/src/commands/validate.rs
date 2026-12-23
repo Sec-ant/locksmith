@@ -75,8 +75,8 @@ fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<
         pnpm_major: args.pnpm_version.as_ref().map(|v| v.major()),
     };
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let lock = Lockfile::try_from(text)?;
     if !args.workspace {
+        let lock = Lockfile::parse_for_pnpm(text, args.pnpm_version.as_ref())?;
         return Ok(lock.validate(options)?);
     }
 
@@ -94,18 +94,16 @@ fn check(args: &ValidateArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<
     let max_depth = workspace::parent_depth(&canonical_root, workspace_root)?;
     let manifest = workspace::read_manifest(".", read_manifest)?;
     let has_root_manifest = manifest.is_some();
-    let mut project = Project::from_manifest_with_depth(
-        manifest.unwrap_or_else(|| serde_json::json!({})),
-        lock.recorded_pnpm_version(),
-        max_depth,
-        |p, hook| {
-            if hook {
-                crate::hooks::working_source(&canonical_root, workspace_root, p)
-            } else {
-                read(p)
-            }
-        },
-    )?;
+    let manifest = manifest.unwrap_or_else(|| serde_json::json!({}));
+    let (lock, version) =
+        workspace::parse_project_lock(text, &manifest, args.pnpm_version.clone())?;
+    let mut project = Project::for_version(manifest, version, max_depth, |p, hook| {
+        if hook {
+            crate::hooks::working_source(&canonical_root, workspace_root, p)
+        } else {
+            read(p)
+        }
+    })?;
     if !has_root_manifest && !project.workspace {
         return Err("missing root package manifest".into());
     }

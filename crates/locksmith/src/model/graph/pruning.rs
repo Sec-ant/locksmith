@@ -2,7 +2,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{
-    DEPENDENCIES, Traversal, check_importer_rules, check_package_record, closure_all_refs,
+    DEPENDENCIES, Policy, Traversal, check_importer_rules, check_package_record, closure_all_refs,
     closure_with_snapshots, reachable_refs, section,
 };
 use crate::{
@@ -16,16 +16,16 @@ pub(crate) fn complete(
     document: &mut Value,
     kind: DocumentKind,
     baseline: Option<&Value>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
     conflicts: &mut Vec<crate::Conflict>,
 ) -> Result<(), LockfileError> {
     if conflicts.iter().all(|conflict| {
         conflict.path.len() == 2 && ["packages", "snapshots"].contains(&conflict.path[0].as_str())
     }) {
         if let Some(baseline) = baseline {
-            prune_scoped(document, kind, baseline, config)?;
+            prune_scoped(document, kind, baseline, policy)?;
         } else {
-            prune(document, kind, config)?;
+            prune(document, kind, policy)?;
         }
         conflicts.retain(|conflict| {
             document
@@ -40,22 +40,23 @@ pub(crate) fn complete(
 pub(crate) fn prune(
     document: &mut Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
 ) -> Result<(), LockfileError> {
-    let (snaps, pkgs, _) = closure_all_refs(document, kind)?;
+    let (snaps, pkgs, _) = closure_all_refs(document, kind, policy.patches)?;
     let drop_snaps = collect_unreached(document, "snapshots", &snaps);
     let drop_pkgs = collect_unreached(document, "packages", &pkgs);
-    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, policy.workspace)
 }
 
 /// Prune all unreachable `snapshots` and `packages` from `importers`, refreshing
 /// optional flags on `Project` documents. Returns whether any record was removed.
-pub(crate) fn prune_orphans(
+pub(crate) fn prune_orphans<'cfg>(
     document: &mut Value,
     kind: DocumentKind,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<bool, LockfileError> {
-    let (snaps, pkgs, saw_optional) = closure_all_refs(document, kind)?;
+    let policy = policy.into();
+    let (snaps, pkgs, saw_optional) = closure_all_refs(document, kind, policy.patches)?;
     let drop_snaps = collect_unreached(document, "snapshots", &snaps);
     let drop_pkgs = collect_unreached(document, "packages", &pkgs);
     let has_orphans = !drop_snaps.is_empty() || !drop_pkgs.is_empty();
@@ -73,7 +74,7 @@ pub(crate) fn prune_orphans(
             clear_optional_flags(document, live_snaps.as_ref());
         }
     }
-    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)?;
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, policy.workspace)?;
     Ok(has_orphans)
 }
 
@@ -149,12 +150,12 @@ pub(crate) fn optional_flags_match(document: &Value) -> Result<bool, LockfileErr
     Ok(true)
 }
 
-fn optional_updates<'a>(
-    document: &Value,
-    snapshots: &'a serde_json::Map<String, Value>,
-) -> Result<impl Iterator<Item = (&'a str, bool)>, LockfileError> {
+/// When no optional dependency edge exists in the reachable graph, every live
+/// snapshot is required and must not carry an `optional` flag.
+fn required_snapshots(document: &Value) -> Result<super::SnapshotSet<'_>, LockfileError> {
+    let snapshots = section(document, "snapshots");
     let mut traversal = Traversal {
-        snapshots: Some(snapshots),
+        snapshots,
         ..Traversal::default()
     };
     let mut issues = Vec::new();
@@ -199,15 +200,81 @@ fn optional_updates<'a>(
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));
     }
+    Ok(traversal.visited)
+}
+
+fn optional_updates<'a>(
+    document: &Value,
+    snapshots: &'a serde_json::Map<String, Value>,
+) -> Result<impl Iterator<Item = (&'a str, bool)>, LockfileError> {
+    let required = required_snapshots(document)?;
     Ok(snapshots.iter().filter_map(move |(key, record)| {
-        let required = traversal.visited.contains(key.as_str());
+        let required = required.contains(key.as_str());
         let expected = (!required).then_some(&Value::Bool(true));
         (record.get("optional") != expected).then_some((key.as_str(), required))
     }))
 }
 
-/// When no optional dependency edge exists in the reachable graph, every live
-/// snapshot is required and must not carry an `optional` flag.
+/// Keep pnpm's recorded optionality for a snapshot whose body and edges are
+/// unchanged. pnpm can retain an optional flag on a directly declared package
+/// while reachability alone would mark it required.
+fn restore_baseline_optional(
+    document: &mut Value,
+    baseline: &Value,
+    live: Option<&HashSet<String>>,
+) -> Result<(), LockfileError> {
+    // Recompute reachability only if a retained snapshot would change flags.
+    let mut changed = section(baseline, "snapshots")
+        .into_iter()
+        .flatten()
+        .filter(|(key, prior)| {
+            document["snapshots"].get(*key).is_some_and(|current| {
+                prior.get("optional") != current.get("optional")
+                    && super::same_snapshot(prior, current)
+            })
+        })
+        .map(|(key, prior)| (key, prior.get("optional")))
+        .peekable();
+    if changed.peek().is_none() {
+        return Ok(());
+    }
+    let base_required = required_snapshots(baseline)?;
+    let doc_required = required_snapshots(document)?;
+    // Required reachability alone cannot distinguish an orphan from a
+    // snapshot newly reached through optional dependencies.
+    let mut base_live = None;
+    let updates: Vec<_> = changed
+        .filter(|(key, _)| {
+            let required = doc_required.contains(key.as_str());
+            required == base_required.contains(key.as_str())
+                && (required
+                    || live.is_none_or(|keys| keys.contains(*key))
+                        == base_live
+                            .get_or_insert_with(|| {
+                                super::reachable_snapshots_from(
+                                    baseline,
+                                    section(baseline, "importers").into_iter().flatten(),
+                                )
+                            })
+                            .contains(key.as_str()))
+        })
+        .collect();
+    for (key, flag) in updates {
+        let record = document["snapshots"][key]
+            .as_object_mut()
+            .expect("validated snapshot");
+        match flag {
+            Some(value) => {
+                record.insert("optional".into(), value.clone());
+            }
+            None => {
+                record.remove("optional");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn clear_optional_flags(document: &mut Value, live: Option<&HashSet<String>>) {
     let Some(snapshots) = section(document, "snapshots") else {
         return;
@@ -233,13 +300,18 @@ fn clear_optional_flags(document: &mut Value, live: Option<&HashSet<String>>) {
 
 /// Retaining old orphans also retains the records they reference. This avoids
 /// unrelated cleanup while still removing records orphaned by the selected edit.
-pub(crate) fn prune_scoped(
+pub(crate) fn prune_scoped<'cfg>(
     document: &mut Value,
     kind: DocumentKind,
     baseline: &Value,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: impl Into<Policy<'cfg>>,
 ) -> Result<(), LockfileError> {
-    prune_scoped_to(document, kind, OrphanScope::Baseline(baseline), config)
+    prune_scoped_to(
+        document,
+        kind,
+        OrphanScope::Baseline(baseline),
+        policy.into(),
+    )
 }
 
 enum OrphanScope<'a> {
@@ -254,9 +326,14 @@ fn prune_scoped_to(
     document: &mut Value,
     kind: DocumentKind,
     scope: OrphanScope<'_>,
-    config: Option<&crate::WorkspaceConfig>,
+    policy: Policy<'_>,
 ) -> Result<(), LockfileError> {
-    let (reached_snaps, reached_pkgs, saw_optional) = closure_all_refs(document, kind)?;
+    let baseline_doc = match &scope {
+        OrphanScope::Baseline(baseline) => Some(*baseline),
+        OrphanScope::Compatible { .. } => None,
+    };
+    let (reached_snaps, reached_pkgs, saw_optional) =
+        closure_all_refs(document, kind, policy.patches)?;
     let mut drop_snaps = collect_unreached(document, "snapshots", &reached_snaps);
     let mut drop_pkgs = collect_unreached(document, "packages", &reached_pkgs);
     // If nothing in `document` is unreachable and every baseline snapshot/package is
@@ -287,7 +364,8 @@ fn prune_scoped_to(
             if skip_baseline {
                 (BTreeSet::new(), BTreeSet::new())
             } else {
-                let (before_snaps, before_pkgs, _) = closure_all_refs(baseline, kind)?;
+                let (before_snaps, before_pkgs, _) =
+                    closure_all_refs(baseline, kind, policy.patches)?;
                 (
                     collect_unreached_set(baseline, "snapshots", &before_snaps),
                     collect_unreached_set(baseline, "packages", &before_pkgs),
@@ -303,9 +381,18 @@ fn prune_scoped_to(
     } else {
         clear_optional_flags(document, live_snaps.as_ref());
     }
+    if let Some(baseline) = baseline_doc {
+        restore_baseline_optional(document, baseline, live_snaps.as_ref())?;
+    }
     if !old_snapshots.is_empty() {
-        let retained =
-            closure_with_snapshots(document, None, kind, &BTreeSet::new(), &old_snapshots)?;
+        let retained = closure_with_snapshots(
+            document,
+            None,
+            kind,
+            &BTreeSet::new(),
+            &old_snapshots,
+            policy.patches,
+        )?;
         drop_snaps.retain(|k| !retained.snapshots.contains(k));
         drop_pkgs.retain(|k| !retained.packages.contains(k));
     }
@@ -326,7 +413,7 @@ fn prune_scoped_to(
         }
         drop_pkgs.retain(|k| !old_packages.contains(k));
     }
-    drop_and_check(document, kind, drop_snaps, drop_pkgs, config)
+    drop_and_check(document, kind, drop_snaps, drop_pkgs, policy.workspace)
 }
 
 /// An installed-graph retry starts with a different source of records from a
@@ -362,9 +449,18 @@ pub(crate) fn restore_baseline_orphans(
     let mut packages = collect_unreached_set(baseline, "packages", &pkgs);
     packages.retain(|key| document["packages"].get(key).is_some() || compatible(key));
     let candidate = document.as_ref();
-    let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
     let (live, live_packages) = reachable_refs(candidate, true);
-    let patches = patch::index(candidate);
+    // Reachable keys belong to the checked graph. Equal counts therefore
+    // rule out donor-only orphans when there is nothing to restore.
+    if roots.is_empty()
+        && packages.is_empty()
+        && live.len() == section(candidate, "snapshots").map_or(0, serde_json::Map::len)
+        && live_packages.len() == section(candidate, "packages").map_or(0, serde_json::Map::len)
+    {
+        return Ok(());
+    }
+    let mut closure = RestorationClosure::walk(candidate, baseline, &roots);
+    let patches = patch::index(candidate, config);
     let mut blocked = BTreeSet::new();
     let mut changed_shared = Vec::new();
     let snapshots = [baseline, candidate].map(|doc| section(doc, "snapshots"));
@@ -402,12 +498,8 @@ pub(crate) fn restore_baseline_orphans(
                 &package_source["packages"][pin::package_key(key)],
             )
             || (actual.is_some() || candidate.get("patchedDependencies").is_some())
-                && patch::desired_hash_with_index(
-                    key,
-                    candidate,
-                    [package_source; 4],
-                    Some(&patches),
-                ) != Ok(actual)
+                && patch::desired_hash_with_index(key, candidate, [package_source; 4], &patches)
+                    != Ok(actual)
         {
             blocked.insert(key);
         }
@@ -497,7 +589,7 @@ pub(crate) fn restore_baseline_orphans(
             snapshots: roots,
             packages,
         },
-        config,
+        config.into(),
     )
 }
 

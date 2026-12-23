@@ -22,6 +22,7 @@ pub struct DependencyRange(RangeKind);
 enum RangeKind {
     Npm(NpmRange),
     Native(node_semver::Range),
+    WideNative(NpmRange),
 }
 
 /// A release version parsed with the same grammar as DependencyRange.
@@ -38,7 +39,7 @@ impl fmt::Debug for DependencyRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let grammar = match &self.0 {
             RangeKind::Npm(_) => RangeGrammar::Npm,
-            RangeKind::Native(_) => RangeGrammar::Native,
+            RangeKind::Native(_) | RangeKind::WideNative(_) => RangeGrammar::Native,
         };
         f.debug_struct("DependencyRange")
             .field("grammar", &grammar)
@@ -55,7 +56,16 @@ impl DependencyRange {
                 text,
                 runner.npm_range_syntax()?,
             )?),
-            RangeGrammar::Native => RangeKind::Native(text.parse().ok()?),
+            RangeGrammar::Native => {
+                if runner.npm_compatible_ranges()
+                    && NpmRange::may_have_wide_bounds(text)
+                    && let Some(range) = NpmRange::parse(text).filter(NpmRange::has_wide_bounds)
+                {
+                    RangeKind::WideNative(range)
+                } else {
+                    RangeKind::Native(text.parse().ok()?)
+                }
+            }
         }))
     }
 
@@ -65,6 +75,9 @@ impl DependencyRange {
         match (&self.0, &version.0) {
             (RangeKind::Npm(range), VersionKind::Npm(version)) => range.satisfies(version),
             (RangeKind::Native(range), VersionKind::Native(version)) => version.satisfies(range),
+            (RangeKind::WideNative(range), VersionKind::Native(version)) => {
+                parse_npm_version(&version.to_string()).is_some_and(|v| range.satisfies(&v))
+            }
             _ => false,
         }
     }
@@ -76,7 +89,12 @@ impl DependencyVersion {
     pub fn parse(text: &str, runner: RunnerSemantics<'_>) -> Option<Self> {
         Some(Self(match runner.range_grammar() {
             RangeGrammar::Npm => VersionKind::Npm(parse_npm_version(text)?),
-            RangeGrammar::Native => VersionKind::Native(text.parse().ok()?),
+            RangeGrammar::Native => VersionKind::Native(text.parse().ok().or_else(|| {
+                runner
+                    .npm_compatible_ranges()
+                    .then(|| pin::extended_version(text))
+                    .flatten()
+            })?),
         }))
     }
 }
@@ -176,7 +194,7 @@ fn valid_release(version: &str) -> bool {
     version.parse::<node_semver::Version>().is_ok() || js_semver::Version::parse(version).is_ok()
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     let part = |s: &str| {
         !s.is_empty()
             && !matches!(s, "." | "..")
@@ -572,6 +590,43 @@ mod legacy_release_contract {
         assert_eq!(native_one.partial_cmp(&npm_one), None);
         assert!(npm_one < DependencyVersion::parse("1.3.0", npm).unwrap());
         assert!(native_one < DependencyVersion::parse("1.3.0", native).unwrap());
+    }
+
+    #[test]
+    fn native_registry_numbers_follow_the_runners_safe_integer_limit() {
+        let first_wide = "1.0.900719925474100";
+        let max = "1.0.9007199254740991";
+        let overflow = "1.0.9007199254740992";
+        for version in ["12.29.0", "12.30.0", "12.30.1"] {
+            let v = version.parse().unwrap();
+            let policy = RunnerSemantics::for_version(Some(&v));
+            let supported = version != "12.29.0";
+            assert_eq!(
+                DependencyRange::parse(first_wide, policy).is_some(),
+                supported
+            );
+            assert_eq!(DependencyVersion::parse(max, policy).is_some(), supported);
+            let compound = DependencyRange::parse(&format!(">=1.0.0 <{max}"), policy).unwrap();
+            assert!(compound.matches(&DependencyVersion::parse("1.0.0", policy).unwrap()));
+            assert_eq!(
+                compound.matches(&DependencyVersion::parse("1.1.0", policy).unwrap()),
+                !supported
+            );
+            assert!(DependencyRange::parse(overflow, policy).is_none());
+            assert!(DependencyVersion::parse(overflow, policy).is_none());
+            if supported {
+                let range = DependencyRange::parse(&format!(">={first_wide}"), policy).unwrap();
+                assert!(range.matches(&DependencyVersion::parse(max, policy).unwrap()));
+                assert!(!range.matches(&DependencyVersion::parse("1.0.0", policy).unwrap()));
+                let exact = DependencyRange::parse(first_wide, policy).unwrap();
+                assert!(!exact.matches(&DependencyVersion::parse(max, policy).unwrap()));
+                assert!(
+                    DependencyRange::parse("^1", policy)
+                        .unwrap()
+                        .matches(&DependencyVersion::parse(max, policy).unwrap())
+                );
+            }
+        }
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl Lockfile {
         let mut alternatives = Vec::new();
         let lock = match Lockfile::parse(text) {
             Err(LockfileError::Parse(_)) => {
-                Lockfile::parse_with_alternatives(text, MAX_COMBINATIONS, |kind, key, _| {
+                Lockfile::parse_with_alternatives(text, None, MAX_COMBINATIONS, |kind, key, _| {
                     if kind == DocumentKind::Environment {
                         alternatives.push(key);
                     }

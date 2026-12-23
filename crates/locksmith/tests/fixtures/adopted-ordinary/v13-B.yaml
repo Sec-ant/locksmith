@@ -1,0 +1,91 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"engine": "2.0.0",
+			},
+		},
+
+		"packages/cli": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"other-tool": "1.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+
+		"packages/config": {
+			"dependencies": {
+				"engine": "2.0.0",
+			},
+		},
+
+		"packages/extra": {
+			"dependencies": {
+				"engine": "2.0.0",
+			},
+		},
+
+		"packages/legacy": {
+			"dependencies": {
+				"engine": "2.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"engine@2.0.0": {
+			"integrity": "sha512-ZcX07QnhZlXgKeOLgv6B2jyRZ9GWGdQbht1XlZ5io2QTG2ywL3/ROsLPAy0H8H8icitubFh04EB69KLsXmhlVw==",
+		},
+
+		"other-tool@1.0.0": {
+			"integrity": "sha512-nap7o0JLGDxHDNwa7gqq4tTk4T3fjn65o3zEOySKQRHJ8wiVC1h3RXP5qB38bkHSLiCFsEfYZYxoTtpj5bo9cg==",
+			"peerDependencies": {
+				"engine": {
+					"version": "2.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"utility": "1.0.0",
+			},
+		},
+
+		"plugin@1.0.0": {
+			"integrity": "sha512-/O8TvvqkLZ/q5ijgsoNAcQNyspbW/L88EGJ+uC0w7eAdOuDpCNtvv1Jhpy0Y88s6OodV1wdzYj2pKYCtejU2sw==",
+			"peerDependencies": {
+				"engine": {
+					"version": "2.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"utility": "1.0.0",
+			},
+		},
+
+		"utility@1.0.0": {
+			"integrity": "sha512-fJU49bAt3W7HIBE0Q8yIL8/h49oG7Av/Q9KdCjKCEmT2CRIG+QkoudOwGk8fm64vK9tDCSsMcuPXgA0wOtJtGw==",
+			"engines": {"node": ">=18"},
+			"peerDependencies": {
+				"engine": {
+					"specifier": "^1",
+					"version": "2.0.0",
+				},
+			},
+		},
+	},
+}

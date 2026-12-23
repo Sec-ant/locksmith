@@ -18,13 +18,18 @@ pub(crate) fn verify_document(
     expected: &Value,
     kind: crate::DocumentKind,
     bindings: &super::v13::Bindings,
+    patch_policy: crate::model::patch::RangePolicy,
 ) -> Result<(), LockfileError> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("verify_yaml");
     if crate::model::schema::is_v13(expected) {
         // Rebuild the peer-qualified graph from the emitted selectors. Raw
         // wire equality cannot detect a missing or ambiguous "with".
-        let decoded = super::source::Source::parse(text.to_string())?;
+        let decoded = super::source::Source::parse(
+            text.to_string(),
+            patch_policy,
+            super::source::SourceRole::Current,
+        )?;
         return if decoded.documents.len() == 1
             && bindings.matches(kind, expected, &decoded)
             && decoded.documents.values().any(|actual| {
@@ -40,7 +45,10 @@ pub(crate) fn verify_document(
 }
 
 pub(crate) fn verify(text: &str, expected: &Value) -> Result<(), LockfileError> {
-    if let Some(result) = super::fast::verify(text, expected) {
+    // Multi-document output prefixes each document with its own marker.
+    // Keep the original text for YAML features the streaming reader defers.
+    let body = text.strip_prefix("---\n").unwrap_or(text);
+    if let Some(result) = super::fast::verify(body, expected) {
         return result;
     }
     let opts =

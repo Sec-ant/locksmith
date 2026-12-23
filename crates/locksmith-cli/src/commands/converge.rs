@@ -148,7 +148,7 @@ pub(super) fn run(
         hooks.dedup();
         hooks
     } else {
-        workspace::file_inputs_with_depth(&project.config, max_depth)?
+        workspace::file_inputs_with_depth(&project, max_depth)?
     };
     files.push(".npmrc".into());
     for path in files {
@@ -174,10 +174,16 @@ pub(super) fn run(
             let parallel = candidate_text
                 .as_ref()
                 .is_some_and(|text| crate::lockfiles::parallel_parse(text.len() as u64));
-            let baseline = scope.spawn(move || Lockfile::try_from(baseline_text));
+            let base_runner = base_config.pnpm_version.as_ref();
+            let baseline =
+                scope.spawn(move || Lockfile::parse_for_pnpm(baseline_text, base_runner));
             let manifests =
                 || workspace_manifests(&project, &working, blobs, tree, prefix, max_depth);
-            let candidate = || candidate_text.map(Lockfile::try_from).transpose();
+            let candidate = || {
+                candidate_text
+                    .map(|text| Lockfile::parse_for_pnpm(text, config.pnpm_version.as_ref()))
+                    .transpose()
+            };
             let (manifests, candidate) = if parallel {
                 let worker = scope.spawn(candidate);
                 (
@@ -236,7 +242,12 @@ pub(super) fn run(
         working.pnpm_version.as_ref(),
         ui,
         |registry| {
-            let result = locksmith::converge_in(
+            let converge = if work_hooks.reads_packages() {
+                locksmith::converge_in_with_read_package
+            } else {
+                locksmith::converge_in
+            };
+            let result = converge(
                 locksmith::FileRoots {
                     lockfile_dir: &lockfile_dir,
                     home_dir: home.as_deref(),
@@ -262,6 +273,33 @@ pub(super) fn run(
     )?;
     work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
+    if ui.verbose && !ui.quiet {
+        let base = baseline.project().expect("checked baseline project");
+        let [
+            (raw, raw_existing, raw_packages),
+            (kept, kept_existing, kept_packages),
+        ] = [&candidate, &result].map(|lock| {
+            let project = lock.project().expect("checked project");
+            let added = |section: &'static str| {
+                project[section]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|rows| rows.keys())
+                    .filter(move |key| base[section].get(*key).is_none())
+            };
+            let mut snapshots = 0;
+            let mut existing = 0;
+            for key in added("snapshots") {
+                snapshots += 1;
+                existing +=
+                    usize::from(base["packages"].get(locksmith::package_key(key)).is_some());
+            }
+            (snapshots, existing, added("packages").count())
+        });
+        ui.verbose(format!(
+            "convergence relative to baseline: snapshots added {raw} -> {kept}, of existing releases {raw_existing} -> {kept_existing}, packages added {raw_packages} -> {kept_packages}"
+        ));
+    }
     Ok((
         original_working,
         result,

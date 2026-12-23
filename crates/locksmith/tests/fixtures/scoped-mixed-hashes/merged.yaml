@@ -1,0 +1,101 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+  peersSuffixMaxLength: 12
+
+importers:
+
+  .: {}
+
+  guard:
+    dependencies:
+      host:
+        specifier: 2.1234567.1234567
+        version: 2.1234567.1234567
+
+  left:
+    dependencies:
+      color:
+        specifier: 1.0.0
+        version: 1.0.0
+      suite:
+        specifier: 1.0.0
+        version: 1.0.0(s3cf2vjbb32h6k2lsvrshh4eby)
+
+  right:
+    dependencies:
+      color:
+        specifier: 2.0.0
+        version: 2.0.0
+      suite:
+        specifier: 1.0.0
+        version: 1.0.0(c80d06f46f93eb6f51b726432d9bfe48)
+
+  stable:
+    dependencies:
+      alpha:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  alpha@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      host: '*'
+
+  color@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  color@2.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@2.1234567.1234567:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  suite@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+snapshots:
+
+  alpha@1.0.0(c80d06f46f93eb6f51b726432d9bfe48):
+    dependencies:
+      host: 2.1234567.1234567
+
+  alpha@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  alpha@1.0.0(s3cf2vjbb32h6k2lsvrshh4eby):
+    dependencies:
+      host: 2.1234567.1234567
+
+  color@1.0.0: {}
+
+  color@2.0.0: {}
+
+  host@1.0.0: {}
+
+  host@2.1234567.1234567: {}
+
+  suite@1.0.0(c80d06f46f93eb6f51b726432d9bfe48):
+    dependencies:
+      alpha: 1.0.0(c80d06f46f93eb6f51b726432d9bfe48)
+      color: 2.0.0
+    transitivePeerDependencies:
+      - host
+
+  suite@1.0.0(s3cf2vjbb32h6k2lsvrshh4eby):
+    dependencies:
+      alpha: 1.0.0(s3cf2vjbb32h6k2lsvrshh4eby)
+      color: 1.0.0
+    transitivePeerDependencies:
+      - host

@@ -1,6 +1,6 @@
 //! Add published releases to the set of graph sources under final workspace policy.
 mod hook_witness;
-pub(crate) use hook_witness::hook_requires_dependency;
+pub(crate) use hook_witness::{HookWitness, admits_source_record, hook_requires_dependency};
 
 use std::{
     borrow::Cow,
@@ -38,6 +38,9 @@ struct OrdinaryDeclaration {
     /// A native duplicate prod/optional edge uses the prod selector and
     /// optional storage; promoted peers retain peer provenance.
     authored_group: &'static str,
+    /// Older native runners record the original peer instead of walking the promoted
+    /// registry alias when the parent scope supplies it.
+    supplied_peer: Option<(String, bool)>,
     overridden: bool,
 }
 
@@ -224,8 +227,20 @@ fn project_declarations(
                 name.clone(),
                 OrdinaryDeclaration {
                     group,
-                    specifier: spec.into_owned(),
                     authored_group,
+                    supplied_peer: (promoted
+                        && native_duplicate
+                        && !manifest::records_fallback_peers(config)
+                        && group == "dependencies"
+                        && own_name != Some(name)
+                        && pin::alias(&spec).is_some())
+                    .then(|| {
+                        (
+                            value.to_owned(),
+                            raw["peerDependenciesMeta"][name]["optional"] == true,
+                        )
+                    }),
+                    specifier: spec.into_owned(),
                     overridden: replacement.is_some(),
                 },
             );
@@ -881,11 +896,23 @@ impl PublicationProjectionCache {
 
     pub(crate) fn dependency(
         &mut self,
+        context: PublicationContext<'_, '_>,
+        package: &Value,
+        instance: &str,
+        name: &str,
+        reason: &str,
+    ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
+        self.dependency_with_supplied_peer(context, package, instance, name, reason, |_| Ok(false))
+    }
+
+    pub(crate) fn dependency_with_supplied_peer(
+        &mut self,
         (registry, config, rules): PublicationContext<'_, '_>,
         package: &Value,
         instance: &str,
         name: &str,
         reason: &str,
+        supplied: impl FnOnce(&str) -> Result<bool, LockfileError>,
     ) -> Result<EffectiveDependencyDeclaration, LockfileError> {
         let path = ["snapshots", instance, name];
         let key = self
@@ -922,8 +949,19 @@ impl PublicationProjectionCache {
                 &individual
             }
         };
+        let mut role = projected.role(name);
+        if let Some(ExposedDependency::Ordinary {
+            specifier,
+            peer_metadata,
+            ..
+        }) = &mut role
+            && let Some(original) = projected.ordinary[name].supplied_peer.as_ref()
+            && supplied(specifier)?
+        {
+            *peer_metadata = Some(original.clone());
+        }
         Ok(EffectiveDependencyDeclaration {
-            role: projected.role(name).into(),
+            role: role.into(),
             peer_metadata_authoritative: projected.authored_peers.contains(name),
             overridden: projected
                 .ordinary
@@ -1357,7 +1395,7 @@ pub(crate) fn locked_record(
     }
     // A leaf's explicit peer bindings identify its snapshot without resolving
     // the rest of the graph. Hashed and transitive scopes need the resolver.
-    let hash = desired_hash(key, doc, [doc; 4]).map_err(|_| {
+    let hash = desired_hash(key, doc, [doc; 4], config).map_err(|_| {
         missing(
             &["patchedDependencies", release],
             "competing patch selectors",
@@ -1521,8 +1559,13 @@ pub(super) fn records(
         )?;
         output["packages"][key] = package;
         if needs_snapshot {
-            let hash = desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-                .map_err(|_| missing(&["patchedDependencies", key], "competing patch selectors"))?;
+            let hash = desired_hash(
+                key,
+                metadata,
+                [docs[0], docs[1], docs[2], &Value::Null],
+                config,
+            )
+            .map_err(|_| missing(&["patchedDependencies", key], "competing patch selectors"))?;
             let instance = hash.map_or_else(|| key.clone(), |h| format!("{key}(patch_hash={h})"));
             // A version selection identifies the release; it need not rebuild a
             // snapshot already witnessed under the target resolution policy.
@@ -1576,8 +1619,12 @@ pub(super) fn records(
         index.get(request.name())?.iter().find_map(|key| {
             let value = reference(name, key);
             (catalogs.accepts_pin_from(name, spec, &value, metadata, metadata, config)
-                && desired_hash(key, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-                    == Ok(patch::hash_in_key(key)))
+                && desired_hash(
+                    key,
+                    metadata,
+                    [docs[0], docs[1], docs[2], &Value::Null],
+                    config,
+                ) == Ok(patch::hash_in_key(key)))
             .then_some(value)
         })
     };
@@ -1632,9 +1679,13 @@ pub(super) fn records(
                         )
                     })
                 })?;
-                let hash =
-                    desired_hash(locator, metadata, [docs[0], docs[1], docs[2], &Value::Null])
-                        .ok()?;
+                let hash = desired_hash(
+                    locator,
+                    metadata,
+                    [docs[0], docs[1], docs[2], &Value::Null],
+                    config,
+                )
+                .ok()?;
                 let locator =
                     hash.map_or_else(|| locator.clone(), |h| format!("{locator}(patch_hash={h})"));
                 Some(reference(name, &locator))

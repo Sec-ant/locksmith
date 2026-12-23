@@ -51,6 +51,33 @@ fn same_hook_key_order(a: &Value, b: &Value, sorted: bool) -> bool {
 }
 
 impl WorkspaceConfig {
+    // Native pnpm serializes its typed PackageExtension before hashing or
+    // applying it. An empty dependency group survives, while a null group
+    // and fields outside the schema are absent from that representation.
+    pub(super) fn normalize_native_extensions(&mut self) {
+        let Some(rules) = self
+            .resolution
+            .package_extensions
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        for fields in rules.values_mut().filter_map(Value::as_object_mut) {
+            fields.retain(|name, value| {
+                EXTENSION_GROUPS.contains(&name.as_str()) && !value.is_null()
+            });
+            if let Some(peers) = fields
+                .get_mut("peerDependenciesMeta")
+                .and_then(Value::as_object_mut)
+            {
+                for meta in peers.values_mut().filter_map(Value::as_object_mut) {
+                    meta.retain(|name, value| name == "optional" && !value.is_null());
+                }
+            }
+        }
+    }
+
     /// Compare extension inputs to readPackage using this workspace's pnpm version.
     pub fn matches_hook_extensions(&self, other: &Self) -> bool {
         let [left, right] = [self, other].map(|c| {

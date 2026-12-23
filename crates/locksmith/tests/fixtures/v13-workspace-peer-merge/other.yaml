@@ -1,0 +1,128 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"dedupePeers": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"host": "1.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+
+		"apps/app": {
+			"dependencies": {
+				"host": "1.0.0",
+				"plugin": "1.0.0",
+			},
+		},
+
+		"apps/other": {
+			"dependencies": {
+				"marker": "1.0.0",
+			},
+		},
+
+		"apps/tools": {
+			"dependencies": {
+				"bundle": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+				"color": "1.0.0",
+				"marker": "1.0.0",
+				"reporter": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"bundle@1.0.0": {
+			"integrity": "sha512-+Kz8VvFqigR7xMJRMKb/V5SjxFGrod2rKCy1TPrRfBePPvKf9lqMn05zyyIXd2yd6Nj0xGLw8pcjM3Bdb9zq/Q==",
+			"dependencies": {
+				"color": "1.0.0",
+				"marker": "1.0.0",
+				"reporter": "1.0.0",
+				"runner": "1.0.0",
+			},
+		},
+
+		"color@1.0.0": {
+			"integrity": "sha512-KRnH1b7D/tcevlgIg0zIiFb6vZIe7TaO5wAEu8w9GxKdCHku5//KeX3A/IEo+bfy2b6tiqAenB9yHxPW8SQIcQ==",
+		},
+
+		"host@1.0.0": {
+			"integrity": "sha512-ifDKMnqJZb3bzDLhUCJTSxFI5rliMfB66KQJ7JwTUtP42BuBp5hqPEc0zrT4HmG5/hr9eWSwQtUzGnmDJGeDYg==",
+		},
+
+		"marker@1.0.0": {
+			"integrity": "sha512-MuIMbTF9i+3X86vL4m9gb2mULnFSzCFMcGJTeo7h6nGs3TC5KQVFN0jnKgrLewpFWhRsz5/DJCI1lMiKKaPmcA==",
+		},
+
+		"paint@1.0.0": {
+			"integrity": "sha512-nzrY96kvi0DUeY+lTd3mCQjboYTrP1a3Uwmld8zoEKlzdRYWz+YikRXgH14SMTI74gJdRcSzpWSmYhTcVDZaoQ==",
+			"peerDependencies": {
+				"color": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"partner@1.0.0": {
+			"integrity": "sha512-WuTNL/qZztqIICDc+JCPtfLqVSjf+Hf4uHiRcuwqziOmAeFENWSudG+vCO5IPrQ6Ompk8m+eWI8xSh6dgsDdzA==",
+			"peerDependencies": {
+				"host": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"plugin@1.0.0": {
+			"integrity": "sha512-FO3GW18MusWG1qyfAQbeu0cMBPRu5d1Mzt3oebZ1KSV+NorRZXVhJmukseKggyo3XAtUho/V1wNLYrze0Z7tCw==",
+			"peerDependencies": {
+				"partner": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"reporter@1.0.0": {
+			"integrity": "sha512-ujM9EmxJIoV8E2NzsOJ776Iyre7vDp/7WEOsgvM7GSLQnk7aT7QZcW3560OSrYct2SODy8lw4fZObMQL4/+sxg==",
+			"peerDependencies": {
+				"marker": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+				"runner": {
+					"specifier": "*",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"runner@1.0.0": {
+			"integrity": "sha512-6CvrBOBCK2wDIaF/RL49JgKxYQNrs5ZIy1Vo3jSVUF2D+Q5O9qW8osXrzpN9fQLKwd1igccaLO5i8bQn6xTcKQ==",
+			"peerDependencies": {
+				"color": {
+					"version": "1.0.0",
+					"below": true,
+				},
+			},
+			"dependencies": {
+				"paint": "1.0.0",
+			},
+		},
+	},
+}

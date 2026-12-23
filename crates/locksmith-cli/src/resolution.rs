@@ -25,13 +25,12 @@ pub(super) fn bootstrap_configuration(
 }
 
 pub(super) fn merge_with_context(
-    merge: &locksmith::ContextualMerge<'_>,
     context: &MergeContext<'_>,
     raw: &Value,
     hooks: &crate::hooks::Hooks,
     network: Option<Network<'_>>,
-    (root, read_linked): (&std::path::Path, impl Fn(&str) -> Manifest),
     ui: &Ui,
+    merge: impl Fn(&MergeContext<'_>) -> std::result::Result<Lockfile, Vec<LockfileError>>,
 ) -> Result<Lockfile> {
     let result = crate::registry::resolve(
         crate::registry::Lookup::Required,
@@ -41,11 +40,10 @@ pub(super) fn merge_with_context(
         context.configuration.pnpm_version.as_ref(),
         ui,
         |registry| {
-            let context = MergeContext {
+            merge(&MergeContext {
                 registry,
                 ..*context
-            };
-            merge.merge_with_linked_manifests(&context, root, &read_linked)
+            })
         },
     )?;
     Policy::from_configuration(context.configuration).check_peers(

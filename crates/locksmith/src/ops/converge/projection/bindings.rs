@@ -1,5 +1,5 @@
 //! Propagate only the external peer bindings changed by an edited dependency.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{
     EDGES, Instance, ProjectionError, Projector, SnapshotEdit, dependency, edges, transitive,
@@ -428,6 +428,28 @@ impl super::Projection {
                 }
             }
             if replacements.is_empty() {
+                continue;
+            }
+            // A forwarded peer can be supplied by the native child itself.
+            // Its exact installed subtree in an unchanged importer scope
+            // records which provider pnpm selected below this root.
+            if replacements.keys().all(|peer| {
+                graph::transitive(&doc["snapshots"][&instance.key]).any(|n| n == peer)
+                    && !graph::declares_peer(
+                        doc,
+                        &doc["packages"][pin::package_key(&instance.key)],
+                        peer,
+                    )
+            }) && doc["importers"][&id] == donor["importers"][&id]
+                && (!config.resolution.workspace_root_peers
+                    || doc["importers"]["."] == donor["importers"]["."])
+                && crate::resolve::immutable_subtree(
+                    result,
+                    candidate,
+                    &instance.key,
+                    &mut HashSet::new(),
+                )
+            {
                 continue;
             }
             let peers = merger.get_or_insert_with(|| {

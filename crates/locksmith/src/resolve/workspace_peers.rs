@@ -4,6 +4,19 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
+mod adopted;
+mod local;
+mod local_pairs;
+mod native_group;
+mod ordinary_group;
+mod ranges;
+pub(crate) use ranges::RangePolicy;
+mod shared_roots;
+pub(crate) use shared_roots::SharedRootEdits;
+type LocalEdit = (String, &'static str, String, String);
+pub(crate) use adopted::loses_adopted_local_provider;
+pub(crate) use local::preserve_local_providers;
+
 use crate::{
     LockfileError, Value,
     model::{graph, pin},
@@ -16,6 +29,7 @@ use crate::{
 pub(crate) struct PeerReconcileFailure {
     path: Vec<String>,
     reason: &'static str,
+    pub(super) range_detail: Option<String>,
 }
 
 impl PeerReconcileFailure {
@@ -23,6 +37,7 @@ impl PeerReconcileFailure {
         Self {
             path: path.iter().map(|part| (*part).to_owned()).collect(),
             reason,
+            range_detail: None,
         }
     }
 }
@@ -31,7 +46,9 @@ impl From<PeerReconcileFailure> for LockfileError {
     fn from(failure: PeerReconcileFailure) -> Self {
         Self::ResolutionRequired {
             path: failure.path,
-            message: failure.reason.into(),
+            message: failure
+                .range_detail
+                .unwrap_or_else(|| failure.reason.into()),
             request: None,
         }
     }
@@ -220,9 +237,79 @@ impl Dispute<'_> {
     }
 }
 
-/// Fixed source ownership is queried only for concrete disputes discovered in
-/// the staged graph. Closures may reveal further disputes; cache each new
-/// batch without speculating about unrelated differences in source records.
+fn collect_disputes<'a>(
+    current: &'a Value,
+    inputs: [&'a Value; 2],
+    eligible: &mut BTreeSet<(String, &'static str, String)>,
+) -> Vec<Dispute<'a>> {
+    instance_disputes(current, inputs, eligible, DisputeScope::Peers)
+}
+
+enum DisputeScope {
+    Peers,
+    All,
+}
+
+fn instance_disputes<'a>(
+    current: &'a Value,
+    inputs: [&'a Value; 2],
+    eligible: &mut BTreeSet<(String, &'static str, String)>,
+    scope: DisputeScope,
+) -> Vec<Dispute<'a>> {
+    let mut disputes = Vec::new();
+    let records = inputs.map(|doc| &doc["snapshots"]);
+    let packages = &current["packages"];
+    for (key, body) in graph::section(current, "snapshots").into_iter().flatten() {
+        let peers = match scope {
+            DisputeScope::All => None,
+            DisputeScope::Peers => {
+                let Some(names) = packages[pin::package_key(key)].get("peerDependencies") else {
+                    continue;
+                };
+                Some(names)
+            }
+        };
+        let [Some(a), Some(b)] = records.map(|d| d.get(key)) else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        for (group, name, value) in graph::dep_edges(body) {
+            if peers.is_some_and(|names| names.get(name).is_none()) {
+                continue;
+            }
+            let Some((left, right)) = a[group][name].as_str().zip(b[group][name].as_str()) else {
+                continue;
+            };
+            if left == right {
+                continue;
+            }
+            let edge = (key.clone(), group, name.clone());
+            // A synthesized third binding from the main solver is outside
+            // this pass. Once this pass elects a binding, keep it eligible
+            // for subsequent owner checks, even if it is an importer pin.
+            if (eligible.contains(&edge)
+                || value
+                    .as_str()
+                    .is_some_and(|pin| [left, right].contains(&pin)))
+                && graph::matching_child_instances(inputs, name, left, right).is_some()
+            {
+                eligible.insert(edge);
+                disputes.push(Dispute {
+                    key,
+                    group,
+                    name,
+                    refs: [left, right],
+                });
+            }
+        }
+    }
+    disputes
+}
+
+/// An adopted closure can introduce further shared consumers. Cache each
+/// batch of source owners as those consumers become reachable.
 fn source_ownership<'a>(
     inputs: [&'a Value; 2],
     targets: &BTreeSet<&str>,
@@ -258,74 +345,74 @@ fn source_ownership<'a>(
 /// Staging is atomic: a failed provider choice cannot leave partially rewritten
 /// edges in the output. Source closures may be adopted only when the caller
 /// establishes that their declaration/patch configuration is still applicable.
+#[cfg(test)]
 pub(crate) fn reconcile_workspace_peers(
     output: &Value,
     inputs: [&Value; 2],
     inherit_root: [bool; 3],
     can_adopt: &dyn Fn(usize, &str, &Value) -> bool,
 ) -> Result<Option<Value>, PeerReconcileFailure> {
+    reconcile_workspace_peers_with_hook(
+        output,
+        inputs,
+        inherit_root,
+        None,
+        None,
+        can_adopt,
+        RangePolicy {
+            rules: &crate::PeerRules::default(),
+            matching: crate::PeerVersionMatching::Unspecified,
+            manifest: &|_| None,
+            bindings: &|_, _| None,
+            original_candidate: None,
+        },
+    )
+}
+
+pub(crate) fn reconcile_workspace_peers_with_hook(
+    output: &Value,
+    inputs: [&Value; 2],
+    inherit_root: [bool; 3],
+    hook_witness: Option<&super::published::HookWitness<'_>>,
+    mut shared: Option<&mut SharedRootEdits>,
+    can_adopt: &dyn Fn(usize, &str, &Value) -> bool,
+    ranges: RangePolicy<'_>,
+) -> Result<Option<Value>, PeerReconcileFailure> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("workspace_peer_reconcile");
+    let mut ranges = ranges::RangeChecks::new([inputs[0], inputs[1], output], ranges);
     let mut current = Cow::Borrowed(output);
     let mut seen = BTreeSet::new();
     let mut eligible = BTreeSet::new();
     let mut initial_owners = BTreeMap::<String, BTreeSet<String>>::new();
     let mut source_owners = BTreeMap::new();
     let mut source_indexes = None;
+    let mut live_providers = std::cell::OnceCell::new();
+    let initial_providers = std::cell::OnceCell::new();
     let mut retained = None;
     let mut cache = NativeClosureCache::default();
+    let mut writes = BTreeMap::new();
     loop {
-        let mut disputes = Vec::new();
-        let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for (key, body) in graph::section(&current, "snapshots").into_iter().flatten() {
-            let [Some(a), Some(b)] = inputs.map(|d| d["snapshots"].get(key)) else {
-                continue;
-            };
-            if a == b {
-                continue;
-            }
-            let metadata = &current["packages"][pin::package_key(key)];
-            for (group, name, value) in graph::dep_edges(body) {
-                if metadata["peerDependencies"].get(name).is_none() {
-                    continue;
-                }
-                let Some((left, right)) = a[group][name].as_str().zip(b[group][name].as_str())
-                else {
-                    continue;
-                };
-                if left == right {
-                    continue;
-                }
-                let edge = (key.clone(), group, name.clone());
-                // A synthesized third binding from the main solver is outside
-                // this pass. Once this pass elects a binding, keep it eligible
-                // for subsequent owner checks, even if it is an importer pin.
-                if (eligible.contains(&edge)
-                    || value
-                        .as_str()
-                        .is_some_and(|pin| [left, right].contains(&pin)))
-                    && graph::matching_child_instances(inputs, name, left, right).is_some()
-                {
-                    eligible.insert(edge);
-                    owners.entry(key).or_default();
-                    disputes.push(Dispute {
-                        key,
-                        group,
-                        name,
-                        refs: [left, right],
-                    });
-                }
-            }
-        }
+        let disputes = collect_disputes(&current, inputs, &mut eligible);
+        let mut owners: BTreeMap<_, BTreeSet<_>> =
+            disputes.iter().map(|d| (d.key, BTreeSet::new())).collect();
         if disputes.is_empty() {
             break;
         }
         let docs = [inputs[0], inputs[1], &*current];
         let targets = owners.keys().copied().collect();
         source_ownership(inputs, &targets, &mut source_owners, &mut source_indexes);
-        graph::for_each_snapshot_owner(&current, &targets, |key, id| {
-            owners.get_mut(key).expect("requested target").insert(id);
-        });
+        // A checked installation can be both the source and the output.
+        // The first edit detaches the output and requires a fresh owner walk.
+        if let Some(side) = inputs.iter().position(|doc| std::ptr::eq(*doc, &*current)) {
+            for (key, set) in &mut owners {
+                set.clone_from(&source_owners[*key][side]);
+            }
+        } else {
+            graph::for_each_snapshot_owner(&current, &targets, |key, id| {
+                owners.get_mut(key).expect("requested target").insert(id);
+            });
+        }
         if seen.is_empty() {
             initial_owners = owners
                 .iter()
@@ -361,7 +448,7 @@ pub(crate) fn reconcile_workspace_peers(
         let mut plans = Vec::new();
         let no_owners = BTreeSet::new();
         for edge in disputes {
-            let choices = edge.choices(
+            let mut choices = edge.choices(
                 docs,
                 [
                     &source_owners[edge.key][0],
@@ -371,10 +458,11 @@ pub(crate) fn reconcile_workspace_peers(
                 &workspaces,
                 initial_owners.get(edge.key).unwrap_or(&no_owners),
             )?;
-            if choices.first().is_some_and(|choice| {
-                choice.native.is_some()
-                    || current["snapshots"][edge.key][edge.group][edge.name] != choice.reference
-            }) {
+            if let Some(shared) = shared.as_deref_mut() {
+                shared.record_merge_choices(&edge, docs, &choices);
+                shared.require(&edge, docs, &mut choices)?;
+            }
+            if !choices.is_empty() {
                 plans.push((
                     edge.key.to_owned(),
                     edge.group,
@@ -385,22 +473,81 @@ pub(crate) fn reconcile_workspace_peers(
             }
         }
         let mut changed = false;
-        for (key, group, name, refs, choices) in plans {
+        for (key, group, name, refs, mut choices) in plans {
             let dispute = Dispute {
                 key: &key,
                 group,
                 name: &name,
                 refs: refs.each_ref().map(String::as_str),
             };
+            if choices.len() > 1
+                && choices.iter().any(|c| c.native == Some(1))
+                && ranges.prefer_installed(&current, &dispute)
+            {
+                choices.sort_by_key(|c| c.native != Some(1));
+            }
+            let check_installed = shared
+                .as_deref()
+                .is_some_and(|roots| roots.has_installed_alternative(&choices));
             let mut selected = false;
-            // Scope compatibility is necessary but not sufficient: consider
-            // each common choice in preference order against the staged graph.
+            let mut range_detail = None;
             for choice in choices {
                 let reference = &choice.reference;
-                let same_reference = current["snapshots"][&key][group][&name] == *reference;
+                let previous = current["snapshots"][&key][group][&name]
+                    .as_str()
+                    .expect("disputed reference");
+                let same_reference = previous == reference;
                 let Some(provider) = dispute.provider(inputs, &current, &choice) else {
                     continue;
                 };
+                // The existing body reserves its key. Making a previously
+                // unreachable provider live still requires a compatible source.
+                if !same_reference
+                    && current["snapshots"].get(&provider).is_some()
+                    && choice
+                        .native
+                        .is_some_and(|side| !can_adopt(side, &provider, &current))
+                    && !live_providers
+                        .get_or_init(|| {
+                            graph::reachable_snapshots_from(
+                                &current,
+                                graph::section(&current, "importers").into_iter().flatten(),
+                            )
+                            .into_iter()
+                            .map(|k| k.into_str().to_owned())
+                            .collect::<HashSet<_>>()
+                        })
+                        .contains(&provider)
+                {
+                    // Another edit can temporarily remove the last incoming
+                    // edge to an already selected provider.
+                    let unchanged = output["snapshots"].get(&provider).is_some_and(|initial| {
+                        graph::same_snapshot(initial, &current["snapshots"][&provider])
+                    });
+                    if !unchanged
+                        || !initial_providers
+                            .get_or_init(|| {
+                                graph::reachable_snapshots_from(
+                                    output,
+                                    graph::section(output, "importers").into_iter().flatten(),
+                                )
+                            })
+                            .contains(provider.as_str())
+                    {
+                        continue;
+                    }
+                }
+                if hook_witness.is_some_and(|witness| {
+                    let installed = witness.installed;
+                    installed["snapshots"][&key][group][&name].as_str() != Some(reference.as_str())
+                        || graph::snapshot_key(
+                            &name,
+                            reference,
+                            graph::section(installed, "snapshots"),
+                        ) != provider
+                }) {
+                    continue;
+                }
                 let Some((snapshots, packages)) = provider_closure(
                     &current,
                     inputs,
@@ -413,10 +560,49 @@ pub(crate) fn reconcile_workspace_peers(
                     },
                     &mut retained,
                     &mut cache,
-                    can_adopt,
+                    &|side, key, graph| {
+                        can_adopt(side, key, graph)
+                            && hook_witness.is_none_or(|witness| {
+                                witness.admits(inputs[side], key).unwrap_or(false)
+                            })
+                    },
                 ) else {
                     continue;
                 };
+                // An already assembled native record can originate from a removed
+                // path. Its other source record identifies which bindings this
+                // particular slot can change, even if that donor cannot be adopted.
+                let comparison = same_reference
+                    .then(|| {
+                        refs.iter()
+                            .enumerate()
+                            .find(|(_, r)| *r != reference)
+                            .map(|(side, r)| (side, r.as_str()))
+                    })
+                    .flatten();
+                if let Err(reason) = ranges.check(ranges::Trial {
+                    comparison,
+                    output: &current,
+                    additions: (&snapshots, &packages),
+                    source: choice.native,
+                    slot: (&key, group, &name),
+                    reference,
+                    provider: &provider,
+                }) {
+                    range_detail.get_or_insert(reason);
+                    continue;
+                }
+                // Assembly may already have selected the baseline on a later
+                // convergence. Its accepted vote can still split the reader
+                // from an independently supplied installed instance.
+                if shared.is_some()
+                    && (!same_reference || check_installed && choice.native == Some(0))
+                {
+                    let prior = if same_reference { &refs[1] } else { previous };
+                    writes
+                        .entry((key.clone(), group, name.clone()))
+                        .or_insert_with(|| prior.to_owned());
+                }
                 if same_reference && snapshots.is_empty() && packages.is_empty() {
                     selected = true;
                     break;
@@ -428,9 +614,6 @@ pub(crate) fn reconcile_workspace_peers(
                     changed = true;
                 }
                 if let Some(index) = &mut retained {
-                    let previous = current["snapshots"][&key][group][&name]
-                        .as_str()
-                        .expect("disputed reference");
                     index.remove(&name, previous);
                     index.add(&name, reference);
                     index.add_snapshots(&snapshots);
@@ -439,7 +622,11 @@ pub(crate) fn reconcile_workspace_peers(
                 // certificates and their reverse reachability.
                 let adds_records = !snapshots.is_empty() || !packages.is_empty();
                 cache.invalidate_edit(&key, &snapshots);
+                live_providers.take();
                 let graph = current.to_mut();
+                if let Some(side) = choice.native {
+                    ranges.record_source(&snapshots, side);
+                }
                 install_closure(graph, snapshots, packages);
                 graph["snapshots"][&key][group][&name] = choice.reference.into();
                 if adds_records && let Some(side) = choice.native {
@@ -449,7 +636,9 @@ pub(crate) fn reconcile_workspace_peers(
                 break;
             }
             if !selected {
-                return Err(missing_provider(&["snapshots", &key, group, &name]));
+                let mut failure = missing_provider(&["snapshots", &key, group, &name]);
+                failure.range_detail = range_detail;
+                return Err(failure);
             }
         }
         if !changed {
@@ -457,6 +646,9 @@ pub(crate) fn reconcile_workspace_peers(
         }
         // Recompute all disputed owners after the edits (and any new closure).
         // Never infer owner sets solely from the original graph.
+    }
+    if let Some(shared) = shared.as_mut() {
+        shared.record(writes);
     }
     Ok(match current {
         Cow::Borrowed(_) => None,

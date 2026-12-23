@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
-    config.runner_semantics().range_grammar() == crate::RangeGrammar::Npm
+    config.runner_semantics().npm_range_syntax().is_some()
 }
 
 pub(crate) fn npm_range_valid(range: &str, config: &WorkspaceConfig) -> bool {
@@ -122,7 +122,7 @@ impl<'a> OverrideRange<'a> {
         let syntax = policy.npm_range_syntax();
         let npm = syntax.and_then(|syntax| NpmRange::parse_with_syntax(text, syntax));
         let strict_native = policy.strict_native_semver_ranges();
-        let native_sets = strict_native
+        let native_sets = (strict_native && syntax.is_none())
             .then(|| {
                 parse_branches_in_domain(
                     text,
@@ -153,7 +153,7 @@ impl<'a> OverrideRange<'a> {
     }
 
     pub(super) fn intersects(&self, declaration: &str, parsed: &DeclarationRange) -> bool {
-        if self.strict_native {
+        if self.strict_native && self.syntax.is_none() {
             return self.text.is_empty()
                 || self.text == declaration
                 || self
@@ -224,9 +224,13 @@ impl<'a> OverrideRange<'a> {
     fn coverage(&self) -> Option<&Coverage> {
         self.coverage
             .get_or_init(|| {
-                if !self.strict_native {
-                    // JS ranking operates on semver.Range.set, which
-                    // canonicalizes the union just like the JS membership path.
+                if self.syntax.is_some() {
+                    // Native pnpm keeps numeric identifier ordering and
+                    // prerelease branches even with npm's wider grammar.
+                    if self.strict_native {
+                        let sets = parse_branches(self.text, NpmRangeSyntax::OrderedWildcards)?;
+                        return Some(Coverage::new(&sets, coverage::IdentifierPolicy::Native));
+                    }
                     return self
                         .npm
                         .as_ref()
@@ -251,7 +255,7 @@ impl<'a> OverrideRange<'a> {
     }
 
     fn matches_release(&self, version: &str) -> bool {
-        if self.strict_native {
+        if self.strict_native && self.syntax.is_none() {
             return self
                 .native
                 .as_ref()
@@ -487,7 +491,6 @@ pub(crate) struct NpmRange {
 }
 
 impl NpmRange {
-    #[cfg(test)]
     pub(crate) fn parse(text: &str) -> Option<Self> {
         Self::parse_with_syntax(text, NpmRangeSyntax::OrderedWildcards)
     }
@@ -499,6 +502,42 @@ impl NpmRange {
             parsed: parse_extended(text, syntax)?,
             intersections: OnceCell::new(),
         })
+    }
+
+    /// Avoid a second parse for ordinary registry ranges. A loose native
+    /// parse can succeed after dropping just the oversized comparator.
+    pub(crate) fn may_have_wide_bounds(text: &str) -> bool {
+        let digits = node_semver::MAX_SAFE_INTEGER.ilog10() as usize + 1;
+        text.len() >= digits
+            && text
+                .as_bytes()
+                .split(|b| !b.is_ascii_digit())
+                .any(|n| n.len() >= digits)
+    }
+
+    pub(crate) fn explicit_prerelease(text: &str) -> bool {
+        text.contains('-')
+            && text.split(npm_whitespace).any(|term| {
+                parse_npm_version(term.trim_start_matches(['<', '>', '=', '~', '^']))
+                    .is_some_and(|v| !v.pre_release.is_empty())
+            })
+    }
+
+    pub(crate) fn has_wide_bounds(&self) -> bool {
+        self.parsed.iter().flatten().flatten().any(|bound| {
+            let v = &bound.version;
+            v.major.max(v.minor).max(v.patch) > node_semver::MAX_SAFE_INTEGER
+        })
+    }
+
+    pub(crate) fn includes_prerelease(&self, version: &js_semver::Version) -> bool {
+        self.parsed
+            .iter()
+            .any(|set| set.iter().flatten().all(|c| c.test(version)))
+    }
+
+    pub(crate) fn is_any(&self) -> bool {
+        self.parsed.iter().any(|set| set == &[None])
     }
 
     pub(crate) fn satisfies(&self, version: &js_semver::Version) -> bool {
@@ -814,7 +853,11 @@ fn parse_arm(arm: &str, syntax: NpmRangeSyntax, domain: ComparatorDomain) -> Opt
         // either side. The endpoint replacement determines whether
         // additional leading prefix whitespace can be discarded.
         let lower = lower.trim_start_matches(' ');
-        let upper = upper.strip_suffix(' ').unwrap_or(upper);
+        let upper = if domain == ComparatorDomain::Npm {
+            upper.strip_suffix(' ').unwrap_or(upper)
+        } else {
+            upper
+        };
         for (op, endpoint, is_upper) in [(">=", lower, false), ("<=", upper, true)] {
             let endpoint = hyphen_endpoint(version_build(endpoint)?, is_upper)?;
             atoms.push(format!("{op}{endpoint}"));

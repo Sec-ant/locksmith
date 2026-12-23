@@ -1,0 +1,136 @@
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+importers:
+  .: {}
+  apps/aaa-stable:
+    dependencies:
+      engine:
+        specifier: 3.0.0
+        version: 3.0.0
+      host:
+        specifier: 1.0.0
+        version: 1.0.0(renderer@1.0.0)
+      plugin:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      renderer:
+        specifier: 1.0.0
+        version: 1.0.0(engine@3.0.0)(host@1.0.0)
+  apps/feature:
+    dependencies:
+      card:
+        specifier: 1.0.0
+        version: 1.0.0(host@2.0.0)
+      engine:
+        specifier: 3.0.0
+        version: 3.0.0
+      outside:
+        specifier: npm:renderer@1.0.0
+        version: renderer@1.0.0(engine@3.0.0)
+  apps/guard:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0
+  apps/keeper:
+    dependencies:
+      engine:
+        specifier: 3.0.0
+        version: 3.0.0
+      outside:
+        specifier: npm:renderer@1.0.0
+        version: renderer@1.0.0(engine@3.0.0)
+packages:
+  card@1.0.0:
+    resolution:
+      integrity: sha512-SqpQVKyeFRR15vK6lZWFgsQdZKmyB5pQWfowS804no6RT2+SUYomGpXV58EVAaRhaTybRbqb0b2Hte15qtsU2w==
+  engine@2.0.0:
+    resolution:
+      integrity: sha512-eSA7XoVOaS4iyY8h5DGUTTP3+aLNef6lYEIGUiBD2qUsLufL2yCj6Vbw5oQVrSFbPzM8938BMd84iBVnVjr9hw==
+  engine@3.0.0:
+    resolution:
+      integrity: sha512-wvgDumHH+1pIdIT44gmdwzUq45voaSvCKwshmw8Y5VCtpQmTXTdvryemPcwEFsTHeCEwi2eU955L9MFWci+uww==
+  engine@4.0.0:
+    resolution:
+      integrity: sha512-BW9L4pCN2+iUO/gmaAJ1pWWCEaoHTP6cCpZZKI3Gy1gkQ9leuL4ToB8Zr/HgjxojBN5FhpP6giZQNgWS+yn8dg==
+  helper@1.0.0:
+    resolution:
+      integrity: sha512-ZM9Wlx0QjJW/Bs+mr/bHwMXOjhKhw7MG4Y6Itwkzq5HaAl6koegD57ir/1J31waGj7DBk3iCThTNB8WMKztTrQ==
+  host@1.0.0:
+    resolution:
+      integrity: sha512-HWEXYTiT5GImyPAI108mnFDNBtaW5y+z4SM6xYmlgd3Ei5WFbIqxr8aeBul+qVpfHSnZ/my4lXY5JbzENQuVgw==
+    peerDependencies:
+      renderer: '*'
+  host@2.0.0:
+    resolution:
+      integrity: sha512-NvhhmggtHmEgxL3L4s9u3awWWJN8ZrQcWBInJIwnw5G3X+sCl0WpPYZiJBS3hbmp1PfotO0mXjB3UW6bcZVACg==
+    peerDependencies:
+      renderer: '*'
+  plugin@1.0.0:
+    resolution:
+      integrity: sha512-IFGAPPj634uQI6gF+3DqKIm7+KjufwSrUwdQuwgQDZbc3JRVzEmyHXRk8jjIA38rMUk3vT6RQEL4kyK/uZV3fw==
+    peerDependencies:
+      host: '*'
+  renderer@1.0.0:
+    resolution:
+      integrity: sha512-DRVkx7l5ydd/hWmsLYhEL3Lf20WLPISMML5yL3Ml9/awpmn2fSMGRDgcv0HNTeFdIkzy58FZj0m8+TYvyaqsAg==
+    peerDependencies:
+      engine: '*'
+snapshots:
+  card@1.0.0(host@2.0.0):
+    dependencies:
+      engine: 4.0.0
+      plugin: 1.0.0(host@2.0.0)
+    transitivePeerDependencies:
+    - host
+  engine@2.0.0: {}
+  engine@3.0.0: {}
+  engine@4.0.0: {}
+  helper@1.0.0:
+    dependencies:
+      plugin: 1.0.0
+    transitivePeerDependencies:
+    - host
+  helper@1.0.0(host@1.0.0):
+    dependencies:
+      plugin: 1.0.0(host@1.0.0)
+    transitivePeerDependencies:
+    - host
+  helper@1.0.0(host@2.0.0):
+    dependencies:
+      plugin: 1.0.0(host@2.0.0)
+    transitivePeerDependencies:
+    - host
+  host@1.0.0(renderer@1.0.0):
+    dependencies:
+      renderer: 1.0.0(engine@3.0.0)(host@1.0.0)
+  host@2.0.0(renderer@1.0.0):
+    dependencies:
+      renderer: 1.0.0(engine@2.0.0)(host@2.0.0)
+  plugin@1.0.0: {}
+  plugin@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0(renderer@1.0.0)
+  plugin@1.0.0(host@2.0.0):
+    dependencies:
+      host: 2.0.0(renderer@1.0.0)
+  renderer@1.0.0(engine@2.0.0)(host@2.0.0):
+    dependencies:
+      engine: 2.0.0
+      helper: 1.0.0(host@2.0.0)
+    transitivePeerDependencies:
+    - host
+  renderer@1.0.0(engine@3.0.0):
+    dependencies:
+      engine: 3.0.0
+      helper: 1.0.0
+    transitivePeerDependencies:
+    - host
+  renderer@1.0.0(engine@3.0.0)(host@1.0.0):
+    dependencies:
+      engine: 3.0.0
+      helper: 1.0.0(host@1.0.0)
+    transitivePeerDependencies:
+    - host

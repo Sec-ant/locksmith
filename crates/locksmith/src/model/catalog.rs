@@ -160,8 +160,25 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
             if pin_matches(document, name, Some(self.effective), version, reference) {
                 return true;
             }
+            if self.shared_registry_release(name, reference).is_some() {
+                return false;
+            }
         }
         self.range_accepts(name, reference)
+    }
+
+    /// The release this runner compares with the catalog header on frozen install.
+    pub(crate) fn shared_registry_release<'p>(
+        self,
+        name: &str,
+        reference: &'p str,
+    ) -> Option<&'p str> {
+        let raw = pin::package_key(reference);
+        let target = pin::alias(self.effective).map_or(name, |(target, _)| target);
+        let release = pin::version_from_pin(name, target, raw)?;
+        (self.runner.checks_catalog_release(raw != release)
+            && crate::DependencyVersion::parse(release, self.runner).is_some())
+        .then_some(release)
     }
 
     pub(crate) fn target_range(self, name: &'a str) -> (&'a str, &'a str) {
@@ -247,6 +264,61 @@ pub(crate) fn consumers(document: &Value) -> Consumers<'_> {
         }
     }
     consumers
+}
+
+/// Keep the source declaration when every catalog consumer uses a workspace
+/// link. A fresh optional tag can also select a member without a registry pin.
+pub(crate) fn record_linked_catalogs(
+    doc: &mut Value,
+    config: &WorkspaceConfig,
+    source: Option<&Value>,
+) {
+    let platforms = config.resolution_platforms().is_some();
+    if config.catalogs.is_empty() || (source.is_none() && !platforms) {
+        return;
+    }
+    let mut updates = Vec::new();
+    for ((slot, name), users) in consumers(doc) {
+        if !users.iter().all(|(_, _, dep)| {
+            dep["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("link:"))
+        }) {
+            continue;
+        }
+        let entry = &doc["catalogs"][slot][name];
+        let original = source.map(|input| &input["catalogs"][slot][name]);
+        let Some(spec) = entry["specifier"]
+            .as_str()
+            .or_else(|| original?["specifier"].as_str())
+        else {
+            continue;
+        };
+        let (_, selector) = config.registry_request(name, spec);
+        let recorded = original.is_some_and(|old| {
+            old["specifier"] == spec
+                && old["version"] == spec
+                && config
+                    .catalogs
+                    .get(slot)
+                    .and_then(|deps| deps.get(name))
+                    .is_some_and(|declared| declared == spec)
+        });
+        let tagged = platforms
+            && users
+                .iter()
+                .any(|(_, group, _)| *group == "optionalDependencies")
+            && pin::is_dist_tag(selector)
+            && !config.valid_range(selector);
+        if entry["version"] != spec && (recorded || tagged) {
+            updates.push((slot.to_owned(), name.to_owned(), spec.to_owned()));
+        }
+    }
+    for (slot, name, spec) in updates {
+        let pin = &mut doc["catalogs"][slot][name];
+        pin["specifier"] = Value::String(spec.clone());
+        pin["version"] = Value::String(spec);
+    }
 }
 
 pub(crate) fn link_entry_fits(

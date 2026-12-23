@@ -390,7 +390,8 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
         .map(str::to_owned),
     );
     if runner >= &node_semver::Version::from((12, 28, 0)) {
-        ranges.extend(["^v*", "~v*"].map(str::to_owned));
+        // Older native parsers panic on a spaced double equals sign.
+        ranges.extend(["^v*", "~v*", "= =*"].map(str::to_owned));
         for prefix in ["^", "~"] {
             for major in ["0", "1", "2"] {
                 for wildcard in ["x", "X", "*"] {
@@ -400,6 +401,20 @@ fn peer_inspection_neutral_wildcards_match_native_peer_check() {
                 }
             }
         }
+    }
+    if runner >= &(12, 22, 0).into() {
+        ranges.extend(
+            [
+                "==*",
+                "1.2+build",
+                "npm:host@1.2+build",
+                "1.2.3 - 2.3.4 +build",
+                "1.0.900719925474100",
+                "1.0.9007199254740991",
+                ">=2.0.0 <2.0.9007199254740991",
+            ]
+            .map(str::to_owned),
+        );
     }
     let ranges: Vec<_> = ranges.into_iter().collect();
     for version in [

@@ -36,6 +36,13 @@ impl LockSettings {
     }
 }
 
+pub(crate) fn bootstrap_version(environment: &Value) -> Option<node_semver::Version> {
+    environment["importers"]["."]["packageManagerDependencies"]["pnpm"]["version"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 pub(crate) fn locked_config_resolution<'a>(
     env: &'a Value,
     name: &str,
@@ -55,6 +62,26 @@ pub(crate) fn locked_config_resolution<'a>(
 }
 
 impl WorkspaceConfig {
+    /// Use the peer settings recorded in a project lock when its workspace
+    /// configuration is absent. Runner-specific linked encoding stays unspecified.
+    pub(crate) fn from_lock_settings(
+        project: &Value,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        let mut config = Self {
+            resolution: super::ResolutionSettings {
+                lock: LockSettings::from_document(project, version)?,
+                ..Default::default()
+            },
+            pnpm_version: version.cloned(),
+            ..Default::default()
+        };
+        if version.is_some() {
+            config.peer_rules.version_matching = super::PeerVersionMatching::for_pnpm(version);
+        }
+        Ok(config)
+    }
+
     pub(crate) fn matches_config_dependencies(&self, environment: Option<&Value>) -> bool {
         // pnpm 9/10 keep configuration packages outside the project lock.
         if environment.is_none()
@@ -239,10 +266,30 @@ impl WorkspaceConfig {
                 && self.v13_defaults(doc))
     }
 
+    pub(crate) fn resolution_platforms(&self) -> Option<&[Value]> {
+        self.resolution
+            .parameters
+            .get("resolvePlatforms")?
+            .as_array()
+            .filter(|targets| {
+                !targets.is_empty() && self.runner_semantics().records_resolve_platforms()
+            })
+            .map(Vec::as_slice)
+    }
+
     pub(crate) fn check_recorded_settings(&self, doc: &Value) -> Result<(), LockfileError> {
         self.check_recorded_peer_suffix(doc)?;
         let settings = &doc["settings"];
         let semantics = self.runner_semantics();
+        if semantics.records_resolve_platforms()
+            && settings.get("resolvePlatforms")
+                != self.resolution.parameters.get("resolvePlatforms")
+        {
+            return Err(missing(
+                &["settings", "resolvePlatforms"],
+                "resolution platforms differ from supportedArchitectures.resolve",
+            ));
+        }
         let disabled = Value::Bool(false);
         let missing_peer_types = Value::Bool(self.v13_defaults(doc));
         for (key, expected, supported) in [

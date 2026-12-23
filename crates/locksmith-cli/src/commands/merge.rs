@@ -38,7 +38,15 @@ pub(super) fn from_file<P: AsRef<Path>>(
         .parse()
         .map_err(|_| "context.target must be ours or theirs")?;
     let root = manifests.get(".").ok_or("missing root manifest")?;
-    let inputs = Sources::read(files)?;
+    let [base, ours, theirs] = source_settings
+        .each_ref()
+        .map(locksmith::WorkspaceConfig::explicit_pnpm_version);
+    let versions = [base?, ours?, theirs?];
+    let inputs = Sources::read(
+        files,
+        versions.each_ref().map(Option::as_ref),
+        crate::workspace::pnpm_version(root).as_ref(),
+    )?;
     let locks = inputs.inputs();
     let [base, ours, theirs] = [0, 1, 2].map(|i| {
         locksmith::WorkspaceConfig::from_pnpm_source(
@@ -73,19 +81,16 @@ pub(super) fn from_file<P: AsRef<Path>>(
     let root = super::lockfile_parent(files[1].as_ref()).canonicalize()?;
     let hooks = crate::hooks::Hooks::default();
     let linked = crate::resolution::LinkedManifests::default();
+    let read_linked = linked.reader(&hooks, |id| {
+        crate::workspace::linked::working(&root, &root, &config, id)
+    });
     let lock = resolution::merge_with_context(
-        &merge,
         &context,
         &settings,
         &hooks,
         allow_network.then_some(Network::Effective(ProjectRc::Working(Path::new(".")))),
-        (
-            &root,
-            linked.reader(&hooks, |id| {
-                crate::workspace::linked::working(&root, &root, &config, id)
-            }),
-        ),
         ui,
+        |context| merge.merge_with_linked_manifests(context, &root, &read_linked),
     )?;
     Ok((lock, pnpm_major))
 }

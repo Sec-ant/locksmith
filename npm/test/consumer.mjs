@@ -81,6 +81,30 @@ for (const processed of [false, true]) {
 }
 const effective = await repair(pinned, { ...publicationContext, effectiveRegistryManifests: true });
 assert.deepEqual((await (await parse(effective)).document('project')).snapshots['widget@1.0.0'], { dependencies: { child: '1.0.0' } });
+const platformLock = JSON.stringify({ lockfileVersion: '9.0', pnpmfileChecksum: hookDigest,
+  settings: { resolvePlatforms: ['linux-x64'] }, importers: { '.': {} } });
+const rawRelease = publicationContext.registry[0];
+const platformContext = {
+  manifests: { '.': { optionalDependencies: { widget: '^1' } } }, effectiveManifests: true,
+  configuration: { ...publicationContext.configuration, packageManager: 'pnpm@12.30.1', supportedArchitectures: { resolve: ['linux-x64'] } },
+  registry: [{ ...rawRelease, request: { kind: 'version', name: 'widget', selector: '^1' },
+    manifest: { ...rawRelease.manifest, os: ['win32'] } }],
+};
+await assert.rejects(repair(platformLock, platformContext), { code: 'RESOLUTION_REQUIRED' });
+const omitted = await repair(platformLock, { ...platformContext, effectiveRegistryManifests: true });
+assert.equal((await (await parse(omitted)).document('project')).importers['.'].optionalDependencies?.widget, undefined);
+const repairMusl = target => repair(JSON.stringify({
+  lockfileVersion: '9.0', settings: { resolvePlatforms: [target] }, importers: { '.': {} },
+}), {
+  manifests: platformContext.manifests,
+  configuration: { packageManager: 'pnpm@12.30.1', supportedArchitectures: { resolve: [target] } },
+  registry: [{ ...platformContext.registry[0], manifest: { name: 'widget', version: '1.0.0', libc: ['musl'], dist: rawRelease.manifest.dist } }],
+});
+await assert.rejects(repairMusl('linux-x64-napi8-musl'), { code: 'INVALID_DOCUMENT' });
+for (const target of ['linux-x64-musl-napi8', 'linux-x64-musllinux_1_1-napi8']) {
+  const result = await parse(await repairMusl(target));
+  assert.equal((await result.document('project')).importers['.'].optionalDependencies.widget.version, '1.0.0');
+}
 const rootlessYaml = "lockfileVersion: '9.0'\nimporters: {app: {}}\n";
 const rootlessContext = { manifests: { app: {} }, configuration: {} };
 await assert.rejects(repair(rootlessYaml, rootlessContext), /missing root package manifest/);
@@ -91,6 +115,148 @@ const bootstrap = {
   importers: { '.': { packageManagerDependencies: { pnpm: { specifier: '12.21.0', version: '12.21.0' } } } },
   packages: { 'pnpm@12.21.0': { resolution: {} } }, snapshots: { 'pnpm@12.21.0': {} },
 };
+const patchProject = applied => {
+  const ref = applied ? '1.1.0(patch_hash=selected)' : '1.1.0';
+  return JSON.stringify({ lockfileVersion: '9.0', patchedDependencies: { 'lib@>=1.0.0 <1.0.9007199254740991': 'selected' },
+    importers: { '.': { dependencies: { lib: { specifier: '1.1.0', version: ref } } } },
+    packages: { 'lib@1.1.0': { resolution: {} } }, snapshots: { [`lib@${ref}`]: {} },
+  });
+};
+const nestedPatches = JSON.stringify({
+  lockfileVersion: '13.0', settings: { patchedDependencies: {
+    'lib@>=1.0.0 <1.0.9007199254740991': 'outer', 'lib@>=1.0.1 <1.0.9007199254740990': 'inner',
+  } },
+  projects: { '.': { dependencies: { lib: '1.1.0' } } }, packages: { 'lib@1.1.0': { integrity: 'sha512-lib' } },
+});
+const npmRanges = { pnpmVersion: '12.30.1' };
+const readWithNewRunner = await parse(nestedPatches, npmRanges);
+const oldPin = JSON.stringify(bootstrap).replaceAll('12.21.0', '12.29.0');
+const overriddenInput = `---\n${oldPin}\n---\n${nestedPatches}\n`;
+const overridden = await parse(overriddenInput, npmRanges);
+await validate(overriddenInput, npmRanges);
+assert.deepEqual(await inspectPeers(overridden), []);
+assert.equal((await api.inspect(overridden)).peerRangePolicy, 'pnpm12NpmRanges');
+assert.deepEqual((await dependencyClosure(overriddenInput, '.', npmRanges)).snapshots, ['lib@1.1.0']);
+assert.deepEqual(await overridden.document('environment'), JSON.parse(oldPin));
+await validate(nestedPatches, npmRanges);
+assert.deepEqual((await dependencyClosure(nestedPatches, '.', npmRanges)).snapshots, ['lib@1.1.0']);
+assert.deepEqual((await dependencyClosure(readWithNewRunner, '.')).snapshots, ['lib@1.1.0']);
+const explicitRunner = { configuration: { packageManager: 'pnpm@12.30.1' } };
+const modernManifest = { dependencies: { lib: '1.1.0' }, packageManager: 'pnpm@12.30.1' };
+const engineManifest = {
+  dependencies: modernManifest.dependencies,
+  devEngines: { packageManager: { name: 'pnpm', version: '12.30.1', onFail: 'ignore' } },
+};
+const rootChanges = root => [{ importer: '.', before: root, after: root }];
+// An unchanged bootstrap lets both inputs use the same effective runner.
+for (const [changes, options] of [
+  [[], explicitRunner],
+  [rootChanges(modernManifest), { configuration: { pmOnFail: 'ignore' } }],
+  [rootChanges(engineManifest), { configuration: {} }],
+  [rootChanges(engineManifest), undefined],
+]) {
+  for (const baseline of [overriddenInput, overridden]) {
+    for (const candidate of [overriddenInput, overridden]) {
+      assert.equal(await converge(baseline, candidate, changes, options), overriddenInput);
+    }
+  }
+}
+const noManager = rootChanges({ dependencies: modernManifest.dependencies });
+for (const options of [undefined, { configuration: {} }, { baselineConfiguration: {}, configuration: {} }]) {
+  const out = await converge(overridden, overridden, noManager, options);
+  assert.equal(out, overriddenInput);
+  await validate(out, npmRanges);
+}
+await assert.rejects(converge(overridden, overridden, noManager, {
+  configuration: { packageManager: 'pnpm@12.29.0' },
+}), /competing patches/);
+await assert.rejects(converge(overriddenInput, overriddenInput, rootChanges(modernManifest), {
+  configuration: {},
+}), { code: 'RESOLUTION_REQUIRED' });
+await assert.rejects(converge(overriddenInput, overriddenInput, rootChanges(engineManifest), {
+  configuration: { packageManager: 'pnpm@12.29.0' },
+}), /competing patches/);
+for (const baselineConfiguration of [{}, { packageManager: 'pnpm@12.29.0' }]) {
+  await assert.rejects(converge(overriddenInput, overriddenInput, [], {
+    ...explicitRunner, baselineConfiguration,
+  }), /competing patches/);
+}
+const linkedCatalog = entry => `---\n${oldPin}\n---\n${JSON.stringify({
+  lockfileVersion: '13.0',
+  settings: { autoDedupe: false, autoInstallPeers: true, dedupeInjectedDeps: true, dedupePeerDependents: true,
+    excludeLinksFromLockfile: false, linkWorkspacePackages: true, catalogs: { default: { lib: entry } } },
+  projects: { '.': {}, lib: {}, app: { optionalDependencies: { lib: { specifier: 'catalog:', version: 'link:../lib' } } } },
+})}\n`;
+const catalogRunner = {
+  packageManager: 'pnpm@12.30.1', pmOnFail: 'ignore', linkWorkspacePackages: true, catalog: { lib: '^1' }, lockfile: { format: 'v13' },
+};
+const shorthand = linkedCatalog('^1');
+const paired = linkedCatalog({ specifier: '^1', version: '^1' });
+for (const spec of ['^1', 'latest']) {
+  const before = linkedCatalog(spec);
+  const after = linkedCatalog({ specifier: spec, version: spec });
+  const options = { configuration: { ...catalogRunner, catalog: { lib: spec } } };
+  const fromParsed = await converge(await parse(before), after, [], options);
+  const fromYaml = await converge(before, after, [], options);
+  assert.equal(fromYaml, fromParsed);
+  await validate(fromYaml, npmRanges);
+  assert.deepEqual(await (await parse(fromYaml, npmRanges)).document('project'), await (await parse(after)).document('project'));
+}
+const catalogMerge = {
+  target: 'ours', configuration: catalogRunner, configurations: Array(3).fill(catalogRunner),
+  manifests: { '.': { packageManager: 'pnpm@12.29.0' }, app: { optionalDependencies: { lib: 'catalog:' } },
+    lib: { name: 'lib', version: '1.0.0' } },
+};
+for (const input of [shorthand, await parse(shorthand)]) {
+  const invalid = { code: 'INVALID_DOCUMENT' };
+  await assert.rejects(converge(paired, input, [], { configuration: catalogRunner }), invalid);
+  await assert.rejects(converge(input, paired, [], {
+    configuration: catalogRunner, baselineConfiguration: catalogRunner,
+  }), invalid);
+  await assert.rejects(validate(input, npmRanges), invalid);
+  await assert.rejects(dependencyClosure(input, '.', npmRanges), invalid);
+  await assert.rejects(api.inspect(input, { configuration: catalogRunner }), invalid);
+  await assert.rejects(inspectPeers(input, { configuration: catalogRunner }), invalid);
+  await assert.rejects(merge(input, input, input, catalogMerge), invalid);
+  await validate(input, { pnpmVersion: '12.29.0' });
+}
+// Parsing with an older override cannot substitute for a historical bootstrap.
+for (const pin of ['', oldPin.replaceAll('12.29.0', '12.30.1')]) {
+  const source = yaml => yaml.replace(`---\n${oldPin}\n---\n`, pin ? `---\n${pin}\n---\n` : '');
+  const raw = source(shorthand);
+  const forced = await parse(raw, { pnpmVersion: '12.29.0' });
+  for (const input of [raw, forced]) {
+    await assert.rejects(converge(input, source(paired), [], { configuration: catalogRunner }), { code: 'INVALID_DOCUMENT' });
+  }
+}
+const pairedHandle = await parse(paired);
+await validate(await merge(pairedHandle, pairedHandle, pairedHandle, catalogMerge), npmRanges);
+const updatedPin = overriddenInput.replaceAll('12.29.0', '12.30.1');
+await assert.rejects(converge(overriddenInput, updatedPin, [], explicitRunner), /competing patches/);
+assert.deepEqual(await inspectPeers(nestedPatches, explicitRunner), []);
+assert.deepEqual((await api.inspect(nestedPatches, explicitRunner)).peers, []);
+await assert.rejects(parse(nestedPatches, { pnpmVersion: '12.29.0' }), /competing patches/);
+const compactPatch = await parse(JSON.stringify({
+  lockfileVersion: '13.0', settings: { patchedDependencies: { 'lib@>=1.0.0 <1.0.9007199254740991': 'selected' } },
+  projects: { '.': { dependencies: { lib: '1.1.0' } } }, packages: { 'lib@1.1.0': { integrity: 'sha512-lib' } },
+}));
+for (const [pnpmVersion, applied] of [['12.29.0', true], ['12.30.1', false]]) {
+  const manager = JSON.stringify(bootstrap).replaceAll('12.21.0', pnpmVersion);
+  const parsed = await parse(`---\n${manager}\n---\n${patchProject(applied)}\n`);
+  const expected = [applied ? 'lib@1.1.0(patch_hash=selected)' : 'lib@1.1.0'];
+  await validate(parsed);
+  assert.deepEqual((await dependencyClosure(parsed, '.')).snapshots, expected);
+  await validate(compactPatch, { pnpmVersion });
+  assert.deepEqual((await dependencyClosure(compactPatch, '.', { pnpmVersion })).snapshots, expected);
+  await validate(patchProject(applied), { pnpmVersion });
+  assert.deepEqual((await dependencyClosure(patchProject(applied), '.', { pnpmVersion })).snapshots, expected);
+  await assert.rejects(validate(patchProject(!applied), { pnpmVersion }), { code: 'INVALID_GRAPH' });
+  await assert.rejects(dependencyClosure(patchProject(!applied), '.', { pnpmVersion }), { code: 'INVALID_GRAPH' });
+  const configuration = { packageManager: `pnpm@${pnpmVersion}` };
+  assert.deepEqual(await inspectPeers(patchProject(applied), { configuration }), []);
+  assert.deepEqual((await api.inspect(patchProject(applied), { configuration })).peers, []);
+}
+await assert.rejects(validate(patchProject(true), { pnpmVersion: '^12' }), { code: 'INVALID_DOCUMENT' });
 const managed = `---\n${JSON.stringify(bootstrap)}\n---\nlockfileVersion: '9.0'\nimporters: {'.': {}}\n`;
 const modernContext = { ...context, manifests: { '.': modernRoot } };
 for (const [input, code] of [
@@ -156,6 +322,24 @@ for (const result of await Promise.all([
 ])) {
   assert.deepEqual(await (await parse(result)).document('environment'), bootstrap);
 }
+const linkedSettings = { linkWorkspacePackages: true, catalog: { lib: '^1' }, lockfile: { format: 'v13' }, pmOnFail: 'ignore' };
+const repairLinked = configuration => {
+  const project = {
+    lockfileVersion: '13.0',
+    settings: { autoDedupe: false, autoInstallPeers: true, dedupeInjectedDeps: true, dedupePeerDependents: true,
+      excludeLinksFromLockfile: false, linkWorkspacePackages: true, catalogs: { default: { lib: '^1' } } },
+    projects: { '.': { dependencies: { lib: { specifier: 'catalog:', version: 'link:lib' }, leaf: '1.0.0' } }, lib: {} },
+  };
+  const yaml = JSON.stringify({ ...project, packages: { 'leaf@1.0.0': { integrity: 'sha512-leaf' } } });
+  return repair(JSON.stringify(project), {
+    manifests: { '.': { packageManager: 'pnpm@12.29.0', dependencies: { lib: 'catalog:', leaf: '1.0.0' } },
+      lib: { name: 'lib', version: '1.0.0' } },
+    configuration: linkedSettings, parents: [{ yaml, configuration }],
+  });
+};
+const restored = await parse(await repairLinked(linkedSettings), { pnpmVersion: '12.29.0' });
+assert.equal((await restored.document('project')).packages['leaf@1.0.0'].resolution.integrity, 'sha512-leaf');
+await assert.rejects(repairLinked({ ...linkedSettings, packageManager: 'pnpm@12.30.1' }), { code: 'INVALID_DOCUMENT' });
 // A parent from before pnpm 12.19 does not share the final optional-peer policy.
 function parentLock(version, integrity) {
   const manager = {

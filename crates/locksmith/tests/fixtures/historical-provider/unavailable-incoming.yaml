@@ -1,0 +1,57 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/archive: {}
+
+  apps/feature:
+    dependencies:
+      sdk:
+        specifier: 2.0.0
+        version: 2.0.0(clock@2.0.0)
+
+  apps/pref: {}
+
+  apps/tools: {}
+
+packages:
+
+  clock@2.0.0:
+    resolution: {integrity: sha512-R21Jukp6ITaNptjd8qnAvmYNBQMtB1CaUfbL/JsH98ilXOs8zU0TnKSY7FTk4z5RklWexls+UhR60mjIAyuwQQ==}
+
+  panel@1.0.0:
+    resolution: {integrity: sha512-t7+4iFbafTUrzxtJdNp7WEckmTX8LKtAkYFsHFztDmhpix7UzYZyM/mCv5wZPZ+cwcbQajrIRfPaO5u1p/RPdA==}
+    peerDependencies:
+      clock: '*'
+      scroll: ^1
+
+  scroll@1.0.0:
+    resolution: {integrity: sha512-gH+Ha7VCXb7qpFO4lclkbdXwv0Rxt10v5zvWHcD4xqndImaldS1F3VqYJt8nui6YUoJUJRBrjtgfR1DhS53SjA==}
+
+  sdk@2.0.0:
+    resolution: {integrity: sha512-d55vdhOCLnkuopDb4cbzm7K7+TJliFn/yzw3K2gDa3IMYRp6/+RnXRGOLv46Xo3cMZ0Tmn24V3rd5rk++EnlLA==}
+
+snapshots:
+
+  clock@2.0.0: {}
+
+  panel@1.0.0(clock@2.0.0)(scroll@1.0.0):
+    dependencies:
+      clock: 2.0.0
+      scroll: 1.0.0
+
+  scroll@1.0.0: {}
+
+  sdk@2.0.0(clock@2.0.0):
+    dependencies:
+      panel: 1.0.0(clock@2.0.0)(scroll@1.0.0)
+      scroll: 1.0.0
+    transitivePeerDependencies:
+      - clock

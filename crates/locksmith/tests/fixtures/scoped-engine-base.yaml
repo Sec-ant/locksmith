@@ -1,0 +1,96 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  host@1>engine: link:packages/engine
+
+importers:
+
+  .: {}
+
+  feature:
+    dependencies:
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  free: {}
+
+  guard:
+    dependencies:
+      host:
+        specifier: 2.0.0
+        version: 2.0.0
+
+  packages/engine: {}
+
+  stable:
+    dependencies:
+      alpha:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      bravo:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  alpha@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      host: '*'
+
+  bravo@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      host: '*'
+
+  engine@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@2.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  widget@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      engine: ^1
+
+snapshots:
+
+  alpha@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  bravo@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  engine@1.0.0: {}
+
+  host@1.0.0:
+    dependencies:
+      engine: link:packages/engine
+      widget: 1.0.0(engine@packages+engine)
+
+  host@2.0.0:
+    dependencies:
+      engine: 1.0.0
+      widget: 1.0.0(engine@1.0.0)
+
+  widget@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: 1.0.0
+
+  widget@1.0.0(engine@packages+engine):
+    dependencies:
+      engine: link:packages/engine

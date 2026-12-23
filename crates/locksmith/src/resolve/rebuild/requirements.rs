@@ -124,13 +124,16 @@ pub(super) fn references(body: &Value) -> impl Iterator<Item = (&str, &str, &str
     })
 }
 
-pub(super) fn providers(body: &Value) -> Scope {
-    let scope = references(body)
-        .map(|(_, name, value)| (name.to_owned(), value.to_owned()))
-        .collect();
-    match peer::canonical_providers(&scope) {
-        Cow::Borrowed(_) => scope,
-        Cow::Owned(canonical) => canonical,
+impl super::PeerRoles<'_> {
+    pub(super) fn providers(&self, body: &Value) -> Scope {
+        let scope = references(body)
+            .filter(|(_, name, value)| self.nested_provider(name, value))
+            .map(|(_, name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        match peer::canonical_providers(&scope) {
+            Cow::Borrowed(_) => scope,
+            Cow::Owned(canonical) => canonical,
+        }
     }
 }
 
@@ -223,8 +226,9 @@ fn retired_requirements(
                     || package_key(parent)
                         .rsplit_once('@')
                         .is_some_and(|(own, _)| own == name)
-                    || references(&snapshots[*parent])
-                        .any(|(_, edge, value)| peer::canonical_binding(edge, value).0 == name)
+                    // A declared alias can supply a peer to the children while
+                    // pnpm still forwards its real name in this snapshot's identity.
+                    || graph::dependency(&snapshots[*parent], name).is_some()
                 {
                     continue;
                 }
@@ -281,7 +285,7 @@ fn initial_requirements(
             BTreeMap::new()
         } else {
             peers
-                .resolution_context(side, key, &providers(&snapshots[key]))
+                .resolution_context(side, key, &roles.providers(&snapshots[key]))
                 .ok_or_else(|| {
                     missing(
                         &["snapshots", key],
@@ -356,6 +360,16 @@ pub(super) fn propagate(
     for (key, names) in additions {
         affected.entry(key).or_default().extend(names);
     }
+    let retired = retired_requirements(&supplied, snapshots, roles, &parents);
+    for (key, names) in &retired {
+        affected
+            .entry(key.clone())
+            .or_default()
+            .extend(names.iter().cloned());
+        if let Some(requirements) = required.get_mut(key) {
+            requirements.retain(|name, _| !names.contains(name));
+        }
+    }
     let mut queue: VecDeque<_> = affected.keys().cloned().collect();
     let mut queued: HashSet<_> = queue.iter().cloned().collect();
     while let Some(child) = queue.pop_front() {
@@ -364,7 +378,7 @@ pub(super) fn propagate(
         let context = affected[&child].clone();
         for (parent, dependency) in parents.get(&child).into_iter().flatten() {
             let body = &snapshots[*parent];
-            let local = (!needs.is_empty()).then(|| providers(body));
+            let local = (!needs.is_empty()).then(|| roles.providers(body));
             let inherited = !roles.direct(parent, dependency);
             let node = required.entry((*parent).into()).or_default();
             let mut changed = false;
@@ -393,16 +407,6 @@ pub(super) fn propagate(
             if changed && queued.insert((*parent).to_owned()) {
                 queue.push_back((*parent).into());
             }
-        }
-    }
-    let retired = retired_requirements(&supplied, snapshots, roles, &parents);
-    for (key, names) in &retired {
-        affected
-            .entry(key.clone())
-            .or_default()
-            .extend(names.iter().cloned());
-        if let Some(requirements) = required.get_mut(key) {
-            requirements.retain(|name, _| !names.contains(name));
         }
     }
     // New requirements also change existing descendants that consume those

@@ -4,6 +4,54 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn overlapping_wide_patch_ranges_cannot_silently_choose_a_published_artifact() {
+    use locksmith::{LockfileError, RegistryMetadata, RegistryRequest};
+    let empty = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n").unwrap();
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"patchedDependencies":{
+            "leaf@^1.0.900719925474100":"first.patch",
+            "leaf@>=1.1.0 <1.2":"second.patch"
+        }}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let mut registry = RegistryMetadata::default();
+    registry
+        .insert(
+            &RegistryRequest::Version {
+                name: "leaf".into(),
+                selector: "1.1.0".into(),
+            },
+            json!({"name":"leaf","version":"1.1.0","dist":{
+            "integrity":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "tarball":"https://example.org/leaf/-/leaf-1.1.0.tgz"}}),
+            "https://example.org/",
+            false,
+        )
+        .unwrap();
+    let result = merge(
+        &empty,
+        &empty,
+        &empty,
+        Some(&MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &BTreeMap::from([(".".into(), json!({"dependencies":{"leaf":"1.1.0"}}))]),
+            configurations: [&WorkspaceConfig::default(); 3],
+            configuration: &config,
+            patches: &BTreeMap::from([
+                ("first.patch".into(), "first".into()),
+                ("second.patch".into(), "second".into()),
+            ]),
+            registry: Some(&registry),
+        }),
+    );
+    assert!(
+        matches!(&result,Err(LockfileError::ResolutionRequired{path,..}) if path==&["patchedDependencies","leaf@1.1.0"]),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn final_patch_contents_select_the_matching_instance_for_an_unversioned_selector() {
     let make = |hash: &str| {
         let mut data = lock(1, 1, false).project().unwrap().clone();
@@ -324,6 +372,44 @@ fn transitive_patch_graph(patched: bool) -> serde_json::Value {
         doc["patchedDependencies"] = json!({"lib@1.0.0":{"hash":format!("{:x}",Sha256::digest(b"present\n")),"path":"lib.patch"}});
     }
     doc
+}
+
+#[test]
+fn contextual_merge_emits_the_patch_record_used_by_the_selected_pnpm_prerelease() {
+    let document = transitive_patch_graph(true);
+    let record = &document["patchedDependencies"]["lib@1.0.0"];
+    let lock = Lockfile::parse(&document.to_string()).unwrap();
+    let settings = json!({"patchedDependencies":{"lib@1.0.0":"lib.patch"}});
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"wrapper":"1.0.0"}}))]);
+    let patches = BTreeMap::from([("lib.patch".into(), "present\n".into())]);
+    for (version, expected) in [
+        ("11.0.0-alpha.3", record),
+        ("11.0.0-alpha.13", record),
+        ("11.0.0-alpha.14", &record["hash"]),
+        ("11.0.0-dev.1005", record),
+    ] {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&settings, &version.parse().unwrap()).unwrap();
+        let result = merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            &result.project().unwrap()["patchedDependencies"]["lib@1.0.0"],
+            expected,
+            "{version}"
+        );
+    }
 }
 
 #[test]

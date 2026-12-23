@@ -60,7 +60,15 @@ pub(super) fn repair<'a>(
         if !old.is_object() {
             return Err(missing(&["importers", id], "expected an importer mapping"));
         }
-        let desired = manifest::declarations(manifest, &overrides, id)?;
+        let mut desired = manifest::declarations(manifest, &overrides, id)?;
+        manifest::account_for_platforms(
+            &mut desired,
+            context.configuration,
+            id,
+            &[doc],
+            context.registry,
+            &links,
+        );
         let meta = manifest::dependencies_meta(id, manifest, old, &desired, &overrides)?;
         let mut next = Cow::Borrowed(old);
         for group in schema::DEPENDENCY_GROUPS {
@@ -102,7 +110,8 @@ pub(super) fn repair<'a>(
                 .and_then(|dep| dep["version"].as_str())
                 .is_some_and(|pin| pin.starts_with("link:"));
             let workspace_link = if prior_link {
-                links.resolve(name, &spec, id, manifest)?
+                let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
+                links.resolve(name, &spec, id, manifest, source)?
             } else {
                 None
             };
@@ -240,7 +249,43 @@ pub(super) fn repair<'a>(
         }
     }
     prune_catalogs(doc, &mut result, context, &used_catalogs)?;
+    if let Cow::Owned(project) = &mut result {
+        catalog::record_linked_catalogs(project, context.configuration, None);
+    }
     Ok(result)
+}
+
+/// Derive optionality for newly materialized records below new optional
+/// pins. Retained records keep pnpm's existing path annotations.
+pub(super) fn refresh_optional_pins(
+    original: &Value,
+    project: &mut Value,
+) -> Result<(), LockfileError> {
+    let mut pins = Vec::new();
+    for (id, importer) in graph::section(project, "importers").into_iter().flatten() {
+        let group = "optionalDependencies";
+        for (name, dep) in graph::section(importer, group).into_iter().flatten() {
+            if dep["version"] != original["importers"][id][group][name]["version"]
+                && let Some(locator) = dep["version"]
+                    .as_str()
+                    .and_then(pin::SnapshotLocator::from_raw)
+            {
+                pins.push((name.as_str(), locator));
+            }
+        }
+    }
+    if !pins.is_empty() {
+        let affected: std::collections::HashSet<_> =
+            graph::reachable_from_references(project, pins, None)
+                .into_iter()
+                .filter(|key| original["snapshots"].get(key.as_str()).is_none())
+                .map(|key| key.into_str().to_owned())
+                .collect();
+        if !affected.is_empty() {
+            graph::refresh_optional_in(project, Some(&affected))?;
+        }
+    }
+    Ok(())
 }
 
 // A missing package can leave multiple provisional catalog versions. Select one
@@ -349,6 +394,45 @@ fn update_catalog(
         if current != Some(&entry) {
             result.to_mut()["catalogs"][catalog][name] = entry;
         }
+    }
+    Ok(())
+}
+
+/// A compatible cached version can survive a declaration change only if the
+/// runner also accepts it with the final consumers' recorded releases.
+pub(super) fn restore_catalog_releases(
+    result: &mut Cow<'_, Value>,
+    metadata: &resolve::metadata::ResolvedMetadata<'_>,
+    config: &WorkspaceConfig,
+) -> Result<(), LockfileError> {
+    if !config.runner_semantics().checks_catalog_release(false) || result.get("catalogs").is_none()
+    {
+        return Ok(());
+    }
+    let mut updates = Vec::new();
+    for ((slot, name), consumers) in catalog::consumers(result) {
+        let Some(entry) = result["catalogs"][slot].get(name) else {
+            continue;
+        };
+        let spec = metadata.catalog(slot, name).expect("configured catalog");
+        let mut releases = consumers.iter().filter_map(|(_, _, dep)| {
+            spec.shared_registry_release(name, dep["version"].as_str().expect("repaired importer"))
+        });
+        let Some(release) = releases.next() else {
+            continue;
+        };
+        if releases.any(|other| other != release) {
+            return Err(missing(
+                &["catalogs", slot, name],
+                "importers select different registry releases",
+            ));
+        }
+        if entry["version"] != release {
+            updates.push((slot.to_owned(), name.to_owned(), release.to_owned()));
+        }
+    }
+    for (slot, name, release) in updates {
+        result.to_mut()["catalogs"][slot][name]["version"] = release.into();
     }
     Ok(())
 }

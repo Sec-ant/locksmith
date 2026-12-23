@@ -9,14 +9,16 @@ const INTEGRITY_TARGET: &str = "lockfile.integrityTarget";
 mod bootstrap;
 mod hooks;
 mod manifest_extensions;
+mod peer_rules;
 mod record_reuse;
 mod runner;
 pub use hooks::{pnpmfile_paths, workspace_file_path};
+pub use peer_rules::{PeerRules, PeerVersionMatching};
 pub use runner::{
     PeerOverridePolicy, RangeGrammar, RunnerSemantics, WorkspaceGlobPolicy, WorkspaceSettingsPolicy,
 };
 
-pub(crate) use bootstrap::locked_config_resolution;
+pub(crate) use bootstrap::{bootstrap_version, locked_config_resolution};
 pub(crate) use record_reuse::{
     EXTENSION_GROUPS, ExtensionAddition, ExtensionFields, ResolutionCompatibility,
     extension_fields, matches_patterns, optional_patterns,
@@ -154,6 +156,8 @@ pub struct WorkspaceConfig {
     pub auto_dedupe: bool,
     /// Settings used to interpret importers, snapshots and source compatibility.
     pub resolution: ResolutionSettings,
+    /// Explicit exceptions for unmet peer bindings.
+    pub peer_rules: PeerRules,
     /// Configuration dependencies installed from pnpm's bootstrap lock document.
     pub config_dependencies: BTreeMap<String, Value>,
     /// Registry URLs by scope (or `default`) used to reconstruct omitted configuration tarball URLs.
@@ -179,6 +183,29 @@ pub struct WorkspaceConfig {
 }
 
 impl WorkspaceConfig {
+    /// Read an exact package manager override supplied by an API caller.
+    /// Call this before decoding a source whose bootstrap version may be stale.
+    ///
+    /// # Errors
+    /// Rejects overrides other than an exact `pnpm@version`.
+    pub fn explicit_pnpm_version(
+        raw: &Value,
+    ) -> Result<Option<node_semver::Version>, LockfileError> {
+        raw.get("packageManager")
+            .map(|manager| {
+                manager
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("pnpm@"))
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| {
+                        LockfileError::InvalidDocument(
+                            "packageManager must be an exact pnpm@version".into(),
+                        )
+                    })
+            })
+            .transpose()
+    }
+
     /// Decode an API context's effective settings. An explicit `packageManager` option
     /// selects the runner. Otherwise use the manifest declaration and the bootstrap lock.
     ///
@@ -189,23 +216,10 @@ impl WorkspaceConfig {
         manifest: Option<&Value>,
         recorded: Option<node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        let version = match raw.get("packageManager") {
-            Some(manager) => Some(
-                manager
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("pnpm@"))
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| {
-                        LockfileError::InvalidDocument(
-                            "packageManager must be an exact pnpm@version".into(),
-                        )
-                    })?,
-            ),
-            None => match manifest {
-                Some(root) => Self::project_pnpm_version(root, recorded),
-                None => recorded,
-            },
-        };
+        let version = Self::explicit_pnpm_version(raw)?.or_else(|| match manifest {
+            Some(root) => Self::project_pnpm_version(root, recorded),
+            None => recorded,
+        });
         match version {
             Some(version) => Self::from_pnpm_version(raw, &version),
             None => Self::from_pnpm(raw),
@@ -275,6 +289,22 @@ impl WorkspaceConfig {
             ));
         }
         let mut config = Self::from_pnpm(value)?;
+        if semantics.native_resolver() {
+            config.normalize_native_extensions();
+        }
+        if semantics.structured_patches() {
+            super::patch::check_selectors(
+                config.patches.iter().flat_map(|entries| entries.keys()),
+            )?;
+        } else if value["patchedDependencies"]
+            .as_object()
+            .is_some_and(|m| m.values().any(Value::is_object))
+        {
+            return Err(LockfileError::InvalidDocument(
+                "structured patchedDependencies require pnpm 12.30 or newer".into(),
+            ));
+        }
+        config.peer_rules.version_matching = PeerVersionMatching::for_pnpm(Some(v));
         // Only an unpinned runner needs to infer the default from a lockfile.
         config.resolution.parameters.remove("autoDedupe");
         if semantics.defaults_to_v13() {
@@ -323,6 +353,16 @@ impl WorkspaceConfig {
     #[must_use]
     pub fn changes_pnpm_version(&self, other: &Self) -> bool {
         self.pnpm_version != other.pnpm_version
+    }
+
+    /// Peer warning exceptions affect admissible bindings, not the installed records themselves.
+    pub(crate) fn same_resolution_configuration(&self, other: &Self) -> bool {
+        if self.peer_rules == other.peer_rules {
+            return self == other;
+        }
+        let mut same_rules = self.clone();
+        same_rules.peer_rules.clone_from(&other.peer_rules);
+        same_rules == *other
     }
 
     pub(crate) fn matches_pnpm(&self, target: &Self) -> bool {
@@ -377,6 +417,18 @@ impl WorkspaceConfig {
         .into_iter()
         .filter_map(|field| value.get(field).map(|v| (field.into(), v.clone())))
         .collect();
+        if let Some(targets) = decode::<Vec<String>>(&value["supportedArchitectures"], "resolve")? {
+            let targets = targets
+                .iter()
+                .map(|s| resolution_platform(s))
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+            if targets.is_empty() {
+                return Err(LockfileError::InvalidDocument(
+                    "supportedArchitectures.resolve must not be empty".into(),
+                ));
+            }
+            parameters.insert("resolvePlatforms".into(), serde_json::json!(targets));
+        }
         if value["autoDedupe"] == false {
             parameters.insert("autoDedupe".into(), Value::Bool(false));
         }
@@ -446,6 +498,7 @@ impl WorkspaceConfig {
         }
         Ok(Self {
             auto_dedupe: decode(value, "autoDedupe")?.unwrap_or(false),
+            peer_rules: PeerRules::from_pnpm(value, PeerVersionMatching::Unspecified)?,
             resolution: ResolutionSettings {
                 lock: LockSettings {
                     auto_install_peers: decode(value, "autoInstallPeers")?.unwrap_or(true),
@@ -481,7 +534,7 @@ impl WorkspaceConfig {
             pnpm_version: None,
             pm_on_fail: decode(value, "pmOnFail")?,
             linked_peer_encoding: LinkedPeerEncoding::default(),
-            patches: decode::<Option<_>>(value, "patchedDependencies")?.flatten(),
+            patches: patch_paths(value)?,
             patch_encoding: PatchEncoding::default(),
             extension_checksum: None,
         })
@@ -500,6 +553,125 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+/// pnpm records the sorted set of resolution targets. Fetch-only platform
+/// filters do not authorize omitting a dependency from the lockfile.
+fn resolution_platform(entry: &str) -> Result<String, LockfileError> {
+    let (os, cpu, suffix) = if entry == "current" {
+        const OS: &str = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(windows) {
+            "win32"
+        } else {
+            std::env::consts::OS
+        };
+        const LIBC: &str = if cfg!(all(target_os = "linux", target_env = "musl")) {
+            "musl"
+        } else {
+            ""
+        };
+        (OS, std::env::consts::ARCH, LIBC)
+    } else {
+        let Some((head, rest)) = entry
+            .split_once('-')
+            .filter(|(head, _)| !head.is_empty() && !entry.ends_with('-') && !entry.contains("--"))
+        else {
+            return Err(LockfileError::InvalidDocument(format!(
+                "invalid supportedArchitectures.resolve target {entry:?}"
+            )));
+        };
+        match rest {
+            "apple-darwin" => ("darwin", head, ""),
+            "unknown-linux-gnu" => ("linux", head, "gnu"),
+            "unknown-linux-musl" => ("linux", head, "musl"),
+            "pc-windows-msvc" => ("win32", head, ""),
+            _ => {
+                let (cpu, suffix) = rest.split_once('-').unwrap_or((rest, ""));
+                (head, cpu, suffix)
+            }
+        }
+    };
+    let cpu = match cpu {
+        "x86_64" | "amd64" => "x64",
+        "x86" => "ia32",
+        "aarch64" => "arm64",
+        cpu => cpu,
+    };
+    let mut platform = format!("{os}-{cpu}");
+    let mut family = None;
+    let mut has_suffix = false;
+    for part in suffix.split('-').filter(|part| !part.is_empty()) {
+        // pnpm drops gnu and glibc aliases wherever they appear. A libc
+        // component kept in the tag must precede any ABI or N-API version.
+        let implicit = matches!(part, "gnu" | "glibc");
+        let glibc = implicit || part.starts_with("manylinux_");
+        if (glibc || part == "musl" || part.starts_with("musllinux_"))
+            && (os != "linux"
+                || (!implicit && has_suffix)
+                || family.replace(glibc).is_some_and(|old| old != glibc))
+        {
+            return Err(LockfileError::InvalidDocument(format!(
+                "invalid supportedArchitectures.resolve target {entry:?}"
+            )));
+        }
+        if !implicit {
+            has_suffix = true;
+            platform.push('-');
+            platform.push_str(part);
+        }
+    }
+    Ok(platform)
+}
+
+// The lock records patch hashes. Installation and advisory metadata
+// belong to pnpm, but the project must still supply every patch path.
+fn patch_paths(value: &Value) -> Result<Option<BTreeMap<String, String>>, LockfileError> {
+    let Some(group) = value.get("patchedDependencies").filter(|g| !g.is_null()) else {
+        return Ok(None);
+    };
+    let invalid =
+        || LockfileError::InvalidDocument("invalid pnpm configuration patchedDependencies".into());
+    let valid_policy = |v: &Value| matches!(v.as_str(), Some("error" | "warn" | "ignore"));
+    let entries = if let Some(rules) = group.get("rules").and_then(Value::as_object) {
+        if !group
+            .as_object()
+            .expect("patch section")
+            .iter()
+            .all(|(k, v)| k == "rules" || k == "unused" && valid_policy(v))
+        {
+            return Err(invalid());
+        }
+        rules
+    } else {
+        group.as_object().ok_or_else(invalid)?
+    };
+    let paths = entries
+        .iter()
+        .map(|(selector, entry)| {
+            let path = if let Some(path) = entry.as_str() {
+                path
+            } else {
+                let detail = entry.as_object().ok_or_else(invalid)?;
+                for (key, value) in detail {
+                    let valid = match key.as_str() {
+                        "path" => value.is_string(),
+                        "unused" => valid_policy(value),
+                        "fixes" => value
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().all(Value::is_string)),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(invalid());
+                    }
+                }
+                entry["path"].as_str().ok_or_else(invalid)?
+            };
+            Ok((selector.clone(), path.to_owned()))
+        })
+        .collect::<Result<_, LockfileError>>()?;
+    Ok(Some(paths))
 }
 
 /// pnpm 12.24 accepts an embedded package map and optional policy fields.

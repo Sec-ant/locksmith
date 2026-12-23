@@ -1,0 +1,49 @@
+{
+  ".": {
+    "name": "root",
+    "private": true,
+    "version": "1.0.0",
+    "dependencies": {
+      "host": "2.0.0",
+      "plugin": "1.0.0"
+    }
+  },
+  "apps/app": {
+    "name": "app",
+    "private": true,
+    "version": "1.0.0",
+    "dependencies": {
+      "host": "2.0.0",
+      "plugin": "1.0.0"
+    }
+  },
+  "apps/tools": {
+    "name": "tools",
+    "private": true,
+    "version": "1.0.0",
+    "dependencies": {
+      "reporter": "1.0.0",
+      "marker": "1.0.0",
+      "bundle": "*",
+      "color": "link:../../libs/color-2.0.0"
+    }
+  },
+  "apps/other": {
+    "name": "other",
+    "private": true,
+    "version": "1.0.0",
+    "dependencies": {
+      "marker": "1.0.0"
+    }
+  },
+  "libs/color-1.0.0": {
+    "name": "color",
+    "version": "1.0.0",
+    "main": "index.js"
+  },
+  "libs/color-2.0.0": {
+    "name": "color",
+    "version": "2.0.0",
+    "main": "index.js"
+  }
+}

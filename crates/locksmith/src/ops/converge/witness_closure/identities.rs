@@ -60,7 +60,7 @@ pub(super) struct Context<'a> {
 enum Provider {
     Unbound,
     Selected { node: usize, reassigned: bool },
-    Locked(String),
+    Locked { reference: String, reassigned: bool },
 }
 
 type Sources = BTreeMap<String, BTreeSet<Provider>>;
@@ -221,7 +221,14 @@ impl Context<'_> {
                             .iter()
                             .find(|e| e.group == group && e.name == *name)
                             .map_or_else(
-                                || Provider::Locked(reference.into()),
+                                // A directly chosen peer has no child node whose new key
+                                // could tell its forwarding ancestors to update theirs.
+                                || Provider::Locked {
+                                    reference: reference.into(),
+                                    reassigned: node.changes.contains_key(name)
+                                        && graph::dependency(&doc["snapshots"][&node.key], name)
+                                            .is_none_or(|(_, old)| old != reference),
+                                },
                                 |e| Provider::Selected {
                                     node: e.target,
                                     reassigned: e.reassigned,
@@ -262,7 +269,8 @@ impl Context<'_> {
             Provider::Selected { node, reassigned } => {
                 *reassigned || keys[*node] != original[*node]
             }
-            Provider::Locked(_) | Provider::Unbound => false,
+            Provider::Locked { reassigned, .. } => *reassigned,
+            Provider::Unbound => false,
         };
         if node.changes.is_empty() && !sources.values().flatten().any(changed) {
             return Some(selected.into());
@@ -274,7 +282,7 @@ impl Context<'_> {
             Provider::Selected { node: i, .. } => {
                 Some((pin::reference(name, &keys[*i]), self.side))
             }
-            Provider::Locked(reference) => Some((reference.clone(), 1 - self.side)),
+            Provider::Locked { reference, .. } => Some((reference.clone(), 1 - self.side)),
         };
         for (name, evidence) in &node.changes {
             let desired = evidence.binding(name, self.desired);

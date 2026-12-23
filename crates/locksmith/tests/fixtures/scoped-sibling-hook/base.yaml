@@ -1,0 +1,92 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+pnpmfileChecksum: sha256-XUFZ9YBL+HLellrsi6EL4nkkz0lRql08ou+5D5DGkd8=
+
+importers:
+
+  .: {}
+
+  feature: {}
+
+  guard:
+    dependencies:
+      host:
+        specifier: 2.0.0
+        version: 2.0.0
+
+  pinned:
+    dependencies:
+      suite:
+        specifier: 0.5.0
+        version: 0.5.0
+
+  stable:
+    dependencies:
+      alpha:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+      mode:
+        specifier: 3.0.0
+        version: 3.0.0
+      probe:
+        specifier: 1.0.0
+        version: 1.0.0(mode@3.0.0)
+
+  tools:
+    dependencies:
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+      suite:
+        specifier: '*'
+        version: 0.5.0
+
+packages:
+
+  alpha@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      host: '*'
+
+  host@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@2.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  mode@3.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  probe@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      mode: '*'
+
+  suite@0.5.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+snapshots:
+
+  alpha@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  host@1.0.0: {}
+
+  host@2.0.0: {}
+
+  mode@3.0.0: {}
+
+  probe@1.0.0(mode@3.0.0):
+    dependencies:
+      host: 2.0.0
+      mode: 3.0.0
+
+  suite@0.5.0: {}

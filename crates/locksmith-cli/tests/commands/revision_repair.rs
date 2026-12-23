@@ -199,6 +199,57 @@ fn repair_uses_the_selected_commit_and_recovers_a_missing_parent_record() {
 }
 
 #[test]
+fn compact_parents_without_a_bootstrap_use_the_workspace_runner() {
+    let repo = Repo::new();
+    let root =
+        json!({"packageManager":"pnpm@12.29.0","dependencies":{"lib":"catalog:","leaf":"1.0.0"}});
+    let member = json!({"name":"lib","version":"1.0.0"});
+    let settings = json!({"packages":["lib"],"pmOnFail":"ignore","linkWorkspacePackages":true,
+        "catalog":{"lib":"^1"},"lockfile":{"format":"v13"}});
+    let mut project = json!({"lockfileVersion":"13.0","settings":{
+        "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+        "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":true,
+        "catalogs":{"default":{"lib":"^1"}}
+    },"projects":{".":{"dependencies":{"lib":{"specifier":"catalog:","version":"link:lib"},"leaf":"1.0.0"}},"lib":{}},
+        "packages":{"leaf@1.0.0":{"integrity":"sha512-leaf"}}});
+    let parent = project.to_string();
+    repo.write("package.json", &root.to_string());
+    repo.write("lib/package.json", &member.to_string());
+    repo.write("pnpm-workspace.yaml", &settings.to_string());
+    repo.write("pnpm-lock.yaml", &parent);
+    repo.commit("link catalog through the local package");
+    project["packages"] = json!({});
+    repo.write("pnpm-lock.yaml", &project.to_string());
+    repo.commit("lose the registry package");
+    repo.write("parent.yaml", &parent);
+    repo.write("context.json", &json!({
+        "target":"ours", "manifests":{".":root, "lib":member}, "configuration":settings,
+        "configurations":[settings,settings,settings], "parents":[{"yaml":parent,"configuration":settings}]
+    }).to_string());
+    let version = "12.29.0".parse().unwrap();
+    let expected = Lockfile::parse_for_pnpm(parent, Some(&version)).unwrap();
+    for args in [
+        &["repair"][..],
+        &["repair", "pnpm-lock.yaml", "--context", "context.json"],
+        &[
+            "merge",
+            "parent.yaml",
+            "parent.yaml",
+            "parent.yaml",
+            "--context",
+            "context.json",
+        ],
+    ] {
+        let output = repo.cmd(CLI, args);
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+        let recovered =
+            Lockfile::parse_for_pnpm(String::from_utf8(output.stdout).unwrap(), Some(&version))
+                .unwrap();
+        assert!(expected.documents_equal(&recovered), "{args:?}");
+    }
+}
+
+#[test]
 fn repair_uses_the_recorded_pnpm_version_for_workspace_configuration() {
     let repo = Repo::new();
     let project = repo.git(&["show", "HEAD:pnpm-lock.yaml"]);
@@ -436,6 +487,36 @@ fn repair_uses_the_hook_setting_supported_by_each_pnpm_version() {
             );
             assert_eq!(out.stdout, text.as_bytes());
         }
+    }
+}
+
+#[test]
+fn standalone_repair_checks_the_requested_runner_and_needs_a_duplicate_snapshot_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      app: {specifier: 1.0.0, version: 1.0.0}\npackages:\n  app@1.0.0: {resolution: {}}\nsnapshots:\n  app@1.0.0: {dependencies: {leaf: 1.0.0}}\n  app@1.0.0: {dependencies: {leaf: 2.0.0}}\n";
+    write_input(root, "candidate.yaml", source);
+    for (manager, code, issue) in [
+        ("pnpm@^12", 2, "exact pnpm@version"),
+        ("pnpm@12.30.1", 1, "app@1.0.0"),
+    ] {
+        write_input(
+            root,
+            "context.json",
+            json!({"manifests":{".":{"dependencies":{"app":"1.0.0"}}},"configuration":{"packageManager":manager}}),
+        );
+        let result = Command::new(CLI)
+            .current_dir(root)
+            .args(["repair", "candidate.yaml", "--context", "context.json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{}", report(&result));
+        assert!(result.stdout.is_empty());
+        assert!(report(&result).contains(issue), "{}", report(&result));
+        assert_eq!(
+            fs::read_to_string(root.join("candidate.yaml")).unwrap(),
+            source
+        );
     }
 }
 

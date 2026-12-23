@@ -10,6 +10,15 @@ fn lock(doc: &Value) -> Lockfile {
 }
 
 #[test]
+fn workspace_peer_rules_require_a_mapping() {
+    let rules = json!({"peerDependencyRules": ["allowAny"]});
+    assert!(matches!(
+        locksmith::WorkspaceConfig::from_pnpm(&rules),
+        Err(LockfileError::InvalidDocument(message)) if message.contains("peerDependencyRules")
+    ));
+}
+
+#[test]
 fn external_links_respect_exact_members_ancestors_and_unique_publish_directories() {
     let doc = json!({"lockfileVersion":"9.0","importers":{
         ".":{"dependencies":{
@@ -62,6 +71,55 @@ fn inspection_attributes_a_full_aliased_snapshot_reference_to_its_workspace() {
         &["app", "widget@1.0.0"]
     );
 }
+
+#[test]
+fn peer_inspection_uses_the_manifest_from_the_loaded_directory() {
+    for reference in ["link:packages/host/dist", "file:packages/host/dist"] {
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"plugin":{"specifier":"1.0.0","version":"1.0.0(host@2.0.0)"}}},"packages/host":{"publishDirectory":"dist"}},
+            "packages":{"plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1"}}},
+            "snapshots":{"plugin@1.0.0(host@2.0.0)":{"dependencies":{"host":reference}}}
+        });
+        if reference.starts_with("file:") {
+            let key = format!("host@{reference}");
+            doc["packages"][&key] =
+                json!({"resolution":{"directory":"packages/host/dist","type":"directory"}});
+            doc["snapshots"][key] = json!({});
+        }
+        let lock = lock(&doc);
+        assert_eq!(
+            lock.linked_peer_projects(),
+            BTreeSet::from(["packages/host/dist".to_owned()])
+        );
+        let rules = PeerRules::default();
+        let mut manifests = BTreeMap::from([(
+            "packages/host".into(),
+            json!({"name":"host","version":"1.1.0"}),
+        )]);
+        let report = inspect(&lock, &rules, Some(&manifests)).unwrap();
+        assert_eq!(
+            report.peers[0].requirement.reason,
+            Some(UnknownReason::ProviderVersion)
+        );
+
+        manifests.insert(
+            "packages/host/dist".into(),
+            json!({"name":"host","version":"2.0.0"}),
+        );
+        let report = inspect(&lock, &rules, Some(&manifests)).unwrap();
+        let observed = &report.peers[0].requirement;
+        assert_eq!(observed.status, PeerStatus::OutOfRange);
+        assert_eq!(observed.resolved_version.as_deref(), Some("2.0.0"));
+
+        manifests.insert(
+            "packages/host/dist".into(),
+            json!({"name":"host","version":"1.1.0"}),
+        );
+        assert!(inspect_peers(&lock, &rules, Some(&manifests)).is_empty());
+    }
+}
+
 fn binding(wanted: &str, pin: &str, package: Value) -> Value {
     let snapshot = format!("plugin@1.0.0(host@{pin})");
     json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":snapshot.strip_prefix("plugin@").unwrap()}}}},
@@ -106,7 +164,8 @@ fn peer_policy_handles_partial_upper_bounds_exact_prereleases_and_nonregistry_so
             "file:host.tgz",
             json!({"resolution":{"tarball":"file:host.tgz"},"version":"1.4.0"}),
         ));
-        assert!(inspect_peers(&local, &rules, None).is_empty());
+        // pnpm 12.0 checks the tarball locator, even for a declared 1.4.0.
+        assert_eq!(inspect_peers(&local, &rules, None).is_empty(), major != 12);
         let dist_tag = inspect(
             &lock(&binding("latest", "1.4.0", json!({"resolution":{}}))),
             &rules,
@@ -127,6 +186,173 @@ fn peer_policy_handles_partial_upper_bounds_exact_prereleases_and_nonregistry_so
             }
         );
     }
+}
+
+#[test]
+fn known_non_semver_tarball_versions_follow_the_installers_peer_disposition() {
+    let disposition = |runner: Option<&str>, wanted: &str, raw: Option<&str>| {
+        let mut package = json!({"resolution":{"tarball":"file:host.tgz"}});
+        if let Some(v) = raw {
+            package["version"] = v.into();
+        }
+        let lock = lock(&binding(wanted, "file:host.tgz", package));
+        let version = runner.map(|v| v.parse().unwrap());
+        let rules =
+            PeerRules::from_pnpm(&json!({}), PeerVersionMatching::for_pnpm(version.as_ref()))
+                .unwrap();
+        let report = inspect(&lock, &rules, None).unwrap();
+        report
+            .peers
+            .first()
+            .map_or((Disposition::Accepted, None), |p| {
+                (p.requirement.disposition, p.requirement.reason)
+            })
+    };
+    for pm in ["10.33.2", "11.28.0", "12.0.0", "12.29.0", "13.0.0-alpha.0"] {
+        let native = pm.starts_with("12.") || pm.starts_with("13.");
+        assert_eq!(
+            disposition(Some(pm), "^1.0.0", Some("not-semver")),
+            (Disposition::Rejected, None),
+            "{pm}"
+        );
+        assert_eq!(
+            disposition(Some(pm), "* || ^1.0.0", Some("not-semver")),
+            (Disposition::Rejected, None),
+            "{pm}"
+        );
+        assert_eq!(
+            disposition(Some(pm), "*", Some("not-semver")),
+            (
+                if native {
+                    Disposition::Accepted
+                } else {
+                    Disposition::Rejected
+                },
+                None
+            ),
+            "{pm}"
+        );
+        assert_eq!(
+            disposition(Some(pm), "", Some("not-semver")).0,
+            if native {
+                Disposition::Accepted
+            } else {
+                Disposition::Rejected
+            },
+            "{pm}"
+        );
+        assert_eq!(
+            disposition(Some(pm), "file:../host.tgz", Some("not-semver")).0,
+            if native {
+                Disposition::Accepted
+            } else {
+                Disposition::Rejected
+            },
+            "{pm}"
+        );
+        assert_eq!(
+            disposition(Some(pm), "*", None),
+            (Disposition::Unknown, Some(UnknownReason::ProviderVersion)),
+            "{pm}"
+        );
+    }
+    assert_eq!(
+        disposition(None, "^1.0.0", Some("not-semver")),
+        (Disposition::Rejected, None)
+    );
+    assert_eq!(
+        disposition(None, "*", Some("not-semver")),
+        (Disposition::Unknown, Some(UnknownReason::PackageManager))
+    );
+    assert_eq!(
+        disposition(None, "*", None),
+        (Disposition::Unknown, Some(UnknownReason::ProviderVersion))
+    );
+
+    // The comparison falls back to raw equality when the provider does not
+    // parse. pnpm 12.7 started supplying the tarball's version to that check.
+    for (pm, matches) in [
+        ("11.28.0", false),
+        ("12.6.0", false),
+        ("12.7.0", true),
+        ("13.0.0-alpha.0", true),
+    ] {
+        assert_eq!(
+            disposition(Some(pm), "^1.0.0", Some("^1.0.0")).0 == Disposition::Accepted,
+            matches,
+            "{pm}"
+        );
+    }
+    assert_eq!(
+        disposition(Some("12.4.0"), "workspace:^", Some("not-semver")).0,
+        Disposition::Rejected
+    );
+    assert_eq!(
+        disposition(Some("12.4.1"), "workspace:^", Some("not-semver")).0,
+        Disposition::Accepted
+    );
+    for (wanted, outcome) in [
+        ("another-tag", Disposition::Accepted),
+        ("npm:host@*", Disposition::Accepted),
+        ("npm:host@^1", Disposition::Rejected),
+        ("work:*", Disposition::Accepted),
+        ("workspace:1", Disposition::Rejected),
+    ] {
+        assert_eq!(
+            disposition(Some("12.29.0"), wanted, Some("not-semver")).0,
+            outcome,
+            "{wanted}"
+        );
+    }
+    let opaque = lock(&binding(
+        "file:other.tgz",
+        "file:host.tgz",
+        json!({"version":"not-semver","resolution":{"tarball":"file:host.tgz"}}),
+    ));
+    let standard = inspect(&opaque, &PeerRules::default(), None).unwrap();
+    assert_eq!(
+        standard.peers[0].requirement.disposition,
+        Disposition::Unknown
+    );
+    assert_eq!(
+        standard.peers[0].requirement.reason,
+        Some(UnknownReason::OpaqueSpecifier)
+    );
+    // A remote archive locator without a manifest version supplies no raw
+    // version to compare, even when the native runner accepts a wildcard.
+    let url = "https://example.org/host.tgz";
+    let remote = lock(&binding("*", url, json!({"resolution":{"tarball":url}})));
+    let rules = PeerRules::from_pnpm(&json!({}), PeerVersionMatching::Pnpm12).unwrap();
+    assert_eq!(
+        inspect(&remote, &rules, None).unwrap().peers[0]
+            .requirement
+            .reason,
+        Some(UnknownReason::ProviderVersion)
+    );
+}
+
+#[test]
+fn tarball_peer_providers_do_not_require_an_external_directory_manifest() {
+    let native = Lockfile::parse(include_str!("fixtures/file-provider/merge-base.yaml")).unwrap();
+    assert!(native.linked_peer_projects().is_empty());
+}
+
+#[test]
+fn peer_diagnostics_preserve_the_recorded_reference_when_its_package_is_missing() {
+    let mut doc = binding("^1", "1.0.0", json!({"resolution":{}}));
+    doc["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host@1.0.0");
+    let incomplete = lock(&doc);
+    let issues = inspect_peers(&incomplete, &PeerRules::default(), None);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].peer, "host");
+    assert_eq!(issues[0].resolved.as_deref(), Some("1.0.0"));
+    assert!(matches!(
+        inspect(&incomplete, &PeerRules::default(), None),
+        Err(LockfileError::InvalidGraph(_))
+    ));
 }
 
 #[test]
@@ -455,6 +681,7 @@ fn allowed_exceptions_update_unknown_reasons_and_check_all_scoped_rules() {
     );
 
     for non_matching in [
+        json!({"another-peer": "2"}),
         json!({"host@2": "2"}),
         json!({"host@1": "2"}),
         json!({"plugin>host@1": "2"}),
@@ -494,11 +721,15 @@ fn allowed_exceptions_update_unknown_reasons_and_check_all_scoped_rules() {
 fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
     let input = lock(&binding(">*", "1.0.0", json!({"resolution":{}})));
     for (version, detail) in [
+        ("12.0.0", None),
+        ("12.4.1", None),
         ("12.21.0", None),
         ("12.22.0", Some("pnpm12Strict")),
         ("12.27.0", Some("pnpm12Strict")),
         ("12.28.0", Some("pnpm12UpdatedWildcards")),
         ("12.29.0", Some("pnpm12UpdatedWildcards")),
+        ("12.30.0", Some("pnpm12NpmRanges")),
+        ("12.30.1", Some("pnpm12NpmRanges")),
         ("13.0.0-alpha.0", Some("pnpm12UpdatedWildcards")),
     ] {
         let rules = PeerRules {
@@ -512,6 +743,89 @@ fn inspection_distinguishes_pnpm_12_range_policies_within_the_same_family() {
             detail,
             "{version}"
         );
+    }
+}
+
+#[test]
+fn a_legacy_prerelease_lower_bound_is_not_replaced_by_the_stable_core() {
+    let rules = PeerRules {
+        version_matching: PeerVersionMatching::Pnpm10,
+        ..Default::default()
+    };
+    let lock = lock(&binding(
+        ">=2.0.0-rc.02 <3.0.0",
+        "2.0.0-rc.1",
+        json!({"resolution":{}}),
+    ));
+    let report = inspect(&lock, &rules, None).unwrap();
+    assert_eq!(report.peers[0].requirement.status, PeerStatus::OutOfRange);
+}
+
+#[test]
+fn peer_reports_follow_the_runner_on_either_side_of_the_numeric_limit() {
+    for (wanted, old, new) in [
+        ("==*", true, false),
+        ("= =*", false, false),
+        ("npm:host@1.2+build", true, true),
+        ("1.2.3 - 2.3.4 +build", false, true),
+        (">=2.0.0 <2.0.9007199254740991", false, true),
+    ] {
+        let input = lock(&binding(wanted, "1.1.0", json!({"resolution":{}})));
+        for (version, rejected) in [("12.29.0", old), ("12.30.1", new)] {
+            let rules = PeerRules {
+                version_matching: PeerVersionMatching::for_pnpm(Some(&version.parse().unwrap())),
+                ..Default::default()
+            };
+            let report = inspect(&input, &rules, None).unwrap();
+            assert_eq!(
+                report
+                    .peers
+                    .iter()
+                    .any(|group| group.requirement.disposition == Disposition::Rejected),
+                rejected,
+                "{version} {wanted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pnpm_12_30_peer_reports_distinguish_wildcards_builds_and_wide_components() {
+    for (wanted, pin, accepted) in [
+        ("* >=0.0.0", "0.0.0-rc.1", true),
+        ("==*", "1.2.3-rc.1", true),
+        ("^v*", "0.0.0-rc.1", true),
+        ("1.2+build", "1.2.3", false),
+        ("1.2.3+build", "1.2.3", true),
+        ("1.0.9007199254740991", "1.0.9007199254740991", true),
+        ("1.0.9007199254740991", "1.0.900719925474100", false),
+        (">=1.0.900719925474100", "1.1.0-rc.0", true),
+        ("1.x", "1.0.900719925474100-rc.1", true),
+        ("workspace:x", "file:host.tgz", true),
+    ] {
+        let package = if pin.starts_with("file:") {
+            json!({"version":"not-semver","resolution":{"tarball":pin}})
+        } else {
+            json!({"resolution":{}})
+        };
+        let input = lock(&binding(wanted, pin, package));
+        let rules = PeerRules {
+            version_matching: PeerVersionMatching::for_pnpm(Some(&"12.30.1".parse().unwrap())),
+            ..Default::default()
+        };
+        let report = inspect(&input, &rules, None).unwrap();
+        assert_eq!(
+            report.peers.is_empty(),
+            accepted,
+            "{pin} with {wanted}: {:?}",
+            report.peers
+        );
+        if !accepted {
+            assert_eq!(
+                report.peers[0].requirement.disposition,
+                Disposition::Rejected
+            );
+        }
     }
 }
 

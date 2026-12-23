@@ -10,6 +10,7 @@ mod repair_hook_evidence;
 mod revision_repair;
 mod runner_migration;
 mod validate_workspace;
+mod workspace_compatibility;
 mod workspace_discovery;
 mod workspace_settings;
 

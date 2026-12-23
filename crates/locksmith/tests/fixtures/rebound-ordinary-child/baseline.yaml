@@ -1,0 +1,86 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/editor:
+    dependencies:
+      engine:
+        specifier: ^1.0.0
+        version: 1.0.0
+      tool:
+        specifier: 1.0.0
+        version: 1.0.0(engine@1.0.0)
+
+  apps/web:
+    dependencies:
+      compat:
+        specifier: 1.0.0
+        version: 1.0.0
+      decoder:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  compat@1.0.0:
+    resolution: {integrity: sha512-LPCsjMHTevzPNFkGQyWNI5HaG1xjh1eXBntRPZa+R9eryiNf78uAJVUmt5RAfokum5N9abRkaEDUXi/4D4QOnA==}
+
+  decoder@1.0.0:
+    resolution: {integrity: sha512-+N/WcIOw+uPU8McJw2raJUKFO0ttuwQ78XsZ558Ex1a6c0aIFOkFIYWq+YYopnqkGakQl+4NjGZD4Nw/hteN3A==}
+
+  editor@1.0.0:
+    resolution: {integrity: sha512-EX2auTa7Lo3oA9CuYu0AuAd7gE3Sj43fuzrsbrVYXTSqd7jnOSftYufUZlIswsdwSWGm3vPwiKbLHyai93/HAg==}
+    peerDependencies:
+      engine: ^1.0.0
+    peerDependenciesMeta:
+      engine:
+        optional: true
+
+  engine@1.0.0:
+    resolution: {integrity: sha512-v/LI0d3t+XmzW+jVjbLOSd6l4haiFh+EVbHeFwDfGa3LaQ0xMgvl0845ajGeOGcJXCJPrZpH4PItnJc9UoenIg==}
+
+  iconv-lite@0.7.2:
+    resolution: {integrity: sha512-im9DjEDQ55s9fL4EYzOAv0yMqmMBSZp6G0VvFyTMPKWxiSBHUj9NW/qqLmXUwXrrM7AvqSlTCfvqRb0cM8yYqw==}
+    engines: {node: '>=0.10.0'}
+
+  safer-buffer@2.1.2:
+    resolution: {integrity: sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg==}
+
+  tool@1.0.0:
+    resolution: {integrity: sha512-4Ebk+lzjxtgJwvLt7xG248X7XrzoEylVt4018YEJtHpS9154veu50Dum92BltJrwWi0NHFucv2nPgBUS+MgDBg==}
+
+snapshots:
+
+  compat@1.0.0:
+    dependencies:
+      iconv-lite: 0.7.2
+
+  decoder@1.0.0:
+    dependencies:
+      iconv-lite: 0.7.2
+
+  editor@1.0.0(engine@1.0.0):
+    dependencies:
+      iconv-lite: 0.7.2
+    optionalDependencies:
+      engine: 1.0.0
+
+  engine@1.0.0: {}
+
+  iconv-lite@0.7.2:
+    dependencies:
+      safer-buffer: 2.1.2
+
+  safer-buffer@2.1.2: {}
+
+  tool@1.0.0(engine@1.0.0):
+    dependencies:
+      editor: 1.0.0(engine@1.0.0)
+    transitivePeerDependencies:
+      - engine

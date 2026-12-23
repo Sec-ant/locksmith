@@ -235,6 +235,19 @@ impl fmt::Display for PeerIssue {
     }
 }
 
+/// Require a witnessed resolution before committing a selection.
+pub(crate) fn require(
+    condition: bool,
+    path: &[&str],
+    reason: &'static str,
+) -> Result<(), LockfileError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(missing(path, reason))
+    }
+}
+
 pub(crate) fn missing(path: &[&str], message: impl Into<String>) -> LockfileError {
     LockfileError::ResolutionRequired {
         request: None,

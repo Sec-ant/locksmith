@@ -1,0 +1,59 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  wrapper>leaf: link:./apps/app/vendor/leaf
+  wrapper@1.0.0>leaf: link:./vendor/leaf
+  other@1.0.0>leaf: link:./apps/app/vendor/leaf
+
+importers:
+
+  .: {}
+
+  apps/app:
+    dependencies:
+      engine:
+        specifier: 2.0.0
+        version: 2.0.0(host@2.0.0)
+      host:
+        specifier: 2.0.0
+        version: 2.0.0
+      leaf:
+        specifier: link:vendor/leaf
+        version: link:vendor/leaf
+      wrapper:
+        specifier: 1.0.0
+        version: 1.0.0(host@2.0.0)
+
+  vendor/leaf: {}
+
+packages:
+
+  engine@2.0.0:
+    resolution: {integrity: sha512-6rNGMhW86lO+xxpUEVud0yMYe9Fysq+Pu1xzED3UD+3iAuvcw+WcrH6CYcT81h1+cYs34lLGL3ojzmoPPTikLA==}
+    peerDependencies:
+      host: ^1 || ^2
+
+  host@2.0.0:
+    resolution: {integrity: sha512-ctcb9m7FccOQe0Ab5l5sPy96FZj9lXslACxchH/gOfqenntrLMjyjBG6dlQ5ONKGhkjB482qHWiddlaw177+JQ==}
+
+  wrapper@1.0.0:
+    resolution: {integrity: sha512-VSv33afa6EDkmGHW+BbqwQyanWUnTMWhWE6JgxTbosXiqU9sjZn9ZjYra/51EuszWuHJcodjPwwgjnM0uNK3Mw==}
+
+snapshots:
+
+  engine@2.0.0(host@2.0.0):
+    dependencies:
+      host: 2.0.0
+
+  host@2.0.0: {}
+
+  wrapper@1.0.0(host@2.0.0):
+    dependencies:
+      engine: 2.0.0(host@2.0.0)
+      leaf: link:vendor/leaf
+    transitivePeerDependencies:
+      - host

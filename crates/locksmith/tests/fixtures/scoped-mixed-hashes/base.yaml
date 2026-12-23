@@ -1,0 +1,52 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+  peersSuffixMaxLength: 12
+
+importers:
+
+  .: {}
+
+  guard:
+    dependencies:
+      host:
+        specifier: 2.1234567.1234567
+        version: 2.1234567.1234567
+
+  left: {}
+
+  right: {}
+
+  stable:
+    dependencies:
+      alpha:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      host:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  alpha@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+    peerDependencies:
+      host: '*'
+
+  host@1.0.0:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+  host@2.1234567.1234567:
+    resolution: {integrity: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=}
+
+snapshots:
+
+  alpha@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  host@1.0.0: {}
+
+  host@2.1234567.1234567: {}

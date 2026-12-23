@@ -8,7 +8,7 @@ use crate::{
     model::patch::hash_in_key,
     model::pin,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Parse balanced suffixes without splitting nested peer identities. Hash-only
 /// suffixes deliberately remain opaque.
@@ -45,6 +45,106 @@ pub(super) fn peer_id(name: &str, value: &str, flat: bool, encoding: LinkedPeerE
         "{name}@{}",
         if flat { pin::package_key(value) } else { value }
     )
+}
+
+// A v9 key can spell a local file peer by its manifest version. Reuse that
+// spelling for the same recorded file. A different parent must witness the
+// complete consumer record with the requested peer bindings.
+fn recorded_file_versions<'a>(
+    doc: Option<&crate::Value>,
+    parents: &[Option<&crate::Value>],
+    key: &str,
+    source: &BTreeMap<String, String>,
+    target: &'a BTreeMap<String, String>,
+) -> Cow<'a, BTreeMap<String, String>> {
+    let mut encoded = Cow::Borrowed(target);
+    let Some(doc) = doc else { return encoded };
+    for (peer, provider) in target {
+        let Some((name, path)) = pin::file_pin(peer, provider) else {
+            continue;
+        };
+        let Some(previous) = source.get(peer) else {
+            continue;
+        };
+        let (original_name, version) = canonical_binding(peer, previous);
+        if original_name == name
+            && parents.iter().flatten().any(|&parent| {
+                parent["packages"][format!("{name}@file:{path}")]["version"].as_str()
+                    == Some(version)
+                    && witnesses_file_peer(doc, parent, key, peer, provider, target)
+            })
+        {
+            encoded.to_mut().insert(peer.clone(), previous.clone());
+        }
+    }
+    encoded
+}
+
+// Named transitive peers carry their version through ordinary wrappers. Follow
+// the recorded consumers that actually requested the peer; unrelated packages
+// or a version token alone do not identify a local archive.
+fn witnesses_file_peer(
+    origin: &crate::Value,
+    witness: &crate::Value,
+    key: &str,
+    peer: &str,
+    provider: &str,
+    target: &BTreeMap<String, String>,
+) -> bool {
+    let Some(snapshots) = graph::section(witness, "snapshots") else {
+        return false;
+    };
+    let Some((root, _)) = snapshots.get_key_value(key) else {
+        return false;
+    };
+    let mut pending = vec![root.as_str()];
+    let mut seen = std::collections::HashSet::new();
+    let mut found = false;
+    while let Some(key) = pending.pop() {
+        if !seen.insert(key) {
+            continue;
+        }
+        let record = &snapshots[key];
+        let release = pin::package_key(key);
+        let package = &witness["packages"][release];
+        let transitive = graph::transitive(record).any(|n| n == peer);
+        if !transitive && !graph::declares_peer(witness, package, peer) {
+            continue;
+        }
+        if !std::ptr::eq(origin, witness)
+            && !(package["resolution"]["integrity"].is_string()
+                && graph::same_package(&origin["packages"][release], package)
+                && graph::matching_snapshot_edges(
+                    record,
+                    &origin["snapshots"][key],
+                    |_, name, observed, old| {
+                        observed == old
+                            || (graph::declares_peer(witness, package, name)
+                                && target.get(name).is_some_and(|wanted| wanted == observed))
+                    },
+                ))
+        {
+            return false;
+        }
+        if let Some((_, actual)) = graph::dependency(record, peer) {
+            if actual != provider {
+                return false;
+            }
+            found = true;
+        } else if transitive {
+            for (_, alias, raw) in graph::dep_edges(record) {
+                let child = graph::snapshot_key(
+                    alias,
+                    raw.as_str().expect("snapshot reference"),
+                    Some(snapshots),
+                );
+                if let Some((key, _)) = snapshots.get_key_value(&child) {
+                    pending.push(key);
+                }
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn root_provider(importer: &str, reference: &str) -> String {
@@ -115,6 +215,10 @@ pub(super) fn token_reference(links: &WorkspaceLinks, name: &str, token: &str) -
         .cloned()
         .unwrap_or_else(|| Some(token.into()))
 }
+fn peer_hash(key: &str) -> Option<HashStyle> {
+    HashStyle::recognize(key.rsplit_once('(')?.1.strip_suffix(')')?)
+}
+
 /// Verify a projected provider map against an identity already written by pnpm.
 /// A new peer can move an instance across pnpm's suffix length threshold.
 pub(crate) fn matches_bindings(
@@ -123,10 +227,7 @@ pub(crate) fn matches_bindings(
     flat: bool,
     encoding: LinkedPeerEncoding,
 ) -> bool {
-    let suffix = key
-        .rsplit_once('(')
-        .and_then(|(_, tail)| tail.strip_suffix(')'));
-    let style = suffix.and_then(HashStyle::recognize);
+    let style = peer_hash(key);
     encode(
         pin::package_key(key),
         hash_in_key(key),
@@ -207,15 +308,70 @@ impl super::Merger<'_> {
                 },
             )
         } else {
+            let encoded = recorded_file_versions(
+                self.documents[side],
+                &self.documents[..3],
+                key,
+                &source.peers,
+                target,
+            );
             source.identity(
                 key,
-                target,
+                &encoded,
                 patch,
                 self.dedupe_peers,
                 self.linked_peer_encoding
                     .unwrap_or(source.linked_peer_encoding),
             )
         }
+    }
+
+    pub(crate) fn compatible_nested_identities(
+        &self,
+        side: usize,
+        keys: [&str; 2],
+        evidence: [&BTreeMap<String, String>; 2],
+        config: &crate::WorkspaceConfig,
+    ) -> bool {
+        let doc = self.documents[side].expect("source of the recorded snapshot");
+        let verifies = |pins: [&BTreeMap<String, String>; 2]| {
+            self.projected_identity(keys, pins, pins[0], config, doc)
+                .as_deref()
+                == Some(keys[0])
+        };
+        if verifies(evidence) {
+            return true;
+        }
+        // pnpm can shorten just the cyclic providers before hashing a v9
+        // context. Check the original digest in each graph while retaining
+        // the concrete bindings for the ordinary subtree projection.
+        if keys.iter().any(|key| peer_hash(key).is_none()) {
+            return false;
+        }
+        let shortened = [
+            (side, keys[0], evidence[0]),
+            (1 - side, keys[1], evidence[1]),
+        ]
+        .map(|(side, key, bindings)| {
+            let mut pins = Cow::Borrowed(bindings);
+            for (name, value) in bindings {
+                if value.contains('(')
+                    && !value.starts_with("link:")
+                    && self.index.cyclic(
+                        side,
+                        key,
+                        name,
+                        &peer_id(name, value, false, LinkedPeerEncoding::Path),
+                    )
+                {
+                    pins.to_mut()
+                        .insert(name.clone(), pin::package_key(value).into());
+                }
+            }
+            pins
+        });
+        shortened.iter().any(|pins| matches!(pins, Cow::Owned(_)))
+            && verifies([&shortened[0], &shortened[1]])
     }
 
     /// Encode a mix of two witnessed contexts only if the same pnpm encoding
@@ -228,10 +384,7 @@ impl super::Merger<'_> {
         config: &crate::WorkspaceConfig,
         lock: &crate::Value,
     ) -> Option<String> {
-        let observed = keys
-            .iter()
-            .filter_map(|k| HashStyle::recognize(k.rsplit_once('(')?.1.strip_suffix(')')?))
-            .next();
+        let observed = keys.iter().find_map(|key| peer_hash(key));
         let hash = observed.or(config.extension_checksum.map(|h| match h {
             crate::ExtensionChecksum::Md5 => HashStyle::Md5Base32,
             crate::ExtensionChecksum::Sha256 => HashStyle::Sha256,

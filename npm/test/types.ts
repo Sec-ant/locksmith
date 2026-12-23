@@ -19,11 +19,14 @@ import locksmith, {
 
 export async function resolve(yaml: string, context: MergeContext): Promise<string> {
   const parsed = await parse(yaml);
+  await parse(yaml, { pnpmVersion: '12.30.1' });
   const validateOpts: ValidateOptions = { noOrphans: true, canonical: true, pnpmMajor: 9 };
   await validate(parsed, validateOpts);
   const formatOpts: FormatOptions = { canonical: true, pnpmMajor: 9 };
   const _formatted: string = await parsed.toYaml(formatOpts);
   const _closure = await dependencyClosure(parsed, '.');
+  await validate(parsed, { pnpmVersion: '12.30.1' });
+  await dependencyClosure(parsed, '.', { pnpmVersion: '12.30.1' });
   const _peers = await inspectPeers(parsed);
   void _formatted;
   void _closure;

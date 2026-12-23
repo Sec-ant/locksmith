@@ -92,7 +92,7 @@ pub struct RepairInput {
 /// missing resolutions or ambiguous repairs return [`LockfileError::ResolutionRequired`].
 /// Graph and output errors are returned when the repair cannot be verified.
 pub fn repair(text: &str, context: &RepairContext<'_>) -> Result<Lockfile, LockfileError> {
-    RepairInput::parse(text)?.apply(context)
+    RepairInput::parse_for_pnpm(text, context.configuration.pnpm_version.as_ref())?.apply(context)
 }
 
 impl std::str::FromStr for RepairInput {
@@ -118,11 +118,18 @@ impl RepairInput {
     /// # Errors
     /// Malformed YAML, unsupported versions or conflicting duplicate records return an error.
     pub fn parse(text: &str) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, None).map(|lock| Self {
-            lock,
-            rootless: false,
-            lockfile_dir: None,
-        })
+        Self::parse_for_pnpm(text, None)
+    }
+
+    /// Use the selected pnpm version when decoding compact input for repair.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::parse`] under the specified runner.
+    pub fn parse_for_pnpm(
+        text: &str,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        Self::decode(text, None, version)
     }
 
     /// Use a reconciled lock to select an existing copy of a conflicting
@@ -134,7 +141,15 @@ impl RepairInput {
         text: &str,
         reference: &Lockfile,
     ) -> Result<Self, LockfileError> {
-        Lockfile::parse_for_repair(text, reference.project()).map(|lock| Self {
+        Self::decode(text, reference.project(), None)
+    }
+
+    fn decode(
+        text: &str,
+        reference: Option<&Value>,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        Lockfile::parse_for_repair(text, reference, version).map(|lock| Self {
             lock,
             rootless: false,
             lockfile_dir: None,
@@ -151,21 +166,17 @@ impl RepairInput {
         locks: [&Lockfile; 3],
         context: &MergeContext<'_>,
     ) -> Result<Self, LockfileError> {
+        let version = context.configuration.pnpm_version.as_ref();
         if !can_witness_parents(context.configuration)
             || !context
                 .configurations
                 .iter()
                 .all(|source| compatible_hook_extensions(context.configuration, source))
         {
-            return Self::parse(text);
+            return Self::parse_for_pnpm(text, version);
         }
-        let witness = resolve::resolve_project(
-            locks,
-            resolve::project_documents(locks)?,
-            context,
-            Default::default(),
-        )?;
-        Self::parse_with_snapshot_reference(text, &witness)
+        let witness = resolve::resolve_project(locks, None, context, Default::default())?;
+        Self::decode(text, witness.project(), version)
     }
 
     /// Supply the absolute lockfile directory for comparing local file overrides.
@@ -283,24 +294,32 @@ impl RepairInput {
         effective_manifests: bool,
         read_linked: Option<&crate::model::workspace_links::LinkedManifest<'_>>,
     ) -> Result<Lockfile, LockfileError> {
-        let parents: Vec<_> = if can_witness_parents(context.configuration) {
-            context
-                .parents
-                .iter()
-                .map(|p| {
-                    (*p).into().filter(|(lock, source)| {
-                        compatible_hook_extensions(context.configuration, source)
-                            && lock.project().is_none_or(|doc| {
-                                source.matches_pnpmfile(doc.get("pnpmfileChecksum"))
-                            })
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let context = &context.with_parents(&parents);
-        let lock = &self.lock;
+        let mut parents = Vec::new();
+        if can_witness_parents(context.configuration) {
+            for parent in context.parents {
+                let source = (*parent).into().filter(|(lock, source)| {
+                    compatible_hook_extensions(context.configuration, source)
+                        && lock
+                            .project()
+                            .is_none_or(|doc| source.matches_pnpmfile(doc.get("pnpmfileChecksum")))
+                });
+                parents.push(match source {
+                    Some((lock, config)) => Some((lock.for_workspace(Some(config))?, config)),
+                    None => None,
+                });
+            }
+        }
+        let slots: Vec<_> = parents
+            .iter()
+            .map(|parent| {
+                parent
+                    .as_ref()
+                    .map(|(lock, config)| (lock.as_ref(), *config))
+            })
+            .collect();
+        let context = &context.with_parents(&slots);
+        let selected = self.lock.for_workspace(Some(context.configuration))?;
+        let lock = selected.as_ref();
         let doc = lock
             .project()
             .ok_or_else(|| missing(&[], "missing project document"))?;
@@ -344,21 +363,24 @@ impl RepairInput {
         let mut changed_directory_edges = false;
         let mut restored_peers = graph::PeerSelections::new();
         loop {
-            let scope =
-                match graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots) {
-                    Ok(scope) => scope,
-                    Err(_) => {
-                        visit_reachable(
-                            &mut result,
-                            Some(&evidence),
-                            links.as_ref(),
-                            &roots,
-                            &mut changed_links,
-                            &mut restored_peers,
-                        )?;
-                        graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?
-                    }
-                };
+            let scope = match lock
+                .raw_graph_for(&result, DocumentKind::Project)
+                .check_scope(&roots, Some(context.configuration))
+            {
+                Ok(scope) => scope,
+                Err(_) => {
+                    visit_reachable(
+                        &mut result,
+                        Some(&evidence),
+                        links.as_ref(),
+                        &roots,
+                        &mut changed_links,
+                        &mut restored_peers,
+                    )?;
+                    lock.raw_graph_for(&result, DocumentKind::Project)
+                        .check_scope(&roots, Some(context.configuration))?
+                }
+            };
             if let Some(links) = &links
                 && links.needs_repair(&scope)?
             {
@@ -436,8 +458,11 @@ impl RepairInput {
             }
         }
         importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
+        importer_pins::restore_catalog_releases(&mut result, &metadata, context.configuration)?;
         if context.no_orphans {
-            let scope = graph::RawGraph::new(&result, DocumentKind::Project).check_scope(&roots)?;
+            let scope = lock
+                .raw_graph_for(&result, DocumentKind::Project)
+                .check_scope(&roots, Some(context.configuration))?;
             let closure = scope.into_closure();
             let has_project_orphans = graph::section(&result, "snapshots")
                 .is_some_and(|map| map.keys().any(|k| !closure.snapshots.contains(k)))
@@ -459,6 +484,8 @@ impl RepairInput {
             let live = (!context.no_orphans)
                 .then(|| graph::reachable(&result).snapshots.into_iter().collect());
             graph::refresh_optional_in(result.to_mut(), live.as_ref())?;
+        } else if let Cow::Owned(project) = &mut result {
+            importer_pins::refresh_optional_pins(doc, project)?;
         }
         resolve::metadata::check_transitive_file_overrides(
             &result,

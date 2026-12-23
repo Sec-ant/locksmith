@@ -16,6 +16,15 @@ pub(crate) enum PeerBinding {
     Below(String),
 }
 
+impl PeerBinding {
+    pub(crate) fn below(&self) -> Option<&str> {
+        match self {
+            Self::Direct => None,
+            Self::Below(reference) => Some(reference),
+        }
+    }
+}
+
 pub(crate) type InstancePeers = BTreeMap<String, PeerBinding>;
 pub(crate) type PeerSelections = BTreeMap<String, InstancePeers>;
 

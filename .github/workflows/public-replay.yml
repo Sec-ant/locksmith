@@ -30,7 +30,7 @@ jobs:
       - name: Install exact native pnpm releases
         shell: bash
         run: |
-          for version in 12.4.1 12.16.1 12.18.0 12.23.0 12.25.1 12.28.0 12.29.0; do
+          for version in 12.4.1 12.16.1 12.18.0 12.23.0 12.25.1 12.28.0 12.29.0 12.30.1; do
             dir="$RUNNER_TEMP/pnpm-runners/$version"
             mkdir -p "$dir"
             npm install --ignore-scripts --no-audit --no-fund --prefix "$dir" "@pnpm/exe.linux-x64@$version"
@@ -40,7 +40,7 @@ jobs:
       - name: Compare generated peer ranges with exact native runners
         shell: bash
         run: |
-          for version in 12.4.1 12.16.1 12.18.0 12.23.0 12.25.1 12.28.0 12.29.0; do
+          for version in 12.4.1 12.16.1 12.18.0 12.23.0 12.25.1 12.28.0 12.29.0 12.30.1; do
             PNPM_BIN="$RUNNER_TEMP/pnpm-runners/$version/pnpm" cargo test --locked -p es-locksmith --test pnpm peer_inspection_neutral_wildcards_match_native_peer_check -- --ignored
           done
       - name: Replay public lockfiles and compare with native pnpm

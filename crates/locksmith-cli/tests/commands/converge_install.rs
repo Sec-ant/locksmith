@@ -1,5 +1,9 @@
 use super::*;
 
+mod retained_wrapper_link;
+mod rule_projection_hook;
+mod shared_peer_group;
+
 #[test]
 fn convergence_observes_staged_manifest_changes() {
     let repo = Repo::new();
@@ -147,8 +151,12 @@ fn converge_reads_ref_and_worktree_and_outputs_only_required_changes() {
     }
     r.write("pnpm-lock.yaml", &drifted.to_string());
     let candidate = fs::read(&path).unwrap();
-    let out = r.cmd(CLI, &["converge", "HEAD"]);
+    let out = r.cmd(CLI, &["converge", "HEAD", "--verbose"]);
     assert!(out.status.success(), "{}", report(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("snapshots added 2 -> 1, of existing releases 0 -> 0, packages added 2 -> 1")
+    );
     assert_eq!(
         graph(&out.stdout)["importers"]["apps/web"]["dependencies"]["left"]["version"],
         "2.0.0"

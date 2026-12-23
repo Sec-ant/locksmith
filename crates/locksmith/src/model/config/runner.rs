@@ -117,10 +117,16 @@ impl<'a> RunnerSemantics<'a> {
         }
     }
 
+    /// pnpm 12.30 accepts npm's full integer domain and normalizes authored
+    /// ranges like npm. The earlier pnpm 13 alpha predates these changes.
+    pub(crate) fn npm_compatible_ranges(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 0))
+    }
+
     /// JavaScript syntax follows the resolver and hook dependencies in the
     /// tagged pnpm lockfiles, not the semver package shipped outside the bundle.
     pub(crate) fn npm_range_syntax(self) -> Option<NpmRangeSyntax> {
-        if self.range_grammar() != RangeGrammar::Npm {
+        if self.range_grammar() != RangeGrammar::Npm && !self.npm_compatible_ranges() {
             return None;
         }
         Some(if self.before((10, 29, 0)) {
@@ -222,7 +228,7 @@ impl<'a> RunnerSemantics<'a> {
 
     /// Whether native npm-exact releases can be omitted as unresolvable optional dependencies.
     pub fn native_optional_release_grammar(self) -> bool {
-        self.major(12)
+        self.major(12) && !self.npm_compatible_ranges()
     }
 
     /// Whether a nested provider alias can qualify by its published name alone.
@@ -241,6 +247,21 @@ impl<'a> RunnerSemantics<'a> {
     }
 
     // Workspace-link and catalog semantics.
+    /// Frozen installs compare each registry consumer with its catalog entry.
+    /// pnpm 11 checks bare versions; the Rust implementation also reads aliases.
+    pub(crate) fn checks_catalog_release(self, qualified: bool) -> bool {
+        if qualified {
+            self.at_least((12, 26, 0))
+        } else {
+            self.backported((11, 22, 0), (12, 26, 0))
+        }
+    }
+
+    /// pnpm 12.30 expands a catalog wildcard to one override per package.
+    pub(crate) fn catalog_wildcards(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 0))
+    }
+
     /// Whether range overrides match catalog expansions.
     pub fn matches_catalog_ranges(self) -> bool {
         self.backported((11, 28, 12), (12, 20, 0))
@@ -311,6 +332,16 @@ impl<'a> RunnerSemantics<'a> {
         self.major_at_least(13)
     }
 
+    /// pnpm 12.30 records tool metadata inline in the v13 format.
+    pub(crate) fn v13_tools(self) -> bool {
+        self.version.is_none() || self.major(12) && self.at_least((12, 30, 0))
+    }
+
+    /// Project specifiers followed the package key spelling in 12.30.1.
+    pub(crate) fn writes_tool_specifiers(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 1))
+    }
+
     /// The first v13 writer only stored selected versions for directory children.
     pub(crate) fn v13_directory_pins_only(self) -> bool {
         self.at_least((12, 19, 0)) && self.before((12, 20, 0))
@@ -328,6 +359,11 @@ impl<'a> RunnerSemantics<'a> {
 
     pub(crate) fn records_v13_settings(self) -> bool {
         self.modern_or_unknown((12, 23, 0))
+    }
+
+    /// Resolution targets can prune optional dependencies from 12.26.
+    pub(crate) fn records_resolve_platforms(self) -> bool {
+        self.modern_or_unknown((12, 26, 0))
     }
 
     /// Whether frozen checks include resolution settings (12.10).
@@ -360,6 +396,37 @@ impl<'a> RunnerSemantics<'a> {
         self.major_at_least(12)
     }
 
+    /// pnpm's own compatibility extensions applied to workspace projects by this release.
+    pub fn workspace_pnpm_compat_extensions(self) -> &'static [(String, crate::Value)] {
+        use node_semver::Identifier::{AlphaNumeric, Numeric};
+        use std::sync::LazyLock;
+
+        // Upstream pnpm/crates/package-manager/src/pnpm_compat_package_extensions.json,
+        // from v12.0.0 and v12.0.0-rc.7. The JS release uses the same stable rules.
+        static STABLE: LazyLock<Vec<(String, crate::Value)>> = LazyLock::new(|| {
+            serde_json::from_str(include_str!("pnpm_compat/stable.json"))
+                .expect("bundled pnpm extensions")
+        });
+        static RC7: LazyLock<Vec<(String, crate::Value)>> = LazyLock::new(|| {
+            serde_json::from_str(include_str!("pnpm_compat/rc7.json"))
+                .expect("bundled pnpm prerelease extensions")
+        });
+        if self.major(12) && self.before((12, 0, 0)) {
+            return match self.version.expect("known pnpm 12 runner").pre_release() {
+                [AlphaNumeric(channel), Numeric(7..=9)] if channel == "rc" => &RC7,
+                [AlphaNumeric(channel), Numeric(2..)] if channel == "rc" => &STABLE,
+                _ => &[],
+            };
+        }
+        if (self.major(11) && self.at_least((11, 21, 0)) && self.before((11, 28, 1)))
+            || (self.major(12) && self.before((12, 8, 0)))
+        {
+            &STABLE
+        } else {
+            &[]
+        }
+    }
+
     /// Encoding of extension checksums.
     pub fn extension_checksum(self) -> ExtensionChecksum {
         if self.version.is_some() && !self.major_at_least(10) {
@@ -369,14 +436,28 @@ impl<'a> RunnerSemantics<'a> {
         }
     }
 
+    /// Detailed patch entries and strict selector validation arrived in 12.30.
+    pub(crate) fn structured_patches(self) -> bool {
+        self.major(12) && self.at_least((12, 30, 0))
+    }
+
     /// Encoding of patch records.
     pub fn patch_encoding(self) -> PatchEncoding {
-        if self.version.is_some_and(|v| v.major() < 10) {
-            PatchEncoding::Md5Base32WithPath
-        } else if self.major_at_least(11) {
-            PatchEncoding::Sha256
-        } else {
-            PatchEncoding::Sha256WithPath
+        use node_semver::Identifier::{AlphaNumeric, Numeric};
+
+        match self.version {
+            Some(v) if v.major() < 10 => PatchEncoding::Md5Base32WithPath,
+            // 11.0.0-alpha.14 dropped the path. The 11.0.0 dev builds
+            // were published before that change, despite their semver ordering.
+            Some(v)
+                if (v.major(), v.minor(), v.patch()) == (11, 0, 0)
+                    && matches!(v.pre_release(), [AlphaNumeric(channel), Numeric(n)]
+                    if channel == "dev" || (channel == "alpha" && *n < 14)) =>
+            {
+                PatchEncoding::Sha256WithPath
+            }
+            Some(v) if v.major() >= 11 => PatchEncoding::Sha256,
+            _ => PatchEncoding::Sha256WithPath,
         }
     }
 

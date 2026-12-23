@@ -1,6 +1,8 @@
 use super::*;
 use locksmith::{ConvergeOptions, LockfileError, RegistryMetadata, WorkspaceConfig, converge};
 
+mod patch_records;
+
 #[test]
 fn a_noop_registry_rule_does_not_revalidate_unchanged_directory_ancestors() {
     let base = lock(

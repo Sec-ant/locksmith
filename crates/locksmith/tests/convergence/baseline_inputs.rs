@@ -3,6 +3,148 @@ use locksmith::{Lockfile, LockfileError, ManifestChange, converge};
 use serde_json::{Value, json};
 
 #[test]
+fn an_unchanged_workspace_dependency_uses_its_current_member_directory() {
+    for spec in ["workspace:^", "workspace:../../common/toast"] {
+        let app = json!({"name":"app","dependencies":{"toast":spec}});
+        let member = json!({"name":"toast","version":"0.1.0"});
+        let make = |pin| {
+            lock(
+                json!({".":{}, "apps/app":{"dependencies":{"toast":{"specifier":spec,"version":pin}}},
+            "common/toast":{}, "unrelated":{}}),
+                json!({}),
+            )
+        };
+        let stale = make("link:../../features/toast");
+        let installed = make("link:../../common/toast");
+        let root = json!({});
+        let changes = [
+            change(".", &root, &root),
+            change("apps/app", &app, &app),
+            change("common/toast", &member, &member),
+        ];
+        let result = converge(&stale, &installed, &changes, Default::default()).unwrap();
+        assert_eq!(
+            result.project().unwrap()["importers"]["apps/app"]["dependencies"]["toast"]["version"],
+            "link:../../common/toast"
+        );
+        assert!(
+            converge(&stale, &result, &changes, Default::default())
+                .unwrap()
+                .documents_equal(&result)
+        );
+        assert!(
+            converge(&installed, &stale, &changes, Default::default())
+                .unwrap()
+                .documents_equal(&installed)
+        );
+    }
+}
+
+#[test]
+fn omitted_workspace_manifests_do_not_disqualify_a_retained_link() {
+    let app = json!({"name":"app","dependencies":{"toast":"workspace:*"}});
+    let make = |pin| {
+        lock(
+            json!({
+                ".":{}, "apps/app":{"dependencies":{"toast":{"specifier":"workspace:*","version":pin}}},
+                "toast-v1":{"publishDirectory":"dist"}, "toast-v2":{}
+            }),
+            json!({}),
+        )
+    };
+    let v1 = json!({"name":"toast","version":"1.0.0","publishConfig":{"directory":"dist"}});
+    let v2 = json!({"name":"toast","version":"2.0.0"});
+    let root = json!({});
+    let changes = [
+        change(".", &root, &root),
+        change("apps/app", &app, &app),
+        change("toast-v2", &v2, &v2),
+        change("toast-v1", &v1, &v1),
+    ];
+    let base = make("link:../../toast-v1/dist");
+    let native = make("link:../../toast-v2");
+    for supplied in [3, 4] {
+        assert!(
+            converge(&base, &native, &changes[..supplied], Default::default())
+                .unwrap()
+                .documents_equal(&base)
+        );
+    }
+}
+
+#[test]
+fn an_updated_workspace_member_keeps_its_existing_self_link() {
+    let inputs = |leaf: &str, self_pin: &str| {
+        let manifest = json!({"name":"app","version":"1.0.0","dependencies":{"leaf":leaf},"devDependencies":{"app":"workspace:*"}});
+        let lock = lock(
+            json!({".":{}, "apps/app":{
+                "dependencies":{"leaf":{"specifier":leaf,"version":leaf}},
+                "devDependencies":{"app":{"specifier":"workspace:*","version":self_pin}}
+            }}),
+            json!({format!("leaf@{leaf}"): {}}),
+        );
+        (manifest, lock)
+    };
+    let (before, baseline) = inputs("1.0.0", "link:");
+    let (after, candidate) = inputs("2.0.0", "link:.");
+    let result = converge(
+        &baseline,
+        &candidate,
+        &[change("apps/app", &before, &after)],
+        Default::default(),
+    )
+    .unwrap();
+    let config = locksmith::WorkspaceConfig::default();
+    let manifests =
+        std::collections::BTreeMap::from([(".".into(), json!({})), ("apps/app".into(), after)]);
+    let merged = locksmith::merge(
+        &baseline,
+        &baseline,
+        &candidate,
+        Some(&locksmith::MergeContext {
+            target: locksmith::MergeTarget::Ours,
+            manifests: &manifests,
+            configuration: &config,
+            configurations: [&config; 3],
+            patches: &Default::default(),
+            registry: None,
+        }),
+    )
+    .unwrap();
+    for lock in [result, merged] {
+        let app = &lock.project().unwrap()["importers"]["apps/app"];
+        assert_eq!(app["dependencies"]["leaf"]["version"], "2.0.0");
+        assert_eq!(app["devDependencies"]["app"]["version"], "link:");
+    }
+}
+
+#[test]
+fn inferring_peer_settings_reports_a_non_boolean_recorded_value() {
+    let make = |version: &str| {
+        let lock = lock(
+            json!({".":{"dependencies":{"lib":{"specifier":version,"version":version}}}}),
+            json!({format!("lib@{version}"): {}}),
+        );
+        let mut doc = lock.project().unwrap().clone();
+        doc["settings"] = json!({"autoInstallPeers":"sometimes"});
+        parse(doc)
+    };
+    let result = converge(
+        &make("1.0.0"),
+        &make("2.0.0"),
+        &[change(
+            ".",
+            &json!({"dependencies":{"lib":"1.0.0"}}),
+            &json!({"dependencies":{"lib":"2.0.0"}}),
+        )],
+        Default::default(),
+    );
+    assert!(
+        matches!(result, Err(LockfileError::InvalidDocument(message)) if message.contains("autoInstallPeers"))
+    );
+}
+
+#[test]
 fn convergence_rejects_a_reachable_snapshot_with_an_undeclared_patch() {
     let base = lock(json!({".":{}}), json!({}));
     let candidate = lock(

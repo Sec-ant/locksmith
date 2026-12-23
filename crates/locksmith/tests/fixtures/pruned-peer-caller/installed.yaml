@@ -1,0 +1,247 @@
+importers:
+  .: {}
+  apps/archive:
+    dependencies:
+      host:
+        specifier: 2.0.0
+        version: 2.0.0
+  apps/catalog:
+    dependencies:
+      gallery:
+        specifier: 1.0.0
+        version: 1.0.0(host@2.0.0)(mode@1.0.0)(suite@1.0.0)
+  apps/feature:
+    dependencies:
+      sdk:
+        specifier: 2.0.0
+        version: 2.0.0(host@1.0.0)(mode@2.0.0)(renderer@1.0.0)(style@1.0.0)
+lockfileVersion: '9.0'
+packages:
+  sdk@2.0.0:
+    peerDependencies:
+      renderer: '1'
+    resolution:
+      integrity: sha512-B3I+3B5iKpiKwEm/bUhdAbTGVBKdAWpvGl0RbxAEvd8PmTsFXLzqzNgoNecO1/BdI4O1w9bfkOcFdpUNFy3m2Q==
+  renderer@1.0.0:
+    peerDependencies:
+      engine: '*'
+    resolution:
+      integrity: sha512-IzKTbapMnuLej4kchL/NqT8B+50AMABLR7G1w699pCoxvMxCQiHuONyIEjZGIiUxGA97iqCqd3j2cseyUTIw/A==
+  engine@3.0.0:
+    resolution:
+      integrity: sha512-wvgDumHH+1pIdIT44gmdwzUq45voaSvCKwshmw8Y5VCtpQmTXTdvryemPcwEFsTHeCEwi2eU955L9MFWci+uww==
+  relay@1.0.0:
+    resolution:
+      integrity: sha512-chR6SY37vNwJqza/LK7WM6JiPr5/N4SyfDMbpKmQW0d4oldzNg6JODn1NL8459kd01n1JLbwjrIpRmlELt8/yg==
+  suite@1.0.0:
+    peerDependencies:
+      renderer: '1'
+      extension: '*'
+    resolution:
+      integrity: sha512-EjIOZ6pw1r7XfD3i8BN1R0hOW31OSXgsld463yaBy4SbEiV5VTifwxBp6BCoOtQ0a9E23RhI+rLjHz7bCTlTwQ==
+  extension@1.0.0:
+    resolution:
+      integrity: sha512-Bf/S6MC8BU2NkOCPnat2zK0Q54PX7vdsXQPEDWJ49MUiKXlnVInOR/kxXZNjmtqf+aytjVos2d2PH23G21rLdg==
+    peerDependencies:
+      inner: '1'
+      tone: '*'
+  tone@2.0.0:
+    resolution:
+      integrity: sha512-P2pS5RHsOxN5e/XaCpWruaXtHoEplu53oTXsSO/mmJfDnraMm+u4srOyfGC9rBc6JS6TcbI0j9lW4Ynx+G2ukw==
+  engine@4.0.0:
+    resolution:
+      integrity: sha512-BW9L4pCN2+iUO/gmaAJ1pWWCEaoHTP6cCpZZKI3Gy1gkQ9leuL4ToB8Zr/HgjxojBN5FhpP6giZQNgWS+yn8dg==
+  plugin@1.0.0:
+    peerDependencies:
+      host: '*'
+    resolution:
+      integrity: sha512-evAbiaCgkpVDoBSnc/qoJF5YtgSMMUqqb0Q3JpuvPCtDIIXXaa6UgeFw0b6DfQzuuiiEcYId56kGhmlGv+9xqA==
+  host@2.0.0:
+    resolution:
+      integrity: sha512-0j9j08IpIJfbzVpJAoOYDjQlkhZZZhExhO3/cfyaMTs1vLv6R/c/f1CYsWQDQJ6xayOeMP8Jmw2G0nEvw8+jcw==
+  paint@1.0.0:
+    peerDependencies:
+      style: '*'
+    resolution:
+      integrity: sha512-0QhDIcjMxHCh0k/4qoix+WUy669FOCBfPe7LqgkXzlPXsE6MTYZ1SJLzzoFiqm0wVf7PBh9Wi9+yulOCu5IUUA==
+  style@2.0.0:
+    resolution:
+      integrity: sha512-Z7m0ssxqeqmIoSLng668oCawfOpkAmUihKjYiu8Ojsi4TZPbrZbgYArmvoFgh6cA+Z0fp2sjTKkab6O9iDk3UA==
+  inner@1.0.0:
+    resolution:
+      integrity: sha512-JKXldUvpWQkVHF25eSc5+vSVwrOh/NjE8aZ+Tb8JTsPudRmEMOEtMmwmkS3hxtv/puHe2khCCZNskg2Z4ujZvw==
+    peerDependencies:
+      suite: '1'
+  meter@1.0.0:
+    peerDependencies:
+      mode: '*'
+    resolution:
+      integrity: sha512-kX4OOdXUMP4pODU8HTHj5uEZHW6p1cfA46yq8oP9bW328OCeMhTcbUUz6R7a72LHNt0i/l0SdY1Nm5dumcDI+w==
+  mode@1.0.0:
+    resolution:
+      integrity: sha512-NLX/67/J8teAHshouavBqzft7J9JFIw+23MAiRyiUHlGcdxq/4gAnOK+J0yucvz2AHn6hACur+9bgYBoBgCdbw==
+  engine@2.0.0:
+    resolution:
+      integrity: sha512-eSA7XoVOaS4iyY8h5DGUTTP3+aLNef6lYEIGUiBD2qUsLufL2yCj6Vbw5oQVrSFbPzM8938BMd84iBVnVjr9hw==
+  host@1.0.0:
+    resolution:
+      integrity: sha512-yIjDGUg3aJfckRghnopNfSyKfa/DaEvdoyZem5nScVGyiN0DwbGhMQ+i1Ze/o+lwepGPWm9qt78bIyCATDDaug==
+  tone@1.0.0:
+    resolution:
+      integrity: sha512-/NE2eHZGvCxpDWSmGov6SLU3ut5+VC8qPNAIDJrWpdRmZFfBE+pctM5T4X8xBQ6x1AzHrWrIwoS5Dm1zherPQw==
+  style@1.0.0:
+    resolution:
+      integrity: sha512-jEQoYVWis0P+EtLk19jJKK3QUaCHBUX6QSSKYca6u3jorPNJ/I3MCDVUpM6FTAUlOzlMK3QEezw5QtzVgBb0+w==
+  mode@2.0.0:
+    resolution:
+      integrity: sha512-t2RZ18t46kL8X0v087gw7UVYT+7NV3q6VCZc4dEInfiTpp5fCTL9GNEP/p1qX/o6VrYjBVhsIUJu3wYv8Y6eMg==
+  engine@1.0.0:
+    resolution:
+      integrity: sha512-iWLwLYDiTA3fRSLnIMKZZ91PGCKhtgN/yEcbWMP8OX86TsjzdDiPr1Xr3ckdfYWYTYW8io9AeGW1xwIUHsi0FA==
+  gallery@1.0.0:
+    peerDependencies:
+      suite: '1'
+    resolution:
+      integrity: sha512-uzE9NW9LIZUjf2FSBurq/esLSrSQXkP1bXxdApJnsRBmKhN5Crn7byySwnH0clMuBp80lJPtHDasX+hXqu1+DA==
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+snapshots:
+  sdk@2.0.0(host@1.0.0)(mode@2.0.0)(renderer@1.0.0)(style@1.0.0):
+    dependencies:
+      relay: 1.0.0(host@1.0.0)(mode@2.0.0)
+      renderer: 1.0.0(engine@3.0.0)
+    transitivePeerDependencies:
+    - host
+    - mode
+    - style
+  renderer@1.0.0(engine@3.0.0):
+    dependencies:
+      engine: 3.0.0
+  engine@3.0.0: {}
+  relay@1.0.0(host@1.0.0)(mode@2.0.0):
+    dependencies:
+      gallery: 1.0.0(host@1.0.0)(mode@2.0.0)(suite@1.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@1.0.0)(renderer@1.0.0)(style@2.0.0)
+    transitivePeerDependencies:
+    - host
+    - mode
+  suite@1.0.0(extension@1.0.0)(host@1.0.0)(renderer@1.0.0)(style@2.0.0):
+    dependencies:
+      paint: 1.0.0(style@2.0.0)
+      plugin: 1.0.0(host@1.0.0)
+      renderer: 1.0.0(engine@2.0.0)
+      extension: 1.0.0(inner@1.0.0)(tone@2.0.0)
+    transitivePeerDependencies:
+    - host
+    - style
+  extension@1.0.0(inner@1.0.0)(tone@2.0.0):
+    dependencies:
+      inner: 1.0.0(host@2.0.0)(mode@1.0.0)(suite@1.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@2.0.0)(renderer@1.0.0)(style@2.0.0)
+      tone: 2.0.0
+  tone@2.0.0: {}
+  suite@1.0.0(extension@1.0.0)(host@2.0.0)(renderer@1.0.0)(style@2.0.0):
+    dependencies:
+      paint: 1.0.0(style@2.0.0)
+      plugin: 1.0.0(host@2.0.0)
+      renderer: 1.0.0(engine@4.0.0)
+      extension: 1.0.0(inner@1.0.0)(tone@2.0.0)
+    transitivePeerDependencies:
+    - host
+    - style
+  renderer@1.0.0(engine@4.0.0):
+    dependencies:
+      engine: 4.0.0
+  engine@4.0.0: {}
+  plugin@1.0.0(host@2.0.0):
+    dependencies:
+      host: 2.0.0
+  host@2.0.0: {}
+  paint@1.0.0(style@2.0.0):
+    dependencies:
+      style: 2.0.0
+  style@2.0.0: {}
+  inner@1.0.0(host@2.0.0)(mode@1.0.0)(suite@1.0.0):
+    dependencies:
+      meter: 1.0.0(mode@1.0.0)
+      plugin: 1.0.0(host@2.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@2.0.0)(renderer@1.0.0)(style@2.0.0)
+    transitivePeerDependencies:
+    - host
+    - mode
+  meter@1.0.0(mode@1.0.0):
+    dependencies:
+      mode: 1.0.0
+  mode@1.0.0: {}
+  renderer@1.0.0(engine@2.0.0):
+    dependencies:
+      engine: 2.0.0
+  engine@2.0.0: {}
+  plugin@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+  host@1.0.0:
+    dependencies:
+      backup: suite@1.0.0(extension@1.0.0)(host@2.0.0)(renderer@1.0.0)(style@1.0.0)
+  suite@1.0.0(extension@1.0.0)(host@2.0.0)(renderer@1.0.0)(style@1.0.0):
+    dependencies:
+      paint: 1.0.0(style@1.0.0)
+      plugin: 1.0.0(host@2.0.0)
+      renderer: 1.0.0(engine@1.0.0)
+      extension: 1.0.0(inner@1.0.0)(tone@1.0.0)
+    transitivePeerDependencies:
+    - host
+    - style
+  extension@1.0.0(inner@1.0.0)(tone@1.0.0):
+    dependencies:
+      inner: 1.0.0(host@1.0.0)(mode@2.0.0)(suite@1.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@1.0.0)(renderer@1.0.0)(style@2.0.0)
+      tone: 1.0.0
+  tone@1.0.0: {}
+  inner@1.0.0(host@1.0.0)(mode@2.0.0)(suite@1.0.0):
+    dependencies:
+      meter: 1.0.0(mode@2.0.0)
+      plugin: 1.0.0(host@1.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@1.0.0)(renderer@1.0.0)(style@1.0.0)
+    transitivePeerDependencies:
+    - host
+    - mode
+  suite@1.0.0(extension@1.0.0)(host@1.0.0)(renderer@1.0.0)(style@1.0.0):
+    dependencies:
+      paint: 1.0.0(style@1.0.0)
+      plugin: 1.0.0(host@1.0.0)
+      renderer: 1.0.0(engine@2.0.0)
+      extension: 1.0.0(inner@1.0.0)(tone@1.0.0)
+    transitivePeerDependencies:
+    - host
+    - style
+  paint@1.0.0(style@1.0.0):
+    dependencies:
+      style: 1.0.0
+  style@1.0.0: {}
+  meter@1.0.0(mode@2.0.0):
+    dependencies:
+      mode: 2.0.0
+  mode@2.0.0: {}
+  renderer@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: 1.0.0
+  engine@1.0.0: {}
+  gallery@1.0.0(host@1.0.0)(mode@2.0.0)(suite@1.0.0):
+    dependencies:
+      meter: 1.0.0(mode@2.0.0)
+      plugin: 1.0.0(host@1.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@1.0.0)(renderer@1.0.0)(style@1.0.0)
+    transitivePeerDependencies:
+    - host
+    - mode
+  gallery@1.0.0(host@2.0.0)(mode@1.0.0)(suite@1.0.0):
+    dependencies:
+      meter: 1.0.0(mode@1.0.0)
+      plugin: 1.0.0(host@2.0.0)
+      suite: 1.0.0(extension@1.0.0)(host@2.0.0)(renderer@1.0.0)(style@2.0.0)
+    transitivePeerDependencies:
+    - host
+    - mode

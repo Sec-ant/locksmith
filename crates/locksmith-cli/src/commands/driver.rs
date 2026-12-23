@@ -1,6 +1,7 @@
 //! Non-interactive Git low-level merge driver and setup helper for pnpm lockfiles.
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::BTreeSet,
     env,
     io::{self, Write},
@@ -36,7 +37,7 @@ fn project_conflicts(
             Members::new_with_depth(project, depth, Path::new(prefix))
                 .map_err(|e| format!("{prefix}pnpm-workspace.yaml: {e}"))?,
         );
-        for file in workspace::file_inputs_with_depth(&project.config, depth)? {
+        for file in workspace::file_inputs_with_depth(project, depth)? {
             inputs.insert(workspace::repo_relative(prefix, &file, depth)?);
         }
     }
@@ -279,24 +280,20 @@ pub(super) fn run(args: &DriverRunArgs, workspace_root: Option<&Path>, ui: &Ui) 
 
 /// A source can witness published records when its hook sees the same inputs.
 /// Importers use the declarations produced by executing the target hook.
-fn check_hook_declarations(
+fn missing_hook_record<'a>(
     result: &Lockfile,
-    sources: &Sources,
     context: &MergeContext<'_>,
-    revisions: &[String; 3],
-    merged_tree: &str,
-    lock_path: &str,
     hooks: &crate::hooks::Hooks,
-) -> Result<()> {
-    let Some(project) = result.project() else {
-        return Ok(());
-    };
-    let hook = &context.configuration.resolution.pnpmfile_checksum;
+    witnesses: impl FnOnce(&serde_json::Value) -> Result<Vec<&'a serde_json::Value>>,
+) -> Result<Option<String>> {
+    let project = result
+        .project()
+        .expect("contextual merge produced a project");
     if !context.configuration.resolution.has_pnpmfile() {
         if project.get("pnpmfileChecksum").is_some() {
             return Err("source for the recorded pnpmfile is unavailable; merge with the effective workspace declarations".into());
         }
-        return Ok(());
+        return Ok(None);
     };
     if !context
         .configuration
@@ -311,43 +308,12 @@ fn check_hook_declarations(
             .configuration
             .has_identity_pnpmfile(project.get("pnpmfileChecksum"))
     {
-        return Ok(());
+        return Ok(None);
     }
-    let parsed;
-    let locks = match sources {
-        Sources::Parsed(locks) => locks.each_ref().map(Some),
-        Sources::Yaml(text) => {
-            parsed = text.each_ref().map(|yaml| Lockfile::parse(yaml).ok());
-            parsed.each_ref().map(Option::as_ref)
-        }
-    };
-    let inputs = crate::hooks::ParentInputs::new(context.configuration);
-    let mut witnesses = Vec::new();
-    for ((lock, config), revision) in locks.into_iter().zip(context.configurations).zip(revisions) {
-        let Some(source) = lock.and_then(Lockfile::project) else {
-            continue;
-        };
-        if &config.resolution.pnpmfile_checksum != hook
-            || source["pnpmfileChecksum"] != project["pnpmfileChecksum"]
-        {
-            continue;
-        }
-        if inputs
-            .witness(
-                source.get("pnpmfileChecksum"),
-                revision,
-                merged_tree,
-                lock_path,
-                || Ok(config),
-            )?
-            .is_some()
-        {
-            witnesses.push(source);
-        }
-    }
+    let witnesses = witnesses(&project["pnpmfileChecksum"])?;
     // A readPackage hook can also rewrite a published package's children.
     // Records from a side with different inputs cannot witness those edges.
-    if witnesses.len() < locks.len() {
+    if witnesses.len() < 3 {
         for section in ["packages", "snapshots"] {
             for (id, record) in project[section].as_object().into_iter().flatten() {
                 if !witnesses.iter().any(|w| {
@@ -359,37 +325,120 @@ fn check_hook_declarations(
                         }
                     })
                 }) {
-                    return Err(format!(
+                    return Ok(Some(format!(
                         "pnpmfile may transform {section} / {id}; merge with the effective workspace declarations and verified package records"
-                    )
-                    .into());
+                    )));
                 }
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+struct HookWitnesses<'a> {
+    locks: [Option<Cow<'a, Lockfile>>; 3],
+    inputs: crate::hooks::ParentInputs<'a>,
+    eligible: [OnceCell<Result<bool>>; 3],
+}
+
+impl<'a> HookWitnesses<'a> {
+    fn new(sources: &'a Sources, context: &MergeContext<'a>) -> Self {
+        let locks = match sources {
+            Sources::Parsed(locks) => locks.each_ref().map(|lock| Some(Cow::Borrowed(lock))),
+            // Recovery can leave one input ambiguous. The other sources
+            // must use the same patch identities as contextual resolution.
+            Sources::Yaml(text) => [0, 1, 2].map(|side| {
+                Lockfile::parse_for_pnpm(
+                    &text[side],
+                    context.configurations[side].pnpm_version.as_ref(),
+                )
+                .ok()
+                .map(Cow::Owned)
+            }),
+        };
+        Self {
+            locks,
+            inputs: crate::hooks::ParentInputs::new(context.configuration),
+            eligible: Default::default(),
+        }
+    }
+
+    fn matching(
+        &self,
+        checksum: &serde_json::Value,
+        context: &MergeContext<'_>,
+        revisions: &[String; 3],
+        merged_tree: &str,
+        lock_path: &str,
+    ) -> Result<Vec<&serde_json::Value>> {
+        let mut witnesses = Vec::new();
+        for (side, ((lock, config), revision)) in self
+            .locks
+            .iter()
+            .zip(context.configurations)
+            .zip(revisions)
+            .enumerate()
+        {
+            let Some(source) = lock.as_deref().and_then(Lockfile::project) else {
+                continue;
+            };
+            if config.resolution.pnpmfile_checksum
+                != context.configuration.resolution.pnpmfile_checksum
+                || source["pnpmfileChecksum"] != *checksum
+            {
+                continue;
+            }
+            let eligible = self.eligible[side].get_or_init(|| {
+                self.inputs
+                    .witness(
+                        source.get("pnpmfileChecksum"),
+                        revision,
+                        merged_tree,
+                        lock_path,
+                        || Ok(config),
+                    )
+                    .map(|config| config.is_some())
+            });
+            if *eligible.as_ref().map_err(|error| error.to_string())? {
+                witnesses.push(source);
+            }
+        }
+        Ok(witnesses)
+    }
 }
 
 fn verified_text<'a>(
     (yaml, lock): (&'a str, Lockfile),
-    [_, ours, theirs]: &[Lockfile; 3],
+    parents: &[Lockfile; 3],
     context: &MergeContext<'_>,
     project: &Project,
     read_linked: impl Fn(&str) -> std::result::Result<Option<serde_json::Value>, LockfileError>,
     ui: &Ui,
-) -> Option<&'a str> {
-    match context.accepts_candidate(&lock, [ours, theirs], read_linked) {
-        Ok(true) => {}
-        Ok(false) => return None,
+) -> Result<Option<Cow<'a, str>>> {
+    let resolved = match context.resolve_candidate(&lock, parents.each_ref(), read_linked) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => return Ok(None),
         Err(reason) => {
             ui.verbose(format!("Git's text merge needs resolution: {reason}"));
-            return None;
+            return Ok(None);
+        }
+    };
+    if Policy::from_configuration(context.configuration)
+        .check_peers(&project.config, &resolved, context.manifests, ui)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    match resolved {
+        Cow::Borrowed(_) => {
+            ui.verbose("using Git's text merge after workspace validation");
+            Ok(Some(Cow::Borrowed(yaml)))
+        }
+        Cow::Owned(folded) => {
+            ui.verbose("reused target subtrees in Git's validated text merge");
+            Ok(Some(Cow::Owned(folded.to_yaml(Default::default())?)))
         }
     }
-    Policy::from_configuration(context.configuration)
-        .check_peers(&project.config, &lock, context.manifests, ui)
-        .ok()?;
-    Some(yaml)
 }
 
 fn resolve<'a>(
@@ -431,7 +480,13 @@ fn resolve<'a>(
     let (locks, candidate) = std::thread::scope(|scope| -> Result<_> {
         let worker = candidate
             .map(|yaml| scope.spawn(move || Lockfile::parse(yaml).ok().map(|lock| (yaml, lock))));
-        let locks = Sources::read(files)?;
+        let locks = Sources::read(
+            files,
+            sources
+                .each_ref()
+                .map(|source| source.pnpm_version.as_ref()),
+            None,
+        )?;
         let parsed = worker.and_then(|job| job.join().expect("lockfile parser panicked"));
         Ok((locks, parsed))
     })?;
@@ -509,10 +564,9 @@ fn resolve<'a>(
         workspace::linked::tracked(&mut blobs.borrow_mut(), &tree, prefix, depth, id)
     });
     if let (Some(text), Sources::Parsed(parents)) = (candidate, &locks)
-        && let Some(yaml) = verified_text(text, parents, &context, &project, &read_linked, ui)
+        && let Some(yaml) = verified_text(text, parents, &context, &project, &read_linked, ui)?
     {
-        ui.verbose("using Git's text merge after workspace validation");
-        return Ok(Cow::Borrowed(yaml));
+        return Ok(yaml);
     }
     let mut settings = None;
     let mut credentials = None;
@@ -537,16 +591,34 @@ fn resolve<'a>(
                 credentials: credentials.as_deref(),
             },
         ));
+    let parents = OnceCell::new();
+    let check_publications = |result: &Lockfile| {
+        missing_hook_record(result, &context, &hooks, |checksum| {
+            parents
+                .get_or_init(|| HookWitnesses::new(&locks, &context))
+                .matching(checksum, &context, revisions, &tree, path)
+        })
+    };
+    let accepts_fold = |result: &Lockfile| {
+        check_publications(result)
+            .map(|missing| missing.is_none())
+            .map_err(|error| LockfileError::WorkspaceInput(error.to_string()))
+    };
+    let accepts_fold = hooks
+        .reads_packages()
+        .then_some(&accepts_fold as &locksmith::FoldPublicationCheck<'_>);
+    let root = env::current_dir()?.join(prefix);
     let result = crate::resolution::merge_with_context(
-        &merge,
         &context,
         &project.config,
         &hooks,
         network,
-        (&env::current_dir()?.join(prefix), read_linked),
         ui,
+        |context| merge.merge_with_verified_subtrees(context, &root, &read_linked, accepts_fold),
     )?;
-    check_hook_declarations(&result, &locks, &context, revisions, &tree, path, &hooks)?;
+    if let Some(missing) = check_publications(&result)? {
+        return Err(missing.into());
+    }
     hooks.check_lock(&result)?;
     Ok(Cow::Owned(
         result.to_yaml(locksmith::FormatOptions::default())?,

@@ -4,6 +4,54 @@ use locksmith::{FormatOptions, WorkspaceConfig};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn v13_runtime_pins_and_tool_flags_follow_the_recorded_pnpm_format() {
+    for (version, spec, reference, tool) in [
+        ("12.29.0", "runtime:24.6.0", "runtime:24.6.0", false),
+        ("12.30.0", "runtime:24.6.0", "tool:24.6.0", true),
+        ("12.30.1", "tool:24.6.0", "tool:24.6.0", true),
+        ("12.30.1", "runtime:24.6.0", "runtime:24.6.0", false),
+    ] {
+        let mut manifest = json!({"devEngines":{"runtime":{
+            "name":"node","version":"24.6.0","onFail":"download"
+        }},"devDependencies":{"cli":"1.0.0"}});
+        let mut cli = json!("1.0.0");
+        if tool {
+            cli = json!({"specifier":"1.0.0","tool":true});
+            manifest["dependenciesMeta"] = json!({"cli":{"tool":true}});
+        }
+        let source = lock(json!({"lockfileVersion":"13.0","settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+            "dedupePeerDependents":true,"excludeLinksFromLockfile":false,"linkWorkspacePackages":false
+        },"projects":{".":{"devDependencies":{"node":spec,"cli":cli}}},"packages":{
+            format!("node@{reference}"):{"version":"24.6.0","resolution":{"type":"variations","variants":[]}},
+            "cli@1.0.0":{"integrity":"sha512-cli"}
+        }}));
+        let cfg = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"}}),
+            &version.parse().unwrap(),
+        )
+        .unwrap();
+        let check = |m| {
+            source.validate_workspace(
+                &BTreeMap::from([(".".into(), m)]),
+                &BTreeSet::new(),
+                &cfg,
+                &BTreeMap::new(),
+                Default::default(),
+                |_| Ok(None),
+            )
+        };
+        check(manifest.clone()).unwrap();
+        let project = &source.project().unwrap()["importers"]["."];
+        assert_eq!(project["devDependencies"]["node"]["version"], reference);
+        assert_eq!(project["dependenciesMeta"]["cli"]["tool"] == true, tool);
+        roundtrip(&source);
+        manifest["devEngines"]["runtime"]["version"] = "22.0.0".into();
+        assert!(check(manifest).is_err());
+    }
+}
+
+#[test]
 fn project_references_infer_workspace_catalog_alias_and_injected_versions() {
     let input = lock(json!({
         "lockfileVersion":"13.0",

@@ -1,0 +1,120 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  mask: ^2.0.0
+
+packageExtensionsChecksum: sha256-mmxUA4H7QaS2EWqs5htriJKKRDuLTspyLyoujfDyhJo=
+
+pnpmfileChecksum: sha256-U7Y29JqYx7tsFzdP2M9NNaW8OIj19m/dF2/4vEImBuY=
+
+importers:
+
+  .: {}
+
+  apps/anchor:
+    dependencies:
+      badge-anchor:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  apps/app:
+    dependencies:
+      container:
+        specifier: 1.0.0
+        version: 1.0.0
+      img-tool:
+        specifier: 1.0.0
+        version: 1.0.0
+      mask:
+        specifier: ^2.0.0
+        version: 2.0.0
+      runtime:
+        specifier: ^2.0.0
+        version: 2.0.0
+
+  apps/preview:
+    dependencies:
+      badge:
+        specifier: ^1.0.0
+        version: 1.1.0
+
+packages:
+
+  badge-anchor@1.0.0:
+    resolution: {integrity: sha512-31TuA0zPfg2EJkM7PocnKhyGPaITYIUTuu4RLUftzwQCxytuvEzLAS2IM+23/rn1psfjh3KaxRS97H7Ss0Pimg==}
+
+  badge@1.0.0:
+    resolution: {integrity: sha512-AqCqjvUaQI3tJ4l1ypC3lcWcwABKv+6gj8uwy85wPJ+rd2QigVHaHW2OePxAXxtgmhqomO1OdLPYegTYXZvRcg==}
+
+  badge@1.1.0:
+    resolution: {integrity: sha512-QRKcjnUtk8Z2gEIZ59ihi//QoR/Q1+t3C+iQrnhMk85TQmc3okwkiV5MNSz2RPEHSw0hxDvkrtYezFdrV+yLGg==}
+
+  bin-helper@1.0.0:
+    resolution: {integrity: sha512-rciOnO3MN88gEsGJB400/y7dO/nYtr6XzwrPI7qFPiDP6vlUTT5dyBxUvKUI3lcAKcex0BfSG4RgA+nwS8G8oA==}
+
+  color-client@1.0.0:
+    resolution: {integrity: sha512-1sGoLBW89n5J480QzP6d9LMlEOJzSw66DAAQpSAPwBxYz0cwvM5Ltwflgpon5pdxIiS7b3cMKDS+2advqu78Aw==}
+    peerDependencies:
+      color: ^1
+    peerDependenciesMeta:
+      color:
+        optional: true
+
+  container@1.0.0:
+    resolution: {integrity: sha512-BmksADgTtMTzrJjOCUhbRT4+zth7a0jgXe/TYyOuGKNKshFjELOg1gTko6jZ/R3tWRnHgN8R+ImIMB8gfMfFow==}
+
+  img-tool@1.0.0:
+    resolution: {integrity: sha512-WNlquQKYHSQNt4MxUcfKsIwNd2nHCE1FF2SK4+W10OtxDpIYSjr8RJ+QHAkzsSaE+s0iKCnQlhkCOBqvR6GDFQ==}
+
+  mask@2.0.0:
+    resolution: {integrity: sha512-4OzgJPEFOhdKky/ZLggHf3qcv32ySgoH1Ky97jJwbrrAlPZdUUSDXPA4qx8m+bwPvCNQW6pbXGcmbzNuk3NQsQ==}
+
+  native-agent@2.0.0:
+    resolution: {integrity: sha512-VgLCIHkCkqF3tgXVhQ43A7avI+WWrhC25FxrKy2h6V6kMdBFNmiq3de4QLjgX5MYfZRE+FYfIOd1TejxBeYZtQ==}
+
+  runtime@2.0.0:
+    resolution: {integrity: sha512-yuKxcAd34td+mlagDdmyjtJf/dRUV6NntgeAwqezfd8eN13rknufuHD4bTuV01iVGiVXjKjHRjWXJT/L2JGR9g==}
+
+snapshots:
+
+  badge-anchor@1.0.0:
+    dependencies:
+      badge: 1.0.0
+
+  badge@1.0.0: {}
+
+  badge@1.1.0: {}
+
+  bin-helper@1.0.0: {}
+
+  color-client@1.0.0: {}
+
+  container@1.0.0:
+    dependencies:
+      runtime: 2.0.0
+    optionalDependencies:
+      bin-helper: 1.0.0
+    transitivePeerDependencies:
+      - color
+
+  img-tool@1.0.0:
+    dependencies:
+      bin-helper: 1.0.0
+
+  mask@2.0.0: {}
+
+  native-agent@2.0.0:
+    dependencies:
+      color-client: 1.0.0
+    transitivePeerDependencies:
+      - color
+
+  runtime@2.0.0:
+    dependencies:
+      native-agent: 2.0.0
+    transitivePeerDependencies:
+      - color

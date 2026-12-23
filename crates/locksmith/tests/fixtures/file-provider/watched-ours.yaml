@@ -1,0 +1,84 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  host@1.0.0>engine: file:assets/engine.tgz
+  relay>engine: file:assets/engine.tgz
+
+importers:
+
+  .: {}
+
+  apps/new:
+    dependencies:
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  apps/stable:
+    dependencies:
+      anchor:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+      observer:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  anchor@1.0.0:
+    resolution: {integrity: sha512-GfdBZ+7f02wvledA0N0l4KASWj/YR5JRA/2L+2GmGTU+y+O4MFoNriMJgEaDfCVNgU3ML8cwy4YFa16mXkEEXA==}
+    peerDependencies:
+      host: ^1
+
+  engine@1.0.0:
+    resolution: {integrity: sha512-VVuBpoLaV26L5Z6DwYzjpAysjiyox6kx2f+2rMJ3PoVXjOVNQ23eV4DW76nUMYsMMIojNe8SX/3/ZT2z8JYBZA==}
+
+  engine@file:assets/engine.tgz:
+    resolution: {integrity: sha512-rBnYd5fVhjyMNLLmeCQVPRxuwCEIX+FZZsF1WoyYRqRTiF2aZx6rAXs58nf8MH+nnMY7UGfo3mHOg9LKIyGw9w==, tarball: file:assets/engine.tgz}
+    version: 1.0.0
+
+  host@1.0.0:
+    resolution: {integrity: sha512-29YdQtARVxCkTTVaWE+t/iSRT/lGLmHB4PjGwUWn6DVMufz3J+A1yccVJmmQ/zIxtYb9ZRcHV95/mH6pQC2PSg==}
+
+  observer@1.0.0:
+    resolution: {integrity: sha512-j4wERlA2Sc0qXAHAS296TJ5+xL2x7BF5NDinIeHJGn4kvcQVW3SayFyKSCZ3Y79NThA5rhLCGeywTOQR1YHrqQ==}
+
+  relay@1.0.0:
+    resolution: {integrity: sha512-IrG42KAYTB3P/QVnZrx1tD/Z4AENvqO8y52YCrvKrbQuIy/F5W4b0m9gcBuzmnyc8EGiPuSX3BFP6Yb60KRt3Q==}
+
+  widget@1.0.0:
+    resolution: {integrity: sha512-Nr3l39pyz6h9LCXCyoOawYQE6ZMuie+Q9xwWMd3/M261/2pW+Di36qQHKHROCK4+BTdYCvLbTZ03O7lFZJQGQA==}
+    peerDependencies:
+      engine: ^1.0.0
+
+snapshots:
+
+  anchor@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+
+  engine@1.0.0: {}
+
+  engine@file:assets/engine.tgz: {}
+
+  host@1.0.0:
+    dependencies:
+      engine: file:assets/engine.tgz
+      widget: 1.0.0(engine@1.0.0)
+
+  observer@1.0.0:
+    dependencies:
+      relay: 1.0.0
+
+  relay@1.0.0:
+    dependencies:
+      engine: file:assets/engine.tgz
+
+  widget@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: file:assets/engine.tgz

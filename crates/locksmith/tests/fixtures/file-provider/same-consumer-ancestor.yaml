@@ -1,0 +1,52 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  host@1.0.0>engine: file:assets/engine.tgz
+
+importers:
+
+  .: {}
+
+  apps/new:
+    dependencies:
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  apps/stable:
+    dependencies:
+      observer:
+        specifier: 1.0.0
+        version: 1.0.0(engine@1.0.0)
+
+packages:
+
+  engine@1.0.0:
+    resolution: {integrity: sha512-VVuBpoLaV26L5Z6DwYzjpAysjiyox6kx2f+2rMJ3PoVXjOVNQ23eV4DW76nUMYsMMIojNe8SX/3/ZT2z8JYBZA==}
+
+  observer@1.0.0:
+    resolution: {integrity: sha512-vRFemP/yEo8mhOc3pTBiXXhLg7IZ5xmLGWLifCrxB+m3ddxkD27Cyddh1UbA/qfUDSfYbBGccJG91MBIAm/Baw==}
+
+  widget@1.0.0:
+    resolution: {integrity: sha512-Nr3l39pyz6h9LCXCyoOawYQE6ZMuie+Q9xwWMd3/M261/2pW+Di36qQHKHROCK4+BTdYCvLbTZ03O7lFZJQGQA==}
+    peerDependencies:
+      engine: ^1.0.0
+
+snapshots:
+
+  engine@1.0.0: {}
+
+  observer@1.0.0(engine@1.0.0):
+    dependencies:
+      widget: 1.0.0(engine@1.0.0)
+    transitivePeerDependencies:
+      - engine
+
+  widget@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: 1.0.0

@@ -411,6 +411,103 @@ fn validate_detects_added_changed_and_removed_package_extensions() {
 }
 
 #[test]
+fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
+    let repo = Repo::new();
+    let version = "12.30.1";
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.30.1"}"#);
+    let patch = "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+new\n";
+    let hash = "39d1d17e986e1d5203cab3cb5cf582396a95b3b12c3d7ae535677c53afca149c";
+    repo.write("pnpm-workspace.yaml","packages: []\npatchedDependencies:\n  rules:\n    'lib@1.2+build': {path: lib.patch, unused: warn}\n");
+    repo.write("lib.patch", patch);
+    let doc = json!({"lockfileVersion":"9.0","importers":{".":{}},"patchedDependencies":{"lib@1.2+build":hash}});
+    repo.write(
+        "pnpm-lock.yaml",
+        &with_recorded_manager(version, &doc.to_string()),
+    );
+    repo.commit("record a detailed patch rule");
+    let result = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(result.status.success(), "{}", report(&result));
+    repo.write("lib.patch", &patch.replace("+new", "+changed"));
+    let result = repo.cmd(CLI, &["converge", "HEAD"]);
+    assert!(
+        !result.status.success() && report(&result).contains("lib.patch"),
+        "{}",
+        report(&result)
+    );
+}
+
+#[test]
+fn explicit_runner_decodes_compact_patches_before_inspecting_or_validating() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let compact = json!({"lockfileVersion":"13.0","settings":{"patchedDependencies":{
+        "lib@>=1.0.0 <1.0.9007199254740991":"outer",
+        "lib@>=1.0.1 <1.0.9007199254740990":"inner"
+    }},"projects":{".":{"dependencies":{"lib":"1.1.0"}}},"packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}});
+    for yaml in [
+        compact.to_string(),
+        with_recorded_manager("12.29.0", &compact.to_string()),
+    ] {
+        write_input(root, "pnpm-lock.yaml", yaml);
+        for command in ["validate", "inspect"] {
+            for (runner, ok) in [("12.29.0", false), ("12.30.1", true)] {
+                let result = Command::new(CLI)
+                    .current_dir(root)
+                    .args([command, "--pnpm-version", runner])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    result.status.success(),
+                    ok,
+                    "{command} {runner}: {}",
+                    report(&result)
+                );
+                if !ok {
+                    assert!(report(&result).contains("competing patches"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_validation_uses_the_full_pnpm_version_for_patch_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let doc = json!({"lockfileVersion":"9.0",
+        "patchedDependencies":{"lib@>=1.0.0 <1.0.9007199254740991":"selected"},
+        "importers":{".":{"dependencies":{"lib":{"specifier":"1.1.0","version":"1.1.0"}}}},
+        "packages":{"lib@1.1.0":{"resolution":{}}},"snapshots":{"lib@1.1.0":{}}
+    });
+    for text in [
+        doc.to_string(),
+        with_recorded_manager("12.29.0", &doc.to_string()),
+    ] {
+        write_input(root, "pnpm-lock.yaml", text);
+        for (args, status) in [
+            (&["validate"][..], 1),
+            (&["validate", "--pnpm-version", "12.29.0"], 1),
+            (&["validate", "--pnpm-version", "12.30.1"], 0),
+        ] {
+            let output = Command::new(CLI)
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "{args:?}: {}",
+                report(&output)
+            );
+            if status == 1 {
+                assert!(report(&output).contains("patchedDependencies"));
+            }
+        }
+    }
+}
+
+#[test]
 fn validate_compares_patch_declarations_and_contents() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

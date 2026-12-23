@@ -64,35 +64,8 @@ impl WorkspaceConfig {
             {
                 continue;
             }
-            // The manifest describes dependency ranges. Only the installed lock can
-            // witness an existing peer/patch binding for the same artifact.
-            let witness = installed["snapshots"].get(key);
-            if key != release
-                || record.get("transitivePeerDependencies").is_some()
-                || witness.is_some_and(|s| s.get("transitivePeerDependencies").is_some())
-            {
-                if witness.is_none()
-                    || doc["packages"][release]["resolution"]
-                        != installed["packages"][release]["resolution"]
-                {
-                    return Err(vec![unwitnessed_record("snapshots", key)]);
-                }
-                if !installed_instance {
-                    let peers = bindings.get_or_insert_with(|| {
-                        crate::peer::Merger::new([Some(installed), Some(doc), None])
-                    });
-                    let scope = BTreeMap::new();
-                    if patch::hash_in_key(key).is_some()
-                        || record.get("transitivePeerDependencies")
-                            != witness.and_then(|s| s.get("transitivePeerDependencies"))
-                        || peers
-                            .binding_context(0, key, &scope)
-                            .zip(peers.binding_context(1, key, &scope))
-                            .is_none_or(|(a, b)| a != b)
-                    {
-                        return Err(vec![unwitnessed_record("snapshots", key)]);
-                    }
-                }
+            if !native_peer_context(doc, installed, key, installed_instance, &mut bindings) {
+                return Err(vec![unwitnessed_record("snapshots", key)]);
             }
             required.entry(release).or_default().push(key);
         }
@@ -126,6 +99,175 @@ impl WorkspaceConfig {
             Ok(())
         } else {
             Err(requests)
+        }
+    }
+}
+
+// A publication describes declarations; only the original lock records the
+// concrete peer/patch identity selected during this installation.
+fn native_peer_context<'a>(
+    doc: &'a Value,
+    installed: &'a Value,
+    key: &str,
+    installed_instance: bool,
+    bindings: &mut Option<crate::peer::Merger<'a>>,
+) -> bool {
+    let release = pin::package_key(key);
+    let before = installed["snapshots"].get(key);
+    let record = &doc["snapshots"][key];
+    if key == release
+        && record.get("transitivePeerDependencies").is_none()
+        && before.is_none_or(|r| r.get("transitivePeerDependencies").is_none())
+    {
+        return true;
+    }
+    if before.is_none()
+        || doc["packages"][release]["resolution"] != installed["packages"][release]["resolution"]
+    {
+        return false;
+    }
+    if installed_instance {
+        return true;
+    }
+    if patch::hash_in_key(key).is_some()
+        || record.get("transitivePeerDependencies")
+            != before.and_then(|r| r.get("transitivePeerDependencies"))
+    {
+        return false;
+    }
+    let peers = bindings
+        .get_or_insert_with(|| crate::peer::Merger::new([Some(installed), Some(doc), None]));
+    let scope = BTreeMap::new();
+    peers
+        .binding_context(0, key, &scope)
+        .zip(peers.binding_context(1, key, &scope))
+        .is_some_and(|(a, b)| a == b)
+}
+
+/// Evidence available when recovery considers reusing a locked record under
+/// the target workspace's readPackage hook.
+pub(crate) struct HookWitness<'a> {
+    pub(crate) installed: &'a Value,
+    selections: Option<&'a graph::PeerSelections>,
+    config: &'a WorkspaceConfig,
+    registry: Option<&'a RegistryMetadata>,
+    rules: manifest::Overrides<'a>,
+}
+
+impl<'a> HookWitness<'a> {
+    pub(crate) fn new(
+        lock: &'a crate::Lockfile,
+        config: &'a WorkspaceConfig,
+        registry: Option<&'a RegistryMetadata>,
+    ) -> Self {
+        let installed = lock.project().expect("native project witness");
+        Self {
+            installed,
+            selections: lock.peer_selections(crate::DocumentKind::Project),
+            config,
+            registry,
+            rules: manifest::Overrides::new(installed, config),
+        }
+    }
+
+    /// The original hook output witnesses exact records. A different
+    /// record needs the same concrete peer context and proof of its ordinary
+    /// edges from the publication processed by this hook.
+    pub(crate) fn admits(&self, doc: &Value, key: &str) -> Result<bool, LockfileError> {
+        let release = pin::package_key(key);
+        let installed_instance = self.installed["snapshots"]
+            .get(key)
+            .is_some_and(|r| graph::same_snapshot(r, &doc["snapshots"][key]));
+        if installed_instance
+            && graph::same_package(
+                &self.installed["packages"][release],
+                &doc["packages"][release],
+            )
+        {
+            return Ok(true);
+        }
+        if !self.registry.is_some_and(|r| r.hook_processed)
+            || !native_peer_context(doc, self.installed, key, installed_instance, &mut None)
+        {
+            return Ok(false);
+        }
+        self.publication_admits(doc, release, &[key])
+    }
+
+    pub(crate) fn has_peer_identity(
+        &self,
+        key: &str,
+        body: &Value,
+        bindings: Option<&graph::InstancePeers>,
+    ) -> bool {
+        self.selections.and_then(|table| table.get(key)) == bindings
+            && (self.installed["snapshots"].get(key).is_some()
+                || (key == pin::package_key(key)
+                    && body.get("transitivePeerDependencies").is_none()))
+    }
+
+    /// A peer substitution can create new identities in distant consumers or
+    /// make a former orphan live. Check the records that this substitution
+    /// would publish before committing any of its importer or snapshot edges.
+    pub(crate) fn admits_fold(
+        &self,
+        before: &crate::Lockfile,
+        after: &crate::Lockfile,
+    ) -> Result<bool, LockfileError> {
+        let [old, next] = [before, after].map(|lock| lock.project().expect("fold project"));
+        let [old_live, live] = [old, next].map(|doc| {
+            graph::reachable_snapshots_from(
+                doc,
+                graph::section(doc, "importers").into_iter().flatten(),
+            )
+        });
+        let mut changed = Vec::new();
+        for key in live {
+            let key = key.into_str();
+            let record = &next["snapshots"][key];
+            if old_live.contains(key)
+                && graph::same_snapshot(record, &old["snapshots"][key])
+                && after.same_project_peers(before, key)
+            {
+                continue;
+            }
+            if !self.has_peer_identity(key, record, after.project_peer_selection(key)) {
+                return Ok(false);
+            }
+            changed.push(key);
+        }
+        // Request a publication only after every changed peer has a native identity.
+        changed.sort_unstable();
+        for key in changed {
+            if !self.admits(next, key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn publication_admits(
+        &self,
+        doc: &Value,
+        release: &str,
+        snapshots: &[&str],
+    ) -> Result<bool, LockfileError> {
+        match verify_hook_record(
+            self.registry,
+            doc,
+            self.installed,
+            release,
+            snapshots,
+            self.config,
+            &self.rules,
+        ) {
+            Ok(()) => Ok(true),
+            Err(
+                e @ LockfileError::ResolutionRequired {
+                    request: Some(_), ..
+                },
+            ) => Err(e),
+            Err(_) => Ok(false),
         }
     }
 }
@@ -186,6 +328,49 @@ fn verify_hook_record(
     let registry = registry
         .filter(|r| r.hook_processed)
         .ok_or_else(unresolved)?;
+    verify_publication_record(registry, doc, installed, key, snapshots, config, rules)
+}
+
+pub(crate) fn admits_source_record(
+    registry: &RegistryMetadata,
+    doc: &Value,
+    installed: &Value,
+    instance: &str,
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+) -> Result<bool, LockfileError> {
+    match verify_publication_record(
+        registry,
+        doc,
+        installed,
+        pin::package_key(instance),
+        &[instance],
+        config,
+        rules,
+    ) {
+        Ok(()) => Ok(true),
+        Err(
+            e @ LockfileError::ResolutionRequired {
+                request: Some(_), ..
+            },
+        ) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+fn verify_publication_record(
+    registry: &RegistryMetadata,
+    doc: &Value,
+    installed: &Value,
+    key: &str,
+    snapshots: &[&str],
+    config: &WorkspaceConfig,
+    rules: &manifest::Overrides<'_>,
+) -> Result<(), LockfileError> {
+    let unresolved = || match snapshots.first() {
+        Some(instance) => unwitnessed_record("snapshots", instance),
+        None => unwitnessed_record("packages", key),
+    };
     if pin::package_key(key) != key {
         return Err(unresolved());
     }

@@ -67,6 +67,7 @@ fn sort_entry(entry: &mut Value, project: bool) {
                                 "with",
                                 "injected",
                                 "optional",
+                                "tool",
                                 "below",
                             ],
                         );

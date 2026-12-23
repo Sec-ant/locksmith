@@ -13,15 +13,63 @@ fn specifier<'a>(pin: &'a Object, id: &str, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing specifier for {id}/{name}")))
 }
 
-fn catalog_version(spec: &str) -> Option<&str> {
-    match spec.strip_prefix("npm:") {
-        Some(alias) => pin::package_parts(alias).map(|(_, v)| v),
-        None => Some(spec),
-    }
+// Only exact releases and protocol references carry their own resolution.
+// In particular, a dist-tag or range must have an explicit version.
+fn implied_release(spec: &str) -> Option<&str> {
+    let version = match spec.strip_prefix("npm:") {
+        Some(alias) => pin::package_parts(alias)?.1,
+        None => spec,
+    };
+    (version.contains(':')
+        || version.parse::<node_semver::Version>().is_ok()
+        || crate::model::manifest::npm_version_valid(version))
+    .then_some(version)
 }
 
-pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
-    if let Some(catalogs) = root.get_mut("catalogs") {
+// Before pnpm 12.30 a catalog used only by explicit workspace links
+// could store the range or tag as a scalar. No registry pin is implied.
+fn linked_entries(
+    projects: Option<&Value>,
+    policy: crate::model::patch::RangePolicy,
+) -> BTreeMap<(&str, &str), bool> {
+    let mut linked = BTreeMap::new();
+    if policy == crate::model::patch::RangePolicy::Native {
+        for project in projects
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|p| p.values())
+        {
+            for group in GROUPS {
+                for (name, dep) in super::entries(project, group) {
+                    if let Some(slot) = dep
+                        .as_str()
+                        .or_else(|| dep["specifier"].as_str())
+                        .and_then(schema::catalog_name)
+                    {
+                        *linked.entry((slot, name.as_str())).or_insert(true) &= dep["version"]
+                            .as_str()
+                            .is_some_and(|v| v.starts_with("link:"));
+                    }
+                }
+            }
+        }
+    }
+    linked
+}
+
+fn catalog_version(spec: &str, linked: bool) -> Option<(&str, bool)> {
+    implied_release(spec)
+        .map(|version| (version, false))
+        .or_else(|| (linked && !spec.starts_with("npm:")).then_some((spec, true)))
+}
+
+pub(super) fn expand_catalogs(
+    root: &mut Object,
+    policy: crate::model::patch::RangePolicy,
+) -> Result<Option<String>> {
+    let mut legacy_shorthand = None;
+    if let Some(mut catalogs) = root.shift_remove("catalogs") {
+        let linked = linked_entries(root.get("projects"), policy);
         for (catalog, deps) in catalogs
             .as_object_mut()
             .ok_or_else(|| invalid("expected catalogs mapping"))?
@@ -31,20 +79,26 @@ pub(super) fn expand_catalogs(root: &mut Object) -> Result<()> {
                 .ok_or_else(|| invalid(format!("expected catalog {catalog} mapping")))?
             {
                 if let Some(spec) = pin.as_str() {
-                    let version = catalog_version(spec)
+                    let local = linked.get(&(catalog.as_str(), name.as_str())) == Some(&true);
+                    let (version, legacy) = catalog_version(spec, local)
                         .ok_or_else(|| invalid(format!("missing version for {catalog}/{name}")))?;
+                    if legacy && legacy_shorthand.is_none() {
+                        legacy_shorthand = Some(format!("{catalog}/{name}"));
+                    }
                     *pin = json!({"specifier":spec,"version":version});
                 } else if !pin["specifier"].is_string() || !pin["version"].is_string() {
                     return Err(invalid(format!("invalid catalog entry {catalog}/{name}")));
                 }
             }
         }
+        root.insert("catalogs".into(), catalogs);
     }
-    Ok(())
+    Ok(legacy_shorthand)
 }
 
 struct Implied<'a> {
     catalogs: Option<&'a Value>,
+    packages: Option<&'a Object>,
     injected: BTreeMap<String, String>,
     linked: BTreeMap<String, String>,
 }
@@ -63,6 +117,7 @@ impl<'a> Implied<'a> {
         );
         Self {
             catalogs: root.get("catalogs"),
+            packages: root.get("packages").and_then(Value::as_object),
             injected,
             linked,
         }
@@ -85,6 +140,16 @@ impl<'a> Implied<'a> {
                 None => version.into(),
             });
         }
+        // pnpm 12.30.0 wrote runtime: on the project but tool: on the
+        // package. Use that key only when the document actually contains it.
+        if let Some(runtime) = spec.strip_prefix("runtime:")
+            && self
+                .packages
+                .is_some_and(|p| p.contains_key(&format!("{name}@tool:{runtime}")))
+        {
+            return Some(format!("tool:{runtime}"));
+        }
+        implied_release(spec)?;
         Some(spec.strip_prefix("npm:").unwrap_or(spec).to_owned())
     }
 }
@@ -130,7 +195,7 @@ pub(super) fn expand(root: &mut Object) -> Result<Object> {
                     pin.insert("version".into(), version.into());
                 }
                 let mut flags = Object::new();
-                for key in ["injected", "optional"] {
+                for key in schema::PROJECT_FLAGS {
                     if let Some(flag) = pin.remove(key) {
                         match flag.as_bool() {
                             Some(true) => {
@@ -222,7 +287,7 @@ pub(super) fn compact(root: &Object, projects: &mut Object, separate_meta: bool)
                 if let Some(with) = dep.get_mut("with") {
                     compact.insert("with".into(), with.take());
                 }
-                for flag in ["injected", "optional"] {
+                for flag in schema::PROJECT_FLAGS {
                     if meta.get(name).is_some_and(|m| m[flag] == true) {
                         compact.insert(flag.into(), true.into());
                     }
@@ -238,19 +303,17 @@ pub(super) fn compact(root: &Object, projects: &mut Object, separate_meta: bool)
     Ok(())
 }
 
-pub(super) fn compact_catalogs(catalogs: &mut Value) {
-    for catalog in catalogs
-        .as_object_mut()
-        .into_iter()
-        .flat_map(|c| c.values_mut())
-    {
-        for dep in catalog
-            .as_object_mut()
-            .into_iter()
-            .flat_map(|c| c.values_mut())
-        {
+pub(super) fn compact_catalogs(
+    catalogs: &mut Value,
+    projects: Option<&Value>,
+    policy: crate::model::patch::RangePolicy,
+) {
+    let linked = linked_entries(projects, policy);
+    for (slot, catalog) in catalogs.as_object_mut().into_iter().flatten() {
+        for (name, dep) in catalog.as_object_mut().into_iter().flatten() {
+            let local = linked.get(&(slot.as_str(), name.as_str())) == Some(&true);
             if let Some(spec) = dep["specifier"].as_str()
-                && catalog_version(spec).is_some_and(|v| dep["version"] == v)
+                && catalog_version(spec, local).is_some_and(|(v, _)| dep["version"] == v)
             {
                 *dep = spec.into();
             }

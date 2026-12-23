@@ -11,8 +11,15 @@ use std::{
 };
 
 use crate::{
-    DocumentKind, LockfileError, Value, WorkspaceConfig, model::graph, model::manifest,
-    model::patch, model::pin, model::schema, yaml::edit, yaml::source::Source, yaml::v13,
+    DocumentKind, LockfileError, Value, WorkspaceConfig,
+    model::graph,
+    model::manifest,
+    model::patch,
+    model::pin,
+    model::schema,
+    yaml::edit,
+    yaml::source::{Source, SourceRole},
+    yaml::v13,
 };
 
 /// Validation options for [`Lockfile::validate`] and [`Lockfile::validate_workspace`].
@@ -57,6 +64,21 @@ pub struct FormatOptions {
     pub pnpm_major: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ReaderPolicy {
+    patches: patch::RangePolicy,
+    pnpm9: bool,
+}
+
+impl From<&node_semver::Version> for ReaderPolicy {
+    fn from(version: &node_semver::Version) -> Self {
+        Self {
+            patches: patch::RangePolicy::for_version(Some(version)),
+            pnpm9: version.major() == 9,
+        }
+    }
+}
+
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
 #[derive(Debug, Clone)]
 pub struct Lockfile {
@@ -64,10 +86,15 @@ pub struct Lockfile {
     sources: Vec<Arc<Source>>,
     bindings: v13::Bindings,
     preserve_baseline: bool,
+    pnpm_override: Option<ReaderPolicy>,
+    // A runner change can detach the project to rekey snapshots without
+    // changing its source encoding. A project edit ends that association.
+    rekeyed_from: Option<Arc<Value>>,
 }
 
 /// A checked lockfile with a required project graph. Configuration-dependent
 /// project operations cannot accidentally consume only an environment document.
+#[derive(Clone, Copy)]
 pub(crate) struct CheckedProjectLockfile<'doc, 'cfg> {
     lockfile: &'doc Lockfile,
     project: graph::CheckedGraph<'doc, 'cfg>,
@@ -88,13 +115,7 @@ impl TryFrom<String> for Lockfile {
     type Error = LockfileError;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        let source = Arc::new(Source::parse(text)?);
-        Ok(Self {
-            documents: source.documents.clone(),
-            bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
-            sources: vec![source],
-            preserve_baseline: false,
-        })
+        Self::parse_for_pnpm(text, None)
     }
 }
 
@@ -115,7 +136,56 @@ impl Lockfile {
     /// # Errors
     /// Returns an error for invalid YAML, duplicate keys, unsupported versions or malformed lockfile structures.
     pub fn parse(text: &str) -> Result<Self, LockfileError> {
-        Self::try_from(text.to_owned())
+        Self::parse_for_pnpm(text, None)
+    }
+
+    /// Decode using an exact pnpm release, or the bootstrap pin when omitted.
+    /// Compact v13 documents need this choice before deriving snapshot keys.
+    ///
+    /// # Errors
+    /// Returns the same input errors as [`Self::parse`], including conflicting
+    /// patch rules under the selected pnpm release.
+    pub fn parse_for_pnpm(
+        text: impl Into<String>,
+        version: Option<&node_semver::Version>,
+    ) -> Result<Self, LockfileError> {
+        Self::read(text.into(), version, SourceRole::Current)
+    }
+
+    /// Decode a convergence baseline that shares the candidate's runner.
+    /// An older bootstrap pin can explain link-only v13 catalog shorthand,
+    /// while patch bindings still use the selected runner. For an explicit
+    /// baseline configuration use [`Self::parse_for_pnpm`] with its own version.
+    ///
+    /// # Errors
+    /// Returns the same input errors as [`Self::parse_for_pnpm`] for unsupported
+    /// or malformed records, including unresolved registry catalog entries.
+    pub fn parse_convergence_baseline(
+        text: impl Into<String>,
+        version: &node_semver::Version,
+    ) -> Result<Self, LockfileError> {
+        Self::read(text.into(), Some(version), SourceRole::Baseline)
+    }
+
+    fn read(
+        text: String,
+        version: Option<&node_semver::Version>,
+        role: SourceRole,
+    ) -> Result<Self, LockfileError> {
+        let pnpm_override = version.map(ReaderPolicy::from);
+        let source = Arc::new(Source::parse(
+            text,
+            pnpm_override.map(|p| p.patches).unwrap_or_default(),
+            role,
+        )?);
+        Ok(Self {
+            documents: source.documents.clone(),
+            bindings: v13::Bindings::from_sources(std::slice::from_ref(&source)),
+            sources: vec![source],
+            pnpm_override,
+            rekeyed_from: None,
+            preserve_baseline: false,
+        })
     }
 
     /// Borrow the workspace graph, if the lock contains a project document.
@@ -140,7 +210,16 @@ impl Lockfile {
 
     pub(crate) fn raw_graph(&self, kind: DocumentKind) -> Option<graph::RawGraph<'_>> {
         self.document(kind)
-            .map(|document| graph::RawGraph::new(document, kind))
+            .map(|document| self.raw_graph_for(document, kind))
+    }
+
+    /// Check a changed document under the same reader policy as its source.
+    pub(crate) fn raw_graph_for<'doc>(
+        &self,
+        document: &'doc Value,
+        kind: DocumentKind,
+    ) -> graph::RawGraph<'doc> {
+        graph::RawGraph::new(document, kind).with_patch_policy(self.patch_policy())
     }
 
     pub(crate) fn checked_graph<'doc, 'cfg>(
@@ -157,10 +236,160 @@ impl Lockfile {
     /// Package-manager version recorded in pnpm's bootstrap document, when present.
     #[must_use]
     pub fn recorded_pnpm_version(&self) -> Option<node_semver::Version> {
-        self.environment()?["importers"]["."]["packageManagerDependencies"]["pnpm"]["version"]
-            .as_str()?
-            .parse()
-            .ok()
+        self.environment()
+            .and_then(crate::model::config::bootstrap_version)
+    }
+
+    /// Check the original v13 catalog encoding when reusing a parsed input.
+    /// A migration can instead use [`Self::with_pnpm_version`] to render the
+    /// normalized graph in the destination format.
+    ///
+    /// # Errors
+    /// Returns an error when this runner requires an explicit catalog version.
+    pub fn check_source_catalogs(
+        &self,
+        version: &node_semver::Version,
+    ) -> Result<(), LockfileError> {
+        let policy = patch::RangePolicy::for_version(Some(version));
+        for (&kind, doc) in &self.documents {
+            let original = match kind {
+                DocumentKind::Project => self.rekeyed_from.as_ref().unwrap_or(doc),
+                DocumentKind::Environment => doc,
+            };
+            for source in &self.sources {
+                if let Some(path) = source.incompatible_catalog(kind, policy)
+                    && source
+                        .documents
+                        .get(&kind)
+                        .is_some_and(|raw| Arc::ptr_eq(raw, original))
+                {
+                    return Err(LockfileError::InvalidDocument(format!(
+                        "lockfile 13.0: missing version for {path}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the same catalog and patch rules as [`Self::parse_convergence_baseline`]
+    /// to a parsed baseline. A prior reader override is not a bootstrap pin.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported catalog shorthand or invalid patch bindings.
+    pub fn with_baseline_pnpm_version(
+        self,
+        version: &node_semver::Version,
+    ) -> Result<Self, LockfileError> {
+        if patch::RangePolicy::for_version(self.recorded_pnpm_version().as_ref())
+            != patch::RangePolicy::Native
+        {
+            self.check_source_catalogs(version)?;
+        }
+        self.with_pnpm_version(version)
+    }
+
+    /// Select the runner for standalone graph checks, dependency closures and
+    /// canonical ordering. The bootstrap document and its recorded pin are unchanged.
+    /// Compact v13 references derive their patch binding from the selected runner.
+    ///
+    /// # Errors
+    /// Returns an error if the selected patch policy produces invalid v13 references.
+    pub fn with_pnpm_version(
+        mut self,
+        version: &node_semver::Version,
+    ) -> Result<Self, LockfileError> {
+        let policy = ReaderPolicy::from(version);
+        if self.needs_patch_rekey(policy.patches) {
+            let kind = DocumentKind::Project;
+            let doc = self.documents.get_mut(&kind).expect("v13 project");
+            if self.rekeyed_from.is_none() && doc.get("catalogs").is_some() {
+                self.rekeyed_from = self
+                    .sources
+                    .iter()
+                    .filter_map(|source| source.documents.get(&kind))
+                    .find(|raw| Arc::ptr_eq(raw, doc))
+                    .cloned();
+            }
+            self.bindings.rekey(
+                kind,
+                Arc::make_mut(doc),
+                policy.patches,
+                v13::duplicate_snapshot,
+            )?;
+        }
+        self.pnpm_override = Some(policy);
+        Ok(self)
+    }
+
+    pub(crate) fn has_versioned_selectors(&self) -> bool {
+        self.project().is_some_and(|doc| {
+            doc.get("patchedDependencies").is_some()
+                || (doc.get("catalogs").is_some() && schema::is_v13(doc))
+        })
+    }
+
+    /// The selected runner controls compact patch bindings and whether
+    /// a linked catalog can reuse its original shorthand.
+    pub(crate) fn for_workspace(
+        &self,
+        config: Option<&WorkspaceConfig>,
+    ) -> Result<std::borrow::Cow<'_, Self>, LockfileError> {
+        if let Some(version) = config.and_then(|c| c.pnpm_version.as_ref())
+            && self.has_versioned_selectors()
+            && self.patch_policy() != patch::RangePolicy::for_version(Some(version))
+        {
+            return self
+                .clone()
+                .with_pnpm_version(version)
+                .map(std::borrow::Cow::Owned);
+        }
+        Ok(std::borrow::Cow::Borrowed(self))
+    }
+
+    fn needs_patch_rekey(&self, policy: patch::RangePolicy) -> bool {
+        self.project()
+            .is_some_and(|doc| schema::is_v13(doc) && doc.get("patchedDependencies").is_some())
+            && self.patch_policy() != policy
+    }
+
+    pub(crate) fn graph_policy<'cfg>(
+        &self,
+        workspace: Option<&'cfg WorkspaceConfig>,
+    ) -> graph::Policy<'cfg> {
+        graph::Policy {
+            workspace,
+            patches: self.patch_policy().with_config(workspace),
+        }
+    }
+
+    pub(crate) fn merged_patch_policy(&self, environment: Option<&Value>) -> patch::RangePolicy {
+        match self.pnpm_override {
+            Some(policy) => policy.patches,
+            None => patch::RangePolicy::for_version(
+                environment
+                    .and_then(crate::model::config::bootstrap_version)
+                    .as_ref(),
+            ),
+        }
+    }
+
+    fn patch_policy(&self) -> patch::RangePolicy {
+        if self.has_versioned_selectors() {
+            self.merged_patch_policy(self.environment())
+        } else {
+            patch::RangePolicy::Unspecified
+        }
+    }
+
+    fn canonical_pnpm9(&self, major: Option<u64>) -> bool {
+        if let Some(major) = major {
+            return major == 9;
+        }
+        self.pnpm_override.map_or_else(
+            || self.recorded_pnpm_version().is_some_and(|v| v.major() == 9),
+            |policy| policy.pnpm9,
+        )
     }
 
     /// An absent group means the lock does not manage the package manager itself.
@@ -230,25 +459,32 @@ impl Lockfile {
         Ok(())
     }
 
-    /// Manifest paths needed to determine linked peer provider versions, including non-member directories.
+    /// Local manifest paths needed to determine peer versions for links and file directories.
     #[must_use]
     pub fn linked_peer_projects(&self) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         let Some(doc) = self.project() else {
             return ids;
         };
-        let links = graph::LinkedProjects::new(doc.get("importers"));
-        for (key, snapshot) in graph::section(doc, "snapshots").into_iter().flatten() {
+        let snapshots = graph::section(doc, "snapshots");
+        for (key, snapshot) in snapshots.into_iter().flatten() {
             let package = &doc["packages"][pin::package_key(key)];
             for (name, _) in graph::section(package, "peerDependencies")
                 .into_iter()
                 .flatten()
             {
-                if let Some(path) =
-                    graph::dependency(snapshot, name).and_then(|(_, pin)| pin.strip_prefix("link:"))
-                {
-                    let id = links.resolve(".", path);
-                    ids.insert(id);
+                let Some((_, raw)) = graph::dependency(snapshot, name) else {
+                    continue;
+                };
+                if let Some(path) = raw.strip_prefix("link:") {
+                    ids.insert(graph::linked_importer(".", path));
+                } else if pin::file_pin(name, raw).is_some() {
+                    let target = graph::snapshot_key(name, raw, snapshots);
+                    if let Some(path) =
+                        graph::unversioned_directory(&doc["packages"][pin::package_key(&target)])
+                    {
+                        ids.insert(graph::linked_importer(".", path));
+                    }
                 }
             }
         }
@@ -363,15 +599,7 @@ impl Lockfile {
                 }
             }
         }
-        let patches_match = |encoding| {
-            let expected = patch::records(config, patches, encoding)?;
-            Ok::<_, LockfileError>(patch::records_match(document, expected.as_ref()))
-        };
-        if !patches_match(config.patch_encoding)?
-            && !(config.pnpm_version.is_none()
-                && (patches_match(crate::PatchEncoding::Md5Base32WithPath)?
-                    || patches_match(crate::PatchEncoding::Sha256)?))
-        {
+        if !patch::matches_workspace(document, config, patches)? {
             return Err(crate::model::manifest::mismatch(
                 ".",
                 "workspace",
@@ -491,7 +719,7 @@ impl Lockfile {
         let mut checked_project = None;
         let mut issues = Vec::new();
         for (&kind, document) in &self.documents {
-            let raw = graph::RawGraph::new(document, kind);
+            let raw = self.raw_graph_for(document, kind);
             match raw.check(config) {
                 Ok(graph) => {
                     if options.no_orphans {
@@ -513,9 +741,8 @@ impl Lockfile {
         if options.canonical {
             let pnpm_major = options
                 .pnpm_major
-                .or_else(|| config.and_then(|cfg| cfg.pnpm_version.as_ref().map(|v| v.major())))
-                .or_else(|| self.recorded_pnpm_version().map(|v| v.major()));
-            let pnpm9 = pnpm_major == Some(9);
+                .or_else(|| config.and_then(|cfg| cfg.pnpm_version.as_ref().map(|v| v.major())));
+            let pnpm9 = self.canonical_pnpm9(pnpm_major);
             let mut order_issues = Vec::new();
             for (&kind, document) in &self.documents {
                 if !schema::is_v13(document) {
@@ -610,7 +837,14 @@ impl Lockfile {
             }
             let start = output.len();
             if schema::is_v13(document) {
-                v13::render(document, kind, &self.sources, &self.bindings, &mut output)?;
+                v13::render(
+                    document,
+                    kind,
+                    &self.sources,
+                    &self.bindings,
+                    self.patch_policy(),
+                    &mut output,
+                )?;
             } else {
                 crate::yaml::format::render_document(document, &mut output, pnpm9);
             }
@@ -622,7 +856,13 @@ impl Lockfile {
                 output.push('\n');
             }
             // A trailing keep-chomp scalar owns its newlines at this boundary.
-            crate::yaml::verify::verify_document(&output[start..], document, kind, &self.bindings)?;
+            crate::yaml::verify::verify_document(
+                &output[start..],
+                document,
+                kind,
+                &self.bindings,
+                self.patch_policy(),
+            )?;
         }
         Ok((output, separator))
     }
@@ -639,13 +879,19 @@ impl Lockfile {
     /// Serialization errors and discrepancies between emitted YAML and the intended graph are reported.
     pub fn to_yaml(&self, options: FormatOptions) -> Result<String, LockfileError> {
         if options.canonical {
-            let pnpm9 = options
-                .pnpm_major
-                .or_else(|| self.recorded_pnpm_version().map(|v| v.major()))
-                == Some(9);
+            let pnpm9 = self.canonical_pnpm9(options.pnpm_major);
             return self.render_canonical(pnpm9).map(|(output, _)| output);
         }
+        let policy = self.patch_policy();
         for (i, source) in self.sources.iter().enumerate() {
+            // Both whole-source reuse paths require a compatible catalog encoding.
+            if self
+                .documents
+                .keys()
+                .any(|&kind| source.incompatible_catalog(kind, policy).is_some())
+            {
+                continue;
+            }
             if source.documents.len() == self.documents.len()
                 && self.documents.iter().all(|(kind, document)| {
                     self.bindings.matches(*kind, document, source)
@@ -677,6 +923,16 @@ impl Lockfile {
             {
                 return Ok(source.text.to_string());
             }
+            // v13 carries the patch rule, not the derived instance suffix.
+            // A runner override can change the expanded keys alone.
+            if self.pnpm_override.is_some()
+                && self.project().is_some_and(|doc| {
+                    schema::is_v13(doc) && doc.get("patchedDependencies").is_some()
+                })
+                && self.matches_rendered_documents(&source.text)
+            {
+                return Ok(source.text.to_string());
+            }
         }
         self.render_verified_documents()
     }
@@ -689,10 +945,17 @@ impl Lockfile {
                 document,
                 &self.sources,
                 &self.bindings,
+                self.patch_policy(),
                 self.preserve_baseline,
                 &mut output,
             )?;
-            crate::yaml::verify::verify_document(rendered, document, kind, &self.bindings)?;
+            crate::yaml::verify::verify_document(
+                rendered,
+                document,
+                kind,
+                &self.bindings,
+                self.patch_policy(),
+            )?;
         }
         Ok(output)
     }
@@ -702,6 +965,9 @@ impl Lockfile {
     }
 
     pub(crate) fn document_mut(&mut self, kind: DocumentKind) -> Option<&mut Value> {
+        if kind == DocumentKind::Project {
+            self.rekeyed_from = None;
+        }
         self.documents.get_mut(&kind).map(Arc::make_mut)
     }
 
@@ -713,26 +979,62 @@ impl Lockfile {
     }
 
     pub(crate) fn same_document(&self, other: &Self, kind: DocumentKind) -> bool {
-        let doc = self.document(kind);
-        let second = other.document(kind);
-        doc == second
-            && doc.zip(second).is_none_or(|(a, b)| {
-                schema::same_override_order(a, b)
+        match (self.document(kind), other.document(kind)) {
+            (Some(a), Some(b)) => {
+                // A stable recovery can return a borrowed graph. Its v13
+                // bindings are stored separately and still need comparison.
+                (std::ptr::eq(a, b) || (a == b && schema::same_override_order(a, b)))
                     && (!schema::is_v13(a) || self.bindings.same_document(&other.bindings, kind, a))
-            })
+            }
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn peer_selections(&self, kind: DocumentKind) -> Option<&graph::PeerSelections> {
         self.bindings.table(kind)
     }
 
+    pub(crate) fn project_peer_selection(&self, key: &str) -> Option<&graph::InstancePeers> {
+        self.peer_selections(DocumentKind::Project)?.get(key)
+    }
+
     pub(crate) fn restore_project_peer_selections(&mut self, restored: graph::PeerSelections) {
         self.bindings.restore(DocumentKind::Project, restored);
+    }
+
+    pub(crate) fn record_projected_peers(&mut self, keys: &[String]) -> Result<(), LockfileError> {
+        let restored =
+            v13::projected_selections(self.project().expect("assembled project"), keys.iter())?;
+        self.restore_project_peer_selections(restored);
+        Ok(())
+    }
+
+    pub(crate) fn adopt_project_peers<'a>(
+        &mut self,
+        source: &Self,
+        keys: impl IntoIterator<Item = &'a String>,
+    ) {
+        self.bindings
+            .adopt(DocumentKind::Project, &source.bindings, keys);
     }
 
     pub(crate) fn same_project_peers(&self, other: &Self, key: &str) -> bool {
         self.bindings
             .same_snapshot(&other.bindings, DocumentKind::Project, key)
+    }
+
+    pub(crate) fn same_adopted_path_peers(&self, other: &Self, key: &str) -> bool {
+        self.same_project_peers(other, key)
+            || self.bindings.same_forwarded_roles(
+                &other.bindings,
+                DocumentKind::Project,
+                key,
+                [
+                    self.project().expect("assembled project"),
+                    other.project().expect("source project"),
+                ],
+            )
     }
 
     pub(crate) fn into_converged<'a>(
@@ -767,13 +1069,20 @@ impl Lockfile {
 
     pub(crate) fn parse_with_alternatives(
         text: &str,
+        version: Option<&node_semver::Version>,
         max_alternatives: usize,
         alternative: impl FnMut(DocumentKind, String, Vec<Value>),
     ) -> Result<Self, LockfileError> {
-        let (documents, sources) =
-            crate::yaml::parse_with_alternatives(text, max_alternatives, alternative)?;
+        let (documents, sources) = crate::yaml::parse_with_alternatives(
+            text,
+            patch::RangePolicy::for_version(version),
+            max_alternatives,
+            alternative,
+        )?;
         Ok(Self {
             preserve_baseline: false,
+            pnpm_override: version.map(ReaderPolicy::from),
+            rekeyed_from: None,
             documents,
             bindings: v13::Bindings::from_sources(&sources),
             sources,
@@ -799,6 +1108,7 @@ impl Lockfile {
                         document,
                         kind,
                         &self.bindings,
+                        self.patch_policy(),
                     )
                     .is_ok()
                 })
@@ -834,21 +1144,46 @@ impl Lockfile {
         &mut self,
         kind: DocumentKind,
         inputs: [&Self; 3],
-    ) -> Result<(), LockfileError> {
+        assembled: bool,
+    ) -> Result<bool, LockfileError> {
         if let Some(doc) = self.documents.get(&kind).filter(|doc| schema::is_v13(doc)) {
-            self.bindings.merge(
+            return self.bindings.merge(
                 kind,
                 doc,
                 inputs.map(|lock| (lock.document(kind), &lock.bindings)),
-            )?;
+                assembled,
+            );
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn merge_assembled_peer_bindings(
+        &mut self,
+        inputs: [&Self; 3],
+    ) -> Result<(), LockfileError> {
+        let kind = DocumentKind::Project;
+        if self.merge_peer_bindings(kind, inputs, true)? {
+            // A three-way Below selection may change the identity of a borrowed
+            // snapshot. Settle the keys before any fold uses the assembled graph.
+            let policy = self.patch_policy();
+            let doc = self.documents.get_mut(&kind).expect("assembled project");
+            self.bindings
+                .rekey(kind, Arc::make_mut(doc), policy, |key| {
+                    crate::model::error::missing(
+                        &["snapshots", key],
+                        "merged peer bindings assign the same instance to different snapshots",
+                    )
+                })?;
         }
         Ok(())
     }
 
     pub(crate) fn rekey_merged_v13(&mut self) -> Result<(), LockfileError> {
+        let policy = self.patch_policy();
         for (&kind, doc) in &mut self.documents {
             if schema::is_v13(doc) && doc.get("snapshots").is_some() {
-                self.bindings.rekey(kind, Arc::make_mut(doc))?;
+                self.bindings
+                    .rekey(kind, Arc::make_mut(doc), policy, v13::duplicate_snapshot)?;
             }
         }
         Ok(())
@@ -867,6 +1202,7 @@ impl Lockfile {
             }
         }
         let mut bindings = v13::Bindings::default();
+        let mut rekeyed_from = None;
         for (&kind, doc) in &documents {
             if !schema::is_v13(doc) {
                 continue;
@@ -880,6 +1216,9 @@ impl Lockfile {
                     .is_some_and(|original| Arc::ptr_eq(original, doc))
             }) {
                 bindings.inherit(kind, &source.bindings);
+                if kind == DocumentKind::Project {
+                    rekeyed_from = source.rekeyed_from.clone();
+                }
             } else {
                 for input in inputs {
                     bindings.inherit(kind, &input.bindings);
@@ -891,21 +1230,24 @@ impl Lockfile {
             bindings,
             sources,
             preserve_baseline: false,
+            pnpm_override: inputs.first().and_then(|input| input.pnpm_override),
+            rekeyed_from,
         }
     }
 
     pub(crate) fn parse_for_repair(
         text: &str,
         reference: Option<&Value>,
+        version: Option<&node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        let error = match Self::parse(text) {
+        let error = match Self::parse_for_pnpm(text, version) {
             Err(error @ LockfileError::Parse(_)) => error,
             result => return result,
         };
         let Some(output) = edit::strip_duplicates(text, reference)? else {
             return Err(error);
         };
-        Self::try_from(output)
+        Self::parse_for_pnpm(output, version)
     }
 
     pub(crate) fn edit_project(&self, after: &Value) -> Result<Self, LockfileError> {
@@ -919,7 +1261,8 @@ impl Lockfile {
             return Ok(self.converged_project(after.clone(), self));
         }
         let output = edit::rewrite_project_text(&source.text, before, after)?;
-        let result = Self::try_from(output)?;
+        let mut result = Self::try_from(output)?;
+        result.pnpm_override = self.pnpm_override;
         if result.project() != Some(after)
             || result.document(DocumentKind::Environment) != self.environment()
             || !schema::same_override_order(after, result.project().expect("verified project"))
@@ -1014,7 +1357,7 @@ snapshots:
             "snapshots": {"cfg@1.0.0": {"dependencies": {"dep": "1.0.0"}}}
         });
         assert!(matches!(
-            Lockfile::parse_for_repair(env_only, Some(&witness)),
+            Lockfile::parse_for_repair(env_only, Some(&witness), None),
             Err(LockfileError::ResolutionRequired { .. })
         ));
     }

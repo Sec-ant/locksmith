@@ -1,0 +1,113 @@
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+overrides:
+  host@1.0.0>engine: file:assets/engine.tgz
+  widget@1.0.0>engine: 1.0.0
+  relay@1.0.0>adapter: link:apps/adapter
+  host@2.0.0>engine: file:assets/engine.tgz
+importers:
+  .: {}
+  apps/adapter: {}
+  apps/cache:
+    dependencies:
+      helper:
+        specifier: 1.0.0
+        version: 1.0.0
+  apps/new: {}
+  apps/stable:
+    dependencies:
+      anchor:
+        specifier: 1.0.0
+        version: 1.0.0(host@1.0.0)
+packages:
+  absent-view@1.0.0:
+    resolution:
+      integrity: sha512-BHWF1Q0KgDJkyf0SEqzXuEF3NIAFosP9e/YTFRvRuZesCSst4LtSoDNMUEsLRSFQJZxS67NtgcDwqEdbbgJaxw==
+    peerDependencies:
+      engine: npm:unavailable@1.0.0
+    peerDependenciesMeta:
+      engine:
+        optional: true
+  anchor@1.0.0:
+    resolution:
+      integrity: sha512-GfdBZ+7f02wvledA0N0l4KASWj/YR5JRA/2L+2GmGTU+y+O4MFoNriMJgEaDfCVNgU3ML8cwy4YFa16mXkEEXA==
+    peerDependencies:
+      host: ^1
+  availability@1.0.0:
+    resolution:
+      integrity: sha512-hGWMBNDvYIshnBqVat2JbYzF3uF/PuknnvloQe1ABVKYj3dBKjXjM3aq3JGAWC3O8Is+aBWigrpHQul7qLvAug==
+  bundled-view@1.0.0:
+    resolution:
+      integrity: sha512-X2mDmhcCnBw81SBCy/hWX2FJFIhcV73hA3vHohO9PfzOxe1Crc+e/eEdKtrFom81qICF9+rjBh8vPIXLw0jjxw==
+    peerDependencies:
+      engine: ^1
+    peerDependenciesMeta:
+      engine:
+        optional: true
+    bundledDependencies:
+    - engine
+  engine@file:assets/engine.tgz:
+    resolution:
+      integrity: sha512-rBnYd5fVhjyMNLLmeCQVPRxuwCEIX+FZZsF1WoyYRqRTiF2aZx6rAXs58nf8MH+nnMY7UGfo3mHOg9LKIyGw9w==
+      tarball: file:assets/engine.tgz
+    version: 1.0.0
+  helper@1.0.0:
+    resolution:
+      integrity: sha512-7U7zwcrgEqagdBeEi4xxvYFPXWN9mxSo1Vv5cDYcGy8icLAy8FnZwJ5gSj772D15OLXChlPU5hwtYbpKj9pskw==
+  host@1.0.0:
+    resolution:
+      integrity: sha512-PY8UEfeKjZ+ULkZZp5ECNAwTvtok/vSCoo3+2XgpwNHEdg8UvZCWIPZ6M8xAXlLScnnk7Kr44f3KjlnbgIes+w==
+  leaf@1.0.0:
+    resolution:
+      integrity: sha512-RmLMX91mpH4GeotnztJSeC7yjGLWG4vx7AodxEDdcg8ZBVpLEYHRu620rRCIhgzY/8MCJNDrvPZPkGYptTrLlw==
+  relay@1.0.0:
+    resolution:
+      integrity: sha512-iJRSzKojbBk+WTO+TuCX0VcUQs2l7FjWdFB1rkDylUOrIg11+S/QTlNaUw/u/8f83Zi+LPjNRTFV/IHHNU++lQ==
+  sidecar@1.0.0:
+    resolution:
+      integrity: sha512-nMrqBBPDfC2SgERHIHYHbZ7zGZCWVm94oEpZ7vb+RXX904u8jYOBmQjDVZO8Dhxcr9L705I7XT/NNgdozx6Jvg==
+  widget@1.0.0:
+    resolution:
+      integrity: sha512-Nr3l39pyz6h9LCXCyoOawYQE6ZMuie+Q9xwWMd3/M261/2pW+Di36qQHKHROCK4+BTdYCvLbTZ03O7lFZJQGQA==
+    peerDependencies:
+      engine: 1.0.0
+snapshots:
+  anchor@1.0.0(host@1.0.0):
+    dependencies:
+      host: 1.0.0
+  availability@1.0.0:
+    optional: true
+  bundled-view@1.0.0(engine@1.0.0):
+    optionalDependencies:
+      engine: file:assets/engine.tgz
+  engine@file:assets/engine.tgz: {}
+  helper@1.0.0:
+    optionalDependencies:
+      engine: availability@1.0.0
+  host@1.0.0:
+    dependencies:
+      engine: file:assets/engine.tgz
+      relay: 1.0.0(engine@1.0.0)
+  leaf@1.0.0: {}
+  relay@1.0.0(engine@1.0.0):
+    dependencies:
+      absent-view: 1.0.0
+      adapter: link:apps/adapter
+      bundled-view: 1.0.0(engine@1.0.0)
+      leaf: 1.0.0
+      sidecar: 1.0.0(engine@1.0.0)
+      widget: 1.0.0(engine@1.0.0)
+    transitivePeerDependencies:
+    - engine
+  sidecar@1.0.0(engine@1.0.0):
+    dependencies:
+      widget: 1.0.0(engine@1.0.0)
+    transitivePeerDependencies:
+    - engine
+  widget@1.0.0(engine@1.0.0):
+    dependencies:
+      engine: file:assets/engine.tgz
+  absent-view@1.0.0: {}

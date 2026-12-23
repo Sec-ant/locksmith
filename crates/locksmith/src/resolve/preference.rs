@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(super) struct Preferences {
     importers: BTreeMap<String, BTreeSet<String>>,
     snapshots: BTreeSet<String>,
+    pub(super) peer_sources: super::assembly::PeerSources,
+    pub(super) shared_roots: super::SharedRootEdits,
 }
 
 pub(super) fn dependency<'a>(doc: &'a Value, id: &str, name: &str) -> Option<&'a str> {
@@ -41,6 +43,8 @@ pub(crate) enum WitnessUse {
     AdoptSnapshot,
     /// Borrow peer bindings while keeping the selected ordinary graph and its release pins.
     ProjectBindings,
+    /// Confirm an indirect provider change on this exact importer edge.
+    DirectBindings,
 }
 
 /// Search a declaration in source priority order. Other names may witness its
@@ -73,7 +77,7 @@ pub(crate) fn importer_witness<T, const N: usize>(
             || !snapshots.is_some_and(|s| s.contains_key(&snapshot))
             || !children_match(source, key, other, &snapshot, |name, left, right| {
                 graph::matching_child_instances([source, other], name, left, right).is_some()
-                    || (usage == WitnessUse::ProjectBindings
+                    || (usage != WitnessUse::AdoptSnapshot
                         && source["packages"][locator]["resolution"]["integrity"].is_string()
                         && can_keep_child([source, other], name, left, right))
             })
@@ -102,6 +106,9 @@ pub(crate) fn importer_witness<T, const N: usize>(
         }
     }
 
+    if usage == WitnessUse::DirectBindings {
+        return Ok(None);
+    }
     let mut witness = None;
     for (side, other) in inputs.into_iter().flatten() {
         let importer = &other["importers"][id];
@@ -243,6 +250,12 @@ impl<'a> ConsumerIndex<'a> {
 }
 
 impl Preferences {
+    pub(super) fn preferred_importer(&self, id: &str, name: &str, other: usize) -> Option<usize> {
+        self.shared_roots
+            .importer_side(id, name)
+            .or_else(|| self.contains(id, name).then_some(other))
+    }
+
     pub(super) fn contains(&self, id: &str, name: &str) -> bool {
         self.importers
             .get(id)

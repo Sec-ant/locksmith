@@ -708,7 +708,8 @@ fn plan_inner(
     }
     if !needed.is_empty() {
         let donor = installed.expect("missing targets came from the installed lock");
-        let closure = graph::closure_from_edges(donor, &serde_json::json!({}), None, &needed)?;
+        let closure =
+            graph::closure_from_edges(donor, &serde_json::json!({}), None, &needed, Some(cfg))?;
         for (section, keys) in [
             ("packages", closure.packages),
             ("snapshots", closure.snapshots),
@@ -866,7 +867,7 @@ mod authored_group_contract {
                 "snapshots":{"host@1.0.0":snapshots,"leaf@1.0.0":{}}
             });
             let graph = graph::RawGraph::new(&doc, DocumentKind::Project)
-                .check_scope(&BTreeSet::from([".".into()]))
+                .check_scope(&BTreeSet::from([".".into()]), None)
                 .unwrap();
             let mut repaired = doc.clone();
             let plan = plan_scoped(&graph, &config, None);
@@ -980,7 +981,7 @@ mod authored_group_contract {
                 input["snapshots"]["host@1.0.0"]["transitivePeerDependencies"] = json!(["leaf"]);
             }
             let graph = graph::RawGraph::new(&input, DocumentKind::Project)
-                .check_scope(&BTreeSet::from([".".into()]))
+                .check_scope(&BTreeSet::from([".".into()]), None)
                 .unwrap();
             let result = plan_scoped(&graph, &config, None);
             if transitive {
@@ -1236,7 +1237,7 @@ mod role_evidence_tests {
                 doc["snapshots"][key][group]["leaf"] = pin.into();
             }
             let checked = graph::RawGraph::new(&doc, DocumentKind::Project)
-                .check_scope(&BTreeSet::from([".".to_owned()]))
+                .check_scope(&BTreeSet::from([".".to_owned()]), None)
                 .unwrap();
             let result = plan_scoped(&checked, &cfg, None);
             assert_eq!(
@@ -1348,7 +1349,7 @@ mod role_evidence_tests {
                 "snapshots":{key:{(group):{"leaf":"2.0.0"}},"leaf@1.0.0":{},"leaf@2.0.0":{}}});
             let check = |doc: &Value, registry: Option<&RegistryMetadata>| {
                 let graph = RawGraph::new(doc, DocumentKind::Project)
-                    .check_scope(&BTreeSet::from([".".to_owned()]))
+                    .check_scope(&BTreeSet::from([".".to_owned()]), None)
                     .unwrap();
                 plan_scoped(&graph, &cfg, registry)
             };
@@ -1679,7 +1680,7 @@ mod role_evidence_tests {
         // The same registry tag can advance after a healthy install. The
         // repair policy retains that installed release without a fresh lookup.
         let scope = graph::RawGraph::new(&doc, DocumentKind::Project)
-            .check_scope(&BTreeSet::from([".".to_owned()]))
+            .check_scope(&BTreeSet::from([".".to_owned()]), None)
             .unwrap();
         assert!(plan_scoped(&scope, &cfg, None).unwrap().is_empty());
         registry.insert(&RegistryRequest::Version{name:"replacement".into(),selector:"latest".into()},

@@ -1,0 +1,96 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  mask: ^1.0.0
+
+packageExtensionsChecksum: sha256-mmxUA4H7QaS2EWqs5htriJKKRDuLTspyLyoujfDyhJo=
+
+pnpmfileChecksum: sha256-V4GSzKxo0ZPy2+sZFlg4v2syAQ/PqGb52ynMxjznC2o=
+
+importers:
+
+  .: {}
+
+  apps/anchor:
+    dependencies:
+      badge-anchor:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  apps/app:
+    dependencies:
+      container:
+        specifier: 1.0.0
+        version: 1.0.0
+      img-tool:
+        specifier: 1.0.0
+        version: 1.0.0
+      mask:
+        specifier: ^1.0.0
+        version: 1.0.0
+      runtime:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  apps/preview:
+    dependencies:
+      badge:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  badge-anchor@1.0.0:
+    resolution: {integrity: sha512-31TuA0zPfg2EJkM7PocnKhyGPaITYIUTuu4RLUftzwQCxytuvEzLAS2IM+23/rn1psfjh3KaxRS97H7Ss0Pimg==}
+
+  badge@1.0.0:
+    resolution: {integrity: sha512-AqCqjvUaQI3tJ4l1ypC3lcWcwABKv+6gj8uwy85wPJ+rd2QigVHaHW2OePxAXxtgmhqomO1OdLPYegTYXZvRcg==}
+
+  bin-helper@1.0.0:
+    resolution: {integrity: sha512-rciOnO3MN88gEsGJB400/y7dO/nYtr6XzwrPI7qFPiDP6vlUTT5dyBxUvKUI3lcAKcex0BfSG4RgA+nwS8G8oA==}
+
+  container@1.0.0:
+    resolution: {integrity: sha512-Q36ZUJnUDxq9FNCDNdE8i/OSaI7vwRjduH+CN1LTDrEz775qnL2Hrzi8tvwK5X54sd21lxkVAv/SlG8UP9YfPg==}
+
+  img-tool@1.0.0:
+    resolution: {integrity: sha512-WNlquQKYHSQNt4MxUcfKsIwNd2nHCE1FF2SK4+W10OtxDpIYSjr8RJ+QHAkzsSaE+s0iKCnQlhkCOBqvR6GDFQ==}
+
+  mask@1.0.0:
+    resolution: {integrity: sha512-ci1HZURXFyevENl+DiZmCWXBPCxTDW8SkLxNkuMue74qYNKSNz6qXml6P3gbGd5t/VQ9KveC3pY94LRcdq4XgQ==}
+
+  native-agent@1.0.0:
+    resolution: {integrity: sha512-zLR75WgJ2cRHnBR2EaZoaSGthpav5Xt9zjW30w6vlkiTQl5QaFEd9zYsILKLgCEHpzw+UXaQ++tg+J/gHyZ64A==}
+
+  runtime@1.0.0:
+    resolution: {integrity: sha512-UI1lxfFK7a5sURTpUzdh7UvzWrjIVH9D3RhRmR8jUZX3NVUUhCYADnI31TY+tbLx1KcQ8jvvk7Re/5QL1FRfnA==}
+
+snapshots:
+
+  badge-anchor@1.0.0:
+    dependencies:
+      badge: 1.0.0
+
+  badge@1.0.0: {}
+
+  bin-helper@1.0.0:
+    optional: true
+
+  container@1.0.0:
+    dependencies:
+      runtime: 1.0.0
+
+  img-tool@1.0.0:
+    optionalDependencies:
+      bin-helper: 1.0.0
+
+  mask@1.0.0: {}
+
+  native-agent@1.0.0: {}
+
+  runtime@1.0.0:
+    dependencies:
+      native-agent: 1.0.0

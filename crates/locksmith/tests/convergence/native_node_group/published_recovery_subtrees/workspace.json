@@ -1,0 +1,61 @@
+{
+  "configuration": {
+    "packages": [
+      "database",
+      "service",
+      "observer",
+      "local-helper"
+    ],
+    "dedupePeers": true,
+    "autoDedupe": false,
+    "lockfile": {
+      "format": "v13"
+    },
+    "minimumReleaseAge": 0
+  },
+  "manifests": {
+    ".": {
+      "name": "root",
+      "version": "1.0.0",
+      "private": true,
+      "engines": {
+        "node": ">=18.18.0"
+      }
+    },
+    "database": {
+      "name": "database",
+      "version": "1.0.0",
+      "engines": {
+        "node": "22 || 24"
+      },
+      "dependencies": {
+        "sibling": "^1.0.0",
+        "local-helper": "workspace:*"
+      },
+      "optionalDependencies": {
+        "driver": "1.0.0"
+      }
+    },
+    "service": {
+      "name": "service",
+      "version": "1.0.0",
+      "dependencies": {
+        "suite": "1.0.0"
+      }
+    },
+    "observer": {
+      "name": "observer",
+      "version": "1.0.0",
+      "dependencies": {
+        "peer-wrapper": "1.0.0",
+        "plugin-token": "^1.0.0",
+        "wire-format": "^1.0.0"
+      }
+    },
+    "local-helper": {
+      "name": "local-helper",
+      "version": "1.0.0",
+      "private": true
+    }
+  }
+}

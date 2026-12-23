@@ -1,4 +1,7 @@
 //! Follow reachable dependency edges and install each repaired snapshot with its source metadata.
+mod peer_sources;
+pub(crate) use peer_sources::PeerSources;
+
 use super::rewrite::repair_snapshot;
 use super::{GraphSources, PeerChanges, RepairedSnapshot, peer_names, rebuild};
 use crate::{
@@ -124,6 +127,12 @@ pub(super) fn assemble(
                 continue;
             }
             if let Some(body) = docs[side].get("snapshots").and_then(|v| v.get(key)) {
+                if !preferences
+                    .peer_sources
+                    .accepts(key, docs[side], &[docs[1], docs[2]])
+                {
+                    continue;
+                }
                 if sources.inputs[side].compatibility.unchanged(key) {
                     selected = Some((side, Cow::Borrowed(body)));
                     break;
@@ -154,6 +163,10 @@ pub(super) fn assemble(
             let package = pin::SnapshotKey::from_record(&key).package();
             let package_key = package.as_str();
             let (order, selected, reconstructed) = candidates(&key);
+            if preferences.peer_sources.requires(&key) {
+                // This instance must come from a complete source record.
+                peers.discard_generated(&key);
+            }
             if let Some(side) = peers.origin_side(&key) {
                 if !catalog_fits(&key, side) {
                     peers.discard_generated(&key);
@@ -345,6 +358,7 @@ pub(super) fn assemble(
             new_peers,
             sources.configuration,
             &exposed,
+            &preferences.peer_sources,
             |key| {
                 sides.get(key).copied().or_else(|| {
                     let (_, exact, compatible) = candidates(key);

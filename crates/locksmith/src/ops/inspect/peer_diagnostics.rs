@@ -1,55 +1,10 @@
 //! Pure peer diagnostics, separate from graph construction and acceptance.
 
 use crate::peer::range;
-use crate::{Lockfile, LockfileError, PeerIssue, Value, model::graph, model::pin, model::schema};
-use node_semver::Version;
+use crate::{Lockfile, PeerIssue, PeerRules, Value, model::graph, model::pin};
 pub(super) use range::PeerRange;
 use range::{Disposition, PeerStatus, PeerVersionMatching, UnknownReason};
 use std::collections::BTreeMap;
-
-/// Version matching and workspace exceptions used to evaluate peer requirements.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PeerRules {
-    /// Package-manager behavior used for ranges and exceptions.
-    pub version_matching: PeerVersionMatching,
-    /// Peer name patterns allowed to have no provider.
-    pub ignore_missing: Vec<String>,
-    /// Peer name patterns allowed to use any installed version.
-    pub allow_any: Vec<String>,
-    /// Selector/range pairs in declaration order.
-    pub allowed_versions: Vec<(String, String)>,
-}
-impl PeerRules {
-    /// Decode pnpm peer exceptions with an explicitly chosen matching rule.
-    /// This does not read `packageManager` or `strictPeerDependencies`.
-    ///
-    /// # Errors
-    /// Returns an error when the peer rules or their pattern lists have an invalid shape.
-    pub fn from_pnpm(
-        configuration: &Value,
-        version_matching: PeerVersionMatching,
-    ) -> Result<Self, LockfileError> {
-        let Some(rules) = configuration.get("peerDependencyRules") else {
-            return Ok(Self {
-                version_matching,
-                ..Self::default()
-            });
-        };
-        if !rules.is_object() {
-            return Err(LockfileError::InvalidDocument(
-                "peerDependencyRules must be an object".into(),
-            ));
-        }
-        Ok(Self {
-            version_matching,
-            ignore_missing: crate::model::config::decode(rules, "ignoreMissing")?
-                .unwrap_or_default(),
-            allow_any: crate::model::config::decode(rules, "allowAny")?.unwrap_or_default(),
-            allowed_versions: crate::model::config::string_rules(rules, "allowedVersions")?
-                .unwrap_or_default(),
-        })
-    }
-}
 
 /// Inspect peer requirements without changing the lockfile or accepting/rejecting
 /// it. A lockfile containing only an environment document has no workspace peers.
@@ -80,14 +35,6 @@ pub(super) struct Record {
     pub(super) exception: Option<String>,
 }
 
-pub(super) fn package_identity<'a>(key: &'a str, record: &'a Value) -> (&'a str, Option<&'a str>) {
-    let (name, locator) = pin::selector(key);
-    (
-        record["name"].as_str().unwrap_or(name),
-        record["version"].as_str().or(locator),
-    )
-}
-
 pub(super) fn scan(
     lock: &Lockfile,
     rules: &PeerRules,
@@ -96,7 +43,7 @@ pub(super) fn scan(
     let Some(doc) = lock.project() else {
         return Vec::new();
     };
-    let links = graph::LinkedProjects::new(doc.get("importers"));
+    let manifest = |path: &str| manifests.and_then(|members| members.get(path));
     let packages = graph::section(doc, "packages");
     let snapshots = graph::section(doc, "snapshots");
     let mut ranges = BTreeMap::new();
@@ -116,32 +63,36 @@ pub(super) fn scan(
             if binding.is_none() && package["peerDependenciesMeta"][name]["optional"] == true {
                 continue;
             }
-            let (provider, version) = match binding {
+            let provider = match binding {
                 Some(pin) if pin.starts_with("link:") => {
-                    let id = links.resolve(".", &pin[5..]);
-                    let target = manifests.and_then(|m| m.get(&id));
-                    (
-                        target.and_then(|m| m["name"].as_str()).unwrap_or(name),
-                        target.and_then(|m| m["version"].as_str()),
-                    )
+                    let id = graph::linked_importer(".", &pin[5..]);
+                    graph::PeerProvider::from_manifest(name, manifest(&id))
                 }
                 Some(pin) => {
                     let target = graph::snapshot_key(name, pin, snapshots);
                     packages
                         .and_then(|p| p.get_key_value(pin::package_key(&target)))
-                        .map(|(id, record)| package_identity(id, record))
-                        .unwrap_or((name, None))
+                        .map(|(id, record)| {
+                            graph::PeerProvider::from_snapshot(name, id, record, manifest)
+                        })
+                        .unwrap_or_else(|| graph::PeerProvider::from_manifest(name, None))
                 }
-                None => (name.as_str(), None),
+                None => graph::PeerProvider::from_manifest(name, None),
             };
-            let parsed = version.and_then(|v| Version::parse(v).ok());
+            let parsed = provider.parsed().or_else(|| {
+                (rules.version_matching == PeerVersionMatching::Pnpm12NpmRanges)
+                    .then(|| pin::extended_version(provider.raw_version?))
+                    .flatten()
+            });
             let (mut status, mut disposition, mut reason) = if binding.is_none() {
                 (PeerStatus::Missing, Disposition::Rejected, None)
-            } else if let Some(v) = &parsed {
+            } else if let Some(v) = provider.version(parsed.as_ref()) {
                 let range = ranges
                     .entry(wanted)
                     .or_insert_with(|| PeerRange::new(wanted, rules.version_matching));
-                let Some(outcome) = range.check(v) else {
+                let Some(outcome) =
+                    range.check_provider(wanted, v, parsed.as_ref(), provider.local_tarball)
+                else {
                     continue;
                 };
                 outcome
@@ -152,9 +103,8 @@ pub(super) fn scan(
                     Some(UnknownReason::ProviderVersion),
                 )
             };
-            let exception = allowed_peer(
-                rules,
-                package_identity(pin::package_key(key), package),
+            let exception = rules.exception(
+                pin::package_identity(pin::package_key(key), package),
                 name,
                 binding,
                 parsed.as_ref(),
@@ -184,67 +134,13 @@ pub(super) fn scan(
                 status,
                 disposition,
                 reason,
-                provider: provider.to_owned(),
+                provider: provider.name.to_owned(),
                 version: parsed.map(|v| v.to_string()),
                 exception,
             });
         }
     }
     records
-}
-
-fn allowed_peer(
-    rules: &PeerRules,
-    (parent, parent_version): (&str, Option<&str>),
-    name: &str,
-    binding: Option<&str>,
-    version: Option<&Version>,
-) -> Option<String> {
-    if binding.is_none() {
-        return crate::model::config::matches_patterns(
-            rules.ignore_missing.iter().map(String::as_str),
-            name,
-        )
-        .then(|| "ignoreMissing".into());
-    }
-    if crate::model::config::matches_patterns(rules.allow_any.iter().map(String::as_str), name) {
-        return Some("allowAny".into());
-    }
-    let version = version?;
-    let parent_version = parent_version.and_then(|v| Version::parse(v).ok());
-    let mut global = Vec::new();
-    let mut scoped = Vec::new();
-    for (rule, range) in &rules.allowed_versions {
-        let (selector, peer, peer_range) = schema::override_selector(rule);
-        if peer != name {
-            continue;
-        }
-        match selector {
-            None => {
-                if peer_range.is_none() {
-                    global.push((rule, range));
-                }
-            }
-            Some(s) => {
-                let (name, wanted) = pin::selector(s);
-                if name == parent
-                    && wanted.is_none_or(|r| {
-                        parent_version
-                            .as_ref()
-                            .is_some_and(|v| range::satisfies_semver(v, r))
-                    })
-                    && peer_range.is_none_or(|r| range::satisfies_semver(version, r))
-                {
-                    scoped.push((rule, range));
-                }
-            }
-        }
-    }
-    global
-        .into_iter()
-        .chain(scoped)
-        .find(|(_, r)| range::satisfies_semver(version, r))
-        .map(|(rule, _)| format!("allowedVersions/{rule}"))
 }
 
 #[cfg(test)]

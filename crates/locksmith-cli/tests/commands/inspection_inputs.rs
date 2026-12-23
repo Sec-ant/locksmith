@@ -151,3 +151,110 @@ fn inspect_reads_an_in_tree_peer_provider_without_an_importer() {
         assert_eq!(peers["peers"][0]["reason"], "providerVersion");
     }
 }
+
+#[test]
+fn inspect_reads_a_peers_publish_directory_manifest_for_links_and_file_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(
+        root,
+        "packages/host/package.json",
+        r#"{"name":"host","version":"1.1.0","publishConfig":{"directory":"dist"}}"#,
+    );
+    write_input(
+        root,
+        "packages/host/dist/package.json",
+        r#"{"name":"host","version":"2.0.0"}"#,
+    );
+    for reference in ["link:packages/host/dist", "file:packages/host/dist"] {
+        let mut doc = json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":"1.0.0"}}},"packages/host":{"publishDirectory":"dist"}},
+            "packages":{"plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1"}}},
+            "snapshots":{"plugin@1.0.0":{"dependencies":{"host":reference}}}
+        });
+        if reference.starts_with("file:") {
+            let key = format!("host@{reference}");
+            doc["packages"][&key] =
+                json!({"resolution":{"type":"directory","directory":"packages/host/dist"}});
+            doc["snapshots"][key] = json!({});
+        }
+        write_input(root, "pnpm-lock.yaml", doc.to_string());
+        let out = Command::new(CLI)
+            .current_dir(root)
+            .args(["inspect", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", report(&out));
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["peers"][0]["status"], "outOfRange");
+        assert_eq!(result["peers"][0]["resolvedVersion"], "2.0.0");
+    }
+}
+
+#[test]
+fn an_unreadable_file_provider_does_not_hide_other_peer_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let doc = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":"1.0.0"}}}},
+        "packages":{
+            "plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1","other":"^1"}},
+            "host@file:vendor/host":{"resolution":{"type":"directory","directory":"vendor/host"}}
+        },
+        "snapshots":{"plugin@1.0.0":{"dependencies":{"host":"file:vendor/host"}},"host@file:vendor/host":{}}
+    });
+    write_input(root, "pnpm-lock.yaml", doc.to_string());
+    let manifest = root.join("vendor/host/package.json");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::write(&manifest, [0xff]).unwrap();
+    let inspect = || {
+        Command::new(CLI)
+            .current_dir(root)
+            .args(["inspect", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = inspect();
+    assert!(out.status.success(), "{}", report(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("package.json"));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let issues = result["peers"].as_array().unwrap();
+    assert!(issues.iter().any(|item| item["peer"] == "host"
+        && item["status"] == "unknown"
+        && item["reason"] == "providerVersion"));
+    assert!(
+        issues
+            .iter()
+            .any(|item| item["peer"] == "other" && item["status"] == "missing")
+    );
+    fs::write(&manifest, "{").unwrap();
+    let bad = inspect();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("package.json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_loop_in_a_linked_manifest_path_reports_an_unknown_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+    let doc = json!({
+        "lockfileVersion":"9.0",
+        "importers":{".":{"dependencies":{"plugin":{"specifier":"1","version":"1.0.0"}}}},
+        "packages":{"plugin@1.0.0":{"resolution":{},"peerDependencies":{"host":"^1"}}},
+        "snapshots":{"plugin@1.0.0":{"dependencies":{"host":"link:loop"}}}
+    });
+    write_input(root, "pnpm-lock.yaml", doc.to_string());
+    let out = Command::new(CLI)
+        .current_dir(root)
+        .args(["inspect", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loop"));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["peers"][0]["status"], "unknown");
+}

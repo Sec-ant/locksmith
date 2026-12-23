@@ -118,7 +118,7 @@ impl<'a> Evidence<'a> {
             let context = self.merge_context([b, self.context.configuration, t]);
             *cache = Some(resolve::resolve_project(
                 [base, self.lock, other],
-                [&base_view, doc, &other_view],
+                Some([&base_view, doc, &other_view]),
                 &context,
                 self.directories,
             )?);

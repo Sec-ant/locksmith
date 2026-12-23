@@ -74,6 +74,19 @@ pub(crate) fn manifest_identity<'a>(
     Some((name, version))
 }
 
+/// Name and version reported by a locked provider, including local sources
+/// whose manifest identity is stored in the package record.
+pub(crate) fn package_identity<'a>(
+    key: &'a str,
+    record: &'a crate::Value,
+) -> (&'a str, Option<&'a str>) {
+    let (name, locator) = selector(key);
+    (
+        record["name"].as_str().unwrap_or(name),
+        record["version"].as_str().or(locator),
+    )
+}
+
 /// A file pin is relative to the lockfile root. Aliases record the package name too.
 pub(crate) fn file_pin<'a>(name: &'a str, reference: &'a str) -> Option<(&'a str, &'a str)> {
     let pin = package_key(reference);
@@ -229,6 +242,29 @@ impl WorkspaceConfig {
         let specifier = self.registry_specifier(specifier);
         alias(specifier).unwrap_or((name, specifier))
     }
+}
+
+/// nodejs-semver 7 limits numeric components below npm's safe integer
+/// maximum. Keep its version representation for comparing wider releases.
+pub(crate) fn extended_version(text: &str) -> Option<node_semver::Version> {
+    use node_semver::Identifier;
+    let version = super::manifest::parse_npm_version(text)?;
+    let identifiers = |s: String| {
+        s.split_terminator('.')
+            .map(|id| {
+                id.parse()
+                    .map(Identifier::Numeric)
+                    .unwrap_or_else(|_| Identifier::AlphaNumeric(id.to_owned()))
+            })
+            .collect()
+    };
+    Some(node_semver::Version::new(
+        version.major,
+        version.minor,
+        version.patch,
+        identifiers(version.pre_release.to_string()),
+        identifiers(version.build.to_string()),
+    ))
 }
 
 pub(crate) fn matches_version(range: &str, version: Option<&str>) -> bool {

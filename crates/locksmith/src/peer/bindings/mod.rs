@@ -315,9 +315,11 @@ pub(super) struct BindingGraph<'a> {
     pub(super) cycles: graph::PeerCycles<'a>,
     snapshots: Option<SnapshotGraph<'a>>,
     direct_importers: DirectImporters<'a>,
+    fallback_owners: std::cell::OnceCell<graph::ReverseOwners<'a>>,
     pub(super) verified_direct_omissions: HashSet<&'a str>,
     parallelism: std::cell::OnceCell<usize>,
     inherited: HashMap<&'a str, BTreeMap<&'a str, BTreeSet<String>>>,
+    observed: HashMap<&'a str, Option<Bindings>>,
 }
 
 #[derive(Default)]
@@ -334,6 +336,46 @@ struct ImporterProviders {
 }
 
 impl<'a> BindingGraph<'a> {
+    pub(super) fn owners_supply_fallback(
+        &self,
+        doc: &'a Value,
+        key: &str,
+        alias: &str,
+        reference: &str,
+        inherit_root: bool,
+    ) -> bool {
+        let owners = self
+            .fallback_owners
+            .get_or_init(|| graph::ReverseOwners::with_selections(doc, self.selections));
+        let dependency = |importer: &str| -> Option<&Value> {
+            crate::model::schema::DEPENDENCY_GROUPS
+                .into_iter()
+                .find_map(|group| doc["importers"][importer][group].get(alias))
+        };
+        let mut found = false;
+        for id in owners.importers_of(key) {
+            let provider = dependency(id).or_else(|| {
+                (inherit_root && id != ".")
+                    .then(|| dependency("."))
+                    .flatten()
+            });
+            if provider.and_then(|dep| dep["version"].as_str()) != Some(reference) {
+                return false;
+            }
+            found = true;
+        }
+        for parent in owners.parents_of(key) {
+            if parent == key
+                || graph::dependency(&doc["snapshots"][parent], alias)
+                    .is_none_or(|(_, pin)| pin != reference)
+            {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
     pub(super) fn direct_importers_separate_file_alias(
         &mut self,
         doc: &'a Value,
@@ -564,6 +606,41 @@ pub(super) fn analyze_bindings<'a>(
 }
 
 pub(super) fn observed_bindings<'a>(
+    doc: &'a Value,
+    graph: &mut BindingGraph<'a>,
+    key: &str,
+    suffix: &str,
+    links: &WorkspaceLinks,
+    providers: Option<&BTreeMap<String, String>>,
+    reconstruction: Option<(bool, LinkedPeerEncoding, &mut BindingCandidates)>,
+) -> Option<Bindings> {
+    // Provider scopes and reconstructed identities can yield different answers
+    // for the same record. Only cache the original, context-free proof.
+    if providers.is_some()
+        || reconstruction.is_some()
+        || suffix.is_empty()
+        || suffix != &key[pin::package_key(key).len()..]
+    {
+        return recover_observed_bindings(
+            doc,
+            graph,
+            key,
+            suffix,
+            links,
+            providers,
+            reconstruction,
+        );
+    }
+    if let Some(cached) = graph.observed.get(key) {
+        return cached.clone();
+    }
+    let (recorded, _) = graph::section(doc, "snapshots")?.get_key_value(key)?;
+    let result = recover_observed_bindings(doc, graph, key, suffix, links, None, None);
+    graph.observed.insert(recorded.as_str(), result.clone());
+    result
+}
+
+fn recover_observed_bindings<'a>(
     doc: &'a Value,
     graph: &mut BindingGraph<'a>,
     key: &str,

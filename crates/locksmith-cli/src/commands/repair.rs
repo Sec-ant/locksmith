@@ -139,13 +139,13 @@ pub(super) fn from_file(
     let explicit_parents: Vec<ParentEvidence> = file_parents
         .into_iter()
         .map(|parent| -> Result<_> {
-            let lock = Lockfile::try_from(parent.yaml)?;
-            let cfg = WorkspaceConfig::from_pnpm_source(
+            let config = WorkspaceConfig::from_pnpm_source(
                 &parent.configuration,
                 root,
-                lock.recorded_pnpm_version(),
+                RepairInput::recorded_pnpm_version(&parent.yaml),
             )?;
-            Ok(ParentEvidence { lock, config: cfg })
+            let lock = Lockfile::parse_for_pnpm(parent.yaml, config.pnpm_version.as_ref())?;
+            Ok(ParentEvidence { lock, config })
         })
         .collect::<Result<_>>()?;
     let hooks = match &mut git_source {
@@ -242,19 +242,21 @@ impl EffectiveWorkspace {
             registry: None,
             no_orphans,
         };
-        let (input, recovered) = match RepairInput::parse(&text) {
-            Err(error)
-                if matches!(&error, LockfileError::ResolutionRequired { path, .. }
+        let (input, recovered) =
+            match RepairInput::parse_for_pnpm(&text, self.config.pnpm_version.as_ref()) {
+                Err(error)
+                    if matches!(&error, LockfileError::ResolutionRequired { path, .. }
                 if matches!(path.as_slice(), [section, _] if section == "snapshots")) =>
-            {
-                let Some(git) = git.as_mut() else {
-                    return Err(error.into());
-                };
-                let merge = recover_merge_snapshots(git, &text, &workspace, ui)?.ok_or(error)?;
-                (merge.input, Some(merge.parents))
-            }
-            parsed => (parsed?, None),
-        };
+                {
+                    let Some(git) = git.as_mut() else {
+                        return Err(error.into());
+                    };
+                    let merge =
+                        recover_merge_snapshots(git, &text, &workspace, ui)?.ok_or(error)?;
+                    (merge.input, Some(merge.parents))
+                }
+                parsed => (parsed?, None),
+            };
         let input = input.with_lockfile_dir(self.lockfile_dir.clone());
         let input = if self.rootless {
             input.allow_rootless()
@@ -609,9 +611,8 @@ fn git_parent_evidence(
             let Some(bytes) = bytes.filter(|b| b != text.as_bytes()) else {
                 return Ok(None);
             };
-            let lock = Lockfile::try_from(String::from_utf8(bytes)?)?;
-            let mut load =
-                || parent_configuration(&mut git.blobs, &parent, &git.prefix, git.depth, &lock, ui);
+            let (lock, project) = read_parent(git, &parent, String::from_utf8(bytes)?)?;
+            let load = || parent_configuration(git, &parent, project, ui);
             let config = if hook_is_independent(target, &lock) {
                 load()?
             } else if let Some(config) = inputs.witness(
@@ -638,27 +639,30 @@ fn git_parent_evidence(
     Ok(evidence)
 }
 
+fn read_parent(git: &mut GitSource, revision: &str, source: String) -> Result<(Lockfile, Project)> {
+    let project = Project::read_with_depth(
+        &mut git.blobs,
+        revision,
+        &git.prefix,
+        RepairInput::recorded_pnpm_version(&source),
+        git.depth,
+    )?;
+    let lock = Lockfile::parse_for_pnpm(source, project.pnpm_version.as_ref())?;
+    Ok((lock, project))
+}
+
 fn parent_configuration(
-    blobs: &mut git::Blobs,
+    git: &GitSource,
     revision: &str,
-    prefix: &str,
-    max_depth: usize,
-    lock: &Lockfile,
+    mut project: Project,
     ui: &Ui,
 ) -> Result<WorkspaceConfig> {
-    let mut project = Project::read_with_depth(
-        blobs,
-        revision,
-        prefix,
-        lock.recorded_pnpm_version(),
-        max_depth,
-    )?;
-    crate::hooks::Hooks::configure_git(
+    Hooks::configure_git(
         &mut project,
         revision,
-        prefix,
-        max_depth,
-        &blobs.conflicts,
+        &git.prefix,
+        git.depth,
+        &git.blobs.conflicts,
         ui,
     )?;
     project.configuration()
@@ -683,9 +687,8 @@ fn recover_merge_snapshots(
             .read(revision, &file)?
             .ok_or_else(|| format!("missing {revision}:{file}"))?;
         let identical = source == text;
-        let lock = Lockfile::try_from(source)?;
-        let config =
-            parent_configuration(&mut git.blobs, revision, &git.prefix, git.depth, &lock, ui)?;
+        let (lock, project) = read_parent(git, revision, source)?;
+        let config = parent_configuration(git, revision, project, ui)?;
         Ok((ParentEvidence { lock, config }, identical))
     });
     let ((base, _), (ours, ours_identical), (theirs, theirs_identical)) = (base?, ours?, theirs?);

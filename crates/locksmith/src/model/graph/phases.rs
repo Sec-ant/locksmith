@@ -3,7 +3,7 @@
 //! runner/configuration policy, not a new serialized representation.
 use std::collections::BTreeSet;
 
-use crate::{DocumentKind, LockfileError, ValidationIssue, Value, WorkspaceConfig};
+use crate::{DocumentKind, LockfileError, ValidationIssue, Value, WorkspaceConfig, model::patch};
 
 use super::{
     DependencyClosure, closure, for_each_checked_reference, orphan_issues, orphan_issues_checked,
@@ -15,11 +15,28 @@ use super::{
 pub(crate) struct RawGraph<'doc> {
     document: &'doc Value,
     kind: DocumentKind,
+    patch_policy: patch::RangePolicy,
 }
 
 impl<'doc> RawGraph<'doc> {
     pub(crate) fn new(document: &'doc Value, kind: DocumentKind) -> Self {
-        Self { document, kind }
+        Self {
+            document,
+            kind,
+            patch_policy: patch::RangePolicy::Unspecified,
+        }
+    }
+
+    pub(crate) fn with_patch_policy(mut self, policy: patch::RangePolicy) -> Self {
+        self.patch_policy = policy;
+        self
+    }
+
+    fn policy(self, workspace: Option<&WorkspaceConfig>) -> super::Policy<'_> {
+        super::Policy {
+            workspace,
+            patches: self.patch_policy.with_config(workspace),
+        }
     }
 
     pub(crate) fn document(self) -> &'doc Value {
@@ -36,14 +53,20 @@ impl<'doc> RawGraph<'doc> {
         self,
         roots: &BTreeSet<String>,
     ) -> Result<DependencyClosure, LockfileError> {
-        self.check_scope(roots).map(ScopedGraph::into_closure)
+        self.check_scope(roots, None).map(ScopedGraph::into_closure)
     }
 
     pub(crate) fn check_scope(
         self,
         roots: &BTreeSet<String>,
+        config: Option<&WorkspaceConfig>,
     ) -> Result<ScopedGraph<'doc>, LockfileError> {
-        let closure = closure(self.document, self.kind, roots)?;
+        let closure = closure(
+            self.document,
+            self.kind,
+            roots,
+            self.patch_policy.with_config(config),
+        )?;
         Ok(ScopedGraph { raw: self, closure })
     }
 
@@ -57,7 +80,8 @@ impl<'doc> RawGraph<'doc> {
         self,
         config: Option<&'cfg WorkspaceConfig>,
     ) -> Result<CheckedGraph<'doc, 'cfg>, Vec<ValidationIssue>> {
-        let issues = validate_with_unresolved_snapshots(self.document, self.kind, config, &[]);
+        let issues =
+            validate_with_unresolved_snapshots(self.document, self.kind, self.policy(config), &[]);
         if !issues.is_empty() {
             return Err(issues);
         }
@@ -72,8 +96,12 @@ impl<'doc> RawGraph<'doc> {
         config: Option<&'cfg WorkspaceConfig>,
         unresolved: &'deferred [String],
     ) -> Result<RepairableGraph<'doc, 'cfg, 'deferred>, Vec<ValidationIssue>> {
-        let issues =
-            validate_with_unresolved_snapshots(self.document, self.kind, config, unresolved);
+        let issues = validate_with_unresolved_snapshots(
+            self.document,
+            self.kind,
+            self.policy(config),
+            unresolved,
+        );
         if !issues.is_empty() {
             return Err(issues);
         }
@@ -214,7 +242,7 @@ mod tests {
         let raw = RawGraph::new(&doc, DocumentKind::Project);
         let config = WorkspaceConfig::default();
         let roots = BTreeSet::from([".".to_owned()]);
-        let scoped = raw.check_scope(&roots).unwrap();
+        let scoped = raw.check_scope(&roots, Some(&config)).unwrap();
         assert!(std::ptr::eq(scoped.document(), &doc));
         assert_eq!(
             scoped.closure().importers,
@@ -275,6 +303,7 @@ mod tests {
             &doc["importers"],
             None,
             &BTreeSet::from(["link:legacy".to_owned()]),
+            None,
         )
         .unwrap();
         assert!(instances.contains("link:legacy"));
@@ -292,6 +321,7 @@ mod tests {
             &missing["importers"],
             None,
             &BTreeSet::from(["link:legacy".to_owned()]),
+            None,
         )
         .unwrap_err();
         assert!(matches!(error, LockfileError::InvalidGraph(issues)

@@ -54,7 +54,8 @@ impl Lockfile {
         options: ValidateOptions,
         read_linked: impl Fn(&str) -> Result<Option<Value>, LockfileError>,
     ) -> Result<(), LockfileError> {
-        let document = self.check_workspace_inputs(workspace, options, read_linked)?;
+        let lock = self.for_workspace(Some(workspace.configuration))?;
+        let document = lock.check_workspace_inputs(workspace, options, read_linked)?;
         resolve::metadata::check_transitive_file_overrides(
             document,
             workspace.configuration,

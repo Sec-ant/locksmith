@@ -37,6 +37,49 @@ pub(crate) fn importer_scope(
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) enum BindingName {
+    Exact,
+    Alias,
+}
+
+/// Look up a snapshot's direct provider, including an npm alias or the
+/// package itself. An ordinary child cannot supply evidence for its own move.
+pub(crate) fn snapshot_binding(
+    doc: &Value,
+    key: &str,
+    name: &str,
+    exclude: Option<(&str, &str)>,
+) -> Option<(String, BindingName)> {
+    sibling_binding(doc["snapshots"].get(key)?, name, exclude).or_else(|| {
+        pin::package_parts(pin::package_key(key))
+            .is_some_and(|(n, _)| n == name)
+            .then(|| (pin::reference(name, key), BindingName::Exact))
+    })
+}
+
+pub(super) fn sibling_binding(
+    record: &Value,
+    name: &str,
+    exclude: Option<(&str, &str)>,
+) -> Option<(String, BindingName)> {
+    if let Some((group, raw)) = graph::dependency(record, name)
+        && exclude != Some((group, name))
+    {
+        return Some((raw.to_owned(), BindingName::Exact));
+    }
+    let aliases = graph::dep_edges(record)
+        .filter(|(group, alias, _)| exclude != Some((*group, alias.as_str())))
+        .filter_map(|(_, alias, value)| {
+            let raw = value.as_str()?;
+            (canonical_binding(alias, raw).0 == name).then(|| (alias.clone(), raw.to_owned()))
+        })
+        .collect();
+    canonical_providers(&aliases)
+        .get(name)
+        .map(|raw| (raw.clone(), BindingName::Alias))
+}
+
 // Select only names that participate in a peer constraint, preserving the
 // precedence of direct declarations and aliases, including local shadowing.
 pub(crate) fn peer_provider_subset(

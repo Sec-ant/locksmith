@@ -341,6 +341,31 @@ impl ReplacementCandidate<'_> {
 }
 
 impl SnapshotRepair<'_, '_> {
+    // A registry range on a peer is checked against the installed provider.
+    // A matching local archive can therefore retain its concrete source.
+    fn file_peer_matches(&self, name: &str, reference: &str, instance: &str, range: &str) -> bool {
+        if pin::file_pin(name, reference).is_none() {
+            return false;
+        }
+        let doc = self.sources.inputs[self.side].document;
+        let release = pin::package_key(instance);
+        let provider =
+            graph::PeerProvider::from_snapshot(name, release, &doc["packages"][release], |_| None);
+        let parsed = provider.parsed();
+        let config = self.sources.configuration;
+        let (target, wanted) = config.registry_request(name, range);
+        let mode = crate::PeerVersionMatching::for_pnpm(config.pnpm_version.as_ref());
+        provider.name == target
+            && provider.version(parsed.as_ref()).is_some_and(|version| {
+                crate::peer::range::PeerRange::new(wanted, mode).accepts_provider(
+                    wanted,
+                    version,
+                    parsed.as_ref(),
+                    provider.local_tarball,
+                ) == Some(true)
+            })
+    }
+
     fn expected<'a>(
         &'a self,
         edge: SnapshotEdge<'a>,
@@ -664,6 +689,7 @@ impl SnapshotRepair<'_, '_> {
         let old_key = peers.snapshot_key(name, reference);
         let mut needs_override = expected.as_ref().is_none_or(|range| {
             range.as_ref() != pin::package_or_link(reference)
+                && !(own_peer && self.file_peer_matches(name, reference, &old_key, range))
                 && !sources.snapshot_accepts_pin_from(
                     name,
                     range,

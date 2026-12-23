@@ -6,6 +6,8 @@ This reference covers the embedded `pnpmfile` runtime, hook verification during 
 
 Workspace validation, revision repair, convergence, and the Git merge driver share an embedded QuickJS runtime. Projects without hooks skip runtime initialization.
 
+When these commands read workspace manifests, they apply the project's `packageExtensions` and the applicable pnpm-supplied project fixes before `readPackage`. For example, pnpm 11.24 adds `unplugin@^3.3.0` to `@nuxt/vite-builder@4.5.2`. Starting with pnpm 11.28.1 on the 11.x line, that fix applies only to published dependencies. Setting `ignoreCompatibilityDb` disables pnpm's project fixes and keeps the workspace's own extensions active. Callers of `merge --context` supply the effective manifests, including any additions or removals made by their hooks.
+
 The runtime loads CommonJS and ES modules, runs asynchronous `readPackage` hooks, and supports Node path operations plus read-only UTF-8 file access inside the selected workspace root (up to 64 MiB per file). Workspace TypeScript helpers require a `node` executable on `PATH` with `node:module.stripTypeScriptTypes` (Node 22.13+ on the 22.x line, or Node 23.2 and later). locksmith uses it to strip erasable types, then runs the helper inside QuickJS under the same file boundary.
 
 A project-configured `global-pnpmfile` must resolve inside the selected workspace root. Git operations read imported helpers from the target revision. The host supports `updateConfig` and `preResolution` when their inputs are available, and checks `afterAllResolved` against the resulting lockfile.

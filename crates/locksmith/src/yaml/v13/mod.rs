@@ -11,8 +11,12 @@ mod graph;
 mod packages;
 mod projects;
 mod write;
+pub(crate) use write::projected_selections;
 
-use crate::{LockfileError, Map, Value, model::schema};
+use crate::{
+    LockfileError, Map, Value,
+    model::{patch, schema},
+};
 use graph::Instances;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +37,10 @@ const RECORDS: [&str; 6] = [
 
 fn invalid(message: impl std::fmt::Display) -> LockfileError {
     LockfileError::InvalidDocument(format!("lockfile 13.0: {message}"))
+}
+
+pub(crate) fn duplicate_snapshot(key: &str) -> LockfileError {
+    invalid(format!("duplicate snapshot {key}"))
 }
 
 fn object(value: Value, name: &str) -> Result<Object> {
@@ -73,12 +81,18 @@ pub(super) struct Hints {
     bindings: std::sync::Arc<Table>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
+    // Retain the first abbreviated range or tag for runner-specific diagnostics.
+    pub(super) legacy_catalog: Option<String>,
     separate_specifiers: BTreeSet<String>,
 }
 
 const EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
 
-pub(super) fn decode(root: &mut Object) -> Result<Hints> {
+pub(super) fn decode(
+    root: &mut Object,
+    patch_policy: patch::RangePolicy,
+    catalog_policy: patch::RangePolicy,
+) -> Result<Hints> {
     for field in ["importers", "snapshots"].into_iter().chain(RECORDS) {
         if root.contains_key(field) {
             return Err(invalid(format!("unexpected top-level {field}")));
@@ -91,7 +105,7 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
         }
     }
     put(root, "settings", settings);
-    projects::expand_catalogs(root)?;
+    let legacy_catalog = projects::expand_catalogs(root, catalog_policy)?;
     let separate_meta = root
         .get("projects")
         .and_then(Value::as_object)
@@ -101,7 +115,10 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
                 .any(|project| project.get("dependenciesMeta").is_some())
         });
     let projects = projects::expand(root)?;
-    let mut graph = Instances::default();
+    let mut graph = Instances {
+        patch_policy,
+        ..Default::default()
+    };
     let mut packages = Object::new();
     let mut separate_specifiers = BTreeSet::new();
     let mut remaining = EXPANSION_LIMIT;
@@ -128,6 +145,7 @@ pub(super) fn decode(root: &mut Object) -> Result<Hints> {
     graph.add_projects(projects);
     Ok(Hints {
         bindings: graph.restore(root)?.into(),
+        legacy_catalog,
         separate_meta: separate_meta || !separate_specifiers.is_empty(),
         separate_specifiers,
     })
@@ -166,10 +184,16 @@ pub(crate) fn render(
     kind: crate::DocumentKind,
     sources: &[std::sync::Arc<super::source::Source>],
     bindings: &Bindings,
+    patch_policy: patch::RangePolicy,
     out: &mut String,
 ) -> Result<()> {
     flow::render(
-        write::encode(doc, &hints(kind, sources), bindings.table(kind))?,
+        write::encode(
+            doc,
+            &hints(kind, sources),
+            bindings.table(kind),
+            patch_policy,
+        )?,
         out,
     );
     Ok(())

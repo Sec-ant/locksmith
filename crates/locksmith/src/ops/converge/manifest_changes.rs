@@ -88,6 +88,195 @@ struct ManifestEdits<'a> {
     forced: BTreeSet<(&'a str, &'a str)>,
 }
 
+/// An unchanged workspace declaration may still have a stale link in the baseline.
+fn corrected_member_links<'a>(
+    base: &Value,
+    donor: &'a Value,
+    manifests: &BTreeMap<&'a str, &'a ManifestChange<'a>>,
+    config: &crate::WorkspaceConfig,
+) -> BTreeSet<(&'a str, &'a str)> {
+    let mut forced = BTreeSet::new();
+    let unknown_targets = std::cell::OnceCell::new();
+    let importers = &donor["importers"];
+    for (&id, change) in manifests {
+        if change.after.is_none() {
+            continue;
+        }
+        let installed = &importers[id];
+        for group in schema::DEPENDENCY_GROUPS {
+            for (name, entry) in graph::section(installed, group).into_iter().flatten() {
+                let Some(new) = entry["version"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("link:"))
+                else {
+                    continue;
+                };
+                let Some(old) = base["importers"][id][group][name]["version"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("link:"))
+                    .filter(|&old| old != new)
+                else {
+                    continue;
+                };
+                let Some(request) = entry["specifier"]
+                    .as_str()
+                    .and_then(|s| config.catalog_specifier(name, s))
+                    .and_then(|s| s.strip_prefix("workspace:").map(str::trim))
+                else {
+                    continue;
+                };
+                let [old, new] = [old, new].map(|p| graph::linked_importer(id, p));
+                let use_installed = if request.starts_with('.') {
+                    old != new && graph::linked_importer(id, request) == new
+                } else {
+                    // An omitted member can publish to the old directory even if its own ID differs.
+                    let unknown = unknown_targets.get_or_init(|| {
+                        graph::section(donor, "importers")
+                            .into_iter()
+                            .flatten()
+                            .filter(|(id, _)| {
+                                manifests.get(id.as_str()).is_none_or(|m| m.after.is_none())
+                            })
+                            .map(|(id, record)| {
+                                graph::importer_publish_directory(id, record)
+                                    .unwrap_or_else(|| id.clone())
+                            })
+                            .collect::<HashSet<_>>()
+                    });
+                    if unknown.contains(&old) {
+                        continue;
+                    }
+                    let (package, range) = pin::workspace_request(name, request);
+                    let matches = |dir: &str| {
+                        crate::model::workspace_links::matches_workspace_member(
+                            config,
+                            package,
+                            range,
+                            dir,
+                            manifests
+                                .iter()
+                                .filter_map(|(&path, m)| Some((path, m.after?))),
+                        )
+                    };
+                    !matches(&old) && matches(&new)
+                };
+                if use_installed {
+                    forced.insert((id, name.as_str()));
+                }
+            }
+        }
+    }
+    forced
+}
+
+/// A frozen platform lock alone cannot distinguish a new dependency from
+/// an earlier deliberate omission. Compare the two effective declarations.
+pub(super) fn check_platform_edits(
+    baseline: &Lockfile,
+    installed: &Value,
+    changes: &[ManifestChange<'_>],
+    config: &crate::WorkspaceConfig,
+    options: ConvergeOptions<'_>,
+) -> Result<(), LockfileError> {
+    let (Some(targets), Some(base)) = (config.resolution_platforms(), baseline.project()) else {
+        return Ok(());
+    };
+    let before = options.baseline_configuration.unwrap_or(config);
+    let earlier = manifest::Overrides::new(base, before);
+    let current = manifest::Overrides::new(installed, config);
+    for change in changes {
+        let id = change.importer;
+        let Some(after) = change
+            .after
+            .filter(|m| m.get("optionalDependencies").is_some())
+        else {
+            continue;
+        };
+        let previous = change
+            .before
+            .map(|m| manifest::declarations(m, &earlier, id))
+            .transpose()?;
+        for (name, (group, spec)) in manifest::declarations(after, &current, id)? {
+            if group != "optionalDependencies"
+                || installed["importers"][id][group].get(name).is_some()
+            {
+                continue;
+            }
+            if !crate::model::workspace_links::injected(name, after, config)
+                && crate::model::workspace_links::implicit_member(
+                    config,
+                    name,
+                    &spec,
+                    options.registry,
+                    |package| {
+                        changes
+                            .iter()
+                            .filter_map(|c| c.after)
+                            .filter(move |member| member["name"] == package)
+                    },
+                )
+            {
+                if config.resolution.lock.exclude_links_from_lockfile {
+                    continue;
+                }
+                return Err(manifest::mismatch(
+                    id,
+                    "candidate",
+                    format!("missing workspace link for {name}"),
+                ));
+            }
+            if base["settings"]["resolvePlatforms"]
+                .as_array()
+                .map(Vec::as_slice)
+                == Some(targets)
+                && base["importers"][id][group].get(name).is_none()
+                && previous
+                    .as_ref()
+                    .and_then(|deps| deps.get(name))
+                    .is_some_and(|(old_group, old)| {
+                        *old_group == group
+                            && before
+                                .catalog_specifier(name, old)
+                                .zip(config.catalog_specifier(name, &spec))
+                                .is_some_and(|(old, new)| old == new)
+                    })
+            {
+                continue;
+            }
+            match options.registry.and_then(|registry| {
+                manifest::excluded_on_all_targets(config, registry, targets, name, &spec)
+            }) {
+                Some(true) => continue,
+                Some(false) => {
+                    return Err(manifest::mismatch(
+                        id,
+                        "candidate",
+                        format!("missing optional dependency {name} for the configured platforms"),
+                    ));
+                }
+                None => {
+                    return Err(crate::resolve::published::need_publication(
+                        &["importers", id, group, name],
+                        config.catalog_specifier(name, &spec).and_then(|s| {
+                            crate::RegistryRequest::version(
+                                name,
+                                config.registry_specifier(s),
+                                config.runner_semantics(),
+                            )
+                        }),
+                        config,
+                        options.registry,
+                        format!(
+                            "the selected release of {name} is needed to check its supported platforms"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn manifest_edits<'a>(
     [base, donor]: [&'a Value; 2],
     rules: [&manifest::Overrides<'_>; 2],
@@ -109,16 +298,22 @@ fn manifest_edits<'a>(
         }
         check_baseline_manifest(baseline_rules, change, baseline_configuration, inputs)?;
         let recorded = inputs.recorded.contains(change.importer);
+        let choices = root_choices.and_then(|r| r.get(change.importer));
+        if !recorded
+            && choices.is_none()
+            && change.before.is_some()
+            && change.before == change.after
+        {
+            continue;
+        }
         let metadata = METADATA
             .iter()
             .any(|key| get(change.before, key) != get(change.after, key))
             || get(change.before, "scripts").and_then(|v| v.get("prepare"))
                 != get(change.after, "scripts").and_then(|v| v.get("prepare"));
-        let same_project = change.before.is_some()
-            && change.after.is_some()
-            && !metadata
-            && root_choices.and_then(|r| r.get(change.importer)).is_none();
+        let same_project = change.before.is_some() && change.after.is_some() && !metadata;
         if same_project
+            && choices.is_none()
             && !recorded
             && schema::DEPENDENCY_GROUPS
                 .iter()
@@ -157,7 +352,17 @@ fn manifest_edits<'a>(
                 }
             }
         }
-        if same_project && names.is_empty() {
+        // A catalog refresh can inspect hundreds of roots and retain their
+        // baseline pins. Those projects still need manifest validation, but
+        // their consumers have no new resolution to adopt.
+        if same_project
+            && names.is_empty()
+            && choices.is_none_or(|roots| {
+                roots
+                    .values()
+                    .all(|c| *c == projection::RootChoice::Baseline)
+            })
+        {
             continue;
         }
         if metadata || change.before.is_none() {
@@ -225,7 +430,13 @@ fn manifest_edits<'a>(
         }
         changed.insert(change.importer, change);
     }
-    let mut forced = BTreeSet::new();
+    let mut forced =
+        corrected_member_links(base, donor, &manifests, candidate_rules.configuration());
+    for &(id, name) in &forced {
+        changed.insert(id, manifests[id]);
+        providers.entry(name.to_owned()).or_default().insert(id);
+        only_specifiers = false;
+    }
     if let Some(roots) = root_choices {
         for (id, choices) in roots {
             for (name, choice) in choices {
@@ -267,10 +478,10 @@ fn manifest_edits<'a>(
     })
 }
 
-struct LocalChanges {
+struct LocalChanges<'a> {
     affected: BTreeSet<String>,
     forward: HashMap<String, Vec<String>>,
-    consumers: HashMap<String, Vec<String>>,
+    installed_peers: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
 
 /// Overlay of modified/added/removed importers on top of borrowed `base["importers"]`,
@@ -322,11 +533,11 @@ impl<'a> ImporterOverlay<'a> {
     }
 }
 
-fn local_changes(
+fn local_changes<'a>(
     graphs: [&LocalGraph; 2],
-    edits: &ManifestEdits,
+    edits: &ManifestEdits<'a>,
     candidate_rules: &manifest::Overrides,
-) -> Result<LocalChanges, LockfileError> {
+) -> Result<LocalChanges<'a>, LockfileError> {
     let [base, donor] = graphs.map(|g| g.document);
     // Propagate local package changes through workspace consumers, including
     // injected/file packages. This changes edge provenance, not entire importers.
@@ -375,6 +586,31 @@ fn local_changes(
         edges.sort_unstable();
         edges.dedup();
     }
+    let mut installed_peers = BTreeMap::<_, BTreeSet<_>>::new();
+    let inherit = candidate_rules
+        .configuration()
+        .resolution
+        .workspace_root_peers;
+    for (&id, change) in &edits.manifests {
+        let Some(after) = change.after else { continue };
+        for name in graph::section(after, "peerDependencies")
+            .into_iter()
+            .flat_map(|peers| peers.keys())
+        {
+            let Some(sources) = edits.providers.get(name) else {
+                continue;
+            };
+            if importer_dependency(base, id, name) != importer_dependency(donor, id, name)
+                && schema::DEPENDENCY_GROUPS
+                    .iter()
+                    .all(|group| after[*group].get(name).is_none())
+                && ((inherit && sources.contains("."))
+                    || supplied_by_consumer(id, name, sources, &reverse, donor))
+            {
+                installed_peers.entry(id).or_default().insert(name.as_str());
+            }
+        }
+    }
     let mut affected: BTreeSet<String> = edits.changed.keys().map(|s| (*s).into()).collect();
     let mut queue: VecDeque<_> = affected.iter().cloned().collect();
     let mut descendants = affected.clone();
@@ -395,7 +631,11 @@ fn local_changes(
                     )
                 })?;
                 manifest::check(candidate_rules, target, context.after, "candidate")?;
-                affected.insert(target.clone());
+                // An unchanged member retains ordinary registry pins. A peer
+                // selected from a changed provider does affect its consumers.
+                if installed_peers.contains_key(target.as_str()) {
+                    affected.insert(target.clone());
+                }
             }
         }
     }
@@ -410,7 +650,7 @@ fn local_changes(
     Ok(LocalChanges {
         affected,
         forward,
-        consumers: reverse,
+        installed_peers,
     })
 }
 
@@ -423,18 +663,19 @@ struct SelectedEdges<'a> {
     local_donor: BTreeSet<String>,
 }
 
+mod required_providers;
+
 fn select_edges<'a>(
     graphs: [&LocalGraph<'a>; 2],
     edits: &ManifestEdits,
     locals: LocalChanges,
     configured: Option<&projection::Projection>,
-    configuration: Option<&crate::WorkspaceConfig>,
 ) -> Result<SelectedEdges<'a>, LockfileError> {
     let [base, donor] = graphs.map(|g| g.document);
     let LocalChanges {
         affected,
         forward,
-        consumers: reverse,
+        installed_peers,
     } = locals;
     let local_base = affected_snapshots(graphs[0], &affected);
     let local_donor = affected_snapshots(graphs[1], &affected);
@@ -481,13 +722,7 @@ fn select_edges<'a>(
             && !edits.metadata_importers.contains(id.as_str())
             && !specifier_importers.contains(id.as_str())
             && !forced_importers.contains(id.as_str())
-            && (edits.providers.is_empty()
-                || !edits
-                    .manifests
-                    .get(id.as_str())
-                    .and_then(|c| get(c.after, "peerDependencies"))
-                    .and_then(Value::as_object)
-                    .is_some_and(|peers| peers.keys().any(|k| edits.providers.contains_key(k))));
+            && !installed_peers.contains_key(id.as_str());
         if fast_retain
             && old.is_some_and(Value::is_object)
             && forward
@@ -557,20 +792,9 @@ fn select_edges<'a>(
                         })
                 });
                 let installed_peer = previous != next
-                    && edits.manifests.get(id.as_str()).is_some_and(|change| {
-                        get(change.after, "peerDependencies")
-                            .and_then(|v| v.get(name))
-                            .is_some()
-                            && schema::DEPENDENCY_GROUPS.iter().all(|field| {
-                                get(change.after, field).and_then(|v| v.get(name)).is_none()
-                            })
-                    })
-                    && edits.providers.get(name).is_some_and(|sources| {
-                        let inherit =
-                            configuration.is_none_or(|c| c.resolution.workspace_root_peers);
-                        (inherit && sources.contains("."))
-                            || supplied_by_consumer(&id, name, sources, &reverse, donor)
-                    });
+                    && installed_peers
+                        .get(id.as_str())
+                        .is_some_and(|peers| peers.contains(name.as_str()));
                 let workspace_choice = edits.forced.contains(&(id.as_str(), name.as_str()));
                 let use_candidate = workspace_choice
                     || (declared && retained_specifier.is_none())
@@ -592,6 +816,16 @@ fn select_edges<'a>(
                 }
                 if let Some(dep) = if use_candidate { next } else { previous } {
                     let mut entry = dep.clone();
+                    // pnpm writes both `link:` and `link:.` for the importer
+                    // itself. Adopting other edits can preserve its prior pin.
+                    if use_candidate
+                        && let Some(prior) = previous.and_then(|p| p["version"].as_str())
+                        && let Some(pin) = dep["version"].as_str()
+                        && pin != prior
+                        && crate::model::workspace_links::same_link_pin(prior, pin)
+                    {
+                        entry["version"] = prior.into();
+                    }
                     if !use_candidate && let Some(&(_, specifier)) = retained_specifier {
                         entry["specifier"] = Value::from(specifier);
                     }
@@ -634,14 +868,67 @@ fn select_edges<'a>(
 }
 
 pub(super) fn converge_manifests(
-    original: &Lockfile,
-    baseline: Lockfile,
-    candidate: &Lockfile,
+    (original, baseline): (&Lockfile, Lockfile),
+    [candidate, recorded_candidate]: [&Lockfile; 2],
     inputs: ChangeSet<'_>,
     options: ConvergeOptions<'_>,
     configured: Option<&projection::Projection>,
     checked_baseline: Option<&crate::lockfile::CheckedProjectLockfile<'_, '_>>,
-) -> Result<Lockfile, LockfileError> {
+    (native_evidence, reselect): (&mut Option<super::NativeEvidence>, &mut bool),
+) -> Result<Lockfile, projection::ProjectionError> {
+    let result = assemble(
+        (original, baseline),
+        [candidate, recorded_candidate],
+        inputs,
+        options,
+        configured,
+        checked_baseline,
+        (native_evidence, reselect),
+        None,
+    );
+    let mut trial_reselect = false;
+    if configured.is_none()
+        && let Err(projection::ProjectionError::Input(LockfileError::Conflicts(conflicts))) =
+            &result
+        && let Some(trial) =
+            crate::resolve::ordinary::optional_scope::OptionalParents::from_conflicts(
+                [original, candidate],
+                conflicts,
+            )
+        && let Ok(output) = assemble(
+            (original, original.clone()),
+            [candidate, recorded_candidate],
+            inputs,
+            options,
+            None,
+            checked_baseline,
+            (&mut None, &mut trial_reselect),
+            Some(&trial),
+        )
+        && trial.accepts(
+            [original, candidate, &output],
+            options
+                .configuration
+                .is_none_or(|c| c.resolution.workspace_root_peers),
+        )
+    {
+        *reselect |= trial_reselect;
+        return Ok(output);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    (original, baseline): (&Lockfile, Lockfile),
+    [candidate, recorded_candidate]: [&Lockfile; 2],
+    inputs: ChangeSet<'_>,
+    options: ConvergeOptions<'_>,
+    configured: Option<&projection::Projection>,
+    checked_baseline: Option<&crate::lockfile::CheckedProjectLockfile<'_, '_>>,
+    (native_evidence, reselect): (&mut Option<super::NativeEvidence>, &mut bool),
+    optional: Option<&crate::resolve::ordinary::optional_scope::OptionalParents>,
+) -> Result<Lockfile, projection::ProjectionError> {
     let default_config = crate::WorkspaceConfig::default();
     let config = options.configuration.unwrap_or(&default_config);
     let base = baseline.project().ok_or_else(|| {
@@ -712,6 +999,8 @@ pub(super) fn converge_manifests(
         let donor_graph = LocalGraph::new(donor);
         let graphs = [&base_graph, &donor_graph];
         let locals = local_changes(graphs, &edits, &candidate_rules)?;
+        let mut selected = select_edges(graphs, &edits, locals, configured)?;
+        selected.keep_required_providers(candidate, config, configured.map(|_| base))?;
         let SelectedEdges {
             mut output,
             mut retained,
@@ -719,14 +1008,14 @@ pub(super) fn converge_manifests(
             mut unchanged,
             mut local_base,
             mut local_donor,
-        } = select_edges(graphs, &edits, locals, configured, options.configuration)?;
+        } = selected;
         let generated = root_providers::bind(
             [&baseline, candidate],
             &mut output,
             &mut retained,
             &mut adopted,
             &mut unchanged,
-            options.configuration,
+            [options.baseline_configuration, options.configuration],
         )?;
         if let Some(p) = configured {
             local_base.extend(p.unprojected.iter().cloned());
@@ -744,13 +1033,16 @@ pub(super) fn converge_manifests(
     };
     let result = retained_graph::from_edges(
         (baseline, candidate),
-        original.project().unwrap(),
+        [original, recorded_candidate],
         output,
         [&Value::Object(retained), &Value::Object(adopted)],
         &unchanged,
         options,
+        inputs,
         [&local_base, &local_donor],
+        optional,
         generated,
+        (configured.is_none().then_some(native_evidence), reselect),
     )?;
     Ok(result)
 }

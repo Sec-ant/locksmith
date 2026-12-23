@@ -1,0 +1,57 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  dedupePeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  host@1.0.0>engine: file:assets/engine.tgz
+  relay>engine: file:assets/engine.tgz
+
+importers:
+
+  .: {}
+
+  apps/new:
+    dependencies:
+      engine:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  apps/stable:
+    dependencies:
+      observer:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  engine@1.0.0:
+    resolution: {integrity: sha512-VVuBpoLaV26L5Z6DwYzjpAysjiyox6kx2f+2rMJ3PoVXjOVNQ23eV4DW76nUMYsMMIojNe8SX/3/ZT2z8JYBZA==}
+
+  engine@file:assets/engine.tgz:
+    resolution: {integrity: sha512-rBnYd5fVhjyMNLLmeCQVPRxuwCEIX+FZZsF1WoyYRqRTiF2aZx6rAXs58nf8MH+nnMY7UGfo3mHOg9LKIyGw9w==, tarball: file:assets/engine.tgz}
+    version: 1.0.0
+
+  observer@1.0.0:
+    resolution: {integrity: sha512-zvVboVCKDpTDslnnb+Jh5Um4LFEmHMmyROVgN4fbMDhDaBZ50brjttdHo0A05xf1ebi1Ch4Ug2/JyCEH7dI/qg==}
+
+  relay@1.0.0:
+    resolution: {integrity: sha512-IrG42KAYTB3P/QVnZrx1tD/Z4AENvqO8y52YCrvKrbQuIy/F5W4b0m9gcBuzmnyc8EGiPuSX3BFP6Yb60KRt3Q==}
+
+snapshots:
+
+  engine@1.0.0: {}
+
+  engine@file:assets/engine.tgz:
+    optional: true
+
+  observer@1.0.0:
+    optionalDependencies:
+      relay: 1.0.0
+
+  relay@1.0.0:
+    dependencies:
+      engine: file:assets/engine.tgz
+    optional: true

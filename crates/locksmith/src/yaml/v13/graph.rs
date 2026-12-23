@@ -16,6 +16,7 @@ pub(super) struct Instances {
     pub(super) nodes: Vec<(String, Value)>,
     pub(super) packages: HashMap<String, std::ops::Range<usize>>,
     pub(super) roots: usize,
+    pub(super) patch_policy: crate::model::patch::RangePolicy,
 }
 
 pub(super) type Targets = Vec<BTreeMap<String, usize>>;
@@ -311,7 +312,7 @@ impl Instances {
         let doc = Value::Object(std::mem::take(root));
         let keys = self.keys(&doc, &selection.providers)?;
         *root = super::object(doc, "document")?;
-        self.materialize(root, selection, keys)
+        self.materialize(root, selection, keys, super::duplicate_snapshot)
     }
 
     pub(super) fn materialize(
@@ -319,6 +320,7 @@ impl Instances {
         root: &mut Object,
         selection: Selection,
         keys: Vec<String>,
+        duplicate: fn(&str) -> crate::LockfileError,
     ) -> Result<super::Table> {
         let mut bindings = BTreeMap::new();
         let packages = root.get("packages").unwrap_or(&Value::Null);
@@ -377,7 +379,7 @@ impl Instances {
                 record["transitivePeerDependencies"] = Value::from(Vec::from_iter(below));
             }
             if snapshots.insert(keys[i].clone(), record).is_some() {
-                return Err(invalid(format!("duplicate snapshot {}", keys[i])));
+                return Err(duplicate(&keys[i]));
             }
         }
         put(root, "snapshots", snapshots);

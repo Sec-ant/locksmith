@@ -372,20 +372,94 @@ pub(crate) fn split_suffix(suffix: &str) -> Result<SnapshotSuffix<'_>, &'static 
     Ok(parts)
 }
 
+pub(super) fn check_selectors<'a>(
+    selectors: impl Iterator<Item = &'a String>,
+) -> Result<(), LockfileError> {
+    let mut exact = HashSet::new();
+    for key in selectors {
+        let (name, Some(spec)) = pin::selector(key) else {
+            continue;
+        };
+        if super::manifest::npm_version_valid(spec) {
+            if !exact.insert((name, spec.strip_prefix('v').unwrap_or(spec))) {
+                return Err(LockfileError::InvalidDocument(format!(
+                    "duplicate patch version for {key}"
+                )));
+            }
+        } else if super::manifest::NpmRange::parse(spec).is_none() {
+            return Err(LockfileError::InvalidDocument(format!(
+                "invalid patch version range for {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CompetingPatches;
 pub(crate) fn desired_hash<'a>(
     key: &str,
     metadata: &'a Value,
     docs: [&Value; 4],
+    config: &crate::WorkspaceConfig,
 ) -> Result<Option<&'a str>, CompetingPatches> {
-    desired_hash_with_index(key, metadata, docs, None)
+    select_hash(
+        key,
+        metadata,
+        docs,
+        None,
+        RangePolicy::for_version(config.pnpm_version.as_ref()),
+    )
 }
 
-pub(crate) type PatchIndex<'a> = HashMap<&'a str, Vec<(&'a str, &'a Value)>>;
+/// The same lockfile format can use native or npm-compatible patch selectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RangePolicy {
+    #[default]
+    Unspecified,
+    Native,
+    Npm,
+}
 
-pub(crate) fn index(document: &Value) -> PatchIndex<'_> {
-    let mut index = PatchIndex::new();
+impl RangePolicy {
+    pub(crate) fn for_version(version: Option<&node_semver::Version>) -> Self {
+        let runner = crate::RunnerSemantics::for_version(version);
+        if version.is_none() {
+            Self::Unspecified
+        } else if runner.native_resolver() && !runner.npm_compatible_ranges() {
+            Self::Native
+        } else {
+            Self::Npm
+        }
+    }
+
+    pub(crate) fn with_config(self, config: Option<&crate::WorkspaceConfig>) -> Self {
+        match config.and_then(|c| c.pnpm_version.as_ref()) {
+            Some(version) => Self::for_version(Some(version)),
+            None => self,
+        }
+    }
+}
+
+type PatchRule<'a> = (Option<&'a str>, &'a Value);
+
+pub(crate) struct PatchIndex<'a> {
+    by_name: HashMap<&'a str, Vec<PatchRule<'a>>>,
+    policy: RangePolicy,
+}
+
+pub(crate) fn index<'a>(
+    document: &'a Value,
+    config: Option<&crate::WorkspaceConfig>,
+) -> PatchIndex<'a> {
+    index_with_policy(document, RangePolicy::Unspecified.with_config(config))
+}
+
+pub(crate) fn index_with_policy(document: &Value, policy: RangePolicy) -> PatchIndex<'_> {
+    let mut index = PatchIndex {
+        policy,
+        by_name: HashMap::new(),
+    };
     for (selector, patch) in document
         .get("patchedDependencies")
         .and_then(Value::as_object)
@@ -393,9 +467,7 @@ pub(crate) fn index(document: &Value) -> PatchIndex<'_> {
         .flatten()
     {
         let (name, range) = pin::selector(selector);
-        if let Some(range) = range {
-            index.entry(name).or_default().push((range, patch));
-        }
+        index.by_name.entry(name).or_default().push((range, patch));
     }
     index
 }
@@ -404,7 +476,17 @@ pub(crate) fn desired_hash_with_index<'a>(
     key: &str,
     metadata: &'a Value,
     docs: [&Value; 4],
+    index: &PatchIndex<'a>,
+) -> Result<Option<&'a str>, CompetingPatches> {
+    select_hash(key, metadata, docs, Some(index), index.policy)
+}
+
+fn select_hash<'a>(
+    key: &str,
+    metadata: &'a Value,
+    docs: [&Value; 4],
     index: Option<&PatchIndex<'a>>,
+    policy: RangePolicy,
 ) -> Result<Option<&'a str>, CompetingPatches> {
     let package = pin::package_key(key);
     let Some(patches) = metadata
@@ -438,45 +520,103 @@ pub(crate) fn desired_hash_with_index<'a>(
     if declared.is_none()
         && let Some((name, version)) = package.rsplit_once('@')
     {
-        let version = version.parse::<node_semver::Version>().ok();
-        let matches = |(range, patch): (&str, &'a Value)| {
-            let range = range.parse::<node_semver::Range>().ok()?;
-            version
-                .as_ref()
-                .is_some_and(|v| v.satisfies(&range))
-                .then_some((range, patch))
+        declared = match index {
+            Some(index) => {
+                let Some(rules) = index.by_name.get(name) else {
+                    return Ok(None);
+                };
+                select_release(
+                    version,
+                    policy,
+                    schema::is_v13(metadata),
+                    rules.iter().copied(),
+                )?
+            }
+            None => select_release(
+                version,
+                policy,
+                schema::is_v13(metadata),
+                patches.iter().filter_map(|(selector, patch)| {
+                    let (package, range) = pin::selector(selector);
+                    (package == name).then_some((range, patch))
+                }),
+            )?,
         };
-        let matching: Vec<_> = match index {
-            Some(index) => index
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter_map(matches)
-                .collect(),
-            None => patches
-                .iter()
-                .filter_map(|(selector, patch)| {
-                    let range = selector.strip_prefix(name)?.strip_prefix('@')?;
-                    matches((range, patch))
-                })
-                .collect(),
+    }
+    Ok(declared.and_then(|v| v.as_str().or_else(|| v.get("hash")?.as_str())))
+}
+
+/// Frozen pnpm prefers an exact version, a single matching range, then
+/// an explicit star over a bare package name, regardless of YAML order.
+fn select_release<'a>(
+    version: &str,
+    policy: RangePolicy,
+    compact: bool,
+    rules: impl Iterator<Item = PatchRule<'a>>,
+) -> Result<Option<&'a Value>, CompetingPatches> {
+    let npm = (policy != RangePolicy::Native)
+        .then(|| super::manifest::parse_npm_version(version))
+        .flatten();
+    let native = (policy != RangePolicy::Npm)
+        .then(|| version.parse::<node_semver::Version>().ok())
+        .flatten();
+    let mut bare = None;
+    let mut wildcard = None;
+    let mut matched = None;
+    let mut conflict = false;
+    let mut inferred = None;
+    let mut inferred_count = 0;
+    for (range, patch) in rules {
+        let Some(range) = range else {
+            bare = Some(patch);
+            continue;
         };
-        if matching.is_empty() {
-            declared = patches.get(name);
-        } else {
-            let mut narrowest = matching
-                .iter()
-                .filter(|(range, _)| matching.iter().all(|(other, _)| other.allows_all(range)))
-                .map(|(_, patch)| *patch);
-            declared = narrowest.next();
-            if declared.is_none() || narrowest.any(|p| Some(p) != declared) {
-                return Err(CompetingPatches);
+        if range.trim() == "*" {
+            wildcard = Some(patch);
+            continue;
+        }
+        if super::manifest::npm_version_valid(range) {
+            // Before 12.30 the native resolver looked up the original
+            // spelling of the exact version, including a leading v.
+            if npm.is_some()
+                && range.strip_prefix('v').unwrap_or(range)
+                    == version.strip_prefix('v').unwrap_or(version)
+            {
+                return Ok(Some(patch));
+            }
+            continue;
+        }
+        let matches_npm = npm.as_ref().is_some_and(|v| {
+            super::manifest::NpmRange::parse(range).is_some_and(|r| r.satisfies(v))
+        });
+        if !matches_npm {
+            let Some(v) = native.as_ref() else { continue };
+            if !range
+                .parse::<node_semver::Range>()
+                .is_ok_and(|r| v.satisfies(&r))
+            {
+                continue;
+            }
+            // A pre-12.30 runner can drop a large comparator. Only a unique
+            // native match can imply a binding when the runner is unknown.
+            if policy == RangePolicy::Unspecified {
+                inferred_count += 1;
+                inferred = Some(patch);
+                continue;
             }
         }
+        conflict |= matched.replace(patch).is_some();
     }
-    let declared = declared.and_then(|v| v.as_str().or_else(|| v.get("hash")?.as_str()));
-    Ok(declared)
+    // v9 explicitly records the binding. Ambiguous native evidence cannot
+    // validate its absence. Compact v13 only records the rules and derives
+    // the binding when the caller chooses a runner.
+    if conflict || (!compact && matched.is_none() && inferred_count > 1) {
+        return Err(CompetingPatches);
+    }
+    Ok(matched
+        .or(inferred.filter(|_| inferred_count == 1))
+        .or(wildcard)
+        .or(bare))
 }
 
 pub(crate) fn records(
@@ -545,4 +685,19 @@ pub(crate) fn records_match(document: &Value, expected: Option<&Value>) -> bool 
                             .filter(|c| *c != Component::CurDir))
                 })
         })
+}
+
+pub(crate) fn matches_workspace(
+    document: &Value,
+    config: &crate::WorkspaceConfig,
+    contents: &std::collections::BTreeMap<String, String>,
+) -> Result<bool, LockfileError> {
+    let matches = |encoding| {
+        let expected = records(config, contents, encoding)?;
+        Ok::<_, LockfileError>(records_match(document, expected.as_ref()))
+    };
+    Ok(matches(config.patch_encoding)?
+        || config.pnpm_version.is_none()
+            && (matches(crate::PatchEncoding::Md5Base32WithPath)?
+                || matches(crate::PatchEncoding::Sha256)?))
 }

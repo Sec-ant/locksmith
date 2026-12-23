@@ -70,7 +70,7 @@ Omit `--apply` to preview the Git commands. Use `--allow-network` to enable regi
 
 If a nested lockfile references sibling packages, run `locksmith driver setup --apply --workspace-root .` from their common ancestor inside the Git worktree. The default boundary is the directory containing each lockfile.
 
-During merges and rebases, Git calls the driver when the lockfile needs a three-way merge. The driver keeps a clean text merge when it can verify the records, dependency graph, workspace declarations and peer policy. This preserves compatible one-sided upgrades and comments. If the text conflicts, a check fails or an active `pnpmfile` requires hook execution, locksmith resolves dependencies using the original three lockfiles and the merged workspace. Mainline preference breaks ties during that resolution. For hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
+During merges and rebases, Git calls the driver when the lockfile needs a three-way merge. The driver validates a clean text merge against the merged workspace. New dependency subtrees can reuse compatible ordinary dependencies and automatically installed peers from the preferred branch. The driver preserves one-sided importer upgrades and returns the original text, including comments, when the graph needs no edits. If the text conflicts, a check fails or an active `pnpmfile` requires hook execution, locksmith resolves dependencies using the original three lockfiles and the merged workspace. Mainline preference breaks ties during that resolution. For hook verification limits, see [Hooks and compatibility](/docs/hooks-and-compatibility.md#git-merge-driver).
 
 By default, the driver treats `origin/HEAD` as mainline and falls back to `ours` on ties. Override the mainline ref per clone with:
 
@@ -89,7 +89,7 @@ pnpm exec locksmith converge origin/main --diff
 pnpm exec locksmith converge origin/main --write
 ```
 
-`converge` keeps the changes your edit requires and restores earlier versions and peer bindings wherever the new declarations still accept them. Both the baseline lockfile and the installed lockfile must match the manifests and settings they came from. Convergence includes generated workspace members that match the workspace globs and appear in either lockfile. When Git has no earlier manifest for an importer, the baseline importer supplies its post-override specifiers. Use `--check` in CI to exit with `1` if the lockfile can be converged further. See the [convergence design](/docs/design.md#4-converge) for selection rules and a worked example.
+`converge` keeps the changes your edit requires and restores earlier versions and peer bindings wherever the new declarations still accept them. Both the baseline lockfile and the installed lockfile must match the manifests and settings they came from. Convergence includes generated workspace members that match the workspace globs and appear in either lockfile. When Git has no earlier manifest for an importer, the baseline importer supplies its post-override specifiers. Use `--verbose` to compare the number of new snapshots and package releases before and after convergence, including how many new snapshots use a release already in the baseline. Use `--check` in CI to exit with `1` if the lockfile can be converged further. See the [convergence design](/docs/design.md#4-converge) for selection rules and a worked example.
 
 ## Repair an already merged lockfile
 
@@ -107,6 +107,8 @@ When a record is missing, `repair` recovers it from agreeing parent commits or, 
 ## Validate a lockfile
 
 Run `locksmith validate [FILE]` (defaults to `pnpm-lock.yaml`) to check YAML structure, duplicate keys, and internal references offline.
+
+Standalone validation uses the pnpm version recorded in the bootstrap document for patch selection. pnpm 12.30 accepts larger numeric bounds in patch ranges. If the lockfile omits the runner version, pass the exact version with `--pnpm-version 12.30.1`. For an unpinned v9 lockfile, validation requires any binding implied by a unique legacy match and rejects an unpatched snapshot if multiple legacy selectors could apply.
 
 Add `--workspace` to also verify that workspace members, dependency declarations, recorded settings, patches, and active `pnpmfile` outputs match the lockfile:
 
@@ -142,9 +144,11 @@ out of range  react-dom@18.3.1 requires react ^18.3.1, bound to react 19.0.0
   packages/ui -> react-dom@18.3.1(react@19.0.0)
 ```
 
-Inspection runs offline against the lockfile and adjacent workspace settings. It applies peer rules returned by the workspace's `updateConfig` hook and reads linked provider manifests from disk (including linked directories outside workspace members). For a standalone lockfile, pass `--pnpm-version` (for example `--pnpm-version 10.33.2`) to select the peer resolver policy explicitly.
+Inspection runs offline against the lockfile and adjacent workspace settings and applies peer rules returned by the workspace's `updateConfig` hook. For a linked provider or a local `file:` directory with no version in the lockfile, it reads `package.json` from the directory the consumer loads. This includes publish directories inside the inspection boundary, even when they are outside the workspace member list. For a standalone lockfile, pass `--pnpm-version` (for example `--pnpm-version 10.33.2`) to select the peer resolver policy explicitly.
 
-For pnpm 12, JSON reports keep `peerPolicy` set to `pnpm12`. The optional `peerRangePolicy` field distinguishes `pnpm12Strict` (12.22–12.27) from `pnpm12UpdatedWildcards` (12.28 and later in the 12.x line). Earlier versions use the original pnpm 12 rules and omit the field.
+If a local provider's manifest is missing or unreadable, `inspect` keeps the other findings and reports the provider version as unknown. If the file is readable but malformed, `inspect` reports its path on stderr and exits with code 2 without emitting a partial report.
+
+For pnpm 12, JSON reports keep `peerPolicy` set to `pnpm12`. The optional `peerRangePolicy` field reports `pnpm12Strict` (12.22–12.27), `pnpm12UpdatedWildcards` (12.28–12.29), or `pnpm12NpmRanges` (12.30 and later in the 12.x line). Earlier versions use the original pnpm 12 rules and omit the field.
 
 Each finding includes the requester's declared range, locked bindings, matching versions already in the lockfile, direct and reachable workspaces, and a shortest example path across dependencies, optional dependencies, and each starting workspace's dev dependencies. The report also flags packages with multiple locked releases or instances, external links outside the workspace graph, exemption rules, and missing evidence for unknown findings.
 
@@ -162,6 +166,8 @@ With a complete Git clone, locksmith works offline by default. In a partial clon
 
 Contextual `merge`, `converge`, `repair`, `validate --workspace`, and `driver run` accept `--allow-network` to query the configured registry for missing package metadata. A contextual merge collects independent missing workspace and transitive versions before retrying resolution. The CLI uses your project's registry settings and credentials, respects release-age and version-selection settings, and caches metadata for the command. Package installation remains pnpm's job.
 
+When `supportedArchitectures.resolve` matches the lockfile, pnpm's frozen check and `validate --workspace` allow missing optional dependencies. `converge` can preserve an unchanged omission from the baseline. For a new or changed declaration, or when `merge` or `repair` has no earlier manifest to compare, use `--allow-network` if locksmith requests the selected release. Its platform requirements determine whether the dependency can be omitted.
+
 ## Node.js API
 
 Workspace helpers invoke the bundled CLI and return YAML or reports without modifying the working tree:
@@ -174,7 +180,13 @@ const yaml = await convergeWorkspace('origin/main', { cwd: process.cwd() })
 
 `convergeWorkspace(ref, options?)` compares a Git ref against an installed worktree. `repairWorkspace(ref?, options?)` repairs a committed lockfile (`HEAD` by default). Both accept `cwd`, `signal`, `allowNetwork`, `noOrphans`, and `canonical`. `inspectWorkspace({ cwd?, signal? })` inspects a workspace on disk, and `getCliPath()` returns the bundled CLI executable path.
 
-For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, `inspect(lock, options?)`, `inspectPeers(lock, options?)`, `dependencyClosure(lock, importer)`, and `lockfile.toYaml(options?)` call the Rust engine directly. Supply workspace manifests, effective pnpm settings, patch contents, and registry evidence in the context; pass raw YAML to contextual `merge` or `repair` to allow duplicate-key recovery. `FormatOptions` and `ValidateOptions` accept `canonical` and `pnpmMajor`, and `validate` also accepts `noOrphans`.
+For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, `inspect(lock, options?)`, `inspectPeers(lock, options?)`, `dependencyClosure(lock, importer, options?)`, and `lockfile.toYaml(options?)` call the Rust engine directly. Supply workspace manifests, effective pnpm settings, patch contents, and registry evidence in the context. Pass raw YAML to contextual `merge` or `repair` to allow duplicate-key recovery. `FormatOptions` and `ValidateOptions` accept `canonical` and `pnpmMajor`, and `validate` also accepts `noOrphans`. Pass `{ pnpmVersion: "12.30.1" }` to `parse`, `validate`, or `dependencyClosure` to select patch rules before decoding compact references.
+
+For contextual `merge`, `configurations` describes the base, ours, and theirs inputs in that order. If a branch was installed with a different pnpm version from its bootstrap pin, set `packageManager` in that branch's entry. The separate `configuration` describes the final workspace.
+
+For `converge`, the workspace's `packageManager` setting takes precedence over an exact root declaration, followed by the parsed handle's `pnpmVersion` and the recorded bootstrap pin. With matching bootstrap pins, the candidate configuration applies to both inputs unless you supply `baselineConfiguration`. If the effective runner differs from the pin retained in the returned YAML, pass its `pnpmVersion` when reading that YAML again.
+
+When upgrading to pnpm 12.30, generate the candidate with the selected version of pnpm. A v13 catalog range or tag needs an explicit version even when every consumer links to a workspace package. With matching bootstrap pins and no `baselineConfiguration`, `converge` can read the older link-only shorthand from a baseline pinned to a pre-12.30 native runner. The same input rules apply to YAML and parsed handles.
 
 Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expose `code` and `details`, including conflict paths and requests for missing registry metadata. Both ESM and CommonJS are supported. See the [TypeScript API](/npm/index.d.ts).
 
@@ -182,7 +194,7 @@ Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expo
 
 Add the library with `cargo add es-locksmith` and import it as `locksmith` ([crates.io](https://crates.io/crates/es-locksmith)).
 
-Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
+Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Use `Lockfile::parse_for_pnpm(yaml, Some(&version))?` to select patch rules before decoding a standalone lockfile. Use `lock.with_pnpm_version(&version)?` to change the selection on an existing handle. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
 
 Use `converge_in` with `FileRoots` to compare absolute `file:` selectors with pins relative to the lockfile directory. Providing the home directory also allows matching transitive `~/` selectors on pnpm 9–10, 11.x before 11.29, and 12.x before 12.23. The CLI supplies these directories automatically.
 

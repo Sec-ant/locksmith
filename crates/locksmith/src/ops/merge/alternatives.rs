@@ -23,7 +23,7 @@ use crate::{
 pub(super) fn resolve(
     inputs: [MergeInput<'_>; 3],
     context: &MergeContext<'_>,
-    bootstrap: Option<usize>,
+    selection: crate::resolve::MergeSelection<'_>,
     directories: crate::resolve::directories::Inputs<'_>,
 ) -> Result<Lockfile, LockfileError> {
     let mut choices = Vec::new();
@@ -36,12 +36,14 @@ pub(super) fn resolve(
             }
             MergeInput::Yaml(text) => text,
         };
-        match Lockfile::parse(text) {
+        let version = context.configurations[side].pnpm_version.as_ref();
+        match Lockfile::parse_for_pnpm(text, version) {
             Ok(lock) => locks.push(lock),
             Err(LockfileError::Parse(_)) => {
                 locks.push(
                     Lockfile::parse_with_alternatives(
                         text,
+                        version,
                         MAX_COMBINATIONS,
                         |kind, key, values| {
                             choices.push(Choice {
@@ -75,7 +77,7 @@ pub(super) fn resolve(
         crate::resolve::resolve(
             [&locks[0], &locks[1], &locks[2]],
             context,
-            bootstrap,
+            selection,
             crate::resolve::directories::Inputs {
                 read_linked: reader
                     .as_ref()
@@ -139,7 +141,7 @@ pub(super) fn resolve(
     // Its text is valid and can now be reused byte-for-byte by normal operations.
     drop(locks);
     drop(choices);
-    Lockfile::parse(&reference)
+    Lockfile::parse_for_pnpm(reference, context.configuration.pnpm_version.as_ref())
 }
 
 struct Choice {

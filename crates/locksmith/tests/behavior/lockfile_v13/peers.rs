@@ -646,6 +646,64 @@ fn flat_transitive_bindings_keep_explicit_provider_variants() {
 }
 
 #[test]
+fn an_independent_below_choice_survives_readers_with_other_provider_variants() {
+    let branch = |host, extra: bool, split: bool| {
+        let mut doc = flat_document(host);
+        doc["settings"]["autoInstallPeers"] = true.into();
+        doc["settings"]["excludeLinksFromLockfile"] = false.into();
+        doc["projects"]["app"] = json!({});
+        if extra {
+            doc["projects"]["app"] = json!({"dependencies":{"leaf":"1.0.0"}});
+            doc["packages"]["leaf@1.0.0"] = json!({"integrity":"sha512-leaf"});
+        }
+        for (name, host) in [("reader", "1.0.0"), ("second-reader", "2.0.0")] {
+            if split || name == "reader" {
+                doc["packages"]["consumer@1.0.0"]["dependencies"][name] = "1.0.0".into();
+                doc["packages"][format!("{name}@1.0.0")] = json!({
+                    "integrity":format!("sha512-{name}"), "peerDependencies":{
+                        "engine":{"specifier":"*","version":"1.0.0","with":{"host":host}}
+                    }
+                });
+            }
+        }
+        lock(doc)
+    };
+    let config = WorkspaceConfig::from_pnpm(&json!({"dedupePeers":true})).unwrap();
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"consumer":"1.0.0",
+            "first":"npm:engine@1.0.0","second":"npm:engine@1.0.0"}}),
+        ),
+        ("app".into(), json!({"dependencies":{"leaf":"1.0.0"}})),
+    ]);
+    for split in [false, true] {
+        let base = branch("1.0.0", false, split);
+        let other = branch("1.0.0", true, split);
+        let changed = branch("2.0.0", false, split);
+        let expected = branch("2.0.0", true, split);
+        for target in [locksmith::MergeTarget::Ours, locksmith::MergeTarget::Theirs] {
+            let result = merge(
+                &base,
+                &other,
+                &changed,
+                Some(&locksmith::MergeContext {
+                    target,
+                    manifests: &manifests,
+                    configuration: &config,
+                    configurations: [&config; 3],
+                    patches: &BTreeMap::new(),
+                    registry: None,
+                }),
+            )
+            .unwrap();
+            let actual = Lockfile::parse(&roundtrip(&result)).unwrap();
+            assert!(actual.documents_equal(&expected));
+        }
+    }
+}
+
+#[test]
 fn a_large_suffix_setting_cannot_expand_a_compact_peer_graph_without_bound() {
     let mut doc = json!({"lockfileVersion":"13.0","projects":{".":{"dependencies":{"a23":"1.0.0","b23":"1.0.0"}}}});
     for i in 0..24 {

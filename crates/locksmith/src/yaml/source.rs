@@ -18,6 +18,12 @@ use serde_saphyr::Spanned;
 
 use crate::{DocumentKind, LockfileError, Value, model::schema};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceRole {
+    Current,
+    Baseline,
+}
+
 #[derive(Debug)]
 pub(crate) struct Source {
     pub(crate) text: Arc<String>,
@@ -191,6 +197,17 @@ fn v13_range(text: &str, normalized: &str, mut range: Range<usize>) -> Range<usi
 }
 
 impl Source {
+    pub(crate) fn incompatible_catalog(
+        &self,
+        kind: DocumentKind,
+        policy: crate::model::patch::RangePolicy,
+    ) -> Option<&str> {
+        if policy == crate::model::patch::RangePolicy::Native {
+            return None;
+        }
+        self.v13.get(&kind)?.legacy_catalog.as_deref()
+    }
+
     // A duplicate v9 snapshot invalidates only its own document. The v13
     // companion has no alternatives and can keep its layout and selections.
     pub(super) fn recovered_v13(
@@ -215,7 +232,11 @@ impl Source {
         }
     }
 
-    pub(crate) fn parse(text: String) -> Result<Self, LockfileError> {
+    pub(crate) fn parse(
+        text: String,
+        patch_policy: crate::model::patch::RangePolicy,
+        role: SourceRole,
+    ) -> Result<Self, LockfileError> {
         let text = Arc::new(text);
         let normalized = match normalize_text(&text) {
             std::borrow::Cow::Borrowed(_) => Arc::clone(&text),
@@ -246,7 +267,7 @@ impl Source {
                 };
                 (parsed.value, layout)
             };
-            let (kind, hints) = document_kind(&mut value, &documents)?;
+            let (kind, hints) = document_kind(&mut value, &documents, patch_policy, role)?;
             if value["lockfileVersion"] == "13.0" {
                 layout = Layout {
                     text: Arc::clone(&text),
@@ -431,6 +452,7 @@ pub(crate) fn render<'out>(
     document: &Value,
     sources: &[Arc<Source>],
     bindings: &super::v13::Bindings,
+    patch_policy: crate::model::patch::RangePolicy,
     preserve_baseline: bool,
     output: &'out mut String,
 ) -> Result<&'out str, LockfileError> {
@@ -446,6 +468,7 @@ pub(crate) fn render<'out>(
         ((kind == DocumentKind::Environment
             || schema::is_v13(document)
             || (raw.starts_with("---") && has_document_prefix(raw)))
+            && source.incompatible_catalog(kind, patch_policy).is_none()
             && bindings.matches(kind, document, source)
             && original.as_ref() == document
             && schema::same_override_order(original, document))
@@ -474,7 +497,7 @@ pub(crate) fn render<'out>(
         if kind == DocumentKind::Environment || !output.is_empty() {
             output.push_str("---\n");
         }
-        super::v13::render(document, kind, sources, bindings, output)?;
+        super::v13::render(document, kind, sources, bindings, patch_policy, output)?;
         return Ok(&output[start..]);
     }
     if kind == DocumentKind::Environment || !output.is_empty() {

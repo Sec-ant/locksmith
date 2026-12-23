@@ -257,6 +257,25 @@ impl Project {
     }
 }
 
+/// Compact references have to be interpreted with the workspace runner
+/// before the project graph exists. A devEngines declaration can depend on
+/// the bootstrap version even when packageManager also pins a release.
+pub(super) fn parse_project_lock(
+    text: String,
+    root: &Value,
+    requested: Option<node_semver::Version>,
+) -> Result<(locksmith::Lockfile, Option<node_semver::Version>)> {
+    let version = requested.or_else(|| {
+        let recorded = root["devEngines"]
+            .get("packageManager")
+            .and_then(|_| locksmith::MergeInput::from(text.as_str()).recorded_pnpm_version());
+        locksmith::WorkspaceConfig::project_pnpm_version(root, recorded)
+    });
+    let lock = locksmith::Lockfile::parse_for_pnpm(text, version.as_ref())?;
+    let version = version.or_else(|| lock.recorded_pnpm_version());
+    Ok((lock, version))
+}
+
 pub fn pnpm_version(root: &Value) -> Option<node_semver::Version> {
     locksmith::WorkspaceConfig::project_pnpm_version(root, None)
 }
@@ -478,18 +497,16 @@ fn hook_candidates_with_depth(
 
 pub use locksmith::pnpmfile_paths as hook_paths_with_depth;
 
-pub fn file_inputs_with_depth(config: &Value, max_parent_depth: usize) -> Result<Vec<String>> {
-    let mut paths = hook_paths_with_depth(config, max_parent_depth)?;
-    if let Some(patches) = config.get("patchedDependencies") {
-        for path in patches
-            .as_object()
-            .ok_or("patchedDependencies expects a mapping")?
-            .values()
+pub fn file_inputs_with_depth(project: &Project, max_parent_depth: usize) -> Result<Vec<String>> {
+    let mut paths = hook_paths_with_depth(&project.config, max_parent_depth)?;
+    if project.config.get("patchedDependencies").is_some() {
+        for path in project
+            .configuration()?
+            .patches
+            .iter()
+            .flat_map(|rules| rules.values())
         {
-            paths.push(workspace_file_path(
-                path.as_str().ok_or("patch path must be a string")?,
-                max_parent_depth,
-            )?);
+            paths.push(workspace_file_path(path, max_parent_depth)?);
         }
     }
     Ok(paths)

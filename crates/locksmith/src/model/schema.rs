@@ -198,6 +198,8 @@ pub(crate) fn is_v13(document: &Value) -> bool {
 pub(crate) const DEPENDENCY_GROUPS: [&str; 3] =
     ["dependencies", "devDependencies", "optionalDependencies"];
 
+pub(crate) const PROJECT_FLAGS: [&str; 3] = ["injected", "optional", "tool"];
+
 /// In v13 only true flags on present dependency pins can be inlined.
 /// Early writers could also store a separate, unrestricted metadata map.
 pub(crate) fn can_inline_meta(project: &Value) -> bool {
@@ -210,7 +212,7 @@ pub(crate) fn can_inline_meta(project: &Value) -> bool {
                     && value.as_object().is_some_and(|flags| {
                         !flags.is_empty()
                             && flags.iter().all(|(key, flag)| {
-                                matches!(key.as_str(), "injected" | "optional") && flag == true
+                                PROJECT_FLAGS.contains(&key.as_str()) && flag == true
                             })
                     })
             })

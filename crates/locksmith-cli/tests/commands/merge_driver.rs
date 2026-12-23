@@ -1,5 +1,8 @@
 use super::*;
 
+mod implicit_peer_sources;
+mod vite_plus_cycle;
+
 #[test]
 fn normal_merge_collects_the_cleanly_merged_manifest() {
     let r = Repo::new();
@@ -7,6 +10,63 @@ fn normal_merge_collects_the_cleanly_merged_manifest() {
     let merge = r.cmd("git", &["merge", "--no-edit", "topic"]);
     assert!(merge.status.success(), "{}", report(&merge));
     assert_both(graph(r.git(&["show", "HEAD:pnpm-lock.yaml"]).as_bytes()));
+}
+
+#[test]
+fn a_clean_text_merge_obeys_the_final_strict_peer_policy() {
+    for strict in [false, true] {
+        let repo = Repo::new();
+        let settings = |strict| {
+            format!("packages: ['apps/*']\npmOnFail: ignore\nstrictPeerDependencies: {strict}\n")
+        };
+        let write = |comment: &str, add_plugin| {
+            let mut web = json!({"dependencies":{"host":"2.0.0"}});
+            let mut lock = json!({
+                "lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                "importers":{".":{},"apps/web":{"dependencies":{"host":{"specifier":"2.0.0","version":"2.0.0"}}}},
+                "packages":{"host@2.0.0":{"resolution":{"integrity":"sha512-host"}}},
+                "snapshots":{"host@2.0.0":{}}
+            });
+            if add_plugin {
+                web["dependencies"]["plugin"] = "1.0.0".into();
+                lock["importers"]["apps/web"]["dependencies"]["plugin"] =
+                    json!({"specifier":"1.0.0","version":"1.0.0(host@2.0.0)"});
+                lock["packages"]["plugin@1.0.0"] = json!({"resolution":{"integrity":"sha512-plugin"},"peerDependencies":{"host":"^1"}});
+                lock["snapshots"]["plugin@1.0.0(host@2.0.0)"] =
+                    json!({"dependencies":{"host":"2.0.0"}});
+            }
+            repo.write("apps/web/package.json", &web.to_string());
+            repo.write("pnpm-lock.yaml", &format!("# {comment}\n\n{lock:#}\n"));
+        };
+        repo.write("pnpm-workspace.yaml", &settings(false));
+        write("base", false);
+        let out = merge_workspace_edits(
+            &repo,
+            || {
+                repo.write("pnpm-workspace.yaml", &settings(strict));
+                write("main", false);
+            },
+            || write("base", true),
+        );
+        let unmerged = repo.git(&["ls-files", "-u", "--", "pnpm-lock.yaml"]);
+        if strict {
+            assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+            assert_eq!(unmerged.lines().count(), 3);
+            assert!(
+                report(&out).contains("requires host@^1"),
+                "{}",
+                report(&out)
+            );
+        } else {
+            assert!(out.status.success(), "{}", report(&out));
+            assert!(unmerged.is_empty());
+            assert_eq!(
+                graph(repo.git(&["show", ":pnpm-lock.yaml"]).as_bytes())["snapshots"]["plugin@1.0.0(host@2.0.0)"]
+                    ["dependencies"]["host"],
+                "2.0.0"
+            );
+        }
+    }
 }
 
 #[test]
@@ -32,6 +92,78 @@ fn a_valid_text_merge_keeps_the_branch_pin_and_unrelated_edits() {
         graph(merged.as_bytes())["importers"]["apps/web"]["devDependencies"]["right"]["version"],
         "1.2.0"
     );
+}
+
+#[test]
+fn a_clean_text_merge_reuses_the_target_auto_peer_and_keeps_an_unrelated_upgrade() {
+    let repo = Repo::new();
+    repo.git(&["config", "locksmith.mainline", "main"]);
+    repo.write(
+        "pnpm-workspace.yaml",
+        "packages: ['apps/*']\npmOnFail: ignore\ndedupePeers: true\n",
+    );
+    repo.write(
+        "apps/tools/package.json",
+        r#"{"dependencies":{"tool":"^1.0.0"}}"#,
+    );
+    let write = |comment: &str, tool: &str, add_bundle: bool| {
+        let mut web = json!({"dependencies":{"widget":"1.0.0"}});
+        let mut lock = json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+            "importers":{
+                ".":{},
+                "apps/tools":{"dependencies":{"tool":{"specifier":"^1.0.0","version":tool}}},
+                "apps/web":{"dependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0(host@1.0.0)"}}}
+            },
+            "packages":{
+                "host@1.0.0":{"resolution":{"integrity":"sha512-first"}},
+                "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"host":">=1"}},
+                format!("tool@{tool}"):{"resolution":{"integrity":format!("sha512-tool-{tool}")}}
+            },
+            "snapshots":{
+                "host@1.0.0":{},
+                "widget@1.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0"}},
+                format!("tool@{tool}"): {}
+            }
+        });
+        if add_bundle {
+            web["dependencies"]["bundle"] = json!("1.0.0");
+            lock["importers"]["apps/web"]["dependencies"]["bundle"] =
+                json!({"specifier":"1.0.0","version":"1.0.0(host@2.0.0)"});
+            lock["packages"]["host@2.0.0"] = json!({"resolution":{"integrity":"sha512-second"}});
+            lock["packages"]["bundle@1.0.0"] = json!({"resolution":{"integrity":"sha512-bundle"}});
+            lock["snapshots"]["host@2.0.0"] = json!({});
+            lock["snapshots"]["widget@1.0.0(host@2.0.0)"] =
+                json!({"dependencies":{"host":"2.0.0"}});
+            lock["snapshots"]["bundle@1.0.0(host@2.0.0)"] = json!({
+                "dependencies":{"widget":"1.0.0(host@2.0.0)"},"transitivePeerDependencies":["host"]
+            });
+        }
+        repo.write("apps/web/package.json", &web.to_string());
+        repo.write("pnpm-lock.yaml", &format!("# {comment}\n\n{lock}\n"));
+    };
+    write("dependencies", "1.0.0", false);
+    let merge = merge_workspace_edits(
+        &repo,
+        || write("managed dependencies", "1.0.0", false),
+        || write("dependencies", "1.2.0", true),
+    );
+    assert!(merge.status.success(), "{}", report(&merge));
+    let merged = graph(&fs::read(repo.0.path().join("pnpm-lock.yaml")).unwrap());
+    assert_eq!(
+        merged["importers"]["apps/tools"]["dependencies"]["tool"]["version"],
+        "1.2.0"
+    );
+    assert_eq!(
+        merged["importers"]["apps/web"]["dependencies"]["bundle"]["version"],
+        "1.0.0(host@1.0.0)"
+    );
+    assert_eq!(
+        merged["snapshots"]["bundle@1.0.0(host@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(host@1.0.0)"
+    );
+    assert!(merged["packages"].get("host@2.0.0").is_none());
 }
 
 #[test]
@@ -331,6 +463,39 @@ fn a_range_link_uses_the_tracked_target_even_outside_the_member_list() {
             );
         }
     }
+}
+
+#[test]
+fn driver_leaves_a_competing_compact_patch_selection_unmerged() {
+    let repo = Repo::new();
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.29.0"}"#);
+    let base = r#"{"lockfileVersion":"13.0","projects":{".":{}}}"#;
+    let main = json!({"lockfileVersion":"13.0",
+        "settings":{"patchedDependencies":{
+            "lib@>=1.0.0 <1.0.9007199254740991":"outer",
+            "lib@>=1.0.1 <1.0.9007199254740990":"inner"
+        }},
+        "projects":{".":{"dependencies":{"lib":"1.1.0"}}},
+        "packages":{"lib@1.1.0":{"integrity":"sha512-lib"}}
+    });
+    let output = merge_lockfile_edits(
+        &repo,
+        base,
+        &main.to_string(),
+        &format!("# topic\n{base}\n"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+    assert!(
+        report(&output).contains("competing patches for lib@1.1.0"),
+        "{}",
+        report(&output)
+    );
+    assert_eq!(
+        repo.git(&["ls-files", "-u", "--", "pnpm-lock.yaml"])
+            .lines()
+            .count(),
+        3
+    );
 }
 
 #[test]
