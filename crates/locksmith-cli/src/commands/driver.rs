@@ -485,6 +485,7 @@ fn resolve<'a>(
             sources
                 .each_ref()
                 .map(|source| source.pnpm_version.as_ref()),
+            None,
         )?;
         let parsed = worker.and_then(|job| job.join().expect("lockfile parser panicked"));
         Ok((locks, parsed))

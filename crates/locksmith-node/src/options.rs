@@ -346,13 +346,12 @@ impl Repair {
             .parents
             .into_iter()
             .map(|p| {
-                let version = WorkspaceConfig::explicit_pnpm_version(&p.configuration)?;
-                let lock = Lockfile::parse_for_pnpm(p.yaml, version.as_ref())?;
                 let config = WorkspaceConfig::from_pnpm_source(
                     &p.configuration,
                     root,
-                    lock.recorded_pnpm_version(),
+                    locksmith::RepairInput::recorded_pnpm_version(&p.yaml),
                 )?;
+                let lock = Lockfile::parse_for_pnpm(p.yaml, config.pnpm_version.as_ref())?;
                 Ok((lock, config))
             })
             .collect::<Result<Vec<_>>>()?;

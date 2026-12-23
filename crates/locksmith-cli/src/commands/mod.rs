@@ -38,7 +38,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                 output,
             } => {
                 let refs = [&files[0], &files[1], &files[2]];
-                let [base, ours, theirs] = crate::lockfiles::read_three(refs, [None; 3])
+                let [base, ours, theirs] = crate::lockfiles::read_three(refs, [None; 3], None)
                     .map_err(|e| e as Box<dyn Error>)?;
                 let result = locksmith::merge(&base, &ours, &theirs, None)?;
                 emit_yaml(

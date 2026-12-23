@@ -42,7 +42,11 @@ pub(super) fn from_file<P: AsRef<Path>>(
         .each_ref()
         .map(locksmith::WorkspaceConfig::explicit_pnpm_version);
     let versions = [base?, ours?, theirs?];
-    let inputs = Sources::read(files, versions.each_ref().map(Option::as_ref))?;
+    let inputs = Sources::read(
+        files,
+        versions.each_ref().map(Option::as_ref),
+        crate::workspace::pnpm_version(root).as_ref(),
+    )?;
     let locks = inputs.inputs();
     let [base, ours, theirs] = [0, 1, 2].map(|i| {
         locksmith::WorkspaceConfig::from_pnpm_source(

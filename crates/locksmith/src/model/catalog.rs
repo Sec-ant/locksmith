@@ -266,16 +266,15 @@ pub(crate) fn consumers(document: &Value) -> Consumers<'_> {
     consumers
 }
 
-/// A workspace link has no registry version. Preserve the installed
-/// declaration during a runner migration and record the tag itself when
-/// a fresh optional resolves to a member rather than its published release.
+/// Keep the source declaration when every catalog consumer uses a workspace
+/// link. A fresh optional tag can also select a member without a registry pin.
 pub(crate) fn record_linked_catalogs(
     doc: &mut Value,
     config: &WorkspaceConfig,
-    installed: Option<&Value>,
+    source: Option<&Value>,
 ) {
     let platforms = config.resolution_platforms().is_some();
-    if config.catalogs.is_empty() || (installed.is_none() && !platforms) {
+    if config.catalogs.is_empty() || (source.is_none() && !platforms) {
         return;
     }
     let mut updates = Vec::new();
@@ -288,7 +287,7 @@ pub(crate) fn record_linked_catalogs(
             continue;
         }
         let entry = &doc["catalogs"][slot][name];
-        let original = installed.map(|input| &input["catalogs"][slot][name]);
+        let original = source.map(|input| &input["catalogs"][slot][name]);
         let Some(spec) = entry["specifier"]
             .as_str()
             .or_else(|| original?["specifier"].as_str())
@@ -296,7 +295,7 @@ pub(crate) fn record_linked_catalogs(
             continue;
         };
         let (_, selector) = config.registry_request(name, spec);
-        let migrated = original.is_some_and(|old| {
+        let recorded = original.is_some_and(|old| {
             old["specifier"] == spec
                 && old["version"] == spec
                 && config
@@ -311,7 +310,7 @@ pub(crate) fn record_linked_catalogs(
                 .any(|(_, group, _)| *group == "optionalDependencies")
             && pin::is_dist_tag(selector)
             && !config.valid_range(selector);
-        if entry["version"] != spec && (migrated || tagged) {
+        if entry["version"] != spec && (recorded || tagged) {
             updates.push((slot.to_owned(), name.to_owned(), spec.to_owned()));
         }
     }

@@ -291,6 +291,24 @@ for (const result of await Promise.all([
 ])) {
   assert.deepEqual(await (await parse(result)).document('environment'), bootstrap);
 }
+const linkedSettings = { linkWorkspacePackages: true, catalog: { lib: '^1' }, lockfile: { format: 'v13' }, pmOnFail: 'ignore' };
+const repairLinked = configuration => {
+  const project = {
+    lockfileVersion: '13.0',
+    settings: { autoDedupe: false, autoInstallPeers: true, dedupeInjectedDeps: true, dedupePeerDependents: true,
+      excludeLinksFromLockfile: false, linkWorkspacePackages: true, catalogs: { default: { lib: '^1' } } },
+    projects: { '.': { dependencies: { lib: { specifier: 'catalog:', version: 'link:lib' }, leaf: '1.0.0' } }, lib: {} },
+  };
+  const yaml = JSON.stringify({ ...project, packages: { 'leaf@1.0.0': { integrity: 'sha512-leaf' } } });
+  return repair(JSON.stringify(project), {
+    manifests: { '.': { packageManager: 'pnpm@12.29.0', dependencies: { lib: 'catalog:', leaf: '1.0.0' } },
+      lib: { name: 'lib', version: '1.0.0' } },
+    configuration: linkedSettings, parents: [{ yaml, configuration }],
+  });
+};
+const restored = await parse(await repairLinked(linkedSettings), { pnpmVersion: '12.29.0' });
+assert.equal((await restored.document('project')).packages['leaf@1.0.0'].resolution.integrity, 'sha512-leaf');
+await assert.rejects(repairLinked({ ...linkedSettings, packageManager: 'pnpm@12.30.1' }), { code: 'INVALID_DOCUMENT' });
 // A parent from before pnpm 12.19 does not share the final optional-peer policy.
 function parentLock(version, integrity) {
   const manager = {

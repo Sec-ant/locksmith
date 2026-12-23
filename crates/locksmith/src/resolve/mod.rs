@@ -780,9 +780,11 @@ fn finalize_project(
     crate::model::catalog::record_linked_catalogs(
         output,
         context.configuration,
-        sources
-            .prefer_baseline
-            .then_some(docs[Source::Theirs as usize]),
+        Some(if sources.prefer_baseline {
+            docs[Source::Theirs as usize]
+        } else {
+            docs[branch_order[0]]
+        }),
     );
     dedupe::reconcile(output, sources)?;
     if !sources.repair {
