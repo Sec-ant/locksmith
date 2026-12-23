@@ -6,8 +6,9 @@ use napi_derive::napi;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use crate::diagnostic::Result;
-use crate::options::{Changes, Converge, Format, Merge, PeerOptions, Repair, Validate, decode};
+use crate::options::{
+    Changes, Converge, Format, Input, Merge, PeerOptions, Repair, Validate, decode,
+};
 use crate::worker::{Job, job};
 
 /// Parsed lockfile handle shared by the asynchronous inspection and editing APIs.
@@ -45,43 +46,11 @@ impl ParsedLockfile {
     }
 }
 
-enum Input {
-    Yaml(String),
-    Parsed(Lockfile, Option<locksmith::Version>),
-}
-
 impl From<Either<String, &ParsedLockfile>> for Input {
     fn from(value: Either<String, &ParsedLockfile>) -> Self {
         match value {
             Either::A(yaml) => Self::Yaml(yaml),
             Either::B(parsed) => Self::Parsed(parsed.0.clone(), parsed.1.clone()),
-        }
-    }
-}
-
-impl Input {
-    fn parse(self, version: Option<&locksmith::Version>) -> Result<Lockfile> {
-        match self {
-            Self::Yaml(yaml) => Lockfile::parse_for_pnpm(yaml, version),
-            Self::Parsed(lock, _) => match version {
-                Some(version) => lock.with_pnpm_version(version),
-                None => Ok(lock),
-            },
-        }
-    }
-
-    fn for_inspection(self, options: &PeerOptions) -> Result<(Lockfile, locksmith::PeerRules)> {
-        let config = options.configuration(|| match &self {
-            Self::Parsed(_, Some(version)) => Some(version.clone()),
-            _ => self.merge_input().recorded_pnpm_version(),
-        })?;
-        Ok((self.parse(config.pnpm_version.as_ref())?, config.peer_rules))
-    }
-
-    fn merge_input(&self) -> locksmith::MergeInput<'_> {
-        match self {
-            Self::Yaml(yaml) => yaml.as_str().into(),
-            Self::Parsed(lock, _) => lock.into(),
         }
     }
 }
@@ -205,17 +174,12 @@ pub fn converge(
     changes: Value,
     options: Option<Value>,
 ) -> AsyncTask<Job<String>> {
-    let [baseline, candidate] = [baseline, candidate].map(Input::from);
+    let inputs = [baseline, candidate].map(Input::from);
     job(move || {
         let changes: Changes = decode(changes)?;
         let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
         let canonical = options.canonical;
-        let [before, after] = options.runners([baseline.merge_input(), candidate.merge_input()])?;
-        let (lock, pnpm_major) = options.apply(
-            &baseline.parse(before.as_ref())?,
-            &candidate.parse(after.as_ref())?,
-            &changes,
-        )?;
+        let (lock, pnpm_major) = options.apply(inputs, &changes)?;
         lock.to_yaml(FormatOptions {
             canonical,
             pnpm_major,

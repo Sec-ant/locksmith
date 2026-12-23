@@ -11,6 +11,41 @@ use serde_json::json;
 type Manifests = BTreeMap<String, Value>;
 type Patches = BTreeMap<String, String>;
 
+pub(super) enum Input {
+    Yaml(String),
+    Parsed(Lockfile, Option<locksmith::Version>),
+}
+
+impl Input {
+    pub(super) fn parse(self, version: Option<&locksmith::Version>) -> Result<Lockfile> {
+        match self {
+            Self::Yaml(yaml) => Lockfile::parse_for_pnpm(yaml, version),
+            Self::Parsed(lock, _) => match version {
+                Some(version) => lock.with_pnpm_version(version),
+                None => Ok(lock),
+            },
+        }
+    }
+
+    pub(super) fn for_inspection(
+        self,
+        options: &PeerOptions,
+    ) -> Result<(Lockfile, locksmith::PeerRules)> {
+        let config = options.configuration(|| match &self {
+            Self::Parsed(_, Some(version)) => Some(version.clone()),
+            _ => self.merge_input().recorded_pnpm_version(),
+        })?;
+        Ok((self.parse(config.pnpm_version.as_ref())?, config.peer_rules))
+    }
+
+    pub(super) fn merge_input(&self) -> locksmith::MergeInput<'_> {
+        match self {
+            Self::Yaml(yaml) => yaml.as_str().into(),
+            Self::Parsed(lock, _) => lock.into(),
+        }
+    }
+}
+
 pub(super) fn decode<T: DeserializeOwned>(raw: Value) -> Result<T> {
     serde_json::from_value(raw).map_err(|error| LockfileError::InvalidDocument(error.to_string()))
 }
@@ -184,36 +219,15 @@ pub(super) struct Converge {
 }
 
 impl Converge {
-    pub(super) fn runners(
-        &self,
-        [baseline, candidate]: [locksmith::MergeInput<'_>; 2],
-    ) -> Result<[Option<locksmith::Version>; 2]> {
-        let [before, after] =
-            [&self.baseline_configuration, &self.configuration].map(|input| match input {
-                Some(raw) => WorkspaceConfig::explicit_pnpm_version(raw),
-                None => Ok(None),
-            });
-        let [mut before, after] = [before?, after?];
-        // Without a separate baseline configuration or a bootstrap migration,
-        // the final runner also governs compact patch keys in the baseline.
-        if self.baseline_configuration.is_none()
-            && after.is_some()
-            && baseline.recorded_pnpm_version() == candidate.recorded_pnpm_version()
-        {
-            before.clone_from(&after);
-        }
-        Ok([before, after])
-    }
-
     pub(super) fn apply(
         self,
-        baseline: &Lockfile,
-        candidate: &Lockfile,
+        [baseline, candidate]: [Input; 2],
         changes: &[Change],
     ) -> Result<(Lockfile, Option<u64>)> {
         let root = changes.iter().find(|c| c.importer == ".");
-        let baseline_version = baseline.recorded_pnpm_version();
-        let candidate_version = candidate.recorded_pnpm_version();
+        let [baseline_version, candidate_version] =
+            [baseline.merge_input(), candidate.merge_input()]
+                .map(locksmith::MergeInput::recorded_pnpm_version);
         let migration = baseline_version != candidate_version;
         let empty = json!({});
         let final_settings = self.configuration.as_ref().or(migration.then_some(&empty));
@@ -245,6 +259,24 @@ impl Converge {
                 )
             })
             .transpose()?;
+        // Compact patch selectors need the effective runner before decoding.
+        // Without workspace settings, a manifest may still name the runner.
+        // When it leaves the version open, retain the handle's explicit selection.
+        let runner = |input: &Input, config: Option<&WorkspaceConfig>| {
+            if let Some(config) = config {
+                return config.pnpm_version.clone();
+            }
+            let manifest = root?.after.as_ref()?;
+            let recorded = match input {
+                Input::Parsed(_, Some(version)) => Some(version.clone()),
+                _ => candidate_version.clone(),
+            };
+            WorkspaceConfig::project_pnpm_version(manifest, recorded)
+        };
+        let prior = runner(&baseline, before.as_ref().or(after.as_ref()));
+        let selected = runner(&candidate, after.as_ref());
+        let baseline = baseline.parse(prior.as_ref())?;
+        let candidate = candidate.parse(selected.as_ref())?;
         let registry = registry(self.registry, false)?;
         let changes: Vec<_> = changes
             .iter()
@@ -254,20 +286,10 @@ impl Converge {
                 after: c.after.as_ref(),
             })
             .collect();
-        let pnpm_major = after
-            .as_ref()
-            .and_then(|cfg| cfg.pnpm_version.as_ref())
-            .map(|v| v.major())
-            .or_else(|| {
-                root.and_then(|c| c.after.as_ref())
-                    .and_then(|manifest| {
-                        WorkspaceConfig::project_pnpm_version(manifest, candidate_version)
-                    })
-                    .map(|v| v.major())
-            });
+        let pnpm_major = selected.map(|v| v.major());
         let lock = locksmith::converge(
-            baseline,
-            candidate,
+            &baseline,
+            &candidate,
             &changes,
             locksmith::ConvergeOptions {
                 baseline_configuration: before.as_ref(),

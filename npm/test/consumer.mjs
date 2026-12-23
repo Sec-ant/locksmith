@@ -142,12 +142,33 @@ await validate(nestedPatches, npmRanges);
 assert.deepEqual((await dependencyClosure(nestedPatches, '.', npmRanges)).snapshots, ['lib@1.1.0']);
 assert.deepEqual((await dependencyClosure(readWithNewRunner, '.')).snapshots, ['lib@1.1.0']);
 const explicitRunner = { configuration: { packageManager: 'pnpm@12.30.1' } };
-// A single configuration governs both locks unless the bootstrap pin changes.
-for (const baseline of [overriddenInput, overridden]) {
-  for (const candidate of [overriddenInput, overridden]) {
-    assert.equal(await converge(baseline, candidate, [], explicitRunner), overriddenInput);
+const modernManifest = { dependencies: { lib: '1.1.0' }, packageManager: 'pnpm@12.30.1' };
+const engineManifest = {
+  dependencies: modernManifest.dependencies,
+  devEngines: { packageManager: { name: 'pnpm', version: '12.30.1', onFail: 'ignore' } },
+};
+const rootChanges = root => [{ importer: '.', before: root, after: root }];
+// An unchanged bootstrap lets both inputs use the same effective runner.
+for (const [changes, options] of [
+  [[], explicitRunner],
+  [rootChanges(modernManifest), { configuration: { pmOnFail: 'ignore' } }],
+  [rootChanges(engineManifest), { configuration: {} }],
+  [rootChanges(engineManifest), undefined],
+]) {
+  for (const baseline of [overriddenInput, overridden]) {
+    for (const candidate of [overriddenInput, overridden]) {
+      assert.equal(await converge(baseline, candidate, changes, options), overriddenInput);
+    }
   }
 }
+const noManager = rootChanges({ dependencies: modernManifest.dependencies });
+assert.equal(await converge(overridden, overridden, noManager), overriddenInput);
+await assert.rejects(converge(overriddenInput, overriddenInput, rootChanges(modernManifest), {
+  configuration: {},
+}), { code: 'RESOLUTION_REQUIRED' });
+await assert.rejects(converge(overriddenInput, overriddenInput, rootChanges(engineManifest), {
+  configuration: { packageManager: 'pnpm@12.29.0' },
+}), /competing patches/);
 for (const baselineConfiguration of [{}, { packageManager: 'pnpm@12.29.0' }]) {
   await assert.rejects(converge(overriddenInput, overriddenInput, [], {
     ...explicitRunner, baselineConfiguration,
