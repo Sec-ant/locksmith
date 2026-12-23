@@ -232,11 +232,14 @@ pub(crate) fn account_for_platforms(
     };
     declarations.retain(|name, (group, spec)| {
         if *group != "optionalDependencies"
-            || sources.iter().any(|doc| {
+            || (sources.iter().any(|doc| {
                 schema::DEPENDENCY_GROUPS
                     .iter()
                     .any(|field| doc["importers"][importer][*field].get(*name).is_some())
-            })
+            }) && !matches!(
+                links.link_evidence(importer, group, name, spec, sources, registry),
+                super::workspace_links::LinkEvidence::Fresh(_)
+            ))
         {
             return true;
         }

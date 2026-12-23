@@ -111,7 +111,7 @@ impl PinSelector<'_, '_> {
             .as_ref()
             .map(|key| pin::PackageKey::from_record(key.as_str()))
             .or(match evidence {
-                LinkEvidence::Published(key) => Some(pin::PackageKey::from_record(key)),
+                LinkEvidence::Fresh(Some(key)) => Some(pin::PackageKey::from_record(key)),
                 _ => None,
             });
         let selected = self

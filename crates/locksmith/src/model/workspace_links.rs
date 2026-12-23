@@ -135,7 +135,10 @@ pub(crate) struct WorkspaceLinks<'a> {
 }
 
 fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Option<&str>) -> bool {
-    if matches!(selector, "" | "*") {
+    if matches!(selector, "" | "*")
+        || (config.runner_semantics().npm_compatible_ranges()
+            && super::manifest::NpmRange::parse(selector).is_some_and(|range| range.is_any()))
+    {
         return true;
     }
     if config.valid_range(selector) {
@@ -407,7 +410,8 @@ fn implicit_request<'s>(
 /// the release came from a retained pin or a fresh registry selection.
 pub(crate) fn prefers_member(config: &WorkspaceConfig, member: &Value, release: &str) -> bool {
     let parse = |v: &str| v.parse::<node_semver::Version>().ok();
-    let local = member["version"].as_str().and_then(parse);
+    // pnpm compares an unversioned workspace member as 0.0.0.
+    let local = parse(member["version"].as_str().unwrap_or("0.0.0"));
     let published = release
         .rsplit_once('@')
         .and_then(|(_, version)| parse(version));
@@ -427,7 +431,7 @@ pub(crate) fn prefers_member(config: &WorkspaceConfig, member: &Value, release: 
 pub(crate) enum LinkEvidence<'a> {
     Unspecified,
     Recorded,
-    Published(&'a str),
+    Fresh(Option<&'a str>),
 }
 
 impl<'a> LinkEvidence<'a> {
@@ -437,23 +441,25 @@ impl<'a> LinkEvidence<'a> {
         selector: &str,
         registry: Option<&'a crate::RegistryMetadata>,
     ) -> Self {
-        registry
-            .filter(|r| r.hook_processed || !config.resolution.has_pnpmfile())
-            .and_then(|r| r.selected_direct(package, selector))
-            .map_or(Self::Unspecified, |key| Self::Published(key))
+        Self::Fresh(
+            registry
+                .filter(|r| r.hook_processed || !config.resolution.has_pnpmfile())
+                .and_then(|r| r.selected_direct(package, selector))
+                .map(String::as_str),
+        )
     }
 
     fn accepts(self, config: &WorkspaceConfig, selector: &str, member: &Value) -> bool {
-        let fits = config.version_matches(selector, member["version"].as_str());
-        let eligible = fits
-            || (!matches!(self, Self::Unspecified)
-                && pin::is_dist_tag(selector)
-                && !config.valid_range(selector));
-        eligible
-            && match self {
-                Self::Published(key) => prefers_member(config, member, key),
-                _ => true,
+        let version = member["version"].as_str();
+        match self {
+            Self::Unspecified => config.version_matches(selector, version),
+            Self::Recorded => local_version_matches(config, selector, version),
+            Self::Fresh(selected) => {
+                (selected.is_some() || config.valid_range(selector))
+                    && local_version_matches(config, selector, version)
+                    && selected.is_none_or(|key| prefers_member(config, member, key))
             }
+        }
     }
 }
 
@@ -552,25 +558,46 @@ impl<'a> WorkspaceLinks<'a> {
         if !self.by_name.contains_key(package) || injected(name, &self.manifests[id], self.config) {
             return LinkEvidence::Unspecified;
         }
+        // A stale declaration is not evidence against a later, matching
+        // link or a newly selected release. Retain accepted registry pins.
+        let range = self
+            .config
+            .catalog_specifier(name, specifier)
+            .expect("resolved implicit request");
+        let mut retained = false;
         for doc in sources {
             for field in super::schema::DEPENDENCY_GROUPS {
-                if let Some(pin) = doc["importers"][id][field].get(name) {
-                    return if pin["specifier"] == specifier
-                        && pin["version"]
-                            .as_str()
-                            .is_some_and(|s| s.starts_with("link:"))
-                        && super::schema::catalog_name(specifier).is_none_or(|slot| {
-                            doc["catalogs"][slot][name]["specifier"].as_str()
-                                == self.config.catalog_specifier(name, specifier)
-                        }) {
-                        LinkEvidence::Recorded
-                    } else {
-                        LinkEvidence::Unspecified
-                    };
+                let Some(pin) = doc["importers"][id][field].get(name) else {
+                    continue;
+                };
+                let Some(version) = pin["version"].as_str() else {
+                    continue;
+                };
+                let recorded = pin["specifier"].as_str().filter(|_| {
+                    super::schema::catalog_name(specifier)
+                        .is_none_or(|slot| doc["catalogs"][slot][name]["specifier"] == range)
+                });
+                if version.starts_with("link:") {
+                    if recorded == Some(specifier) {
+                        return LinkEvidence::Recorded;
+                    }
+                } else {
+                    retained |= pin::retains_declared_release(
+                        name,
+                        specifier,
+                        range,
+                        version,
+                        recorded,
+                        self.config,
+                    );
                 }
             }
         }
-        LinkEvidence::publication(self.config, package, selector, registry)
+        if retained {
+            LinkEvidence::Unspecified
+        } else {
+            LinkEvidence::publication(self.config, package, selector, registry)
+        }
     }
 
     pub(crate) fn resolve(
@@ -602,7 +629,10 @@ impl<'a> WorkspaceLinks<'a> {
             } else {
                 let (name, range) = self.config.registry_request(name, specifier);
                 if !(self.config.valid_range(range)
-                    || !matches!(evidence, LinkEvidence::Unspecified) && pin::is_dist_tag(range))
+                    || matches!(
+                        evidence,
+                        LinkEvidence::Recorded | LinkEvidence::Fresh(Some(_))
+                    ) && pin::is_dist_tag(range))
                 {
                     return Ok(None);
                 }

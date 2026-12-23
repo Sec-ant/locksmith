@@ -604,12 +604,15 @@ fn a_new_optional_tag_needs_a_selected_release_before_omitting_a_workspace_link(
         }).to_string();
         let input = Lockfile::parse(&text).unwrap();
         for (spec, local, prefer, selected) in [
-            ("latest", "1.0.0", false, "1.1.0"),
-            ("^1", "1.0.1", false, "1.1.0"),
-            ("catalog:", "1.2.0", false, "link:../lib"),
-            ("npm:lib@preview", "1.2.0", false, "link:../lib"),
-            ("preview", "1.2.0", false, "link:../lib"),
-            ("latest", "1.0.0", true, "link:../lib"),
+            ("latest", Some("1.0.0"), false, "1.1.0"),
+            ("^1", Some("1.0.1"), false, "1.1.0"),
+            ("*", None, true, "link:../lib"),
+            ("x", Some("1.0.0-beta.1"), true, "link:../lib"),
+            ("catalog:", Some("1.0.0"), false, "1.1.0"),
+            ("catalog:", Some("1.2.0"), false, "link:../lib"),
+            ("npm:lib@preview", Some("1.2.0"), false, "link:../lib"),
+            ("preview", Some("1.2.0"), false, "link:../lib"),
+            ("latest", Some("1.0.0"), true, "link:../lib"),
         ] {
             let mut settings = json!({"linkWorkspacePackages":true, "preferWorkspacePackages":prefer,
                 "excludeLinksFromLockfile":exclude,"supportedArchitectures":{"resolve":["linux-x64"]}});
@@ -624,7 +627,10 @@ fn a_new_optional_tag_needs_a_selected_release_before_omitting_a_workspace_link(
             let config =
                 WorkspaceConfig::from_pnpm_version(&settings, &"12.30.1".parse().unwrap()).unwrap();
             let after = json!({"name":"app","optionalDependencies":{name:spec}});
-            let lib = json!({"name":"lib","version":local});
+            let mut lib = json!({"name":"lib"});
+            if let Some(version) = local {
+                lib["version"] = json!(version);
+            }
             let manifests = BTreeMap::from([
                 (".".into(), json!({"dependencies":{"parent":"1.0.0"}})),
                 ("app".into(), after.clone()),
@@ -711,6 +717,37 @@ fn a_new_optional_tag_needs_a_selected_release_before_omitting_a_workspace_link(
                     );
                 }
             }
+            if matches!(spec, "*" | "x") {
+                for result in reconcile(&input, None) {
+                    let linked = result.unwrap();
+                    let pin = &linked.project().unwrap()["importers"]["app"]["optionalDependencies"]
+                        ["lib"]["version"];
+                    assert_eq!(pin.as_str(), (!exclude).then_some(selected));
+                }
+            }
+            if spec == "^1" {
+                // A stale local link, old release or incomplete pin cannot
+                // suppress the release selected for the new declaration.
+                for prior in [
+                    json!({"specifier":"^0.9","version":"0.9.0"}),
+                    json!({"specifier":"^0.9","version":"link:../lib"}),
+                    json!({"specifier":"^0.9"}),
+                ] {
+                    let mut stale = input.project().unwrap().clone();
+                    if prior["version"] == "0.9.0" {
+                        stale["packages"]["lib@0.9.0"] = json!({"resolution":{"integrity":"old"}});
+                        stale["snapshots"]["lib@0.9.0"] = json!({"optional":true});
+                    }
+                    stale["importers"]["app"]["optionalDependencies"]["lib"] = prior;
+                    for outcome in reconcile(&lock(stale), Some(&published)) {
+                        assert_eq!(
+                            outcome.unwrap().project().unwrap()["importers"]["app"]["optionalDependencies"]
+                                ["lib"]["version"],
+                            selected
+                        );
+                    }
+                }
+            }
             let omit = exclude && selected.starts_with("link:");
             let converged = converge_empty(Some(&published));
             if omit {
@@ -731,22 +768,24 @@ fn a_new_optional_tag_needs_a_selected_release_before_omitting_a_workspace_link(
                     );
                 }
                 if spec == "catalog:" && !omit {
-                    assert_eq!(
-                        doc["catalogs"]["default"]["lib"]["version"],
-                        settings["catalog"]["lib"]
-                    );
+                    let header = &doc["catalogs"]["default"]["lib"]["version"];
+                    if selected.starts_with("link:") {
+                        assert_eq!(header, &settings["catalog"]["lib"]);
+                    } else {
+                        assert_eq!(header, selected);
+                    }
                 }
                 for repeated in reconcile(&lock, Some(&published)) {
                     assert!(
                         repeated.unwrap().documents_equal(&lock),
-                        "{spec} {local} {prefer} {exclude}"
+                        "{spec} {local:?} {prefer} {exclude}"
                     );
                 }
                 let dep = &doc["importers"]["app"]["optionalDependencies"][name];
                 assert_eq!(
                     dep["version"].as_str(),
                     (!omit).then_some(selected),
-                    "{spec} {local} {prefer} {exclude}"
+                    "{spec} {local:?} {prefer} {exclude}"
                 );
             }
         }
