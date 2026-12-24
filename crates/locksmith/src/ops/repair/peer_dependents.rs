@@ -142,6 +142,9 @@ pub(super) fn plan(
         }
     }
 
+    // Under `dedupePeers`, flattened identities intentionally collapse nested
+    // peer contexts into one snapshot record. The resolver selects a single
+    // body per identity (as pnpm does), so adopt its witnessed body globally.
     let mut updates: BTreeMap<String, Value> = BTreeMap::new();
     for key in affected.keys() {
         if let Some(witnessed) = donor_snapshots.get(key)
