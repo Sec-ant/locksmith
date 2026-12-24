@@ -102,6 +102,980 @@ fn changing_a_direct_provider_repairs_only_its_consumers_peer_identity() {
 }
 
 #[test]
+fn changing_a_direct_provider_rebinds_a_peer_of_a_peer() {
+    for dedupe in [true, false] {
+        for range in ["*", "^2"] {
+            let bridge = if dedupe {
+                "1.0.0(widget@1.0.0)".to_owned()
+            } else {
+                "1.0.0(widget@1.0.0(engine@1.0.0))".to_owned()
+            };
+            let mut current = json!({
+                "lockfileVersion":"9.0",
+                "settings":{"autoInstallPeers":true,"dedupePeers":dedupe,"excludeLinksFromLockfile":false},
+                "importers":{
+                    ".":{},
+                    "app":{"dependencies":{
+                        "bridge":{"specifier":"1.0.0","version":bridge},
+                        "engine":{"specifier":"1.0.0","version":"1.0.0"},
+                        "local":{"specifier":"link:local","version":"link:local"}
+                    }},
+                    "local":{},
+                    "witness":{"dependencies":{
+                        "engine":{"specifier":"2.0.0","version":"2.0.0"}
+                    }}
+                },
+                "packages":{
+                    "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+                    "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":range}},
+                    "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+                    "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}}
+                },
+                "snapshots":{
+                    format!("bridge@{bridge}"):{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+                    "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+                    "engine@1.0.0":{},
+                    "engine@2.0.0":{}
+                }
+            });
+            let manifests = BTreeMap::from([
+                (
+                    ".".into(),
+                    json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+                ),
+                (
+                    "app".into(),
+                    json!({"name":"app","dependencies":{"bridge":"1.0.0","engine":"2.0.0","local":"link:local"}}),
+                ),
+                ("local".into(), json!({"name":"local"})),
+                (
+                    "witness".into(),
+                    json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+                ),
+            ]);
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"autoInstallPeers":true,"dedupePeers":dedupe,"pmOnFail":"ignore"}),
+                &"12.30.1".parse().unwrap(),
+            )
+            .unwrap();
+            let context = RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: true,
+            };
+            let repaired = repair(&current.to_string(), &context).unwrap();
+            repaired
+                .validate(locksmith::ValidateOptions {
+                    no_orphans: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                locksmith::inspect_peers(&repaired, &config.peer_rules, Some(&manifests))
+                    .is_empty()
+            );
+            let doc = repaired.project().unwrap();
+            let expected_bridge = if dedupe {
+                bridge.clone()
+            } else {
+                "1.0.0(widget@1.0.0(engine@2.0.0))".to_owned()
+            };
+            assert_eq!(
+                doc["importers"]["app"]["dependencies"]["bridge"]["version"],
+                expected_bridge
+            );
+            assert_eq!(
+                doc["snapshots"][format!("bridge@{expected_bridge}")]["dependencies"]["widget"],
+                "1.0.0(engine@2.0.0)"
+            );
+            assert_eq!(
+                doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+                "2.0.0"
+            );
+            assert!(doc["snapshots"].get("widget@1.0.0(engine@1.0.0)").is_none());
+            assert!(doc["snapshots"].get("engine@1.0.0").is_none());
+            assert_eq!(
+                repair(&repaired.to_yaml(Default::default()).unwrap(), &context)
+                    .unwrap()
+                    .project(),
+                Some(doc)
+            );
+            // Without orphan pruning the superseded instances remain preserved.
+            let context = RepairContext {
+                no_orphans: false,
+                ..context
+            };
+            let kept = repair(&current.to_string(), &context).unwrap();
+            let doc = kept.project().unwrap();
+            assert!(doc["snapshots"].get("widget@1.0.0(engine@1.0.0)").is_some());
+            assert!(doc["snapshots"].get("engine@1.0.0").is_some());
+            current["importers"]["app"]["dependencies"]["engine"]["version"] = json!("2.0.0");
+            assert_eq!(
+                doc["importers"]["app"]["dependencies"]["engine"]["version"],
+                "2.0.0"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_shared_rebound_peer_is_installed_once_for_multiple_consumers() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "bridge-one":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "bridge-two":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge-one@1.0.0":{"resolution":{"integrity":"sha512-one"},"peerDependencies":{"widget":"^1"}},
+            "bridge-two@1.0.0":{"resolution":{"integrity":"sha512-two"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-engine-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-engine-two"}}
+        },
+        "snapshots":{
+            "bridge-one@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "bridge-two@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge-one":"1.0.0","bridge-two":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    for bridge in ["bridge-one", "bridge-two"] {
+        assert_eq!(
+            doc["snapshots"][format!("{bridge}@1.0.0(widget@1.0.0)")]["dependencies"]["widget"],
+            "1.0.0(engine@2.0.0)"
+        );
+    }
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn v13_repair_rebinds_a_peer_of_a_peer() {
+    let current = json!({
+        "lockfileVersion":"13.0",
+        "settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+            "dedupePeerDependents":true,"dedupePeers":true,"excludeLinksFromLockfile":false,
+            "linkWorkspacePackages":false
+        },
+        "projects":{
+            ".":{"dependencies":{"bridge":"1.0.0","engine":"1.0.0"}},
+            "witness":{"dependencies":{"engine":"2.0.0"}}
+        },
+        "packages":{
+            "bridge@1.0.0":{
+                "integrity":"sha512-bridge",
+                "peerDependencies":{"widget":{"specifier":"^1","version":"1.0.0"}}
+            },
+            "widget@1.0.0":{
+                "integrity":"sha512-widget",
+                "peerDependencies":{"engine":{"specifier":"*","version":"1.0.0"}}
+            },
+            "engine@1.0.0":{"integrity":"sha512-one"},
+            "engine@2.0.0":{"integrity":"sha512-two"}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        ("witness".into(), json!({"dependencies":{"engine":"2.0.0"}})),
+    ]);
+    let parent = Lockfile::parse(
+        &json!({
+            "lockfileVersion":"13.0",
+            "settings":{
+                "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+                "dedupePeerDependents":true,"dedupePeers":true,"excludeLinksFromLockfile":false,
+                "linkWorkspacePackages":false
+            },
+            "projects":{
+                ".":{"dependencies":{"bridge":"1.0.0","engine":"2.0.0"}},
+                "witness":{"dependencies":{"engine":"2.0.0"}}
+            },
+            "packages":{
+                "bridge@1.0.0":{
+                    "integrity":"sha512-bridge",
+                    "peerDependencies":{"widget":{"specifier":"^1","version":"1.0.0"}}
+                },
+                "widget@1.0.0":{
+                    "integrity":"sha512-widget",
+                    "peerDependencies":{"engine":{"specifier":"*","version":"2.0.0"}}
+                },
+                "engine@2.0.0":{"integrity":"sha512-two"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"autoInstallPeers":true,"dedupePeers":true}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    repaired
+        .validate(locksmith::ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["bridge"]["version"],
+        "1.0.0(widget@1.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn changing_a_direct_provider_rebinds_a_deeper_peer_chain() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(mid@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"mid":"^1"}},
+            "mid@1.0.0":{"resolution":{"integrity":"sha512-mid"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(mid@1.0.0)":{"dependencies":{"mid":"1.0.0(widget@1.0.0)"}},
+            "mid@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(mid@1.0.0)"]["dependencies"]["mid"],
+        "1.0.0(widget@1.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["mid@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn a_consumer_with_a_different_concrete_provider_instance_is_preserved() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":false,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0(engine@1.0.0(host@2.0.0)))"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0(host@1.0.0)"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0(host@1.0.0)"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"},"peerDependencies":{"host":"*"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"},"peerDependencies":{"host":"*"}},
+            "host@1.0.0":{"resolution":{"integrity":"sha512-host-one"}},
+            "host@2.0.0":{"resolution":{"integrity":"sha512-host-two"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(widget@1.0.0(engine@1.0.0(host@2.0.0)))":{
+                "dependencies":{"widget":"1.0.0(engine@1.0.0(host@2.0.0))"}
+            },
+            "widget@1.0.0(engine@1.0.0(host@2.0.0))":{
+                "dependencies":{"engine":"1.0.0(host@2.0.0)"}
+            },
+            "engine@1.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0"}},
+            "engine@1.0.0(host@2.0.0)":{"dependencies":{"host":"2.0.0"}},
+            "engine@2.0.0(host@1.0.0)":{"dependencies":{"host":"1.0.0"}},
+            "host@1.0.0":{},
+            "host@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":false,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["engine"]["version"],
+        "2.0.0(host@1.0.0)"
+    );
+    let bridge = "1.0.0(widget@1.0.0(engine@1.0.0(host@2.0.0)))";
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["bridge"]["version"],
+        bridge
+    );
+    assert_eq!(
+        doc["snapshots"][format!("bridge@{bridge}")]["dependencies"]["widget"],
+        "1.0.0(engine@1.0.0(host@2.0.0))"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@1.0.0(host@2.0.0))"]["dependencies"]["engine"],
+        "1.0.0(host@2.0.0)"
+    );
+}
+
+#[test]
+fn a_shared_flattened_root_keeps_each_importers_previous_provider() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app-a":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }},
+            "app-b":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"3.0.0","version":"3.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}},
+            "engine@3.0.0":{"resolution":{"integrity":"sha512-three"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{},
+            "engine@3.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app-a".into(),
+            json!({"name":"app-a","dependencies":{"bridge":"1.0.0","engine":"3.0.0"}}),
+        ),
+        (
+            "app-b".into(),
+            json!({"name":"app-b","dependencies":{"bridge":"1.0.0","engine":"3.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"3.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@3.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@3.0.0)"]["dependencies"]["engine"],
+        "3.0.0"
+    );
+    for id in ["app-a", "app-b"] {
+        assert_eq!(
+            doc["importers"][id]["dependencies"]["engine"]["version"],
+            "3.0.0"
+        );
+    }
+}
+
+#[test]
+fn distinct_roots_merge_previous_providers_at_a_shared_intermediate() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app-a":{"dependencies":{
+                "root-a":{"specifier":"1.0.0","version":"1.0.0(mid@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }},
+            "app-b":{"dependencies":{
+                "root-b":{"specifier":"1.0.0","version":"1.0.0(mid@1.0.0)"},
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"3.0.0","version":"3.0.0"}
+            }}
+        },
+        "packages":{
+            "root-a@1.0.0":{"resolution":{"integrity":"sha512-a"},"peerDependencies":{"mid":"^1"}},
+            "root-b@1.0.0":{"resolution":{"integrity":"sha512-b"},"peerDependencies":{"mid":"^1"}},
+            "mid@1.0.0":{"resolution":{"integrity":"sha512-mid"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}},
+            "engine@3.0.0":{"resolution":{"integrity":"sha512-three"}}
+        },
+        "snapshots":{
+            "root-a@1.0.0(mid@1.0.0)":{"dependencies":{"mid":"1.0.0(widget@1.0.0)"}},
+            "root-b@1.0.0(mid@1.0.0)":{"dependencies":{"mid":"1.0.0(widget@1.0.0)"}},
+            "mid@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@2.0.0)"}},
+            "widget@1.0.0(engine@2.0.0)":{"dependencies":{"engine":"2.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{},
+            "engine@3.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app-a".into(),
+            json!({"name":"app-a","dependencies":{"root-a":"1.0.0","engine":"3.0.0"}}),
+        ),
+        (
+            "app-b".into(),
+            json!({"name":"app-b","dependencies":{"root-b":"1.0.0","engine":"3.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"3.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["snapshots"]["mid@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@3.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@3.0.0)"]["dependencies"]["engine"],
+        "3.0.0"
+    );
+}
+
+#[test]
+fn removing_a_provider_with_more_than_two_parents_still_repairs() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{}
+        }
+    });
+    let parent = Lockfile::parse(&current.to_string()).unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"private":true,"packageManager":"pnpm@12.30.1","dependencies":{"bridge":"1.0.0"}}),
+    )]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let parents = vec![(&parent, &config), (&parent, &config), (&parent, &config)];
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &parents,
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert!(
+        doc["importers"]["."]["dependencies"]
+            .get("engine")
+            .is_none()
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@1.0.0)"
+    );
+}
+
+#[test]
+fn a_stale_orphan_peer_instance_is_replaced_by_the_witnessed_body() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "widget@1.0.0(engine@2.0.0)":{"dependencies":{"lost":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"],
+        json!({"engine":"2.0.0"})
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@2.0.0)"
+    );
+}
+
+#[test]
+fn adding_a_direct_provider_rebinds_an_existing_peer_consumer() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "plugin":{"specifier":"1.0.0","version":"1.0.0(engine@1.0.0)"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }}
+        },
+        "packages":{
+            "plugin@1.0.0":{"resolution":{"integrity":"sha512-plugin"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}}
+        },
+        "snapshots":{
+            "plugin@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"plugin":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["engine"]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["plugin"]["version"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["plugin@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn adding_a_provider_rebinds_a_peer_of_a_peer() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(widget@1.0.0)":{"dependencies":{"widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["engine"]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn a_nearer_provider_shadows_a_changed_outer_provider() {
+    let current = json!({
+        "lockfileVersion":"9.0",
+        "settings":{"autoInstallPeers":true,"dedupePeers":true,"excludeLinksFromLockfile":false},
+        "importers":{
+            ".":{},
+            "app":{"dependencies":{
+                "bridge":{"specifier":"1.0.0","version":"1.0.0(widget@1.0.0)"},
+                "engine":{"specifier":"1.0.0","version":"1.0.0"}
+            }},
+            "witness":{"dependencies":{
+                "engine":{"specifier":"2.0.0","version":"2.0.0"}
+            }}
+        },
+        "packages":{
+            "bridge@1.0.0":{"resolution":{"integrity":"sha512-bridge"},"peerDependencies":{"widget":"^1"}},
+            "widget@1.0.0":{"resolution":{"integrity":"sha512-widget"},"peerDependencies":{"engine":"*"}},
+            "engine@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+            "engine@2.0.0":{"resolution":{"integrity":"sha512-two"}}
+        },
+        "snapshots":{
+            "bridge@1.0.0(widget@1.0.0)":{"dependencies":{"engine":"1.0.0","widget":"1.0.0(engine@1.0.0)"}},
+            "widget@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{},
+            "engine@2.0.0":{}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"private":true,"packageManager":"pnpm@12.30.1"}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        (
+            "witness".into(),
+            json!({"name":"witness","dependencies":{"engine":"2.0.0"}}),
+        ),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"autoInstallPeers":true,"dedupePeers":true,"pmOnFail":"ignore"}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &current.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["app"]["dependencies"]["engine"]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@1.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@1.0.0)"]["dependencies"]["engine"],
+        "1.0.0"
+    );
+    assert!(doc["snapshots"].get("widget@1.0.0(engine@2.0.0)").is_none());
+}
+
+#[test]
 fn repairs_a_required_extension_in_each_consumers_peer_scope() {
     use md5::{Digest, Md5};
 

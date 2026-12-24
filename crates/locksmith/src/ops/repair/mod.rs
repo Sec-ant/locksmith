@@ -429,8 +429,7 @@ impl RepairInput {
                 if matches!(result, Cow::Borrowed(_)) {
                     break;
                 }
-                let edits = peer_dependents::affected(&result, &evidence)?;
-                if edits.is_empty() {
+                let Some(reconcile) = peer_dependents::plan(&result, &evidence)? else {
                     if let Some(links) = &links
                         && !changed_links.is_empty()
                     {
@@ -445,10 +444,9 @@ impl RepairInput {
                         }
                     }
                     break;
-                }
-                for (id, group, name, pin) in edits {
-                    result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
-                }
+                };
+                drop(scope);
+                reconcile.apply(result.to_mut(), &mut restored_peers);
             }
             if !seen.insert(crate::model::checksum::json_sha256(&result)) {
                 return Err(missing(

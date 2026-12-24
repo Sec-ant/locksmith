@@ -1024,6 +1024,7 @@ impl SnapshotRepair<'_, '_> {
         Ok(PeerChanges {
             required: requirements,
             affected,
+            previous: BTreeMap::new(),
             unresolved,
             supplied: if extended.is_empty() && retired.is_empty() {
                 PeerRequirements::new()

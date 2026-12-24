@@ -340,6 +340,7 @@ fn orphan_is_compatible(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod orphan_tests {
     use super::*;
     use serde_json::json;

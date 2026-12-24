@@ -43,6 +43,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 type PeerRequirements = BTreeMap<String, BTreeSet<String>>;
+// Replaced provider values keyed by root snapshot identity and peer name.
+// Shared roots can retain more than one previous provider value.
+type ProviderChanges = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+// An absent previous provider: a newly introduced provider rebinds its consumers.
+const ABSENT_PROVIDER: &str = "";
 #[derive(Clone, Copy)]
 enum Source {
     Base,
@@ -62,6 +67,9 @@ struct PeerChanges {
     required: PeerRequirements,
     // Existing bindings affected by a provider change in their enclosing scope.
     affected: PeerRequirements,
+    // Previous provider values in each affected scope. A descendant binding
+    // follows a changed provider only when it used that previous value.
+    previous: ProviderChanges,
     unresolved: PeerRequirements,
     // Newly supplied local dependencies can retire inherited peer bindings.
     supplied: PeerRequirements,
@@ -520,6 +528,7 @@ fn resolve_sources(
             source_order,
             preferences,
             context.target.other_index(),
+            &selected.affected,
         )?;
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);

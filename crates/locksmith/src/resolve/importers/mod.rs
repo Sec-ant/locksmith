@@ -15,6 +15,9 @@ use std::{
 pub(super) struct SelectedImporters {
     pub(super) records: Map<String, Value>,
     pub(super) configured_sources: BTreeMap<String, usize>,
+    // Root instances whose enclosing provider scope changed, mapped to the
+    // replaced provider values that rebuilding propagates through peer edges.
+    pub(super) affected: super::ProviderChanges,
 }
 
 struct Pin {
@@ -86,6 +89,7 @@ pub(super) fn select(
         workspace_packages: WorkspaceLinks::new(context.manifests, context.configuration),
     };
     let mut configured = ConfiguredRoots::default();
+    let mut affected: super::ProviderChanges = BTreeMap::new();
     let overrides = manifest::Overrides::new(output, context.configuration);
     let mut missing_requests = super::MissingRequests::new(additional);
     for (id, package) in context.manifests.get_key_value(".").into_iter().chain(
@@ -142,7 +146,7 @@ pub(super) fn select(
             &mut configured,
             peers,
         );
-        let references = selector.stabilized_references(
+        let (references, root_changes) = selector.stabilized_references(
             id,
             &roots,
             &importers,
@@ -150,6 +154,12 @@ pub(super) fn select(
             preferences,
             peers,
         )?;
+        for (key, changes) in root_changes {
+            let entry = affected.entry(key).or_default();
+            for (name, values) in changes {
+                entry.entry(name).or_default().extend(values);
+            }
+        }
         for (name, (group, specifier)) in declarations {
             if record.get(group).is_none() {
                 record[group] = json!({});
@@ -171,6 +181,7 @@ pub(super) fn select(
     Ok(SelectedImporters {
         records,
         configured_sources: configured.sources,
+        affected,
     })
 }
 
@@ -503,7 +514,7 @@ impl<'graph> PinSelector<'_, 'graph> {
         previous_scopes: &[Providers; 4],
         preferences: &super::preference::Preferences,
         peers: &mut peer::Merger<'_>,
-    ) -> Result<BTreeMap<&'roots str, String>, AttemptError> {
+    ) -> Result<(BTreeMap<&'roots str, String>, super::ProviderChanges), AttemptError> {
         let Self {
             sources, output, ..
         } = self;
@@ -530,6 +541,7 @@ impl<'graph> PinSelector<'_, 'graph> {
         let mut current =
             self.joint_root_witnesses(id, roots, &initial, &patched, &previous_bindings);
         let seeded: BTreeSet<_> = current.keys().copied().collect();
+        let mut resolved_sides: BTreeMap<String, usize> = BTreeMap::new();
         // Provider changes propagate at most one root dependency per pass in an
         // acyclic peer graph. Existing coherent cycles settle without changes.
         let mut remaining = roots.len();
@@ -581,6 +593,7 @@ impl<'graph> PinSelector<'_, 'graph> {
                 // A borrowed snapshot can already use the selected provider while
                 // importer declarations still disagree on which instance to use.
                 if !needs_rebinding && (!pin.borrowed || names.is_empty()) {
+                    resolved_sides.entry((*name).to_owned()).or_insert(pin.side);
                     continue;
                 }
                 let existing = self
@@ -626,7 +639,10 @@ impl<'graph> PinSelector<'_, 'graph> {
                         })
                 });
                 let (resolved_side, rebound) = match rebound {
-                    Ok(binding) => binding,
+                    Ok(binding) => {
+                        resolved_sides.insert((*name).to_owned(), binding.0);
+                        binding
+                    }
                     Err(error) => {
                         if unresolved.is_none()
                             || matches!(
@@ -674,7 +690,44 @@ impl<'graph> PinSelector<'_, 'graph> {
                     return Err(error);
                 }
                 patched.append(&mut next);
-                return Ok(patched);
+                let mut affected: super::ProviderChanges = BTreeMap::new();
+                if sources.repair {
+                    for (name, pin) in roots {
+                        let Some(_) = pin.snapshot_key() else {
+                            continue;
+                        };
+                        let resolved_side = resolved_sides
+                            .get(name.as_str())
+                            .copied()
+                            .unwrap_or(pin.side);
+                        let previous = &previous_bindings[resolved_side];
+                        let changes: BTreeMap<String, BTreeSet<String>> = provider_bindings
+                            .iter()
+                            .filter_map(|(provider, new)| match previous.get(provider) {
+                                Some(old) if old != new => {
+                                    Some((provider.clone(), BTreeSet::from([old.clone()])))
+                                }
+                                None => Some((
+                                    provider.clone(),
+                                    BTreeSet::from([super::ABSENT_PROVIDER.to_owned()]),
+                                )),
+                                _ => None,
+                            })
+                            .collect();
+                        if !changes.is_empty() {
+                            let version = patched
+                                .get(name.as_str())
+                                .map(String::as_str)
+                                .unwrap_or_else(|| pin.reference());
+                            let key = peers.snapshot_key(name, version);
+                            let entry = affected.entry(key).or_default();
+                            for (provider, values) in changes {
+                                entry.entry(provider).or_default().extend(values);
+                            }
+                        }
+                    }
+                }
+                return Ok((patched, affected));
             }
             if remaining == 0 {
                 let name = roots
