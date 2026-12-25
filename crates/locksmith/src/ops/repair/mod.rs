@@ -358,7 +358,7 @@ impl RepairInput {
         )?;
         let links = fixed_links::FixedLinks::from_document(doc, context.configuration);
         let roots = context.manifests.keys().cloned().collect();
-        let mut seen = BTreeSet::new();
+        let mut seen: Vec<([u8; 32], graph::PeerSelections)> = Vec::new();
         let mut changed_links = Vec::new();
         let mut changed_directory_edges = false;
         let mut restored_peers = graph::PeerSelections::new();
@@ -429,8 +429,8 @@ impl RepairInput {
                 if matches!(result, Cow::Borrowed(_)) {
                     break;
                 }
-                let edits = peer_dependents::affected(&result, &evidence)?;
-                if edits.is_empty() {
+                let Some(reconcile) = peer_dependents::plan(&result, &evidence, &restored_peers)?
+                else {
                     if let Some(links) = &links
                         && !changed_links.is_empty()
                     {
@@ -445,17 +445,21 @@ impl RepairInput {
                         }
                     }
                     break;
-                }
-                for (id, group, name, pin) in edits {
-                    result.to_mut()["importers"][id][group][name]["version"] = Value::String(pin);
-                }
+                };
+                drop(scope);
+                reconcile.apply(result.to_mut(), &mut restored_peers);
             }
-            if !seen.insert(crate::model::checksum::json_sha256(&result)) {
+            let state = (
+                crate::model::checksum::json_sha256(&result),
+                restored_peers.clone(),
+            );
+            if seen.contains(&state) {
                 return Err(missing(
                     &["snapshots"],
                     "repair did not reach a stable dependency graph",
                 ));
             }
+            seen.push(state);
         }
         importer_pins::check_tarballs(&mut result, context, tarball_pins)?;
         importer_pins::restore_catalog_releases(&mut result, &metadata, context.configuration)?;

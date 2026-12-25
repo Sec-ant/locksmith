@@ -26,6 +26,7 @@ struct PeerRoles<'a> {
     selected: HashMap<&'a str, graph::SelectedPeers<'a>>,
     exposed: &'a PeerRequirements,
     nested_alias_peers: Option<OnceCell<HashSet<&'a str>>>,
+    dedupe_peers: bool,
 }
 
 impl PeerRoles<'_> {
@@ -66,6 +67,21 @@ impl PeerRoles<'_> {
                 }
             }
         }
+    }
+
+    // Names supplied by this snapshot's own ordinary dependencies shadow the
+    // enclosing provider scope for its descendants. Aliases follow the same
+    // runner policy as the effective provider scope.
+    fn local_provider_names(&self, key: &str, body: &Value) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for (_, name, value) in requirements::references(body) {
+            if self.direct(key, name) || !self.nested_provider(name, value) {
+                continue;
+            }
+            names.insert(name.to_owned());
+            names.insert(peer::canonical_binding(name, value).0.to_owned());
+        }
+        names
     }
 
     fn direct(&self, key: &str, name: &str) -> bool {
@@ -131,6 +147,7 @@ pub(super) fn rebuild(
         exposed,
         nested_alias_peers: (config.runner_semantics().peer_alias_by_real_name() == Some(false))
             .then(OnceCell::new),
+        dedupe_peers: config.resolution.lock.dedupe_peers,
     };
     let original_roots: BTreeMap<_, _> = importers
         .iter()
@@ -899,6 +916,34 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                     changed = true;
                     body.to_mut()[group][name] = Value::String(next.into());
                 }
+            }
+            let edge_names: BTreeSet<&str> = input
+                .edges
+                .iter()
+                .map(|edge| edge.name)
+                .chain(added_edges.iter().map(|edge| edge.1))
+                .collect();
+            let mut refreshed = Vec::new();
+            for (name, value) in bindings.iter() {
+                if edge_names.contains(name.as_str()) || value.starts_with("link:") {
+                    continue;
+                }
+                let child = graph::snapshot_key(name, value, Some(self.snapshots));
+                if !self.affected.contains_key(&child) && !self.written.contains_key(&child) {
+                    continue;
+                }
+                if let Some(resolved) = self.node(&child, &local)? {
+                    let key = self.environments.text(resolved);
+                    let next = key
+                        .strip_prefix(name)
+                        .and_then(|suffix| suffix.strip_prefix('@'))
+                        .unwrap_or(key);
+                    refreshed.extend((next != value).then(|| (name.clone(), next.to_owned())));
+                }
+            }
+            for (name, next) in refreshed {
+                bindings.insert(name, next);
+                changed = true;
             }
             if changed {
                 self.roles.bind_transitive_aliases(input, body, bindings);

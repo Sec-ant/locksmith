@@ -192,6 +192,7 @@ fn manifest_neutral_diff(text: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod manifest_evidence_tests {
     use super::*;
     #[test]

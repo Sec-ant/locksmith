@@ -335,6 +335,7 @@ pub(super) fn propagate(
     let PeerChanges {
         required: additions,
         mut affected,
+        mut previous,
         unresolved,
         supplied,
     } = changes;
@@ -370,15 +371,122 @@ pub(super) fn propagate(
             requirements.retain(|name, _| !names.contains(name));
         }
     }
+    // New requirements also change existing descendants that consume those
+    // providers. Keep their identities and edges in the same propagation pass.
+    // A changed provider reaches a descendant through any edge unless a nearer
+    // ordinary provider shadows it there. Consumers of a name are found
+    // structurally rather than from pnpm's optional transitive declaration.
+    let interest: Vec<String> = affected
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut shadows: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+    let mut masks: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+    let index: HashMap<&str, usize> = interest
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    if !interest.is_empty() {
+        let keys: Vec<&str> = snapshots.keys().map(String::as_str).collect();
+        shadows.reserve(keys.len());
+        masks.reserve(keys.len());
+        for &key in &keys {
+            let body = &snapshots[key];
+            let package = &roles.packages[package_key(key)];
+            let shadow: BTreeSet<usize> = roles
+                .local_provider_names(key, body)
+                .iter()
+                .filter_map(|name| index.get(name.as_str()).copied())
+                .collect();
+            shadows.insert(key, shadow);
+            let mut mask = BTreeSet::new();
+            let mut expose = |name: &str| {
+                if let Some(&i) = index.get(name) {
+                    mask.insert(i);
+                }
+            };
+            for name in graph::direct_peer_names(doc, package, body) {
+                expose(name);
+            }
+            for name in graph::transitive(body) {
+                expose(name);
+            }
+            for name in roles.exposed.get(key).into_iter().flatten() {
+                expose(name);
+            }
+            for name in required.get(key).into_iter().flat_map(|needs| needs.keys()) {
+                expose(name);
+            }
+            if key.contains('(')
+                && let Some(tokens) = peer::explicit_bindings(key)
+            {
+                for name in tokens.keys() {
+                    expose(name);
+                }
+            }
+            masks.insert(key, mask);
+        }
+        // Expose a descendant's peer names to every ancestor that can observe
+        // them, stopping where that ancestor supplies its own ordinary provider.
+        let mut queue: VecDeque<&str> = keys.iter().copied().collect();
+        let mut queued: HashSet<&str> = keys.iter().copied().collect();
+        while let Some(child) = queue.pop_front() {
+            queued.remove(child);
+            let mask = masks[child].clone();
+            if mask.is_empty() {
+                continue;
+            }
+            for (parent, _) in parents.get(child).into_iter().flatten() {
+                let parent = *parent;
+                let shadow = &shadows[parent];
+                let entry = masks.get_mut(parent).expect("snapshot parent");
+                let before = entry.len();
+                entry.extend(mask.iter().copied().filter(|i| !shadow.contains(i)));
+                if entry.len() != before && queued.insert(parent) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        // Drop seed names that no snapshot below the root can observe. An
+        // unrelated root provider must not mark its consumers through an
+        // upward parent edge.
+        for (key, names) in affected.iter_mut() {
+            if let Some(old) = previous.get(key) {
+                names.retain(|name| {
+                    old.get(name).is_none()
+                        || index.get(name.as_str()).is_some_and(|i| {
+                            masks.get(key.as_str()).is_some_and(|mask| mask.contains(i))
+                        })
+                });
+            }
+        }
+        affected.retain(|_, names| !names.is_empty());
+    }
     let mut queue: VecDeque<_> = affected.keys().cloned().collect();
     let mut queued: HashSet<_> = queue.iter().cloned().collect();
     while let Some(child) = queue.pop_front() {
         queued.remove(&child);
         let needs = required.get(&child).cloned().unwrap_or_default();
-        let context = affected[&child].clone();
+        let child_context = affected[&child].clone();
         for (parent, dependency) in parents.get(&child).into_iter().flatten() {
             let body = &snapshots[*parent];
             let local = (!needs.is_empty()).then(|| roles.providers(body));
+            let shadows = roles.local_provider_names(parent, body);
+            let context: BTreeSet<String> = child_context
+                .iter()
+                .filter(|name| {
+                    previous
+                        .get(&child)
+                        .and_then(|values| values.get(*name))
+                        .is_none()
+                        || !shadows.contains(*name)
+                })
+                .cloned()
+                .collect();
             let inherited = !roles.direct(parent, dependency);
             let node = required.entry((*parent).into()).or_default();
             let mut changed = false;
@@ -400,43 +508,103 @@ pub(super) fn propagate(
                     changed = true;
                 }
             }
-            let node = affected.entry((*parent).into()).or_default();
-            let before = node.len();
-            node.extend(context.iter().cloned());
-            changed |= node.len() != before;
+            if !context.is_empty() || changed {
+                let node = affected.entry((*parent).into()).or_default();
+                let before = node.len();
+                node.extend(context.iter().cloned());
+                changed |= node.len() != before;
+                if let Some(values) = previous.get(&child).cloned() {
+                    let parent_values = previous.entry((*parent).to_owned()).or_default();
+                    for (name, old) in values {
+                        if context.contains(&name) {
+                            let retained = parent_values.entry(name).or_default();
+                            let before = retained.len();
+                            retained.extend(old);
+                            changed |= retained.len() != before;
+                        }
+                    }
+                }
+            }
             if changed && queued.insert((*parent).to_owned()) {
                 queue.push_back((*parent).into());
             }
         }
     }
-    // New requirements also change existing descendants that consume those
-    // providers. Keep their identities and edges in the same propagation pass.
-    let mut queue: VecDeque<_> = affected.keys().cloned().collect();
-    let mut queued: HashSet<_> = queue.iter().cloned().collect();
-    while let Some(parent) = queue.pop_front() {
-        queued.remove(&parent);
-        let context = affected[&parent].clone();
-        for (_, name, value) in
-            references(&snapshots[&parent]).filter(|(_, _, value)| !value.starts_with("link:"))
-        {
-            let child = graph::snapshot_key(name, value, Some(snapshots));
-            let transitive = snapshots[&child]["transitivePeerDependencies"].as_array();
-            let mut inherited = context
-                .iter()
-                .filter(|name| {
-                    roles.direct(&child, name)
-                        || transitive
-                            .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name)))
-                })
-                .peekable();
-            if inherited.peek().is_none() {
+    if !interest.is_empty() {
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        for (key, names) in &affected {
+            for name in names {
+                let i = index[name.as_str()];
+                if masks
+                    .get(key.as_str())
+                    .is_some_and(|mask| mask.contains(&i))
+                {
+                    queue.push_back((key.clone(), i));
+                }
+            }
+        }
+        while let Some((parent, i)) = queue.pop_front() {
+            if shadows.get(parent.as_str()).is_some_and(|s| s.contains(&i)) {
                 continue;
             }
-            let names = affected.entry(child.clone()).or_default();
-            let before = names.len();
-            names.extend(inherited.cloned());
-            if names.len() != before && queued.insert(child.clone()) {
-                queue.push_back(child);
+            let body = &snapshots[&parent];
+            let name = &interest[i];
+            let old = previous
+                .get(&parent)
+                .and_then(|values| values.get(name))
+                .cloned();
+            for (_, dependency, value) in references(body) {
+                if !value.starts_with("link:") {
+                    let child = graph::snapshot_key(dependency, value, Some(snapshots));
+                    if let Some(child_body) = snapshots.get(&child) {
+                        let mut child_old = old.clone();
+                        if let Some(old) = &old {
+                            if !masks
+                                .get(child.as_str())
+                                .is_some_and(|mask| mask.contains(&i))
+                            {
+                                continue;
+                            }
+                            if roles.direct(&child, name)
+                                && let Some((_, binding)) = graph::dependency(child_body, name)
+                            {
+                                let matched =
+                                    matched_previous(name, old, binding, roles.dedupe_peers);
+                                if matched.is_empty() {
+                                    continue;
+                                }
+                                child_old = Some(matched);
+                            }
+                        } else {
+                            let transitive = child_body["transitivePeerDependencies"]
+                                .as_array()
+                                .is_some_and(|names| {
+                                    names.iter().any(|n| n.as_str() == Some(name))
+                                });
+                            if !roles.direct(&child, name) && !transitive {
+                                continue;
+                            }
+                        }
+                        let inserted = affected
+                            .entry(child.clone())
+                            .or_default()
+                            .insert(name.clone());
+                        let mut previous_changed = false;
+                        if let Some(old) = &child_old {
+                            let retained = previous
+                                .entry(child.clone())
+                                .or_default()
+                                .entry(name.clone())
+                                .or_default();
+                            let before = retained.len();
+                            retained.extend(old.iter().cloned());
+                            previous_changed = retained.len() != before;
+                        }
+                        if inserted || previous_changed {
+                            queue.push_back((child, i));
+                        }
+                    }
+                }
             }
         }
     }
@@ -445,4 +613,251 @@ pub(super) fn propagate(
         affected,
         retired,
     })
+}
+
+// A descendant binding follows a changed provider only when it used one of
+// the previous provider values. Concrete instances require an exact match; a
+// deduplicated identity may compare the flattened release instead.
+fn matched_previous(
+    name: &str,
+    old: &BTreeSet<String>,
+    binding: &str,
+    dedupe_peers: bool,
+) -> BTreeSet<String> {
+    let original = binding.to_owned();
+    let (binding_name, binding) = peer::canonical_binding(name, binding);
+    let mut matched: BTreeSet<String> = old
+        .iter()
+        .filter(|old| {
+            if old.as_str() == super::super::ABSENT_PROVIDER {
+                return false;
+            }
+            let (old_name, old) = peer::canonical_binding(name, old);
+            old_name == binding_name
+                && (old == binding
+                    || (dedupe_peers
+                        && has_peer_context(old) != has_peer_context(binding)
+                        && hash_in_key(old) == hash_in_key(binding)
+                        && package_key(old) == package_key(binding)))
+        })
+        .cloned()
+        .collect();
+    if old.contains(super::super::ABSENT_PROVIDER) {
+        matched.insert(original);
+    }
+    matched
+}
+
+fn has_peer_context(reference: &str) -> bool {
+    let suffix = &reference[package_key(reference).len()..];
+    crate::model::patch::split_suffix(suffix)
+        .map(|suffix| !suffix.peers.is_empty())
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn follows_previous(
+        name: &str,
+        old: &BTreeSet<String>,
+        binding: &str,
+        dedupe_peers: bool,
+    ) -> bool {
+        !matched_previous(name, old, binding, dedupe_peers).is_empty()
+    }
+
+    fn make_roles<'a>(
+        packages: &'a Map<String, Value>,
+        exposed: &'a PeerRequirements,
+    ) -> super::super::PeerRoles<'a> {
+        super::super::PeerRoles {
+            packages,
+            selected: HashMap::new(),
+            exposed,
+            nested_alias_peers: None,
+            dedupe_peers: true,
+        }
+    }
+
+    #[test]
+    fn propagation_tracks_previous_providers_and_skips_empty_changes() {
+        let doc = json!({
+            "packages": {
+                "parent@1.0.0": {"resolution": {}},
+                "shadow@1.0.0": {"resolution": {}},
+                "child@1.0.0": {"resolution": {}, "peerDependencies": {"leaf": "*"}},
+                "leaf@1.0.0": {"resolution": {}}
+            },
+            "snapshots": {
+                "parent@1.0.0": {"dependencies": {"child": "1.0.0(leaf@1.0.0)", "missing": "9.0.0"}},
+                "shadow@1.0.0": {"dependencies": {"child": "1.0.0(leaf@1.0.0)", "leaf": "1.0.0"}},
+                "child@1.0.0(leaf@1.0.0)": {"dependencies": {"leaf": "1.0.0"}},
+                "leaf@1.0.0": {}
+            }
+        });
+        let snapshots = graph::section(&doc, "snapshots").unwrap();
+        let packages = graph::section(&doc, "packages").unwrap();
+        let exposed = PeerRequirements::new();
+        let roles = make_roles(packages, &exposed);
+        let source = |_: &str| Some(0);
+        let mut peers = peer::Merger::new([Some(&doc), None, None]);
+        let child = "child@1.0.0(leaf@1.0.0)";
+        let mut changes = PeerChanges::default();
+        changes
+            .affected
+            .insert(child.into(), BTreeSet::from(["leaf".into()]));
+        changes.previous.insert(
+            child.into(),
+            BTreeMap::from([
+                ("leaf".into(), BTreeSet::from(["1.0.0".into()])),
+                ("unused".into(), BTreeSet::from(["2.0.0".into()])),
+            ]),
+        );
+        let result = propagate(changes, snapshots, &doc, &mut peers, &source, &roles).unwrap();
+        assert_eq!(
+            result.affected.get("parent@1.0.0"),
+            Some(&BTreeSet::from(["leaf".into()]))
+        );
+        assert!(!result.affected.contains_key("shadow@1.0.0"));
+        assert!(!result.affected.get(child).unwrap().is_empty());
+
+        let empty = propagate(
+            PeerChanges::default(),
+            snapshots,
+            &doc,
+            &mut peers,
+            &source,
+            &roles,
+        )
+        .unwrap();
+        assert!(empty.affected.is_empty());
+
+        let mut addition = PeerChanges::default();
+        addition
+            .required
+            .insert(child.into(), BTreeSet::from(["leaf".into()]));
+        let result = propagate(addition, snapshots, &doc, &mut peers, &source, &roles).unwrap();
+        assert!(result.required.contains_key("parent@1.0.0"));
+        let one = |value: &str| BTreeSet::from([value.to_owned()]);
+        assert!(follows_previous("engine", &one("1.0.0"), "1.0.0", false));
+        assert!(!follows_previous(
+            "engine",
+            &one("1.0.0(host@1.0.0)"),
+            "1.0.0(host@2.0.0)",
+            false
+        ));
+        assert!(follows_previous(
+            "engine",
+            &one("1.0.0"),
+            "1.0.0(host@1.0.0)",
+            true
+        ));
+        assert!(!follows_previous(
+            "engine",
+            &one("1.0.0"),
+            "1.0.0(host@1.0.0)",
+            false
+        ));
+        assert!(!follows_previous(
+            "compat",
+            &one("real@1.0.0"),
+            "1.0.0",
+            false
+        ));
+        assert!(!follows_previous(
+            "compat",
+            &one("real@1.0.0"),
+            "other@1.0.0",
+            false
+        ));
+        assert!(follows_previous(
+            "compat",
+            &one("real@1.0.0"),
+            "real@1.0.0",
+            false
+        ));
+        let two = BTreeSet::from(["1.0.0".into(), "2.0.0".into()]);
+        assert!(follows_previous("engine", &two, "2.0.0", false));
+        assert_eq!(
+            matched_previous("engine", &two, "2.0.0", false),
+            BTreeSet::from(["2.0.0".into()])
+        );
+        let absent = BTreeSet::from([crate::resolve::ABSENT_PROVIDER.to_owned()]);
+        assert_eq!(
+            matched_previous("engine", &absent, "1.0.0", false),
+            BTreeSet::from(["1.0.0".into()])
+        );
+        assert_eq!(
+            matched_previous("compat", &absent, "engine@1.0.0", false),
+            BTreeSet::from(["engine@1.0.0".into()])
+        );
+        assert!(follows_previous(
+            "engine",
+            &one("1.0.0(patch_hash=abc)"),
+            "1.0.0(patch_hash=abc)(host@1.0.0)",
+            true
+        ));
+        assert!(!follows_previous(
+            "engine",
+            &one("1.0.0"),
+            "1.0.0(patch_hash=abc)(host@1.0.0)",
+            true
+        ));
+        assert!(!follows_previous(
+            "engine",
+            &one("1.0.0(patch_hash=abc)"),
+            "1.0.0(patch_hash=def)(host@1.0.0)",
+            true
+        ));
+        let alias_body = json!({"dependencies": {"archive-view": "leaf@1.0.0"}});
+        let alias_package = json!({"peerDependencies": {"leaf": "*"}});
+        let packages = Map::from_iter([("alias@1.0.0".to_owned(), alias_package)]);
+        let empty = PeerRequirements::new();
+        let mut modern = make_roles(&packages, &empty);
+        modern.selected.insert(
+            "alias@1.0.0",
+            graph::SelectedPeers {
+                snapshot: &alias_body,
+                bindings: None,
+            },
+        );
+        assert!(
+            modern
+                .local_provider_names("alias@1.0.0", &alias_body)
+                .contains("leaf")
+        );
+        let mut legacy = make_roles(&packages, &empty);
+        legacy.selected.insert(
+            "alias@1.0.0",
+            graph::SelectedPeers {
+                snapshot: &alias_body,
+                bindings: None,
+            },
+        );
+        legacy.nested_alias_peers = Some(std::cell::OnceCell::new());
+        assert!(
+            legacy
+                .local_provider_names("alias@1.0.0", &alias_body)
+                .is_empty()
+        );
+        let mut named = make_roles(&packages, &empty);
+        named.selected.insert(
+            "alias@1.0.0",
+            graph::SelectedPeers {
+                snapshot: &alias_body,
+                bindings: None,
+            },
+        );
+        named.nested_alias_peers = Some(std::cell::OnceCell::from(
+            std::collections::HashSet::from(["archive-view"]),
+        ));
+        assert!(
+            named
+                .local_provider_names("alias@1.0.0", &alias_body)
+                .contains("leaf")
+        );
+    }
 }

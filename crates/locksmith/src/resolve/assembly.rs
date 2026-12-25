@@ -60,6 +60,7 @@ pub(super) struct Assembly {
     pub(super) sides: HashMap<String, usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assemble(
     output: &mut Value,
     sources: &GraphSources<'_>,
@@ -68,6 +69,7 @@ pub(super) fn assemble(
     source_order: [usize; 4],
     preferences: &super::preference::Preferences,
     alternative: usize,
+    initial_affected: &super::ProviderChanges,
 ) -> Result<Assembly, LockfileError> {
     let docs = sources.documents();
     output["snapshots"] = json!({});
@@ -145,6 +147,7 @@ pub(super) fn assemble(
     let mut sides = HashMap::new();
     let mut exposed = super::PeerRequirements::new();
     let mut extended = false;
+    let mut seed_affected = Some(initial_affected);
     loop {
         let mut new_peers = PeerChanges::default();
         while let Some(instance) = pending.pop() {
@@ -345,6 +348,19 @@ pub(super) fn assemble(
             }
             *entry = package;
             sides.insert(key, side);
+        }
+        if let Some(seed) = seed_affected.take() {
+            for (key, changes) in seed {
+                let affected = new_peers.affected.entry(key.clone()).or_default();
+                let previous = new_peers.previous.entry(key.clone()).or_default();
+                for (name, values) in changes {
+                    affected.insert(name.clone());
+                    previous
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(values.iter().cloned());
+                }
+            }
         }
         if new_peers.required.is_empty()
             && new_peers.affected.is_empty()

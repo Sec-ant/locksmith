@@ -43,6 +43,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 type PeerRequirements = BTreeMap<String, BTreeSet<String>>;
+// Replaced provider values keyed by root snapshot identity and peer name.
+// Shared roots can retain more than one previous provider value.
+type ProviderChanges = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+// An absent previous provider: a newly introduced provider rebinds its consumers.
+const ABSENT_PROVIDER: &str = "";
 #[derive(Clone, Copy)]
 enum Source {
     Base,
@@ -62,6 +67,9 @@ struct PeerChanges {
     required: PeerRequirements,
     // Existing bindings affected by a provider change in their enclosing scope.
     affected: PeerRequirements,
+    // Previous provider values in each affected scope. A descendant binding
+    // follows a changed provider only when it used that previous value.
+    previous: ProviderChanges,
     unresolved: PeerRequirements,
     // Newly supplied local dependencies can retire inherited peer bindings.
     supplied: PeerRequirements,
@@ -520,6 +528,7 @@ fn resolve_sources(
             source_order,
             preferences,
             context.target.other_index(),
+            &selected.affected,
         )?;
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);
@@ -541,6 +550,61 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        if repair && schema::is_v13(result.project().expect("assembled project")) {
+            let (updates, merged, invalid) = {
+                let doc = result.project().expect("assembled project");
+                let current = result.peer_selections(DocumentKind::Project);
+                let updates = peers.selection_updates(doc, current);
+                let mut merged = current.cloned().unwrap_or_default();
+                for (key, peers) in &updates {
+                    merged.insert(key.clone(), peers.clone());
+                }
+                let invalid: Vec<(String, String)> = graph::section(doc, "snapshots")
+                    .map(|snapshots| {
+                        merged
+                            .iter()
+                            .filter(|(key, _)| snapshots.contains_key(*key))
+                            .flat_map(|(key, peers)| {
+                                peers
+                                    .iter()
+                                    .filter(|(name, binding)| {
+                                        binding.below().is_some_and(|raw| {
+                                            !raw.starts_with("link:")
+                                                && !snapshots.contains_key(&graph::snapshot_key(
+                                                    name,
+                                                    raw,
+                                                    Some(snapshots),
+                                                ))
+                                        })
+                                    })
+                                    .map(move |(name, _)| (key.clone(), name.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (updates, merged, invalid)
+            };
+            result.restore_project_peer_selections(updates);
+            if !invalid.is_empty() {
+                let keys: BTreeSet<String> = invalid.iter().map(|(key, _)| key.clone()).collect();
+                let keys: Vec<String> = keys.into_iter().collect();
+                let projected = result.projected_peer_selections(&keys)?;
+                let mut repaired = graph::PeerSelections::new();
+                for (key, name) in &invalid {
+                    let row = repaired
+                        .entry(key.clone())
+                        .or_insert_with(|| merged.get(key).cloned().unwrap_or_default());
+                    row.remove(name);
+                    row.extend(
+                        projected
+                            .get(key)
+                            .and_then(|peers| peers.get(name))
+                            .map(|binding| (name.clone(), binding.clone())),
+                    );
+                }
+                result.restore_project_peer_selections(repaired);
+            }
+        }
         if let Some(version) = &context.configuration.pnpm_version
             && result.has_versioned_selectors()
         {
