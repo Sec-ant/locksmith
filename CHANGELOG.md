@@ -1,3 +1,9 @@
+## 0.6.5 (2026-12-25)
+
+### Fixes
+
+- Rebind transitive peer consumers when a direct provider changes during `repair`, keeping peer-of-peer instances on the selected provider.
+
 ## 0.6.4 (2026-12-23)
 
 ### Fixes
