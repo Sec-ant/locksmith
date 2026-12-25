@@ -30,6 +30,7 @@ impl PeerReconcile {
 pub(super) fn plan(
     doc: &Value,
     evidence: &Evidence<'_>,
+    restored: &graph::PeerSelections,
 ) -> Result<Option<PeerReconcile>, LockfileError> {
     let before = evidence.lock.project().expect("parsed project");
     let root_peers = evidence
@@ -145,29 +146,36 @@ pub(super) fn plan(
     // Under `dedupePeers`, flattened identities intentionally collapse nested
     // peer contexts into one snapshot record. The resolver selects a single
     // body per identity (as pnpm does), so adopt its witnessed body globally.
+    let donor_selections = donor_lock.peer_selections(DocumentKind::Project);
+    let lock_selections = evidence.lock.peer_selections(DocumentKind::Project);
+    let current_selection = |key: &str| {
+        restored
+            .get(key)
+            .or_else(|| lock_selections.and_then(|table| table.get(key)))
+    };
     let mut updates: BTreeMap<String, Value> = BTreeMap::new();
+    let mut selections = graph::PeerSelections::new();
     for key in affected.keys() {
         if let Some(witnessed) = donor_snapshots.get(key)
             && &snapshots[key] != witnessed
         {
             updates.insert(key.clone(), witnessed.clone());
         }
-    }
-    if importer_edits.is_empty() && updates.is_empty() {
-        return Ok(None);
-    }
-
-    let donor_selections = donor_lock.peer_selections(DocumentKind::Project);
-    let mut selections = graph::PeerSelections::new();
-    for key in updates.keys() {
-        if let Some(peers) = donor_selections.and_then(|table| table.get(key)) {
+        let donor_sel = donor_selections.and_then(|table| table.get(key));
+        if donor_sel != current_selection(key)
+            && let Some(peers) = donor_sel
+        {
             selections.insert(key.clone(), peers.clone());
         }
     }
-    // Follow references introduced by updated importer pins and bodies. New
-    // peer instances are copied from the resolver's witness graph together
-    // with any missing v13 peer selections.
-    let mut seeds: Vec<String> = updates.keys().cloned().collect();
+    if importer_edits.is_empty() && updates.is_empty() && selections.is_empty() {
+        return Ok(None);
+    }
+
+    // Follow references introduced by updated importer pins, bodies, and
+    // selections. New peer instances are copied from the resolver's witness
+    // graph together with any changed v13 peer selections.
+    let mut seeds: Vec<String> = updates.keys().chain(selections.keys()).cloned().collect();
     for (_, _, name, version) in &importer_edits {
         seeds.push(graph::snapshot_key(name, version, Some(donor_snapshots)));
     }
@@ -187,12 +195,15 @@ pub(super) fn plan(
             // patchcov: coverage end
             if snapshots.get(&key) != Some(witnessed) {
                 updates.insert(key.clone(), witnessed.clone());
-                if let Some(peers) = donor_selections.and_then(|table| table.get(&key)) {
-                    selections.insert(key.clone(), peers.clone());
-                }
             }
             witnessed.clone()
         };
+        let donor_sel = donor_selections.and_then(|table| table.get(&key));
+        if donor_sel != current_selection(&key)
+            && let Some(peers) = donor_sel
+        {
+            selections.insert(key.clone(), peers.clone());
+        }
         for (name, reference) in graph::dep_edges(&record).filter_map(|(_, name, value)| {
             value
                 .as_str()
@@ -253,10 +264,13 @@ fn affected_instances(
     for &key in &keys {
         let body = &snapshots[key];
         let package = &doc["packages"][pin::package_key(key)];
+        let direct_peers: BTreeSet<String> = graph::direct_peer_names(doc, package, body)
+            .map(str::to_owned)
+            .collect();
         let mut shadow = BTreeSet::new();
         for (_, name, value) in graph::dep_edges(body) {
             if let Some(value) = value.as_str()
-                && package["peerDependencies"].get(name).is_none()
+                && !direct_peers.contains(name.as_str())
             {
                 let canonical = peer::canonical_binding(name, value).0;
                 if canonical == name
@@ -439,5 +453,35 @@ mod tests {
             json!({"resolution": {}, "peerDependencies": {"archive-view": "*"}});
         let named = affected_instances(&named_doc, &alias_roots, Some(false));
         assert!(!named.contains_key("child@1.0.0"));
+    }
+
+    #[test]
+    fn affected_instances_keeps_optional_v13_peer_edges_visible_to_descendants() {
+        let doc = json!({
+            "lockfileVersion": "13.0",
+            "packages": {
+                "bridge@1.0.0": {"resolution": {}, "peerDependenciesMeta": {"engine": {"optional": true}}},
+                "mid@1.0.0": {"resolution": {}, "peerDependencies": {"widget": "^1"}},
+                "widget@1.0.0": {"resolution": {}, "peerDependencies": {"engine": "*"}},
+                "engine@1.0.0": {"resolution": {}}
+            },
+            "snapshots": {
+                "bridge@1.0.0": {
+                    "dependencies": {"mid": "1.0.0"},
+                    "optionalDependencies": {"engine": "1.0.0"}
+                },
+                "mid@1.0.0": {"dependencies": {"widget": "1.0.0(engine@1.0.0)"}},
+                "widget@1.0.0(engine@1.0.0)": {"dependencies": {"engine": "1.0.0"}},
+                "engine@1.0.0": {}
+            }
+        });
+        let roots = BTreeMap::from([(
+            "bridge@1.0.0".to_owned(),
+            BTreeSet::from(["engine".to_owned()]),
+        )]);
+        let affected = affected_instances(&doc, &roots, None);
+        assert!(affected["bridge@1.0.0"].contains("engine"));
+        assert!(affected["mid@1.0.0"].contains("engine"));
+        assert!(affected["widget@1.0.0(engine@1.0.0)"].contains("engine"));
     }
 }

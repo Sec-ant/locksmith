@@ -550,6 +550,61 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        if repair && schema::is_v13(result.project().expect("assembled project")) {
+            let (updates, merged, invalid) = {
+                let doc = result.project().expect("assembled project");
+                let current = result.peer_selections(DocumentKind::Project);
+                let updates = peers.selection_updates(doc, current);
+                let mut merged = current.cloned().unwrap_or_default();
+                for (key, peers) in &updates {
+                    merged.insert(key.clone(), peers.clone());
+                }
+                let invalid: Vec<(String, String)> = graph::section(doc, "snapshots")
+                    .map(|snapshots| {
+                        merged
+                            .iter()
+                            .filter(|(key, _)| snapshots.contains_key(*key))
+                            .flat_map(|(key, peers)| {
+                                peers
+                                    .iter()
+                                    .filter(|(name, binding)| {
+                                        binding.below().is_some_and(|raw| {
+                                            !raw.starts_with("link:")
+                                                && !snapshots.contains_key(&graph::snapshot_key(
+                                                    name,
+                                                    raw,
+                                                    Some(snapshots),
+                                                ))
+                                        })
+                                    })
+                                    .map(move |(name, _)| (key.clone(), name.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (updates, merged, invalid)
+            };
+            result.restore_project_peer_selections(updates);
+            if !invalid.is_empty() {
+                let keys: BTreeSet<String> = invalid.iter().map(|(key, _)| key.clone()).collect();
+                let keys: Vec<String> = keys.into_iter().collect();
+                let projected = result.projected_peer_selections(&keys)?;
+                let mut repaired = graph::PeerSelections::new();
+                for (key, name) in &invalid {
+                    let row = repaired
+                        .entry(key.clone())
+                        .or_insert_with(|| merged.get(key).cloned().unwrap_or_default());
+                    row.remove(name);
+                    row.extend(
+                        projected
+                            .get(key)
+                            .and_then(|peers| peers.get(name))
+                            .map(|binding| (name.clone(), binding.clone())),
+                    );
+                }
+                result.restore_project_peer_selections(repaired);
+            }
+        }
         if let Some(version) = &context.configuration.pnpm_version
             && result.has_versioned_selectors()
         {

@@ -917,6 +917,34 @@ impl<'a, F: Fn(&str) -> Option<usize>> Resolver<'a, '_, '_, F> {
                     body.to_mut()[group][name] = Value::String(next.into());
                 }
             }
+            let edge_names: BTreeSet<&str> = input
+                .edges
+                .iter()
+                .map(|edge| edge.name)
+                .chain(added_edges.iter().map(|edge| edge.1))
+                .collect();
+            let mut refreshed = Vec::new();
+            for (name, value) in bindings.iter() {
+                if edge_names.contains(name.as_str()) || value.starts_with("link:") {
+                    continue;
+                }
+                let child = graph::snapshot_key(name, value, Some(self.snapshots));
+                if !self.affected.contains_key(&child) && !self.written.contains_key(&child) {
+                    continue;
+                }
+                if let Some(resolved) = self.node(&child, &local)? {
+                    let key = self.environments.text(resolved);
+                    let next = key
+                        .strip_prefix(name)
+                        .and_then(|suffix| suffix.strip_prefix('@'))
+                        .unwrap_or(key);
+                    refreshed.extend((next != value).then(|| (name.clone(), next.to_owned())));
+                }
+            }
+            for (name, next) in refreshed {
+                bindings.insert(name, next);
+                changed = true;
+            }
             if changed {
                 self.roles.bind_transitive_aliases(input, body, bindings);
             }

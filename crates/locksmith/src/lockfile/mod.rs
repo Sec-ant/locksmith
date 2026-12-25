@@ -1003,9 +1003,15 @@ impl Lockfile {
         self.bindings.restore(DocumentKind::Project, restored);
     }
 
+    pub(crate) fn projected_peer_selections(
+        &self,
+        keys: &[String],
+    ) -> Result<graph::PeerSelections, LockfileError> {
+        v13::projected_selections(self.project().expect("assembled project"), keys.iter())
+    }
+
     pub(crate) fn record_projected_peers(&mut self, keys: &[String]) -> Result<(), LockfileError> {
-        let restored =
-            v13::projected_selections(self.project().expect("assembled project"), keys.iter())?;
+        let restored = self.projected_peer_selections(keys)?;
         self.restore_project_peer_selections(restored);
         Ok(())
     }

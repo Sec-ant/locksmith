@@ -1650,3 +1650,182 @@ fn distinct_peer_contexts_of_shared_roots_are_preserved() {
         Some(doc)
     );
 }
+
+#[test]
+fn v13_repair_updates_a_below_selection_with_an_unchanged_body() {
+    let current = json!({
+        "lockfileVersion":"13.0",
+        "settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+            "dedupePeerDependents":true,"dedupePeers":true,"excludeLinksFromLockfile":false,
+            "linkWorkspacePackages":false
+        },
+        "projects":{
+            ".":{"dependencies":{"bridge":"1.0.0","engine":"1.0.0"}},
+            "witness":{"dependencies":{"engine":"2.0.0"}}
+        },
+        "packages":{
+            "bridge@1.0.0":{
+                "integrity":"sha512-bridge",
+                "dependencies":{"mid":"1.0.0"},
+                "peerDependencies":{"widget":{"version":"1.0.0","below":true}}
+            },
+            "mid@1.0.0":{
+                "integrity":"sha512-mid",
+                "peerDependencies":{"widget":{"specifier":"^1","version":"1.0.0"}}
+            },
+            "widget@1.0.0":{
+                "integrity":"sha512-widget",
+                "peerDependencies":{"engine":{"specifier":"*","version":"1.0.0"}}
+            },
+            "engine@1.0.0":{"integrity":"sha512-one"},
+            "engine@2.0.0":{"integrity":"sha512-two"}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        ("witness".into(), json!({"dependencies":{"engine":"2.0.0"}})),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"autoInstallPeers":true,"dedupePeers":true}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: true,
+    };
+    let repaired = repair(&current.to_string(), &context).unwrap();
+    repaired
+        .validate(locksmith::ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["engine"]["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["bridge"]["version"],
+        "1.0.0(widget@1.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(widget@1.0.0)"]["dependencies"]["mid"],
+        "1.0.0(widget@1.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["mid@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+    assert!(doc["snapshots"].get("widget@1.0.0(engine@1.0.0)").is_none());
+    let yaml = repaired.to_yaml(Default::default()).unwrap();
+    assert_eq!(Lockfile::parse(&yaml).unwrap().project(), Some(doc));
+    assert_eq!(
+        repair(&yaml, &context)
+            .unwrap()
+            .to_yaml(Default::default())
+            .unwrap(),
+        yaml
+    );
+}
+
+#[test]
+fn v13_repair_rebinds_an_optional_peer_without_a_specifier() {
+    let current = json!({
+        "lockfileVersion":"13.0",
+        "settings":{
+            "autoDedupe":false,"autoInstallPeers":true,"dedupeInjectedDeps":true,
+            "dedupePeerDependents":true,"dedupePeers":true,"excludeLinksFromLockfile":false,
+            "linkWorkspacePackages":false
+        },
+        "projects":{
+            ".":{"dependencies":{"bridge":"1.0.0","engine":"1.0.0"}},
+            "witness":{"dependencies":{"engine":"2.0.0"}}
+        },
+        "packages":{
+            "bridge@1.0.0":{
+                "integrity":"sha512-bridge",
+                "dependencies":{"mid":"1.0.0"},
+                "peerDependencies":{"engine":{"version":"1.0.0","optional":true}}
+            },
+            "mid@1.0.0":{
+                "integrity":"sha512-mid",
+                "peerDependencies":{"widget":{"specifier":"^1","version":"1.0.0"}}
+            },
+            "widget@1.0.0":{
+                "integrity":"sha512-widget",
+                "peerDependencies":{"engine":{"specifier":"*","version":"1.0.0"}}
+            },
+            "engine@1.0.0":{"integrity":"sha512-one"},
+            "engine@2.0.0":{"integrity":"sha512-two"}
+        }
+    });
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"bridge":"1.0.0","engine":"2.0.0"}}),
+        ),
+        ("witness".into(), json!({"dependencies":{"engine":"2.0.0"}})),
+    ]);
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"autoInstallPeers":true,"dedupePeers":true}),
+        &"12.29.0".parse().unwrap(),
+    )
+    .unwrap();
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: true,
+    };
+    let repaired = repair(&current.to_string(), &context).unwrap();
+    repaired
+        .validate(locksmith::ValidateOptions {
+            no_orphans: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let doc = repaired.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["bridge"]["version"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@1.0.0(engine@2.0.0)"]["optionalDependencies"]["engine"],
+        "2.0.0"
+    );
+    assert_eq!(
+        doc["snapshots"]["mid@1.0.0(widget@1.0.0)"]["dependencies"]["widget"],
+        "1.0.0(engine@2.0.0)"
+    );
+    assert_eq!(
+        doc["snapshots"]["widget@1.0.0(engine@2.0.0)"]["dependencies"]["engine"],
+        "2.0.0"
+    );
+    assert!(doc["snapshots"].get("bridge@1.0.0(engine@1.0.0)").is_none());
+    assert!(doc["snapshots"].get("widget@1.0.0(engine@1.0.0)").is_none());
+    let yaml = repaired.to_yaml(Default::default()).unwrap();
+    assert_eq!(Lockfile::parse(&yaml).unwrap().project(), Some(doc));
+    assert_eq!(
+        repair(&yaml, &context)
+            .unwrap()
+            .to_yaml(Default::default())
+            .unwrap(),
+        yaml
+    );
+}
