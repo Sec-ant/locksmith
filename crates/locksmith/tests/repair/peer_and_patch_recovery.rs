@@ -1623,6 +1623,12 @@ fn distinct_peer_contexts_of_shared_roots_are_preserved() {
         doc["importers"]["app-b"]["dependencies"]["bridge"]["version"],
         old_bridge
     );
+    for (id, engine) in [("app-a", "2.0.0"), ("app-b", "1.0.0")] {
+        assert_eq!(
+            doc["importers"][id]["dependencies"]["engine"]["version"],
+            engine
+        );
+    }
     assert_eq!(
         doc["snapshots"][format!("bridge@{old_bridge}")]["dependencies"]["widget"],
         "1.0.0(engine@1.0.0)"
