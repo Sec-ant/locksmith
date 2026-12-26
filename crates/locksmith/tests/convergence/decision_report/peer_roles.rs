@@ -226,3 +226,49 @@ fn a_real_role_change_under_one_instance_key_still_changes_the_snapshot() {
     assert_eq!(change.installed.as_deref(), Some("peer"));
     assert_eq!(change.kind, DecisionKind::Restored);
 }
+
+#[test]
+fn v9_transitive_peer_names_are_metadata_even_without_a_concrete_binding() {
+    let make = |names: &[&str]| {
+        let mut wrapper = json!({"dependencies":{"reader":"1.0.0"}});
+        if !names.is_empty() {
+            wrapper["transitivePeerDependencies"] = json!(names);
+        }
+        parse(json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{"wrapper":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"wrapper@1.0.0":{"resolution":{"integrity":"sha512-wrapper"}},
+                "reader@1.0.0":{"resolution":{"integrity":"sha512-reader"},
+                    "peerDependencies":{"first":"*","second":"*"},
+                    "peerDependenciesMeta":{"first":{"optional":true},"second":{"optional":true}}}},
+            "snapshots":{"wrapper@1.0.0":wrapper,"reader@1.0.0":{}}
+        }))
+    };
+    let both = make(&["first", "second"]);
+    let missing = make(&[]);
+    for (before, after) in [(&both, &missing), (&missing, &both)] {
+        let plan = Convergence::new(before, after, &[], Default::default())
+            .plan()
+            .unwrap();
+        assert_eq!(plan.report.installed.snapshot_changes, 1);
+        assert_eq!(plan.report.installed.peer_rebindings, 0);
+        assert_eq!(plan.report.converged.snapshot_changes, 0);
+        assert!(
+            plan.report
+                .groups
+                .iter()
+                .flat_map(|g| &g.decisions)
+                .any(
+                    |d| d.path == ["snapshots", "wrapper@1.0.0", "transitivePeerDependencies"]
+                        && d.kind == DecisionKind::Restored
+                        && d.installed != d.baseline
+                        && d.converged == d.baseline
+                )
+        );
+    }
+    let reversed = make(&["second", "first"]);
+    let plan = Convergence::new(&both, &reversed, &[], Default::default())
+        .plan()
+        .unwrap();
+    assert_eq!(plan.report.installed.peer_rebindings, 0);
+}

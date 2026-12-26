@@ -478,7 +478,13 @@ fn report_aliases_do_not_replace_the_worktree_lock_or_the_selected_output() {
         CLI,
         &["converge", "HEAD", "-o", "ü.json", "--report", "Ü.json"],
     );
-    if dir.join("re\u{301}el.yaml").exists() && dir.join("RÉEL.yaml").exists() {
+    if dir.join("RÉEL.yaml").exists() {
         assert_eq!(output.status.code(), Some(2));
+    } else {
+        assert!(output.status.success(), "{}", report(&output));
+        assert_eq!(graph(&fs::read(dir.join("ü.json")).unwrap()), graph(&bytes));
+        let separate: Value =
+            serde_json::from_slice(&fs::read(dir.join("Ü.json")).unwrap()).unwrap();
+        assert_eq!(separate["schemaVersion"], 1);
     }
 }

@@ -41,10 +41,9 @@ pub(super) fn save(
     // New names can become aliases after the first file is created on
     // filesystems with Unicode normalization. Never re-resolve for writing.
     if output.is_some() && yaml.path().try_exists()? {
-        separate(
-            &fs::canonicalize(report.path())?,
-            &fs::canonicalize(yaml.path())?,
-        )?;
+        let published = fs::canonicalize(report.path())?;
+        let existing = fs::canonicalize(yaml.path())?;
+        separate(&published, &existing)?;
     }
     Ok(yaml)
 }
