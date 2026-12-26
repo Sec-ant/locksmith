@@ -53,3 +53,161 @@ fn an_explicit_update_preserves_the_provider_and_rebinds_its_consumers_only() {
         assert!(matches!(error, LockfileError::ManifestMismatch { .. }));
     }
 }
+
+#[test]
+fn a_runner_migration_keeps_only_the_requested_update_and_its_peer_consumers() {
+    let [earlier, current] = ["11.7.0", "11.28.5"].map(|v| {
+        locksmith::WorkspaceConfig::from_pnpm_version(&json!({}), &v.parse().unwrap()).unwrap()
+    });
+    let options = locksmith::ConvergeOptions {
+        baseline_configuration: Some(&earlier),
+        configuration: Some(&current),
+        no_orphans: true,
+        ..Default::default()
+    };
+    for owner in ["app", "."] {
+        let make = |host: &str, drift: &str| {
+            let mut importers = json!({".":{},"app":{},"other":{}});
+            let mut snapshots = json!({});
+            for (id, provider, pin) in [("app", owner, host), ("other", "other", drift)] {
+                let instance = format!("1.0.0(host@{pin})");
+                importers[provider]["dependencies"]["host"] =
+                    json!({"specifier":"^1","version":pin});
+                importers[id]["dependencies"]["plugin"] =
+                    json!({"specifier":"1.0.0","version":instance});
+                snapshots[format!("host@{pin}")] = json!({});
+                snapshots[format!("plugin@{instance}")] = json!({"dependencies":{"host":pin}});
+            }
+            importers[owner]["dependencies"]["leaf"] = json!({"specifier":"^1","version":drift});
+            snapshots[format!("leaf@{drift}")] = json!({});
+            let mut doc = lock(importers, snapshots).project().unwrap().clone();
+            doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+            parse(doc)
+        };
+        let (base, candidate) = (make("1.0.0", "1.0.0"), make("1.1.0", "1.2.0"));
+        let mut root = json!({});
+        let mut app = json!({"dependencies":{"plugin":"1.0.0"}});
+        let project = if owner == "app" { &mut app } else { &mut root };
+        project["dependencies"]["host"] = "^1".into();
+        project["dependencies"]["leaf"] = "^1".into();
+        let [before, after] = ["11.7.0", "11.28.5"].map(|v| {
+            let mut manifest = root.clone();
+            manifest["packageManager"] = format!("pnpm@{v}").into();
+            manifest
+        });
+        let other = json!({"dependencies":{"host":"^1","plugin":"1.0.0"}});
+        let edits = [
+            change(".", &before, &after),
+            change("app", &app, &app),
+            change("other", &other, &other),
+        ];
+        let request = || Convergence::new(&base, &candidate, &edits, options);
+        let original = request().resolve().unwrap();
+        assert_eq!(
+            original.project().unwrap()["importers"],
+            base.project().unwrap()["importers"]
+        );
+        for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+            let plan = request()
+                .strategy(strategy)
+                .keep_installed(owner, "host")
+                .plan()
+                .unwrap();
+            let selected = plan.lockfile;
+            let expected = make("1.1.0", "1.0.0");
+            for table in ["importers", "packages", "snapshots"] {
+                assert_eq!(
+                    selected.project().unwrap()[table],
+                    expected.project().unwrap()[table],
+                    "{owner}, {strategy:?}, {table}"
+                );
+            }
+            let again = Convergence::new(&base, &selected, &edits, options)
+                .strategy(strategy)
+                .keep_installed(owner, "host")
+                .resolve()
+                .unwrap();
+            assert!(selected.documents_equal(&again));
+        }
+    }
+}
+
+#[test]
+fn a_format_migration_splits_shared_peer_chains_only_for_the_requested_project() {
+    fn graph(compact: bool, host: &str) -> Lockfile {
+        let member = json!({"dependencies":{
+            "host":{"specifier":"^1.0.0","version":host},
+            "wrapper":"1.0.0"
+        }});
+        let mut projects = json!({".":{},"a":member,"b":member});
+        if compact {
+            return parse(json!({
+                "lockfileVersion":"13.0",
+                "settings":{"autoDedupe":false,"autoInstallPeers":true,
+                    "dedupeInjectedDeps":true,"dedupePeerDependents":true,
+                    "excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+                "projects":projects,
+                "packages":{
+                    format!("host@{host}"):{"integrity":"sha512-test"},
+                    "plugin@1.0.0":{"integrity":"sha512-test",
+                        "peerDependencies":{"host":{"specifier":"*","version":host}}},
+                    "wrapper@1.0.0":{"integrity":"sha512-test","dependencies":{"plugin":"1.0.0"},
+                        "peerDependencies":{"host":{"version":host,"below":true}}}
+                }
+            }));
+        }
+        let context = format!("1.0.0(host@{host})");
+        for id in ["a", "b"] {
+            projects[id]["dependencies"]["wrapper"] =
+                json!({"specifier":"1.0.0","version":context});
+        }
+        let mut doc = lock(projects,json!({
+            format!("host@{host}"):{},
+            format!("wrapper@{context}"):{"dependencies":{"plugin":context},"transitivePeerDependencies":["host"]},
+            format!("plugin@{context}"):{"dependencies":{"host":host}}
+        })).project().unwrap().clone();
+        doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+        parse(doc)
+    }
+    let config = locksmith::WorkspaceConfig::default();
+    let options = locksmith::ConvergeOptions {
+        baseline_configuration: Some(&config),
+        configuration: Some(&config),
+        no_orphans: true,
+        ..Default::default()
+    };
+    let root = json!({});
+    let member = json!({"dependencies":{"host":"^1.0.0","wrapper":"1.0.0"}});
+    let edits = [
+        change(".", &root, &root),
+        change("a", &member, &member),
+        change("b", &member, &member),
+    ];
+    for compact in [true, false] {
+        let base = graph(!compact, "1.0.0");
+        let installed = graph(compact, "1.1.0");
+        let result = Convergence::new(&base, &installed, &edits, options)
+            .keep_installed("a", "host")
+            .resolve()
+            .unwrap();
+        let parsed = Lockfile::parse(&result.to_yaml(Default::default()).unwrap()).unwrap();
+        assert!(parsed.documents_equal(&result));
+        let doc = parsed.project().unwrap();
+        assert_eq!(
+            doc["lockfileVersion"],
+            installed.project().unwrap()["lockfileVersion"]
+        );
+        for (id, version) in [("a", "1.1.0"), ("b", "1.0.0")] {
+            let edges = &doc["importers"][id]["dependencies"];
+            let wrapper = edges["wrapper"]["version"].as_str().unwrap();
+            let plugin = doc["snapshots"][format!("wrapper@{wrapper}")]["dependencies"]["plugin"]
+                .as_str()
+                .unwrap();
+            assert_eq!(edges["host"]["version"], version);
+            assert_eq!(
+                doc["snapshots"][format!("plugin@{plugin}")]["dependencies"]["host"],
+                version
+            );
+        }
+    }
+}

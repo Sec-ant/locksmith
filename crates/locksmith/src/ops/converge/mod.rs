@@ -1036,6 +1036,7 @@ fn converge_migration(
             patches: options.patches.unwrap_or(&empty_patches),
             registry: options.registry,
         },
+        inputs.keep_installed,
         inputs.file_roots.map(|roots| roots.lockfile_dir),
     )
 }

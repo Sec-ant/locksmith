@@ -33,9 +33,6 @@ fn working_manifest_file(path: &str) -> Result<Option<String>> {
 }
 
 pub(super) fn run(args: &ConvergeArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
-    if let Some(path) = &args.report {
-        explain::check_path(path, args.output_mode.output.as_deref())?;
-    }
     let strategy = match args.strategy {
         Selection::Installed => ConvergeStrategy::Installed,
         Selection::Stable => ConvergeStrategy::Stable,
@@ -44,15 +41,25 @@ pub(super) fn run(args: &ConvergeArgs, workspace_root: Option<&Path>, ui: &Ui) -
     let (original, yaml, report) = match output {
         Ok(run) => run,
         Err(err) => {
-            if let Some(path) = &args.report {
-                explain::failure(path, strategy, err.as_ref())?;
+            if let Some(path) = &args.report
+                && let Err(failure) = explain::failure(
+                    path,
+                    args.output_mode.output.as_deref(),
+                    strategy,
+                    err.as_ref(),
+                )
+            {
+                ui.error(format!(
+                    "cannot write convergence report {}: {failure}",
+                    path.display()
+                ));
             }
             return Err(err);
         }
     };
     if let Some(report) = report {
         if let Some(path) = &args.report {
-            explain::save(path, &report)?;
+            explain::save(path, args.output_mode.output.as_deref(), &report)?;
             // A new name can resolve to the same directory entry as a
             // differently spelled --output on a normalizing filesystem.
             if let Some(output) = &args.output_mode.output {

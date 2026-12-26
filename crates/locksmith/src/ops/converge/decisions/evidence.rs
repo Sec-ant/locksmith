@@ -74,14 +74,16 @@ impl<'a> Evidence<'a> {
     }
 
     fn declaration(&self, name: &str, spec: &'a str) -> (&'a str, Option<Vec<String>>) {
-        let [base, _, result] = self.docs;
+        let [base, installed, result] = self.docs;
         if let Some(catalog) = schema::catalog_name(spec) {
             let record = &result["catalogs"][catalog][name];
             let effective = record["specifier"]
                 .as_str()
                 .or_else(|| self.config.catalog_specifier(name, spec))
                 .unwrap_or(spec);
-            let cause = (&base["catalogs"][catalog][name] != record)
+            let cause = [base, installed]
+                .iter()
+                .any(|doc| &doc["catalogs"][catalog][name] != record)
                 .then(|| vec!["catalogs".into(), catalog.into(), name.into()]);
             (effective, cause)
         } else {
@@ -117,22 +119,25 @@ impl<'a> Evidence<'a> {
         let values = entries.map(|edge| edge.map(|e| e.target.as_ref()));
         let specs = entries.map(|edge| edge.and_then(|e| e.specifier));
         let (effective, cause) = self.declaration(name, specs[2].unwrap_or_default());
-        let excluded = values[0].is_some_and(|old| self.excludes(name, effective, old));
-        if specs[0] != specs[1] || specs[0] != specs[2] || cause.is_some() {
-            let (kind, reason) = if specs[0] == specs[2] && cause.is_none() {
+        let excluded = values[0]
+            .filter(|old| self.excludes(name, effective, old))
+            .map(|old| {
+                format!(
+                    "The effective declaration {} excludes {}.",
+                    shown(effective),
+                    shown(pin::package_or_link(old))
+                )
+            });
+        // A catalog can select a different release while every importer
+        // still declares the same catalog reference.
+        if specs[0] != specs[1] || specs[0] != specs[2] {
+            let (kind, reason) = if specs[0] == specs[2] {
                 (
                     DecisionKind::Restored,
                     "The baseline declaration still matches the workspace.".into(),
                 )
-            } else if excluded {
-                (
-                    DecisionKind::Required,
-                    format!(
-                        "The effective declaration {} excludes {}.",
-                        shown(effective),
-                        shown(pin::package_or_link(values[0].expect("excluded pin")))
-                    ),
-                )
+            } else if let Some(reason) = &excluded {
+                (DecisionKind::Required, reason.clone())
             } else if specs[2].is_none() {
                 (
                     DecisionKind::Required,
@@ -184,6 +189,10 @@ impl<'a> Evidence<'a> {
                 DecisionKind::Required,
                 "The removed dependency has no remaining importer edge.",
             )
+        } else if specs[0] == specs[2]
+            && let Some(reason) = excluded
+        {
+            ConvergeDecision::new(field, values, DecisionKind::Required, reason)
         } else {
             let (package, range) = self.config.registry_request(name, effective);
             let selected = values[2]

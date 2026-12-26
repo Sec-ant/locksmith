@@ -89,15 +89,19 @@ impl<'a> Comparison<'a> {
             }
         }
         for trace in &mut self.traces {
-            if let Some((cause, reason)) = self.evidence.required.get(&trace.cause) {
-                for decision in &mut trace.decisions {
-                    if decision.kind == DecisionKind::Unresolved
-                        && decision.path.starts_with(&trace.cause)
-                    {
-                        decision.kind = DecisionKind::Required;
-                        decision.reason.clone_from(reason);
-                    }
+            // A provider constraint belongs to the importer edge even when
+            // its selection is grouped under a shared catalog rule.
+            for decision in &mut trace.decisions {
+                if decision.kind == DecisionKind::Unresolved
+                    && let Some((field, edge)) = decision.path.split_last()
+                    && field == "version"
+                    && let Some((_, reason)) = self.evidence.required.get(edge)
+                {
+                    decision.kind = DecisionKind::Required;
+                    decision.reason.clone_from(reason);
                 }
+            }
+            if let Some((cause, _)) = self.evidence.required.get(&trace.cause) {
                 trace.cause.clone_from(cause);
             }
         }

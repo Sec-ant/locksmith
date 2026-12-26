@@ -225,6 +225,24 @@ fn a_missing_platform_witness_names_the_requested_optional_dependency() {
         json!(["importers", ".", "optionalDependencies", "tool"])
     );
     assert_eq!(f["error"]["request"]["name"], "tool");
+    let failed_report = repo.cmd(
+        CLI,
+        &["converge", "HEAD", "--report", "missing/report.json"],
+    );
+    assert_eq!(
+        failed_report.status.code(),
+        Some(1),
+        "{}",
+        report(&failed_report)
+    );
+    assert!(failed_report.stdout.is_empty());
+    let diagnostics = String::from_utf8(failed_report.stderr).unwrap();
+    assert!(
+        diagnostics.contains("missing/report.json")
+            && diagnostics.contains("optionalDependencies")
+            && diagnostics.contains("tool"),
+        "{diagnostics}"
+    );
 }
 
 #[test]

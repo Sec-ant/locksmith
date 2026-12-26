@@ -1270,10 +1270,74 @@ fn a_restored_catalog_selection_keeps_unchanged_slots_out_of_the_report() {
         .iter()
         .find(|g| g.path == ["catalogs", "default", "tool"])
         .unwrap();
+    assert_eq!(changed.changed_importers, ["."]);
     assert!(
         changed
             .decisions
             .iter()
             .all(|d| d.kind == DecisionKind::Restored)
     );
+}
+
+#[test]
+fn a_peer_can_move_a_catalog_pin_without_changing_its_declaration() {
+    let make = |version: &str, added: bool| {
+        let mut doc = lock(
+            json!({"app":{"dependencies":{"host":{"specifier":"catalog:","version":version}}}}),
+            json!({format!("host@{version}"): {}}),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["catalogs"] = json!({"default":{"host":{"specifier":"^1","version":version}}});
+        if added {
+            let pin = format!("1.0.0(host@{version})");
+            doc["importers"]["app"]["dependencies"]["plugin"] =
+                json!({"specifier":"1.0.0","version":pin});
+            doc["packages"]["plugin@1.0.0"] = json!({"resolution":{"integrity":"sha512-plugin"},"peerDependencies":{"host":"^1.1.0"}});
+            doc["snapshots"][format!("plugin@{pin}")] = json!({"dependencies":{"host":version}});
+        }
+        parse(doc)
+    };
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"catalog":{"host":"^1"}}),
+        &"12.30.1".parse().unwrap(),
+    )
+    .unwrap();
+    let before = json!({"dependencies":{"host":"catalog:"}});
+    let after = json!({"dependencies":{"host":"catalog:","plugin":"1.0.0"}});
+    let report = Convergence::new(
+        &make("1.0.0", false),
+        &make("1.1.0", true),
+        &[change("app", &before, &after)],
+        ConvergeOptions {
+            baseline_configuration: Some(&config),
+            configuration: Some(&config),
+            ..Default::default()
+        },
+    )
+    .plan()
+    .unwrap()
+    .report;
+    let group = report
+        .groups
+        .iter()
+        .find(|g| g.path == ["catalogs", "default", "host"])
+        .unwrap();
+    assert_eq!(group.changed_importers, ["app"]);
+    assert!(
+        !group
+            .decisions
+            .iter()
+            .any(|d| d.path.last().unwrap() == "specifier"),
+        "{group:?}"
+    );
+    let version = group
+        .decisions
+        .iter()
+        .find(|d| d.path == ["importers", "app", "dependencies", "host", "version"])
+        .unwrap();
+    assert_eq!(version.converged.as_deref(), Some("host@1.1.0"));
+    assert_eq!(version.kind, DecisionKind::Required);
+    assert!(version.reason.contains("plugin@1.0.0") && version.reason.contains("^1.1.0"));
 }

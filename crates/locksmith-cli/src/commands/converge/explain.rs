@@ -40,7 +40,12 @@ pub(super) fn check_path(report: &Path, output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn save(path: &Path, report: &impl serde::Serialize) -> Result<()> {
+pub(super) fn save(
+    path: &Path,
+    output: Option<&Path>,
+    report: &impl serde::Serialize,
+) -> Result<()> {
+    check_path(path, output)?;
     let mut json = serde_json::to_vec_pretty(report)?;
     json.push(b'\n');
     write_atomic(path, &json)
@@ -48,6 +53,7 @@ pub(super) fn save(path: &Path, report: &impl serde::Serialize) -> Result<()> {
 
 pub(super) fn failure(
     path: &Path,
+    output: Option<&Path>,
     strategy: ConvergeStrategy,
     error: &(dyn Error + 'static),
 ) -> Result<()> {
@@ -89,6 +95,7 @@ pub(super) fn failure(
     redact(&mut diagnostic);
     save(
         path,
+        output,
         &json!({"schemaVersion":1,"strategy":strategy,"error":diagnostic}),
     )
 }
