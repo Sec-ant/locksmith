@@ -186,7 +186,7 @@ fn emit_transformed(
     new_label: &str,
     default_target: &Path,
     mode: &OutputModeArgs,
-    checked: Option<crate::lockfiles::WriteTarget>,
+    checked: Option<crate::lockfiles::ConvergenceOutputs>,
     check_message: &str,
     repair_ref: Option<&str>,
     ui: &Ui,
@@ -225,9 +225,6 @@ fn emit_transformed(
             Err(e) if e.kind() == ErrorKind::NotFound && repair_ref.is_some() => {}
             Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
         }
-        if let Some(target) = &checked {
-            target.check_owner(default_target)?;
-        }
         Ok(())
     };
     let action = if mode.write { "updated" } else { "wrote" };
@@ -237,7 +234,7 @@ fn emit_transformed(
         .or(mode.write.then_some(default_target))
     {
         match &checked {
-            Some(target) => target.publish(yaml.as_bytes(), &[], verify)?,
+            Some(targets) => targets.write_yaml(yaml.as_bytes(), verify)?,
             None => {
                 verify()?;
                 write_atomic(path, yaml.as_bytes())?;

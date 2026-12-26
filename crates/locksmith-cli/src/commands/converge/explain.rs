@@ -4,27 +4,19 @@ use std::{error::Error, path::Path};
 use locksmith::{ConvergeReport, ConvergeStrategy, LockfileError};
 use serde_json::json;
 
-use crate::{lockfiles::WriteTarget, status::Result};
+use crate::{lockfiles::ConvergenceOutputs, status::Result};
 
 /// Publish the report and return the exact checked destination for the YAML.
 pub(super) fn save(
     path: &Path,
     output: Option<&Path>,
     report: &impl serde::Serialize,
-) -> Result<WriteTarget> {
+) -> Result<ConvergenceOutputs> {
     let mut json = serde_json::to_vec_pretty(report)?;
     json.push(b'\n');
-    let report = WriteTarget::resolve(path)?;
-    let lock = WriteTarget::resolve(Path::new("pnpm-lock.yaml"))?;
-    let yaml = if let Some(path) = output {
-        let target = WriteTarget::resolve(path)?;
-        report.publish(&json, &[&lock, &target], || Ok(()))?;
-        target
-    } else {
-        report.publish(&json, &[&lock], || Ok(()))?;
-        lock
-    };
-    Ok(yaml)
+    let targets = ConvergenceOutputs::resolve(Path::new("pnpm-lock.yaml"), output)?;
+    targets.write_report(path, &json)?;
+    Ok(targets)
 }
 
 pub(super) fn failure(

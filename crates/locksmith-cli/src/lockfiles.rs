@@ -187,17 +187,62 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a pair of destinations before publishing either file. A final
-/// symlink must only be followed once, before the collision check. The
-/// directory handle anchors the rename even if a parent link changes.
-pub(super) struct WriteTarget {
+/// Keep the workspace lock in the collision check for both publications,
+/// including when the YAML is written to a separate output.
+pub(super) struct ConvergenceOutputs {
+    lock: WriteTarget,
+    output: Option<WriteTarget>,
+}
+
+impl ConvergenceOutputs {
+    pub(super) fn resolve(lock: &Path, output: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            lock: WriteTarget::resolve(lock)?,
+            output: output.map(WriteTarget::resolve).transpose()?,
+        })
+    }
+
+    fn check_owners(&self) -> Result<()> {
+        if let Some(output) = &self.output {
+            output.check_owner()?;
+        }
+        // A workspace operation may have retargeted the live lock to the
+        // report or output path while the file was being staged.
+        self.lock.check_owner()
+    }
+
+    pub(super) fn write_report(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let report = WriteTarget::resolve(path)?;
+        let distinct: &[&WriteTarget] = match &self.output {
+            Some(output) => &[&self.lock, output],
+            None => &[&self.lock],
+        };
+        report.publish(bytes, distinct, || self.check_owners())
+    }
+
+    pub(super) fn write_yaml(
+        &self,
+        bytes: &[u8],
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let target = self.output.as_ref().unwrap_or(&self.lock);
+        target.publish(bytes, &[], || {
+            verify()?;
+            self.check_owners()
+        })
+    }
+}
+
+/// Rechecking the requested name never redirects the bound rename.
+struct WriteTarget {
+    requested: PathBuf,
     path: PathBuf,
     directory: Dir,
 }
 
 impl WriteTarget {
-    pub(super) fn resolve(path: &Path) -> Result<Self> {
-        let resolved = resolve_write_target(path)?;
+    fn resolve(requested: &Path) -> Result<Self> {
+        let resolved = resolve_write_target(requested)?;
         let path = if resolved.try_exists()? {
             fs::canonicalize(&resolved)?
         } else {
@@ -209,7 +254,11 @@ impl WriteTarget {
         };
         let parent = path.parent().ok_or("expected a file")?;
         let directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
-        Ok(Self { path, directory })
+        Ok(Self {
+            requested: requested.to_owned(),
+            path,
+            directory,
+        })
     }
 
     fn name(&self) -> &OsStr {
@@ -223,14 +272,13 @@ impl WriteTarget {
         Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
     }
 
-    /// Check the live worktree path as well as its contents. A replacement
-    /// can have identical bytes and still point to a different file.
-    pub(super) fn check_owner(&self, live: &Path) -> Result<()> {
-        let current = Self::resolve(live)?;
+    /// A replacement can have identical bytes and still point to another file.
+    fn check_owner(&self) -> Result<()> {
+        let current = Self::resolve(&self.requested)?;
         if self.path != current.path || !self.same_directory(&current)? {
             return Err(format!(
                 "{} changed its destination during convergence",
-                live.display()
+                self.requested.display()
             )
             .into());
         }
@@ -240,7 +288,7 @@ impl WriteTarget {
     /// Use a private sibling directory to stage the actual basename. The
     /// filesystem can identify aliases even when neither final name exists.
     /// All creation, lookup, cleanup and publication use the bound directory.
-    pub(super) fn publish(
+    fn publish(
         &self,
         bytes: &[u8],
         distinct: &[&Self],
@@ -349,16 +397,31 @@ mod tests {
             fs::write(file, "same").unwrap();
         }
         symlink(&old, &lock).unwrap();
-        let target = WriteTarget::resolve(&lock).unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, None).unwrap();
         fs::remove_file(&lock).unwrap();
         symlink(&other, &lock).unwrap();
-        assert!(
-            target
-                .publish(b"new", &[], || target.check_owner(&lock))
-                .is_err()
-        );
+        assert!(targets.write_report(&other, b"report").is_err());
+        assert!(targets.write_yaml(b"new", || Ok(())).is_err());
         assert_eq!(fs::read(&old).unwrap(), b"same");
         assert_eq!(fs::read(&lock).unwrap(), b"same");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_separate_output_cannot_replace_a_lock_redirected_after_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        let output = dir.path().join("selected.yaml");
+        let report = dir.path().join("report.json");
+        fs::write(&lock, "original").unwrap();
+        fs::write(&output, "replacement").unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, Some(&output)).unwrap();
+        targets.write_report(&report, b"{}").unwrap();
+        fs::remove_file(&lock).unwrap();
+        symlink(&output, &lock).unwrap();
+        assert!(targets.write_yaml(b"proposal", || Ok(())).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"replacement");
+        assert_eq!(fs::read(&report).unwrap(), b"{}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
@@ -373,7 +436,7 @@ mod tests {
         fs::rename(&parent, &moved).unwrap();
         fs::create_dir(&parent).unwrap();
         fs::write(&output, "replacement").unwrap();
-        assert!(target.check_owner(&output).is_err());
+        assert!(target.check_owner().is_err());
         target.publish(b"accepted", &[], || Ok(())).unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"replacement");
         assert_eq!(fs::read(moved.join("result")).unwrap(), b"accepted");

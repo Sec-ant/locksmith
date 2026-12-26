@@ -1143,46 +1143,63 @@ fn the_selected_patch_is_separate_from_a_version_upgrade() {
 
 #[test]
 fn a_narrower_peer_range_explains_the_provider_upgrade_unless_policy_exempts_it() {
-    let make = |version: &str, nested: bool| {
-        let root = if nested { "renderer" } else { "react-dom" };
+    let make = |version: &str, root: &str, keep: bool| {
+        let specifier = if keep { "^18" } else { version };
         let pin = format!("{version}(react@{version})");
         let mut snapshots = json!({
             format!("react@{version}"): {},
             format!("react-dom@{pin}"):{"dependencies":{"react":version}}
         });
-        if nested {
-            snapshots[format!("renderer@{pin}")] =
+        let target = if root == "renderer" {
+            // Keeping the renderer can adopt a new consumer under the same renderer release.
+            let renderer = if keep { "18.2.0" } else { version };
+            let target = format!("{renderer}(react@{version})");
+            snapshots[format!("renderer@{target}")] =
                 json!({"dependencies":{"react-dom":pin},"transitivePeerDependencies":["react"]});
-        }
+            target
+        } else {
+            pin
+        };
         let app = json!({"dependencies":{
             "react":{"specifier":"^18","version":version},
-            root:{"specifier":version,"version":pin}
+            root:{"specifier":specifier,"version":target}
         }});
         let mut doc = lock(json!({".":app}), snapshots).project().unwrap().clone();
         doc["packages"][format!("react-dom@{version}")]["peerDependencies"] =
             json!({"react":format!("^{version}")});
         (
             parse(doc),
-            json!({"dependencies":{"react":"^18",root:version}}),
+            json!({"dependencies":{"react":"^18",root:specifier}}),
         )
     };
-    for nested in [false, true] {
-        let (base, before) = make("18.2.0", nested);
-        let (installed, after) = make("18.3.1", nested);
-        let changes = [change(".", &before, &after)];
-        for allowed in [false, true] {
-            let config=WorkspaceConfig::from_pnpm_version(&json!({"peerDependencyRules":{"allowAny":if allowed {vec!["react"]} else {vec![]}}}),&"12.30.1".parse().unwrap()).unwrap();
-            let plan = Convergence::new(
-                &base,
-                &installed,
-                &changes,
-                ConvergeOptions {
-                    configuration: Some(&config),
-                    ..Default::default()
-                },
+    for cause in ["react-dom", "renderer"] {
+        for (keep, allowed) in [(false, false), (false, true), (true, false)] {
+            let (base, before) = make("18.2.0", cause, keep);
+            let (installed, after) = make("18.3.1", cause, keep);
+            let changes = [change(".", &before, &after)];
+            let exceptions = if allowed { vec!["react"] } else { vec![] };
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"peerDependencyRules":{"allowAny":exceptions}}),
+                &"12.30.1".parse().unwrap(),
             )
-            .plan()
             .unwrap();
+            let request = || {
+                let request = Convergence::new(
+                    &base,
+                    &installed,
+                    &changes,
+                    ConvergeOptions {
+                        configuration: Some(&config),
+                        ..Default::default()
+                    },
+                );
+                if keep {
+                    request.keep_installed(".", cause)
+                } else {
+                    request
+                }
+            };
+            let plan = request().plan().unwrap();
             let (group, d) = plan
                 .report
                 .groups
@@ -1194,18 +1211,7 @@ fn a_narrower_peer_range_explains_the_provider_upgrade_unless_policy_exempts_it(
                         .map(|d| (g, d))
                 })
                 .unwrap();
-            let kept = Convergence::new(
-                &base,
-                &installed,
-                &changes,
-                ConvergeOptions {
-                    configuration: Some(&config),
-                    ..Default::default()
-                },
-            )
-            .keep_installed(".", "react")
-            .plan()
-            .unwrap();
+            let kept = request().keep_installed(".", "react").plan().unwrap();
             assert!(
                 kept.report
                     .groups
@@ -1218,7 +1224,6 @@ fn a_narrower_peer_range_explains_the_provider_upgrade_unless_policy_exempts_it(
                 assert_eq!(d.kind, DecisionKind::Restored);
                 assert_eq!(d.converged.as_deref(), Some("react@18.2.0"));
             } else {
-                let cause = if nested { "renderer" } else { "react-dom" };
                 assert_eq!(group.path, ["importers", ".", "dependencies", cause]);
                 assert_eq!(d.kind, DecisionKind::Required);
                 assert!(
@@ -1228,8 +1233,12 @@ fn a_narrower_peer_range_explains_the_provider_upgrade_unless_policy_exempts_it(
                 );
                 assert_eq!(d.converged.as_deref(), Some("react@18.3.1"));
                 let mut path = vec!["."];
-                if nested {
-                    path.push("renderer@18.3.1(react@18.3.1)");
+                if cause == "renderer" {
+                    path.push(if keep {
+                        "renderer@18.2.0(react@18.3.1)"
+                    } else {
+                        "renderer@18.3.1(react@18.3.1)"
+                    });
                 }
                 path.extend(["react-dom@18.3.1(react@18.3.1)", "react@18.3.1"]);
                 assert_eq!(group.example_path.as_ref().unwrap(), &path);

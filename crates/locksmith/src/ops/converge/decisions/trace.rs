@@ -372,8 +372,11 @@ impl<'a> Comparison<'a> {
                 {
                     trace.cause = rule;
                 }
+                // An in-range update can adopt a stricter peer requirement,
+                // even through a different instance of the same forwarder.
                 if let Some(root) = keys[2]
-                    && rows[0].and_then(|r| r.specifier) != rows[2].and_then(|r| r.specifier)
+                    && (targets[0] != targets[2]
+                        || rows[0].and_then(|r| r.specifier) != rows[2].and_then(|r| r.specifier))
                     && let Some(witness) =
                         self.evidence
                             .required_providers(id, root, &trace.cause, &mut self.selected)
