@@ -77,6 +77,8 @@ export interface ConvergeDelta {
 export interface ConvergeDecision {
   kind: 'required' | 'restored' | 'choice' | 'unresolved'
   path: string[]
+  /** Zero-based index of the parent edge in this group's decisions, or null at the root. */
+  parentDecision: number | null
   reason: string
   baseline: string | null
   installed: string | null

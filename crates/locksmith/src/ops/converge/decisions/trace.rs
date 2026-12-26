@@ -340,6 +340,7 @@ impl<'a> Comparison<'a> {
                 }
             }
         }
+        let first = trace.decisions.len();
         if (1..=2).any(|i| roles[0].is_some() && roles[i].is_some() && roles[0] != roles[i]) {
             let mut field = path.clone();
             field.push("role".into());
@@ -429,6 +430,11 @@ impl<'a> Comparison<'a> {
                 }
             }
             _ => {}
+        }
+        if let Some(index) = parent {
+            for decision in &mut trace.decisions[first..] {
+                decision.parent_decision = Some(steps[index].decision);
+            }
         }
         if let Some(rule) = self.evidence.patch_rule(keys) {
             trace.cause = rule;

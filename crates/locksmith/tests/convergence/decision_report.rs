@@ -199,6 +199,81 @@ fn two_installed_peer_switches_can_share_one_converged_rebinding() {
 }
 
 #[test]
+fn identical_peer_decisions_trace_back_to_distinct_owners_in_the_same_group() {
+    let make = |host: &str, plugins: [&str; 2]| {
+        let pin = format!("1.0.0(host@{host})");
+        let mut deps = json!({"host":{"specifier":host,"version":host}});
+        let mut snapshots = json!({format!("host@{host}"):{}});
+        for (name, version) in ["alpha", "beta"].into_iter().zip(plugins) {
+            deps[name] = json!({"specifier":"1.0.0","version":pin});
+            let plugin = format!("{version}(host@{host})");
+            snapshots[format!("{name}@{pin}")] = json!({
+                "dependencies":{"plugin":plugin},"transitivePeerDependencies":["host"]
+            });
+            snapshots[format!("plugin@{plugin}")] = json!({"dependencies":{"host":host}});
+        }
+        let mut doc = lock(json!({".":{"dependencies":deps}}), snapshots)
+            .project()
+            .unwrap()
+            .clone();
+        for version in plugins {
+            doc["packages"][format!("plugin@{version}")]["peerDependencies"] = json!({"host":host});
+        }
+        (
+            parse(doc),
+            json!({"dependencies":{"alpha":"1.0.0","beta":"1.0.0","host":host}}),
+        )
+    };
+    let (base, before) = make("1.0.0", ["1.0.0", "1.1.0"]);
+    let (installed, after) = make("2.0.0", ["1.2.0"; 2]);
+    let report = Convergence::new(
+        &base,
+        &installed,
+        &[change(".", &before, &after)],
+        Default::default(),
+    )
+    .keep_installed(".", "alpha")
+    .keep_installed(".", "beta")
+    .plan()
+    .unwrap()
+    .report;
+    for delta in [&report.installed, &report.converged] {
+        assert_eq!(delta.version_changes, 3);
+        assert_eq!(delta.peer_rebindings, 2);
+    }
+    assert_eq!(report.groups.len(), 1);
+    let group = &report.groups[0];
+    // The host decision is promoted ahead of both consumers in this group.
+    assert_eq!(group.path, ["importers", ".", "dependencies", "host"]);
+    let decisions = &group.decisions;
+    assert!(decisions[0].path.starts_with(&group.path));
+    let shared = "plugin@1.2.0(host@2.0.0)";
+    let mut origins = Vec::new();
+    for binding in decisions
+        .iter()
+        .filter(|d| d.path == ["snapshots", shared, "dependencies", "host"])
+    {
+        assert_eq!(binding.baseline.as_deref(), Some("host@1.0.0"));
+        assert_eq!(binding.converged.as_deref(), Some("host@2.0.0"));
+        let owner = &decisions[binding.parent_decision.unwrap()];
+        assert_eq!(owner.installed.as_deref(), Some(shared));
+        assert_eq!(owner.converged.as_deref(), Some(shared));
+        let entry = &decisions[owner.parent_decision.unwrap()];
+        assert_eq!(entry.parent_decision, None);
+        assert_eq!(entry.converged.as_ref(), Some(&owner.path[1]));
+        origins.push((entry.path[3].as_str(), owner.baseline.as_deref().unwrap()));
+    }
+    origins.sort_unstable();
+    assert_eq!(
+        origins,
+        [
+            ("alpha", "plugin@1.0.0(host@1.0.0)"),
+            ("beta", "plugin@1.1.0(host@1.0.0)"),
+        ]
+    );
+}
+
+#[test]
 fn unavailable_parent_ranges_are_distinct_from_restored_sibling_drift() {
     let (base, candidate, before, after) = fixture();
     let changes = [change("app", &before, &after)];

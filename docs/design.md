@@ -293,6 +293,8 @@ A stable choice assumes an equivalent set of witnesses, declarations, runner set
 
 `--report FILE` writes schema version 1. Both `installed` and `converged` count changes relative to the original baseline. `groups` describe changes under an initiating edge or rule, with a representative path where available. Paths use arrays so package names containing slashes stay intact. The deltas distinguish changed catalog entries and changes in the artifact behind an existing reachable release key. Additional workspaces can reach changed records through runtime workspace links. Reachability alone does not establish breakage.
 
+When two old plugin instances switch to the same new instance, both decisions about their peer can have the same destination path. Follow `parentDecision` as a zero-based index into the same group's `decisions` to find the parent edge. Its `baseline`, `installed` and `converged` targets identify the owner in each graph. A root decision has a null parent. Peer rebindings count distinct comparisons of provider edges between owner instances. Several workspaces can share one such comparison.
+
 Decisions distinguish a constraint (`required`), recovery of a baseline value (`restored`), a selection among alternatives or an explicit preference (`choice`), and incomplete evidence (`unresolved`). These can describe different aspects of the same edit. For example, leaving 0.9 is required while choosing 1.1 is discretionary. On failure the CLI can write an `error` diagnostic instead of a selected graph. A successful report can accompany a `--check` mismatch.
 
 ### Comparison with pnpm

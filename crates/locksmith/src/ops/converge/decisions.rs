@@ -90,6 +90,9 @@ pub struct ConvergeDecision {
     pub kind: DecisionKind,
     /// Field or dependency in the normalized graph.
     pub path: Vec<String>,
+    /// Index of the parent edge in this group's decisions, starting at zero.
+    /// Its three targets identify the owner of this edge in each graph.
+    pub parent_decision: Option<usize>,
     /// The constraint, evidence, or policy used for this decision.
     pub reason: String,
     /// Value before the edit, absent for a new dependency.
@@ -258,7 +261,15 @@ impl Comparison<'_> {
         for record in records {
             record.apply(&exposures, &mut self.deltas, &mut groups, &mut additional);
         }
-        for trace in self.traces {
+        // Move the initiating edge ahead of its effects as a complete trace.
+        // This preserves parent references even when several traces share a cause.
+        self.traces.sort_by_key(|trace| {
+            !trace
+                .decisions
+                .first()
+                .is_some_and(|d| d.path.starts_with(&trace.cause))
+        });
+        for mut trace in self.traces {
             let group = groups.entry(trace.cause).or_default();
             if let Site::Importer(id) = trace.site {
                 group.changed.insert(id.into());
@@ -290,6 +301,10 @@ impl Comparison<'_> {
                     group.witness = Some((is_peer, path));
                 }
             }
+            let offset = group.decisions.len();
+            for decision in &mut trace.decisions {
+                decision.parent_decision = decision.parent_decision.map(|i| offset + i);
+            }
             group.decisions.extend(trace.decisions);
         }
         for (delta, mut reached) in self.deltas.iter_mut().zip(additional) {
@@ -304,7 +319,6 @@ impl Comparison<'_> {
             .into_iter()
             .map(|(path, group)| {
                 let mut decisions = group.decisions;
-                decisions.sort_by_key(|d| !d.path.starts_with(&path));
                 for decision in &mut decisions {
                     for part in &mut decision.path {
                         *part = shown(part);

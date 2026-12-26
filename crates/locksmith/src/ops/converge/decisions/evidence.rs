@@ -33,6 +33,7 @@ impl ConvergeDecision {
         Self {
             kind,
             path,
+            parent_decision: None,
             reason: reason.into(),
             baseline,
             installed,

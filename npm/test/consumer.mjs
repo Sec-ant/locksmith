@@ -74,7 +74,9 @@ assert.deepEqual(emptyPlan.report.groups, []);
   const edits = [{ importer: '.', before: manifest, after: manifest }];
   const restored = await api.planConvergence(original, upgraded, edits);
   assert.equal(restored.yaml, original);
-  assert.ok(restored.report.groups.some(group => group.decisions.some(d => d.kind === 'restored')));
+  assert.ok(restored.report.groups.some(group => group.decisions.some(d =>
+    d.kind === 'restored' && d.parentDecision === null
+  )));
   const options = { strategy: 'stable', keepInstalled: [{ importer: '.', name: 'foo' }] };
   const update = await api.planConvergence(original, upgraded, edits, options);
   assert.equal(await converge(original, upgraded, edits, options), update.yaml);
