@@ -1,3 +1,14 @@
+## 0.6.6 (2026-12-26)
+
+### Features
+
+- Explain `converge` decisions and workspace impact, compare witnessed assignments with `--strategy stable`, and preserve intentional updates with `--keep-installed`.
+
+### Fixes
+
+- Accept a verified installed peer context when a provider upgrade changes the peers exposed by a transitive dependency.
+- Keep forwarded peer selections consistent when updating providers in pnpm v13 lockfiles.
+
 ## 0.6.5 (2026-12-25)
 
 ### Fixes
