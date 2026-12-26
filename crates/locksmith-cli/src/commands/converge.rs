@@ -6,10 +6,13 @@ use std::{
     path::Path,
 };
 
-use locksmith::{Lockfile, ManifestChange};
+use locksmith::{ConvergeReport, ConvergeStrategy, Convergence, Lockfile, ManifestChange};
 use serde_json::Value;
 
+mod explain;
+
 use crate::{
+    args::{ConvergeArgs, Selection},
     git::Blobs,
     policy::Policy,
     status::Result,
@@ -29,13 +32,68 @@ fn working_manifest_file(path: &str) -> Result<Option<String>> {
     workspace::read_disk_manifest(Path::new(path))
 }
 
-pub(super) fn run(
-    reference: &str,
-    allow_network: bool,
-    no_orphans: bool,
+pub(super) fn run(args: &ConvergeArgs, workspace_root: Option<&Path>, ui: &Ui) -> Result<()> {
+    if let Some(path) = &args.report {
+        explain::check_path(path, args.output_mode.output.as_deref())?;
+    }
+    let strategy = match args.strategy {
+        Selection::Installed => ConvergeStrategy::Installed,
+        Selection::Stable => ConvergeStrategy::Stable,
+    };
+    let output = prepare(args, strategy, workspace_root, ui);
+    let (original, yaml, report) = match output {
+        Ok(run) => run,
+        Err(err) => {
+            if let Some(path) = &args.report {
+                explain::failure(path, strategy, err.as_ref())?;
+            }
+            return Err(err);
+        }
+    };
+    if let Some(report) = report {
+        if let Some(path) = &args.report {
+            explain::save(path, &report)?;
+            // A new name can resolve to the same directory entry as a
+            // differently spelled --output on a normalizing filesystem.
+            if let Some(output) = &args.output_mode.output {
+                explain::check_path(path, Some(output))?;
+            }
+        }
+        if args.explain {
+            explain::summary(&report);
+        }
+        if args.json {
+            #[derive(serde::Serialize)]
+            struct Plan {
+                yaml: String,
+                report: ConvergeReport,
+            }
+            serde_json::to_writer(std::io::stdout().lock(), &Plan { yaml, report })?;
+            return Ok(());
+        }
+    }
+    super::emit_transformed(
+        &original,
+        &yaml,
+        "a/pnpm-lock.yaml",
+        "b/pnpm-lock.yaml",
+        Path::new("pnpm-lock.yaml"),
+        &args.output_mode,
+        "pnpm-lock.yaml would change after converge (re-run with --diff to inspect or --write to apply)",
+        None,
+        ui,
+    )
+}
+
+fn prepare(
+    args: &ConvergeArgs,
+    strategy: ConvergeStrategy,
     workspace_root: Option<&Path>,
     ui: &Ui,
-) -> Result<(String, Lockfile, Option<u64>)> {
+) -> Result<(String, String, Option<ConvergeReport>)> {
+    let reference = &args.reference;
+    let allow_network = args.allow_network;
+    let no_orphans = args.no_orphans;
     #[cfg(feature = "bench-profile")]
     let revision_span = locksmith::profile::span("git_revision");
     let (tree, prefix, mut blobs) = Blobs::open_revision(
@@ -232,7 +290,7 @@ pub(super) fn run(
         })
         .collect();
     let home = std::env::home_dir().filter(|path| path.is_absolute());
-    let result = crate::registry::resolve(
+    let (result, report) = crate::registry::resolve(
         crate::registry::Lookup::Converge,
         &work_hooks,
         allow_network.then_some(crate::registry::Network::Project(
@@ -242,16 +300,7 @@ pub(super) fn run(
         working.pnpm_version.as_ref(),
         ui,
         |registry| {
-            let converge = if work_hooks.reads_packages() {
-                locksmith::converge_in_with_read_package
-            } else {
-                locksmith::converge_in
-            };
-            let result = converge(
-                locksmith::FileRoots {
-                    lockfile_dir: &lockfile_dir,
-                    home_dir: home.as_deref(),
-                },
+            let mut request = Convergence::new(
                 &baseline,
                 &candidate,
                 &changes,
@@ -264,11 +313,27 @@ pub(super) fn run(
                     no_orphans,
                 },
             )
+            .strategy(strategy)
+            .in_workspace(
+                locksmith::FileRoots {
+                    lockfile_dir: &lockfile_dir,
+                    home_dir: home.as_deref(),
+                },
+                work_hooks.reads_packages(),
+            );
+            for (id, name) in &args.keep_installed {
+                request = request.keep_installed(id, name);
+            }
+            let (result, report) = if args.json || args.explain || args.report.is_some() {
+                request.plan().map(|p| (p.lockfile, Some(p.report)))
+            } else {
+                request.resolve().map(|l| (l, None))
+            }
             .map_err(|e| vec![e])?;
             if work_hooks.reads_packages() {
                 config.verify_converged_publications(&result, &baseline, &candidate, registry)?;
             }
-            Ok(result)
+            Ok((result, report))
         },
     )?;
     work_hooks.check_lock(&result)?;
@@ -300,11 +365,12 @@ pub(super) fn run(
             "convergence relative to baseline: snapshots added {raw} -> {kept}, of existing releases {raw_existing} -> {kept_existing}, packages added {raw_packages} -> {kept_packages}"
         ));
     }
-    Ok((
-        original_working,
-        result,
-        working.pnpm_version.as_ref().map(|v| v.major()),
-    ))
+    let format = locksmith::FormatOptions {
+        canonical: args.canonical,
+        pnpm_major: working.pnpm_version.as_ref().map(|v| v.major()),
+    };
+    let yaml = result.to_yaml(format)?;
+    Ok((original_working, yaml, report))
 }
 
 fn read_worktree_manifests(dirs: &[String], after: &mut BTreeMap<String, Value>) -> Result<()> {

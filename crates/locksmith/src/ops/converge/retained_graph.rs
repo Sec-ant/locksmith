@@ -625,6 +625,7 @@ pub(super) fn from_edges(
     {
         result.record_projected_peers(&keys)?;
     }
+    result.reconcile_forwarded_peers([original_lock, donor]);
     generated::fold_ordinary_children(
         &restored_parents,
         original_lock,

@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-pub(in crate::resolve) fn same_artifact([a, b]: [&Value; 2], left: &str, right: &str) -> bool {
+pub(crate) fn same_artifact([a, b]: [&Value; 2], left: &str, right: &str) -> bool {
     let release = pin::package_key(left);
     release == pin::package_key(right)
         && patch::hash_in_key(left) == patch::hash_in_key(right)

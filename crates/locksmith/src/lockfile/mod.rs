@@ -79,6 +79,9 @@ impl From<&node_semver::Version> for ReaderPolicy {
     }
 }
 
+/// A snapshot without bound peers clears any previous selection at that key.
+pub(crate) type PeerUpdates = Vec<(String, Option<graph::InstancePeers>)>;
+
 /// An immutable, parsed lockfile. Unknown metadata fields are retained.
 #[derive(Debug, Clone)]
 pub struct Lockfile {
@@ -1001,6 +1004,22 @@ impl Lockfile {
 
     pub(crate) fn restore_project_peer_selections(&mut self, restored: graph::PeerSelections) {
         self.bindings.restore(DocumentKind::Project, restored);
+    }
+
+    pub(crate) fn apply_project_peer_updates(&mut self, updates: PeerUpdates) {
+        self.bindings.apply(DocumentKind::Project, updates);
+    }
+
+    pub(crate) fn reconcile_forwarded_peers(&mut self, sources: [&Self; 2]) {
+        let kind = DocumentKind::Project;
+        let document = &self.documents[&kind];
+        if schema::is_v13(document) && document["settings"]["dedupePeers"] == true {
+            self.bindings.reconcile_forwarded(
+                kind,
+                document,
+                sources.map(|source| (source.project().expect("source project"), &source.bindings)),
+            );
+        }
     }
 
     pub(crate) fn projected_peer_selections(

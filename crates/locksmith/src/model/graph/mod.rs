@@ -1,6 +1,7 @@
 //! Validate and traverse the package graph of a pnpm lockfile.
 mod condensed;
 pub(crate) use condensed::CondensedReachability;
+pub(crate) mod impact;
 mod ownership;
 mod peer_cycles;
 pub(crate) use peer_cycles::{

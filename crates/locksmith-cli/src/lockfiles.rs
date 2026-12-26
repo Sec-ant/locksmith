@@ -106,7 +106,7 @@ impl Sources {
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
-fn resolve_write_target(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
+pub(super) fn resolve_write_target(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {}
         Ok(meta) if meta.is_dir() => {

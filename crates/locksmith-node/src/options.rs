@@ -221,6 +221,10 @@ pub(super) type Changes = Vec<Change>;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Converge {
+    #[serde(default)]
+    strategy: locksmith::ConvergeStrategy,
+    #[serde(default)]
+    keep_installed: Vec<InstalledEdge>,
     baseline_configuration: Option<Value>,
     configuration: Option<Value>,
     #[serde(default)]
@@ -233,12 +237,19 @@ pub(super) struct Converge {
     pub(super) canonical: bool,
 }
 
+#[derive(Deserialize)]
+struct InstalledEdge {
+    importer: String,
+    name: String,
+}
+
 impl Converge {
     pub(super) fn apply(
         self,
         [baseline, candidate]: [Input; 2],
         changes: &[Change],
-    ) -> Result<(Lockfile, Option<u64>)> {
+        explain: bool,
+    ) -> Result<(String, Option<locksmith::ConvergeReport>)> {
         let root = changes.iter().find(|c| c.importer == ".");
         let [baseline_version, candidate_version] =
             [baseline.merge_input(), candidate.merge_input()]
@@ -304,7 +315,7 @@ impl Converge {
             })
             .collect();
         let pnpm_major = selected.map(|v| v.major());
-        let lock = locksmith::converge(
+        let mut request = locksmith::Convergence::new(
             &baseline,
             &candidate,
             &changes,
@@ -316,8 +327,22 @@ impl Converge {
                 no_orphans: self.no_orphans,
                 ..Default::default()
             },
-        )?;
-        Ok((lock, pnpm_major))
+        )
+        .strategy(self.strategy);
+        for edge in self.keep_installed {
+            request = request.keep_installed(edge.importer, edge.name);
+        }
+        let (lock, report) = if explain {
+            let plan = request.plan()?;
+            (plan.lockfile, Some(plan.report))
+        } else {
+            (request.resolve()?, None)
+        };
+        let yaml = lock.to_yaml(locksmith::FormatOptions {
+            canonical: self.canonical,
+            pnpm_major,
+        })?;
+        Ok((yaml, report))
     }
 }
 

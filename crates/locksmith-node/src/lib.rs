@@ -8,6 +8,6 @@ mod worker;
 
 pub use addon::{
     DependencyClosure, ParsedLockfile, converge, dependency_closure, inspect, inspect_peers, merge,
-    parse, repair, validate,
+    parse, plan_convergence, repair, validate,
 };
 pub use worker::Job;

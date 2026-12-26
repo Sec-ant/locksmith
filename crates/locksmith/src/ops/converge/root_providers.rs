@@ -31,22 +31,32 @@ struct FinalScope<'a> {
     baseline_config: Option<&'a WorkspaceConfig>,
     declared: &'a Providers,
     bindings: Cow<'a, Providers>,
-    installed: bool,
+    native: &'a Providers,
 }
 
 impl<'a> FinalScope<'a> {
     fn new(
         [baseline_config, config]: [Option<&'a WorkspaceConfig>; 2],
         declared: &'a Providers,
-        native: &Providers,
+        native: &'a Providers,
     ) -> Self {
         Self {
             config,
             baseline_config,
             declared,
             bindings: peer::canonical_providers(declared),
-            installed: declared == native,
+            native,
         }
+    }
+
+    /// Replacing just this root can complete the exact installed scope. In
+    /// that scope nested providers can shadow the importer's own providers.
+    fn installed_with(&self, name: &str, reference: &str) -> bool {
+        self.declared.len() == self.native.len()
+            && self.declared.iter().all(|(alias, pin)| {
+                let selected = if alias == name { reference } else { pin };
+                self.native.get(alias).map(String::as_str) == Some(selected)
+            })
     }
 }
 
@@ -88,6 +98,17 @@ struct Bound {
     replacement: Option<Replacement>,
     reference: String,
     projected_provider: Option<String>,
+}
+
+impl Bound {
+    fn installed(reference: &str) -> Self {
+        Self {
+            replacement: Some(Replacement::Installed),
+            reference: reference.into(),
+            projected_provider: None,
+            peer_roots: Vec::new(),
+        }
+    }
 }
 
 /// Rebind an importer against the providers it will actually use. The locked
@@ -409,7 +430,11 @@ fn select(
         graph::section(docs[side], "snapshots"),
     );
     let names = super::witness_closure::binding_names(docs[side], &key);
-    let direct = names.iter().any(|n| changed.contains(n.as_str()));
+    let affected = names
+        .iter()
+        .find(|n| changed.contains(n.as_str()))
+        .map(String::as_str);
+    let direct = affected.is_some();
     let shares_release = super::importer_dependency(docs[other], id, name)
         .and_then(|(_, entry)| entry["version"].as_str())
         .is_some_and(|raw| {
@@ -420,28 +445,30 @@ fn select(
         && (direct || shares_release)
         && let Some((reference, native)) =
             shared_child::upgraded_root(locks, id, pin, scope, peers, direct)?
-        && (scope.installed
+        && (scope.declared == scope.native
             || installed::fits_scope(peers, docs[1], (name, reference, native), previous, scope))
     {
-        return Ok(Some(Bound {
-            replacement: Some(Replacement::Installed),
-            reference: reference.to_owned(),
-            projected_provider: None,
-            peer_roots: Vec::new(),
-        }));
+        return Ok(Some(Bound::installed(reference)));
     }
     if !direct && !paired {
         return Ok(None);
     }
-    let unresolved = || {
-        crate::model::error::missing(
-            &["importers", id, pin.group, name],
-            "cannot determine peer bindings for the selected providers",
-        )
+    let unresolved = |reason: &str, peer: Option<&str>| {
+        // Peer references and instance keys may contain private registry URLs.
+        let mut message = reason.to_owned();
+        if let Some(peer) = peer.filter(|s| s.len() <= 214 && crate::model::registry::valid_name(s))
+        {
+            message.push_str(&format!(" (peer {peer})"));
+        }
+        crate::model::error::missing(&["importers", id, pin.group, name], message)
     };
     let Some(mut original) = peers.original_context(side, &key, &previous[side]) else {
         return if direct {
-            Err(unresolved().into())
+            Err(unresolved(
+                "the locked instance does not identify its original peer bindings",
+                affected,
+            )
+            .into())
         } else {
             Ok(None)
         };
@@ -499,11 +526,19 @@ fn select(
             && let Some(binding) = original.get(n)
         {
             if peer::file_alias_needs_witness(scope.declared, n, provider, binding) {
-                return Err(unresolved().into());
+                return Err(unresolved(
+                    "the file alias has no matching provider instance",
+                    Some(n),
+                )
+                .into());
             }
             desired.insert(n.clone(), provider.clone());
         } else if scope.bindings.contains_key(n) || original.contains_key(n) {
-            return Err(unresolved().into());
+            return Err(unresolved(
+                "the selected scope adds or removes a peer without a matching locked instance",
+                Some(n),
+            )
+            .into());
         }
     }
     let direct_rebind = desired != *original;
@@ -555,14 +590,13 @@ fn select(
             && peers.needs_joint_projection(side, &key, &original, &desired);
         if joint && let Some((raw, root)) = native {
             if !installed::fits_scope(peers, docs[1], (name, raw, root), previous, scope) {
-                return Err(unresolved().into());
+                return Err(unresolved(
+                    "the installed provider group conflicts with the selected importer scope",
+                    affected,
+                )
+                .into());
             }
-            return Ok(Some(Bound {
-                replacement: Some(Replacement::Installed),
-                reference: raw.into(),
-                projected_provider: None,
-                peer_roots: Vec::new(),
-            }));
+            return Ok(Some(Bound::installed(raw)));
         }
         if !joint && let Some(rebound) = peers.rebind(side, &key, &desired, &previous[side]) {
             return Ok(Some(Bound {
@@ -575,10 +609,22 @@ fn select(
     }
     // A new peer shape can change instance IDs at every depth. Select its
     // snapshot edges independently of the packages originally chosen by this root.
-    let Some((witness, mut bindings)) = alternate.filter(|(_, b)| b.keys().eq(desired.keys()))
-    else {
+    if alternate
+        .as_ref()
+        .is_none_or(|(_, observed)| observed.keys().ne(desired.keys()))
+    {
         if !direct_rebind {
             return Ok(None);
+        }
+        if side == 0
+            && !needs_descendants
+            && let Some((witness, observed)) = &alternate
+            && let Some(raw) =
+                installed::coupled_root(docs, id, pin, [&key, witness], [&desired, observed], scope)
+            && (scope.installed_with(name, raw)
+                || installed::fits_scope(peers, docs[1], (name, raw, witness), previous, scope))
+        {
+            return Ok(Some(Bound::installed(raw)));
         }
         let release = pin::package_key(&key);
         // Projecting the existing peers of a newly installed release can
@@ -594,8 +640,25 @@ fn select(
         {
             return Err(ProjectionError::MixedPeers);
         }
-        return Err(unresolved().into());
-    };
+        if let Some((_, observed)) = &alternate {
+            let differing = desired
+                .keys()
+                .chain(observed.keys())
+                .find(|n| desired.contains_key(*n) != observed.contains_key(*n))
+                .map(String::as_str);
+            return Err(unresolved(
+                "the locked instances bind different peer sets and neither complete group fits",
+                differing,
+            )
+            .into());
+        }
+        return Err(unresolved(
+            "no compatible locked instance supplies the selected peer",
+            affected,
+        )
+        .into());
+    }
+    let (witness, mut bindings) = alternate.expect("matching peer set");
     let config = configuration(scope.config, docs[1])?;
     let projected_provider = nested.is_some();
     if let Some(changes) = nested {
@@ -625,15 +688,14 @@ fn select(
             && shared_child::proven(peers, docs, name, [&key, &witness], id, scope)
             && installed::fits_scope(peers, docs[1], (name, raw, &witness), previous, scope)
         {
-            return Ok(Some(Bound {
-                replacement: Some(Replacement::Installed),
-                reference: raw.into(),
-                projected_provider: None,
-                peer_roots: Vec::new(),
-            }));
+            return Ok(Some(Bound::installed(raw)));
         }
         return if direct_rebind {
-            Err(unresolved().into())
+            Err(unresolved(
+                "the dependency subtree cannot preserve the selected peer bindings",
+                affected,
+            )
+            .into())
         } else {
             Ok(None)
         };

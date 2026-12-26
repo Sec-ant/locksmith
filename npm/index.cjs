@@ -138,6 +138,23 @@ function revisionArgs(ref, options) {
   return args;
 }
 
+function convergenceArgs(ref, options) {
+  const args = [];
+  if (options?.strategy !== undefined) args.push('--strategy', options.strategy);
+  for (const { importer, name } of options?.keepInstalled ?? []) {
+    if (!importer || !name || typeof importer !== 'string' || typeof name !== 'string' || name.includes(':')) {
+      throw new TypeError('keepInstalled requires an importer and a dependency name');
+    }
+    args.push('--keep-installed=' + importer + ':' + name);
+  }
+  return args.concat(revisionArgs(ref, options));
+}
+
+async function planWorkspaceConvergence(ref, options) {
+  const raw = await runWorkspace('converge', ['--json', ...convergenceArgs(ref, options)], options);
+  return JSON.parse(raw);
+}
+
 async function inspectWorkspace(options) {
   const raw = await runWorkspace('inspect', ['--json'], options);
   try {
@@ -151,7 +168,8 @@ module.exports = {
   ...native,
   getCliPath,
   inspectWorkspace,
-  convergeWorkspace: (ref, options) => runWorkspace('converge', revisionArgs(ref, options), options),
+  convergeWorkspace: (ref, options) => runWorkspace('converge', convergenceArgs(ref, options), options),
+  planWorkspaceConvergence,
   repairWorkspace: (ref = 'HEAD', options) => runWorkspace('repair', revisionArgs(ref, options), options),
 };
 Object.defineProperty(module.exports, 'default', { value: module.exports });

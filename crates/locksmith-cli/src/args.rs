@@ -27,7 +27,9 @@ Examples:
   locksmith converge origin/main > converged.yaml
   locksmith converge origin/main --diff
   locksmith converge origin/main --write
-  locksmith converge origin/main --check";
+  locksmith converge origin/main --check --report decisions.json
+  locksmith converge HEAD --explain --diff
+  locksmith converge HEAD --strategy stable --keep-installed apps/web:react";
 
 const REPAIR_EXAMPLES: &str = "\
 Examples:
@@ -239,11 +241,47 @@ pub struct OutputModeArgs {
     pub check: bool,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Selection {
+    /// Use the installed choice when the old pin is incompatible
+    Installed,
+    /// Compare witnessed assignments and break ties consistently
+    Stable,
+}
+
+fn installed_edge(value: &str) -> Result<(String, String), String> {
+    let (id, name) = value
+        .rsplit_once(':')
+        .filter(|(id, name)| !id.is_empty() && !name.is_empty())
+        .ok_or("expected IMPORTER:DEPENDENCY, e.g. apps/web:react")?;
+    Ok((id.to_owned(), name.to_owned()))
+}
+
 #[derive(Args, Clone, Debug)]
 pub struct ConvergeArgs {
     /// Git ref containing the baseline lockfile and manifests
     #[arg(value_name = "REF")]
     pub reference: String,
+
+    /// Print the proposed YAML and its decision report as a JSON object
+    #[arg(long, conflicts_with_all=["output","diff","write","check","report"],help_heading="Output options")]
+    pub json: bool,
+
+    /// Explain changes relative to the baseline on stderr
+    #[arg(long)]
+    pub explain: bool,
+
+    /// Write a JSON decision report to a separate file
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+
+    /// Choose among compatible dependency assignments
+    #[arg(long, value_enum, default_value = "installed")]
+    pub strategy: Selection,
+
+    /// Preserve a direct update even when the old pin still fits (repeatable)
+    #[arg(long, value_name = "IMPORTER:DEPENDENCY", value_parser = installed_edge, allow_hyphen_values = true)]
+    pub keep_installed: Vec<(String, String)>,
 
     /// Query the configured registry for missing dependency ranges and release metadata
     #[arg(long)]

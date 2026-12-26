@@ -69,30 +69,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                 )
             }
         },
-        Command::Converge(args) => {
-            let (original, result, pnpm_major) = converge::run(
-                &args.reference,
-                args.allow_network,
-                args.no_orphans,
-                workspace_root,
-                ui,
-            )?;
-            let yaml = result.to_yaml(locksmith::FormatOptions {
-                canonical: args.canonical,
-                pnpm_major,
-            })?;
-            emit_transformed(
-                &original,
-                &yaml,
-                "a/pnpm-lock.yaml",
-                "b/pnpm-lock.yaml",
-                Path::new("pnpm-lock.yaml"),
-                &args.output_mode,
-                "pnpm-lock.yaml would change after converge (re-run with --diff to inspect or --write to apply)",
-                None,
-                ui,
-            )
-        }
+        Command::Converge(args) => converge::run(&args, workspace_root, ui),
         Command::Repair(args) => {
             let standalone = args.context.is_some()
                 && args

@@ -194,7 +194,7 @@ fn valid_release(version: &str) -> bool {
     version.parse::<node_semver::Version>().is_ok() || js_semver::Version::parse(version).is_ok()
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let part = |s: &str| {
         !s.is_empty()
             && !matches!(s, "." | "..")

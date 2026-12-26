@@ -88,14 +88,15 @@ function run(root, locksmith, runners, env, options) {
     const inputSha256 = sha256(original);
     const material = {repo, commit: sha, parent, lockfile: relative(checkoutRoot, lock), pnpm: nativeVersion, locksmithSha256};
     function check(flags) {
-      const {stdout: result, stderr} = execute([locksmith, 'converge', parent, '--verbose', '--color', 'never', ...rootFlags, ...flags], path, env);
-      const report = /^info: convergence relative to baseline: snapshots added (\d+) -> (\d+), of existing releases (\d+) -> (\d+), packages added (\d+) -> (\d+)$/m.exec(stderr.toString());
-      assert.ok(report, `missing convergence metrics for ${repo}@${sha} against ${parent}`);
+      const { yaml, report } = JSON.parse(command([locksmith, 'converge', parent, '--json', ...rootFlags, ...flags], path, env));
+      assert.equal(report.schemaVersion, 1);
+      const result = Buffer.from(yaml);
       writeFileSync(lock, result);
       command([locksmith, 'validate', '--workspace', ...rootFlags, ...flags], path, env);
       frozen(version, path, checkoutRoot);
       assert.ok(command([locksmith, 'converge', parent, ...rootFlags, ...flags], path, env).equals(result), `${repo}: converge is not idempotent`);
-      const [candidateSnapshots, resultSnapshots, candidateExisting, resultExisting, candidatePackages, resultPackages] = report.slice(1).map(Number);
+      const { snapshotsAdded: candidateSnapshots, ofExistingReleases: candidateExisting, packagesAdded: candidatePackages } = report.installed;
+      const { snapshotsAdded: resultSnapshots, ofExistingReleases: resultExisting, packagesAdded: resultPackages } = report.converged;
       if (sha === ROUTER_JSDOM[1] && parent === ROUTER_JSDOM[2]) {
         // The benchmark importers upgrade jsdom. @vitest/ui and better-auth
         // can continue using the baseline vitest instance with its optional jsdom peer.

@@ -532,7 +532,7 @@ fn resolve_sources(
         )?;
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);
-        finalize_project(
+        let peer_updates = finalize_project(
             &mut output,
             context,
             &sources,
@@ -550,6 +550,7 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        result.apply_project_peer_updates(peer_updates);
         if repair && schema::is_v13(result.project().expect("assembled project")) {
             let (updates, merged, invalid) = {
                 let doc = result.project().expect("assembled project");
@@ -838,7 +839,7 @@ fn finalize_project(
     branch_order: [usize; 3],
     directories: directories::Inputs<'_>,
     shared: Option<&mut SharedRootEdits>,
-) -> Result<(), AttemptError> {
+) -> Result<crate::lockfile::PeerUpdates, AttemptError> {
     let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
     crate::model::catalog::record_linked_catalogs(
@@ -851,6 +852,7 @@ fn finalize_project(
         }),
     );
     dedupe::reconcile(output, sources)?;
+    let mut peer_updates = Vec::new();
     if !sources.repair {
         let mut branches = [Source::Ours as usize, Source::Theirs as usize];
         branches.sort_by_key(|side| branch_order.iter().position(|ordered| ordered == side));
@@ -902,7 +904,8 @@ fn finalize_project(
                 },
             },
         )? {
-            *output = reconciled;
+            *output = reconciled.document;
+            peer_updates = reconciled.selections;
         }
     }
     // pnpm omits empty graph sections, including when a frozen install writes
@@ -959,7 +962,7 @@ fn finalize_project(
     for (id, value) in context.manifests {
         manifest::check(&overrides, id, Some(value), "merged")?;
     }
-    Ok(())
+    Ok(peer_updates)
 }
 
 fn opaque(specifier: &str) -> bool {

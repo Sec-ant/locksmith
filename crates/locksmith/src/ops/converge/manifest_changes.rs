@@ -432,6 +432,26 @@ fn manifest_edits<'a>(
     }
     let mut forced =
         corrected_member_links(base, donor, &manifests, candidate_rules.configuration());
+    for (importer, name) in inputs.keep_installed {
+        let id = importer.as_str();
+        let change = manifests.get(id).ok_or_else(|| {
+            manifest::mismatch(
+                id,
+                "candidate",
+                "include the manifest for an explicit installed update",
+            )
+        })?;
+        manifest::check(candidate_rules, id, change.after, "candidate")?;
+        let (group, _) = importer_dependency(donor, id, name).ok_or_else(|| {
+            manifest::mismatch(
+                id,
+                "candidate",
+                format!("missing requested installed dependency {name}"),
+            )
+        })?;
+        specifiers.remove(&(id, group, name.as_str()));
+        forced.insert((id, name.as_str()));
+    }
     for &(id, name) in &forced {
         changed.insert(id, manifests[id]);
         providers.entry(name.to_owned()).or_default().insert(id);
@@ -663,7 +683,7 @@ struct SelectedEdges<'a> {
     local_donor: BTreeSet<String>,
 }
 
-mod required_providers;
+pub(super) mod required_providers;
 
 fn select_edges<'a>(
     graphs: [&LocalGraph<'a>; 2],

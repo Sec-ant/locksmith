@@ -8,6 +8,42 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashSet};
 
+/// A provider edit can add or remove an automatically supplied peer of
+/// several siblings. A partial projection has no witness for that group.
+/// Accept its installed root only when the same importer selected it, all
+/// immediate artifacts agree and only inherited, implicit names changed shape.
+pub(super) fn coupled_root<'a>(
+    docs: [&'a Value; 2],
+    id: &str,
+    root: &Pin,
+    [prior, witness]: [&str; 2],
+    [desired, observed]: [&Providers; 2],
+    scope: &FinalScope<'_>,
+) -> Option<&'a str> {
+    use crate::resolve::ordinary::shared::{reader_children::targets, same_artifact};
+    let [base, native] = docs;
+    let raw = native["importers"][id][root.group][&root.name]["version"].as_str()?;
+    let before = &base["snapshots"][prior];
+    let after = &native["snapshots"][witness];
+    let mut scratch = String::new();
+    (graph::snapshot_key(&root.name, raw, graph::section(native, "snapshots")) == witness
+        && same_artifact(docs, prior, witness)
+        && [(desired, observed, before), (observed, desired, after)]
+            .into_iter()
+            .all(|(left, right, body)| {
+                left.keys().all(|name| {
+                    right.contains_key(name)
+                        || !scope.bindings.contains_key(name)
+                            && graph::transitive(body).any(|peer| peer == name)
+                })
+            })
+        && graph::matching_snapshot_edges(before, after, |_, alias, old, new| {
+            targets(docs, alias, [old, new], &mut scratch)
+                .is_some_and(|[a, b]| same_artifact(docs, a, b))
+        }))
+    .then_some(raw)
+}
+
 pub(super) fn different_release<'a>(
     docs: [&'a Value; 2],
     id: &str,

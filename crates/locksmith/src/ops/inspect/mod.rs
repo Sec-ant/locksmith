@@ -286,8 +286,7 @@ pub fn inspect(
             }
         })
         .collect();
-    let impact = impact::Impact::build(checked);
-    let reachable_snapshots = impact.attribute(&mut peers);
+    let (reachable_snapshots, external_links) = impact::attribute(checked, &mut peers);
     peers.sort_by(|a, b| {
         a.requirement
             .status
@@ -310,6 +309,6 @@ pub fn inspect(
         },
         peers,
         multiplicity,
-        external_links: impact.external_links,
+        external_links,
     })
 }

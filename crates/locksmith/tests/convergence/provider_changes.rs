@@ -4,7 +4,9 @@ use locksmith::{LockfileError, converge};
 use serde_json::json;
 
 mod auto_peers;
+mod coupled_bindings;
 mod cyclic_scope;
+mod forwarded_peers;
 mod hashed_cycle_reader;
 mod migration_siblings;
 mod outer_renderer;

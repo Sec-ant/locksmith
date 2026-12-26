@@ -63,6 +63,17 @@ impl<'doc, 'policy> RangeChecks<'doc, 'policy> {
             .extend(additions.keys().map(|key| (key.clone(), side)));
     }
 
+    pub(super) fn into_peer_updates(self) -> crate::lockfile::PeerUpdates {
+        self.added_by
+            .into_iter()
+            .filter(|(_, side)| schema::is_v13(self.sources[*side]))
+            .map(|(key, side)| {
+                let peers = (self.policy.bindings)(side, &key).cloned();
+                (key, peers)
+            })
+            .collect()
+    }
+
     fn direct(&mut self, doc: &Value, side: usize, key: &str, name: &str, raw: &str) -> bool {
         if schema::is_v13(doc) {
             return (self.policy.bindings)(side, key).and_then(|r| r.get(name))
