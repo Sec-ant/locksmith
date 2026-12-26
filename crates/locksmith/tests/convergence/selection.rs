@@ -299,7 +299,7 @@ fn two_providers_move_together_only_to_a_witnessed_peer_pair() {
 
 #[test]
 fn a_budget_exhausted_component_cannot_publish_a_partial_winner() {
-    let make = |installed| {
+    let make = |installed: bool| {
         let mut doc = json!({"lockfileVersion":"9.0","importers":{"app":{}}});
         let mut app = json!({});
         for i in 0..16 {
