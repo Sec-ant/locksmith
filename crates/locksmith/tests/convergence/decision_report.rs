@@ -115,6 +115,90 @@ fn a_required_move_and_a_discretionary_pin_share_the_provider_witness() {
 }
 
 #[test]
+fn switching_between_retained_peer_contexts_follows_the_consumer() {
+    let (base, before) = provider_graph("0.9.0");
+    let mut graph = base.project().unwrap().clone();
+    graph["importers"]["old"] = graph["importers"]["a"].clone();
+    // Neither retained plugin is rewritten when a switches between them.
+    for (host, leaf) in [("0.9.0", "1.0.0"), ("1.0.0", "1.1.0"), ("1.1.0", "1.1.0")] {
+        graph["packages"][format!("leaf@{leaf}")] =
+            json!({"resolution":{"integrity":"sha512-leaf"}});
+        graph["snapshots"][format!("leaf@{leaf}")] = json!({});
+        graph["snapshots"][format!("plugin@1.0.0(host@{host})")]["dependencies"]["leaf"] =
+            json!(leaf);
+    }
+    let mut after = before.clone();
+    after["dependencies"]["host"] = json!("^1.0.0");
+    for nested in [false, true] {
+        if nested {
+            graph["packages"]["bridge@1.0.0"] = graph["packages"]["wrapper@1.0.0"].clone();
+            for host in ["0.9.0", "1.0.0", "1.1.0"] {
+                let pin = format!("1.0.0(host@{host})");
+                let wrapper = format!("wrapper@{pin}");
+                graph["snapshots"][format!("bridge@{pin}")] = graph["snapshots"][&wrapper].clone();
+                graph["snapshots"][wrapper]["dependencies"] = json!({"bridge":pin});
+            }
+        }
+        let mut installed = graph.clone();
+        installed["importers"]["a"] = installed["importers"]["b"].clone();
+        let report = Convergence::new(
+            &parse(graph.clone()),
+            &parse(installed),
+            &[change("a", &before, &after)],
+            Default::default(),
+        )
+        .plan()
+        .unwrap()
+        .report;
+        for delta in [&report.installed, &report.converged] {
+            assert_eq!(delta.peer_rebindings, 1);
+            assert_eq!(delta.version_changes, 1);
+            assert_eq!(delta.changed_importers, ["a"]);
+            assert!(delta.additional_workspaces.is_empty());
+        }
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.path, ["importers", "a", "dependencies", "host"]);
+        let mut path = vec!["a", "wrapper@1.0.0(host@1.0.0)"];
+        if nested {
+            path.push("bridge@1.0.0(host@1.0.0)");
+        }
+        path.extend(["plugin@1.0.0(host@1.0.0)", "host@1.0.0"]);
+        assert_eq!(group.example_path.as_ref().unwrap(), &path);
+    }
+}
+
+#[test]
+fn two_installed_peer_switches_can_share_one_converged_rebinding() {
+    let (base, before) = provider_graph("0.9.0");
+    let mut graph = base.project().unwrap().clone();
+    graph["importers"]["z"] = graph["importers"]["a"].clone();
+    let mut installed = graph.clone();
+    let (_, after) = provider_graph("1.0.0");
+    for (id, donor) in [("a", "b"), ("z", "c")] {
+        installed["importers"][id] = installed["importers"][donor].clone();
+        installed["importers"][id]["dependencies"]["host"]["specifier"] = json!("^1.0.0");
+    }
+    let changes = ["a", "z"].map(|id| change(id, &before, &after));
+    let report = Convergence::new(
+        &parse(graph),
+        &parse(installed),
+        &changes,
+        ConvergeOptions {
+            no_orphans: true,
+            ..Default::default()
+        },
+    )
+    .strategy(ConvergeStrategy::Stable)
+    .plan()
+    .unwrap()
+    .report;
+    assert_eq!(report.installed.peer_rebindings, 2);
+    assert_eq!(report.converged.peer_rebindings, 1);
+    assert_eq!(report.converged.changed_importers, ["a", "z"]);
+}
+
+#[test]
 fn unavailable_parent_ranges_are_distinct_from_restored_sibling_drift() {
     let (base, candidate, before, after) = fixture();
     let changes = [change("app", &before, &after)];

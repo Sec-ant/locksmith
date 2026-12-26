@@ -205,8 +205,10 @@ fn emit_transformed(
         }
         return Ok(());
     }
-    if mode.write {
-        let default_target = checked.as_ref().map_or(default_target, |file| file.path());
+    let verify = || -> Result<()> {
+        if !mode.write {
+            return Ok(());
+        }
         match fs::read_to_string(default_target) {
             Ok(worktree) if worktree != original => {
                 let source = repair_ref
@@ -219,19 +221,27 @@ fn emit_transformed(
                 .into());
             }
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // Only a repair from Git has a source independent of this file.
+            Err(e) if e.kind() == ErrorKind::NotFound && repair_ref.is_some() => {}
             Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
         }
-    }
+        if let Some(target) = &checked {
+            target.check_owner(default_target)?;
+        }
+        Ok(())
+    };
     let action = if mode.write { "updated" } else { "wrote" };
     if let Some(path) = mode
         .output
         .as_deref()
         .or(mode.write.then_some(default_target))
     {
-        match checked {
-            Some(target) => target.publish(yaml.as_bytes())?,
-            None => write_atomic(path, yaml.as_bytes())?,
+        match &checked {
+            Some(target) => target.publish(yaml.as_bytes(), &[], verify)?,
+            None => {
+                verify()?;
+                write_atomic(path, yaml.as_bytes())?;
+            }
         }
         ui.verbose(format!("{action} {}", path.display()));
         Ok(())

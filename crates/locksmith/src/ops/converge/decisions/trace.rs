@@ -27,7 +27,34 @@ struct Step<'a> {
     keys: Keys<'a>,
     parent: Option<usize>,
     decision: usize,
-    active: [bool; 2],
+    follow: [Follow; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    Stop,
+    Replacement,
+    PeerContext,
+}
+
+impl Follow {
+    fn changed(self, before: Option<&Edge<'_>>, after: Option<&Edge<'_>>) -> bool {
+        if before == after {
+            return false;
+        }
+        match self {
+            Self::Stop => false,
+            Self::Replacement => true,
+            Self::PeerContext => {
+                before.is_some_and(|edge| edge.peer)
+                    || after.is_some_and(|edge| edge.peer)
+                    || matches!(
+                        (before.and_then(Edge::snapshot), after.and_then(Edge::snapshot)),
+                        (Some(old), Some(new)) if old != new && pin::package_key(old) == pin::package_key(new)
+                    )
+            }
+        }
+    }
 }
 
 pub(super) struct Comparison<'a> {
@@ -240,16 +267,14 @@ impl<'a> Comparison<'a> {
             for (child, children) in
                 edges::aligned(self.sources, &mut self.bindings, "snapshots", keys)
             {
-                if (0..2).any(|i| steps[index].active[i] && children[0] != children[i + 1]) {
-                    self.visit(
-                        &mut trace,
-                        Site::Snapshot(key),
-                        child,
-                        children,
-                        &mut steps,
-                        Some(index),
-                    );
-                }
+                self.visit(
+                    &mut trace,
+                    Site::Snapshot(key),
+                    child,
+                    children,
+                    &mut steps,
+                    Some(index),
+                );
             }
             index += 1;
         }
@@ -265,9 +290,14 @@ impl<'a> Comparison<'a> {
         steps: &mut Vec<Step<'a>>,
         parent: Option<usize>,
     ) {
-        let active = parent.map_or(trace.changed, |i| steps[i].active);
-        let path = edge_path(site, name, &entries);
         let rows = entries.each_ref().map(Option::as_ref);
+        let active = parent.map_or(trace.changed, |index| {
+            [0, 1].map(|i| steps[index].follow[i].changed(rows[0], rows[i + 1]))
+        });
+        if !active.contains(&true) {
+            return;
+        }
+        let path = edge_path(site, name, &entries);
         let targets = rows.map(|r| r.map(|edge| edge.target.as_ref()));
         let roles = rows.map(|r| r.map(Edge::role));
         let keys = rows.map(|r| r.and_then(Edge::snapshot));
@@ -278,7 +308,7 @@ impl<'a> Comparison<'a> {
         {
             trace.references.push((before, after));
         }
-        let mut follow = [false; 2];
+        let mut follow = [Follow::Stop; 2];
         for (i, delta) in self.deltas.iter_mut().enumerate() {
             if !active[i] {
                 continue;
@@ -293,17 +323,21 @@ impl<'a> Comparison<'a> {
             let provider = rows[0].is_some_and(|e| e.peer) || rows[j].is_some_and(|e| e.peer);
             delta.peer_rebindings += usize::from(provider);
             if let (Some(before), Some(after)) = (keys[0], keys[j]) {
-                delta.version_changes +=
-                    usize::from(!provider && pin::package_key(before) != pin::package_key(after));
+                let same_release = pin::package_key(before) == pin::package_key(after);
+                delta.version_changes += usize::from(!provider && !same_release);
                 // A switch between two existing subtrees does not rewrite all
                 // their internal edges. Follow replacements, and retain only
                 // the peer trail of a redirected importer in a shared context.
                 let replaced = self.sources[0].doc["snapshots"].get(after).is_none()
                     || self.sources[j].doc["snapshots"].get(before).is_none();
-                let contextual = parent.is_none()
-                    && matches!(site, Site::Importer(_))
-                    && pin::package_key(before) == pin::package_key(after);
-                follow[i] = (replaced || contextual) && self.seen[i].insert((before, after));
+                let contextual = matches!(trace.site, Site::Importer(_)) && same_release;
+                if (replaced || contextual) && self.seen[i].insert((before, after)) {
+                    follow[i] = if replaced {
+                        Follow::Replacement
+                    } else {
+                        Follow::PeerContext
+                    };
+                }
             }
         }
         if (1..=2).any(|i| roles[0].is_some() && roles[i].is_some() && roles[0] != roles[i]) {
@@ -420,12 +454,12 @@ impl<'a> Comparison<'a> {
             witness.reverse();
             trace.witness = Some((peer, side, witness));
         }
-        if follow.contains(&true) {
+        if follow != [Follow::Stop; 2] {
             steps.push(Step {
                 keys,
                 parent,
                 decision: trace.decisions.len() - 1,
-                active: follow,
+                follow,
             });
         }
     }

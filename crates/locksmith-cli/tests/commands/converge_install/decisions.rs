@@ -474,17 +474,96 @@ fn report_aliases_do_not_replace_the_worktree_lock_or_the_selected_output() {
             assert_eq!(fs::read(&lock).unwrap(), bytes);
         }
     }
-    let output = r.cmd(
+}
+
+#[test]
+fn paired_outputs_use_the_filesystems_own_case_and_normalization_rules() {
+    let r = Repo::new();
+    let dir = r.0.path();
+    let expected = r.cmd(CLI, &["converge", "HEAD"]).stdout;
+    for (yaml, report_name) in [
+        ("RESULT", "result"),
+        ("ü.json", "Ü.json"),
+        ("ré.json", "re\u{301}.json"),
+    ] {
+        // Probe this specific volume; the host OS does not determine its rules.
+        r.write(yaml, "probe");
+        let alias = dir.join(report_name).exists();
+        fs::remove_file(dir.join(yaml)).unwrap();
+        let output = r.cmd(
+            CLI,
+            &["converge", "HEAD", "-o", yaml, "--report", report_name],
+        );
+        if alias {
+            assert_eq!(output.status.code(), Some(2));
+            assert!(!dir.join(yaml).exists());
+            assert!(!dir.join(report_name).exists());
+        } else {
+            assert!(output.status.success(), "{}", report(&output));
+            assert_eq!(fs::read(dir.join(yaml)).unwrap(), expected);
+            let separate: Value =
+                serde_json::from_slice(&fs::read(dir.join(report_name)).unwrap()).unwrap();
+            assert_eq!(separate["schemaVersion"], 1);
+        }
+    }
+}
+
+#[test]
+fn distinct_directories_allow_the_same_basename_and_leave_no_staging_files() {
+    let r = Repo::new();
+    let dir = r.0.path();
+    fs::create_dir(dir.join("out")).unwrap();
+    fs::create_dir(dir.join("reports")).unwrap();
+    let out = r.cmd(
         CLI,
-        &["converge", "HEAD", "-o", "ü.json", "--report", "Ü.json"],
+        &[
+            "converge",
+            "HEAD",
+            "-o",
+            "out/pnpm-lock.yaml",
+            "--report",
+            "reports/pnpm-lock.yaml",
+        ],
     );
-    if dir.join("RÉEL.yaml").exists() {
-        assert_eq!(output.status.code(), Some(2));
-    } else {
-        assert!(output.status.success(), "{}", report(&output));
-        assert_eq!(graph(&fs::read(dir.join("ü.json")).unwrap()), graph(&bytes));
-        let separate: Value =
-            serde_json::from_slice(&fs::read(dir.join("Ü.json")).unwrap()).unwrap();
-        assert_eq!(separate["schemaVersion"], 1);
+    assert!(out.status.success(), "{}", report(&out));
+    let expected = r.cmd(CLI, &["converge", "HEAD"]).stdout;
+    assert_eq!(fs::read(dir.join("out/pnpm-lock.yaml")).unwrap(), expected);
+    for name in ["out", "reports"] {
+        assert_eq!(fs::read_dir(dir.join(name)).unwrap().count(), 1);
+    }
+    let collision = r.cmd(
+        CLI,
+        &["converge", "HEAD", "-o", "out/new", "--report", "out/./new"],
+    );
+    assert_eq!(collision.status.code(), Some(2));
+    assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn published_report_and_yaml_are_not_temporary_files() {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+    let r = Repo::new();
+    let out = r.cmd(
+        CLI,
+        &[
+            "converge",
+            "HEAD",
+            "-o",
+            "out.yaml",
+            "--report",
+            "report.json",
+        ],
+    );
+    assert!(out.status.success(), "{}", report(&out));
+    for file in ["out.yaml", "report.json"] {
+        assert_eq!(
+            fs::metadata(r.0.path().join(file))
+                .unwrap()
+                .file_attributes()
+                & FILE_ATTRIBUTE_TEMPORARY,
+            0
+        );
     }
 }

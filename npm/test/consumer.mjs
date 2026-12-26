@@ -437,6 +437,12 @@ git('worktree', 'add', '--detach', repo, 'HEAD');
 assert.deepEqual((await api.inspectWorkspace({ cwd: repo })).peers, []);
 assert.equal(await api.convergeWorkspace('HEAD', { cwd: repo }), yaml);
 assert.deepEqual(await api.planWorkspaceConvergence('HEAD', { cwd: repo }), emptyPlan);
+// Exercise the bundled executable's paired outputs on every distribution platform.
+for (let pass = 0; pass < 2; pass++) {
+  execFileSync(api.getCliPath(), ['converge', 'HEAD', '--report', 'decisions.json', '-o', 'selected.yaml'], { cwd: repo });
+  assert.equal(readFileSync(join(repo, 'selected.yaml'), 'utf8'), yaml);
+  assert.deepEqual(JSON.parse(readFileSync(join(repo, 'decisions.json'), 'utf8')), emptyPlan.report);
+}
 await assert.rejects(api.planWorkspaceConvergence('HEAD', { cwd: repo, keepInstalled: [{ importer: '.', name: 'absent' }] }), { code: 'CLI_FAILED' });
 assert.equal(await api.repairWorkspace('HEAD', { cwd: repo }), yaml);
 await assert.rejects(api.convergeWorkspace('missing-ref', {cwd: repo}), { code: 'CLI_FAILED' });

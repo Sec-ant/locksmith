@@ -1,23 +1,10 @@
 //! Side outputs for a single convergence. Keep stdout available for YAML and diffs.
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, path::Path};
 
 use locksmith::{ConvergeReport, ConvergeStrategy, LockfileError};
 use serde_json::json;
 
-use crate::{
-    lockfiles::WriteTarget,
-    status::{Result, UsageError},
-};
-
-fn separate(report: &Path, other: &Path) -> Result<()> {
-    if report.as_os_str().eq_ignore_ascii_case(other.as_os_str()) {
-        return Err(UsageError(
-            "--report needs a separate file from the lockfile and --output".into(),
-        )
-        .into());
-    }
-    Ok(())
-}
+use crate::{lockfiles::WriteTarget, status::Result};
 
 /// Publish the report and return the exact checked destination for the YAML.
 pub(super) fn save(
@@ -29,22 +16,14 @@ pub(super) fn save(
     json.push(b'\n');
     let report = WriteTarget::resolve(path)?;
     let lock = WriteTarget::resolve(Path::new("pnpm-lock.yaml"))?;
-    separate(report.path(), lock.path())?;
     let yaml = if let Some(path) = output {
         let target = WriteTarget::resolve(path)?;
-        separate(report.path(), target.path())?;
+        report.publish(&json, &[&lock, &target], || Ok(()))?;
         target
     } else {
+        report.publish(&json, &[&lock], || Ok(()))?;
         lock
     };
-    report.publish(&json)?;
-    // New names can become aliases after the first file is created on
-    // filesystems with Unicode normalization. Never re-resolve for writing.
-    if output.is_some() && yaml.path().try_exists()? {
-        let published = fs::canonicalize(report.path())?;
-        let existing = fs::canonicalize(yaml.path())?;
-        separate(&published, &existing)?;
-    }
     Ok(yaml)
 }
 
