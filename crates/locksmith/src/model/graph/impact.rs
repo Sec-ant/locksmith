@@ -28,6 +28,7 @@ pub(crate) struct Impact<'a> {
 impl<'a> Impact<'a> {
     pub(crate) fn build(
         doc: &'a Value,
+        bindings: Option<&graph::PeerSelections>,
         mut references: impl FnMut(&'static str, &'a str, &mut dyn FnMut(&str, &str, &str)),
         mut external: impl FnMut(&str, &str, &str, String),
     ) -> Self {
@@ -53,7 +54,7 @@ impl<'a> Impact<'a> {
         for (section, nodes) in [("importers", &workspaces), ("snapshots", &snapshots)] {
             for (&key, &from) in nodes {
                 let is_workspace = section == "importers";
-                references(section, key, &mut |group, name, pin| {
+                let mut connect = |group: &str, name: &str, pin: &str| {
                     let target = if let Some(relative) = pin.strip_prefix("link:") {
                         let base = if is_workspace { key } else { "." };
                         let id = links.resolve(base, relative);
@@ -81,7 +82,18 @@ impl<'a> Impact<'a> {
                         }
                     }
                     edges.push(target);
-                });
+                };
+                references(section, key, &mut connect);
+                // A v13 forwarder can select a different instance than its
+                // child. Only the snapshot owns that edge, never an importer
+                // whose path happens to spell the same as the snapshot key.
+                if !is_workspace && let Some(peers) = bindings.and_then(|b| b.get(key)) {
+                    for (name, binding) in peers {
+                        if let Some(raw) = binding.below() {
+                            connect("below", name, raw);
+                        }
+                    }
+                }
                 edges.sort_unstable();
                 edges.dedup();
                 for to in edges.drain(..).rev() {

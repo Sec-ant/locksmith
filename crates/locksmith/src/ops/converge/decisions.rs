@@ -354,11 +354,7 @@ pub(super) fn build(
     let mut comparison = Comparison {
         sources,
         selected: crate::resolve::DirectBindings::new([Some(result), None, None]),
-        bindings: crate::resolve::DirectBindings::new([
-            Some(baseline),
-            Some(installed),
-            Some(result),
-        ]),
+        bindings: edges::Roles::new(sources),
         deltas: [docs[1], docs[2]].map(|other| ConvergeDelta::between(docs[0], other)),
         evidence: evidence::Evidence::new(docs, config, inputs, options, selections),
         traces: Vec::new(),

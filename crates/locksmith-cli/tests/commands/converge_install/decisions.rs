@@ -424,6 +424,8 @@ fn a_report_can_accompany_a_distinct_yaml_output() {
     let r = Repo::new();
     r.side("ours");
     let expected = r.cmd(CLI, &["converge", "HEAD"]);
+    r.write("selected.yaml", "previous output");
+    r.write("plan.json", "previous report");
     let out = r.cmd(
         CLI,
         &[
@@ -456,6 +458,13 @@ fn report_aliases_do_not_replace_the_worktree_lock_or_the_selected_output() {
     let dir = r.0.path();
     let lock = dir.join("pnpm-lock.yaml");
     let bytes = fs::read(&lock).unwrap();
+    symlink("/", dir.join("directory")).unwrap();
+    let invalid = r.cmd(
+        CLI,
+        &["converge", "HEAD", "--check", "--report", "directory"],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
     fs::rename(&lock, dir.join("réel.yaml")).unwrap();
     symlink("réel.yaml", &lock).unwrap();
     for alias in ["réel.yaml", "re\u{301}el.yaml"] {

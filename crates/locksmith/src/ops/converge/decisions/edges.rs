@@ -3,9 +3,10 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use crate::{
-    Lockfile, Value,
+    DocumentKind, Lockfile, Value,
     model::graph::impact::{Impact, Site},
     model::{graph, pin, schema},
+    peer,
     resolve::DirectBindings,
 };
 
@@ -26,6 +27,7 @@ impl<'a> Source<'a> {
     pub(super) fn impact(self) -> Impact<'a> {
         Impact::build(
             self.doc,
+            self.lock.peer_selections(DocumentKind::Project),
             |section, key, visit| {
                 references(&self.doc[section][key], section, |group, name, pin| {
                     visit(group, name, pin)
@@ -39,7 +41,7 @@ impl<'a> Source<'a> {
         self,
         from: &str,
         name: &str,
-        raw: &'a str,
+        raw: &str,
         scratch: &mut String,
     ) -> Cow<'a, str> {
         let Some(locator) = pin::SnapshotLocator::from_raw(raw) else {
@@ -57,7 +59,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub(super) fn snapshot_changed(self, other: Self, key: &str) -> bool {
+    // A different selection table calls for comparing the effective edges.
+    // It does not by itself establish that the snapshot changed.
+    pub(super) fn may_differ(self, other: Self, key: &str) -> bool {
         let [a, b] = [self, other].map(|s| &s.doc["snapshots"][key]);
         let packages = [self, other].map(|s| &s.doc["packages"][pin::package_key(key)]);
         let mut scratch = String::new();
@@ -128,20 +132,71 @@ impl<'a> Edge<'a> {
 pub(super) type Edges<'a> = [Option<Edge<'a>>; 3];
 pub(super) type Keys<'a> = [Option<&'a str>; 3];
 
-/// Pair dependencies by name, retaining a forwarded binding separately when
-/// an ordinary fallback and a v13 `below` binding share the same name.
+pub(super) struct Roles<'a> {
+    direct: DirectBindings<'a>,
+    legacy: Option<peer::Merger<'a>>,
+}
+
+impl<'a> Roles<'a> {
+    pub(super) fn new(sources: [Source<'a>; 3]) -> Self {
+        Self {
+            direct: DirectBindings::new(sources.map(|s| Some(s.lock))),
+            legacy: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Dependency<'a> {
+    ordinary: Edges<'a>,
+    peer: Edges<'a>,
+}
+
+impl<'a> Dependency<'a> {
+    // An ordinary fallback can coexist with a forwarded peer and must
+    // never displace it. A direct peer, however, can replace the ordinary
+    // dependency itself. Align that transition separately against each side.
+    fn rows(mut self) -> impl Iterator<Item = Edges<'a>> {
+        let direct =
+            |row: &Option<Edge<'a>>| row.as_ref().is_some_and(|edge| edge.group != "below");
+        for side in 1..=2 {
+            if direct(&self.peer[0]) && self.peer[side].is_none() {
+                self.peer[side] = self.ordinary[side].take();
+            } else if self.ordinary[0].is_some()
+                && self.peer[0].is_none()
+                && direct(&self.peer[side])
+            {
+                self.ordinary[side] = self.peer[side].take();
+            }
+        }
+        [self.ordinary, self.peer]
+            .into_iter()
+            .filter(|row| row.iter().any(Option::is_some))
+    }
+}
+
+fn forwarded(target: Cow<'_, str>) -> Edge<'_> {
+    Edge {
+        group: "below",
+        peer: true,
+        specifier: None,
+        target,
+    }
+}
+
 pub(super) fn aligned<'a>(
     sources: [Source<'a>; 3],
-    bindings: &mut DirectBindings<'a>,
+    bindings: &mut Roles<'a>,
     section: &'static str,
     keys: Keys<'a>,
-) -> BTreeMap<(&'a str, bool), Edges<'a>> {
-    let mut aligned = BTreeMap::<_, Edges<'a>>::new();
+) -> impl Iterator<Item = (&'a str, Edges<'a>)> + use<'a> {
+    let mut aligned = BTreeMap::<&'a str, Dependency<'a>>::new();
     let mut scratch = String::new();
+    let importer = section == "importers";
+    let mut has_forwarder = false;
     for (index, source) in sources.into_iter().enumerate() {
         let Some(key) = keys[index] else { continue };
         let body = &source.doc[section][key];
-        let importer = section == "importers";
         references(body, section, |group, name, raw| {
             let target = source.target(if importer { key } else { "." }, name, raw, &mut scratch);
             let peer = !importer
@@ -150,36 +205,56 @@ pub(super) fn aligned<'a>(
                     &source.doc["packages"][pin::package_key(key)],
                     name,
                 )
-                && bindings.matches(index, key, name, raw);
+                && bindings.direct.matches(index, key, name, raw);
             let specifier = body[group][name]["specifier"].as_str();
-            aligned.entry((name, false)).or_default()[index] = Some(Edge {
+            let dep = aligned.entry(name).or_default();
+            let row = if peer {
+                &mut dep.peer
+            } else {
+                &mut dep.ordinary
+            };
+            row[index] = Some(Edge {
                 group,
                 peer,
                 specifier,
                 target,
             });
         });
-        if !importer {
-            for (name, binding) in source
-                .lock
-                .project_peer_selection(key)
-                .into_iter()
-                .flatten()
-            {
+        if !importer && let Some(roles) = source.lock.project_peer_selection(key) {
+            for (name, binding) in roles {
                 if let Some(raw) = binding.below() {
                     let target = source.target(".", name, raw, &mut scratch);
-                    let duplicate = graph::dependency(body, name).is_some();
-                    aligned.entry((name.as_str(), duplicate)).or_default()[index] = Some(Edge {
-                        group: "below",
-                        peer: true,
-                        specifier: None,
-                        target,
-                    });
+                    aligned.entry(name).or_default().peer[index] = Some(forwarded(target));
+                    has_forwarder = true;
+                }
+            }
+        }
+    }
+    if has_forwarder {
+        // v9 records a transitive peer name even when an optional peer is
+        // absent. Compare only concrete bindings witnessed by its graph.
+        for (index, source) in sources.into_iter().enumerate() {
+            let Some(key) = keys[index].filter(|_| !schema::is_v13(source.doc)) else {
+                continue;
+            };
+            let merger = bindings.legacy.get_or_insert_with(|| {
+                peer::Merger::from_locks(DocumentKind::Project, sources.map(|s| Some(s.lock)))
+            });
+            let actual = merger.recorded_bindings(index, key);
+            for name in graph::transitive(&source.doc["snapshots"][key]) {
+                if let Some(raw) = actual.as_ref().and_then(|values| values.get(name))
+                    && let Some(dep) = aligned.get_mut(name)
+                    && dep.peer[index].is_none()
+                    && dep.peer.iter().flatten().any(|edge| edge.group == "below")
+                {
+                    dep.peer[index] = Some(forwarded(source.target(".", name, raw, &mut scratch)));
                 }
             }
         }
     }
     aligned
+        .into_iter()
+        .flat_map(|(name, dep)| dep.rows().map(move |rows| (name, rows)))
 }
 
 pub(super) fn site_path(site: Site<'_>) -> Vec<String> {

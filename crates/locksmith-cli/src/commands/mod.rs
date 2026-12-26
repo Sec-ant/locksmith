@@ -127,6 +127,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                 "repaired/pnpm-lock.yaml",
                 target,
                 &args.output_mode,
+                None,
                 &check_msg,
                 repair_ref,
                 ui,
@@ -185,6 +186,7 @@ fn emit_transformed(
     new_label: &str,
     default_target: &Path,
     mode: &OutputModeArgs,
+    checked: Option<crate::lockfiles::WriteTarget>,
     check_message: &str,
     repair_ref: Option<&str>,
     ui: &Ui,
@@ -204,6 +206,7 @@ fn emit_transformed(
         return Ok(());
     }
     if mode.write {
+        let default_target = checked.as_ref().map_or(default_target, |file| file.path());
         match fs::read_to_string(default_target) {
             Ok(worktree) if worktree != original => {
                 let source = repair_ref
@@ -219,9 +222,20 @@ fn emit_transformed(
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
         }
-        write_atomic(default_target, yaml.as_bytes())?;
-        ui.verbose(format!("updated {}", default_target.display()));
-        return Ok(());
     }
-    emit_yaml(yaml, mode.output.as_deref(), ui)
+    let action = if mode.write { "updated" } else { "wrote" };
+    if let Some(path) = mode
+        .output
+        .as_deref()
+        .or(mode.write.then_some(default_target))
+    {
+        match checked {
+            Some(target) => target.publish(yaml.as_bytes())?,
+            None => write_atomic(path, yaml.as_bytes())?,
+        }
+        ui.verbose(format!("{action} {}", path.display()));
+        Ok(())
+    } else {
+        emit_yaml(yaml, None, ui)
+    }
 }

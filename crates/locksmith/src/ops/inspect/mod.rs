@@ -286,7 +286,11 @@ pub fn inspect(
             }
         })
         .collect();
-    let (reachable_snapshots, external_links) = impact::attribute(checked, &mut peers);
+    let (reachable_snapshots, external_links) = impact::attribute(
+        checked,
+        lock.peer_selections(crate::DocumentKind::Project),
+        &mut peers,
+    );
     peers.sort_by(|a, b| {
         a.requirement
             .status

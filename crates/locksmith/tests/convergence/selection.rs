@@ -1080,3 +1080,150 @@ fn the_corresponding_path_can_retain_an_old_issue_without_adding_a_new_one() {
             .any(|d| d.kind == DecisionKind::Choice && d.reason.contains("peer"))
     );
 }
+
+#[test]
+fn a_preserved_orphan_subtree_keeps_its_provider_without_pinning_a_live_range() {
+    // Giving the higher release only to the orphan also checks that a
+    // preserved record is not free to introduce on a new workspace path.
+    for (forwarded, live) in [("1.0.0", "1.1.0"), ("1.1.0", "1.0.0")] {
+        let make = |edited| {
+            let range = if edited { "^1" } else { "0.9.0" };
+            let selected = if edited { forwarded } else { "0.9.0" };
+            let mut doc = json!({
+                "lockfileVersion":"13.0",
+                "projects":{
+                    ".":{},
+                    "app":{"dependencies":{"host":{"specifier":range,"version":selected}}},
+                    "witness":{"dependencies":{"host":live}}
+                },
+                "packages":{
+                    "wrapper@1.0.0":{"integrity":"sha512-wrapper","dependencies":{"plugin":"1.0.0"},
+                        "peerDependencies":{"host":{"version":forwarded,"below":true}}},
+                    "plugin@1.0.0":{"integrity":"sha512-plugin",
+                        "peerDependencies":{"host":{"specifier":"*","version":forwarded}}}
+                }
+            });
+            for release in [selected, live, forwarded] {
+                doc["packages"][format!("host@{release}")] =
+                    json!({"integrity":format!("sha512-{release}")});
+            }
+            (parse(doc), json!({"dependencies":{"host":range}}))
+        };
+        let (base, before) = make(false);
+        let (installed, after) = make(true);
+        let edits = [change("app", &before, &after)];
+        for no_orphans in [false, true] {
+            let options = ConvergeOptions {
+                no_orphans,
+                ..Default::default()
+            };
+            let request = |source| {
+                Convergence::new(&base, source, &edits, options).strategy(ConvergeStrategy::Stable)
+            };
+            let plan = request(&installed).plan().unwrap();
+            assert_eq!(
+                target(&plan.lockfile, "app", "host"),
+                live,
+                "no_orphans={no_orphans}"
+            );
+            assert!(
+                plan.report
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.decisions)
+                    .any(|decision| decision.kind == DecisionKind::Choice && !decision.limited)
+            );
+            let yaml = plan.lockfile.to_yaml(Default::default()).unwrap();
+            let parsed = Lockfile::parse(&yaml).unwrap();
+            assert!(parsed.documents_equal(&plan.lockfile));
+            let doc = parsed.project().unwrap();
+            for release in [
+                "wrapper@1.0.0",
+                "plugin@1.0.0",
+                &format!("host@{forwarded}"),
+            ] {
+                assert_eq!(
+                    doc["packages"].get(release).is_some(),
+                    !no_orphans,
+                    "{release}"
+                );
+            }
+            assert!(request(&parsed).resolve().unwrap().documents_equal(&parsed));
+        }
+    }
+}
+
+#[test]
+fn a_retained_forwarder_can_need_an_instance_outside_its_ordinary_subtree() {
+    // The orphan bridge forwards widget(engine 1), but its ordinary child
+    // reads widget(engine 2). Only app can keep the former instance alive.
+    let make = |version: &str| {
+        let range = if version == "0.9.0" { version } else { "^1" };
+        let app = json!({"dependencies":{"widget":range,"engine":"1.0.0"}});
+        let mut doc = json!({
+            "lockfileVersion":"13.0",
+            "settings":{"dedupePeers":true},
+            "projects":{
+                ".":{},
+                "app":{"dependencies":{"widget":{"specifier":range,"version":version},"engine":"1.0.0"}},
+                "witness":{"dependencies":{"widget":"1.1.0","engine":"1.0.0"}},
+                "other":{"dependencies":{"widget":"1.0.0","engine":"2.0.0"}}
+            },
+            "packages":{
+                "engine@1.0.0":{"integrity":"sha512-one"},
+                "engine@2.0.0":{"integrity":"sha512-two"},
+                "bridge@1.0.0":{"integrity":"sha512-bridge","dependencies":{"reader":"1.0.0"},
+                    "peerDependencies":{"widget":{"version":"1.0.0","below":true,"with":{"engine":"1.0.0"}}}},
+                "reader@1.0.0":{"integrity":"sha512-reader",
+                    "peerDependencies":{"widget":{"specifier":"1.0.0","version":"1.0.0","with":{"engine":"2.0.0"}}}},
+                "widget@1.0.0":{"integrity":"sha512-widget","peerDependencies":{"engine":"*"},
+                    "snapshots":[
+                        {"peerDependencies":{"engine":{"version":"1.0.0"}}},
+                        {"peerDependencies":{"engine":{"version":"2.0.0"}}}
+                    ]},
+                "widget@1.1.0":{"integrity":"sha512-new",
+                    "peerDependencies":{"engine":{"specifier":"*","version":"1.0.0"}}}
+            }
+        });
+        if version == "0.9.0" {
+            doc["packages"]["widget@0.9.0"] = json!({"integrity":"sha512-old",
+                "peerDependencies":{"engine":{"specifier":"*","version":"1.0.0"}}});
+        }
+        (parse(doc), app)
+    };
+    let (base, before) = make("0.9.0");
+    for (no_orphans, current, expected) in [
+        (false, "1.0.0", "1.0.0"),
+        (true, "1.0.0", "1.1.0"),
+        // With no live path in the input, the forwarded instance is itself
+        // a preserved orphan and does not require app to start loading it.
+        (false, "1.1.0", "1.1.0"),
+    ] {
+        let (installed, after) = make(current);
+        let edits = [change("app", &before, &after)];
+        let result = Convergence::new(
+            &base,
+            &installed,
+            &edits,
+            ConvergeOptions {
+                no_orphans,
+                ..Default::default()
+            },
+        )
+        .strategy(ConvergeStrategy::Stable)
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            target(&result, "app", "widget"),
+            format!("{expected}(engine@1.0.0)")
+        );
+        let parsed = Lockfile::parse(&result.to_yaml(Default::default()).unwrap()).unwrap();
+        assert!(parsed.documents_equal(&result));
+        assert_eq!(
+            parsed.project().unwrap()["packages"]
+                .get("bridge@1.0.0")
+                .is_some(),
+            !no_orphans
+        );
+    }
+}

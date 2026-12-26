@@ -1,54 +1,52 @@
 //! Side outputs for a single convergence. Keep stdout available for YAML and diffs.
-use std::{
-    error::Error,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{error::Error, fs, path::Path};
 
 use locksmith::{ConvergeReport, ConvergeStrategy, LockfileError};
 use serde_json::json;
 
 use crate::{
-    lockfiles::{resolve_write_target, write_atomic},
+    lockfiles::WriteTarget,
     status::{Result, UsageError},
 };
 
-pub(super) fn check_path(report: &Path, output: Option<&Path>) -> Result<()> {
-    // Compare the targets that atomic writes will actually replace, including
-    // relative paths and dangling symlinks to a not-yet-created --output.
-    fn destination(path: &Path) -> Result<PathBuf> {
-        let target = resolve_write_target(path)?;
-        if target.try_exists()? {
-            return Ok(fs::canonicalize(&target)?);
-        }
-        let parent = fs::canonicalize(super::super::lockfile_parent(&target))?;
-        Ok(parent.join(target.file_name().ok_or("expected a file name")?))
-    }
-    let path = destination(report)?;
-    for other in [Some(Path::new("pnpm-lock.yaml")), output]
-        .into_iter()
-        .flatten()
-    {
-        let other = destination(other)?;
-        if path.as_os_str().eq_ignore_ascii_case(other.as_os_str()) {
-            return Err(UsageError(
-                "--report needs a separate file from the lockfile and --output".into(),
-            )
-            .into());
-        }
+fn separate(report: &Path, other: &Path) -> Result<()> {
+    if report.as_os_str().eq_ignore_ascii_case(other.as_os_str()) {
+        return Err(UsageError(
+            "--report needs a separate file from the lockfile and --output".into(),
+        )
+        .into());
     }
     Ok(())
 }
 
+/// Publish the report and return the exact checked destination for the YAML.
 pub(super) fn save(
     path: &Path,
     output: Option<&Path>,
     report: &impl serde::Serialize,
-) -> Result<()> {
-    check_path(path, output)?;
+) -> Result<WriteTarget> {
     let mut json = serde_json::to_vec_pretty(report)?;
     json.push(b'\n');
-    write_atomic(path, &json)
+    let report = WriteTarget::resolve(path)?;
+    let lock = WriteTarget::resolve(Path::new("pnpm-lock.yaml"))?;
+    separate(report.path(), lock.path())?;
+    let yaml = if let Some(path) = output {
+        let target = WriteTarget::resolve(path)?;
+        separate(report.path(), target.path())?;
+        target
+    } else {
+        lock
+    };
+    report.publish(&json)?;
+    // New names can become aliases after the first file is created on
+    // filesystems with Unicode normalization. Never re-resolve for writing.
+    if output.is_some() && yaml.path().try_exists()? {
+        separate(
+            &fs::canonicalize(report.path())?,
+            &fs::canonicalize(yaml.path())?,
+        )?;
+    }
+    Ok(yaml)
 }
 
 pub(super) fn failure(
@@ -97,7 +95,8 @@ pub(super) fn failure(
         path,
         output,
         &json!({"schemaVersion":1,"strategy":strategy,"error":diagnostic}),
-    )
+    )?;
+    Ok(())
 }
 
 fn redact(value: &mut serde_json::Value) {

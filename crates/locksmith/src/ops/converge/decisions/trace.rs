@@ -32,7 +32,7 @@ struct Step<'a> {
 
 pub(super) struct Comparison<'a> {
     pub(super) sources: [Source<'a>; 3],
-    pub(super) bindings: crate::resolve::DirectBindings<'a>,
+    pub(super) bindings: edges::Roles<'a>,
     pub(super) selected: crate::resolve::DirectBindings<'a>,
     pub(super) evidence: Evidence<'a>,
     pub(super) deltas: [ConvergeDelta; 2],
@@ -70,7 +70,7 @@ impl<'a> Comparison<'a> {
             let site = Site::Importer(id);
             let mut modified = changed(records.each_ref());
             let keys = present.map(|exists| exists.then_some(id));
-            for ((name, _), entries) in
+            for (name, entries) in
                 edges::aligned(self.sources, &mut self.bindings, "importers", keys)
             {
                 let changes = changed(entries.each_ref());
@@ -109,33 +109,43 @@ impl<'a> Comparison<'a> {
             let keys = self
                 .sources
                 .map(|s| s.doc["snapshots"].get(key).map(|_| key.as_str()));
-            let modifications = [installed, result].map(|other| {
-                other.doc["snapshots"].get(key).is_some() && base.snapshot_changed(other, key)
+            let compare = [installed, result].map(|other| {
+                other.doc["snapshots"].get(key).is_some() && base.may_differ(other, key)
             });
-            if !modifications.contains(&true) {
+            if !compare.contains(&true) {
                 continue;
             }
-            for (i, delta) in self.deltas.iter_mut().enumerate() {
-                delta.snapshot_changes += usize::from(modifications[i]);
-            }
+            let mut rebound = [false; 2];
             let site = Site::Snapshot(key);
-            for ((name, _), entries) in
+            for (name, entries) in
                 edges::aligned(self.sources, &mut self.bindings, "snapshots", keys)
             {
-                let changes = [0, 1].map(|i| modifications[i] && entries[i + 1] != entries[0]);
+                let changes = [0, 1].map(|i| compare[i] && entries[i + 1] != entries[0]);
+                for i in 0..2 {
+                    rebound[i] |= changes[i];
+                }
                 if changes.contains(&true) {
                     self.trace(site, name, entries, changes);
                 }
             }
             let [installed, result] = [installed, result].map(|s| s.doc["snapshots"].get(key));
-            self.metadata(site, [Some(record), installed, result], modifications);
+            let metadata = self.metadata(site, [Some(record), installed, result], compare);
+            for (i, delta) in self.deltas.iter_mut().enumerate() {
+                delta.snapshot_changes += usize::from(rebound[i] || metadata[i]);
+            }
         }
     }
 
-    fn metadata(&mut self, site: Site<'a>, records: [Option<&'a Value>; 3], active: [bool; 2]) {
+    fn metadata(
+        &mut self,
+        site: Site<'a>,
+        records: [Option<&'a Value>; 3],
+        active: [bool; 2],
+    ) -> [bool; 2] {
         if !active.contains(&true) {
-            return;
+            return active;
         }
+        let mut modifications = [false; 2];
         let fields: &[&str] = match site {
             Site::Importer(_) => &["publishDirectory", "linkDirectory", "dependenciesMeta"],
             Site::Snapshot(_) => &["optional", "transitivePeerDependencies"],
@@ -146,6 +156,9 @@ impl<'a> Comparison<'a> {
             let changed = [0, 1].map(|i| active[i] && values[0] != values[i + 1]);
             if !changed.contains(&true) {
                 continue;
+            }
+            for i in 0..2 {
+                modifications[i] |= changed[i];
             }
             let (kind, reason) = if values[0] == values[2] {
                 (DecisionKind::Restored, "Reused the baseline metadata.")
@@ -197,6 +210,7 @@ impl<'a> Comparison<'a> {
                 references: Vec::new(),
             });
         }
+        modifications
     }
 
     fn trace(&mut self, site: Site<'a>, name: &'a str, entries: Edges<'a>, changed: [bool; 2]) {
@@ -223,7 +237,7 @@ impl<'a> Comparison<'a> {
                 .flatten()
                 .next()
                 .expect("visited snapshot");
-            for ((child, _), children) in
+            for (child, children) in
                 edges::aligned(self.sources, &mut self.bindings, "snapshots", keys)
             {
                 if (0..2).any(|i| steps[index].active[i] && children[0] != children[i + 1]) {

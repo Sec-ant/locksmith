@@ -57,14 +57,14 @@ pub(super) fn run(args: &ConvergeArgs, workspace_root: Option<&Path>, ui: &Ui) -
             return Err(err);
         }
     };
+    let mut target = None;
     if let Some(report) = report {
         if let Some(path) = &args.report {
-            explain::save(path, args.output_mode.output.as_deref(), &report)?;
-            // A new name can resolve to the same directory entry as a
-            // differently spelled --output on a normalizing filesystem.
-            if let Some(output) = &args.output_mode.output {
-                explain::check_path(path, Some(output))?;
-            }
+            target = Some(explain::save(
+                path,
+                args.output_mode.output.as_deref(),
+                &report,
+            )?);
         }
         if args.explain {
             explain::summary(&report);
@@ -86,6 +86,7 @@ pub(super) fn run(args: &ConvergeArgs, workspace_root: Option<&Path>, ui: &Ui) -
         "b/pnpm-lock.yaml",
         Path::new("pnpm-lock.yaml"),
         &args.output_mode,
+        target,
         "pnpm-lock.yaml would change after converge (re-run with --diff to inspect or --write to apply)",
         None,
         ui,

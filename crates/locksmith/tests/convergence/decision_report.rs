@@ -1,5 +1,7 @@
 //! A plan must account for the installation as well as the accepted graph.
 //! Aggregate counts or an installed-to-result text diff cannot explain both.
+mod peer_roles;
+
 use super::*;
 use locksmith::{
     ConvergeOptions, ConvergeStrategy, Convergence, DecisionKind, RegistryMetadata, WorkspaceConfig,

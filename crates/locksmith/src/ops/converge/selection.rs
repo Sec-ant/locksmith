@@ -14,7 +14,7 @@ use crate::{
     resolve,
 };
 use petgraph::unionfind::UnionFind;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub(super) struct Selection {
     pub importer: String,
@@ -238,6 +238,7 @@ type Forwarded<'a> = BTreeMap<usize, Vec<(Option<&'a str>, &'a str)>>;
 fn couple_instances<'a>(
     base: &Value,
     result: &'a Lockfile,
+    live: &HashSet<pin::SnapshotKey<&str>>,
     roots: &[Root<'_>],
     affected: &BTreeSet<usize>,
     domains: &mut search::Domains<'a>,
@@ -259,9 +260,23 @@ fn couple_instances<'a>(
         base,
         graph::section(base, "importers").into_iter().flatten(),
     );
-    // v13 can forward a different concrete instance from the one reached by
-    // an ordinary child. Pruning walks ordinary paths. A surviving forwarder
-    // must therefore retain at least one ordinary path to its selected target.
+    // Scoped pruning preserves each existing orphan and its ordinary edges.
+    // Those edges keep records on disk without making them reachable from
+    // a workspace for scoring. A v13 Below selection alone cannot do that.
+    let orphan_edges = graph::section(doc, "snapshots")
+        .filter(|rows| schema::is_v13(doc) && rows.len() != live.len())
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !live.contains(key.as_str()))
+        .flat_map(|(_, body)| graph::dep_edges(body))
+        .filter_map(|(_, name, raw)| {
+            Some((
+                name.as_str(),
+                pin::SnapshotReference::from_record(raw)?.snapshot()?,
+            ))
+        });
+    let preserved = graph::reachable_from_references(doc, orphan_edges, None);
+    let always_present = |key: &str| fixed.contains(key) || preserved.contains(key);
     let mut scratch = String::new();
     let mut forwarded = Vec::new();
     let mut participants = BTreeSet::new();
@@ -274,7 +289,7 @@ fn couple_instances<'a>(
             if let Some(key) = role
                 .below()
                 .and_then(|r| resolve::resolved_snapshot(doc, name, r, &mut scratch))
-                && !fixed.contains(key)
+                && !always_present(key)
                 && doc["snapshots"].get(source).is_some()
             {
                 participants.insert(key);
@@ -294,7 +309,7 @@ fn couple_instances<'a>(
             }
             for &key in choice.added.intersection(&participants) {
                 choice.forwarded.insert(key);
-                if !fixed.contains(key)
+                if !always_present(key)
                     && let Some(other) = holders.insert(key, i)
                 {
                     components.union(i, other);
@@ -351,7 +366,8 @@ pub(super) fn choose(
     };
     let mut live = Index::new();
     let records = graph::section(doc, "importers").into_iter().flatten();
-    for key in graph::reachable_snapshots_from(doc, records) {
+    let reachable = graph::reachable_snapshots_from(doc, records);
+    for key in &reachable {
         let key = key.into_str();
         if let Some((package, _)) = pin::package_parts(pin::package_key(key)) {
             live.entry(package).or_default().push(key);
@@ -400,6 +416,7 @@ pub(super) fn choose(
     let requirements = couple_instances(
         base,
         &result,
+        &reachable,
         &roots,
         &affected,
         &mut domains,

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 pub(super) fn attribute(
     checked: graph::CheckedGraph<'_, '_>,
+    selections: Option<&graph::PeerSelections>,
     peers: &mut [PeerGroup],
 ) -> (usize, BTreeSet<ExternalLink>) {
     #[cfg(feature = "bench-profile")]
@@ -40,6 +41,7 @@ pub(super) fn attribute(
     let mut external_links = BTreeSet::new();
     let impact = Impact::build(
         doc,
+        selections,
         |section, key, visit| checked.for_each_reference(section, key, true, visit),
         |section, key, name, target| {
             external_links.insert(ExternalLink {

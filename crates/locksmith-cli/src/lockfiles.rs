@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     thread,
 };
 use tempfile::Builder;
@@ -106,7 +106,7 @@ impl Sources {
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
-pub(super) fn resolve_write_target(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
+fn resolve_write_target(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {}
         Ok(meta) if meta.is_dir() => {
@@ -150,13 +150,12 @@ pub(super) fn resolve_write_target(path: &Path) -> Result<std::borrow::Cow<'_, P
     Err(format!("{}: too many levels of symbolic links", path.display()).into())
 }
 
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let target = resolve_write_target(path)?;
+fn stage(target: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let existing_perms = match fs::metadata(&*target) {
+    let existing_perms = match fs::metadata(target) {
         Ok(meta) if meta.is_dir() => {
             return Err(format!("{}: is a directory", target.display()).into());
         }
@@ -180,15 +179,77 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .set_permissions(perms)
             .map_err(|e| format!("{}: {e}", target.display()))?;
     }
-    temp.persist(&*target)
+    Ok(temp)
+}
+
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let target = resolve_write_target(path)?;
+    stage(&target, bytes)?
+        .persist(&*target)
         .map_err(|e| format!("{}: {}", target.display(), e.error))?;
     Ok(())
+}
+
+/// Resolve a pair of destinations before publishing either file. A final
+/// symlink must only be followed once, before the collision check. The
+/// directory handle anchors the rename even if a parent link changes.
+pub(super) struct WriteTarget {
+    path: PathBuf,
+    directory: cap_std::fs::Dir,
+}
+
+impl WriteTarget {
+    pub(super) fn resolve(path: &Path) -> Result<Self> {
+        let resolved = resolve_write_target(path)?;
+        let path = if resolved.try_exists()? {
+            fs::canonicalize(&resolved)?
+        } else {
+            let parent = resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::canonicalize(parent)?.join(resolved.file_name().ok_or("expected a file name")?)
+        };
+        let parent = path.parent().ok_or("expected a file")?;
+        let directory = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+        Ok(Self { path, directory })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn publish(&self, bytes: &[u8]) -> Result<()> {
+        let mut temp = stage(&self.path, bytes)?.into_temp_path();
+        let source = temp.file_name().expect("named temporary file");
+        let name = self.path.file_name().expect("resolved output file");
+        self.directory.rename(source, &self.directory, name)?;
+        temp.disable_cleanup(true);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn publishing_a_checked_destination_never_follows_a_retargeted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        let link = dir.path().join("report");
+        let checked = dir.path().join("decisions.json");
+        fs::write(&lock, "original lock").unwrap();
+        symlink(&checked, &link).unwrap();
+        let target = WriteTarget::resolve(&link).unwrap();
+        assert_ne!(target.path(), fs::canonicalize(&lock).unwrap());
+        fs::remove_file(&link).unwrap();
+        symlink(&lock, &link).unwrap();
+        target.publish(b"report").unwrap();
+        assert_eq!(fs::read(&lock).unwrap(), b"original lock");
+        assert_eq!(fs::read(&checked).unwrap(), b"report");
+    }
 
     #[test]
     fn write_atomic_follows_dangling_symlink_chains_and_rejects_cycles() {
