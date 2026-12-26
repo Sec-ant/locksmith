@@ -14,8 +14,8 @@ pub(super) fn save(
 ) -> Result<ConvergenceOutputs> {
     let mut json = serde_json::to_vec_pretty(report)?;
     json.push(b'\n');
-    let targets = ConvergenceOutputs::resolve(Path::new("pnpm-lock.yaml"), output)?;
-    targets.write_report(path, &json)?;
+    let targets = ConvergenceOutputs::resolve(Path::new("pnpm-lock.yaml"), output, path)?;
+    targets.write_report(&json)?;
     Ok(targets)
 }
 

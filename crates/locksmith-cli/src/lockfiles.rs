@@ -187,22 +187,24 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Keep the workspace lock in the collision check for both publications,
-/// including when the YAML is written to a separate output.
+/// Bind all requested paths together. Recheck the full set before each rename.
 pub(super) struct ConvergenceOutputs {
     lock: WriteTarget,
     output: Option<WriteTarget>,
+    report: WriteTarget,
 }
 
 impl ConvergenceOutputs {
-    pub(super) fn resolve(lock: &Path, output: Option<&Path>) -> Result<Self> {
+    pub(super) fn resolve(lock: &Path, output: Option<&Path>, report: &Path) -> Result<Self> {
         Ok(Self {
             lock: WriteTarget::resolve(lock)?,
             output: output.map(WriteTarget::resolve).transpose()?,
+            report: WriteTarget::resolve(report)?,
         })
     }
 
     fn check_owners(&self) -> Result<()> {
+        self.report.check_owner()?;
         if let Some(output) = &self.output {
             output.check_owner()?;
         }
@@ -211,13 +213,12 @@ impl ConvergenceOutputs {
         self.lock.check_owner()
     }
 
-    pub(super) fn write_report(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let report = WriteTarget::resolve(path)?;
+    pub(super) fn write_report(&self, bytes: &[u8]) -> Result<()> {
         let distinct: &[&WriteTarget] = match &self.output {
             Some(output) => &[&self.lock, output],
             None => &[&self.lock],
         };
-        report.publish(bytes, distinct, || self.check_owners())
+        self.report.publish(bytes, distinct, || self.check_owners())
     }
 
     pub(super) fn write_yaml(
@@ -378,13 +379,12 @@ mod tests {
         let checked = dir.path().join("decisions.json");
         fs::write(&lock, "original lock").unwrap();
         symlink(&checked, &link).unwrap();
-        let target = WriteTarget::resolve(&link).unwrap();
-        assert_ne!(target.path, fs::canonicalize(&lock).unwrap());
+        let targets = ConvergenceOutputs::resolve(&lock, None, &link).unwrap();
         fs::remove_file(&link).unwrap();
         symlink(&lock, &link).unwrap();
-        target.publish(b"report", &[], || Ok(())).unwrap();
+        assert!(targets.write_report(b"report").is_err());
         assert_eq!(fs::read(&lock).unwrap(), b"original lock");
-        assert_eq!(fs::read(&checked).unwrap(), b"report");
+        assert!(!checked.exists());
     }
 
     #[test]
@@ -397,10 +397,10 @@ mod tests {
             fs::write(file, "same").unwrap();
         }
         symlink(&old, &lock).unwrap();
-        let targets = ConvergenceOutputs::resolve(&lock, None).unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, None, &other).unwrap();
         fs::remove_file(&lock).unwrap();
         symlink(&other, &lock).unwrap();
-        assert!(targets.write_report(&other, b"report").is_err());
+        assert!(targets.write_report(b"report").is_err());
         assert!(targets.write_yaml(b"new", || Ok(())).is_err());
         assert_eq!(fs::read(&old).unwrap(), b"same");
         assert_eq!(fs::read(&lock).unwrap(), b"same");
@@ -415,8 +415,8 @@ mod tests {
         let report = dir.path().join("report.json");
         fs::write(&lock, "original").unwrap();
         fs::write(&output, "replacement").unwrap();
-        let targets = ConvergenceOutputs::resolve(&lock, Some(&output)).unwrap();
-        targets.write_report(&report, b"{}").unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, Some(&output), &report).unwrap();
+        targets.write_report(b"{}").unwrap();
         fs::remove_file(&lock).unwrap();
         symlink(&output, &lock).unwrap();
         assert!(targets.write_yaml(b"proposal", || Ok(())).is_err());
@@ -426,21 +426,23 @@ mod tests {
     }
 
     #[test]
-    fn a_checked_writer_stages_and_renames_in_the_original_directory() {
+    fn a_replaced_report_directory_invalidates_both_publications() {
         let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        fs::write(&lock, "original").unwrap();
         let parent = dir.path().join("out");
         fs::create_dir(&parent).unwrap();
         let output = parent.join("result");
-        let target = WriteTarget::resolve(&output).unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, None, &output).unwrap();
         let moved = dir.path().join("moved");
         fs::rename(&parent, &moved).unwrap();
         fs::create_dir(&parent).unwrap();
         fs::write(&output, "replacement").unwrap();
-        assert!(target.check_owner().is_err());
-        target.publish(b"accepted", &[], || Ok(())).unwrap();
+        assert!(targets.write_report(b"report").is_err());
+        assert!(targets.write_yaml(b"proposal", || Ok(())).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"original");
         assert_eq!(fs::read(&output).unwrap(), b"replacement");
-        assert_eq!(fs::read(moved.join("result")).unwrap(), b"accepted");
-        assert_eq!(fs::read_dir(moved).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
     }
 
     #[test]
