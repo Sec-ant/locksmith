@@ -53,7 +53,9 @@ pub use model::schema::DocumentKind;
 pub use model::workspace_links::FileRoots;
 pub use node_semver::Version;
 pub use ops::converge::{
-    ConvergeOptions, ManifestChange, converge, converge_in, converge_in_with_read_package,
+    ConvergeDecision, ConvergeDelta, ConvergeGroup, ConvergeOptions, ConvergePlan, ConvergeReport,
+    ConvergeStrategy, Convergence, DecisionKind, ManifestChange, converge, converge_in,
+    converge_in_with_read_package,
 };
 pub use ops::inspect::{
     ExternalLink, Inspection, InspectionSummary, LinkSource, LockedRelease, PackageInstances,

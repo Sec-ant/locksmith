@@ -55,7 +55,8 @@ impl SelectedEdges<'_> {
                     || !prior["specifier"]
                         .as_str()
                         .is_some_and(|s| catalog::accepts_pin(name, s, new, doc, config))
-                    || !requires_update(doc, key, name, [old, new], config, &mut bindings)
+                    || required_by(doc, key, name, [old, new], config, &mut bindings, |_, _| {})
+                        .is_none()
                 {
                     continue;
                 }
@@ -89,14 +90,15 @@ impl SelectedEdges<'_> {
 
 /// Only descend through parents forwarding this specific peer. A child with
 /// its own ordinary provider cannot require an importer to change versions.
-fn requires_update(
-    doc: &Value,
-    root: &str,
+pub(in crate::ops::converge) fn required_by<'doc>(
+    doc: &'doc Value,
+    root: &'doc str,
     name: &str,
     [old, new]: [&str; 2],
     config: &WorkspaceConfig,
     bindings: &mut DirectBindings<'_>,
-) -> bool {
+    mut descend: impl FnMut(&'doc str, &'doc str),
+) -> Option<(&'doc str, &'doc str)> {
     let versions = [old, new]
         .map(|raw| peer::canonical_binding(name, raw).1)
         .map(|raw| pin::package_key(raw).parse().ok());
@@ -122,7 +124,7 @@ fn requires_update(
             {
                 let requirement = PeerRange::new(range, mode);
                 if requirement.reports_out_of_range(previous) && requirement.accepts(installed) {
-                    return true;
+                    return Some((key, range));
                 }
             }
         } else if graph::transitive(body).any(|n| n == name) {
@@ -132,10 +134,11 @@ fn requires_update(
                     && let Some(child_key) = resolved_snapshot(doc, child, raw, &mut scratch)
                     && seen.insert(child_key)
                 {
+                    descend(key, child_key);
                     pending.push(child_key);
                 }
             }
         }
     }
-    false
+    None
 }

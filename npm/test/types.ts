@@ -3,6 +3,8 @@ import locksmith, {
   validate,
   merge,
   converge,
+  planConvergence,
+  planWorkspaceConvergence,
   repair,
   dependencyClosure,
   inspect,
@@ -56,6 +58,10 @@ export async function inWorktree(cwd: URL, signal: AbortSignal) {
   const _cli: string = getCliPath();
   void _cli;
   await inspectWorkspace({ cwd, signal });
+  const plan = await planWorkspaceConvergence('HEAD', { cwd, signal, strategy: 'stable' });
+  const decisions = await planConvergence(plan.yaml, plan.yaml, [], { keepInstalled: [{ importer: '.', name: 'foo' }] });
+  const affected: string[] = decisions.report.converged.additionalWorkspaces;
+  void affected;
   await repairWorkspace('HEAD', { cwd, noOrphans: true, canonical: true, signal });
   await converge(await parse(''), '', [], { noOrphans: true, canonical: true });
   return locksmith.convergeWorkspace('origin/main', {

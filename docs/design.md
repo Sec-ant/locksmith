@@ -281,9 +281,25 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
 5. For workspace rule edits, identify the projects affected by each catalog, override, or package-extension change. Keep the installed edges where the new rule requires them and restore the rest. For an unchanged parent release with matching patch and peers, a locked instance is evidence for its child pins; for an upgraded parent, published dependency ranges can justify reusing an earlier child after integrity and override checks.
 6. Prune records made unreachable by the edit. Preserve pre-existing orphans outside its scope and check the resulting dependency graph.
 
+### Selection and reporting
+
+For example, changing `host` from `0.9.0` to `^1.0.0` rules out the old release. If workspaces already use `wrapper → plugin → peer host` with both 1.0 and 1.1, either context might satisfy the new declaration. Keeping a specific installed target can be intentional. Use `--keep-installed app:host` to make that target a constraint, including when the declared range is unchanged.
+
+The default `installed` strategy retains the installed choice where the baseline cannot be reused. The opt-in `stable` strategy compares assignments for changed registry ranges in the converged project. It uses reachable, witnessed instances, including the consumer roots that must follow the provider. It does not generate new releases. Alternatives have to satisfy the provider requirements together. Shared new instances couple the costs of otherwise independent choices.
+
+Candidates are compared by newly unmet peer requirements, the number of unedited workspaces affected, changed dependency targets, then added reachable snapshots. For a tie, prefer stable releases, higher compatible versions, then canonical instance identifiers in deterministic root order. Each group permits up to 4,096 attempts to extend a partial assignment. Incomplete evidence or an exhausted budget leaves the checked selection in place and is visible in the report. A failure to establish a safe graph still fails convergence.
+
+A stable choice assumes an equivalent set of witnesses, declarations, runner settings, hooks and registry evidence. A second run on one installation can be idempotent while a different installation supplies different evidence. Replaying an unrelated add and removal with the project's pinned pnpm tests another property: whether a subsequent install will keep the selected graph. Frozen installation alone cannot establish this.
+
+`--report FILE` writes schema version 1. Both `installed` and `converged` count changes relative to the original baseline. `groups` describe changes under an initiating edge or rule, with a representative path where available. Paths use arrays so package names containing slashes stay intact. The deltas distinguish changed catalog entries and changes in the artifact behind an existing reachable release key. Additional workspaces can reach changed records through runtime workspace links. Reachability alone does not establish breakage.
+
+When two old plugin instances switch to the same new instance, both decisions about their peer can have the same destination path. Follow `parentDecision` as a zero-based index into the same group's `decisions` to find the parent edge. Its `baseline`, `installed` and `converged` targets identify the owner in each graph. A root decision has a null parent. Peer rebindings count distinct comparisons of provider edges between owner instances. Several workspaces can share one such comparison.
+
+Decisions distinguish a constraint (`required`), recovery of a baseline value (`restored`), a selection among alternatives or an explicit preference (`choice`), and incomplete evidence (`unresolved`). These can describe different aspects of the same edit. For example, leaving 0.9 is required while choosing 1.1 is discretionary. On failure the CLI can write an `error` diagnostic instead of a selected graph. A successful report can accompany a `--check` mismatch.
+
 ### Comparison with pnpm
 
-`pnpm install --lockfile-only` resolves the graph from the manifests. Ranges are re-evaluated, so unrelated records can move. `converge` accepts the installed graph only where the edit requires it. The result is a valid lockfile with the smallest set of changes that the edit justifies.
+`pnpm install --lockfile-only` resolves the graph from the manifests. Ranges are re-evaluated, so unrelated records can move. `converge` uses the baseline as evidence for retaining earlier versions and bindings. Its optimization is limited to the assignments it can establish from its inputs.
 
 Instance-specific evidence matters for group-qualified overrides on patched packages. An unpatched registry manifest cannot prove a declaration removed by a patch. For merge, repair and convergence, publication evidence is applicable to a patched artifact only when the exact recorded patch hash is verified from the available patch bytes and the diff establishes that the manifest was unchanged. Otherwise an authored-role change requires native resolution rather than reconstructing the role from an unpatched cached publication.
 
@@ -291,7 +307,7 @@ Instance-specific evidence matters for group-qualified overrides on patched pack
 
 Baseline: `foo@1.0.0` depends on `leaf@1.0.0`; the app also depends on `bar@1.0.0`. The edit moves `foo` to `2.0.0`. The installed candidate has `foo@2.0.0` → `leaf@2.0.0` and `bar@1.1.0`.
 
-`converge` keeps `foo` and `leaf` at `2.0.0` because the edit requires them. It restores `bar` to `1.0.0` because `^1.0.0` still accepts the baseline pin, and prunes `bar@1.1.0`. The app's dependency graph changes only where the edit demands it.
+`converge` keeps the requested `foo@2.0.0`. Without evidence about its new child range, it also keeps the installed `leaf@2.0.0`. A verified published range admitting `leaf@1.0.0` can instead justify restoring the earlier child. It restores `bar` to `1.0.0` because `^1.0.0` still accepts the baseline pin, and prunes `bar@1.1.0`. The app's dependency graph changes only where the edit demands it.
 
 ### Failure modes
 

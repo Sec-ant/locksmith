@@ -110,6 +110,19 @@ impl Bindings {
         }
     }
 
+    pub(crate) fn apply(
+        &mut self,
+        kind: DocumentKind,
+        updates: impl IntoIterator<Item = (String, Option<Peers>)>,
+    ) {
+        for (key, selection) in updates {
+            let current = self.0.entry(kind).or_default();
+            if current.get(&key) != selection.as_ref() {
+                assign(current, &key, selection);
+            }
+        }
+    }
+
     pub(crate) fn table(&self, kind: DocumentKind) -> Option<&Table> {
         self.0.get(&kind).map(Arc::as_ref)
     }

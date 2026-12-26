@@ -104,12 +104,34 @@ pub(crate) fn check_repair_configuration(
 #[derive(Default)]
 pub(super) struct CatalogInterpretations<'a> {
     entries: std::collections::BTreeMap<(&'a str, &'a str), catalog::CatalogSpecifier<'a, 'a>>,
+    requested: std::collections::BTreeSet<(&'a str, &'a str)>,
 }
 
 impl<'a> CatalogInterpretations<'a> {
     fn get(&self, name: &str, specifier: &str) -> Option<catalog::CatalogSpecifier<'a, 'a>> {
         let catalog = schema::catalog_name(specifier)?;
         self.entries.get(&(catalog, name)).copied()
+    }
+
+    /// Some runners allow a catalog consumer's qualified alias to differ
+    /// from the header. Only a recorded importer can witness that selection.
+    pub(super) fn keeps_consumer(
+        &self,
+        name: &str,
+        specifier: &str,
+        reference: &str,
+        metadata: &Value,
+        source: &Value,
+    ) -> bool {
+        schema::catalog_name(specifier).is_some_and(|slot| {
+            self.requested.contains(&(slot, name))
+                && self.entries[&(slot, name)].consumer_fits(
+                    source,
+                    name,
+                    reference,
+                    metadata["catalogs"][slot].get(name),
+                )
+        })
     }
 
     pub(super) fn target_range<'b>(
@@ -185,6 +207,7 @@ pub(crate) fn resolve<'a>(
     order: [usize; 3],
     settings_source: usize,
     context: &MergeContext<'a>,
+    keep_installed: Option<&std::collections::BTreeSet<(String, String)>>,
 ) -> Result<ResolvedMetadata<'a>, LockfileError> {
     let structural = [
         "importers",
@@ -444,7 +467,17 @@ pub(crate) fn resolve<'a>(
             interpretations
                 .entries
                 .insert((catalog.as_str(), name.as_str()), effective);
-            let entry = order
+            // During migration the installed source supplies the new wire
+            // format. A requested catalog update also selects its header for
+            // that slot, even when both inputs have identical runner settings.
+            let mut catalog_order = order;
+            if keep_installed.is_some_and(|keep| {
+                catalog::requested(&consumers[settings_source], catalog, name, keep).is_some()
+            }) {
+                interpretations.requested.insert((catalog, name));
+                catalog_order.sort_by_key(|&side| side != settings_source);
+            }
+            let entry = catalog_order
                 .iter()
                 .find_map(|side| {
                     let entry = docs[*side].get("catalogs")?.get(catalog)?.get(name)?;
@@ -486,7 +519,7 @@ pub(crate) fn resolve<'a>(
                     let (actual, range) = effective.target_range(name);
                     let runner = config.runner_semantics();
                     let range = crate::DependencyRange::parse(range, runner)?;
-                    order.iter().find_map(|&side| {
+                    catalog_order.iter().find_map(|&side| {
                         let index = versions[side].get_or_insert_with(|| {
                             let mut index = std::collections::HashMap::<_, Vec<_>>::new();
                             for key in graph::section(docs[side], "packages")

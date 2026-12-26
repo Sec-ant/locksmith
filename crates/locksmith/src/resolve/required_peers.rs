@@ -171,20 +171,51 @@ impl<'a> PeerChecks<'a> {
         })
     }
 
+    fn exempt(&self, side: usize, key: &str, name: &str, rules: &crate::PeerRules) -> bool {
+        let doc = self.docs[side];
+        let release = pin::package_key(key);
+        let owner = pin::package_identity(release, &doc["packages"][release]);
+        let raw = graph::dependency(&doc["snapshots"][key], name).map(|(_, r)| r);
+        let version = raw
+            .and_then(|r| linked::instance(doc, ".", name, r, &mut String::new()))
+            .and_then(|id| provider_identity(&id, name, doc, self.projects).parsed());
+        rules.allows_binding(owner, name, raw, version.as_ref())
+    }
+
+    /// Count failed requirements on the selected instance, excluding only
+    /// failures already observed on the corresponding path in the first graph.
+    pub(crate) fn new_issues(
+        &mut self,
+        before: Option<&'a str>,
+        key: &'a str,
+        rules: &crate::PeerRules,
+    ) -> usize {
+        self.inspect(1, key);
+        if self.issues[1][key].is_empty() {
+            return 0;
+        }
+        if let Some(old) = before {
+            self.inspect(0, old);
+        }
+        self.issues[1][key]
+            .iter()
+            .filter(|issue| {
+                !self.exempt(1, key, issue.name, rules)
+                    && !before.is_some_and(|old| {
+                        self.issues[0][old].contains(issue)
+                            && !self.exempt(0, old, issue.name, rules)
+                    })
+            })
+            .count()
+    }
+
     /// Check the recorded peer requirements of an installed snapshot under the
     /// final workspace policy.
     pub(in crate::resolve) fn accepted(&mut self, key: &'a str, rules: &crate::PeerRules) -> bool {
         self.inspect(1, key);
-        let doc = self.docs[1];
-        let release = pin::package_key(key);
-        let owner = pin::package_identity(release, &doc["packages"][release]);
-        self.issues[1][key].iter().all(|issue| {
-            let raw = graph::dependency(&doc["snapshots"][key], issue.name).map(|(_, r)| r);
-            let version = raw
-                .and_then(|r| linked::instance(doc, ".", issue.name, r, &mut String::new()))
-                .and_then(|id| provider_identity(&id, issue.name, doc, self.projects).parsed());
-            rules.allows_binding(owner, issue.name, raw, version.as_ref())
-        })
+        self.issues[1][key]
+            .iter()
+            .all(|issue| self.exempt(1, key, issue.name, rules))
     }
 
     fn inspect(&mut self, side: usize, key: &'a str) {

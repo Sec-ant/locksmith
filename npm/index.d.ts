@@ -53,7 +53,56 @@ export interface ManifestChange {
   before?: Manifest | null
   after?: Manifest | null
 }
-export interface ConvergeOptions {
+export interface SelectionOptions {
+  strategy?: 'installed' | 'stable'
+  keepInstalled?: Array<{ importer: string; name: string }>
+}
+
+export interface ConvergeDelta {
+  snapshotsAdded: number
+  ofExistingReleases: number
+  packagesAdded: number
+  snapshotsRemoved: number
+  packagesRemoved: number
+  versionChanges: number
+  peerRebindings: number
+  snapshotChanges: number
+  artifactChanges: number
+  catalogChanges: number
+  roleChanges: number
+  changedImporters: string[]
+  additionalWorkspaces: string[]
+}
+
+export interface ConvergeDecision {
+  kind: 'required' | 'restored' | 'choice' | 'unresolved'
+  path: string[]
+  /** Zero-based index of the parent edge in this group's decisions, or null at the root. */
+  parentDecision: number | null
+  reason: string
+  baseline: string | null
+  installed: string | null
+  converged: string | null
+  alternatives: string[]
+  limited: boolean
+}
+
+export interface ConvergeReport {
+  schemaVersion: 1
+  strategy: 'installed' | 'stable'
+  installed: ConvergeDelta
+  converged: ConvergeDelta
+  groups: Array<{
+    path: string[]
+    examplePath: string[] | null
+    changedImporters: string[]
+    additionalWorkspaces: string[]
+    decisions: ConvergeDecision[]
+  }>
+}
+export interface ConvergePlan { yaml: string; report: ConvergeReport }
+
+export interface ConvergeOptions extends SelectionOptions {
   baselineConfiguration?: Configuration
   configuration?: Configuration
   patches?: Patches
@@ -143,6 +192,7 @@ export function inspectPeers(lock: LockInput, options?: { configuration?: Config
 export function merge(base: LockInput, ours: LockInput, theirs: LockInput, context?: MergeContext, options?: FormatOptions): Promise<string>
 /** For a pnpm version migration, include every final workspace manifest in changes. */
 export function converge(baseline: LockInput, candidate: LockInput, changes: ManifestChange[], options?: ConvergeOptions): Promise<string>
+export function planConvergence(baseline: LockInput, candidate: LockInput, changes: ManifestChange[], options?: ConvergeOptions): Promise<ConvergePlan>
 /** Repair the dependencies reachable from the supplied projects. Use validate() to check all recorded references. */
 export function repair(yaml: string, context: RepairContext): Promise<string>
 
@@ -156,7 +206,8 @@ export interface WorkspaceOptions {
 /** Absolute path to the bundled Rust CLI, suitable for spawn() or a Git driver. */
 export function getCliPath(): string
 export function inspectWorkspace(options?: Pick<WorkspaceOptions, 'cwd' | 'signal'>): Promise<Inspection>
-export function convergeWorkspace(ref: string, options?: WorkspaceOptions): Promise<string>
+export function convergeWorkspace(ref: string, options?: WorkspaceOptions & SelectionOptions): Promise<string>
+export function planWorkspaceConvergence(ref: string, options?: WorkspaceOptions & SelectionOptions): Promise<ConvergePlan>
 export function repairWorkspace(ref?: string, options?: WorkspaceOptions): Promise<string>
 
 declare const api: {
@@ -165,6 +216,7 @@ declare const api: {
   validate: typeof validate
   merge: typeof merge
   converge: typeof converge
+  planConvergence: typeof planConvergence
   repair: typeof repair
   dependencyClosure: typeof dependencyClosure
   inspect: typeof inspect
@@ -172,6 +224,7 @@ declare const api: {
   getCliPath: typeof getCliPath
   inspectWorkspace: typeof inspectWorkspace
   convergeWorkspace: typeof convergeWorkspace
+  planWorkspaceConvergence: typeof planWorkspaceConvergence
   repairWorkspace: typeof repairWorkspace
 }
 export default api

@@ -166,6 +166,7 @@ pub(super) fn catalogs(
     configs: [&WorkspaceConfig; 2],
     affected: &BTreeSet<String>,
     evidence: &CatalogEvidence<'_, '_>,
+    keep_installed: &BTreeSet<(String, String)>,
 ) -> Result<RootChoices, LockfileError> {
     let mut choices = RootChoices::new();
     let links = docs.map(|doc| graph::LinkedProjects::new(doc.get("importers")));
@@ -221,6 +222,10 @@ pub(super) fn catalogs(
                             "installed pin does not satisfy its catalog declaration",
                         ));
                     }
+                }
+                if catalog::requested(&consumers[1], catalog, name, keep_installed).is_some() {
+                    output["catalogs"][catalog][name] = entry;
+                    continue;
                 }
                 // pnpm may omit the catalog record for an existing exact
                 // release. A new consumer can use that same locked release.

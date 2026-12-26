@@ -1,5 +1,6 @@
 use super::*;
 
+mod decisions;
 mod retained_wrapper_link;
 mod rule_projection_hook;
 mod shared_peer_group;

@@ -367,6 +367,14 @@ pub(crate) fn reconcile_workspace_peers(
             original_candidate: None,
         },
     )
+    .map(|plan| plan.map(|p| p.document))
+}
+
+/// A concrete provider can bring new instances into a shared graph. Carry
+/// their wire roles from the very source that authorized each adoption.
+pub(crate) struct ReconciledProject {
+    pub(crate) document: Value,
+    pub(crate) selections: crate::lockfile::PeerUpdates,
 }
 
 pub(crate) fn reconcile_workspace_peers_with_hook(
@@ -377,7 +385,7 @@ pub(crate) fn reconcile_workspace_peers_with_hook(
     mut shared: Option<&mut SharedRootEdits>,
     can_adopt: &dyn Fn(usize, &str, &Value) -> bool,
     ranges: RangePolicy<'_>,
-) -> Result<Option<Value>, PeerReconcileFailure> {
+) -> Result<Option<ReconciledProject>, PeerReconcileFailure> {
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("workspace_peer_reconcile");
     let mut ranges = ranges::RangeChecks::new([inputs[0], inputs[1], output], ranges);
@@ -652,7 +660,14 @@ pub(crate) fn reconcile_workspace_peers_with_hook(
     }
     Ok(match current {
         Cow::Borrowed(_) => None,
-        Cow::Owned(graph) => Some(graph),
+        Cow::Owned(document) => Some(ReconciledProject {
+            selections: if crate::model::schema::is_v13(&document) {
+                ranges.into_peer_updates()
+            } else {
+                Vec::new()
+            },
+            document,
+        }),
     })
 }
 

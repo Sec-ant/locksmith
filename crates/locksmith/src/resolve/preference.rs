@@ -250,6 +250,22 @@ impl<'a> ConsumerIndex<'a> {
 }
 
 impl Preferences {
+    /// Migration's target is the baseline. Seed the opposite source only
+    /// for requested importer edges, including when a retry restarts selection.
+    pub(super) fn initial(bootstrap: &super::Bootstrap<'_>) -> Self {
+        let mut preferences = Self::default();
+        if let super::Bootstrap::Migration(requested) = bootstrap {
+            for (id, name) in *requested {
+                preferences
+                    .importers
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+        preferences
+    }
+
     pub(super) fn preferred_importer(&self, id: &str, name: &str, other: usize) -> Option<usize> {
         self.shared_roots
             .importer_side(id, name)

@@ -57,6 +57,35 @@ assert.equal(await merge(lock, yaml, lock), yaml);
 const context = { target: 'ours', manifests: { '.': {} }, configurations: [{}, {}, {}], configuration: {} };
 assert.equal(await merge(yaml, yaml, yaml, context), yaml);
 assert.equal(await converge(yaml, lock, []), yaml);
+const emptyPlan = await api.planConvergence(yaml, lock, []);
+assert.equal(emptyPlan.yaml, yaml);
+assert.equal(emptyPlan.report.schemaVersion, 1);
+assert.deepEqual(emptyPlan.report.groups, []);
+{
+  const release = version => JSON.stringify({
+    lockfileVersion: '9.0',
+    importers: { '.': { dependencies: { foo: { specifier: '^1', version } } } },
+    packages: { ['foo@' + version]: { resolution: { integrity: 'sha512-test' } } },
+    snapshots: { ['foo@' + version]: {} }
+  });
+  const original = release('1.0.0');
+  const upgraded = release('1.1.0');
+  const manifest = { dependencies: { foo: '^1' } };
+  const edits = [{ importer: '.', before: manifest, after: manifest }];
+  const restored = await api.planConvergence(original, upgraded, edits);
+  assert.equal(restored.yaml, original);
+  assert.ok(restored.report.groups.some(group => group.decisions.some(d =>
+    d.kind === 'restored' && d.parentDecision === null
+  )));
+  const options = { strategy: 'stable', keepInstalled: [{ importer: '.', name: 'foo' }] };
+  const update = await api.planConvergence(original, upgraded, edits, options);
+  assert.equal(await converge(original, upgraded, edits, options), update.yaml);
+  const selected = await (await parse(update.yaml)).document('project');
+  assert.equal(selected.importers['.'].dependencies.foo.version, '1.1.0');
+  assert.equal(update.report.strategy, 'stable');
+  await assert.rejects(api.planConvergence(original, upgraded, edits, {strategy: 'unknown'}), {code: 'INVALID_DOCUMENT'});
+}
+
 assert.equal(await repair(yaml, context), yaml);
 const hookDigest = 'sha256-active';
 const pinned = JSON.stringify({ lockfileVersion: '9.0', pnpmfileChecksum: hookDigest,
@@ -409,6 +438,14 @@ git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.g
 git('worktree', 'add', '--detach', repo, 'HEAD');
 assert.deepEqual((await api.inspectWorkspace({ cwd: repo })).peers, []);
 assert.equal(await api.convergeWorkspace('HEAD', { cwd: repo }), yaml);
+assert.deepEqual(await api.planWorkspaceConvergence('HEAD', { cwd: repo }), emptyPlan);
+// Exercise the bundled executable's paired outputs on every distribution platform.
+for (let pass = 0; pass < 2; pass++) {
+  execFileSync(api.getCliPath(), ['converge', 'HEAD', '--report', 'decisions.json', '-o', 'selected.yaml'], { cwd: repo });
+  assert.equal(readFileSync(join(repo, 'selected.yaml'), 'utf8'), yaml);
+  assert.deepEqual(JSON.parse(readFileSync(join(repo, 'decisions.json'), 'utf8')), emptyPlan.report);
+}
+await assert.rejects(api.planWorkspaceConvergence('HEAD', { cwd: repo, keepInstalled: [{ importer: '.', name: 'absent' }] }), { code: 'CLI_FAILED' });
 assert.equal(await api.repairWorkspace('HEAD', { cwd: repo }), yaml);
 await assert.rejects(api.convergeWorkspace('missing-ref', {cwd: repo}), { code: 'CLI_FAILED' });
 
@@ -443,6 +480,29 @@ if (process.platform !== 'win32') {
     await assert.rejects(repairWorkspace(), { code: 'EMFILE' });
   `]);
 }
+// Leading hyphens are valid workspace names, including in the CLI-backed API.
+{
+  const manifest = { name: 'dashboard', private: true, dependencies: { host: '^1' } };
+  const candidate = version => JSON.stringify({
+    lockfileVersion: '9.0',
+    settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
+    importers: { '.': {}, '-app': { dependencies: { host: { specifier: '^1', version } } } },
+    packages: { ['host@' + version]: { resolution: { integrity: 'sha512-host' } } },
+    snapshots: { ['host@' + version]: {} },
+  });
+  mkdirSync(join(source, '-app'));
+  writeFileSync(join(source, '-app/package.json'), JSON.stringify(manifest));
+  writeFileSync(join(source, 'pnpm-workspace.yaml'), 'packages: ["-app"]\npmOnFail: ignore\n');
+  writeFileSync(join(source, 'pnpm-lock.yaml'), candidate('1.0.0'));
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'in-range update');
+  writeFileSync(join(source, 'pnpm-lock.yaml'), candidate('1.1.0'));
+  const options = { cwd: source, keepInstalled: [{ importer: '-app', name: 'host' }] };
+  const plan = await api.planWorkspaceConvergence('HEAD', options);
+  assert.equal(plan.yaml, await api.convergeWorkspace('HEAD', options));
+  assert.equal((await (await parse(plan.yaml)).document('project')).importers['-app'].dependencies.host.version, '1.1.0');
+}
+
 // Exercise the executable shim installed by the consumer's package manager.
 function launch(flag) {
   if (process.platform === 'win32') {

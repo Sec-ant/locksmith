@@ -235,22 +235,34 @@ pub(crate) fn converge_upgrade(
     baseline: &Lockfile,
     installed: &Lockfile,
     context: &MergeContext<'_>,
+    keep_installed: &BTreeSet<(String, String)>,
     lockfile_dir: Option<&std::path::Path>,
 ) -> Result<Lockfile, LockfileError> {
     use sha2::{Digest, Sha256};
     let mut current = std::borrow::Cow::Borrowed(installed);
     let mut seen = BTreeSet::new();
     loop {
-        let next = resolve_sources(
+        let mut next = resolve_sources(
             [baseline, baseline, &current],
             context,
-            Bootstrap::Migration,
+            Bootstrap::Migration(keep_installed),
             None,
             directories::Inputs {
                 lockfile_dir,
                 read_linked: None,
             },
         )?;
+        // A retained v9 instance has no v13 wire roles. Carry the same
+        // bindings the writer derives before comparing successive graphs.
+        if let Some(roles) = next.peer_selections(DocumentKind::Project) {
+            let keys = graph::section(next.project().expect("migrated project"), "snapshots")
+                .into_iter()
+                .flat_map(|snapshots| snapshots.keys())
+                .filter(|key| key.contains('(') && !roles.contains_key(*key))
+                .cloned()
+                .collect::<Vec<_>>();
+            next.record_projected_peers(&keys)?;
+        }
         if next.documents_equal(&current) {
             return Ok(next);
         }
@@ -270,7 +282,7 @@ pub(crate) fn converge_upgrade(
 
 enum Bootstrap<'a> {
     Select(MergeSelection<'a>),
-    Migration,
+    Migration(&'a BTreeSet<(String, String)>),
     ProjectOnly(Option<[&'a Value; 3]>),
 }
 
@@ -309,7 +321,11 @@ fn resolve_sources(
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("resolve_sources");
     let repair = matches!(bootstrap, Bootstrap::ProjectOnly(_));
-    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration);
+    let keep_installed = match bootstrap {
+        Bootstrap::Migration(keep) => Some(keep),
+        _ => None,
+    };
+    let prefer_baseline = keep_installed.is_some();
     if !repair && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
@@ -328,7 +344,7 @@ fn resolve_sources(
     let original = project_documents(locks)?;
     let (docs, selected) = match bootstrap {
         Bootstrap::Select(selection) => (original, selection.bootstrap),
-        Bootstrap::Migration => (original, Some(Source::Theirs as usize)),
+        Bootstrap::Migration(_) => (original, Some(Source::Theirs as usize)),
         Bootstrap::ProjectOnly(projects) => (projects.unwrap_or(original), None),
     };
     let mut order = [
@@ -367,7 +383,8 @@ fn resolve_sources(
                 .ok_or(error)?,
         }
     };
-    let resolved_metadata = metadata::resolve(docs, order, settings_source, context)?;
+    let resolved_metadata =
+        metadata::resolve(docs, order, settings_source, context, keep_installed)?;
     let metadata = resolved_metadata.document;
     let catalogs = resolved_metadata.catalogs;
     if prefer_baseline {
@@ -532,7 +549,7 @@ fn resolve_sources(
         )?;
         #[cfg(feature = "bench-profile")]
         drop(assembly_span);
-        finalize_project(
+        let peer_updates = finalize_project(
             &mut output,
             context,
             &sources,
@@ -550,6 +567,7 @@ fn resolve_sources(
             documents,
             &[locks[target], locks[context.target.other_index()], locks[0]],
         );
+        result.apply_project_peer_updates(peer_updates);
         if repair && schema::is_v13(result.project().expect("assembled project")) {
             let (updates, merged, invalid) = {
                 let doc = result.project().expect("assembled project");
@@ -669,7 +687,7 @@ fn resolve_sources(
         result.checked_graph(DocumentKind::Project, Some(context.configuration))?;
         Ok(result)
     };
-    let mut preferences = preference::Preferences::default();
+    let mut preferences = preference::Preferences::initial(&bootstrap);
     let retry_indices = std::cell::OnceCell::new();
     let branches = docs;
     let mut range_failure = None;
@@ -707,7 +725,7 @@ fn resolve_sources(
             sources
                 .sibling_declarations
                 .set(SiblingDeclarations::Enabled);
-            preferences = preference::Preferences::default();
+            preferences = preference::Preferences::initial(&bootstrap);
             continue;
         }
         return Err(explain_attempts(error, range_failure));
@@ -838,7 +856,7 @@ fn finalize_project(
     branch_order: [usize; 3],
     directories: directories::Inputs<'_>,
     shared: Option<&mut SharedRootEdits>,
-) -> Result<(), AttemptError> {
+) -> Result<crate::lockfile::PeerUpdates, AttemptError> {
     let docs: [&Value; 3] = std::array::from_fn(|i| sources.inputs[i].document);
     metadata::retain_used_catalogs(output);
     crate::model::catalog::record_linked_catalogs(
@@ -851,6 +869,7 @@ fn finalize_project(
         }),
     );
     dedupe::reconcile(output, sources)?;
+    let mut peer_updates = Vec::new();
     if !sources.repair {
         let mut branches = [Source::Ours as usize, Source::Theirs as usize];
         branches.sort_by_key(|side| branch_order.iter().position(|ordered| ordered == side));
@@ -902,7 +921,8 @@ fn finalize_project(
                 },
             },
         )? {
-            *output = reconciled;
+            *output = reconciled.document;
+            peer_updates = reconciled.selections;
         }
     }
     // pnpm omits empty graph sections, including when a frozen install writes
@@ -959,7 +979,7 @@ fn finalize_project(
     for (id, value) in context.manifests {
         manifest::check(&overrides, id, Some(value), "merged")?;
     }
-    Ok(())
+    Ok(peer_updates)
 }
 
 fn opaque(specifier: &str) -> bool {

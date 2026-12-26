@@ -231,5 +231,6 @@ pub(crate) fn preserve_local_providers(
                 config,
             )?;
         }
+        result.reconcile_forwarded_peers(sources);
     }
 }

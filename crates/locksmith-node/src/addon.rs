@@ -178,12 +178,27 @@ pub fn converge(
     job(move || {
         let changes: Changes = decode(changes)?;
         let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
-        let canonical = options.canonical;
-        let (lock, pnpm_major) = options.apply(inputs, &changes)?;
-        lock.to_yaml(FormatOptions {
-            canonical,
-            pnpm_major,
-        })
+        options.apply(inputs, &changes, false).map(|(yaml, _)| yaml)
+    })
+}
+
+/// Return the selected YAML and its decision report.
+#[napi]
+pub fn plan_convergence(
+    baseline: Either<String, &ParsedLockfile>,
+    candidate: Either<String, &ParsedLockfile>,
+    changes: Value,
+    options: Option<Value>,
+) -> AsyncTask<Job<BTreeMap<String, Value>>> {
+    let inputs = [baseline, candidate].map(Input::from);
+    job(move || {
+        let changes: Changes = decode(changes)?;
+        let options: Converge = decode(options.unwrap_or_else(|| json!({})))?;
+        let (yaml, report) = options.apply(inputs, &changes, true)?;
+        Ok(BTreeMap::from([
+            ("yaml".into(), Value::String(yaml)),
+            ("report".into(), json!(report)),
+        ]))
     })
 }
 

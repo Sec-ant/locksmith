@@ -22,6 +22,7 @@ mod override_installs;
 mod peer_alias_installs;
 mod peer_upgrades;
 mod scoped_installs;
+mod stable_selection;
 mod workspace_installs;
 mod workspace_peer_installs;
 

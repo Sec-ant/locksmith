@@ -524,6 +524,13 @@ fn repair_write_guards_dirty_worktree_and_repair_check_names_commit() {
         "uncommitted worktree edit\n"
     );
 
+    // A repair from Git can reconstruct a missing worktree lockfile.
+    let path = repo.0.path().join("pnpm-lock.yaml");
+    fs::remove_file(&path).unwrap();
+    let restored = repo.cmd(CLI, &["repair", "HEAD", "--write"]);
+    assert!(restored.status.success(), "{}", report(&restored));
+    assert_eq!(graph(&fs::read(&path).unwrap()), graph(original.as_bytes()));
+
     // Matching worktree allows --write in place and preserves file permissions.
     repo.write("pnpm-lock.yaml", &damaged.to_string());
     #[cfg(unix)]

@@ -463,3 +463,68 @@ fn a_new_subtree_uses_the_minimum_number_of_added_peer_snapshots() {
         .check_minimum();
     }
 }
+
+/// A provider release is always available, but its plugin context may be
+/// missing. Enumerate *whole assignments* and minimize the number of new
+/// plugin instances before applying the documented version preference.
+#[test]
+fn stable_assignments_minimize_new_instances_across_every_installation_history() {
+    use locksmith::{ConvergeStrategy, Convergence};
+    let host = ["1.0.0", "1.1.0", "1.2.0"];
+    let before = json!({"dependencies":{"host":"0.9.0","plugin":"1.0.0"}});
+    let after = json!({"dependencies":{"host":"^1","plugin":"1.0.0"}});
+    let edits = [change("editor", &before, &after)];
+    for mask in 1u8..8 {
+        let witnessed = |i: usize| mask & (1 << i) != 0;
+        let make = |chosen: Option<usize>| {
+            let mut doc = json!({"lockfileVersion":"9.0","importers":{},"packages":{
+                "plugin@1.0.0":{"resolution":{"integrity":"sha512-plugin"},"peerDependencies":{"host":"*"}}
+            },"snapshots":{}});
+            for (i, id) in ["b", "c", "d", "editor"].into_iter().enumerate() {
+                let pin = if id == "editor" {
+                    chosen.map_or("0.9.0", |j| host[j])
+                } else {
+                    host[i]
+                };
+                let range = if id == "editor" && chosen.is_some() {
+                    "^1"
+                } else {
+                    pin
+                };
+                let mut deps = json!({"host":{"specifier":range,"version":pin}});
+                doc["packages"][format!("host@{pin}")] =
+                    json!({"resolution":{"integrity":format!("sha512-v{pin}")}});
+                doc["snapshots"][format!("host@{pin}")] = json!({});
+                if id == "editor" || witnessed(i) {
+                    let instance = format!("1.0.0(host@{pin})");
+                    deps["plugin"] = json!({"specifier":"1.0.0","version":instance});
+                    doc["snapshots"][format!("plugin@{instance}")] =
+                        json!({"dependencies":{"host":pin}});
+                }
+                doc["importers"][id] = json!({"dependencies":deps});
+            }
+            parse(doc)
+        };
+        let base = make(None);
+        let winner = (0..host.len()).filter(|&i| witnessed(i)).max().unwrap();
+        for installed in 0..host.len() {
+            let output =
+                Convergence::new(&base, &make(Some(installed)), &edits, Default::default())
+                    .strategy(ConvergeStrategy::Stable)
+                    .resolve()
+                    .unwrap();
+            let graph = output.project().unwrap();
+            let deps = &graph["importers"]["editor"]["dependencies"];
+            assert_eq!(
+                deps["host"]["version"], host[winner],
+                "mask {mask}, installed {installed}"
+            );
+            let key = format!("plugin@{}", deps["plugin"]["version"].as_str().unwrap());
+            assert_eq!(
+                graph["snapshots"][key]["dependencies"]["host"],
+                host[winner]
+            );
+            assert!(output.documents_equal(&make(Some(winner))));
+        }
+    }
+}

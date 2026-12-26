@@ -91,6 +91,24 @@ pnpm exec locksmith converge origin/main --write
 
 `converge` keeps the changes your edit requires and restores earlier versions and peer bindings wherever the new declarations still accept them. Both the baseline lockfile and the installed lockfile must match the manifests and settings they came from. Convergence includes generated workspace members that match the workspace globs and appear in either lockfile. When Git has no earlier manifest for an importer, the baseline importer supplies its post-override specifiers. Use `--verbose` to compare the number of new snapshots and package releases before and after convergence, including how many new snapshots use a release already in the baseline. Use `--check` in CI to exit with `1` if the lockfile can be converged further. See the [convergence design](/docs/design.md#4-converge) for selection rules and a worked example.
 
+### Review what changed
+
+```sh
+pnpm exec locksmith converge HEAD --diff --explain
+pnpm exec locksmith converge HEAD --check --report decisions.json
+```
+
+`--diff` compares the installed file with the proposed file. `--explain` also shows what survives relative to the baseline, including dependency changes when the diff is empty. It writes a summary to stderr. `--report FILE` writes a separate versioned JSON report. `--json` prints both the proposed YAML and the report as `{ yaml, report }` instead of the usual YAML.
+
+A changed range can exclude the old version while allowing several replacements. By default locksmith follows the installed choice in that case. To compare compatible assignments already present in the graph, use `--strategy stable`. It can change an in-range version. Review the result before writing.
+
+```sh
+pnpm exec locksmith converge HEAD --strategy stable --explain --diff
+pnpm exec locksmith converge HEAD --keep-installed apps/web:react --write
+```
+
+Use `--keep-installed IMPORTER:DEPENDENCY` for an intentional direct update, such as a lockfile-only upgrade that leaves the declared range unchanged. Repeat it to protect more edges. Use `.` for the workspace root. For a catalog dependency, the request also keeps its installed catalog entry. Other consumers follow that entry when the project's pnpm version requires it. See [selection and reporting](/docs/design.md#selection-and-reporting) for the search limits and what the evidence establishes.
+
 ## Repair an already merged lockfile
 
 A clean Git text merge can still leave duplicate records, stale importer declarations, or references to missing snapshots. From the workspace root, repair the committed lockfile (`HEAD` by default, or pass a Git `[REF]`):
@@ -180,6 +198,8 @@ const yaml = await convergeWorkspace('origin/main', { cwd: process.cwd() })
 
 `convergeWorkspace(ref, options?)` compares a Git ref against an installed worktree. `repairWorkspace(ref?, options?)` repairs a committed lockfile (`HEAD` by default). Both accept `cwd`, `signal`, `allowNetwork`, `noOrphans`, and `canonical`. `inspectWorkspace({ cwd?, signal? })` inspects a workspace on disk, and `getCliPath()` returns the bundled CLI executable path.
 
+For a proposal with its report, call `planWorkspaceConvergence(ref, options?)` or `planConvergence(baseline, candidate, changes, options?)`. Both return a promise for `{ yaml, report }`. These functions and their YAML-only counterparts accept `strategy: 'stable'` and `keepInstalled: [{ importer: 'apps/web', name: 'react' }]`.
+
 For in-memory work, `merge(base, ours, theirs, context?, options?)`, `converge(baseline, candidate, changes, options?)`, `repair(yaml, context)`, `validate(lock, options?)`, `inspect(lock, options?)`, `inspectPeers(lock, options?)`, `dependencyClosure(lock, importer, options?)`, and `lockfile.toYaml(options?)` call the Rust engine directly. Supply workspace manifests, effective pnpm settings, patch contents, and registry evidence in the context. Pass raw YAML to contextual `merge` or `repair` to allow duplicate-key recovery. `FormatOptions` and `ValidateOptions` accept `canonical` and `pnpmMajor`, and `validate` also accepts `noOrphans`. Pass `{ pnpmVersion: "12.30.1" }` to `parse`, `validate`, or `dependencyClosure` to select patch rules before decoding compact references.
 
 For contextual `merge`, `configurations` describes the base, ours, and theirs inputs in that order. If a branch was installed with a different pnpm version from its bootstrap pin, set `packageManager` in that branch's entry. The separate `configuration` describes the final workspace.
@@ -195,6 +215,8 @@ Use `parse(yaml)` to reuse a parsed lockfile across calls. In-memory errors expo
 Add the library with `cargo add es-locksmith` and import it as `locksmith` ([crates.io](https://crates.io/crates/es-locksmith)).
 
 Rust callers invoke `merge`, `converge`, `repair`, `Lockfile::validate`, `inspect`, and `inspect_peers` on in-memory inputs, with `FormatOptions` and `ValidateOptions` controlling canonical formatting and orphan checks. Use `Lockfile::parse_for_pnpm(yaml, Some(&version))?` to select patch rules before decoding a standalone lockfile. Use `lock.with_pnpm_version(&version)?` to change the selection on an existing handle. Callers supply manifests, workspace configuration, and optional registry metadata. The library performs no I/O.
+
+Use `Convergence::new(&baseline, &candidate, &changes, options)` to configure `.strategy(ConvergeStrategy::Stable)` or `.keep_installed("apps/web", "react")`. Call `.plan()?` for a `ConvergePlan` containing the lockfile and report, or `.resolve()?` for the lockfile alone.
 
 Use `converge_in` with `FileRoots` to compare absolute `file:` selectors with pins relative to the lockfile directory. Providing the home directory also allows matching transitive `~/` selectors on pnpm 9–10, 11.x before 11.29, and 12.x before 12.23. The CLI supplies these directories automatically.
 

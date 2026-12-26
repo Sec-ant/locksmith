@@ -342,6 +342,7 @@ impl RepairInput {
             [0, 1, 2],
             0,
             &evidence.merge_context(sources.map(|(_, cfg)| cfg)),
+            None,
         )?;
         resolve::metadata::check_repair_configuration(
             doc,

@@ -1,11 +1,13 @@
 //! Read lockfiles for the CLI and Git driver and atomically persist their results.
-use crate::status::Result;
+use crate::status::{Result, UsageError};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use locksmith::{Lockfile, LockfileError, MergeInput};
 use std::{
     error::Error,
+    ffi::OsStr,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     thread,
 };
 use tempfile::Builder;
@@ -185,10 +187,263 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Bind all requested paths together. Recheck the full set before each rename.
+pub(super) struct ConvergenceOutputs {
+    lock: WriteTarget,
+    output: Option<WriteTarget>,
+    report: WriteTarget,
+}
+
+impl ConvergenceOutputs {
+    pub(super) fn resolve(lock: &Path, output: Option<&Path>, report: &Path) -> Result<Self> {
+        Ok(Self {
+            lock: WriteTarget::resolve(lock)?,
+            output: output.map(WriteTarget::resolve).transpose()?,
+            report: WriteTarget::resolve(report)?,
+        })
+    }
+
+    fn check_owners(&self) -> Result<()> {
+        self.report.check_owner()?;
+        if let Some(output) = &self.output {
+            output.check_owner()?;
+        }
+        // A workspace operation may have retargeted the live lock to the
+        // report or output path while the file was being staged.
+        self.lock.check_owner()
+    }
+
+    pub(super) fn write_report(&self, bytes: &[u8]) -> Result<()> {
+        let distinct: &[&WriteTarget] = match &self.output {
+            Some(output) => &[&self.lock, output],
+            None => &[&self.lock],
+        };
+        self.report.publish(bytes, distinct, || self.check_owners())
+    }
+
+    pub(super) fn write_yaml(
+        &self,
+        bytes: &[u8],
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let target = self.output.as_ref().unwrap_or(&self.lock);
+        target.publish(bytes, &[], || {
+            verify()?;
+            self.check_owners()
+        })
+    }
+}
+
+/// Rechecking the requested name never redirects the bound rename.
+struct WriteTarget {
+    requested: PathBuf,
+    path: PathBuf,
+    directory: Dir,
+}
+
+impl WriteTarget {
+    fn resolve(requested: &Path) -> Result<Self> {
+        let resolved = resolve_write_target(requested)?;
+        let path = if resolved.try_exists()? {
+            fs::canonicalize(&resolved)?
+        } else {
+            let parent = resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::canonicalize(parent)?.join(resolved.file_name().ok_or("expected a file name")?)
+        };
+        let parent = path.parent().ok_or("expected a file")?;
+        let directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+        Ok(Self {
+            requested: requested.to_owned(),
+            path,
+            directory,
+        })
+    }
+
+    fn name(&self) -> &OsStr {
+        self.path.file_name().expect("resolved output file")
+    }
+
+    fn same_directory(&self, other: &Self) -> io::Result<bool> {
+        use cap_fs_ext::MetadataExt;
+        let a = self.directory.dir_metadata()?;
+        let b = other.directory.dir_metadata()?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    /// A replacement can have identical bytes and still point to another file.
+    fn check_owner(&self) -> Result<()> {
+        let current = Self::resolve(&self.requested)?;
+        if self.path != current.path || !self.same_directory(&current)? {
+            return Err(format!(
+                "{} changed its destination during convergence",
+                self.requested.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Use a private sibling directory to stage the actual basename. The
+    /// filesystem can identify aliases even when neither final name exists.
+    /// All creation, lookup, cleanup and publication use the bound directory.
+    fn publish(
+        &self,
+        bytes: &[u8],
+        distinct: &[&Self],
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let options = &mut DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use cap_std::fs::DirBuilderExt;
+            options.mode(0o700);
+        }
+        // Builder supplies a random name and retries collisions. Cleanup is
+        // relative to the open parent, never an ambient temporary path.
+        let scratch = Builder::new().disable_cleanup(true).make_in(".", |path| {
+            self.directory
+                .create_dir_with(path.file_name().unwrap(), options)
+        })?;
+        let name = scratch.path().file_name().unwrap();
+        let result = self.publish_in(name, bytes, distinct, verify);
+        let cleanup = self.directory.remove_dir(name);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    fn publish_in(
+        &self,
+        stage_name: &OsStr,
+        bytes: &[u8],
+        distinct: &[&Self],
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let stage = self.directory.open_dir(stage_name)?;
+        let name = self.name();
+        // Create a normal file, including on Windows. A named tempfile retains
+        // FILE_ATTRIBUTE_TEMPORARY if published via a directory-relative rename.
+        let file = stage.open_with(name, OpenOptions::new().write(true).create_new(true))?;
+        let result = self
+            .stage_file(&stage, file, bytes, distinct)
+            .and_then(|()| {
+                // Recheck after the potentially long write, just before publication.
+                verify()?;
+                stage.rename(name, &self.directory, name)?;
+                Ok(())
+            });
+        if result.is_err() {
+            stage.remove_file(name)?;
+        }
+        result
+    }
+
+    fn stage_file(
+        &self,
+        stage: &Dir,
+        mut file: cap_std::fs::File,
+        bytes: &[u8],
+        distinct: &[&Self],
+    ) -> Result<()> {
+        let name = self.name();
+        for other in distinct {
+            if self.same_directory(other)? && stage.try_exists(other.name())? {
+                return Err(UsageError(
+                    "--report needs a separate file from the lockfile and --output".into(),
+                )
+                .into());
+            }
+        }
+        if self.directory.try_exists(name)? {
+            let permissions = self.directory.symlink_metadata(name)?.permissions();
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(bytes)?;
+        Ok(())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn publishing_a_checked_destination_never_follows_a_retargeted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        let link = dir.path().join("report");
+        let checked = dir.path().join("decisions.json");
+        fs::write(&lock, "original lock").unwrap();
+        symlink(&checked, &link).unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, None, &link).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&lock, &link).unwrap();
+        assert!(targets.write_report(b"report").is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"original lock");
+        assert!(!checked.exists());
+    }
+
+    #[test]
+    fn retargeting_the_workspace_lock_invalidates_an_in_place_write_even_for_equal_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        let old = dir.path().join("old.yaml");
+        let other = dir.path().join("other.yaml");
+        for file in [&old, &other] {
+            fs::write(file, "same").unwrap();
+        }
+        symlink(&old, &lock).unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, None, &other).unwrap();
+        fs::remove_file(&lock).unwrap();
+        symlink(&other, &lock).unwrap();
+        assert!(targets.write_report(b"report").is_err());
+        assert!(targets.write_yaml(b"new", || Ok(())).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"same");
+        assert_eq!(fs::read(&lock).unwrap(), b"same");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_separate_output_cannot_replace_a_lock_redirected_after_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        let output = dir.path().join("selected.yaml");
+        let report = dir.path().join("report.json");
+        fs::write(&lock, "original").unwrap();
+        fs::write(&output, "replacement").unwrap();
+        let targets = ConvergenceOutputs::resolve(&lock, Some(&output), &report).unwrap();
+        targets.write_report(b"{}").unwrap();
+        fs::remove_file(&lock).unwrap();
+        symlink(&output, &lock).unwrap();
+        assert!(targets.write_yaml(b"proposal", || Ok(())).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"replacement");
+        assert_eq!(fs::read(&report).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_replaced_report_directory_invalidates_both_publications() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pnpm-lock.yaml");
+        fs::write(&lock, "original").unwrap();
+        let parent = dir.path().join("out");
+        fs::create_dir(&parent).unwrap();
+        let output = parent.join("result");
+        let targets = ConvergenceOutputs::resolve(&lock, None, &output).unwrap();
+        let moved = dir.path().join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(&output, "replacement").unwrap();
+        assert!(targets.write_report(b"report").is_err());
+        assert!(targets.write_yaml(b"proposal", || Ok(())).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"original");
+        assert_eq!(fs::read(&output).unwrap(), b"replacement");
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    }
 
     #[test]
     fn write_atomic_follows_dangling_symlink_chains_and_rejects_cycles() {

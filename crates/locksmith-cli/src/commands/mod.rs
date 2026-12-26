@@ -69,30 +69,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                 )
             }
         },
-        Command::Converge(args) => {
-            let (original, result, pnpm_major) = converge::run(
-                &args.reference,
-                args.allow_network,
-                args.no_orphans,
-                workspace_root,
-                ui,
-            )?;
-            let yaml = result.to_yaml(locksmith::FormatOptions {
-                canonical: args.canonical,
-                pnpm_major,
-            })?;
-            emit_transformed(
-                &original,
-                &yaml,
-                "a/pnpm-lock.yaml",
-                "b/pnpm-lock.yaml",
-                Path::new("pnpm-lock.yaml"),
-                &args.output_mode,
-                "pnpm-lock.yaml would change after converge (re-run with --diff to inspect or --write to apply)",
-                None,
-                ui,
-            )
-        }
+        Command::Converge(args) => converge::run(&args, workspace_root, ui),
         Command::Repair(args) => {
             let standalone = args.context.is_some()
                 && args
@@ -150,6 +127,7 @@ pub(super) fn run(command: Command, workspace_root: Option<&Path>, ui: &Ui) -> R
                 "repaired/pnpm-lock.yaml",
                 target,
                 &args.output_mode,
+                None,
                 &check_msg,
                 repair_ref,
                 ui,
@@ -208,6 +186,7 @@ fn emit_transformed(
     new_label: &str,
     default_target: &Path,
     mode: &OutputModeArgs,
+    checked: Option<crate::lockfiles::ConvergenceOutputs>,
     check_message: &str,
     repair_ref: Option<&str>,
     ui: &Ui,
@@ -226,7 +205,10 @@ fn emit_transformed(
         }
         return Ok(());
     }
-    if mode.write {
+    let verify = || -> Result<()> {
+        if !mode.write {
+            return Ok(());
+        }
         match fs::read_to_string(default_target) {
             Ok(worktree) if worktree != original => {
                 let source = repair_ref
@@ -239,12 +221,28 @@ fn emit_transformed(
                 .into());
             }
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // Only a repair from Git has a source independent of this file.
+            Err(e) if e.kind() == ErrorKind::NotFound && repair_ref.is_some() => {}
             Err(e) => return Err(format!("{}: {e}", default_target.display()).into()),
         }
-        write_atomic(default_target, yaml.as_bytes())?;
-        ui.verbose(format!("updated {}", default_target.display()));
-        return Ok(());
+        Ok(())
+    };
+    let action = if mode.write { "updated" } else { "wrote" };
+    if let Some(path) = mode
+        .output
+        .as_deref()
+        .or(mode.write.then_some(default_target))
+    {
+        match &checked {
+            Some(targets) => targets.write_yaml(yaml.as_bytes(), verify)?,
+            None => {
+                verify()?;
+                write_atomic(path, yaml.as_bytes())?;
+            }
+        }
+        ui.verbose(format!("{action} {}", path.display()));
+        Ok(())
+    } else {
+        emit_yaml(yaml, None, ui)
     }
-    emit_yaml(yaml, mode.output.as_deref(), ui)
 }
