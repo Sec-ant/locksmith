@@ -211,3 +211,108 @@ fn a_format_migration_splits_shared_peer_chains_only_for_the_requested_project()
         }
     }
 }
+
+#[test]
+fn explicit_updates_keep_their_catalog_release_and_only_couple_consumers_that_require_it() {
+    use locksmith::{ConvergeOptions, WorkspaceConfig};
+    for (runner, alias, shared) in [
+        ("11.28.5", false, true),
+        ("11.28.5", true, false),
+        ("12.30.1", true, true),
+        ("12.30.1", false, true),
+    ] {
+        let target = if alias { "@scope/real" } else { "tool" };
+        let range = if alias { "npm:@scope/real@^1" } else { "^1" };
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"catalog":{"tool":range},"catalogs":{"independent":{"tool":range}}}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&config),
+            configuration: Some(&config),
+            no_orphans: true,
+            ..Default::default()
+        };
+        let shared_manifest = json!({"dependencies":{"tool":"catalog:"}});
+        let other_manifest = json!({"devDependencies":{"tool":"catalog:independent"}});
+        let changes = [
+            change(".", &shared_manifest, &shared_manifest),
+            change("app", &shared_manifest, &shared_manifest),
+            change("other", &other_manifest, &other_manifest),
+        ];
+        let pin = |v: &str| {
+            if alias {
+                format!("{target}@{v}")
+            } else {
+                v.into()
+            }
+        };
+        let make = |version: &str| {
+            let record = json!({"specifier":range,"version":version});
+            let consumer = json!({"specifier":"catalog:","version":pin(version)});
+            parse(json!({
+                "lockfileVersion":"9.0",
+                "catalogs":{"default":{"tool":record},"independent":{"tool":record}},
+                "importers":{
+                    ".":{"dependencies":{"tool":consumer}},
+                    "app":{"dependencies":{"tool":consumer}},
+                    "other":{"devDependencies":{"tool":{"specifier":"catalog:independent","version":pin(version)}}}
+                },
+                "packages":{format!("{target}@{version}"):{"resolution":{"integrity":format!("sha512-{version}")}}},
+                "snapshots":{format!("{target}@{version}"):{}}
+            }))
+        };
+        let base = make("1.0.0");
+        let installed = make("1.1.0");
+        let solve = |input: &Lockfile| {
+            Convergence::new(&base, input, &changes, options)
+                .keep_installed(".", "tool")
+                .resolve()
+                .unwrap()
+        };
+        let normal = Convergence::new(&base, &installed, &changes, options)
+            .resolve()
+            .unwrap();
+        assert_eq!(
+            normal.project().unwrap()["catalogs"],
+            base.project().unwrap()["catalogs"]
+        );
+        let plan = Convergence::new(&base, &installed, &changes, options)
+            .keep_installed(".", "tool")
+            .plan()
+            .unwrap();
+        assert_eq!(plan.report.converged.catalog_changes, 1);
+        assert!(
+            plan.report
+                .groups
+                .iter()
+                .flat_map(|group| &group.decisions)
+                .any(|d| d.path == ["catalogs", "default", "tool", "version"]
+                    && d.kind == locksmith::DecisionKind::Choice)
+        );
+        let chosen = plan.lockfile;
+
+        let doc = chosen.project().unwrap();
+        assert_eq!(
+            doc["importers"]["."]["dependencies"]["tool"]["version"],
+            pin("1.1.0")
+        );
+        assert_eq!(
+            doc["catalogs"]["default"]["tool"]["version"], "1.1.0",
+            "{runner} {range}"
+        );
+        let sibling = if shared { "1.1.0" } else { "1.0.0" };
+        assert_eq!(
+            doc["importers"]["app"]["dependencies"]["tool"]["version"],
+            pin(sibling),
+            "{runner} {range}"
+        );
+        assert_eq!(doc["catalogs"]["independent"]["tool"]["version"], "1.0.0");
+        assert_eq!(
+            doc["importers"]["other"]["devDependencies"]["tool"]["version"],
+            pin("1.0.0")
+        );
+        assert!(solve(&chosen).documents_equal(&chosen));
+    }
+}

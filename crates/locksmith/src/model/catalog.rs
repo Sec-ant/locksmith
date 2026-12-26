@@ -266,6 +266,23 @@ pub(crate) fn consumers(document: &Value) -> Consumers<'_> {
     consumers
 }
 
+/// An explicit update selects the installed header of the slot used by
+/// the final importer. The runner decides which other consumers share it.
+pub(crate) fn requested<'a>(
+    consumers: &Consumers<'_>,
+    catalog: &str,
+    name: &str,
+    keep: &'a std::collections::BTreeSet<(String, String)>,
+) -> Option<&'a str> {
+    keep.iter().find_map(|(id, alias)| {
+        (alias == name
+            && consumers
+                .get(&(catalog, name))
+                .is_some_and(|users| users.iter().any(|&(importer, _, _)| importer == id)))
+        .then_some(id.as_str())
+    })
+}
+
 /// Keep the source declaration when every catalog consumer uses a workspace
 /// link. A fresh optional tag can also select a member without a registry pin.
 pub(crate) fn record_linked_catalogs(

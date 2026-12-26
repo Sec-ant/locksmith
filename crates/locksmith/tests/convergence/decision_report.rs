@@ -1341,3 +1341,39 @@ fn a_peer_can_move_a_catalog_pin_without_changing_its_declaration() {
     assert_eq!(version.kind, DecisionKind::Required);
     assert!(version.reason.contains("plugin@1.0.0") && version.reason.contains("^1.1.0"));
 }
+
+#[test]
+fn a_new_alias_can_expose_an_unexplained_artifact_change_without_a_version_change() {
+    let make = |name: &str, digest: &str| {
+        let manifest = json!({"dependencies": {name:"npm:tool@1.0.0"}});
+        let lockfile = parse(json!({
+            "lockfileVersion":"9.0",
+            "importers":{".":{"dependencies":{name:{"specifier":"npm:tool@1.0.0","version":"tool@1.0.0"}}}},
+            "packages":{"tool@1.0.0":{"resolution":{"integrity":digest}}},
+            "snapshots":{"tool@1.0.0":{}}
+        }));
+        (manifest, lockfile)
+    };
+    let (before, base) = make("first", "sha512-first");
+    let (after, candidate) = make("next", "sha512-second");
+    let plan = Convergence::new(
+        &base,
+        &candidate,
+        &[change(".", &before, &after)],
+        Default::default(),
+    )
+    .plan()
+    .unwrap();
+    assert_eq!(plan.report.converged.packages_added, 0);
+    assert_eq!(plan.report.converged.artifact_changes, 1);
+    let digest = plan
+        .report
+        .groups
+        .iter()
+        .flat_map(|group| &group.decisions)
+        .find(|decision| decision.path == ["packages", "tool@1.0.0", "resolution", "integrity"])
+        .unwrap();
+    assert_eq!(digest.kind, DecisionKind::Unresolved);
+    assert_eq!(digest.baseline.as_deref(), Some("sha512-first"));
+    assert_eq!(digest.converged.as_deref(), Some("sha512-second"));
+}

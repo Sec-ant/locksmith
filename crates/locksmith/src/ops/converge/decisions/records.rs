@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{ConvergeDecision, ConvergeDelta, DecisionKind, Exposure, Group, Site, Source, shown};
 use crate::{
     Value,
-    model::{graph, pin, schema},
+    model::{catalog, graph, pin, schema},
     resolve,
 };
 
@@ -68,7 +68,15 @@ impl<'a> Record<'a> {
         } else if let Some(request) = keep {
             (
                 DecisionKind::Choice,
-                format!("The update requested for {request} preserves its installed distribution."),
+                if artifact {
+                    format!(
+                        "The update requested for {request} preserves its installed distribution."
+                    )
+                } else {
+                    format!(
+                        "The update requested for {request} selects the installed catalog release."
+                    )
+                },
             )
         } else if !artifact && key == "specifier" {
             (
@@ -76,7 +84,12 @@ impl<'a> Record<'a> {
                 "The workspace changed the catalog declaration.".to_owned(),
             )
         } else {
-            (DecisionKind::Unresolved,if artifact {"The selected release has different distribution evidence under the same key."}else{"The catalog selects this version. Its declaration alone does not establish uniqueness."}.to_owned())
+            let reason = if artifact {
+                "The selected release has different distribution evidence under the same key."
+            } else {
+                "The catalog selects this version. Its declaration alone does not establish uniqueness."
+            };
+            (DecisionKind::Unresolved, reason.to_owned())
         };
         // A URL, Git source or local directory can carry credentials or
         // private paths. Show which inputs agree without exposing locations.
@@ -205,13 +218,17 @@ pub(super) fn changes<'a>(
                 .flat_map(|obj| obj.keys().map(|n| (slot.as_str(), n.as_str())))
         })
         .collect();
+    let consumers = (!keep.is_empty() && !entries.is_empty()).then(|| catalog::consumers(docs[1]));
     let mut catalogs = BTreeMap::new();
     for (catalog, name) in entries {
         let rows = docs.map(|doc| doc["catalogs"][catalog].get(name));
         let mut record = Record::new(vec!["catalogs".into(), catalog.into(), name.into()]);
-        for field in ["specifier", "version"] {
-            record.field(field, rows, None, false);
-        }
+        let request = consumers
+            .as_ref()
+            .and_then(|users| catalog::requested(users, catalog, name, keep))
+            .map(|id| format!("{}:{}", shown(id), shown(name)));
+        record.field("specifier", rows, None, false);
+        record.field("version", rows, request.as_deref(), false);
         if !record.decisions.is_empty() {
             catalogs.insert((catalog, name), record);
         }

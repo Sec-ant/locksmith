@@ -321,7 +321,11 @@ fn resolve_sources(
     #[cfg(feature = "bench-profile")]
     let _span = crate::profile::span("resolve_sources");
     let repair = matches!(bootstrap, Bootstrap::ProjectOnly(_));
-    let prefer_baseline = matches!(bootstrap, Bootstrap::Migration(_));
+    let keep_installed = match bootstrap {
+        Bootstrap::Migration(keep) => Some(keep),
+        _ => None,
+    };
+    let prefer_baseline = keep_installed.is_some();
     if !repair && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
@@ -379,7 +383,8 @@ fn resolve_sources(
                 .ok_or(error)?,
         }
     };
-    let resolved_metadata = metadata::resolve(docs, order, settings_source, context)?;
+    let resolved_metadata =
+        metadata::resolve(docs, order, settings_source, context, keep_installed)?;
     let metadata = resolved_metadata.document;
     let catalogs = resolved_metadata.catalogs;
     if prefer_baseline {

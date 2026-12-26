@@ -228,7 +228,14 @@ pub(super) fn apply(
     };
     let mut output = base.clone();
     let catalog_roots = if catalogs_changed || catalog_evidence.identities_changed() {
-        rules::catalogs(&mut output, docs, configs, &affected, &catalog_evidence)?
+        rules::catalogs(
+            &mut output,
+            docs,
+            configs,
+            &affected,
+            &catalog_evidence,
+            inputs.keep_installed,
+        )?
     } else {
         RootChoices::new()
     };

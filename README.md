@@ -107,7 +107,7 @@ pnpm exec locksmith converge HEAD --strategy stable --explain --diff
 pnpm exec locksmith converge HEAD --keep-installed apps/web:react --write
 ```
 
-Use `--keep-installed IMPORTER:DEPENDENCY` for an intentional direct update, such as a lockfile-only upgrade that leaves the declared range unchanged. Repeat it to protect more edges. Use `.` for the workspace root. See [selection and reporting](/docs/design.md#selection-and-reporting) for the search limits and what the evidence establishes.
+Use `--keep-installed IMPORTER:DEPENDENCY` for an intentional direct update, such as a lockfile-only upgrade that leaves the declared range unchanged. Repeat it to protect more edges. Use `.` for the workspace root. For a catalog dependency, the request also keeps its installed catalog entry. Other consumers follow that entry when the project's pnpm version requires it. See [selection and reporting](/docs/design.md#selection-and-reporting) for the search limits and what the evidence establishes.
 
 ## Repair an already merged lockfile
 

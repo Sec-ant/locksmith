@@ -275,3 +275,138 @@ fn merging_a_sites_release_with_a_new_host_keeps_each_plugins_concrete_provider(
         }
     }
 }
+
+#[test]
+fn a_format_change_keeps_the_requested_catalog_slot_without_moving_a_namesake() {
+    for (target, selector) in [("tool", "^1"), ("actual", "npm:actual@^1")] {
+        let settings = json!({"catalog":{"tool":selector},"catalogs":{"other":{"tool":selector}}});
+        let version = "12.30.1".parse().unwrap();
+        let config = WorkspaceConfig::from_pnpm_version(&settings, &version).unwrap();
+        let graph = |compact: bool, release: &str| {
+            let mut catalogs = settings["catalogs"].clone();
+            let entry = json!({"specifier":selector,"version":release});
+            for slot in ["default", "other"] {
+                catalogs[slot]["tool"] = entry.clone();
+            }
+            let key = format!("{target}@{release}");
+            let reference = if target == "tool" { release } else { &key };
+            let mut projects = json!({".":{}});
+            for (id, spec) in [("a", "catalog:"), ("b", "catalog:"), ("c", "catalog:other")] {
+                projects[id]["dependencies"]["tool"] = if compact {
+                    json!(spec)
+                } else {
+                    json!({"specifier":spec,"version":reference})
+                };
+            }
+            if compact {
+                parse(json!({
+                    "lockfileVersion":"13.0",
+                    "settings":{"catalogs":catalogs,"autoDedupe":false,"autoInstallPeers":true,
+                        "dedupeInjectedDeps":true,"dedupePeerDependents":true,
+                        "excludeLinksFromLockfile":false,"linkWorkspacePackages":false},
+                    "projects":projects,"packages":{key:{"integrity":"sha512-test"}}
+                }))
+            } else {
+                parse(json!({
+                    "lockfileVersion":"9.0",
+                    "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+                    "catalogs":catalogs,"importers":projects,
+                    "packages":{&key:{"resolution":{"integrity":"sha512-test"}}},"snapshots":{&key:{}}
+                }))
+            }
+        };
+        let options = ConvergeOptions {
+            baseline_configuration: Some(&config),
+            configuration: Some(&config),
+            no_orphans: true,
+            ..Default::default()
+        };
+        let root = json!({});
+        let app = json!({"dependencies":{"tool":"catalog:"}});
+        let other = json!({"dependencies":{"tool":"catalog:other"}});
+        let changes = [
+            change(".", &root, &root),
+            change("a", &app, &app),
+            change("b", &app, &app),
+            change("c", &other, &other),
+        ];
+        for compact in [false, true] {
+            let base = graph(!compact, "1.0.0");
+            let installed = graph(compact, "1.1.0");
+            let request = || locksmith::Convergence::new(&base, &installed, &changes, options);
+            let original = request().resolve().unwrap();
+            assert_eq!(
+                original.project().unwrap()["catalogs"]["default"]["tool"]["version"],
+                "1.0.0"
+            );
+            let result = request().keep_installed("a", "tool").resolve().unwrap();
+            let doc = result.project().unwrap();
+            assert_eq!(doc["catalogs"]["default"]["tool"]["version"], "1.1.0");
+            assert_eq!(doc["catalogs"]["other"]["tool"]["version"], "1.0.0");
+            for (id, source) in [("a", &installed), ("b", &installed), ("c", &base)] {
+                assert_eq!(
+                    doc["importers"][id],
+                    source.project().unwrap()["importers"][id],
+                    "{selector}, {compact}, {id}"
+                );
+            }
+            let parsed = locksmith::Lockfile::parse_for_pnpm(
+                result.to_yaml(Default::default()).unwrap(),
+                Some(&version),
+            )
+            .unwrap();
+            assert!(result.documents_equal(&parsed));
+        }
+    }
+}
+
+#[test]
+fn a_runner_change_preserves_distinct_pins_of_a_shared_qualified_catalog_alias() {
+    let settings = json!({"catalog":{"tool":"npm:actual@^1"}});
+    let [before, after] = ["11.28.4", "11.28.5"]
+        .map(|v| WorkspaceConfig::from_pnpm_version(&settings, &v.parse().unwrap()).unwrap());
+    let options = ConvergeOptions {
+        baseline_configuration: Some(&before),
+        configuration: Some(&after),
+        no_orphans: true,
+        ..Default::default()
+    };
+    let graph = |a: &str, header: &str| {
+        let pin = |release| json!({"dependencies":{"tool":{"specifier":"catalog:","version":format!("actual@{release}")}}});
+        let mut doc = lock(
+            json!({".":{},"a":pin(a),"b":pin("1.0.0")}),
+            json!({"actual@1.0.0":{},format!("actual@{a}"): {}}),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["catalogs"] =
+            json!({"default":{"tool":{"specifier":"npm:actual@^1","version":header}}});
+        parse(doc)
+    };
+    let base = graph("1.0.0", "1.0.0");
+    let [old, new] = ["11.28.4", "11.28.5"].map(|v| json!({"packageManager":format!("pnpm@{v}")}));
+    let app = json!({"dependencies":{"tool":"catalog:"}});
+    let edits = [
+        change(".", &old, &new),
+        change("a", &app, &app),
+        change("b", &app, &app),
+    ];
+    for header in ["1.0.0", "1.1.0"] {
+        let installed = graph("1.1.0", header);
+        let request = || {
+            locksmith::Convergence::new(&base, &installed, &edits, options)
+                .keep_installed("a", "tool")
+        };
+        for choice in [request(), request().keep_installed("b", "tool")] {
+            let result = choice.resolve().unwrap();
+            for table in ["catalogs", "importers", "packages", "snapshots"] {
+                assert_eq!(
+                    result.project().unwrap()[table],
+                    installed.project().unwrap()[table],
+                    "{header}, {table}"
+                );
+            }
+        }
+    }
+}
