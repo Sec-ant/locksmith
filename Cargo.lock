@@ -122,9 +122,9 @@ dependencies = [
 
 [[package]]
 name = "brace-expansion"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0466e75f55342d0801e7f097cb4b37e6154f54e97e5deea03a63110b98bfa6e"
+checksum = "926935c346ed62de0bbae774584ea3bc2ca67a005035b9bd7772f4200c22a1ce"
 
 [[package]]
 name = "bumpalo"
