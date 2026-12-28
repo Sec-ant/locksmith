@@ -441,6 +441,12 @@ impl<'a> RunnerSemantics<'a> {
         self.major(12) && self.at_least((12, 30, 0))
     }
 
+    /// A grouped or per-patch unused policy can request removal from pnpm 12.31.
+    /// An unpinned workspace can declare this policy explicitly.
+    pub fn prunes_unused_rules(self) -> bool {
+        self.version.is_none() || self.major(12) && self.at_least((12, 31, 0))
+    }
+
     /// Encoding of patch records.
     pub fn patch_encoding(self) -> PatchEncoding {
         use node_semver::Identifier::{AlphaNumeric, Numeric};
@@ -524,6 +530,12 @@ impl<'a> RunnerSemantics<'a> {
     /// Default minimum publication age, in minutes.
     pub fn default_minimum_release_age(self) -> u64 {
         if self.major_at_least(11) { 1440 } else { 0 }
+    }
+
+    /// pnpm 12.31 checks every dated release and handles missing dates
+    /// only for the version selected from the registry.
+    pub fn checks_selected_release_time(self) -> bool {
+        self.major(12) && self.at_least((12, 31, 0))
     }
 
     /// Whether a fixed reference timestamp is available (12.23).

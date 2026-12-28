@@ -411,6 +411,143 @@ fn validate_detects_added_changed_and_removed_package_extensions() {
 }
 
 #[test]
+fn pruning_a_removed_patch_checks_the_surviving_files_and_policies() {
+    for (grouped, id) in [(true, "."), (false, "."), (false, "apps/web")] {
+        let repo = Repo::new();
+        let rootless = id != ".";
+        if rootless {
+            fs::remove_file(repo.0.path().join("package.json")).unwrap();
+        }
+        let manifest = |version: &str| {
+            repo.write(
+                &format!("{id}/package.json"),
+                &json!({"private":true,"dependencies":{"lib":version}}).to_string(),
+            )
+        };
+        manifest("1.0.0");
+        let before = if grouped {
+            json!({"unused":"prune","rules":{"lib@1.0.0":"old.patch","other":{"path":"other.patch","unused":"warn"}}})
+        } else {
+            json!({"lib@1.0.0":{"path":"old.patch","unused":"prune"}})
+        };
+        let after = if grouped {
+            json!({"unused":"prune","rules":{"other":{"path":"other.patch","unused":"warn"}}})
+        } else {
+            Value::Null
+        };
+        let workspace = |patches: &Value| {
+            let mut value = json!({"packages": if rootless {vec!["apps/*"]} else {vec![]}});
+            if !patches.is_null() {
+                value["patchedDependencies"] = patches.clone();
+            }
+            repo.write("pnpm-workspace.yaml", &value.to_string());
+        };
+        workspace(&before);
+        // pnpm hashes the normalized patch contents with SHA-256.
+        let hash = "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee";
+        repo.write("old.patch", "old\n");
+        repo.write("other.patch", "old\n");
+        let mut original = json!({"lockfileVersion":"9.0","settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "patchedDependencies":{"lib@1.0.0":hash},
+            "importers":{(id):{"dependencies":{"lib":{"specifier":"1.0.0","version":format!("1.0.0(patch_hash={hash})")}}}},
+            "packages":{"lib@1.0.0":{"resolution":{"integrity":"sha512-lib"}}},
+            "snapshots":{format!("lib@1.0.0(patch_hash={hash})"):{}}
+        });
+        let mut installed =
+            json!({"lockfileVersion":"9.0","settings":original["settings"],"importers":{(id):{}}});
+        if grouped {
+            original["patchedDependencies"]["other"] = hash.into();
+            installed["patchedDependencies"] = json!({"other":hash});
+        }
+        repo.write("pnpm-lock.yaml", &original.to_string());
+        repo.commit("install patched dependency");
+        for args in [&["validate", "--workspace"][..], &["repair", "--check"]] {
+            let out = repo.cmd(CLI, args);
+            assert!(out.status.success(), "{}", report(&out));
+        }
+        if grouped {
+            // The entry has its own warn policy, which overrides the group.
+            workspace(&json!({"unused":"prune","rules":{"lib@1.0.0":"old.patch"}}));
+            let out = repo.cmd(CLI, &["converge", "HEAD"]);
+            assert!(!out.status.success() && report(&out).contains("patchedDependencies"));
+            workspace(&json!({"unused":"ignore","rules":after["rules"]}));
+            let out = repo.cmd(CLI, &["converge", "HEAD"]);
+            assert!(!out.status.success() && report(&out).contains("patchedDependencies"));
+        }
+        workspace(&after);
+        let version = "2.0.0";
+        manifest(version);
+        installed["importers"][id]["dependencies"]["lib"] =
+            json!({"specifier":version,"version":version});
+        installed["packages"] = json!({"lib@2.0.0":{"resolution":{"integrity":"sha512-new"}}});
+        installed["snapshots"] = json!({"lib@2.0.0":{}});
+        repo.write("pnpm-lock.yaml", &installed.to_string());
+        fs::remove_file(repo.0.path().join("old.patch")).unwrap();
+        let result = repo.cmd(CLI, &["converge", "HEAD"]);
+        assert!(result.status.success(), "{}", report(&result));
+        assert_eq!(graph(&result.stdout), installed);
+        if grouped {
+            repo.write("other.patch", "changed");
+            let result = repo.cmd(CLI, &["converge", "HEAD"]);
+            assert!(!result.status.success() && report(&result).contains("other.patch"));
+        }
+    }
+}
+
+#[test]
+fn permission_pruning_only_allows_removing_unused_package_decisions() {
+    let repo = Repo::new();
+    repo.write(
+        "package.json",
+        r#"{"packageManager":"pnpm@12.31.0","dependencies":{"@scope/kept":"1.0.0"}}"#,
+    );
+    let setup = |rules: Value, builds: Value| {
+        let mut config = json!({"packages":[], "permissions":{"unused":"prune","rules":rules}});
+        if !builds.is_null() {
+            config["allowBuilds"] = builds;
+        }
+        repo.write("pnpm-workspace.yaml", &config.to_string());
+    };
+    let kept = json!({"@scope/kept":{"build":true}});
+    let stale = json!({"@scope/kept":{"build":true},"removed":{"skills":["guide"]}});
+    let old_builds = json!({"@scope/gone@1.0.0":false});
+    setup(stale.clone(), old_builds.clone());
+    let doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{"@scope/kept":{"specifier":"1.0.0","version":"1.0.0"}}}},
+        "packages":{"@scope/kept@1.0.0":{"resolution":{}}},"snapshots":{"@scope/kept@1.0.0":{}}});
+    repo.write(
+        "pnpm-lock.yaml",
+        &with_recorded_manager("12.31.0", &doc.to_string()),
+    );
+    repo.commit("permission decisions");
+    for (rules, builds, ok) in [
+        (kept.clone(), old_builds.clone(), true),
+        (stale, Value::Null, true),
+        (kept.clone(), Value::Null, true),
+        (json!({}), Value::Null, false),
+        (json!({"@scope/kept":{"build":false}}), Value::Null, false),
+        (kept.clone(), json!({"@scope/gone@1.0.0":true}), false),
+        (kept, json!({"added":true}), false),
+    ] {
+        setup(rules, builds);
+        let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+        assert_eq!(out.status.success(), ok, "{}", report(&out));
+    }
+    for (policy, value, expected) in [
+        ("prune", json!("set this to true or false"), true),
+        ("prune", json!("^1"), false),
+        ("warn", json!(true), false),
+    ] {
+        let mut config = json!({"packages":[],"permissions":{"unused":policy,"rules":{}},"allowBuilds":{"missing":value}});
+        repo.write("pnpm-workspace.yaml", &config.to_string());
+        repo.commit("configure workspace permissions");
+        config.as_object_mut().unwrap().remove("allowBuilds");
+        repo.write("pnpm-workspace.yaml", &config.to_string());
+        let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+        assert_eq!(out.status.success(), expected, "{}", report(&out));
+    }
+}
+
+#[test]
 fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
     let repo = Repo::new();
     let version = "12.30.1";

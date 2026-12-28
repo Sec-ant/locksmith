@@ -621,8 +621,11 @@ impl<'a> WorkspaceLinks<'a> {
         let relative = explicit_link
             .filter(|p| !p.starts_with('/'))
             .or_else(|| workspace.filter(|r| r.starts_with('.')));
-        let (target, range) = if let Some(path) = relative {
-            (Some(graph::linked_importer(importer, path)), "*")
+        let (target, package) = if let Some(path) = relative {
+            // A path names the directory directly, even for non-members.
+            let target = graph::linked_importer(importer, path);
+            let package = self.manifests.get(&target);
+            (target, package)
         } else {
             let (package, range) = if let Some(request) = workspace {
                 workspace_request(name, request)
@@ -638,43 +641,61 @@ impl<'a> WorkspaceLinks<'a> {
                 }
                 (name, range)
             };
-            let first = match self.by_name.get(package).map(Vec::as_slice) {
-                Some([id]) => Some((*id).to_owned()),
-                Some(_) => {
-                    return Err(missing(
-                        &["importers", importer, name],
-                        "workspace package name is ambiguous",
-                    ));
-                }
-                None => None,
-            };
-            (first, range)
-        };
-        let Some(target) = target else {
-            return Ok(None);
-        };
-        let package = self.manifests.get(&target);
-        let target = if relative.is_some() {
-            // Path specifiers link the declared directory, including non-members.
-            target
-        } else {
-            let Some(package) = package else {
+            let Some(ids) = self.by_name.get(package) else {
                 return Ok(None);
             };
-            let version = package["version"].as_str();
-            let fits = if workspace.is_some() {
+            let accepts = |member: &Value| {
+                if workspace.is_none() {
+                    return evidence.accepts(self.config, range, member);
+                }
+                let version = member["version"].as_str();
                 nonsemver_workspace_match(self.config, range, version, false).unwrap_or_else(|| {
                     matches!(range, "" | "*" | "^" | "~")
                         || self.config.version_matches(range, version)
                         || (!self.config.valid_range(range) && pin::is_dist_tag(range))
                 })
-            } else {
-                evidence.accepts(self.config, range, package)
             };
-            if !fits {
+            let mut matching = ids
+                .iter()
+                .copied()
+                .filter(|&id| accepts(&self.manifests[id]));
+            let Some(mut target) = matching.next() else {
                 return Ok(None);
+            };
+            // pnpm selects a version before checking duplicate directories.
+            // Exact text also wins for non-semver workspace versions.
+            let version = |id: &str| self.manifests[id]["version"].as_str().unwrap_or("0.0.0");
+            let rank = |v: &str| {
+                (
+                    v == range,
+                    crate::DependencyVersion::parse(v, self.config.runner_semantics()),
+                )
+            };
+            let mut duplicates = Vec::new();
+            for id in matching {
+                let (next, best) = (version(id), version(target));
+                if next == best {
+                    duplicates.push(id);
+                } else if rank(next) > rank(best)
+                    || (rank(next) == rank(best)
+                        && next.encode_utf16().cmp(best.encode_utf16()).is_gt())
+                {
+                    target = id;
+                    duplicates.clear();
+                }
             }
-            link_directory(&target, package)
+            if !duplicates.is_empty() {
+                return Err(missing(
+                    &["importers", importer, name],
+                    format!(
+                        "workspace package {package}@{} is ambiguous: {target}, {}",
+                        version(target),
+                        duplicates.join(", ")
+                    ),
+                ));
+            }
+            let member = &self.manifests[target];
+            (link_directory(target, member), Some(member))
         };
         let path = super::schema::relative_path(importer, &target).ok_or_else(|| {
             missing(

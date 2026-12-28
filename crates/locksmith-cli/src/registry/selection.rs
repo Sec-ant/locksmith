@@ -95,6 +95,7 @@ impl Registry {
                     Timestamp::from_second(raw)?
                 }
             }
+            None if self.runner_semantics().checks_selected_release_time() => return Ok(true),
             _ => {
                 if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == true {
                     return Ok(true);
@@ -114,6 +115,7 @@ impl Registry {
         doc: &'p Packument,
         specifier: &str,
         direct: bool,
+        ui: &crate::ui::Ui,
     ) -> Result<&'p str> {
         let mode = self.settings.config["resolutionMode"]
             .as_str()
@@ -151,7 +153,25 @@ impl Registry {
             {
                 return Ok(Some(version));
             }
-            let Some(range) = &range else { return Ok(None) };
+            // If the stable latest tag is too new, fall back to a stable
+            // release. An arbitrary tag does not authorize a different release.
+            let stable;
+            let range = if let Some(range) = &range {
+                range
+            } else if age_filter
+                && runner.checks_selected_release_time()
+                && specifier == "latest"
+                && doc.tags.get("latest").is_some_and(|v| {
+                    doc.versions.contains_key(v)
+                        && v.parse::<node_semver::Version>()
+                            .is_ok_and(|v| v.pre_release().is_empty())
+                })
+            {
+                stable = DependencyRange::parse("*", runner).expect("valid wildcard range");
+                &stable
+            } else {
+                return Ok(None);
+            };
             // The common path only inspects version keys. Decode the deprecated
             // field if the best available release carries a deprecation notice.
             let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
@@ -201,6 +221,19 @@ impl Registry {
                 doc.name
             )
         })?;
+        if runner.checks_selected_release_time()
+            && self.min_age > 0
+            && !doc.time.contains_key(selected)
+            && !self.age_exclusions.matches(&doc.name, selected)?
+        {
+            let message = format!("missing publish time for {}@{selected}", doc.name);
+            if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == false {
+                return Err(message.into());
+            }
+            ui.warning(format!(
+                "{message}, skipping minimumReleaseAge for this release"
+            ));
+        }
         if let Some(policy) = self.settings.config["trustPolicy"].as_str()
             && policy != "off"
             && !self.trust_exclusions.matches(&doc.name, selected)?

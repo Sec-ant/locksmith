@@ -31,6 +31,63 @@ fn input(patch: &str, sibling: &str) -> Lockfile {
 }
 
 #[test]
+fn unused_pruning_cannot_drop_replace_or_add_an_active_patch() {
+    let runner = "12.31.0".parse().unwrap();
+    let config = |value| WorkspaceConfig::from_pnpm_version(&value, &runner).unwrap();
+    let enabled = config(
+        json!({"patchedDependencies":{"unused":"prune","rules":{"tool@1.0.0":"tool.patch"}}}),
+    );
+    let other = config(
+        json!({"patchedDependencies":{"unused":"prune","rules":{"tool@1.0.0":"new.patch"}}}),
+    );
+    let absent = config(json!({}));
+    let patched = input(PREVIOUS_PATCH, "1.0.0");
+    let mut unpatched = patched.project().unwrap().clone();
+    unpatched
+        .as_object_mut()
+        .unwrap()
+        .remove("patchedDependencies");
+    unpatched["snapshots"]["wrapper@1.0.0"]["optionalDependencies"]["tool"] = "1.0.0".into();
+    unpatched["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| !key.starts_with("tool@"));
+    unpatched["snapshots"]["tool@1.0.0"] = json!({"optional":true});
+    let unpatched = parse(unpatched);
+    let manifest = json!({"dependencies":{"wrapper":"1.0.0","sibling":"^1"}});
+    let changes = [change(".", &manifest, &manifest)];
+    let contents = BTreeMap::from([
+        ("tool.patch".to_string(), PREVIOUS_PATCH.to_string()),
+        ("new.patch".to_string(), CURRENT_PATCH.to_string()),
+    ]);
+    let changed = input(CURRENT_PATCH, "1.0.0");
+    for (a, b, old, new) in [
+        (&patched, &unpatched, &enabled, &absent),
+        (&unpatched, &patched, &absent, &enabled),
+        (&patched, &changed, &enabled, &other),
+    ] {
+        let result = converge(
+            a,
+            b,
+            &changes,
+            ConvergeOptions {
+                baseline_configuration: Some(old),
+                configuration: Some(new),
+                patches: Some(&contents),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(locksmith::LockfileError::ResolutionRequired { .. })
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn a_patch_file_selects_its_correct_record_and_keeps_an_independent_baseline_pin() {
     let config = WorkspaceConfig::from_pnpm_version(
         &json!({"patchedDependencies":{"tool@1.0.0":"patches/tool.patch"}}),

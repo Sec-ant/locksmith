@@ -326,7 +326,9 @@ fn resolve_sources(
         _ => None,
     };
     let prefer_baseline = keep_installed.is_some();
-    if !repair && !context.manifests.contains_key(".") {
+    // Migration checks every final importer against its manifest before
+    // resolving. A workspace that pruned a patch can have no root importer.
+    if matches!(bootstrap, Bootstrap::Select(_)) && !context.manifests.contains_key(".") {
         return Err(missing(
             &["manifests", "."],
             "the root manifest is required",

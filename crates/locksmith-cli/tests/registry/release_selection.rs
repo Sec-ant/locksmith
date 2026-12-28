@@ -733,6 +733,80 @@ fn lowest_direct_mode_separates_direct_and_transitive_attempts() {
 }
 
 #[test]
+fn partial_publication_dates_apply_to_the_selected_release() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = Registry::serve(BTreeMap::from([(
+        "tool",
+        json!({"name":"tool","dist-tags":{"latest":"1.2.0","preview":"1.2.0"},
+            "versions":{"1.0.0":{},"1.1.0":{},"1.2.0":{},"2.0.0-beta.1":{}},
+            "time":{"1.1.0":"2024-01-01T00:00:00Z","1.2.0":"2024-01-15T09:00:00Z","2.0.0-beta.1":"2024-01-03T00:00:00Z"}}),
+    )]));
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    for (runner, selector, tolerate, expected, warn) in [
+        ("12.31.0", "^1", None, Some("1.1.0"), false),
+        ("12.31.0", "^1", Some(false), Some("1.1.0"), false),
+        ("12.31.0", "latest", None, Some("1.1.0"), false),
+        ("12.31.0", "preview", None, None, false),
+        ("12.31.0", "1.0.0", None, Some("1.0.0"), true),
+        ("12.31.0", "1.0.0", Some(true), Some("1.0.0"), true),
+        ("12.31.0", "1.0.0", Some(false), None, false),
+        ("12.30.1", "1.0.0", Some(false), None, false),
+    ] {
+        let mut cfg = json!({"registry":registry.base,"minimumReleaseAge":1440,
+            "referenceTime":"2024-01-15T12:00:00Z","pmOnFail":"ignore"});
+        if let Some(flag) = tolerate {
+            cfg["minimumReleaseAgeIgnoreMissingTime"] = flag.into();
+        }
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{
+            "packageManager":format!("pnpm@{runner}"),"dependencies":{"tool":selector}}},
+            "configuration":cfg,"configurations":[cfg,cfg,cfg]}),
+        );
+        let result = run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if let Some(expected) = expected {
+            assert_eq!(stderr.contains("tool@1.0.0"), warn, "{stderr}");
+            let graph = output(result);
+            assert_eq!(
+                graph["importers"]["."]["dependencies"]["tool"]["version"],
+                expected
+            );
+        } else {
+            let diagnostic = if selector == "preview" {
+                "no eligible registry version of tool satisfies preview"
+            } else {
+                "missing publish time for tool@1.0.0"
+            };
+            assert!(
+                !result.status.success() && stderr.contains(diagnostic),
+                "{stderr}"
+            );
+            assert!(result.stdout.is_empty());
+        }
+    }
+    registry.finish();
+}
+
+#[test]
 fn project_rc_exclusion_and_missing_time_settings_apply_during_lookup() {
     for (excluded, ignore_missing_time) in [(true, false), (false, true), (false, false)] {
         let dir = tempdir().unwrap();

@@ -548,7 +548,7 @@ impl Registry {
         let (base, doc) = self.packages[name].as_ref().map_err(String::as_str)?;
         let selected = match req {
             RegistryRequest::Manifest { version, .. } => version.as_str(),
-            RegistryRequest::Version { selector, .. } => self.select(doc, selector, direct)?,
+            RegistryRequest::Version { selector, .. } => self.select(doc, selector, direct, ui)?,
             _ => return Err(format!("unsupported registry request: {req}").into()),
         };
         let raw = doc

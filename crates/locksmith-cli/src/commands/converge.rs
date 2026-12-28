@@ -10,6 +10,7 @@ use locksmith::{ConvergeReport, ConvergeStrategy, Convergence, Lockfile, Manifes
 use serde_json::Value;
 
 mod explain;
+mod pruning;
 
 use crate::{
     args::{ConvergeArgs, Selection},
@@ -144,6 +145,7 @@ fn prepare(
         || working_file(".npmrc"),
     )?;
     let upgrade = base_config.changes_pnpm_version(&config);
+    let mut removed_permissions = BTreeSet::new();
     for key in project
         .config
         .as_object()
@@ -185,6 +187,16 @@ fn prepare(
                 [a, b].into_iter().flatten().all(Value::is_object)
                     && other_settings(a) == other_settings(b)
             }
+            "permissions" | "allowBuilds" | "patchedDependencies"
+                if config.runner_semantics().prunes_unused_rules()
+                    && let Some(removed) =
+                        pruning::removed(&project.config, &working.config, key) =>
+            {
+                if key != "patchedDependencies" {
+                    removed_permissions.extend(removed);
+                }
+                true
+            }
             "patchedDependencies"
             | "onlyBuiltDependencies"
             | "allowBuilds"
@@ -214,7 +226,9 @@ fn prepare(
         hooks.dedup();
         hooks
     } else {
-        workspace::file_inputs_with_depth(&project, max_depth)?
+        // Only files still referenced by the working settings must remain
+        // unchanged. pnpm removes the patch file with its pruned selector.
+        workspace::file_inputs_with_depth(&working, max_depth)?
     };
     files.push(".npmrc".into());
     for path in files {
@@ -265,6 +279,7 @@ fn prepare(
         })?;
     #[cfg(feature = "bench-profile")]
     drop(inputs_span);
+    pruning::check_permissions(&removed_permissions, &candidate)?;
     let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate)
         || config
             .patches
@@ -344,6 +359,7 @@ fn prepare(
             Ok((result, report))
         },
     )?;
+    pruning::check_permissions(&removed_permissions, &result)?;
     work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
     if ui.verbose && !ui.quiet {

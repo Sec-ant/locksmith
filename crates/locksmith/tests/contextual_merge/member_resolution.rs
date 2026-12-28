@@ -290,6 +290,51 @@ fn existing_workspace_links_must_satisfy_the_final_workspace_version() {
 }
 
 #[test]
+fn workspace_ambiguity_applies_only_to_the_selected_version() {
+    let input =
+        Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}, a: {}, b: {}, c: {}}")
+            .unwrap();
+    let config =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.0".parse().unwrap()).unwrap();
+    let select = |request: &str, versions: [&str; 3]| {
+        let mut manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"choice":format!("workspace:{request}")}}),
+        )]);
+        for (id, version) in ["a", "b", "c"].into_iter().zip(versions) {
+            manifests.insert(id.to_string(), json!({"name":"lib","version":version}));
+        }
+        let ctx = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        merge(&input, &input, &input, Some(&ctx))
+    };
+    for (spec, versions, expected) in [
+        ("lib@^1", ["1.0.0", "1.2.0", "2.0.0"], "link:b"),
+        ("lib@^1", ["1.0.0", "2.0.0", "2.0.0"], "link:a"),
+        ("lib@*", ["1.0.0", "1.0.0", "2.0.0-beta.1"], "link:c"),
+        ("lib@*", ["daily", "nightly", "alpha"], "link:b"),
+        ("lib@1", ["1", "1.2.0", "2.0.0"], "link:a"),
+        ("./b", ["1.0.0", "1.0.0", "2.0.0"], "link:b"),
+    ] {
+        let lock = select(spec, versions).unwrap();
+        assert_eq!(
+            lock.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+            expected
+        );
+    }
+    let err = select("lib@^1", ["1.0.0", "1.0.0", "2.0.0"]).unwrap_err();
+    assert!(
+        matches!(err,LockfileError::ResolutionRequired{message,..} if message.contains("lib@1.0.0") && message.contains("a, b"))
+    );
+}
+
+#[test]
 fn duplicate_workspace_names_only_block_a_link_that_uses_the_name() {
     let input =
         Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}, a: {}, b: {}}").unwrap();
