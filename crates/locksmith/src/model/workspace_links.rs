@@ -134,11 +134,22 @@ pub(crate) struct WorkspaceLinks<'a> {
     by_name: HashMap<&'a str, Vec<&'a str>>,
 }
 
-fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Option<&str>) -> bool {
-    if matches!(selector, "" | "*")
+fn any_version(config: &WorkspaceConfig, selector: &str) -> bool {
+    matches!(selector, "" | "*")
         || (config.runner_semantics().npm_compatible_ranges()
             && super::manifest::NpmRange::parse(selector).is_some_and(|range| range.is_any()))
-    {
+}
+
+// pnpm resolves tags and workspace shorthands as wildcards, even when a
+// member's non-semver version literally spells the selector.
+fn workspace_wildcard(config: &WorkspaceConfig, range: &str) -> bool {
+    matches!(range, "^" | "~")
+        || any_version(config, range)
+        || (!config.valid_range(range) && pin::is_dist_tag(range))
+}
+
+fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Option<&str>) -> bool {
+    if any_version(config, selector) {
         return true;
     }
     if config.valid_range(selector) {
@@ -163,8 +174,7 @@ fn nonsemver_workspace_match(
         return None;
     }
     let supported = config.runner_semantics().nonsemver_workspace_links(frozen);
-    let tag = !config.valid_range(range) && pin::is_dist_tag(range);
-    let matches = range == version || matches!(range, "" | "*" | "^" | "~") || tag;
+    let matches = range == version || workspace_wildcard(config, range);
     // The 11.x fresh resolver also links an invalid-version workspace
     // member for a nonmatching valid range. Frozen 11.28.12 checks it and
     // rejects that pin, as does fresh native 12.x.
@@ -644,16 +654,14 @@ impl<'a> WorkspaceLinks<'a> {
             let Some(ids) = self.by_name.get(package) else {
                 return Ok(None);
             };
+            let wildcard = workspace_wildcard(self.config, range);
             let accepts = |member: &Value| {
                 if workspace.is_none() {
                     return evidence.accepts(self.config, range, member);
                 }
                 let version = member["version"].as_str();
-                nonsemver_workspace_match(self.config, range, version, false).unwrap_or_else(|| {
-                    matches!(range, "" | "*" | "^" | "~")
-                        || self.config.version_matches(range, version)
-                        || (!self.config.valid_range(range) && pin::is_dist_tag(range))
-                })
+                nonsemver_workspace_match(self.config, range, version, false)
+                    .unwrap_or_else(|| wildcard || self.config.version_matches(range, version))
             };
             let mut matching = ids
                 .iter()
@@ -663,11 +671,19 @@ impl<'a> WorkspaceLinks<'a> {
                 return Ok(None);
             };
             // pnpm selects a version before checking duplicate directories.
-            // Exact text also wins for non-semver workspace versions.
+            // Exact versions are normalized, while a partial range such as
+            // `1` still prefers a workspace version spelled exactly `1`.
             let version = |id: &str| self.manifests[id]["version"].as_str().unwrap_or("0.0.0");
+            let normalized = range
+                .parse::<node_semver::Version>()
+                .ok()
+                .map(|v| v.to_string());
+            let exact = normalized
+                .as_deref()
+                .map_or(range, |v| v.split('+').next().unwrap());
             let rank = |v: &str| {
                 (
-                    v == range,
+                    !wildcard && v == exact,
                     crate::DependencyVersion::parse(v, self.config.runner_semantics()),
                 )
             };
@@ -676,10 +692,19 @@ impl<'a> WorkspaceLinks<'a> {
                 let (next, best) = (version(id), version(target));
                 if next == best {
                     duplicates.push(id);
-                } else if rank(next) > rank(best)
-                    || (rank(next) == rank(best)
-                        && next.encode_utf16().cmp(best.encode_utf16()).is_gt())
-                {
+                    continue;
+                }
+                let (candidate, current) = (rank(next), rank(best));
+                // Equal semvers retain the first spelling in pnpm's sorted
+                // version map. Only non-semver ties use JavaScript string order.
+                let better = if candidate != current {
+                    candidate > current
+                } else if candidate.1.is_some() {
+                    next < best
+                } else {
+                    next.encode_utf16().cmp(best.encode_utf16()).is_gt()
+                };
+                if better {
                     target = id;
                     duplicates.clear();
                 }

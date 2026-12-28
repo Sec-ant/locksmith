@@ -319,6 +319,12 @@ fn workspace_ambiguity_applies_only_to_the_selected_version() {
         ("lib@^1", ["1.0.0", "2.0.0", "2.0.0"], "link:a"),
         ("lib@*", ["1.0.0", "1.0.0", "2.0.0-beta.1"], "link:c"),
         ("lib@*", ["daily", "nightly", "alpha"], "link:b"),
+        ("lib@nightly", ["nightly", "1.0.0", "nightly"], "link:b"),
+        ("lib@nightly", ["nightly", "daily", "weekly"], "link:c"),
+        ("lib@*", ["*", "1.0.0", "*"], "link:b"),
+        ("lib@x", ["x", "1.0.0", "2.0.0-beta.1"], "link:c"),
+        ("lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"], "link:b"),
+        ("lib@^1", ["1.0.0+b", "1.0.0+a", "2.0.0"], "link:b"),
         ("lib@1", ["1", "1.2.0", "2.0.0"], "link:a"),
         ("./b", ["1.0.0", "1.0.0", "2.0.0"], "link:b"),
     ] {
