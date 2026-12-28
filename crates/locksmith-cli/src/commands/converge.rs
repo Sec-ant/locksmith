@@ -279,7 +279,15 @@ fn prepare(
         })?;
     #[cfg(feature = "bench-profile")]
     drop(inputs_span);
-    pruning::check_permissions(&removed_permissions, &candidate, &after)?;
+    let read_link = |id: &str| {
+        workspace::linked::working_target(
+            &lockfile_dir,
+            workspace_root.unwrap_or(&lockfile_dir),
+            &config,
+            id,
+        )
+    };
+    pruning::check_permissions(&removed_permissions, &candidate, &after, read_link)?;
     let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate)
         || config
             .patches
@@ -359,7 +367,7 @@ fn prepare(
             Ok((result, report))
         },
     )?;
-    pruning::check_permissions(&removed_permissions, &result, &after)?;
+    pruning::check_permissions(&removed_permissions, &result, &after, read_link)?;
     work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
     if ui.verbose && !ui.quiet {

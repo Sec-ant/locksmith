@@ -1,8 +1,11 @@
 //! pnpm can remove unused rules as a side effect of writing the candidate.
-use crate::status::Result;
-use locksmith::Lockfile;
+use crate::{status::Result, workspace::linked::WorkingTarget};
+use locksmith::{Lockfile, LockfileError};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 // A grouped section retains its policy and an empty rules map. A flat
 // section can disappear when its last entry is pruned.
@@ -45,13 +48,13 @@ pub(super) fn removed<'a>(before: &'a Value, after: &Value, field: &str) -> Opti
             if policy? != "prune" {
                 return None;
             }
-        } else if field == "allowBuilds"
-            && !rule.is_boolean()
-            && rule != "set this to true or false"
-        {
-            return None;
+            removed.push(key.as_str());
+        } else {
+            if field == "allowBuilds" && !rule.is_boolean() && rule != "set this to true or false" {
+                return None;
+            }
+            removed.push(permission_package(key)?);
         }
-        removed.push(key.as_str());
     }
     (!removed.is_empty()).then_some(removed)
 }
@@ -63,17 +66,36 @@ fn name(key: &str) -> &str {
         .map_or(key, |(name, _)| &key[..start + name.len()])
 }
 
+/// The absence of a URL or a hashless Git selector from a package name
+/// index says nothing about whether its permission is still in use.
+fn permission_package(key: &str) -> Option<&str> {
+    if let Some(tool) = key.strip_prefix("crate:") {
+        return (tool.len() <= 64
+            && tool.starts_with(|c: char| c.is_ascii_alphabetic())
+            && tool
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+        .then_some(key);
+    }
+    if !key.contains('#') && (key.starts_with("git+") || key.contains("@git+")) {
+        return None;
+    }
+    let package = name(key);
+    (!package.is_empty() && !package.contains(':') && &key[package.len()..] != "@")
+        .then_some(package)
+}
+
 /// pnpm 12.31 prunes permissions by package name, even for versioned
 /// selectors. Workspace members and linked aliases count without snapshots.
 pub(super) fn check_permissions(
-    removed: &BTreeSet<&str>,
+    names: &BTreeSet<&str>,
     lock: &Lockfile,
     members: &BTreeMap<String, Value>,
+    read_link: impl Fn(&str) -> std::result::Result<WorkingTarget, LockfileError>,
 ) -> Result<()> {
-    if removed.is_empty() {
+    if names.is_empty() {
         return Ok(());
     }
-    let names: BTreeSet<_> = removed.iter().map(|key| name(key)).collect();
     let check = |package: &str| -> Result<()> {
         if names.contains(package) {
             return Err(format!(
@@ -90,20 +112,28 @@ pub(super) fn check_permissions(
     }
     for doc in [lock.project(), lock.environment()].into_iter().flatten() {
         for (key, record) in doc["packages"].as_object().into_iter().flatten() {
-            check(record["name"].as_str().unwrap_or_else(|| name(key)))?;
+            let package = name(key);
+            check(record["name"].as_str().unwrap_or(package))?;
+            if key[package.len()..].starts_with("@crate:") {
+                check(&format!("crate:{package}"))?;
+            }
         }
-        for importer in doc["importers"]
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.values())
-        {
+        for (id, importer) in doc["importers"].as_object().into_iter().flatten() {
             for group in ["dependencies", "devDependencies", "optionalDependencies"] {
                 for (alias, pin) in importer[group].as_object().into_iter().flatten() {
-                    if pin["version"]
+                    let Some(path) = pin["version"]
                         .as_str()
-                        .is_some_and(|v| v.starts_with("link:"))
+                        .and_then(|v| v.strip_prefix("link:"))
+                    else {
+                        continue;
+                    };
+                    check(alias)?;
+                    let target = Path::new(id).join(path);
+                    if let WorkingTarget::Package(manifest) =
+                        read_link(target.to_str().expect("UTF-8 importer and link"))?
+                        && let Some(name) = manifest["name"].as_str()
                     {
-                        check(alias)?;
+                        check(name)?;
                     }
                 }
             }

@@ -532,18 +532,38 @@ fn permission_pruning_only_allows_removing_unused_package_decisions() {
         let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
         assert_eq!(out.status.success(), ok, "{}", report(&out));
     }
-    for (policy, value, expected) in [
-        ("prune", json!("set this to true or false"), true),
-        ("prune", json!("^1"), false),
-        ("warn", json!(true), false),
+    for (policy, key, value, expected) in [
+        ("prune", "missing", json!("set this to true or false"), true),
+        ("prune", "missing", json!("^1"), false),
+        ("warn", "missing", json!(true), false),
+        (
+            "prune",
+            "https://example.invalid/repo.git",
+            json!(false),
+            false,
+        ),
+        (
+            "prune",
+            "tool@git+https://example.invalid/repo.git",
+            json!(false),
+            false,
+        ),
+        (
+            "prune",
+            "tool@git+https://example.invalid/repo.git#deadbeef",
+            json!(false),
+            true,
+        ),
+        ("prune", "crate:rust_tool", json!(false), true),
+        ("prune", "", json!(false), false),
     ] {
-        let mut config = json!({"packages":[],"permissions":{"unused":policy,"rules":{}},"allowBuilds":{"missing":value}});
+        let mut config = json!({"packages":[],"permissions":{"unused":policy,"rules":{}},"allowBuilds":{key:value}});
         repo.write("pnpm-workspace.yaml", &config.to_string());
         repo.commit("configure workspace permissions");
         config.as_object_mut().unwrap().remove("allowBuilds");
         repo.write("pnpm-workspace.yaml", &config.to_string());
         let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
-        assert_eq!(out.status.success(), expected, "{}", report(&out));
+        assert_eq!(out.status.success(), expected, "{key}: {}", report(&out));
     }
 }
 
@@ -552,7 +572,7 @@ fn permission_pruning_keeps_resolved_names_across_versions_and_workspace_links()
     let repo = Repo::new();
     repo.write(
         "package.json",
-        r#"{"packageManager":"pnpm@12.31.0","dependencies":{"builder":"2.0.0","alias":"workspace:actual@*"}}"#,
+        r#"{"packageManager":"pnpm@12.31.0","dependencies":{"builder":"2.0.0","alias":"workspace:actual@*","tool":"crate:tool@1.0.0"}}"#,
     );
     repo.write(
         "packages/actual/package.json",
@@ -562,16 +582,18 @@ fn permission_pruning_keeps_resolved_names_across_versions_and_workspace_links()
     let doc = json!({"lockfileVersion":"9.0","importers":{
         ".":{"dependencies":{
             "builder":{"specifier":"2.0.0","version":"2.0.0"},
+            "tool":{"specifier":"crate:tool@1.0.0","version":"crate:tool@1.0.0"},
             "alias":{"specifier":"workspace:actual@*","version":"link:packages/actual"}
         }},"packages/actual":{},"packages/other":{}},
-        "packages":{"builder@2.0.0":{"resolution":{}}},"snapshots":{"builder@2.0.0":{}}});
+        "packages":{"builder@2.0.0":{"resolution":{}},"tool@crate:tool@1.0.0":{"resolution":{}}},
+        "snapshots":{"builder@2.0.0":{},"tool@crate:tool@1.0.0":{}}});
     repo.write(
         "pnpm-lock.yaml",
         &with_recorded_manager("12.31.0", &doc.to_string()),
     );
     let mut config = json!({"packages":["packages/*"],"permissions":{"unused":"prune",
         "rules":{"other":{"build":false},"alias":{"build":true}}},
-        "allowBuilds":{"builder@1.0.0":true,"actual@1.0.0":false,"missing":true}});
+        "allowBuilds":{"builder@1.0.0":true,"actual@1.0.0":false,"crate:tool":true,"missing":true}});
     repo.write("pnpm-workspace.yaml", &config.to_string());
     repo.commit("permissions for installed and linked packages");
     config["allowBuilds"]
@@ -581,7 +603,13 @@ fn permission_pruning_keeps_resolved_names_across_versions_and_workspace_links()
     repo.write("pnpm-workspace.yaml", &config.to_string());
     let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
     assert!(out.status.success(), "{}", report(&out));
-    for key in ["builder@1.0.0", "actual@1.0.0", "other", "alias"] {
+    for key in [
+        "builder@1.0.0",
+        "actual@1.0.0",
+        "other",
+        "alias",
+        "crate:tool",
+    ] {
         let mut edited = config.clone();
         edited["allowBuilds"].as_object_mut().unwrap().remove(key);
         edited["permissions"]["rules"]
@@ -596,6 +624,49 @@ fn permission_pruning_keeps_resolved_names_across_versions_and_workspace_links()
             report(&out)
         );
     }
+}
+
+#[test]
+fn permission_pruning_checks_the_manifest_of_a_linked_nonmember() {
+    let repo = Repo::new();
+    repo.write("package.json", r#"{"packageManager":"pnpm@12.31.0"}"#);
+    repo.write(
+        "apps/web/package.json",
+        r#"{"dependencies":{"alias":"link:../../vendor/tool","data":"link:../../vendor/data"}}"#,
+    );
+    repo.write(
+        "vendor/tool/package.json",
+        r#"{"name":"external","version":"1.0.0"}"#,
+    );
+    repo.write("vendor/data/index.js", "module.exports = 42");
+    let doc = json!({"lockfileVersion":"9.0","importers":{".":{},"apps/web":{"dependencies":{
+        "alias":{"specifier":"link:../../vendor/tool","version":"link:../../vendor/tool"},
+        "data":{"specifier":"link:../../vendor/data","version":"link:../../vendor/data"}
+    }}}});
+    repo.write(
+        "pnpm-lock.yaml",
+        &with_recorded_manager("12.31.0", &doc.to_string()),
+    );
+    let setup = |rules: Value| {
+        repo.write(
+            "pnpm-workspace.yaml",
+            &json!({"packages":["apps/*"],
+        "permissions":{"unused":"prune","rules":rules}})
+            .to_string(),
+        )
+    };
+    setup(json!({"external":{"build":false},"gone":{"build":false}}));
+    repo.commit("permissions for a linked directory");
+    setup(json!({"external":{"build":false}}));
+    let kept = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+    assert!(kept.status.success(), "{}", report(&kept));
+    setup(json!({}));
+    let removed = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+    assert!(
+        !removed.status.success() && report(&removed).contains("external"),
+        "{}",
+        report(&removed)
+    );
 }
 
 #[test]
