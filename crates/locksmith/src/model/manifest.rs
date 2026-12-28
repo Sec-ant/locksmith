@@ -542,8 +542,12 @@ pub(crate) fn check_manifest(
                 } else {
                     (specifier, pin::package_key(version))
                 };
-                // pnpm accepts the registry's latest tag for *, including prereleases.
-                if range != "*"
+                let wildcard = range == "*"
+                    && overrides
+                        .config
+                        .runner_semantics()
+                        .accepts_wildcard_prerelease(specifier);
+                if !wildcard
                     && range != version
                     && !overrides.version_satisfies_range(range, version)
                 {

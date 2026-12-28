@@ -321,6 +321,54 @@ fn a_valid_catalog_range_can_have_two_different_locked_versions() {
 }
 
 #[test]
+fn repair_keeps_only_installable_wildcard_pins_for_the_declared_package() {
+    let beta = "2.0.0-beta.1";
+    for (runner, specifier, package, keep) in [
+        ("10.28.1", "*", "entry", false),
+        ("12.31.0", "*", "entry", true),
+        ("10.28.1", "npm:tool@*", "tool", true),
+        ("12.31.0", "npm:tool@*", "tool", true),
+        ("12.31.0", "npm:tool@*", "other", false),
+    ] {
+        let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"entry":specifier}}))]);
+        let config =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+        let key = format!("{package}@{beta}");
+        let version = if package == "entry" { beta } else { &key };
+        let text = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{
+            "entry":{"specifier":specifier,"version":version}
+        }}},"packages":{&key:{"resolution":{}}},"snapshots":{&key:{}}})
+        .to_string();
+        let fixed = repair(
+            &text,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+        if keep {
+            assert!(
+                fixed
+                    .unwrap()
+                    .documents_equal(&Lockfile::parse(&text).unwrap())
+            );
+        } else {
+            assert!(
+                matches!(
+                    fixed,
+                    Err(locksmith::LockfileError::ResolutionRequired { .. })
+                ),
+                "{runner}: {fixed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn repair_rebuilds_a_wildcard_catalog_from_a_retained_prerelease_pin() {
     let release = "1.0.0-beta.1";
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);

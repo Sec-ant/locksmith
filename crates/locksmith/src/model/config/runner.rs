@@ -221,6 +221,15 @@ impl<'a> RunnerSemantics<'a> {
         self.major(11) && self.at_least((11, 21, 0))
     }
 
+    /// Frozen installs began checking direct ranges in 10.15.0. The
+    /// exception for a prerelease under `*` arrived in pnpm/pnpm#17595.
+    /// Aliases and catalogs keep their own non-range specifiers.
+    pub(crate) fn accepts_wildcard_prerelease(self, specifier: &str) -> bool {
+        specifier != "*"
+            || !self.at_least((10, 15, 0))
+            || self.backported((11, 28, 11), (12, 18, 0))
+    }
+
     /// npm range shorthand in npm: specifiers (11.1).
     pub fn npm_range_shorthand(self) -> bool {
         self.modern_or_unknown((11, 1, 0))

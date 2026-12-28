@@ -126,23 +126,24 @@ pub(crate) fn is_dist_tag(selector: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-!~*'()".contains(&c))
 }
 
-/// A recorded tag can witness its own importer pin, including a self-alias with a bare version.
-pub(crate) fn recorded_tag_alias(name: &str, specifier: &str, reference: &str) -> bool {
-    recorded_tag_alias_for(name, specifier, reference, None)
+/// An existing alias can witness a tag or a wildcard pinned to a prerelease.
+pub(crate) fn recorded_alias(name: &str, specifier: &str, reference: &str) -> bool {
+    recorded_alias_for(name, specifier, reference, None)
 }
 
-fn recorded_tag_alias_for(
+fn recorded_alias_for(
     name: &str,
     specifier: &str,
     reference: &str,
     configuration: Option<&WorkspaceConfig>,
 ) -> bool {
     alias(specifier).is_some_and(|(target, selector)| {
-        is_dist_tag(selector)
-            && !configuration.map_or_else(
-                || selector.parse::<node_semver::Range>().is_ok(),
-                |config| config.valid_registry_range(selector),
-            )
+        (selector == "*"
+            || is_dist_tag(selector)
+                && !configuration.map_or_else(
+                    || selector.parse::<node_semver::Range>().is_ok(),
+                    |config| config.valid_registry_range(selector),
+                ))
             && version_from_pin(name, target, package_key(reference)).is_some_and(|v| {
                 configuration.map_or_else(
                     || v.parse::<node_semver::Version>().is_ok(),
@@ -301,10 +302,13 @@ pub(crate) fn retains_interpreted_release(
     if reference.starts_with("link:") {
         return same;
     }
-    if same && recorded_tag_alias_for(name, specifier, reference, Some(config)) {
+    if same && recorded_alias_for(name, specifier, reference, Some(config)) {
         return true;
     }
     if range == "*"
+        && config
+            .runner_semantics()
+            .accepts_wildcard_prerelease(specifier)
         && version_from_pin(name, name, package_key(reference))
             .is_some_and(|v| config.valid_version(v))
     {

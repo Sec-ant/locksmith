@@ -307,7 +307,7 @@ impl Projector<'_> {
             let previously_admitted = |old_pin: &str| -> Result<bool, LockfileError> {
                 let admitted = |spec: &str| {
                     fits(spec, old_pin, base, before.configuration())
-                        || pin::recorded_tag_alias(name, spec, old_pin)
+                        || pin::recorded_alias(name, spec, old_pin)
                 };
                 if let Some((group, spec)) = before
                     .configuration()

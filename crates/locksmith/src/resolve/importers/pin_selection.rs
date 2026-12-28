@@ -270,7 +270,7 @@ impl PinSelector<'_, '_> {
                         )
                         || dep["specifier"].as_str() == Some(dependency.specifier)
                             && (opaque(dependency.specifier)
-                                || pin::recorded_tag_alias(name, dependency.specifier, reference)
+                                || pin::recorded_alias(name, dependency.specifier, reference)
                                 || self.sources.catalogs.keeps_consumer(
                                     name,
                                     dependency.specifier,

@@ -186,6 +186,8 @@ impl Registry {
                 return Ok(eligible(version)?.then_some(version));
             }
             let tag = if range.is_some() { "latest" } else { specifier };
+            // For '*' prefer a stable match even when latest points to a
+            // prerelease. Some runners reject their own pick on frozen install.
             let mut wildcard_prerelease = None;
             if !lowest && let Some(version) = self.tag_target(doc, tag, age_filter)? {
                 let Some(range) = &range else {
@@ -209,28 +211,34 @@ impl Registry {
             // field if the best available release carries a deprecation notice.
             let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
                 let mut result: Option<(DependencyVersion, &str)> = None;
+                let mut lowest_prerelease = None;
                 for (version, manifest) in &doc.versions {
                     let Some(parsed) = DependencyVersion::parse(version, runner) else {
                         continue;
                     };
-                    if !(range.matches(&parsed) || lowest && specifier == "*")
-                        || result.as_ref().is_some_and(|(old, _)| {
-                            if lowest {
-                                parsed >= *old
-                            } else {
-                                parsed <= *old
-                            }
-                        })
-                        || !eligible(version)?
+                    let slot = if range.matches(&parsed) {
+                        &mut result
+                    } else if lowest && specifier == "*" && result.is_none() {
+                        &mut lowest_prerelease
+                    } else {
+                        continue;
+                    };
+                    if slot.as_ref().is_some_and(|(old, _)| {
+                        if lowest {
+                            parsed >= *old
+                        } else {
+                            parsed <= *old
+                        }
+                    }) || !eligible(version)?
                     {
                         continue;
                     }
                     if skip_deprecated && deprecated(manifest)? {
                         continue;
                     }
-                    result = Some((parsed, version));
+                    *slot = Some((parsed, version));
                 }
-                Ok(result.map(|(_, version)| version))
+                Ok(result.or(lowest_prerelease).map(|(_, version)| version))
             };
             let chosen = best(false)?;
             if let Some(version) = chosen

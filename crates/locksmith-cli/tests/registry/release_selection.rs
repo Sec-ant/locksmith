@@ -822,6 +822,108 @@ fn partial_publication_dates_apply_to_the_selected_release() {
 }
 
 #[test]
+fn fresh_wildcards_prefer_stable_releases_and_explicit_tags_follow_the_registry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let tagged = |name: &str| {
+        json!({"name":name,"dist-tags":{"latest":"2.0.0-beta.1"},
+        "versions":{"0.9.0-beta.1":{},"1.0.0":{},"2.0.0-beta.1":{}}})
+    };
+    let registry = Registry::serve(BTreeMap::from([
+        ("plain", tagged("plain")),
+        ("aliased", tagged("aliased")),
+        ("child", tagged("child")),
+        ("tagged", tagged("tagged")),
+        (
+            "parent",
+            json!({"name":"parent","versions":{"1.0.0":{"dependencies":{"child":"*","plain":"*"}}}}),
+        ),
+    ]));
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    // pnpm 10.28.1 picks the beta for '*' and rejects its own frozen install.
+    for (runner, mode) in [
+        ("9.15.9", "highest"),
+        ("10.28.1", "highest"),
+        ("11.0.0", "highest"),
+        ("12.31.0", "highest"),
+        ("10.28.1", "lowest-direct"),
+        ("12.31.0", "lowest-direct"),
+    ] {
+        let cfg = json!({"registry":registry.base,"minimumReleaseAge":0,"pmOnFail":"ignore","resolutionMode":mode});
+        write(
+            root,
+            "ctx",
+            &json!({"target":"ours","manifests":{".":{
+            "packageManager":format!("pnpm@{runner}"),"dependencies":{
+                "alias":"npm:aliased@*","parent":"1.0.0","plain":"*","tagged":"latest"}}},
+            "configuration":cfg,"configurations":[cfg,cfg,cfg]}),
+        );
+        let graph = output(run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        ));
+        let direct = &graph["importers"]["."]["dependencies"];
+        assert_eq!(direct["plain"]["version"], "1.0.0", "{runner}");
+        assert_eq!(direct["alias"]["version"], "aliased@1.0.0", "{runner}");
+        assert_eq!(direct["tagged"]["version"], "2.0.0-beta.1", "{runner}");
+        let children = &graph["snapshots"]["parent@1.0.0"]["dependencies"];
+        assert_eq!(children["child"], "1.0.0", "{runner}");
+        assert_eq!(children["plain"], "1.0.0", "{runner}");
+    }
+    registry.finish();
+}
+
+#[test]
+fn a_prerelease_only_wildcard_must_survive_the_runners_frozen_check() {
+    let dir = tempdir().unwrap();
+    let registry = Registry::serve(BTreeMap::from([(
+        "tool",
+        json!({"name":"tool","dist-tags":{"latest":"2.0.0-beta.1"},
+            "versions":{"2.0.0-beta.1":{}},
+            "time":{"2.0.0-beta.1":"2024-01-01T00:00:00Z"}}),
+    )]));
+    for (runner, accepted) in [
+        ("10.14.0", true),
+        ("10.15.0", false),
+        ("11.28.10", false),
+        ("11.28.11", true),
+        ("12.17.0", false),
+        ("12.18.0", true),
+    ] {
+        let result = resolve_with_release_age(dir.path(), &registry, runner, "*", None);
+        assert_eq!(
+            result.status.success(),
+            accepted,
+            "{runner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if accepted {
+            assert_eq!(
+                output(result)["importers"]["."]["dependencies"]["tool"]["version"],
+                "2.0.0-beta.1"
+            );
+        } else {
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("tool"));
+        }
+    }
+    registry.finish();
+}
+
+#[test]
 fn filtered_tags_respect_the_original_target_and_release_channel() {
     let dir = tempdir().unwrap();
     let root = dir.path();
