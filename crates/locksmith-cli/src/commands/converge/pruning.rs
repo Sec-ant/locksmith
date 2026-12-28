@@ -2,7 +2,7 @@
 use crate::status::Result;
 use locksmith::Lockfile;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // A grouped section retains its policy and an empty rules map. A flat
 // section can disappear when its last entry is pruned.
@@ -63,21 +63,49 @@ fn name(key: &str) -> &str {
         .map_or(key, |(name, _)| &key[..start + name.len()])
 }
 
-/// A build decision must not disappear for a package the proposed lock
-/// still contains, even when convergence would restore it from history.
-pub(super) fn check_permissions(removed: &BTreeSet<&str>, lock: &Lockfile) -> Result<()> {
+/// pnpm 12.31 prunes permissions by package name, even for versioned
+/// selectors. Workspace members and linked aliases count without snapshots.
+pub(super) fn check_permissions(
+    removed: &BTreeSet<&str>,
+    lock: &Lockfile,
+    members: &BTreeMap<String, Value>,
+) -> Result<()> {
     if removed.is_empty() {
         return Ok(());
     }
     let names: BTreeSet<_> = removed.iter().map(|key| name(key)).collect();
+    let check = |package: &str| -> Result<()> {
+        if names.contains(package) {
+            return Err(format!(
+                "removed permission for {package} is retained by pnpm while the package is present"
+            )
+            .into());
+        }
+        Ok(())
+    };
+    for manifest in members.values() {
+        if let Some(package) = manifest["name"].as_str() {
+            check(package)?;
+        }
+    }
     for doc in [lock.project(), lock.environment()].into_iter().flatten() {
         for (key, record) in doc["packages"].as_object().into_iter().flatten() {
-            let package = record["name"].as_str().unwrap_or_else(|| name(key));
-            if names.contains(package) {
-                return Err(format!(
-                    "removed permission for {package} still required by the lockfile"
-                )
-                .into());
+            check(record["name"].as_str().unwrap_or_else(|| name(key)))?;
+        }
+        for importer in doc["importers"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+                for (alias, pin) in importer[group].as_object().into_iter().flatten() {
+                    if pin["version"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("link:"))
+                    {
+                        check(alias)?;
+                    }
+                }
             }
         }
     }

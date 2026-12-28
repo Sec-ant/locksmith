@@ -548,6 +548,57 @@ fn permission_pruning_only_allows_removing_unused_package_decisions() {
 }
 
 #[test]
+fn permission_pruning_keeps_resolved_names_across_versions_and_workspace_links() {
+    let repo = Repo::new();
+    repo.write(
+        "package.json",
+        r#"{"packageManager":"pnpm@12.31.0","dependencies":{"builder":"2.0.0","alias":"workspace:actual@*"}}"#,
+    );
+    repo.write(
+        "packages/actual/package.json",
+        r#"{"name":"actual","version":"2.0.0"}"#,
+    );
+    repo.write("packages/other/package.json", r#"{"name":"other"}"#);
+    let doc = json!({"lockfileVersion":"9.0","importers":{
+        ".":{"dependencies":{
+            "builder":{"specifier":"2.0.0","version":"2.0.0"},
+            "alias":{"specifier":"workspace:actual@*","version":"link:packages/actual"}
+        }},"packages/actual":{},"packages/other":{}},
+        "packages":{"builder@2.0.0":{"resolution":{}}},"snapshots":{"builder@2.0.0":{}}});
+    repo.write(
+        "pnpm-lock.yaml",
+        &with_recorded_manager("12.31.0", &doc.to_string()),
+    );
+    let mut config = json!({"packages":["packages/*"],"permissions":{"unused":"prune",
+        "rules":{"other":{"build":false},"alias":{"build":true}}},
+        "allowBuilds":{"builder@1.0.0":true,"actual@1.0.0":false,"missing":true}});
+    repo.write("pnpm-workspace.yaml", &config.to_string());
+    repo.commit("permissions for installed and linked packages");
+    config["allowBuilds"]
+        .as_object_mut()
+        .unwrap()
+        .remove("missing");
+    repo.write("pnpm-workspace.yaml", &config.to_string());
+    let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+    assert!(out.status.success(), "{}", report(&out));
+    for key in ["builder@1.0.0", "actual@1.0.0", "other", "alias"] {
+        let mut edited = config.clone();
+        edited["allowBuilds"].as_object_mut().unwrap().remove(key);
+        edited["permissions"]["rules"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        repo.write("pnpm-workspace.yaml", &edited.to_string());
+        let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+        assert!(
+            !out.status.success() && report(&out).contains("removed permission"),
+            "{key}: {}",
+            report(&out)
+        );
+    }
+}
+
+#[test]
 fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
     let repo = Repo::new();
     let version = "12.30.1";

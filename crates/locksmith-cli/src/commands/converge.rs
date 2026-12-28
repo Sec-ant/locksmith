@@ -279,7 +279,7 @@ fn prepare(
         })?;
     #[cfg(feature = "bench-profile")]
     drop(inputs_span);
-    pruning::check_permissions(&removed_permissions, &candidate)?;
+    pruning::check_permissions(&removed_permissions, &candidate, &after)?;
     let patches = if base_config.requires_bootstrap_reconciliation(&config, &baseline, &candidate)
         || config
             .patches
@@ -359,7 +359,7 @@ fn prepare(
             Ok((result, report))
         },
     )?;
-    pruning::check_permissions(&removed_permissions, &result)?;
+    pruning::check_permissions(&removed_permissions, &result, &after)?;
     work_hooks.check_lock(&result)?;
     policy.check_peers(&working.config, &result, &after, ui)?;
     if ui.verbose && !ui.quiet {
