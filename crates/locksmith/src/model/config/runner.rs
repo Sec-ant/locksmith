@@ -547,12 +547,6 @@ impl<'a> RunnerSemantics<'a> {
         self.major(12) && self.at_least((12, 8, 2))
     }
 
-    /// pnpm 12.31 checks every dated release and handles missing dates
-    /// only for the version selected from the registry.
-    pub fn checks_selected_release_time(self) -> bool {
-        self.major(12) && self.at_least((12, 31, 0))
-    }
-
     /// Whether a fixed reference timestamp is available (12.23).
     /// Upstream: <https://github.com/pnpm/pnpm/releases/tag/v12.23.0>.
     pub fn reference_time(self) -> bool {

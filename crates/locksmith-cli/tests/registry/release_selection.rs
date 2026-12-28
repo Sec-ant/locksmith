@@ -794,6 +794,8 @@ fn partial_publication_dates_apply_to_the_selected_release() {
         ("12.31.0", "1.0.0", None, Some("1.0.0"), true),
         ("12.31.0", "1.0.0", Some(true), Some("1.0.0"), true),
         ("12.31.0", "1.0.0", Some(false), None, false),
+        ("12.30.1", "1.0.0", None, Some("1.0.0"), true),
+        ("12.30.1", "^1", Some(false), Some("1.1.0"), false),
         ("12.30.1", "1.0.0", Some(false), None, false),
     ] {
         let result = resolve_with_release_age(root, &registry, runner, selector, tolerate);
@@ -819,6 +821,59 @@ fn partial_publication_dates_apply_to_the_selected_release() {
         }
     }
     registry.finish();
+}
+
+#[test]
+fn wildcard_ignores_an_invalid_tag_before_reading_its_date() {
+    let dir = tempdir().unwrap();
+    for bad_time in [None, Some("not-a-date")] {
+        let mut doc = json!({"name":"tool","dist-tags":{"latest":"not-a-version"},
+            "versions":{"1.0.0":{},"not-a-version":{}},
+            "time":{"1.0.0":"2024-01-01T00:00:00Z"}});
+        if let Some(time) = bad_time {
+            doc["time"]["not-a-version"] = time.into();
+        }
+        let registry = Registry::serve(BTreeMap::from([("tool", doc)]));
+        for runner in ["12.30.1", "12.31.0"] {
+            let result = resolve_with_release_age(dir.path(), &registry, runner, "*", Some(false));
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("not-a-version"));
+            assert_eq!(
+                output(result)["importers"]["."]["dependencies"]["tool"]["version"],
+                "1.0.0"
+            );
+        }
+        registry.finish();
+    }
+}
+
+#[test]
+fn empty_publish_times_are_missing_but_invalid_dates_are_errors() {
+    let dir = tempdir().unwrap();
+    for time in [Value::Null, json!(""), json!("unparseable"), json!(false)] {
+        let registry = Registry::serve(BTreeMap::from([(
+            "tool",
+            json!({"name":"tool","dist-tags":{"latest":"1.0.0"},
+                "versions":{"1.0.0":{}},"time":{"1.0.0":time}}),
+        )]));
+        for ignore in [None, Some(true), Some(false)] {
+            let result =
+                resolve_with_release_age(dir.path(), &registry, "12.31.0", "1.0.0", ignore);
+            let accepted = (time.is_null() || time == "") && ignore != Some(false);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(
+                result.status.success(),
+                accepted,
+                "{time}, {ignore:?}: {stderr}"
+            );
+            assert_eq!(
+                stderr.contains("skipping minimumReleaseAge"),
+                accepted,
+                "{stderr}"
+            );
+            assert_eq!(result.stdout.is_empty(), !accepted);
+        }
+        registry.finish();
+    }
 }
 
 #[test]

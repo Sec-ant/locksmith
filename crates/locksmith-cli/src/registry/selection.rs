@@ -78,12 +78,22 @@ impl Exclusions {
     }
 }
 
+impl Packument {
+    fn publish_time(&self, version: &str) -> Option<&Value> {
+        self.time
+            .get(version)
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    }
+}
+
 impl Registry {
     fn old_enough(&self, doc: &Packument, version: &str) -> Result<bool> {
         if self.min_age == 0 || self.age_exclusions.matches(&doc.name, version)? {
             return Ok(true);
         }
-        let published = match doc.time.get(version) {
+        let published = match doc.publish_time(version) {
+            // Decide whether an undated release is allowed only if it wins.
+            None => return Ok(true),
             Some(Value::String(date)) => date.parse::<Timestamp>()?,
             Some(Value::Number(num)) => {
                 let raw = num
@@ -95,12 +105,8 @@ impl Registry {
                     Timestamp::from_second(raw)?
                 }
             }
-            None if self.runner_semantics().checks_selected_release_time() => return Ok(true),
-            _ => {
-                if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == true {
-                    return Ok(true);
-                }
-                return Err(format!("missing publish time for {}@{version}", doc.name).into());
+            Some(_) => {
+                return Err(format!("invalid publish time for {}@{version}", doc.name).into());
             }
         };
         let seconds = i64::try_from(self.min_age.saturating_mul(60)).unwrap_or(i64::MAX);
@@ -118,22 +124,21 @@ impl Registry {
         tag: &str,
         range: Option<&DependencyRange>,
         age_filter: bool,
-    ) -> Result<Option<&'p str>> {
-        let matches = |raw: &str| {
-            range.is_none_or(|r| {
-                DependencyVersion::parse(raw, self.runner_semantics())
-                    .is_some_and(|v| r.matches(&v))
-            })
+    ) -> Result<Option<(&'p str, DependencyVersion)>> {
+        let parse = |raw: &str| {
+            DependencyVersion::parse(raw, self.runner_semantics())
+                .filter(|v| range.is_none_or(|r| r.matches(v)))
         };
-        let Some(target) = doc
+        let Some((target, parsed)) = doc
             .tags
             .get(tag)
-            .filter(|v| doc.versions.contains_key(*v) && matches(v))
+            .filter(|v| doc.versions.contains_key(*v))
+            .and_then(|v| Some((v.as_str(), parse(v)?)))
         else {
             return Ok(None);
         };
         if !age_filter || self.old_enough(doc, target)? {
-            return Ok(Some(target));
+            return Ok(Some((target, parsed)));
         }
         let Some(target) = target
             .parse::<node_semver::Version>()
@@ -152,19 +157,21 @@ impl Registry {
             if version > target
                 || (!same_major && (tag != "latest" || !same_kind))
                 || (!same_kind && target.is_prerelease())
-                || !matches(raw)
-                || !self.old_enough(doc, raw)?
             {
+                continue;
+            }
+            let Some(parsed) = parse(raw) else { continue };
+            if !self.old_enough(doc, raw)? {
                 continue;
             }
             // Prefer a non-deprecated release, then the target major,
             // then a stable release when the target was stable.
             let rank = (!deprecated(manifest)?, same_major, same_kind, version);
             if best.as_ref().is_none_or(|(old, _)| rank > *old) {
-                best = Some((rank, raw.as_str()));
+                best = Some((rank, (raw.as_str(), parsed)));
             }
         }
-        Ok(best.map(|(_, raw)| raw))
+        Ok(best.map(|(_, choice)| choice))
     }
 
     pub(super) fn select<'p>(
@@ -202,21 +209,18 @@ impl Registry {
             // prerelease. Some runners reject their own pick on frozen install.
             let mut wildcard_prerelease = None;
             let tag_range = range.as_ref().filter(|_| specifier != "*");
-            if !lowest && let Some(version) = self.tag_target(doc, tag, tag_range, age_filter)? {
+            if !lowest
+                && let Some((version, parsed)) = self.tag_target(doc, tag, tag_range, age_filter)?
+            {
                 let Some(range) = &range else {
                     return Ok(Some(version));
                 };
                 if !deprecated(&doc.versions[version])? {
                     // Bounded ranges have already been checked by tag_target.
-                    if tag_range.is_some() {
+                    if tag_range.is_some() || range.matches(&parsed) {
                         return Ok(Some(version));
                     }
-                    if let Some(parsed) = DependencyVersion::parse(version, runner) {
-                        if range.matches(&parsed) {
-                            return Ok(Some(version));
-                        }
-                        wildcard_prerelease = Some(version);
-                    }
+                    wildcard_prerelease = Some(version);
                 }
             }
             let Some(range) = &range else {
@@ -277,9 +281,8 @@ impl Registry {
                 doc.name
             )
         })?;
-        if runner.checks_selected_release_time()
-            && self.min_age > 0
-            && !doc.time.contains_key(selected)
+        if self.min_age > 0
+            && doc.publish_time(selected).is_none()
             && !self.age_exclusions.matches(&doc.name, selected)?
         {
             let message = format!("missing publish time for {}@{selected}", doc.name);
