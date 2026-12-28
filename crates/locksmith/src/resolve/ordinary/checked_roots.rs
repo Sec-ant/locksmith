@@ -8,11 +8,97 @@ use crate::{
         locked_subtree::{
             immutable_subtree,
             importers::{ImporterReference, ImporterSlots, restore_importer_closures},
-            resolved,
+            resolved, verified_subtree,
         },
     },
 };
 use std::collections::{BTreeMap, HashSet};
+
+/// An ordinary dependency shared by pnpm may already be available in the
+/// proposed graph. Reuse that exact subtree without disturbing its siblings.
+pub(crate) fn shared_child<'a>(
+    [native, selected]: [&'a Lockfile; 2],
+    [parent, prior]: [&'a str; 2],
+    alias: &str,
+    target: &'a str,
+) -> Option<(&'static str, &'a str)> {
+    let [source, output] = [native, selected].map(|l| l.project().expect("checked project"));
+    let release = pin::package_key(parent);
+    if parent != prior
+        || !native.same_project_peers(selected, parent)
+        || !graph::same_package(&source["packages"][release], &output["packages"][release])
+        || graph::declares_peer(source, &source["packages"][release], alias)
+        || !verified_subtree(native, selected, target, &mut HashSet::new())
+    {
+        return None;
+    }
+    let (group, raw) = graph::dependency(&source["snapshots"][parent], alias)?;
+    let name = pin::package_parts(target)?.0;
+    for doc in [source, output] {
+        let body = &doc["snapshots"][parent];
+        let peers = super::local_peer_names(doc, body);
+        if body[group].get(alias).is_none() || peers.contains(alias) || peers.contains(name) {
+            return None;
+        }
+    }
+    (resolved(output, alias, raw, &mut String::new()) == Some(target)).then_some((group, raw))
+}
+
+/// Restore the installed choices as a unit. Check the providers exposed
+/// by each importer after restoring its dependencies, including aliases.
+pub(crate) fn installed<'a>(
+    [native, selected]: [&'a Lockfile; 2],
+    seeds: &HashSet<&'a str>,
+    config: &WorkspaceConfig,
+) -> Result<Lockfile, crate::LockfileError> {
+    let doc = native.project().expect("installed project");
+    let owners =
+        graph::ReverseOwners::with_selections(doc, native.peer_selections(DocumentKind::Project));
+    let mut affected = HashSet::new();
+    let mut pending: Vec<_> = seeds.iter().copied().collect();
+    while let Some(key) = pending.pop() {
+        if affected.insert(key) {
+            pending.extend(owners.parents_of(key));
+        }
+    }
+    let mut roots = ImporterSlots::new();
+    let mut scratch = String::new();
+    for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
+        for (group, alias, raw) in importer_edges(id, importer) {
+            if resolved(doc, alias, raw, &mut scratch).is_some_and(|key| affected.contains(key)) {
+                roots.insert((id.clone(), group, alias.to_owned()));
+            }
+        }
+    }
+    let error = || {
+        crate::model::error::missing(
+            &["snapshots"],
+            "cannot preserve the installed dependency update without changing another dependency or its peer providers",
+        )
+    };
+    let restored = restore_importer_closures(
+        &roots,
+        ImporterReference::FromSource,
+        native,
+        native,
+        selected,
+        config,
+    )
+    .ok_or_else(error)?;
+    for (id, group, alias) in &roots {
+        let raw = doc["importers"][id][*group][alias]["version"]
+            .as_str()
+            .expect("checked reference");
+        let key = resolved(doc, alias, raw, &mut scratch).expect("restored snapshot");
+        let mut closure = HashSet::new();
+        if !verified_subtree(native, &restored, key, &mut closure)
+            || !same_scope(doc, &restored, id, &closure, config)
+        {
+            return Err(error());
+        }
+    }
+    Ok(restored)
+}
 
 pub(crate) fn restore(
     [baseline, native]: [&Lockfile; 2],

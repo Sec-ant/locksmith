@@ -55,6 +55,7 @@ export interface ManifestChange {
 }
 export interface SelectionOptions {
   strategy?: 'installed' | 'stable'
+  /** Keep the listed direct pins and transitive version updates below them. */
   keepInstalled?: Array<{ importer: string; name: string }>
 }
 

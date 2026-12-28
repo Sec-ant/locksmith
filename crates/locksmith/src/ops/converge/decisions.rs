@@ -350,13 +350,12 @@ impl Comparison<'_> {
 }
 
 pub(super) fn build(
-    baseline: &Lockfile,
-    installed: &Lockfile,
-    result: &Lockfile,
+    [baseline, installed, result]: [&Lockfile; 3],
     inputs: ChangeSet<'_>,
     options: ConvergeOptions<'_>,
     strategy: ConvergeStrategy,
     selections: &[Selection],
+    updates: &super::updates::Reasons<'_>,
 ) -> ConvergeReport {
     let sources = [baseline, installed, result].map(Source::new);
     let docs = sources.map(|s| s.doc);
@@ -370,7 +369,7 @@ pub(super) fn build(
         selected: crate::resolve::DirectBindings::new([Some(result), None, None]),
         bindings: edges::Roles::new(sources),
         deltas: [docs[1], docs[2]].map(|other| ConvergeDelta::between(docs[0], other)),
-        evidence: evidence::Evidence::new(docs, config, inputs, options, selections),
+        evidence: evidence::Evidence::new(docs, config, inputs, options, selections, updates),
         traces: Vec::new(),
         seen: Default::default(),
     };

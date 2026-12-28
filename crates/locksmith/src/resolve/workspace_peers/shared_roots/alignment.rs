@@ -2,14 +2,14 @@
 use super::{Owner, SharedRootEdits, resolve};
 use crate::{
     DocumentKind, Lockfile, Value,
-    model::{graph, pin, schema},
+    model::{graph, graph::impact::Site, pin, schema},
 };
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn visit<'a, const N: usize>(
     docs: [&'a Value; N],
     wires: Option<[Option<&'a graph::PeerSelections>; N]>,
-    mut visit: impl FnMut(Owner<'a, N>, [&'a str; N]) -> bool,
+    mut visit: impl FnMut(Owner<'a, N>, &'a str, [&'a str; N]) -> bool,
 ) -> bool {
     let mut scratch = String::new();
     let mut aligned = |name: &str, refs: [Option<&str>; N]| {
@@ -27,11 +27,11 @@ pub(super) fn visit<'a, const N: usize>(
     };
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
-    let mut enqueue = |owner, name: &str, refs, pending: &mut Vec<_>| {
+    let mut enqueue = |owner, name: &'a str, refs, pending: &mut Vec<_>| {
         let Some(keys) = aligned(name, refs) else {
             return true;
         };
-        if !visit(owner, keys) {
+        if !visit(owner, name, keys) {
             return false;
         }
         if seen.insert(keys) {
@@ -56,7 +56,7 @@ pub(super) fn visit<'a, const N: usize>(
         });
     while accepted && let Some(parent) = pending.pop() {
         let bodies: [&Value; N] = std::array::from_fn(|i| &docs[i]["snapshots"][parent[i]]);
-        let mut edge = |name: &str, raw| enqueue(Owner::Snapshot(parent), name, raw, &mut pending);
+        let mut edge = |name, raw| enqueue(Owner::Snapshot(parent), name, raw, &mut pending);
         let ordinary = graph::dep_edges(bodies[N - 1])
             .map(|(group, name, _)| (name, bodies.map(|b| b[group][name].as_str())));
         let below = wires.into_iter().flat_map(|tables| {
@@ -78,6 +78,29 @@ pub(super) fn visit<'a, const N: usize>(
 }
 
 impl SharedRootEdits {
+    /// Match the same declared paths through both graphs, including peer
+    /// cycles, retaining the parent identities for decision reports.
+    pub(crate) fn compare_installation<'a>(
+        locks: [&'a Lockfile; 2],
+        mut compare: impl FnMut([Site<'a>; 2], &'a str, [&'a str; 2]),
+    ) {
+        visit(
+            locks.map(|l| l.project().expect("assembled project")),
+            Some(locks.map(|l| l.peer_selections(DocumentKind::Project))),
+            |owner, name, pair| {
+                compare(
+                    match owner {
+                        Owner::Importer(id) => [Site::Importer(id); 2],
+                        Owner::Snapshot(keys) => keys.map(Site::Snapshot),
+                    },
+                    name,
+                    pair,
+                );
+                true
+            },
+        );
+    }
+
     /// Two paths shared in both inputs and in the current result must stay shared.
     /// Two paths separated in all three must remain distinct in the proposed result.
     pub(crate) fn keeps_ordinary_relations(locks: [&Lockfile; 4]) -> bool {
@@ -86,7 +109,7 @@ impl SharedRootEdits {
         visit(
             locks.map(|l| l.project().expect("assembled project")),
             Some(locks.map(|l| l.peer_selections(DocumentKind::Project))),
-            |_, [b, c, o, proposed]| {
+            |_, _, [b, c, o, proposed]| {
                 let from = [b, c, o];
                 let others = reverse.entry(proposed).or_default();
                 if *forward.entry(from).or_insert(proposed) != proposed

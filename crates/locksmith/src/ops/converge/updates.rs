@@ -1,0 +1,268 @@
+//! Check what would be lost by restoring a historical pin. A normal
+//! dependency edit still converges independently of these installed choices.
+use super::{ChangeSet, ConvergeOptions, DecisionKind, importer_dependency};
+use crate::{
+    DocumentKind, Lockfile, LockfileError, Value, WorkspaceConfig,
+    model::{graph, graph::impact::Site, pin},
+    resolve::{self, ordinary::checked_roots},
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Clone, Copy)]
+pub(super) enum Update {
+    Requested,
+    Transitive,
+    Deduplicated,
+    RequiredPeer,
+}
+
+impl Update {
+    pub(super) fn kind(self) -> DecisionKind {
+        match self {
+            Self::RequiredPeer => DecisionKind::Required,
+            _ => DecisionKind::Choice,
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::Requested => "An explicit request preserves this installed dependency tree.",
+            Self::Transitive => {
+                "Preserved a transitive update with unchanged workspace declarations and direct pins."
+            }
+            Self::Deduplicated => "Preserved the shared release selected by autoDedupe.",
+            Self::RequiredPeer => "The installation supplies a previously missing required peer.",
+        }
+    }
+}
+
+pub(super) type Reasons<'a> = BTreeMap<(Site<'a>, &'a str), Update>;
+
+fn releases(doc: &Value) -> HashMap<&str, HashSet<&str>> {
+    let mut releases = HashMap::<_, HashSet<_>>::new();
+    let importers = graph::section(doc, "importers").into_iter().flatten();
+    for key in graph::reachable_snapshots_from(doc, importers) {
+        let release = pin::package_key(key.into_str());
+        if let Some((name, version)) = pin::package_parts(release)
+            && !version.contains(':')
+        {
+            releases.entry(name).or_default().insert(release);
+        }
+    }
+    releases
+}
+
+fn split_releases<'a>(native: &Value, proposed: &'a Value) -> HashSet<&'a str> {
+    let installed = releases(native);
+    let mut split = HashSet::new();
+    for (name, versions) in releases(proposed) {
+        if let Some(original) = installed.get(name)
+            && versions.len() > original.len()
+        {
+            split.extend(versions.into_iter().filter(|v| !original.contains(v)));
+        }
+    }
+    split
+}
+
+fn only_transitive(
+    [base, native]: [&Value; 2],
+    inputs: ChangeSet<'_>,
+    options: ConvergeOptions<'_>,
+    config: &WorkspaceConfig,
+) -> bool {
+    inputs.manifests.iter().all(|m| m.before == m.after)
+        && base["importers"] == native["importers"]
+        && options
+            .baseline_configuration
+            .is_none_or(|c| c.same_resolution_configuration(config))
+        && crate::model::schema::same_override_order(base, native)
+        && [
+            "lockfileVersion",
+            "overrides",
+            "packageExtensionsChecksum",
+            "pnpmfileChecksum",
+            "patchedDependencies",
+            "catalogs",
+            "settings",
+            "ignoredOptionalDependencies",
+        ]
+        .into_iter()
+        .all(|field| base[field] == native[field])
+}
+
+/// A request follows the concrete installed descendants. A co-owner of
+/// the same instance in both graphs must not split from that update.
+fn requested<'a>(lock: &'a Lockfile, inputs: ChangeSet<'_>) -> HashSet<pin::SnapshotKey<&'a str>> {
+    let doc = lock.project().expect("convergence input");
+    let roots = inputs.keep_installed.iter().filter_map(|(id, alias)| {
+        let (_, entry) = importer_dependency(doc, id, alias)?;
+        Some((
+            alias.as_str(),
+            pin::SnapshotLocator::from_raw(entry["version"].as_str()?)?,
+        ))
+    });
+    graph::reachable_from_references(doc, roots, lock.peer_selections(DocumentKind::Project))
+}
+
+#[derive(Default)]
+struct Updates<'a> {
+    roots: HashSet<&'a str>,
+    shared: Vec<(&'a str, &'static str, &'a str, &'a str)>,
+    reasons: Reasons<'a>,
+}
+
+impl<'a> Updates<'a> {
+    fn apply(
+        self,
+        locks: [&Lockfile; 3],
+        config: &WorkspaceConfig,
+    ) -> Result<(Option<Lockfile>, Reasons<'a>), LockfileError> {
+        let [baseline, candidate, selected] = locks;
+        if self.reasons.is_empty() {
+            return Ok((None, self.reasons));
+        }
+        let mut result = selected.clone();
+        if !self.shared.is_empty() {
+            let doc = result
+                .document_mut(DocumentKind::Project)
+                .expect("selected project");
+            for (parent, group, alias, pin) in self.shared {
+                doc["snapshots"][parent][group][alias] = pin.into();
+            }
+            graph::prune_scoped(
+                doc,
+                DocumentKind::Project,
+                selected.project().unwrap(),
+                Some(config),
+            )?;
+            result.checked_project_with_config(Some(config))?;
+        }
+        if !self.roots.is_empty() {
+            result = checked_roots::installed([candidate, &result], &self.roots, config)?;
+        }
+        if !resolve::SharedRootEdits::keeps_ordinary_relations([
+            baseline, candidate, selected, &result,
+        ]) {
+            return Err(crate::model::error::missing(
+                &["snapshots"],
+                "preserving the installed update would change which dependencies share an instance",
+            ));
+        }
+        Ok((Some(result), self.reasons))
+    }
+}
+
+pub(super) fn preserve<'a>(
+    locks: [&'a Lockfile; 3],
+    inputs: ChangeSet<'_>,
+    options: ConvergeOptions<'_>,
+) -> Result<(Option<Lockfile>, Reasons<'a>), LockfileError> {
+    let [_, candidate, selected] = locks;
+    let [base, native, output] = locks.map(|l| l.project().expect("convergence input"));
+    if std::ptr::eq(native, output) || native.get("snapshots").is_none() {
+        return Ok((None, Reasons::new()));
+    }
+    let inferred;
+    let config = match options.configuration {
+        Some(config) => config,
+        None => {
+            inferred = WorkspaceConfig::from_lock_settings(
+                native,
+                candidate.recorded_pnpm_version().as_ref(),
+            )?;
+            &inferred
+        }
+    };
+    let split = if config.auto_dedupe_for(native) || native["settings"]["autoDedupe"] == true {
+        split_releases(native, output)
+    } else {
+        HashSet::new()
+    };
+    let transitive_only = only_transitive([base, native], inputs, options, config);
+    let [wanted, prior] = [candidate, selected].map(|l| requested(l, inputs));
+    let mut plan = Updates::default();
+    let mut missing = HashSet::new();
+    resolve::SharedRootEdits::compare_installation(
+        [candidate, selected],
+        |sites, alias, [installed, proposed]| {
+            let [new, old] = [installed, proposed].map(pin::package_key);
+            if new != old {
+                // pnpm audit can update a parent and its child without
+                // changing a direct declaration or pin.
+                let reason = match sites {
+                    [Site::Snapshot(_), _]
+                        if wanted.contains(installed) && prior.contains(proposed) =>
+                    {
+                        Update::Requested
+                    }
+                    [Site::Snapshot(parent), Site::Snapshot(previous)]
+                        if transitive_only
+                            && output["snapshots"][previous] == base["snapshots"][previous]
+                            && !graph::declares_peer(
+                                native,
+                                &native["packages"][pin::package_key(parent)],
+                                alias,
+                            )
+                            && !graph::transitive(&native["snapshots"][parent])
+                                .any(|name| name == alias) =>
+                    {
+                        Update::Transitive
+                    }
+                    _ if split.contains(old) => Update::Deduplicated,
+                    _ => return,
+                };
+                plan.reasons.insert((sites[0], alias), reason);
+                if matches!(reason, Update::Deduplicated)
+                    && let [Site::Snapshot(parent), Site::Snapshot(previous)] = sites
+                    && let Some((group, pin)) = checked_roots::shared_child(
+                        [candidate, selected],
+                        [parent, previous],
+                        alias,
+                        installed,
+                    )
+                {
+                    plan.shared.push((parent, group, alias, pin));
+                } else {
+                    plan.roots.insert(match sites[0] {
+                        Site::Snapshot(parent) => parent,
+                        Site::Importer(_) => installed,
+                    });
+                }
+                return;
+            }
+            let pkg = &output["packages"][old];
+            for (name, range) in graph::section(pkg, "peerDependencies")
+                .into_iter()
+                .flatten()
+            {
+                if pkg["peerDependenciesMeta"][name]["optional"] != true
+                    && graph::dependency(&output["snapshots"][proposed], name).is_none()
+                    && native["packages"][new]["peerDependencies"].get(name) == Some(range)
+                    && graph::dependency(&native["snapshots"][installed], name).is_some()
+                    && !matches!(
+                        candidate
+                            .project_peer_selection(installed)
+                            .and_then(|peers| peers.get(name)),
+                        Some(graph::PeerBinding::Below(_))
+                    )
+                {
+                    missing.insert((installed, proposed, name.as_str()));
+                }
+            }
+        },
+    );
+    if !plan.reasons.is_empty() || !missing.is_empty() {
+        candidate.checked_project_with_config(Some(config))?;
+        let mut peers =
+            resolve::required_peers::PeerChecks::new(native, output, config, inputs.projects);
+        for (installed, proposed, name) in missing {
+            if peers.repaired_missing(installed, proposed, name, &config.peer_rules) {
+                plan.roots.insert(installed);
+                plan.reasons
+                    .insert((Site::Snapshot(installed), name), Update::RequiredPeer);
+            }
+        }
+    }
+    plan.apply(locks, config)
+}

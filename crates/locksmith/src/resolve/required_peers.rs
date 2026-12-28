@@ -209,6 +209,22 @@ impl<'a> PeerChecks<'a> {
             .count()
     }
 
+    /// The installed provider must satisfy this requirement. An out-of-range
+    /// or unknown provider is not evidence of a repaired missing peer.
+    pub(crate) fn repaired_missing(
+        &mut self,
+        installed: &'a str,
+        selected: &'a str,
+        name: &str,
+        rules: &crate::PeerRules,
+    ) -> bool {
+        self.inspect(0, installed);
+        !self.exempt(1, selected, name, rules)
+            && !self.issues[0][installed]
+                .iter()
+                .any(|issue| issue.name == name)
+    }
+
     /// Check the recorded peer requirements of an installed snapshot under the
     /// final workspace policy.
     pub(in crate::resolve) fn accepted(&mut self, key: &'a str, rules: &crate::PeerRules) -> bool {

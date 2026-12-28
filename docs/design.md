@@ -279,7 +279,8 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
    - With no explicit workspace configuration, a mixed identity involving a linked peer must agree with the encoding evidenced by the input instances. If the evidence permits different output keys, convergence reports `ResolutionRequired`. The lockfile format version alone does not distinguish these encodings.
    - Unrelated consumers keep their baseline bindings. If a cycle or shared instance requires incompatible bindings, convergence keeps the installed peer assignments on those paths and can still restore unrelated child pins.
 5. For workspace rule edits, identify the projects affected by each catalog, override, or package-extension change. Keep the installed edges where the new rule requires them and restore the rest. For an unchanged parent release with matching patch and peers, a locked instance is evidence for its child pins; for an upgraded parent, published dependency ranges can justify reusing an earlier child after integrity and override checks.
-6. Prune records made unreachable by the edit. Preserve pre-existing orphans outside its scope and check the resulting dependency graph.
+6. Compare the proposed graph with the installation along matching importer paths. Keep transitive version updates when the declarations, resolution settings and direct pins are unchanged. An explicit `--keep-installed` request also protects transitive updates below that dependency during mixed edits. Preserve newly satisfied required peers and avoid splitting releases consolidated by `autoDedupe`. Check sharing and provider scope when restoring installed subtrees.
+7. Prune records made unreachable by the edit. Preserve pre-existing orphans outside its scope and check the resulting dependency graph.
 
 ### Selection and reporting
 

@@ -2,6 +2,332 @@ use super::*;
 use locksmith::{ConvergeStrategy, Convergence, LockfileError};
 
 #[test]
+fn a_lockfile_only_transitive_fix_survives_convergence_and_an_explicit_keep() {
+    // pnpm/pnpm#19322: the root range is unchanged. The first release of
+    // the intermediate package that accepts the patched parser is 2.1.0.
+    let make = |fixed: bool, other: &str| {
+        let (html, parser) = if fixed {
+            ("2.1.0", "8.1.1")
+        } else {
+            ("2.0.3", "7.3.0")
+        };
+        lock(
+            json!({".":{"dependencies":{
+                "rehype-parse":{"specifier":"^9.0.1","version":"9.0.1"},
+                "other":{"specifier":"^1","version":other}
+            }}}),
+            json!({
+                "rehype-parse@9.0.1":{"dependencies":{"hast-util-from-html":html}},
+                format!("hast-util-from-html@{html}"):{"dependencies":{"parse5":parser}},
+                format!("parse5@{parser}"): {},
+                format!("other@{other}"): {}
+            }),
+        )
+    };
+    let manifest = json!({"dependencies":{"rehype-parse":"^9.0.1","other":"^1"}});
+    let changes = [change(".", &manifest, &manifest)];
+    let base = make(false, "1.0.0");
+    let fixed = make(true, "1.0.0");
+    let mixed = make(true, "1.1.0");
+    for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+        for (candidate, keep) in [(&fixed, false), (&fixed, true), (&mixed, true)] {
+            let request =
+                Convergence::new(&base, candidate, &changes, Default::default()).strategy(strategy);
+            let plan = if keep {
+                request.keep_installed(".", "rehype-parse")
+            } else {
+                request
+            }
+            .plan()
+            .unwrap();
+            assert!(
+                plan.lockfile.documents_equal(&fixed),
+                "{:?}",
+                plan.lockfile.project()
+            );
+            assert_eq!(plan.report.converged.version_changes, 2);
+            assert!(
+                plan.report
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.decisions)
+                    .any(|d| d.converged.as_deref() == Some("parse5@8.1.1")
+                        && d.kind == locksmith::DecisionKind::Choice)
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift() {
+    let make = |new: bool, leaf: &str, drift: &str| {
+        let bumper = if new { "2.0.0" } else { "1.0.0" };
+        let required = if new { "1.1.0" } else { "1.0.0" };
+        let mut snapshots = json!({
+            "plugin@1.0.0(engine@1.0.0)":{"dependencies":{"engine":"1.0.0"}},
+            "engine@1.0.0":{"dependencies":{"wrapper":"1.0.0"}},
+            "wrapper@1.0.0":{"dependencies":{"leaf":leaf, "sibling":drift}},
+            format!("leaf@{leaf}"): {},
+            format!("sibling@{drift}"): {},
+            format!("bumper@{bumper}"):{"dependencies":{"leaf":required}},
+            format!("other@{drift}"): {}
+        });
+        snapshots[format!("leaf@{required}")] = json!({});
+        let mut doc = lock(
+            json!({
+                "a":{"dependencies":{
+                    "plugin":{"specifier":"1.0.0","version":"1.0.0(engine@1.0.0)"},
+                    "other":{"specifier":"^1","version":drift}
+                }},
+                "b":{"dependencies":{"bumper":{"specifier":bumper,"version":bumper}}}
+            }),
+            snapshots,
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"engine":"^1"});
+        parse(doc)
+    };
+    let a = json!({"dependencies":{"plugin":"1.0.0","other":"^1"}});
+    let old = json!({"dependencies":{"bumper":"1.0.0"}});
+    let new = json!({"dependencies":{"bumper":"2.0.0"}});
+    let changes = [change("a", &a, &a), change("b", &old, &new)];
+    let base = make(false, "1.0.0", "1.0.0");
+    let native = make(true, "1.1.0", "1.2.0");
+    for enabled in [true, false] {
+        let config = locksmith::WorkspaceConfig::from_pnpm_version(
+            &json!({"autoDedupe":enabled}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        let opts = locksmith::ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        };
+        let expected = make(true, if enabled { "1.1.0" } else { "1.0.0" }, "1.0.0");
+        for candidate in [&native, &expected] {
+            let result = locksmith::converge(&base, candidate, &changes, opts).unwrap();
+            assert!(
+                result.documents_equal(&expected),
+                "{enabled}: {:?}",
+                result.project()
+            );
+        }
+    }
+}
+
+#[test]
+fn keeping_one_tree_preserves_its_shared_indirect_update_for_both_readers() {
+    let make = |leaf: &str, other: &str| {
+        lock(
+            json!({".":{"dependencies":{
+                "first":{"specifier":"1","version":"1.0.0"},
+                "second":{"specifier":"1","version":"1.0.0"},
+                "other":{"specifier":"1","version":other}
+            }}}),
+            json!({
+                "first@1.0.0":{"dependencies":{"leaf":leaf}},
+                "second@1.0.0":{"dependencies":{"alias":format!("leaf@{leaf}")}},
+                format!("leaf@{leaf}"): {},format!("other@{other}"): {}
+            }),
+        )
+    };
+    let base = make("1.0.0", "1.0.0");
+    let installed = make("1.1.0", "1.1.0");
+    let manifest = json!({"dependencies":{"first":"1","second":"1","other":"1"}});
+    let changes = [change(".", &manifest, &manifest)];
+    let result = Convergence::new(&base, &installed, &changes, Default::default())
+        .keep_installed(".", "first")
+        .resolve()
+        .unwrap();
+    assert!(result.documents_equal(&make("1.1.0", "1.0.0")));
+}
+
+#[test]
+fn an_unrelated_forwarded_peer_and_a_local_copy_do_not_hide_a_transitive_update() {
+    let make = |version: &str| {
+        let mut doc = lock(
+            json!({".":{"dependencies":{
+                "wrapper":{"specifier":"1","version":"1.0.0"},
+                "local":{"specifier":"file:local","version":"leaf@file:local"}
+            }}}),
+            json!({
+                "wrapper@1.0.0":{"dependencies":{"leaf":version,"plugin":"1.0.0"},"transitivePeerDependencies":["host"]},
+                "plugin@1.0.0":{}, "leaf@file:local":{}, format!("leaf@{version}"):{}
+            })
+        ).project().unwrap().clone();
+        doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"host":"*"});
+        doc["packages"]["plugin@1.0.0"]["peerDependenciesMeta"] = json!({"host":{"optional":true}});
+        doc["packages"]["leaf@file:local"] =
+            json!({"version":"1.0.0","resolution":{"type":"directory","directory":"local"}});
+        parse(doc)
+    };
+    let config = locksmith::WorkspaceConfig::from_pnpm(&json!({"autoDedupe":true})).unwrap();
+    let old = make("1.0.0");
+    let fixed = make("1.0.1");
+    let result = locksmith::converge(
+        &old,
+        &fixed,
+        &[],
+        locksmith::ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.documents_equal(&fixed));
+}
+
+#[test]
+fn an_explicit_tree_cannot_silently_diverge_from_the_direct_provider() {
+    for peer in [false, true] {
+        let make = |v: &str| {
+            let mut doc = lock(
+                json!({".":{"dependencies":{
+                    "top":{"specifier":"1","version":"1.0.0"},
+                    "host":{"specifier":"1","version":v}
+                }}}),
+                json!({
+                    "top@1.0.0":{"dependencies":{"child":v}},
+                    format!("child@{v}"):{"dependencies":{"host":v}},
+                    format!("host@{v}"): {}
+                }),
+            )
+            .project()
+            .unwrap()
+            .clone();
+            if peer {
+                doc["packages"][format!("child@{v}")]["peerDependencies"] = json!({"host":"^1"});
+            }
+            parse(doc)
+        };
+        let base = make("1.0.0");
+        let installed = make("1.1.0");
+        let manifest = json!({"dependencies":{"top":"1","host":"1"}});
+        let changes = [change(".", &manifest, &manifest)];
+        let request = || {
+            Convergence::new(&base, &installed, &changes, Default::default())
+                .keep_installed(".", "top")
+        };
+        assert!(matches!(
+            request().resolve(),
+            Err(LockfileError::ResolutionRequired { .. })
+        ));
+        let kept = request().keep_installed(".", "host").resolve().unwrap();
+        assert!(kept.documents_equal(&installed));
+    }
+}
+
+#[test]
+fn auto_dedupe_keeps_a_provider_and_its_peer_consumer_on_the_same_release() {
+    let make = |v: &str| {
+        let plugin = format!("1.0.0(leaf@{v})");
+        let mut doc = lock(
+            json!({".":{"dependencies":{
+                "shared":{"specifier":"1.0.0","version":"1.0.0"},
+                "leaf":{"specifier":"^1","version":v},
+                "bumper":{"specifier":v,"version":v}
+            }}}),
+            json!({
+                "shared@1.0.0":{"dependencies":{"plugin":plugin,"leaf":v}},
+                format!("plugin@{plugin}"):{"dependencies":{"leaf":v}},
+                format!("bumper@{v}"):{"dependencies":{"leaf":v}},
+                format!("leaf@{v}"): {}
+            }),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"leaf":"^1"});
+        parse(doc)
+    };
+    let base = make("1.0.0");
+    let installed = make("1.1.0");
+    let manifest = |v: &str| json!({"dependencies":{"shared":"1.0.0","leaf":"^1","bumper":v}});
+    let config = locksmith::WorkspaceConfig::from_pnpm(&json!({"autoDedupe":true})).unwrap();
+    let plan = Convergence::new(
+        &base,
+        &installed,
+        &[change(".", &manifest("1.0.0"), &manifest("1.1.0"))],
+        locksmith::ConvergeOptions {
+            configuration: Some(&config),
+            ..Default::default()
+        },
+    )
+    .plan()
+    .unwrap();
+    assert!(plan.lockfile.documents_equal(&installed));
+    assert!(
+        plan.report
+            .groups
+            .iter()
+            .flat_map(|g| &g.decisions)
+            .any(
+                |d| d.path == ["importers", ".", "dependencies", "leaf", "version"]
+                    && d.kind == locksmith::DecisionKind::Choice
+            )
+    );
+}
+
+#[test]
+fn a_required_peer_repaired_behind_a_cycle_stays_bound() {
+    let build = |bound: bool, optional: bool, drift: &str| {
+        let suffix = if bound { "(host@1.0.0)" } else { "" };
+        let a = format!("1.0.0{suffix}");
+        let mut snaps = json!({
+            format!("a@{a}"):{"dependencies":{"b":a}},
+            format!("b@{a}"):{"dependencies":{"a":a}},
+            format!("other@{drift}"): {}
+        });
+        if bound {
+            snaps["host@1.0.0"] = json!({});
+            snaps[format!("a@{a}")]["transitivePeerDependencies"] = json!(["host"]);
+            snaps[format!("b@{a}")]["dependencies"]["host"] = json!("1.0.0");
+        }
+        let mut doc = lock(
+            json!({".":{"dependencies":{"a":{"specifier":"1.0.0","version":a},
+            "other":{"specifier":"^1","version":drift}}}}),
+            snaps,
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["packages"]["b@1.0.0"]["peerDependencies"] = json!({"host":"^1"});
+        if optional {
+            doc["packages"]["b@1.0.0"]["peerDependenciesMeta"] = json!({"host":{"optional":true}});
+        }
+        parse(doc)
+    };
+    let manifest = json!({"dependencies":{"a":"1.0.0","other":"^1"}});
+    let edits = [change(".", &manifest, &manifest)];
+    for optional in [false, true] {
+        let old = build(false, optional, "1.0.0");
+        let fixed = build(true, optional, "1.1.0");
+        let expected = build(!optional, optional, "1.0.0");
+        let plan = Convergence::new(&old, &fixed, &edits, Default::default())
+            .plan()
+            .unwrap();
+        let result = plan.lockfile;
+        assert!(
+            result.documents_equal(&expected),
+            "{optional}: {:?}",
+            result.project()
+        );
+        if !optional {
+            assert!(
+                plan.report
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.decisions)
+                    .any(|d| d.converged.as_deref() == Some("host@1.0.0")
+                        && d.kind == locksmith::DecisionKind::Required)
+            );
+        }
+    }
+}
+
+#[test]
 fn an_explicit_update_preserves_the_provider_and_rebinds_its_consumers_only() {
     let make = |host: &str, drift: &str| {
         let instance = format!("1.0.0(host@{host})");

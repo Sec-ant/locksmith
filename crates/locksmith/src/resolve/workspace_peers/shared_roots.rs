@@ -155,7 +155,7 @@ pub(super) struct RootUses<'a> {
 impl<'a> RootUses<'a> {
     pub(super) fn new(docs: [&'a Value; 3]) -> Self {
         let mut paths = Self::default();
-        alignment::visit(docs, None, |owner, keys| {
+        alignment::visit(docs, None, |owner, _, keys| {
             match owner {
                 Owner::Importer(id) => paths.importers.entry(keys).or_default().push(id),
                 Owner::Snapshot(parent) => paths.parents.entry(keys).or_default().push(parent),

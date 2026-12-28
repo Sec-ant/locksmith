@@ -214,19 +214,27 @@ fn an_independent_plugin_reuses_the_old_provider_only_if_another_root_keeps_it()
 }
 
 #[test]
-fn an_independently_selected_reader_and_a_reader_without_a_supplier_keep_their_historical_pin() {
+fn an_independently_selected_reader_keeps_its_pin_during_a_direct_update() {
     let independent = Sources {
         prior_reader: "1.0.2",
         ..Default::default()
     };
     assert_eq!(selected(&independent.run(Some("^1.0.0"))), "1.0.2");
     assert_eq!(selected(&independent.run(None)), "1.0.2");
+}
+
+#[test]
+fn a_pure_transitive_update_does_not_require_a_direct_supplier() {
     let unanchored = Sources {
         has_root: false,
         ..Default::default()
     };
-    assert_eq!(selected(&unanchored.run(Some("^1.0.0"))), "1.0.0");
-    assert_eq!(selected(&unanchored.run(None)), "1.0.0");
+    for declaration in [Some("^1.0.0"), None] {
+        assert_eq!(
+            selected(&unanchored.run(declaration)),
+            unanchored.installed_root
+        );
+    }
 }
 #[test]
 fn a_shared_reader_with_a_foreign_workspace_owner_cannot_be_redirected_by_one_root() {
