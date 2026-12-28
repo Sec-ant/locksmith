@@ -59,6 +59,59 @@ fn a_lockfile_only_transitive_fix_survives_convergence_and_an_explicit_keep() {
 }
 
 #[test]
+fn keeping_a_workspace_link_follows_runtime_dependencies_across_a_cycle() {
+    let make = |other: &str, wrapper: &str, leaf: &str, dev: &str| {
+        lock(
+            json!({
+                "app":{"dependencies":{
+                    "member":{"specifier":"workspace:*","version":"link:../member"},
+                    "other":{"specifier":other,"version":other}
+                }},
+                "member":{"dependencies":{
+                    "wrapper":{"specifier":"^1","version":wrapper},
+                    "nested":{"specifier":"workspace:*","version":"link:../nested"}
+                },"devDependencies":{"dev":{"specifier":"^1","version":dev}}},
+                "nested":{"optionalDependencies":{
+                    "member":{"specifier":"workspace:*","version":"link:../member"},
+                    "helper":{"specifier":"1","version":"1.0.0"}
+                }}
+            }),
+            json!({
+                format!("other@{other}"): {},
+                format!("wrapper@{wrapper}"): {"dependencies":{"leaf":leaf}},
+                "helper@1.0.0":{"optional":true,"dependencies":{"child":leaf}},
+                format!("child@{leaf}"): {"optional":true},
+                format!("leaf@{leaf}"): {},format!("dev@{dev}"): {}
+            }),
+        )
+    };
+    let app = |v: &str| json!({"dependencies":{"member":"workspace:*","other":v}});
+    let (old, new) = (app("1.0.0"), app("2.0.0"));
+    let member = json!({"name":"member","dependencies":{"wrapper":"^1","nested":"workspace:*"},
+        "devDependencies":{"dev":"^1"}});
+    let nested =
+        json!({"name":"nested","optionalDependencies":{"member":"workspace:*","helper":"1"}});
+    let changes = [
+        change("app", &old, &new),
+        change("member", &member, &member),
+        change("nested", &nested, &nested),
+    ];
+    let base = make("1.0.0", "1.0.0", "1.0.0", "1.0.0");
+    for wrapper in ["1.0.0", "1.1.0"] {
+        let installed = make("2.0.0", wrapper, "1.1.0", "1.1.0");
+        let expected = make("2.0.0", wrapper, "1.1.0", "1.0.0");
+        for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+            let result = Convergence::new(&base, &installed, &changes, Default::default())
+                .strategy(strategy)
+                .keep_installed("app", "member")
+                .resolve()
+                .unwrap();
+            assert!(result.documents_equal(&expected), "{:?}", result.project());
+        }
+    }
+}
+
+#[test]
 fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift() {
     let make = |new: bool, leaf: &str, drift: &str| {
         let bumper = if new { "2.0.0" } else { "1.0.0" };
@@ -512,10 +565,13 @@ fn a_format_migration_splits_shared_peer_chains_only_for_the_requested_project()
     for compact in [true, false] {
         let base = graph(!compact, "1.0.0");
         let installed = graph(compact, "1.1.0");
-        let result = Convergence::new(&base, &installed, &edits, options)
-            .keep_installed("a", "host")
-            .resolve()
-            .unwrap();
+        let request =
+            || Convergence::new(&base, &installed, &edits, options).keep_installed("a", "host");
+        let result = request().resolve().unwrap();
+        // Keeping the consumer as well must preserve its forwarded peer
+        // without forcing the provider in the other workspace.
+        let both = request().keep_installed("a", "wrapper").resolve().unwrap();
+        assert!(both.documents_equal(&result));
         let parsed = Lockfile::parse(&result.to_yaml(Default::default()).unwrap()).unwrap();
         assert!(parsed.documents_equal(&result));
         let doc = parsed.project().unwrap();

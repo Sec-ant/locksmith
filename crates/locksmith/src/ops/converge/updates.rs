@@ -91,18 +91,52 @@ fn only_transitive(
         .all(|field| base[field] == native[field])
 }
 
-/// A request follows the concrete installed descendants. A co-owner of
-/// the same instance in both graphs must not split from that update.
-fn requested<'a>(lock: &'a Lockfile, inputs: ChangeSet<'_>) -> HashSet<pin::SnapshotKey<&'a str>> {
+#[derive(Default)]
+struct Requested<'a> {
+    snapshots: HashSet<&'a str>,
+    linked: HashSet<&'a str>,
+}
+
+/// A workspace link loads the member's runtime dependencies. Links in
+/// snapshots are relative to the lockfile, those in importers to the member.
+fn requested<'a>(lock: &'a Lockfile, inputs: ChangeSet<'_>) -> Requested<'a> {
     let doc = lock.project().expect("convergence input");
-    let roots = inputs.keep_installed.iter().filter_map(|(id, alias)| {
-        let (_, entry) = importer_dependency(doc, id, alias)?;
-        Some((
-            alias.as_str(),
-            pin::SnapshotLocator::from_raw(entry["version"].as_str()?)?,
-        ))
-    });
-    graph::reachable_from_references(doc, roots, lock.peer_selections(DocumentKind::Project))
+    let links = graph::LinkedProjects::new(doc.get("importers"));
+    let mut seen = Requested::default();
+    let mut scratch = String::new();
+    let mut pending: Vec<_> = inputs
+        .keep_installed
+        .iter()
+        .filter_map(|(id, alias)| {
+            let (_, entry) = importer_dependency(doc, id, alias)?;
+            Some((id.as_str(), alias.as_str(), entry["version"].as_str()?))
+        })
+        .collect();
+    while let Some((from, alias, raw)) = pending.pop() {
+        if let Some(path) = raw.strip_prefix("link:") {
+            let target = links.resolve(from, path);
+            if let Some((id, member)) =
+                graph::section(doc, "importers").and_then(|m| m.get_key_value(&target))
+                && seen.linked.insert(id)
+            {
+                pending.extend(graph::dep_edges(member).filter_map(|(_, name, dep)| {
+                    Some((id.as_str(), name.as_str(), dep["version"].as_str()?))
+                }));
+            }
+        } else if let Some(key) = resolve::resolved_snapshot(doc, alias, raw, &mut scratch)
+            && seen.snapshots.insert(key)
+        {
+            let children = graph::dep_edges(&doc["snapshots"][key])
+                .filter_map(|(_, name, raw)| Some((".", name.as_str(), raw.as_str()?)));
+            let below = lock
+                .project_peer_selection(key)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, role)| Some((".", name.as_str(), role.below()?)));
+            pending.extend(children.chain(below));
+        }
+    }
+    seen
 }
 
 #[derive(Default)]
@@ -191,8 +225,20 @@ pub(super) fn preserve<'a>(
                 // pnpm audit can update a parent and its child without
                 // changing a direct declaration or pin.
                 let reason = match sites {
+                    [Site::Importer(id), _]
+                        if wanted.linked.contains(id)
+                            && prior.linked.contains(id)
+                            && graph::SNAPSHOT_GROUPS.iter().any(|&group| {
+                                native["importers"][id][group].get(alias).is_some()
+                            }) =>
+                    {
+                        Update::Requested
+                    }
+                    // Co-owners of the same instance in both graphs must
+                    // stay together when an installed child is kept.
                     [Site::Snapshot(_), _]
-                        if wanted.contains(installed) && prior.contains(proposed) =>
+                        if wanted.snapshots.contains(installed)
+                            && prior.snapshots.contains(proposed) =>
                     {
                         Update::Requested
                     }
