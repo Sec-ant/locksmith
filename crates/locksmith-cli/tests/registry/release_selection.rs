@@ -732,56 +732,71 @@ fn lowest_direct_mode_separates_direct_and_transitive_attempts() {
     let _ = registry.finish();
 }
 
+fn resolve_with_release_age(
+    root: &Path,
+    registry: &Registry,
+    runner: &str,
+    selector: &str,
+    tolerate: Option<bool>,
+) -> Output {
+    write(
+        root,
+        "lock",
+        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
+    );
+    let mut cfg = json!({"registry":registry.base,"minimumReleaseAge":1440,
+        "referenceTime":"2024-01-15T12:00:00Z","pmOnFail":"ignore"});
+    if let Some(flag) = tolerate {
+        cfg["minimumReleaseAgeIgnoreMissingTime"] = flag.into();
+    }
+    write(
+        root,
+        "ctx",
+        &json!({"target":"ours","manifests":{".":{
+        "packageManager":format!("pnpm@{runner}"),"dependencies":{"tool":selector}}},
+        "configuration":cfg,"configurations":[cfg,cfg,cfg]}),
+    );
+    run(
+        root,
+        CLI,
+        &[
+            "merge",
+            "lock",
+            "lock",
+            "lock",
+            "--context",
+            "ctx",
+            "--allow-network",
+        ],
+    )
+}
+
 #[test]
 fn partial_publication_dates_apply_to_the_selected_release() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let registry = Registry::serve(BTreeMap::from([(
         "tool",
-        json!({"name":"tool","dist-tags":{"latest":"1.2.0","preview":"1.2.0"},
-            "versions":{"1.0.0":{},"1.1.0":{},"1.2.0":{},"2.0.0-beta.1":{}},
-            "time":{"1.1.0":"2024-01-01T00:00:00Z","1.2.0":"2024-01-15T09:00:00Z","2.0.0-beta.1":"2024-01-03T00:00:00Z"}}),
+        json!({"name":"tool","dist-tags":{"latest":"1.2.0","preview":"1.2.0","next":"2.0.0-beta.1"},
+            "versions":{"1.0.0":{},"1.1.0":{},"1.2.0":{},"1.2.1":{},"2.0.0-beta.1":{},"2.0.0":{}},
+            "time":{"1.1.0":"2024-01-01T00:00:00Z","1.2.0":"2024-01-15T09:00:00Z",
+                "1.2.1":"2024-01-03T00:00:00Z","2.0.0-beta.1":"2024-01-15T09:00:00Z",
+                "2.0.0":"2024-01-03T00:00:00Z"}}),
     )]));
-    write(
-        root,
-        "lock",
-        &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
-    );
     for (runner, selector, tolerate, expected, warn) in [
         ("12.31.0", "^1", None, Some("1.1.0"), false),
         ("12.31.0", "^1", Some(false), Some("1.1.0"), false),
         ("12.31.0", "latest", None, Some("1.1.0"), false),
-        ("12.31.0", "preview", None, None, false),
+        ("12.31.0", "preview", None, Some("1.1.0"), false),
+        ("12.31.0", "next", None, None, false),
+        ("12.31.0", "*", None, Some("1.1.0"), false),
+        ("12.31.0", "^2", None, Some("2.0.0"), false),
         ("12.31.0", "1.0.0", None, Some("1.0.0"), true),
         ("12.31.0", "1.0.0", Some(true), Some("1.0.0"), true),
         ("12.31.0", "1.0.0", Some(false), None, false),
         ("12.30.1", "1.0.0", Some(false), None, false),
     ] {
-        let mut cfg = json!({"registry":registry.base,"minimumReleaseAge":1440,
-            "referenceTime":"2024-01-15T12:00:00Z","pmOnFail":"ignore"});
-        if let Some(flag) = tolerate {
-            cfg["minimumReleaseAgeIgnoreMissingTime"] = flag.into();
-        }
-        write(
-            root,
-            "ctx",
-            &json!({"target":"ours","manifests":{".":{
-            "packageManager":format!("pnpm@{runner}"),"dependencies":{"tool":selector}}},
-            "configuration":cfg,"configurations":[cfg,cfg,cfg]}),
-        );
-        let result = run(
-            root,
-            CLI,
-            &[
-                "merge",
-                "lock",
-                "lock",
-                "lock",
-                "--context",
-                "ctx",
-                "--allow-network",
-            ],
-        );
+        let result = resolve_with_release_age(root, &registry, runner, selector, tolerate);
         let stderr = String::from_utf8_lossy(&result.stderr);
         if let Some(expected) = expected {
             assert_eq!(stderr.contains("tool@1.0.0"), warn, "{stderr}");
@@ -791,8 +806,8 @@ fn partial_publication_dates_apply_to_the_selected_release() {
                 expected
             );
         } else {
-            let diagnostic = if selector == "preview" {
-                "no eligible registry version of tool satisfies preview"
+            let diagnostic = if selector == "next" {
+                "no eligible registry version of tool satisfies next"
             } else {
                 "missing publish time for tool@1.0.0"
             };
@@ -802,6 +817,66 @@ fn partial_publication_dates_apply_to_the_selected_release() {
             );
             assert!(result.stdout.is_empty());
         }
+    }
+    registry.finish();
+}
+
+#[test]
+fn filtered_tags_respect_the_original_target_and_release_channel() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cases = [
+        ("latest", &["1.2.1", "2.0.0"][..], None),
+        ("latest", &["0.9.0", "2.0.0"], Some("0.9.0")),
+        ("preview", &["0.9.0", "2.0.0"], None),
+        ("latest", &["0.9.0", "1.2.0-beta.1"], Some("1.2.0-beta.1")),
+        ("latest", &["1.1.0", "1.2.0-beta.1"], Some("1.1.0")),
+        ("*", &["1.2.0-beta.1", "2.0.0"], Some("2.0.0")),
+        ("*", &["1.2.0-beta.1"], Some("1.2.0-beta.1")),
+    ];
+    for (selector, mature, expected) in cases {
+        let mut doc = json!({"name":"tool","dist-tags":{"latest":"1.2.0","preview":"1.2.0"},
+            "versions":{"1.2.0":{},"invalid":{}},
+            "time":{"1.2.0":"2024-01-15T09:00:00Z","invalid":"2024-01-01T00:00:00Z"}});
+        for &version in mature {
+            doc["versions"][version] = json!({});
+            doc["time"][version] = "2024-01-01T00:00:00Z".into();
+        }
+        let registry = Registry::serve(BTreeMap::from([("tool", doc)]));
+        let result = resolve_with_release_age(root, &registry, "12.31.0", selector, None);
+        if let Some(version) = expected {
+            assert_eq!(
+                output(result)["importers"]["."]["dependencies"]["tool"]["version"],
+                version,
+                "{selector} with {mature:?}"
+            );
+        } else {
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("no eligible registry version")
+            );
+        }
+        registry.finish();
+    }
+}
+
+#[test]
+fn a_deprecated_tag_fallback_can_be_replaced_only_within_the_requested_range() {
+    let dir = tempdir().unwrap();
+    let registry = Registry::serve(BTreeMap::from([(
+        "tool",
+        json!({"name":"tool","dist-tags":{"latest":"1.2.0"},
+            "versions":{"1.1.0":{"deprecated":"obsolete"},"1.2.0":{},"2.0.0":{}},
+            "time":{"1.1.0":"2024-01-01T00:00:00Z","1.2.0":"2024-01-15T09:00:00Z",
+                "2.0.0":"2024-01-02T00:00:00Z"}}),
+    )]));
+    for (selector, expected) in [("latest", "1.1.0"), ("^1", "1.1.0"), ("*", "2.0.0")] {
+        let result = resolve_with_release_age(dir.path(), &registry, "12.31.0", selector, None);
+        assert_eq!(
+            output(result)["importers"]["."]["dependencies"]["tool"]["version"],
+            expected,
+            "{selector}"
+        );
     }
     registry.finish();
 }

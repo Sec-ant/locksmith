@@ -532,6 +532,12 @@ impl<'a> RunnerSemantics<'a> {
         if self.major_at_least(11) { 1440 } else { 0 }
     }
 
+    /// pnpm 12.8.2 ranks earlier releases in the target major (including
+    /// prereleases) before moving a filtered `latest` to a lower major.
+    pub fn prefers_same_major_tag_fallback(self) -> bool {
+        self.major(12) && self.at_least((12, 8, 2))
+    }
+
     /// pnpm 12.31 checks every dated release and handles missing dates
     /// only for the version selected from the registry.
     pub fn checks_selected_release_time(self) -> bool {
