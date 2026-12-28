@@ -172,29 +172,47 @@ fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift()
 
 #[test]
 fn keeping_one_tree_preserves_its_shared_indirect_update_for_both_readers() {
-    let make = |leaf: &str, other: &str| {
+    let make = |second: &str, leaf: &str, other: &str| {
         lock(
             json!({".":{"dependencies":{
                 "first":{"specifier":"1","version":"1.0.0"},
-                "second":{"specifier":"1","version":"1.0.0"},
+                "second":{"specifier":"1","version":second},
                 "other":{"specifier":"1","version":other}
             }}}),
             json!({
                 "first@1.0.0":{"dependencies":{"leaf":leaf}},
-                "second@1.0.0":{"dependencies":{"alias":format!("leaf@{leaf}")}},
+                format!("second@{second}"):{"dependencies":{"alias":format!("leaf@{leaf}")}},
                 format!("leaf@{leaf}"): {},format!("other@{other}"): {}
             }),
         )
     };
-    let base = make("1.0.0", "1.0.0");
-    let installed = make("1.1.0", "1.1.0");
+    let base = make("1.0.0", "1.0.0", "1.0.0");
+    let installed = make("1.0.0", "1.1.0", "1.1.0");
     let manifest = json!({"dependencies":{"first":"1","second":"1","other":"1"}});
     let changes = [change(".", &manifest, &manifest)];
     let result = Convergence::new(&base, &installed, &changes, Default::default())
         .keep_installed(".", "first")
         .resolve()
         .unwrap();
-    assert!(result.documents_equal(&make("1.1.0", "1.0.0")));
+    assert!(result.documents_equal(&make("1.0.0", "1.1.0", "1.0.0")));
+
+    // Only second@1.1.0 was observed with the new leaf. The old release
+    // could require an exact version of the leaf.
+    let changed = make("1.1.0", "1.1.0", "1.1.0");
+    for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+        let request = || {
+            Convergence::new(&base, &changed, &changes, Default::default())
+                .strategy(strategy)
+                .keep_installed(".", "first")
+        };
+        assert!(matches!(
+            request().resolve(),
+            Err(LockfileError::ResolutionRequired {path,..})
+                if path == ["importers", ".", "dependencies", "second", "version"]
+        ));
+        let both = request().keep_installed(".", "second").resolve().unwrap();
+        assert!(both.documents_equal(&make("1.1.0", "1.1.0", "1.0.0")));
+    }
 }
 
 #[test]

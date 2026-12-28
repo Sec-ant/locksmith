@@ -173,7 +173,10 @@ impl<'a> Updates<'a> {
             result.checked_project_with_config(Some(config))?;
         }
         if !self.roots.is_empty() {
-            result = checked_roots::installed([candidate, &result], &self.roots, config)?;
+            result =
+                checked_roots::installed([candidate, &result], &self.roots, config, |id, name| {
+                    self.reasons.contains_key(&(Site::Importer(id), name))
+                })?;
         }
         if !resolve::SharedRootEdits::keeps_ordinary_relations([
             baseline, candidate, selected, &result,

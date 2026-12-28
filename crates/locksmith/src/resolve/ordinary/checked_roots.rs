@@ -50,8 +50,10 @@ pub(crate) fn installed<'a>(
     [native, selected]: [&'a Lockfile; 2],
     seeds: &HashSet<&'a str>,
     config: &WorkspaceConfig,
+    allows_direct_update: impl Fn(&str, &str) -> bool,
 ) -> Result<Lockfile, crate::LockfileError> {
     let doc = native.project().expect("installed project");
+    let output = selected.project().expect("converged project");
     let owners =
         graph::ReverseOwners::with_selections(doc, native.peer_selections(DocumentKind::Project));
     let mut affected = HashSet::new();
@@ -65,9 +67,27 @@ pub(crate) fn installed<'a>(
     let mut scratch = String::new();
     for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
         for (group, alias, raw) in importer_edges(id, importer) {
-            if resolved(doc, alias, raw, &mut scratch).is_some_and(|key| affected.contains(key)) {
-                roots.insert((id.clone(), group, alias.to_owned()));
+            let Some(key) =
+                resolved(doc, alias, raw, &mut scratch).filter(|k| affected.contains(k))
+            else {
+                continue;
+            };
+            // Sharing a child does not authorize a different direct release.
+            // The previous parent may pin that child to its old version.
+            let chosen = output["importers"][id][group][alias]["version"]
+                .as_str()
+                .and_then(|raw| resolved(output, alias, raw, &mut scratch));
+            if chosen.map(pin::package_key) != Some(pin::package_key(key))
+                && !allows_direct_update(id, alias)
+            {
+                return Err(crate::model::error::missing(
+                    &["importers", id, group, alias, "version"],
+                    format!(
+                        "preserving the shared update also requires changing {id}:{alias}. Keep its installed version explicitly to accept this change."
+                    ),
+                ));
             }
+            roots.insert((id.clone(), group, alias.to_owned()));
         }
     }
     let error = || {
