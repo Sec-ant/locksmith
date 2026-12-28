@@ -110,15 +110,26 @@ impl Registry {
             .is_ok_and(|cutoff| published <= cutoff))
     }
 
-    /// Repoint a tag removed by minimumReleaseAge before applying the
-    /// requested range. Only `latest` may move to an earlier major.
+    /// Repoint an eligible tag removed by minimumReleaseAge. Only `latest`
+    /// may move to an earlier major. Ignore dates outside the requested range.
     fn tag_target<'p>(
         &self,
         doc: &'p Packument,
         tag: &str,
+        range: Option<&DependencyRange>,
         age_filter: bool,
     ) -> Result<Option<&'p str>> {
-        let Some(target) = doc.tags.get(tag).filter(|v| doc.versions.contains_key(*v)) else {
+        let matches = |raw: &str| {
+            range.is_none_or(|r| {
+                DependencyVersion::parse(raw, self.runner_semantics())
+                    .is_some_and(|v| r.matches(&v))
+            })
+        };
+        let Some(target) = doc
+            .tags
+            .get(tag)
+            .filter(|v| doc.versions.contains_key(*v) && matches(v))
+        else {
             return Ok(None);
         };
         if !age_filter || self.old_enough(doc, target)? {
@@ -141,6 +152,7 @@ impl Registry {
             if version > target
                 || (!same_major && (tag != "latest" || !same_kind))
                 || (!same_kind && target.is_prerelease())
+                || !matches(raw)
                 || !self.old_enough(doc, raw)?
             {
                 continue;
@@ -189,17 +201,20 @@ impl Registry {
             // For '*' prefer a stable match even when latest points to a
             // prerelease. Some runners reject their own pick on frozen install.
             let mut wildcard_prerelease = None;
-            if !lowest && let Some(version) = self.tag_target(doc, tag, age_filter)? {
+            let tag_range = range.as_ref().filter(|_| specifier != "*");
+            if !lowest && let Some(version) = self.tag_target(doc, tag, tag_range, age_filter)? {
                 let Some(range) = &range else {
                     return Ok(Some(version));
                 };
-                if let Some(parsed) = DependencyVersion::parse(version, runner)
-                    && !deprecated(&doc.versions[version])?
-                {
-                    if range.matches(&parsed) {
+                if !deprecated(&doc.versions[version])? {
+                    // Bounded ranges have already been checked by tag_target.
+                    if tag_range.is_some() {
                         return Ok(Some(version));
                     }
-                    if specifier == "*" {
+                    if let Some(parsed) = DependencyVersion::parse(version, runner) {
+                        if range.matches(&parsed) {
+                            return Ok(Some(version));
+                        }
                         wildcard_prerelease = Some(version);
                     }
                 }

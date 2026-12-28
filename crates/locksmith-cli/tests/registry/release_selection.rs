@@ -822,6 +822,33 @@ fn partial_publication_dates_apply_to_the_selected_release() {
 }
 
 #[test]
+fn unrelated_missing_dates_do_not_block_an_eligible_range() {
+    let dir = tempdir().unwrap();
+    for latest in ["2.0.0", "1.1.0"] {
+        let registry = Registry::serve(BTreeMap::from([(
+            "tool",
+            json!({"name":"tool","dist-tags":{"latest":latest},
+                "versions":{"0.9.0":{},"1.0.0":{},"1.1.0":{},"2.0.0":{}},
+                "time":{"1.0.0":"2024-01-01T00:00:00Z","1.1.0":"2024-01-15T09:00:00Z"}}),
+        )]));
+        for runner in ["12.30.1", "12.31.0"] {
+            let graph = output(resolve_with_release_age(
+                dir.path(),
+                &registry,
+                runner,
+                "^1",
+                Some(false),
+            ));
+            assert_eq!(
+                graph["importers"]["."]["dependencies"]["tool"]["version"],
+                "1.0.0"
+            );
+        }
+        registry.finish();
+    }
+}
+
+#[test]
 fn fresh_wildcards_prefer_stable_releases_and_explicit_tags_follow_the_registry() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -834,6 +861,11 @@ fn fresh_wildcards_prefer_stable_releases_and_explicit_tags_follow_the_registry(
         ("aliased", tagged("aliased")),
         ("child", tagged("child")),
         ("tagged", tagged("tagged")),
+        (
+            "malformed",
+            json!({"name":"malformed","dist-tags":{"latest":"not-a-version"},
+                "versions":{"1.0.0":{},"not-a-version":{}}}),
+        ),
         (
             "parent",
             json!({"name":"parent","versions":{"1.0.0":{"dependencies":{"child":"*","plain":"*"}}}}),
@@ -859,7 +891,8 @@ fn fresh_wildcards_prefer_stable_releases_and_explicit_tags_follow_the_registry(
             "ctx",
             &json!({"target":"ours","manifests":{".":{
             "packageManager":format!("pnpm@{runner}"),"dependencies":{
-                "alias":"npm:aliased@*","parent":"1.0.0","plain":"*","tagged":"latest"}}},
+                "alias":"npm:aliased@*","parent":"1.0.0","plain":"*","tagged":"latest",
+                "malformed":"*"}}},
             "configuration":cfg,"configurations":[cfg,cfg,cfg]}),
         );
         let graph = output(run(
@@ -879,6 +912,7 @@ fn fresh_wildcards_prefer_stable_releases_and_explicit_tags_follow_the_registry(
         assert_eq!(direct["plain"]["version"], "1.0.0", "{runner}");
         assert_eq!(direct["alias"]["version"], "aliased@1.0.0", "{runner}");
         assert_eq!(direct["tagged"]["version"], "2.0.0-beta.1", "{runner}");
+        assert_eq!(direct["malformed"]["version"], "1.0.0", "{runner}");
         let children = &graph["snapshots"]["parent@1.0.0"]["dependencies"];
         assert_eq!(children["child"], "1.0.0", "{runner}");
         assert_eq!(children["plain"], "1.0.0", "{runner}");
