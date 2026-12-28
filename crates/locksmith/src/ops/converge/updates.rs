@@ -38,30 +38,23 @@ impl Update {
 
 pub(super) type Reasons<'a> = BTreeMap<(Site<'a>, &'a str), Update>;
 
-fn releases(doc: &Value) -> HashMap<&str, HashSet<&str>> {
-    let mut releases = HashMap::<_, HashSet<_>>::new();
-    let importers = graph::section(doc, "importers").into_iter().flatten();
-    for key in graph::reachable_snapshots_from(doc, importers) {
-        let release = pin::package_key(key.into_str());
-        if let Some((name, version)) = pin::package_parts(release)
-            && !version.contains(':')
-        {
-            releases.entry(name).or_default().insert(release);
-        }
-    }
-    releases
-}
-
-fn split_releases<'a>(native: &Value, proposed: &'a Value) -> HashSet<&'a str> {
-    let installed = releases(native);
+/// Only paths sharing an installed release can witness its split. Another
+/// version of the same package may have drifted independently.
+fn split_releases(locks: [&Lockfile; 2]) -> HashSet<(&str, &str)> {
+    let mut first = HashMap::new();
     let mut split = HashSet::new();
-    for (name, versions) in releases(proposed) {
-        if let Some(original) = installed.get(name)
-            && versions.len() > original.len()
-        {
-            split.extend(versions.into_iter().filter(|v| !original.contains(v)));
+    resolve::SharedRootEdits::compare_installation(locks, |_, _, pair| {
+        let [installed, proposed] = pair.map(pin::package_key);
+        if !installed.contains(':') && !proposed.contains(':') {
+            let prior = *first.entry(installed).or_insert(proposed);
+            if prior != proposed {
+                split.extend([(installed, prior), (installed, proposed)]);
+            }
         }
-    }
+    });
+    // Reusing another live release (for example an existing peer provider)
+    // does not add a version to the graph.
+    split.retain(|(_, proposed)| !first.contains_key(proposed));
     split
 }
 
@@ -212,7 +205,7 @@ pub(super) fn preserve<'a>(
         }
     };
     let split = if config.auto_dedupe_for(native) || native["settings"]["autoDedupe"] == true {
-        split_releases(native, output)
+        split_releases([candidate, selected])
     } else {
         HashSet::new()
     };
@@ -258,7 +251,7 @@ pub(super) fn preserve<'a>(
                     {
                         Update::Transitive
                     }
-                    _ if split.contains(old) => Update::Deduplicated,
+                    _ if split.contains(&(new, old)) => Update::Deduplicated,
                     _ => return,
                 };
                 plan.reasons.insert((sites[0], alias), reason);

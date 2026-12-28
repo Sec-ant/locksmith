@@ -113,7 +113,7 @@ fn keeping_a_workspace_link_follows_runtime_dependencies_across_a_cycle() {
 
 #[test]
 fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift() {
-    let make = |new: bool, leaf: &str, drift: &str| {
+    let make = |new: bool, leaf: &str, drift: &str, independent: &str| {
         let bumper = if new { "2.0.0" } else { "1.0.0" };
         let required = if new { "1.1.0" } else { "1.0.0" };
         let mut snapshots = json!({
@@ -121,6 +121,7 @@ fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift()
             "engine@1.0.0":{"dependencies":{"wrapper":"1.0.0"}},
             "wrapper@1.0.0":{"dependencies":{"leaf":leaf, "sibling":drift}},
             format!("leaf@{leaf}"): {},
+            format!("leaf@{independent}"): {},
             format!("sibling@{drift}"): {},
             format!("bumper@{bumper}"):{"dependencies":{"leaf":required}},
             format!("other@{drift}"): {}
@@ -132,7 +133,8 @@ fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift()
                     "plugin":{"specifier":"1.0.0","version":"1.0.0(engine@1.0.0)"},
                     "other":{"specifier":"^1","version":drift}
                 }},
-                "b":{"dependencies":{"bumper":{"specifier":bumper,"version":bumper}}}
+                "b":{"dependencies":{"bumper":{"specifier":bumper,"version":bumper}}},
+                "c":{"dependencies":{"leaf":{"specifier":"^2","version":independent}}}
             }),
             snapshots,
         )
@@ -145,9 +147,14 @@ fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift()
     let a = json!({"dependencies":{"plugin":"1.0.0","other":"^1"}});
     let old = json!({"dependencies":{"bumper":"1.0.0"}});
     let new = json!({"dependencies":{"bumper":"2.0.0"}});
-    let changes = [change("a", &a, &a), change("b", &old, &new)];
-    let base = make(false, "1.0.0", "1.0.0");
-    let native = make(true, "1.1.0", "1.2.0");
+    let c = json!({"dependencies":{"leaf":"^2"}});
+    let changes = [
+        change("a", &a, &a),
+        change("b", &old, &new),
+        change("c", &c, &c),
+    ];
+    let base = make(false, "1.0.0", "1.0.0", "2.0.0");
+    let native = make(true, "1.1.0", "1.2.0", "2.1.0");
     for enabled in [true, false] {
         let config = locksmith::WorkspaceConfig::from_pnpm_version(
             &json!({"autoDedupe":enabled}),
@@ -158,7 +165,12 @@ fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift()
             configuration: Some(&config),
             ..Default::default()
         };
-        let expected = make(true, if enabled { "1.1.0" } else { "1.0.0" }, "1.0.0");
+        let expected = make(
+            true,
+            if enabled { "1.1.0" } else { "1.0.0" },
+            "1.0.0",
+            "2.0.0",
+        );
         for candidate in [&native, &expected] {
             let result = locksmith::converge(&base, candidate, &changes, opts).unwrap();
             assert!(
