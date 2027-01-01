@@ -570,6 +570,10 @@ impl Registry {
         } else {
             serde_json::from_str(raw.get())?
         };
+        // Release-age and trust policy were evaluated for the selected key.
+        if manifest["version"] != selected {
+            return Err(format!("registry version mismatch for {name}@{selected}").into());
+        }
         let include_tarball = self.settings.config["lockfileIncludeTarballUrl"]
             .as_bool()
             .unwrap_or(false);

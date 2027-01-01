@@ -794,6 +794,9 @@ fn partial_publication_dates_apply_to_the_selected_release() {
         ("12.31.0", "1.0.0", None, Some("1.0.0"), true),
         ("12.31.0", "1.0.0", Some(true), Some("1.0.0"), true),
         ("12.31.0", "1.0.0", Some(false), None, false),
+        // Native 12.30.1 retries without the cutoff for this partial time map.
+        // Locksmith applies 12.31's per-release policy on older runners too.
+        ("12.30.1", "^1", None, Some("1.1.0"), false),
         ("12.30.1", "1.0.0", None, Some("1.0.0"), true),
         ("12.30.1", "^1", Some(false), Some("1.1.0"), false),
         ("12.30.1", "1.0.0", Some(false), None, false),
@@ -844,6 +847,55 @@ fn wildcard_ignores_an_invalid_tag_before_reading_its_date() {
         }
         registry.finish();
     }
+}
+
+#[test]
+fn explicit_tags_ignore_version_keys_spelled_like_the_tag() {
+    let dir = tempdir().unwrap();
+    let registry = Registry::serve(BTreeMap::from([(
+        "tool",
+        json!({"name":"tool","dist-tags":{"nightly":"1.0.0","latest":"2.0.0"},
+            "versions":{"nightly":{},"latest":{},"1.0.0":{},"2.0.0":{}},
+            "time":{"nightly":"not-a-date","1.0.0":"2024-01-01T00:00:00Z",
+                "2.0.0":"2024-01-02T00:00:00Z"}}),
+    )]));
+    for runner in ["12.30.1", "12.31.0"] {
+        for (tag, expected) in [("nightly", "1.0.0"), ("latest", "2.0.0")] {
+            let result = resolve_with_release_age(dir.path(), &registry, runner, tag, Some(false));
+            let graph = output(result);
+            assert_eq!(
+                graph["importers"]["."]["dependencies"]["tool"]["version"],
+                expected
+            );
+        }
+    }
+    registry.finish();
+}
+
+#[test]
+fn the_manifest_must_identify_the_release_that_passed_the_age_check() {
+    let dir = tempdir().unwrap();
+    let registry = Registry::serve(BTreeMap::from([(
+        "tool",
+        json!({"name":"tool","dist-tags":{"latest":"1.0.0"},
+            "versions":{"1.0.0":{"version":"1.1.0"},"1.1.0":{}},
+            "time":{"1.0.0":"2024-01-01T00:00:00Z","1.1.0":"2024-01-15T09:00:00Z"}}),
+    )]));
+    for selector in ["^1", "latest"] {
+        let result = resolve_with_release_age(dir.path(), &registry, "12.31.0", selector, None);
+        assert!(
+            !result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("version mismatch for tool@1.0.0"),
+            "{stderr}"
+        );
+        assert!(result.stdout.is_empty());
+    }
+    registry.finish();
 }
 
 #[test]
@@ -1018,6 +1070,7 @@ fn filtered_tags_respect_the_original_target_and_release_channel() {
     let root = dir.path();
     let cases = [
         ("latest", &["1.2.1", "2.0.0"][..], None),
+        ("^1", &["1.2.1", "2.0.0"], Some("1.2.1")),
         ("latest", &["0.9.0", "2.0.0"], Some("0.9.0")),
         ("preview", &["0.9.0", "2.0.0"], None),
         ("latest", &["0.9.0", "1.2.0-beta.1"], Some("1.2.0-beta.1")),
@@ -1215,9 +1268,10 @@ fn unversioned_registry_lookup_preserves_exact_npm_release_identity() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let exact = "1.0.900719925474100";
+    let missing = "1.0.900719925474101";
     let registry = Registry::serve(BTreeMap::from([(
         "leaf",
-        json!({"name":"leaf","dist-tags":{"latest":"1.2.0",exact:"1.2.0"},
+        json!({"name":"leaf","dist-tags":{"latest":"1.2.0",exact:"1.2.0",missing:"1.2.0"},
             "versions":{"1.2.0":{},exact:{}}}),
     )]));
     let config = json!({"registry":registry.base,"minimumReleaseAge":0});
@@ -1226,32 +1280,44 @@ fn unversioned_registry_lookup_preserves_exact_npm_release_identity() {
         "lock",
         &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
     );
-    write(
-        root,
-        "ctx",
-        &json!({"target":"ours",
-        "manifests":{".":{"dependencies":{"leaf":exact}}},
-        "configuration":config,"configurations":[config,config,config],"patches":{}}),
-    );
-    let graph = output(run(
-        root,
-        CLI,
-        &[
-            "merge",
-            "lock",
-            "lock",
-            "lock",
-            "--context",
+    let resolve = |selector: &str| {
+        write(
+            root,
             "ctx",
-            "--allow-network",
-        ],
-    ));
+            &json!({"target":"ours",
+            "manifests":{".":{"dependencies":{"leaf":selector}}},
+            "configuration":config,"configurations":[config,config,config],"patches":{}}),
+        );
+        run(
+            root,
+            CLI,
+            &[
+                "merge",
+                "lock",
+                "lock",
+                "lock",
+                "--context",
+                "ctx",
+                "--allow-network",
+            ],
+        )
+    };
+    let graph = output(resolve(exact));
     assert_eq!(
         graph["importers"]["."]["dependencies"]["leaf"],
         json!({"specifier":exact,"version":exact})
     );
     assert!(graph["packages"].get(format!("leaf@{exact}")).is_some());
-    assert_eq!(registry.finish().len(), 1);
+    let rejected = resolve(missing);
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(
+        stderr.contains(&format!(
+            "no eligible registry version of leaf satisfies {missing}"
+        )),
+        "{stderr}"
+    );
+    assert_eq!(registry.finish().len(), 2);
 }
 
 #[test]

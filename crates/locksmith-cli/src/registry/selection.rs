@@ -1,7 +1,7 @@
 use super::{Packument, Registry};
 use crate::status::Result;
 use jiff::Timestamp;
-use locksmith::{DependencyRange, DependencyVersion};
+use locksmith::{DependencyRange, DependencyVersion, RunnerSemantics};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -86,8 +86,22 @@ impl Packument {
     }
 }
 
+/// Keep the registry key associated with the version used for ranking.
+struct Candidate<'p> {
+    raw: &'p str,
+    parsed: DependencyVersion,
+}
+
+impl<'p> Candidate<'p> {
+    fn parse(raw: &'p str, runner: RunnerSemantics<'_>) -> Option<Self> {
+        let parsed = DependencyVersion::parse(raw, runner)?;
+        Some(Self { raw, parsed })
+    }
+}
+
 impl Registry {
-    fn old_enough(&self, doc: &Packument, version: &str) -> Result<bool> {
+    fn old_enough(&self, doc: &Packument, candidate: &Candidate<'_>) -> Result<bool> {
+        let version = candidate.raw;
         if self.min_age == 0 || self.age_exclusions.matches(&doc.name, version)? {
             return Ok(true);
         }
@@ -124,23 +138,24 @@ impl Registry {
         tag: &str,
         range: Option<&DependencyRange>,
         age_filter: bool,
-    ) -> Result<Option<(&'p str, DependencyVersion)>> {
-        let parse = |raw: &str| {
-            DependencyVersion::parse(raw, self.runner_semantics())
-                .filter(|v| range.is_none_or(|r| r.matches(v)))
+    ) -> Result<Option<Candidate<'p>>> {
+        let parse = |raw: &'p str| {
+            Candidate::parse(raw, self.runner_semantics())
+                .filter(|v| range.is_none_or(|r| r.matches(&v.parsed)))
         };
-        let Some((target, parsed)) = doc
+        let Some(target) = doc
             .tags
             .get(tag)
             .filter(|v| doc.versions.contains_key(*v))
-            .and_then(|v| Some((v.as_str(), parse(v)?)))
+            .and_then(|v| parse(v))
         else {
             return Ok(None);
         };
-        if !age_filter || self.old_enough(doc, target)? {
-            return Ok(Some((target, parsed)));
+        if !age_filter || self.old_enough(doc, &target)? {
+            return Ok(Some(target));
         }
         let Some(target) = target
+            .raw
             .parse::<node_semver::Version>()
             .ok()
             .filter(|_| self.runner_semantics().prefers_same_major_tag_fallback())
@@ -160,15 +175,17 @@ impl Registry {
             {
                 continue;
             }
-            let Some(parsed) = parse(raw) else { continue };
-            if !self.old_enough(doc, raw)? {
+            let Some(candidate) = parse(raw) else {
+                continue;
+            };
+            if !self.old_enough(doc, &candidate)? {
                 continue;
             }
             // Prefer a non-deprecated release, then the target major,
             // then a stable release when the target was stable.
             let rank = (!deprecated(manifest)?, same_major, same_kind, version);
             if best.as_ref().is_none_or(|(old, _)| rank > *old) {
-                best = Some((rank, (raw.as_str(), parsed)));
+                best = Some((rank, candidate));
             }
         }
         Ok(best.map(|(_, choice)| choice))
@@ -195,32 +212,33 @@ impl Registry {
         let lowest = direct && mode == "lowest-direct" && range.is_some();
         let pick = |age_filter: bool| -> Result<Option<&'p str>> {
             let eligible =
-                |v: &str| -> Result<bool> { Ok(!age_filter || self.old_enough(doc, v)?) };
-            // The library validates exact npm releases that the native
-            // parser cannot represent. Preserve an exact packument identity
-            // before attempting distribution-tag lookup.
+                |v: &Candidate<'_>| -> Result<bool> { Ok(!age_filter || self.old_enough(doc, v)?) };
+            // An exact npm release can exceed the native range parser's
+            // domain. A tag may also have a spurious same-named versions key.
             if range.is_none()
-                && let Some((version, _)) = doc.versions.get_key_value(specifier)
+                && let Some(parsed) = DependencyVersion::parse_exact_npm(specifier)
             {
-                return Ok(eligible(version)?.then_some(version));
+                let Some((raw, _)) = doc.versions.get_key_value(specifier) else {
+                    return Ok(None);
+                };
+                let exact = Candidate { raw, parsed };
+                return Ok(eligible(&exact)?.then_some(exact.raw));
             }
             let tag = if range.is_some() { "latest" } else { specifier };
             // For '*' prefer a stable match even when latest points to a
             // prerelease. Some runners reject their own pick on frozen install.
             let mut wildcard_prerelease = None;
             let tag_range = range.as_ref().filter(|_| specifier != "*");
-            if !lowest
-                && let Some((version, parsed)) = self.tag_target(doc, tag, tag_range, age_filter)?
-            {
+            if !lowest && let Some(target) = self.tag_target(doc, tag, tag_range, age_filter)? {
                 let Some(range) = &range else {
-                    return Ok(Some(version));
+                    return Ok(Some(target.raw));
                 };
-                if !deprecated(&doc.versions[version])? {
+                if !deprecated(&doc.versions[target.raw])? {
                     // Bounded ranges have already been checked by tag_target.
-                    if tag_range.is_some() || range.matches(&parsed) {
-                        return Ok(Some(version));
+                    if tag_range.is_some() || range.matches(&target.parsed) {
+                        return Ok(Some(target.raw));
                     }
-                    wildcard_prerelease = Some(version);
+                    wildcard_prerelease = Some(target.raw);
                 }
             }
             let Some(range) = &range else {
@@ -229,35 +247,35 @@ impl Registry {
             // The common path only inspects version keys. Decode the deprecated
             // field if the best available release carries a deprecation notice.
             let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
-                let mut result: Option<(DependencyVersion, &str)> = None;
+                let mut result: Option<Candidate<'_>> = None;
                 let mut lowest_prerelease = None;
                 for (version, manifest) in &doc.versions {
-                    let Some(parsed) = DependencyVersion::parse(version, runner) else {
+                    let Some(candidate) = Candidate::parse(version, runner) else {
                         continue;
                     };
-                    let slot = if range.matches(&parsed) {
+                    let slot = if range.matches(&candidate.parsed) {
                         &mut result
                     } else if lowest && specifier == "*" && result.is_none() {
                         &mut lowest_prerelease
                     } else {
                         continue;
                     };
-                    if slot.as_ref().is_some_and(|(old, _)| {
+                    if slot.as_ref().is_some_and(|old| {
                         if lowest {
-                            parsed >= *old
+                            candidate.parsed >= old.parsed
                         } else {
-                            parsed <= *old
+                            candidate.parsed <= old.parsed
                         }
-                    }) || !eligible(version)?
+                    }) || !eligible(&candidate)?
                     {
                         continue;
                     }
                     if skip_deprecated && deprecated(manifest)? {
                         continue;
                     }
-                    *slot = Some((parsed, version));
+                    *slot = Some(candidate);
                 }
-                Ok(result.or(lowest_prerelease).map(|(_, version)| version))
+                Ok(result.or(lowest_prerelease).map(|v| v.raw))
             };
             let chosen = best(false)?;
             if let Some(version) = chosen

@@ -84,6 +84,15 @@ impl DependencyRange {
 }
 
 impl DependencyVersion {
+    /// Parse an exact npm release when the runner cannot express it as a range.
+    /// Only the identical registry key can satisfy such a request.
+    #[must_use]
+    pub fn parse_exact_npm(text: &str) -> Option<Self> {
+        Some(Self(VersionKind::Npm(
+            js_semver::Version::parse(text).ok()?,
+        )))
+    }
+
     /// Parse a release version in the selected runner's supported domain.
     #[must_use]
     pub fn parse(text: &str, runner: RunnerSemantics<'_>) -> Option<Self> {
@@ -172,7 +181,7 @@ impl RegistryRequest {
         let (name, selector) = pin::alias(specifier).unwrap_or((name, specifier));
         (valid_name(name)
             && (DependencyRange::parse(selector, runner).is_some()
-                || js_semver::Version::parse(selector).is_ok()
+                || DependencyVersion::parse_exact_npm(selector).is_some()
                 || pin::is_dist_tag(selector)))
         .then(|| Self::Version {
             name: name.into(),
@@ -463,7 +472,9 @@ impl RegistryMetadata {
             RegistryRequest::Version { .. } => match DependencyRange::parse(selector, runner) {
                 Some(range) => DependencyVersion::parse(version, runner)
                     .is_some_and(|v| selector == "*" || range.matches(&v)),
-                None if js_semver::Version::parse(selector).is_ok() => version == selector,
+                None if DependencyVersion::parse_exact_npm(selector).is_some() => {
+                    version == selector
+                }
                 None => {
                     pin::is_dist_tag(selector)
                         && DependencyVersion::parse(version, runner).is_some()
