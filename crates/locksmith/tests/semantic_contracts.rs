@@ -109,6 +109,348 @@ fn a_valid_directory_is_stable_under_new_candidates_and_target_reversal() {
 }
 
 #[test]
+fn an_injected_workspace_pin_requires_a_matching_locked_directory() {
+    let patches = BTreeMap::new();
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"linkWorkspacePackages":true}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    for (name, spec) in [
+        ("lib", "workspace:^1"),
+        ("choice", "workspace:lib@^1"),
+        ("choice", "workspace:../lib"),
+        ("lib", "^1"),
+        ("lib", "npm:^1"),
+        ("choice", "npm:lib@^1"),
+    ] {
+        let meta = json!({name:{"injected":true}});
+        let manifests = BTreeMap::from([
+            (".".into(), json!({})),
+            (
+                "app".into(),
+                json!({"dependencies":{name:spec},"dependenciesMeta":meta}),
+            ),
+            ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+            ("other".into(), json!({"name":"lib","version":"2.0.0"})),
+        ]);
+        for (recorded, reference, accepted) in [
+            (spec, Some("link:../lib"), true),
+            (spec, Some("link:../other"), false),
+            (
+                spec,
+                Some(if name == "lib" {
+                    "file:lib"
+                } else {
+                    "lib@file:lib"
+                }),
+                true,
+            ),
+            (spec, Some("lib@file:other"), false),
+            (spec, Some("lib@file:missing"), false),
+            ("workspace:*", Some("link:../lib"), false),
+            (spec, None, false),
+        ] {
+            let mut app = json!({"dependenciesMeta":meta});
+            if let Some(reference) = reference {
+                app["dependencies"] = json!({name:{"specifier":recorded,"version":reference}});
+            }
+            let mut doc = json!({"lockfileVersion":"9.0","importers":{
+                ".":{}, "app":app, "lib":{}, "other":{}
+            }});
+            if let Some((_, path @ ("lib" | "other"))) =
+                reference.and_then(|v| v.split_once("file:"))
+            {
+                let key = format!("lib@file:{path}");
+                doc["packages"][&key] = json!({"resolution":{"type":"directory","directory":path}});
+                doc["snapshots"][&key] = json!({});
+            }
+            let text = doc.to_string();
+            let input = Lockfile::parse(&text).unwrap();
+            let context = MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            };
+            for result in [
+                merge(&input, &input, &input, Some(&context)),
+                repair(
+                    &text,
+                    &RepairContext {
+                        manifests: &manifests,
+                        configuration: &config,
+                        patches: &patches,
+                        parents: &[],
+                        registry: None,
+                        no_orphans: false,
+                    },
+                ),
+            ] {
+                if accepted {
+                    let result = result.unwrap_or_else(|e| panic!("{spec}: {e}"));
+                    assert_eq!(
+                        result.project().unwrap()["importers"],
+                        input.project().unwrap()["importers"]
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(locksmith::LockfileError::ResolutionRequired { .. })
+                        ),
+                        "{spec} {recorded} {reference:?}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn injected_catalog_headers_distinguish_bare_and_qualified_directory_pins() {
+    let patches = BTreeMap::new();
+    for (name, spec) in [
+        ("lib", "workspace:^1"),
+        ("lib", "workspace:./lib"),
+        ("lib", "^1"),
+        ("alias", "npm:lib@^1"),
+        ("alias", "workspace:lib@^1"),
+    ] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"catalog":{name:spec},"linkWorkspacePackages":true,"dedupeInjectedDeps":false}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        let meta = json!({name:{"injected":true}});
+        let manifests = BTreeMap::from([
+            (".".into(), json!({})),
+            (
+                "app".into(),
+                json!({"dependencies":{name:"catalog:"},"dependenciesMeta":meta}),
+            ),
+            ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+        ]);
+        let context = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &patches,
+            registry: None,
+        };
+        let repair_context = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let reference = if name == "lib" {
+            "file:lib"
+        } else {
+            "lib@file:lib"
+        };
+        let mut doc = json!({"lockfileVersion":"9.0","importers":{
+            ".":{}, "app":{"dependencies":{name:{"specifier":"catalog:","version":reference}},"dependenciesMeta":meta},"lib":{}
+        },"packages":{"lib@file:lib":{"resolution":{"type":"directory","directory":"lib"}}},
+        "snapshots":{"lib@file:lib":{}}});
+        let expected = if name == "lib" { spec } else { "file:lib" };
+        for header in [None, Some(expected), Some("1.0.0")] {
+            if let Some(version) = header {
+                doc["catalogs"]["default"][name] = json!({"specifier":spec,"version":version});
+            }
+            let text = doc.to_string();
+            let input = Lockfile::parse(&text).unwrap();
+            if header.is_none() {
+                input.validate(Default::default()).unwrap();
+            }
+            for result in [
+                merge(&input, &input, &input, Some(&context)),
+                repair(&text, &repair_context),
+            ] {
+                let result = result.unwrap_or_else(|e| panic!("{spec} {header:?}: {e}"));
+                let project = result.project().unwrap();
+                assert_eq!(
+                    project["importers"]["app"]["dependencies"][name]["version"],
+                    reference
+                );
+                if let Some(entry) = project["catalogs"]["default"].get(name) {
+                    assert_eq!(entry["version"], expected);
+                }
+                result
+                    .validate_workspace(
+                        &manifests,
+                        &Default::default(),
+                        &config,
+                        &patches,
+                        Default::default(),
+                        |_| Ok(None),
+                    )
+                    .unwrap();
+            }
+        }
+        // A directory snapshot for another package cannot attest this entry.
+        doc["catalogs"]["default"][name]["version"] = json!(spec);
+        doc["importers"]["app"]["dependencies"][name]["version"] = json!("unrelated@file:lib");
+        doc["packages"] =
+            json!({"unrelated@file:lib":{"resolution":{"type":"directory","directory":"lib"}}});
+        doc["snapshots"] = json!({"unrelated@file:lib":{}});
+        assert!(
+            Lockfile::parse(&doc.to_string())
+                .unwrap()
+                .validate_workspace(
+                    &manifests,
+                    &Default::default(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    |_| Ok(None)
+                )
+                .is_err()
+        );
+        if spec.starts_with("workspace:") && name == "lib" {
+            // A stale importer and its catalog header can agree on an invalid
+            // registry release or directory. Neither may revive the other.
+            for pin in ["1.0.0", "file:alt"] {
+                let key = format!("lib@{pin}");
+                let resolution = if pin.starts_with("file:") {
+                    json!({"type":"directory","directory":"alt"})
+                } else {
+                    json!({})
+                };
+                doc["importers"]["app"]["dependencies"][name]["version"] = json!(pin);
+                doc["packages"] = json!({&key:{"resolution":resolution}});
+                doc["snapshots"] = json!({&key:{}});
+                for version in [None, Some(spec), Some(pin)] {
+                    doc.as_object_mut().unwrap().remove("catalogs");
+                    if let Some(version) = version {
+                        doc["catalogs"]["default"][name] =
+                            json!({"specifier":spec,"version":version});
+                    }
+                    let text = doc.to_string();
+                    let stale = Lockfile::parse(&text).unwrap();
+                    for result in [
+                        repair(&text, &repair_context),
+                        merge(&stale, &stale, &stale, Some(&context)),
+                    ] {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(locksmith::LockfileError::ResolutionRequired { .. })
+                            ),
+                            "{spec} {pin} {version:?}: {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_injection_reselects_a_workspace_target_but_file_declarations_stay_files() {
+    let config =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.0".parse().unwrap()).unwrap();
+    let meta = json!({"lib":{"injected":true}});
+    for (spec, expected) in [("workspace:^1", "link:lib"), ("file:alt", "file:alt")] {
+        let mut root = json!({"dependencies":{"lib":spec}});
+        if spec == "file:alt" {
+            root["dependenciesMeta"] = meta.clone();
+        }
+        let manifests = BTreeMap::from([
+            (".".into(), root),
+            ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+            ("alt".into(), json!({"name":"lib","version":"2.0.0"})),
+        ]);
+        let text = json!({"lockfileVersion":"9.0","importers":{
+            ".":{"dependencies":{"lib":{"specifier":spec,"version":"file:alt"}},"dependenciesMeta":meta},
+            "lib":{},"alt":{}
+        },"packages":{"lib@file:alt":{"resolution":{"type":"directory","directory":"alt"}}},
+        "snapshots":{"lib@file:alt":{}}}).to_string();
+        let result = repair(
+            &text,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn injection_evidence_accounts_for_legacy_link_only_importers_and_global_settings() {
+    let patches = BTreeMap::new();
+    for (runner, global, dedupe, reference, allowed) in [
+        ("11.28.3", false, true, "link:lib", true),
+        ("11.28.3", false, false, "link:lib", false),
+        ("11.28.4", false, true, "link:lib", false),
+        ("12.31.0", true, true, "link:lib", true),
+        ("12.31.0", true, false, "file:lib", true),
+    ] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"injectWorkspacePackages":global,"dedupeInjectedDeps":dedupe}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        let root = json!({"dependencies":{"lib":"workspace:*"},"dependenciesMeta":{"lib":{"injected":!global}}});
+        let manifests = BTreeMap::from([
+            (".".into(), root.clone()),
+            ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+        ]);
+        let mut doc = json!({"lockfileVersion":"9.0","importers":{
+            ".":{"dependencies":{"lib":{"specifier":"workspace:*","version":reference}}},"lib":{}
+        }});
+        if global {
+            doc["settings"] = json!({"injectWorkspacePackages":true});
+            doc["importers"]["."]["dependenciesMeta"] = root["dependenciesMeta"].clone();
+        }
+        if reference == "file:lib" {
+            doc["packages"] =
+                json!({"lib@file:lib":{"resolution":{"type":"directory","directory":"lib"}}});
+            doc["snapshots"] = json!({"lib@file:lib":{}});
+        }
+        let input = Lockfile::parse(&doc.to_string()).unwrap();
+        let result = merge(
+            &input,
+            &input,
+            &input,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        );
+        if allowed {
+            let merged = result.unwrap_or_else(|e| panic!("{runner} {reference}: {e}"));
+            let project = &merged.project().unwrap()["importers"]["."];
+            assert_eq!(project["dependencies"]["lib"]["version"], reference);
+            assert_eq!(project["dependenciesMeta"], root["dependenciesMeta"]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(locksmith::LockfileError::ResolutionRequired { .. })
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_checked_implicit_link_cannot_fall_back_to_matching_specifier_text() {
     let patches = BTreeMap::new();
     for (runner, enabled, accepted) in [

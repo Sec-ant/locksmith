@@ -946,10 +946,15 @@ fn check_catalogs(
                 None => entry.and_then(|v| v["specifier"].as_str()),
             };
             let pin = dependency["version"].as_str();
-            let fits = if let Some(path) = pin.and_then(|v| v.strip_prefix("link:")) {
-                links.contains_target(key, path)
-                    && match (spec, entry) {
-                        (Some(spec), Some(entry)) => catalog::link_entry_fits(spec, entry, config),
+            let interpreted = spec
+                .zip(pin)
+                .map(|(s, v)| catalog::CatalogSpecifier::with_pin(s, v, config));
+            let fits = if let Some(local) =
+                pin.and_then(|v| catalog::local_consumer(document, key, name, v, interpreted))
+            {
+                links.contains_target(local.base, local.path)
+                    && match (interpreted, entry) {
+                        (Some(spec), Some(entry)) => local.fits(spec, entry),
                         (Some(_), None) => true,
                         // pnpm 12.0–12.5 omitted catalog records used only by local links.
                         (None, None) => config.is_none(),

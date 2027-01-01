@@ -28,12 +28,13 @@ fn catalog_pin_fits(
     entry: Option<&Value>,
     config: &WorkspaceConfig,
 ) -> bool {
-    if let Some(path) = pin.strip_prefix("link:") {
-        links.contains_target(importer, path)
-            && entry.is_none_or(|entry| spec.link_entry_fits(entry))
+    if let Some(local) = catalog::local_consumer(document, importer, name, pin, Some(spec)) {
+        links.contains_target(local.base, local.path)
+            && entry.is_none_or(|entry| local.fits(spec, entry))
             && catalog_link_destination(spec.declared(), importer, config).is_none_or(
                 |(from, declared)| {
-                    graph::linked_importer(importer, path) == graph::linked_importer(from, declared)
+                    graph::linked_importer(local.base, local.path)
+                        == graph::linked_importer(from, declared)
                 },
             )
     } else {
@@ -401,15 +402,20 @@ pub(super) fn importer_choices(
                     let accepts = |dep: &Value, doc: &Value, links: &graph::LinkedProjects<'_>| {
                         dep["version"].as_str().is_some_and(|pin| {
                             let fits = match interpreted {
-                                Some(specifier) if pin.starts_with("link:") => catalog_pin_fits(
-                                    (doc, links),
-                                    id,
-                                    name,
-                                    specifier,
-                                    pin,
-                                    entry,
-                                    configs[1],
-                                ),
+                                Some(specifier)
+                                    if catalog::local_consumer(doc, id, name, pin, interpreted)
+                                        .is_some() =>
+                                {
+                                    catalog_pin_fits(
+                                        (doc, links),
+                                        id,
+                                        name,
+                                        specifier,
+                                        pin,
+                                        entry,
+                                        configs[1],
+                                    )
+                                }
                                 Some(specifier) => {
                                     // A dist-tag has no semver range. Its recorded
                                     // catalog entry witnesses the consumer's release.

@@ -8,9 +8,7 @@ use crate::{
         graph, patch,
         pin::{self, reference},
         schema,
-        workspace_links::{
-            LinkEvidence, allows_unchecked_link, injected, prefers_member, same_link_pin,
-        },
+        workspace_links::{LinkEvidence, injected, prefers_member, same_link_pin},
     },
 };
 
@@ -21,10 +19,19 @@ enum CandidatePass {
     Rebuild,
 }
 
+/// A workspace injection needs a checked importer witness. A coincidentally
+/// matching catalog header or a transitive occurrence is never sufficient.
+#[derive(Clone, Copy)]
+enum PinSearch<'a> {
+    InjectedWorkspace,
+    Ordinary { local: Option<&'a String> },
+}
+
 #[derive(Clone, Copy)]
 struct ImporterDependency<'a> {
     id: &'a str,
     name: &'a str,
+    declared: &'a str,
     specifier: &'a str,
     release: Option<pin::PackageKey<&'a str>>,
 }
@@ -54,14 +61,31 @@ impl PinSelector<'_, '_> {
         let resolved =
             workspace_packages.resolve(name, specifier, id, group, evidence, recorded)?;
         let local = resolved.as_ref().map(|(link, _)| link);
-        let specifier = configuration.registry_specifier(specifier);
-        if specifier.starts_with("workspace:") && !injected(name, package, context.configuration) {
-            let link = local.ok_or_else(|| {
+        let declared = specifier;
+        let specifier = configuration.registry_specifier(declared);
+        let mut dependency = ImporterDependency {
+            id,
+            name,
+            declared,
+            specifier,
+            release: None,
+        };
+        if configuration
+            .catalog_specifier(name, declared)
+            .is_some_and(|s| s.starts_with("workspace:"))
+        {
+            let unresolved = || {
                 missing(
                     &["importers", id, group, name],
-                    format!("no locked resolution satisfies {specifier}"),
+                    format!("no locked resolution satisfies {declared}"),
                 )
-            })?;
+            };
+            if injected(name, package, configuration) {
+                return self
+                    .locked_pin(dependency, PinSearch::InjectedWorkspace, preferred)
+                    .ok_or_else(unresolved);
+            }
+            let link = local.ok_or_else(unresolved)?;
             let reference = docs[target]["importers"][id][group][name]["version"]
                 .as_str()
                 .filter(|prior| same_link_pin(prior, link))
@@ -96,12 +120,6 @@ impl PinSelector<'_, '_> {
                     .unwrap_or_else(|| Pin::snapshot(target, key, pin.to_owned(), false)));
             }
         }
-        let mut dependency = ImporterDependency {
-            id,
-            name,
-            specifier,
-            release: None,
-        };
         // Repair may rebind peers of a retained release. Only a new or
         // incompatible declaration allows the registry to select another release.
         let retained = if sources.repair && local.is_none() {
@@ -119,7 +137,7 @@ impl PinSelector<'_, '_> {
                 _ => None,
             });
         let selected = self
-            .locked_pin(dependency, local, preferred)
+            .locked_pin(dependency, PinSearch::Ordinary { local }, preferred)
             .or_else(|| match dependency.release {
                 Some(key) => self.publication_pin(name, key),
                 None => self.published_pin(name, specifier),
@@ -201,10 +219,14 @@ impl PinSelector<'_, '_> {
     fn locked_pin(
         &self,
         dependency: ImporterDependency<'_>,
-        local: Option<&String>,
+        search: PinSearch<'_>,
         preferred: Option<usize>,
     ) -> Option<Pin> {
         let order = self.source_order(preferred);
+        let local = match search {
+            PinSearch::InjectedWorkspace => None,
+            PinSearch::Ordinary { local } => local,
+        };
         let mut unpatched = None;
         for pass in [
             CandidatePass::Exact,
@@ -223,11 +245,15 @@ impl PinSelector<'_, '_> {
                     return Some(pin);
                 }
                 // An alternate branch can witness an artifact through a transitive edge.
-                if preferred == Some(side)
+                if matches!(search, PinSearch::Ordinary { .. })
+                    && preferred == Some(side)
                     && let Some(pin) = self.alternative_pin(dependency, side, pass)
                 {
                     return Some(pin);
                 }
+            }
+            if let PinSearch::InjectedWorkspace = search {
+                continue;
             }
             if let Some(link) = local {
                 return Some(Pin::link(self.context.target.index(), link.clone()));
@@ -266,42 +292,39 @@ impl PinSelector<'_, '_> {
             };
             let reference = importer_reference.as_str();
             let key = graph::snapshot_key(name, reference, snapshots);
-            let matches_specifier = match dependency.release {
-                Some(release) => pin::SnapshotKey::from_record(&key).package() == release,
-                None if importer_reference.link_path().is_some() => local.map_or_else(
-                    || {
-                        dep["specifier"] == dependency.specifier
-                            && allows_unchecked_link(
-                                self.context.configuration,
-                                name,
-                                dependency.specifier,
-                            )
-                    },
-                    |pin| same_link_pin(pin, reference),
-                ),
-                None => {
-                    self.sources.accepts_pin_from(
-                        name,
-                        dependency.specifier,
-                        reference,
-                        self.output,
-                        source.document,
-                    ) || dep["specifier"].as_str() == Some(dependency.specifier)
-                        && (opaque(dependency.specifier)
-                            || pin::recorded_alias(
-                                name,
-                                dependency.specifier,
-                                reference,
-                                self.context.configuration,
-                            )
-                            || self.sources.catalogs.keeps_consumer(
-                                name,
-                                dependency.specifier,
-                                reference,
-                                self.output,
-                                source.document,
-                            ))
-                }
+            let matches_specifier = if let Some(release) = dependency.release {
+                pin::SnapshotKey::from_record(&key).package() == release
+            } else if let Some(accepted) = self.workspace_packages.accepts_local_pin(
+                source.document,
+                id,
+                name,
+                dependency.declared,
+                dep,
+                local.map(String::as_str),
+            ) {
+                accepted
+            } else {
+                self.sources.accepts_pin_from(
+                    name,
+                    dependency.specifier,
+                    reference,
+                    self.output,
+                    source.document,
+                ) || dep["specifier"].as_str() == Some(dependency.specifier)
+                    && (opaque(dependency.specifier)
+                        || pin::recorded_alias(
+                            name,
+                            dependency.specifier,
+                            reference,
+                            self.context.configuration,
+                        )
+                        || self.sources.catalogs.keeps_consumer(
+                            name,
+                            dependency.specifier,
+                            reference,
+                            self.output,
+                            source.document,
+                        ))
             };
             if !matches_specifier
                 || !source.compatibility.accepts(&key)

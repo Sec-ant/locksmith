@@ -123,12 +123,11 @@ pub(crate) fn recorded_file<'a>(
 }
 
 pub(crate) fn injected(name: &str, manifest: &Value, configuration: &WorkspaceConfig) -> bool {
-    manifest
-        .get("dependenciesMeta")
-        .and_then(|v| v.get(name))
-        .and_then(|v| v.get("injected"))
-        .and_then(Value::as_bool)
-        .unwrap_or(configuration.resolution.inject_workspace_packages)
+    manifest["dependenciesMeta"][name]["injected"] == true
+        || (configuration.resolution.inject_workspace_packages
+            && configuration
+                .runner_semantics()
+                .records_injected_workspace_packages())
 }
 
 pub(crate) struct WorkspaceLinks<'a> {
@@ -268,7 +267,7 @@ fn link_directory(id: &str, package: &Value) -> String {
     }
 }
 
-fn directory_target<'d>(
+pub(super) fn directory_target<'d>(
     document: &'d Value,
     name: &str,
     version: &str,
@@ -284,6 +283,73 @@ fn directory_target<'d>(
     }
     let (path, _) = recorded_file(resolution, locator)?;
     Some((package, path))
+}
+
+/// Local pins anchor links at their importer and directory snapshots at the
+/// lockfile root. A snapshot also identifies the package behind an alias.
+struct WorkspaceTarget<'a> {
+    id: String,
+    package: Option<&'a str>,
+}
+
+impl<'a> WorkspaceTarget<'a> {
+    fn from_pin(document: &'a Value, base: &str, name: &str, version: &str) -> Option<Self> {
+        if let Some(path) = version.strip_prefix("link:") {
+            return Some(Self {
+                id: graph::linked_importer(base, path),
+                package: None,
+            });
+        }
+        let (package, path) = directory_target(document, name, version)?;
+        Some(Self {
+            id: graph::linked_importer(".", path),
+            package: Some(package),
+        })
+    }
+
+    fn matches(
+        &self,
+        links: &WorkspaceLinks<'_>,
+        importer: &str,
+        name: &str,
+        request: &str,
+        external_members: &BTreeSet<String>,
+    ) -> bool {
+        if request.starts_with('.') {
+            self.id == graph::linked_importer(importer, request)
+                && self
+                    .package
+                    .zip(
+                        links
+                            .manifests
+                            .get(&self.id)
+                            .and_then(|m| m["name"].as_str()),
+                    )
+                    .is_none_or(|(actual, expected)| actual == expected)
+        } else {
+            let (package, range) = workspace_request(name, request);
+            self.package.is_none_or(|n| n == package)
+                && matches_workspace_member(
+                    links.config,
+                    package,
+                    range,
+                    &self.id,
+                    links
+                        .by_name
+                        .get(package)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&id| {
+                            let excluded = external_members.contains(id)
+                                && links
+                                    .config
+                                    .runner_semantics()
+                                    .excludes_external_workspace_members();
+                            (!excluded).then(|| (id, &links.manifests[id]))
+                        }),
+                )
+        }
+    }
 }
 
 pub(crate) type LinkedManifest<'a> = dyn Fn(&str) -> Result<Option<Value>, LockfileError> + 'a;
@@ -345,7 +411,8 @@ impl<'a> FrozenWorkspace<'a> {
             }
             return Ok(());
         };
-        if self.workspace_pin_matches(document, importer, name, request, version, link_base) {
+        let base = self.links.declaration_base(importer, specifier);
+        if self.workspace_pin_matches(document, base, name, request, version, link_base) {
             Ok(())
         } else {
             Err(mismatch())
@@ -361,47 +428,9 @@ impl<'a> FrozenWorkspace<'a> {
         version: &str,
         link_base: &str,
     ) -> bool {
-        let (target, pinned_name) = if let Some(path) = version.strip_prefix("link:") {
-            (graph::linked_importer(link_base, path), None)
-        } else if let Some((package, path)) = directory_target(document, name, version) {
-            (graph::linked_importer(".", path), Some(package))
-        } else {
-            return false;
-        };
-        if request.starts_with('.') {
-            target == graph::linked_importer(importer, request)
-                && pinned_name
-                    .zip(
-                        self.links
-                            .manifests
-                            .get(&target)
-                            .and_then(|m| m["name"].as_str()),
-                    )
-                    .is_none_or(|(actual, expected)| actual == expected)
-        } else {
-            let (package, range) = workspace_request(name, request);
-            pinned_name.is_none_or(|n| n == package)
-                && matches_workspace_member(
-                    self.links.config,
-                    package,
-                    range,
-                    &target,
-                    self.links
-                        .by_name
-                        .get(package)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|&id| {
-                            let excluded = self.external_members.contains(id)
-                                && self
-                                    .links
-                                    .config
-                                    .runner_semantics()
-                                    .excludes_external_workspace_members();
-                            (!excluded).then(|| (id, &self.links.manifests[id]))
-                        }),
-                )
-        }
+        WorkspaceTarget::from_pin(document, link_base, name, version).is_some_and(|target| {
+            target.matches(&self.links, importer, name, request, self.external_members)
+        })
     }
 
     fn range_link_matches(&self, id: &str, name: &str, range: &str) -> Result<bool, LockfileError> {
@@ -466,7 +495,7 @@ fn checked_implicit_range<'s>(
 
 /// Some runners accept unchanged opaque links without checking a member.
 /// A failed workspace lookup must never fall through to this exception.
-pub(crate) fn allows_unchecked_link(config: &WorkspaceConfig, name: &str, specifier: &str) -> bool {
+fn allows_unchecked_link(config: &WorkspaceConfig, name: &str, specifier: &str) -> bool {
     !specifier.starts_with("workspace:")
         && super::schema::catalog_name(specifier).is_none()
         && checked_implicit_range(config, name, specifier).is_none()
@@ -600,6 +629,20 @@ impl<'a> WorkspaceLinks<'a> {
             })
     }
 
+    /// The declaration and its resulting link may have different origins.
+    fn declaration_base<'i>(&self, importer: &'i str, specifier: &str) -> &'i str {
+        if super::schema::catalog_name(specifier).is_some()
+            && self
+                .config
+                .runner_semantics()
+                .workspace_root_catalog_links()
+        {
+            "."
+        } else {
+            importer
+        }
+    }
+
     fn members(&self, name: &str) -> impl Iterator<Item = &'a Value> + '_ {
         self.by_name
             .get(name)
@@ -689,6 +732,104 @@ impl<'a> WorkspaceLinks<'a> {
         }
     }
 
+    /// Admit a recorded local pin in its own source. A deduplicated injection
+    /// may be a link, but a new injection cannot skip its directory snapshot
+    /// merely because a workspace member matches. Non-local pins defer to the
+    /// caller's ordinary release and artifact checks.
+    pub(crate) fn accepts_local_pin(
+        &self,
+        doc: &Value,
+        importer: &str,
+        name: &str,
+        specifier: &str,
+        dep: &Value,
+        selected: Option<&str>,
+    ) -> Option<bool> {
+        let reference = pin::ImporterReference::from_record(dep)?;
+        let link = reference.link_path();
+        if let (Some(_), Some(selected)) = (link, selected) {
+            return Some(same_link_pin(selected, reference.as_str()));
+        }
+        let fallback = || {
+            link.map(|_| {
+                dep["specifier"] == specifier && allows_unchecked_link(self.config, name, specifier)
+            })
+        };
+        let effective = self.config.catalog_specifier(name, specifier)?;
+        let workspace = effective.strip_prefix("workspace:").map(str::trim);
+        if link.is_none()
+            && workspace.is_none()
+            && pin::file_pin(name, reference.as_str()).is_none()
+        {
+            return None;
+        }
+        if !injected(name, &self.manifests[importer], self.config) {
+            return workspace.map(|_| false).or_else(fallback);
+        }
+        let (package, range) = self.config.registry_request(name, effective);
+        if workspace.is_none()
+            && (!links_workspace_packages(self.config)
+                || !(self.config.valid_range(range) || pin::is_dist_tag(range)))
+        {
+            return fallback();
+        }
+        if dep["specifier"] != specifier
+            || link.is_some_and(|path| {
+                path.starts_with('/') || !self.recorded_injection(doc, importer, name)
+            })
+            || super::schema::catalog_name(specifier)
+                .and_then(|slot| doc["catalogs"][slot].get(name))
+                .is_some_and(|entry| entry["specifier"] != effective)
+        {
+            return Some(false);
+        }
+        let Some(target) = WorkspaceTarget::from_pin(doc, importer, name, reference.as_str())
+        else {
+            return Some(false);
+        };
+        if let Some(request) = workspace {
+            let base = self.declaration_base(importer, specifier);
+            return Some(target.matches(self, base, name, request, &BTreeSet::new()));
+        }
+        Some(
+            target.package.is_none_or(|p| p == package)
+                && self.by_name.get(package).into_iter().flatten().any(|&id| {
+                    let member = &self.manifests[id];
+                    link_directory(id, member) == target.id
+                        && implicit_link_matches(self.config, range, member)
+                }),
+        )
+    }
+
+    fn recorded_injection(&self, doc: &Value, importer: &str, name: &str) -> bool {
+        let project = &doc["importers"][importer];
+        if doc["settings"]["injectWorkspacePackages"] == true
+            || project["dependenciesMeta"][name]["injected"] == true
+        {
+            return true;
+        }
+        // Legacy pnpm can omit the whole map, but only on a link-only
+        // importer. Never infer an injection from a single missing entry.
+        self.config.runner_semantics().may_omit_link_only_metadata()
+            && project.get("dependenciesMeta").is_none()
+            && self
+                .config
+                .resolution
+                .parameters
+                .get("dedupeInjectedDeps")
+                .is_none_or(|v| v != false)
+            && super::schema::DEPENDENCY_GROUPS.into_iter().all(|group| {
+                graph::section(project, group)
+                    .into_iter()
+                    .flatten()
+                    .all(|(_, dep)| {
+                        pin::ImporterReference::from_record(dep)
+                            .and_then(|pin| pin.link_path())
+                            .is_some()
+                    })
+            })
+    }
+
     pub(crate) fn resolve<'d>(
         &self,
         name: &str,
@@ -714,7 +855,7 @@ impl<'a> WorkspaceLinks<'a> {
             .or_else(|| workspace.filter(|r| r.starts_with('.')));
         let (target, package) = if let Some(path) = relative {
             // A path names the directory directly, even for non-members.
-            let target = graph::linked_importer(importer, path);
+            let target = graph::linked_importer(self.declaration_base(importer, declared), path);
             let package = self.manifests.get(&target);
             (target, package)
         } else {

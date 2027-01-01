@@ -199,7 +199,7 @@ impl Directory<'_> {
         // pnpm's directory_deps/children.rs combines the local flag and
         // the global setting with OR, even for an explicit local false.
         let injected = self.manifest["dependenciesMeta"][name]["injected"] == true;
-        let workspace_file = injected || config.resolution.inject_workspace_packages;
+        let workspace_file = super::injected(name, self.manifest, config);
         let check_mode = !self.pins_only && config.runner_semantics().checks_directory_injection();
         if let Some(request) = spec.strip_prefix("workspace:") {
             if check_mode && workspace_file == version.starts_with("link:") {
@@ -207,7 +207,7 @@ impl Directory<'_> {
             }
             return Ok(workspace.workspace_pin_matches(
                 self.document,
-                self.id,
+                workspace.links.declaration_base(self.id, specifier),
                 name,
                 request.trim(),
                 version,

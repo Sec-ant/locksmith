@@ -509,6 +509,11 @@ impl<'a> RunnerSemantics<'a> {
         self.version.is_none() || self.major_at_least(10)
     }
 
+    /// pnpm #16457 fixed missing dependenciesMeta on link-only projects.
+    pub(crate) fn may_omit_link_only_metadata(self) -> bool {
+        self.before((11, 28, 4))
+    }
+
     /// Whether lock settings record missing peer types.
     pub fn records_missing_peer_types(self) -> bool {
         self.version.is_none() || self.major_at_least(12)

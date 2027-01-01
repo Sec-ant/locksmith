@@ -114,18 +114,17 @@ pub(super) fn repair<'a>(
             let tarball = catalog.is_some() && catalog::is_tarball_url(range);
             // Carry the validated catalog header version with the retained
             // reference. Link and tarball headers have separate semantics.
-            let retained = prior.and_then(|dep| dep["version"].as_str()).and_then(|v| {
-                if let Some((link, _)) = &workspace_link {
-                    return crate::model::workspace_links::same_link_pin(link, v).then_some((v, v));
-                }
-                if v.starts_with("link:") {
-                    return (prior?["specifier"] == *spec
-                        && crate::model::workspace_links::allows_unchecked_link(
-                            context.configuration,
-                            name,
-                            &spec,
-                        ))
-                    .then_some((v, v));
+            let retained = prior.and_then(|dep| {
+                let v = dep["version"].as_str()?;
+                if let Some(accepted) = links.accepts_local_pin(
+                    doc,
+                    id,
+                    name,
+                    &spec,
+                    dep,
+                    workspace_link.as_ref().map(|(link, _)| link.as_str()),
+                ) {
+                    return accepted.then_some((v, v));
                 }
                 if let Some(catalog) = catalog.filter(|_| tarball) {
                     return metadata["catalogs"][catalog][name]["version"]
@@ -136,7 +135,7 @@ pub(super) fn repair<'a>(
                         })
                         .map(|version| (v, version));
                 }
-                let recorded = prior.and_then(|d| d["specifier"].as_str());
+                let recorded = dep["specifier"].as_str();
                 if let Some(catalog) = catalog {
                     resolved_metadata
                         .catalog(catalog, name)
@@ -190,23 +189,21 @@ pub(super) fn repair<'a>(
             };
             if let Some(catalog) = catalog {
                 used_catalogs.insert((catalog.to_owned(), name.to_owned()));
-                if version.starts_with("link:")
-                    && context
-                        .configuration
-                        .runner_semantics()
-                        .checks_catalog_link()
+                let specifier = resolved_metadata
+                    .catalog(catalog, name)
+                    .expect("configured catalog");
+                if context
+                    .configuration
+                    .runner_semantics()
+                    .checks_catalog_link()
+                    && let Some(local) =
+                        catalog::local_consumer(doc, id, name, version, Some(specifier))
                 {
-                    // A retained link with no header is already complete.
-                    // New links and stale headers carry the authored selector.
-                    let specifier = resolved_metadata
-                        .catalog(catalog, name)
-                        .expect("configured catalog");
+                    // A retained local consumer needs no new header.
                     let current = result["catalogs"][catalog].get(name);
-                    if current.map_or(retained.is_none(), |entry| {
-                        !specifier.link_entry_fits(entry)
-                    }) {
+                    if current.map_or(retained.is_none(), |entry| !local.fits(specifier, entry)) {
                         result.to_mut()["catalogs"][catalog][name] =
-                            json!({"specifier":range, "version":range});
+                            json!({"specifier":range, "version":local.version(range)});
                     }
                 } else {
                     update_catalog(
@@ -438,24 +435,22 @@ pub(super) fn restore_catalog_releases(
             continue;
         };
         let spec = metadata.catalog(slot, name).expect("configured catalog");
-        let mut releases = consumers.iter().filter_map(|(_, _, dep)| {
-            spec.shared_registry_release(name, dep["version"].as_str().expect("repaired importer"))
+        let mut releases = consumers.iter().filter_map(|(id, _, dep)| {
+            let pin = dep["version"].as_str().expect("repaired importer");
+            if config.runner_semantics().checks_catalog_link()
+                && let Some(local) = catalog::local_consumer(result, id, name, pin, Some(spec))
+            {
+                return Some(local.version(spec.declared()));
+            }
+            spec.shared_registry_release(name, pin)
         });
         let Some(release) = releases.next() else {
             continue;
         };
-        if releases.any(|other| other != release)
-            || (config.runner_semantics().checks_catalog_link()
-                && release != spec.declared()
-                && consumers.iter().any(|(_, _, dep)| {
-                    dep["version"]
-                        .as_str()
-                        .is_some_and(|v| v.starts_with("link:"))
-                }))
-        {
+        if releases.any(|other| other != release) {
             return Err(missing(
                 &["catalogs", slot, name],
-                "importers select different registry releases",
+                "importers require different catalog versions",
             ));
         }
         if entry["version"] != release {
