@@ -403,6 +403,8 @@ In [pnpm's v13 format](https://github.com/pnpm/pnpm/tree/v12.29.0/pnpm/crates/lo
 
 On input, locksmith resolves these references to peer-qualified snapshot keys. On output, it checks which instance each short reference would select, writes selectors where needed, then reads the rendered document back and compares the graph and override order. An ambiguous edit that changes a binding fails verification. Directory packages with recorded declarations also participate in `validate --workspace`, even when a range edit would still accept the locked version.
 
+Before expanding `with`, the writer tries to distinguish every instance of a package by the versions of peers bound in every instance. If those tuples collide, a single peer can identify the instances when each repeated version points to a distinct provider already distinguished in an earlier round. This follows [pnpm's compact selector strategy](https://github.com/pnpm/pnpm/pull/19397). A path that deploy could collapse with another path cannot establish uniqueness. The writer keeps the original varying bindings when neither check succeeds, including an empty selector for a missing optional peer. Each expanded selector remains limited to 32 levels and 4,096 bindings.
+
 Run `pnpm install` to migrate between formats or install packages from the edited lockfile. During a format migration, callers of `converge` supply both workspace configurations and all final manifests so the installed format and its resolution settings stay together.
 
 ### Runner semantics and version boundaries
