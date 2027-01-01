@@ -253,7 +253,7 @@ pub(super) fn preserve<'a>(
     options: ConvergeOptions<'_>,
     mut reasons: Option<&mut Reasons<'a>>,
 ) -> Result<Option<Lockfile>, LockfileError> {
-    let [_, candidate, selected] = locks;
+    let [baseline, candidate, selected] = locks;
     let [base, native, output] = locks.map(|l| l.project().expect("convergence input"));
     if std::ptr::eq(native, output) || native.get("snapshots").is_none() {
         return Ok(None);
@@ -373,8 +373,12 @@ pub(super) fn preserve<'a>(
             }
         },
     );
-    if plan.has_edits() || !missing.is_empty() {
-        candidate.checked_project_with_config(Some(config))?;
+    if !plan.has_edits() && missing.is_empty() {
+        return Ok(None);
+    }
+    let source = super::installed::update_source(locks, options, config)?;
+    if !missing.is_empty() {
+        let native = source.project().expect("checked installation");
         let mut peers =
             resolve::required_peers::PeerChecks::new(native, output, config, inputs.projects);
         for (installed, proposed, name) in missing {
@@ -386,5 +390,5 @@ pub(super) fn preserve<'a>(
             }
         }
     }
-    plan.apply(locks, config, inputs.projects)
+    plan.apply([baseline, &source, selected], config, inputs.projects)
 }

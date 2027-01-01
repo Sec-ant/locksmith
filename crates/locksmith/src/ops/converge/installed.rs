@@ -6,7 +6,10 @@ mod cycles;
 pub(super) mod independent;
 mod peer_groups;
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+};
 
 use super::{ChangeSet, ConvergeOptions, ManifestChange, NativeEvidence, retained_graph};
 use crate::{
@@ -150,6 +153,28 @@ pub(super) fn with_projected_overrides(
         }
     }
     Ok(recovered)
+}
+
+/// Planning follows reachable edges. Before copying their closures, check
+/// the installation and protect records used by the baseline or selection.
+pub(super) fn update_source<'a>(
+    [baseline, candidate, selected]: [&'a Lockfile; 3],
+    options: ConvergeOptions<'_>,
+    after: &WorkspaceConfig,
+) -> Result<Cow<'a, Lockfile>, LockfileError> {
+    match candidate.checked_project_with_config(Some(after)) {
+        Err(LockfileError::InvalidGraph(issues)) => {
+            let baseline = baseline.checked_project_with_config(
+                options.baseline_configuration.or(options.configuration),
+            )?;
+            let recovered =
+                completion::discard_dangling_orphans(&baseline, candidate, Some(selected), &issues)
+                    .ok_or(LockfileError::InvalidGraph(issues))?;
+            recovered.checked_project_with_config(Some(after))?;
+            Ok(Cow::Owned(recovered))
+        }
+        checked => Ok(Cow::Borrowed(checked?.lockfile())),
+    }
 }
 
 fn with_candidate(

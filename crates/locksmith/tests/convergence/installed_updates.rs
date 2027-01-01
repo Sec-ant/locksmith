@@ -29,24 +29,44 @@ fn a_lockfile_only_transitive_fix_survives_convergence_and_an_explicit_keep() {
     let base = make(false, "1.0.0");
     let fixed = make(true, "1.0.0");
     let mixed = make(true, "1.1.0");
+    // The same dangling branch can be ignored only while no importer reaches it.
+    let mut dangling = fixed.project().unwrap().clone();
+    dangling["packages"]["retired@1.0.0"] = json!({"resolution":{"integrity":"sha512-test"}});
+    dangling["snapshots"]["retired@1.0.0"] = json!({"dependencies":{"missing":"1.0.0"}});
+    let orphan = parse(dangling.clone());
+    dangling["snapshots"]["parse5@8.1.1"]["dependencies"] = json!({"retired":"1.0.0"});
+    let live = parse(dangling);
     for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
-        for (candidate, keep) in [(&fixed, false), (&fixed, true), (&mixed, true)] {
-            let request = || {
-                let request = Convergence::new(&base, candidate, &changes, Default::default())
-                    .strategy(strategy);
-                if keep {
-                    request.keep_installed(".", "rehype-parse")
-                } else {
-                    request
-                }
-            };
-            let plan = request().plan().unwrap();
-            assert!(request().resolve().unwrap().documents_equal(&plan.lockfile));
+        let request = |candidate, keep| {
+            let request =
+                Convergence::new(&base, candidate, &changes, Default::default()).strategy(strategy);
+            if keep {
+                request.keep_installed(".", "rehype-parse")
+            } else {
+                request
+            }
+        };
+        for (candidate, keep, added) in [
+            (&fixed, false, 2),
+            (&fixed, true, 2),
+            (&mixed, true, 3),
+            (&orphan, false, 3),
+            (&orphan, true, 3),
+        ] {
+            let plan = request(candidate, keep).plan().unwrap();
+            assert!(
+                request(candidate, keep)
+                    .resolve()
+                    .unwrap()
+                    .documents_equal(&plan.lockfile)
+            );
             assert!(
                 plan.lockfile.documents_equal(&fixed),
                 "{:?}",
                 plan.lockfile.project()
             );
+            assert_eq!(plan.report.installed.snapshots_added, added);
+            assert_eq!(plan.report.converged.snapshots_added, 2);
             assert_eq!(plan.report.converged.version_changes, 2);
             assert!(
                 plan.report
@@ -56,6 +76,15 @@ fn a_lockfile_only_transitive_fix_survives_convergence_and_an_explicit_keep() {
                     .any(|d| d.converged.as_deref() == Some("parse5@8.1.1")
                         && d.kind == locksmith::DecisionKind::Choice)
             );
+        }
+        for keep in [false, true] {
+            for error in [
+                request(&live, keep).plan().unwrap_err(),
+                request(&live, keep).resolve().unwrap_err(),
+            ] {
+                assert!(matches!(error, LockfileError::InvalidGraph(issues)
+                    if issues.iter().any(|i| i.path == ["snapshots", "retired@1.0.0", "missing"])));
+            }
         }
     }
 }

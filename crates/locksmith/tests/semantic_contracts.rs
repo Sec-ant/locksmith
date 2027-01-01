@@ -1843,6 +1843,10 @@ fn recovered_directory_checks_parent_agreement_only_for_reachable_records() {
     unrelated["snapshots"][format!("alias@{key}")] = json!({});
     let sparse = Lockfile::parse(&unrelated.to_string()).unwrap();
     let absent = (&sparse, &config);
+    assert!(matches!(
+        run(&[absent; 3]),
+        Err(locksmith::LockfileError::ResolutionRequired { .. })
+    ));
     for parents in [[absent, absent, full], [full, absent, absent]] {
         assert_eq!(run(&parents).unwrap().project(), Some(&expected));
     }
