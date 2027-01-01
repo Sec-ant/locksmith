@@ -1,15 +1,16 @@
 //! Compare concrete instances reached through the same importer group, alias and dependency path.
-use super::{Owner, SharedRootEdits, resolve};
+use super::{SharedRootEdits, resolve};
 use crate::{
     DocumentKind, Lockfile, Value,
-    model::{graph, graph::impact::Site, pin, schema},
+    model::{graph, pin, schema},
+    resolve::AlignedOwner,
 };
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn visit<'a, const N: usize>(
     docs: [&'a Value; N],
     wires: Option<[Option<&'a graph::PeerSelections>; N]>,
-    mut visit: impl FnMut(Owner<'a, N>, &'a str, [&'a str; N]) -> bool,
+    mut visit: impl FnMut(AlignedOwner<'a, N>, &'a str, [&'a str; N]) -> bool,
 ) -> bool {
     let mut scratch = String::new();
     let mut aligned = |name: &str, refs: [Option<&str>; N]| {
@@ -50,13 +51,13 @@ pub(super) fn visit<'a, const N: usize>(
                     .all(|(name, _)| {
                         let refs =
                             docs.map(|d| d["importers"][id][group][name]["version"].as_str());
-                        enqueue(Owner::Importer(id), name, refs, &mut pending)
+                        enqueue(AlignedOwner::Importer(id, group), name, refs, &mut pending)
                     })
             })
         });
     while accepted && let Some(parent) = pending.pop() {
         let bodies: [&Value; N] = std::array::from_fn(|i| &docs[i]["snapshots"][parent[i]]);
-        let mut edge = |name, raw| enqueue(Owner::Snapshot(parent), name, raw, &mut pending);
+        let mut edge = |name, raw| enqueue(AlignedOwner::Snapshot(parent), name, raw, &mut pending);
         let ordinary = graph::dep_edges(bodies[N - 1])
             .map(|(group, name, _)| (name, bodies.map(|b| b[group][name].as_str())));
         let below = wires.into_iter().flat_map(|tables| {
@@ -82,20 +83,13 @@ impl SharedRootEdits {
     /// cycles, retaining the parent identities for decision reports.
     pub(crate) fn compare_installation<'a>(
         locks: [&'a Lockfile; 2],
-        mut compare: impl FnMut([Site<'a>; 2], &'a str, [&'a str; 2]),
+        mut compare: impl FnMut(AlignedOwner<'a, 2>, &'a str, [&'a str; 2]),
     ) {
         visit(
             locks.map(|l| l.project().expect("assembled project")),
             Some(locks.map(|l| l.peer_selections(DocumentKind::Project))),
             |owner, name, pair| {
-                compare(
-                    match owner {
-                        Owner::Importer(id) => [Site::Importer(id); 2],
-                        Owner::Snapshot(keys) => keys.map(Site::Snapshot),
-                    },
-                    name,
-                    pair,
-                );
+                compare(owner, name, pair);
                 true
             },
         );

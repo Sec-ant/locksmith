@@ -112,6 +112,47 @@ fn keeping_a_workspace_link_follows_runtime_dependencies_across_a_cycle() {
 }
 
 #[test]
+fn keeping_a_linked_runtime_update_requires_consent_from_other_direct_owners() {
+    let make = |version: &str| {
+        lock(
+            json!({
+                "app":{"dependencies":{"member":{"specifier":"workspace:*","version":"link:../member"}}},
+                "member":{"dependencies":{"shared":{"specifier":"^1","version":version}}},
+                "tests":{"devDependencies":{"shared":{"specifier":"^1","version":version}}}
+            }),
+            json!({format!("shared@{version}"): {}}),
+        )
+    };
+    let app = json!({"dependencies":{"member":"workspace:*"}});
+    let member = json!({"name":"member","dependencies":{"shared":"^1"}});
+    let tests = json!({"devDependencies":{"shared":"^1"}});
+    let changes = [
+        change("app", &app, &app),
+        change("member", &member, &member),
+        change("tests", &tests, &tests),
+    ];
+    let base = make("1.0.0");
+    let installed = make("1.1.0");
+    for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+        let request = || {
+            Convergence::new(&base, &installed, &changes, Default::default())
+                .strategy(strategy)
+                .keep_installed("app", "member")
+        };
+        assert!(matches!(
+            request().resolve(),
+            Err(LockfileError::ResolutionRequired {path,..})
+                if path == ["importers", "tests", "devDependencies", "shared", "version"]
+        ));
+        let both = request()
+            .keep_installed("tests", "shared")
+            .resolve()
+            .unwrap();
+        assert!(both.documents_equal(&installed));
+    }
+}
+
+#[test]
 fn auto_dedupe_keeps_the_installed_shared_child_but_restores_independent_drift() {
     let make = |new: bool, leaf: &str, drift: &str, independent: &str| {
         let bumper = if new { "2.0.0" } else { "1.0.0" };

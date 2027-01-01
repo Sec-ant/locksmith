@@ -44,13 +44,17 @@ pub(crate) fn shared_child<'a>(
     (resolved(output, alias, raw, &mut String::new()) == Some(target)).then_some((group, raw))
 }
 
+/// Each directly authorized importer slot maps to its installed and selected
+/// releases. Restoring a shared parent may also reach unlisted slots.
+pub(crate) type DirectUpdates<'a> = BTreeMap<(&'a str, &'static str, &'a str), [&'a str; 2]>;
+
 /// Restore the installed choices as a unit. Check the providers exposed
 /// by each importer after restoring its dependencies, including aliases.
 pub(crate) fn installed<'a>(
     [native, selected]: [&'a Lockfile; 2],
     seeds: &HashSet<&'a str>,
     config: &WorkspaceConfig,
-    allows_direct_update: impl Fn(&str, &str) -> bool,
+    direct: &DirectUpdates<'_>,
 ) -> Result<Lockfile, crate::LockfileError> {
     let doc = native.project().expect("installed project");
     let output = selected.project().expect("converged project");
@@ -77,9 +81,12 @@ pub(crate) fn installed<'a>(
             let chosen = output["importers"][id][group][alias]["version"]
                 .as_str()
                 .and_then(|raw| resolved(output, alias, raw, &mut scratch));
-            if chosen.map(pin::package_key) != Some(pin::package_key(key))
-                && !allows_direct_update(id, alias)
-            {
+            let installed = pin::package_key(key);
+            if !chosen.is_some_and(|old| {
+                let previous = pin::package_key(old);
+                installed == previous
+                    || direct.get(&(id.as_str(), group, alias)) == Some(&[installed, previous])
+            }) {
                 return Err(crate::model::error::missing(
                     &["importers", id, group, alias, "version"],
                     format!(

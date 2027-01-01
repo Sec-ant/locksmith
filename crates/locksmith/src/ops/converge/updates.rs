@@ -4,7 +4,7 @@ use super::{ChangeSet, ConvergeOptions, DecisionKind, importer_dependency};
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, WorkspaceConfig,
     model::{graph, graph::impact::Site, pin},
-    resolve::{self, ordinary::checked_roots},
+    resolve::{self, AlignedOwner, ordinary::checked_roots},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -136,6 +136,7 @@ fn requested<'a>(lock: &'a Lockfile, inputs: ChangeSet<'_>) -> Requested<'a> {
 struct Updates<'a> {
     roots: HashSet<&'a str>,
     shared: Vec<(&'a str, &'static str, &'a str, &'a str)>,
+    direct: checked_roots::DirectUpdates<'a>,
     reasons: Reasons<'a>,
 }
 
@@ -167,9 +168,7 @@ impl<'a> Updates<'a> {
         }
         if !self.roots.is_empty() {
             result =
-                checked_roots::installed([candidate, &result], &self.roots, config, |id, name| {
-                    self.reasons.contains_key(&(Site::Importer(id), name))
-                })?;
+                checked_roots::installed([candidate, &result], &self.roots, config, &self.direct)?;
         }
         if !resolve::SharedRootEdits::keeps_ordinary_relations([
             baseline, candidate, selected, &result,
@@ -215,30 +214,28 @@ pub(super) fn preserve<'a>(
     let mut missing = HashSet::new();
     resolve::SharedRootEdits::compare_installation(
         [candidate, selected],
-        |sites, alias, [installed, proposed]| {
+        |owner, alias, [installed, proposed]| {
             let [new, old] = [installed, proposed].map(pin::package_key);
             if new != old {
                 // pnpm audit can update a parent and its child without
                 // changing a direct declaration or pin.
-                let reason = match sites {
-                    [Site::Importer(id), _]
+                let reason = match owner {
+                    AlignedOwner::Importer(id, group)
                         if wanted.linked.contains(id)
                             && prior.linked.contains(id)
-                            && graph::SNAPSHOT_GROUPS.iter().any(|&group| {
-                                native["importers"][id][group].get(alias).is_some()
-                            }) =>
+                            && graph::SNAPSHOT_GROUPS.contains(&group) =>
                     {
                         Update::Requested
                     }
                     // Co-owners of the same instance in both graphs must
                     // stay together when an installed child is kept.
-                    [Site::Snapshot(_), _]
+                    AlignedOwner::Snapshot(_)
                         if wanted.snapshots.contains(installed)
                             && prior.snapshots.contains(proposed) =>
                     {
                         Update::Requested
                     }
-                    [Site::Snapshot(parent), Site::Snapshot(previous)]
+                    AlignedOwner::Snapshot([parent, previous])
                         if transitive_only
                             && output["snapshots"][previous] == base["snapshots"][previous]
                             && !graph::declares_peer(
@@ -254,9 +251,16 @@ pub(super) fn preserve<'a>(
                     _ if split.contains(&(new, old)) => Update::Deduplicated,
                     _ => return,
                 };
-                plan.reasons.insert((sites[0], alias), reason);
+                let (site, root) = match owner {
+                    AlignedOwner::Importer(id, group) => {
+                        plan.direct.insert((id, group, alias), [new, old]);
+                        (Site::Importer(id), installed)
+                    }
+                    AlignedOwner::Snapshot([parent, _]) => (Site::Snapshot(parent), parent),
+                };
+                plan.reasons.insert((site, alias), reason);
                 if matches!(reason, Update::Deduplicated)
-                    && let [Site::Snapshot(parent), Site::Snapshot(previous)] = sites
+                    && let AlignedOwner::Snapshot([parent, previous]) = owner
                     && let Some((group, pin)) = checked_roots::shared_child(
                         [candidate, selected],
                         [parent, previous],
@@ -266,10 +270,7 @@ pub(super) fn preserve<'a>(
                 {
                     plan.shared.push((parent, group, alias, pin));
                 } else {
-                    plan.roots.insert(match sites[0] {
-                        Site::Snapshot(parent) => parent,
-                        Site::Importer(_) => installed,
-                    });
+                    plan.roots.insert(root);
                 }
                 return;
             }

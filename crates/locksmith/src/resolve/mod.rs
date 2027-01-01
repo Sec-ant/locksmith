@@ -42,6 +42,14 @@ use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+/// Importer edges align by dependency group. Snapshot parents can have
+/// different concrete identities in each graph.
+#[derive(Clone, Copy)]
+pub(crate) enum AlignedOwner<'a, const N: usize> {
+    Importer(&'a str, &'static str),
+    Snapshot([&'a str; N]),
+}
+
 type PeerRequirements = BTreeMap<String, BTreeSet<String>>;
 // Replaced provider values keyed by root snapshot identity and peer name.
 // Shared roots can retain more than one previous provider value.
