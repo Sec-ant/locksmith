@@ -11,6 +11,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -134,6 +135,73 @@ pub(crate) struct WorkspaceLinks<'a> {
     manifests: &'a BTreeMap<String, Value>,
     config: &'a WorkspaceConfig,
     by_name: HashMap<&'a str, Vec<&'a str>>,
+}
+
+/// An importer from one locked source. Legacy link-only evidence belongs
+/// to this exact record, and computing it scans all of its dependency groups.
+pub(crate) struct RecordedImporter<'a> {
+    document: &'a Value,
+    id: &'a str,
+    link_only: OnceCell<bool>,
+}
+
+impl<'a> RecordedImporter<'a> {
+    pub(crate) fn new(document: &'a Value, id: &'a str) -> Self {
+        Self {
+            document,
+            id,
+            link_only: OnceCell::new(),
+        }
+    }
+
+    fn witnesses_injection(&self, name: &str, config: &WorkspaceConfig) -> bool {
+        let project = &self.document["importers"][self.id];
+        if self.document["settings"]["injectWorkspacePackages"] == true
+            || project["dependenciesMeta"][name]["injected"] == true
+        {
+            return true;
+        }
+        // Legacy pnpm can omit the whole map, but only on a link-only
+        // importer. Never infer an injection from a single missing entry.
+        config.runner_semantics().may_omit_link_only_metadata()
+            && project.get("dependenciesMeta").is_none()
+            && config
+                .resolution
+                .parameters
+                .get("dedupeInjectedDeps")
+                .is_none_or(|v| v != false)
+            && *self.link_only.get_or_init(|| {
+                super::schema::DEPENDENCY_GROUPS.into_iter().all(|group| {
+                    graph::section(project, group)
+                        .into_iter()
+                        .flatten()
+                        .all(|(_, dep)| {
+                            pin::ImporterReference::from_record(dep)
+                                .and_then(|pin| pin.link_path())
+                                .is_some()
+                        })
+                })
+            })
+    }
+}
+
+type LocalLink<'a> = (String, Option<&'a Value>);
+
+/// An explicit workspace request needs either the selected directory or
+/// a locked injection. Only ordinary requests can use registry fallbacks.
+pub(crate) enum PinSearch<'a> {
+    RequiredLink(Option<LocalLink<'a>>),
+    InjectedWorkspace,
+    Ordinary(Option<LocalLink<'a>>),
+}
+
+impl<'a> PinSearch<'a> {
+    pub(crate) fn into_link(self) -> Option<LocalLink<'a>> {
+        match self {
+            Self::RequiredLink(link) | Self::Ordinary(link) => link,
+            Self::InjectedWorkspace => None,
+        }
+    }
 }
 
 fn normalized_wildcard(config: &WorkspaceConfig, selector: &str) -> bool {
@@ -738,13 +806,14 @@ impl<'a> WorkspaceLinks<'a> {
     /// caller's ordinary release and artifact checks.
     pub(crate) fn accepts_local_pin(
         &self,
-        doc: &Value,
-        importer: &str,
+        recorded: &RecordedImporter<'_>,
         name: &str,
         specifier: &str,
         dep: &Value,
         selected: Option<&str>,
     ) -> Option<bool> {
+        let doc = recorded.document;
+        let importer = recorded.id;
         let reference = pin::ImporterReference::from_record(dep)?;
         let link = reference.link_path();
         if let (Some(_), Some(selected)) = (link, selected) {
@@ -775,7 +844,7 @@ impl<'a> WorkspaceLinks<'a> {
         }
         if dep["specifier"] != specifier
             || link.is_some_and(|path| {
-                path.starts_with('/') || !self.recorded_injection(doc, importer, name)
+                path.starts_with('/') || !recorded.witnesses_injection(name, self.config)
             })
             || super::schema::catalog_name(specifier)
                 .and_then(|slot| doc["catalogs"][slot].get(name))
@@ -801,35 +870,6 @@ impl<'a> WorkspaceLinks<'a> {
         )
     }
 
-    fn recorded_injection(&self, doc: &Value, importer: &str, name: &str) -> bool {
-        let project = &doc["importers"][importer];
-        if doc["settings"]["injectWorkspacePackages"] == true
-            || project["dependenciesMeta"][name]["injected"] == true
-        {
-            return true;
-        }
-        // Legacy pnpm can omit the whole map, but only on a link-only
-        // importer. Never infer an injection from a single missing entry.
-        self.config.runner_semantics().may_omit_link_only_metadata()
-            && project.get("dependenciesMeta").is_none()
-            && self
-                .config
-                .resolution
-                .parameters
-                .get("dedupeInjectedDeps")
-                .is_none_or(|v| v != false)
-            && super::schema::DEPENDENCY_GROUPS.into_iter().all(|group| {
-                graph::section(project, group)
-                    .into_iter()
-                    .flatten()
-                    .all(|(_, dep)| {
-                        pin::ImporterReference::from_record(dep)
-                            .and_then(|pin| pin.link_path())
-                            .is_some()
-                    })
-            })
-    }
-
     pub(crate) fn resolve<'d>(
         &self,
         name: &str,
@@ -838,18 +878,27 @@ impl<'a> WorkspaceLinks<'a> {
         group: &str,
         evidence: LinkEvidence<'_>,
         sources: impl IntoIterator<Item = &'d Value>,
-    ) -> Result<Option<(String, Option<&'a Value>)>, LockfileError> {
+    ) -> Result<PinSearch<'a>, LockfileError> {
         let declared = specifier;
         let specifier = self.catalog_specifier(name, specifier)?;
         let workspace = specifier.strip_prefix("workspace:").map(str::trim);
         let explicit_link = specifier.strip_prefix("link:");
         if workspace.is_none() && explicit_link.is_none() && !links_workspace_packages(self.config)
         {
-            return Ok(None);
+            return Ok(PinSearch::Ordinary(None));
         }
         if injected(name, &self.manifests[importer], self.config) && explicit_link.is_none() {
-            return Ok(None);
+            return Ok(if workspace.is_some() {
+                PinSearch::InjectedWorkspace
+            } else {
+                PinSearch::Ordinary(None)
+            });
         }
+        let search = if workspace.is_some() {
+            PinSearch::RequiredLink
+        } else {
+            PinSearch::Ordinary
+        };
         let relative = explicit_link
             .filter(|p| !p.starts_with('/'))
             .or_else(|| workspace.filter(|r| r.starts_with('.')));
@@ -864,12 +913,12 @@ impl<'a> WorkspaceLinks<'a> {
             } else {
                 let (name, range) = self.config.registry_request(name, specifier);
                 if !self.config.valid_range(range) && !pin::is_dist_tag(range) {
-                    return Ok(None);
+                    return Ok(PinSearch::Ordinary(None));
                 }
                 (name, range)
             };
             let Some(ids) = self.by_name.get(package) else {
-                return Ok(None);
+                return Ok(search(None));
             };
             let selector = WorkspaceSelector::classify(self.config, range);
             // Only a recorded directory can disambiguate an existing selection.
@@ -907,7 +956,7 @@ impl<'a> WorkspaceLinks<'a> {
                             implicit_link_matches(self.config, range, member)
                         }
                     {
-                        return Ok(Some((pin.as_str().to_owned(), Some(member))));
+                        return Ok(search(Some((pin.as_str().to_owned(), Some(member)))));
                     }
                 }
             }
@@ -915,7 +964,7 @@ impl<'a> WorkspaceLinks<'a> {
                 && !matches!(evidence, LinkEvidence::Fresh(Some(_)))
                 && !self.config.valid_range(range)
             {
-                return Ok(None);
+                return Ok(PinSearch::Ordinary(None));
             }
             // With npm-compatible native ranges, an ordinary range uses
             // the same local picker. Optional links still need their evidence.
@@ -934,7 +983,7 @@ impl<'a> WorkspaceLinks<'a> {
                 .copied()
                 .filter(|&id| accepts(&self.manifests[id]));
             let Some(mut target) = matching.next() else {
-                return Ok(None);
+                return Ok(search(None));
             };
             // pnpm selects a version before checking duplicate directories.
             let version = |id: &str| self.manifests[id]["version"].as_str().unwrap_or("0.0.0");
@@ -986,7 +1035,7 @@ impl<'a> WorkspaceLinks<'a> {
                 "cannot compute a workspace-relative link from an external importer without the root directory name",
             )
         })?;
-        Ok(Some((format!("link:{path}"), package)))
+        Ok(search(Some((format!("link:{path}"), package))))
     }
 }
 
@@ -1068,6 +1117,7 @@ mod tests {
                 ("npm:> =1.0.0", runner.starts_with("11.")),
                 ("workspace:^1", true),
                 ("workspace:> =2.0.0", false),
+                ("file:packages/leaf", false),
             ] {
                 assert_eq!(
                     links
@@ -1080,6 +1130,7 @@ mod tests {
                             []
                         )
                         .unwrap()
+                        .into_link()
                         .map(|(pin, _)| pin),
                     expected.then(|| "link:packages/leaf".to_owned()),
                     "{runner}: {specifier}"

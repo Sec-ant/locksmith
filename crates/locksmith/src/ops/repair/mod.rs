@@ -328,7 +328,7 @@ impl RepairInput {
             lockfile_dir: self.lockfile_dir.as_deref(),
             read_linked,
         };
-        let evidence = Evidence::new(lock, context, inputs);
+        let mut evidence = Evidence::new(lock, context, inputs);
         let current = (lock, context.configuration);
         let parent = |i: usize| context.parents.get(i).copied().flatten().unwrap_or(current);
         let sources = [current, parent(0), parent(1)];
@@ -353,7 +353,7 @@ impl RepairInput {
         let mut result = importer_pins::repair(
             doc,
             &metadata,
-            &evidence,
+            &mut evidence,
             effective_manifests,
             &mut tarball_pins,
         )?;
@@ -542,7 +542,7 @@ fn visit_reachable(
         .iter()
         .filter_map(|id| doc["importers"].get(id).map(|importer| (id, importer)))
     {
-        enqueue(doc, "importers", id, importer, &mut pending)?;
+        enqueue(doc, "importers", id, importer, evidence, &mut pending)?;
     }
     let mut donor: Option<Lockfile> = None;
     while !pending.is_empty() {
@@ -630,7 +630,7 @@ fn enqueue_snapshot(
         links.repair_snapshot(doc, key, changed_links)?;
     }
     if let Some(snapshot) = doc["snapshots"].get(key) {
-        enqueue(doc, "snapshots", key, snapshot, pending)?;
+        enqueue(doc, "snapshots", key, snapshot, None, pending)?;
     }
     Ok(())
 }
@@ -640,6 +640,7 @@ fn enqueue(
     section: &str,
     id: &str,
     record: &Value,
+    roots: Option<&Evidence<'_>>,
     pending: &mut BTreeSet<String>,
 ) -> Result<(), LockfileError> {
     let mut issues = Vec::new();
@@ -655,7 +656,11 @@ fn enqueue(
         if version.starts_with("link:") {
             continue;
         }
-        pending.insert(graph::repair_snapshot_key(name, version, snapshots));
+        let key = roots
+            .and_then(|r| r.selected_root(name, version))
+            .map(|key| key.as_str().to_owned())
+            .unwrap_or_else(|| graph::repair_snapshot_key(name, version, snapshots));
+        pending.insert(key);
     }
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));

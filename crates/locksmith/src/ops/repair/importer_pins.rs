@@ -15,7 +15,7 @@ pub(super) type TarballPins = BTreeMap<(String, String), Vec<(String, &'static s
 pub(super) fn repair<'a>(
     doc: &'a Value,
     resolved_metadata: &resolve::metadata::ResolvedMetadata<'_>,
-    evidence: &Evidence<'_>,
+    evidence: &mut Evidence<'_>,
     effective_manifests: bool,
     tarball_pins: &mut TarballPins,
 ) -> Result<Cow<'a, Value>, LockfileError> {
@@ -87,6 +87,7 @@ pub(super) fn repair<'a>(
                 ));
             }
         }
+        let recorded = crate::model::workspace_links::RecordedImporter::new(doc, id);
         for (name, (group, spec)) in desired {
             let catalog = schema::catalog_name(&spec);
             let range = match catalog {
@@ -107,7 +108,9 @@ pub(super) fn repair<'a>(
                 .is_some_and(|pin| pin.starts_with("link:"));
             let workspace_link = if prior_link {
                 let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
-                links.resolve(name, &spec, id, group, source, [doc])?
+                links
+                    .resolve(name, &spec, id, group, source, [doc])?
+                    .into_link()
             } else {
                 None
             };
@@ -117,8 +120,7 @@ pub(super) fn repair<'a>(
             let retained = prior.and_then(|dep| {
                 let v = dep["version"].as_str()?;
                 if let Some(accepted) = links.accepts_local_pin(
-                    doc,
-                    id,
+                    &recorded,
                     name,
                     &spec,
                     dep,
@@ -166,11 +168,11 @@ pub(super) fn repair<'a>(
                             .is_none()
                     })
             });
-            let version = match retained {
-                Some(v) if !dangling => v,
+            let (source, version) = match retained {
+                Some(v) if !dangling => (doc, v),
                 prior => {
-                    let candidate = evidence.resolved(doc, &mut donor)?["importers"][id][group]
-                        [name]["version"]
+                    let source = evidence.resolved(doc, &mut donor)?;
+                    let candidate = source["importers"][id][group][name]["version"]
                         .as_str()
                         .ok_or_else(|| {
                             missing(
@@ -184,7 +186,8 @@ pub(super) fn repair<'a>(
                             "no peer instance for the retained release",
                         ));
                     }
-                    candidate
+                    evidence.select_root(source, name, candidate)?;
+                    (source, candidate)
                 }
             };
             if let Some(catalog) = catalog {
@@ -197,7 +200,7 @@ pub(super) fn repair<'a>(
                     .runner_semantics()
                     .checks_catalog_link()
                     && let Some(local) =
-                        catalog::local_consumer(doc, id, name, version, Some(specifier))
+                        catalog::local_consumer(source, id, name, version, Some(specifier))
                 {
                     // A retained local consumer needs no new header.
                     let current = result["catalogs"][catalog].get(name);

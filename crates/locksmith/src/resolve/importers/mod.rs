@@ -2,8 +2,12 @@
 mod pin_selection;
 use super::{AttemptError, GraphSources, MergeContext, peer_names, preference::ConflictingAliases};
 use crate::{
-    LockfileError, Value, model::graph, model::manifest, model::patch, model::pin, model::schema,
-    model::workspace_links::WorkspaceLinks, peer,
+    LockfileError, Value,
+    model::{
+        graph, manifest, patch, pin, schema,
+        workspace_links::{RecordedImporter, WorkspaceLinks},
+    },
+    peer,
 };
 use crate::{model::error::missing, model::pin::reference};
 use serde_json::{Map, json};
@@ -108,6 +112,9 @@ pub(super) fn select(
             &selector.workspace_packages,
         );
         let mut record = importer_metadata(id, package, sources, &overrides, &declarations)?;
+        let recorded = sources
+            .documents()
+            .map(|doc| RecordedImporter::new(doc, id));
         let mut roots = BTreeMap::new();
         for (name, (group, specifier)) in &declarations {
             let selected = selector.select(
@@ -115,7 +122,7 @@ pub(super) fn select(
                 group,
                 specifier,
                 id,
-                package,
+                &recorded,
                 preferences.preferred_importer(id, name, context.target.other_index()),
             );
             match selected {

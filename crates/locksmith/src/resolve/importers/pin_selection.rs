@@ -1,14 +1,14 @@
 //! Choose a compatible direct dependency pin from workspace, locked or published inputs.
-use super::{Pin, PinSelector};
+use super::{Pin, PinSelector, RecordedImporter};
 use crate::resolve::{PUBLISHED, opaque, preference, published};
 use crate::{
-    LockfileError, RegistryRequest, Value,
+    LockfileError, RegistryRequest,
     model::{
         error::missing,
         graph, patch,
         pin::{self, reference},
         schema,
-        workspace_links::{LinkEvidence, injected, prefers_member, same_link_pin},
+        workspace_links::{LinkEvidence, PinSearch, prefers_member, same_link_pin},
     },
 };
 
@@ -19,17 +19,10 @@ enum CandidatePass {
     Rebuild,
 }
 
-/// A workspace injection needs a checked importer witness. A coincidentally
-/// matching catalog header or a transitive occurrence is never sufficient.
-#[derive(Clone, Copy)]
-enum PinSearch<'a> {
-    InjectedWorkspace,
-    Ordinary { local: Option<&'a String> },
-}
-
 #[derive(Clone, Copy)]
 struct ImporterDependency<'a> {
     id: &'a str,
+    recorded: &'a [RecordedImporter<'a>; 4],
     name: &'a str,
     declared: &'a str,
     specifier: &'a str,
@@ -43,7 +36,7 @@ impl PinSelector<'_, '_> {
         group: &str,
         specifier: &str,
         id: &str,
-        package: &Value,
+        recorded: &[RecordedImporter<'_>; 4],
         preferred: Option<usize>,
     ) -> Result<Pin, LockfileError> {
         let Self {
@@ -57,43 +50,42 @@ impl PinSelector<'_, '_> {
         let evidence =
             workspace_packages.link_evidence(id, group, name, specifier, &docs, context.registry);
         let target = context.target.index();
-        let recorded = self.source_order(preferred).map(|side| docs[side]);
-        let resolved =
-            workspace_packages.resolve(name, specifier, id, group, evidence, recorded)?;
-        let local = resolved.as_ref().map(|(link, _)| link);
+        let ordered = self.source_order(preferred).map(|side| docs[side]);
+        let search = workspace_packages.resolve(name, specifier, id, group, evidence, ordered)?;
         let declared = specifier;
         let specifier = configuration.registry_specifier(declared);
         let mut dependency = ImporterDependency {
             id,
+            recorded,
             name,
             declared,
             specifier,
             release: None,
         };
-        if configuration
-            .catalog_specifier(name, declared)
-            .is_some_and(|s| s.starts_with("workspace:"))
-        {
-            let unresolved = || {
-                missing(
-                    &["importers", id, group, name],
-                    format!("no locked resolution satisfies {declared}"),
-                )
-            };
-            if injected(name, package, configuration) {
+        let unresolved = || {
+            missing(
+                &["importers", id, group, name],
+                format!("no locked resolution satisfies {declared}"),
+            )
+        };
+        let local = match &search {
+            PinSearch::InjectedWorkspace => {
                 return self
-                    .locked_pin(dependency, PinSearch::InjectedWorkspace, preferred)
+                    .locked_pin(dependency, &search, preferred)
                     .ok_or_else(unresolved);
             }
-            let link = local.ok_or_else(unresolved)?;
-            let reference = docs[target]["importers"][id][group][name]["version"]
-                .as_str()
-                .filter(|prior| same_link_pin(prior, link))
-                .unwrap_or(link);
-            return Ok(Pin::link(target, reference.to_owned()));
-        }
+            PinSearch::RequiredLink(link) => {
+                let (link, _) = link.as_ref().ok_or_else(unresolved)?;
+                let reference = docs[target]["importers"][id][group][name]["version"]
+                    .as_str()
+                    .filter(|prior| same_link_pin(prior, link))
+                    .unwrap_or(link);
+                return Ok(Pin::link(target, reference.to_owned()));
+            }
+            PinSearch::Ordinary(local) => local.as_ref(),
+        };
         let preferred_local = |key: &pin::SnapshotKey<String>| -> Option<Pin> {
-            let (link, package) = resolved.as_ref()?;
+            let (link, package) = local?;
             prefers_member(configuration, package.as_ref()?, key.package().as_str())
                 .then(|| Pin::link(target, link.clone()))
         };
@@ -137,7 +129,7 @@ impl PinSelector<'_, '_> {
                 _ => None,
             });
         let selected = self
-            .locked_pin(dependency, PinSearch::Ordinary { local }, preferred)
+            .locked_pin(dependency, &search, preferred)
             .or_else(|| match dependency.release {
                 Some(key) => self.publication_pin(name, key),
                 None => self.published_pin(name, specifier),
@@ -219,13 +211,14 @@ impl PinSelector<'_, '_> {
     fn locked_pin(
         &self,
         dependency: ImporterDependency<'_>,
-        search: PinSearch<'_>,
+        search: &PinSearch<'_>,
         preferred: Option<usize>,
     ) -> Option<Pin> {
         let order = self.source_order(preferred);
+        let ordinary = matches!(search, PinSearch::Ordinary(_));
         let local = match search {
-            PinSearch::InjectedWorkspace => None,
-            PinSearch::Ordinary { local } => local,
+            PinSearch::Ordinary(Some((link, _))) => Some(link.as_str()),
+            _ => None,
         };
         let mut unpatched = None;
         for pass in [
@@ -245,18 +238,18 @@ impl PinSelector<'_, '_> {
                     return Some(pin);
                 }
                 // An alternate branch can witness an artifact through a transitive edge.
-                if matches!(search, PinSearch::Ordinary { .. })
+                if ordinary
                     && preferred == Some(side)
                     && let Some(pin) = self.alternative_pin(dependency, side, pass)
                 {
                     return Some(pin);
                 }
             }
-            if let PinSearch::InjectedWorkspace = search {
+            if !ordinary {
                 continue;
             }
             if let Some(link) = local {
-                return Some(Pin::link(self.context.target.index(), link.clone()));
+                return Some(Pin::link(self.context.target.index(), link.to_owned()));
             }
             if let Some(pin) = self.transitive_pin(dependency, pass, &mut unpatched) {
                 return Some(pin);
@@ -274,7 +267,7 @@ impl PinSelector<'_, '_> {
     fn importer_pin(
         &self,
         dependency: ImporterDependency<'_>,
-        local: Option<&String>,
+        local: Option<&str>,
         side: usize,
         pass: CandidatePass,
         unpatched: &mut Option<Pin>,
@@ -295,12 +288,11 @@ impl PinSelector<'_, '_> {
             let matches_specifier = if let Some(release) = dependency.release {
                 pin::SnapshotKey::from_record(&key).package() == release
             } else if let Some(accepted) = self.workspace_packages.accepts_local_pin(
-                source.document,
-                id,
+                &dependency.recorded[side],
                 name,
                 dependency.declared,
                 dep,
-                local.map(String::as_str),
+                local,
             ) {
                 accepted
             } else {

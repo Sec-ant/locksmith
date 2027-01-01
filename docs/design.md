@@ -85,6 +85,10 @@ operations should consume the typed result rather than normalize the original st
 
 - **Runner policy:** `RunnerSemantics` centralizes version boundaries independently of
   explicit workspace settings; it borrows the actual selected version.
+- **Workspace selection:** `PinSearch` determines which candidates a declaration
+  can use. An explicit injection needs an importer witness. An ordinary request
+  may fall back to transitive or registry candidates. Legacy link-only evidence
+  is computed once per importer in each source document.
 - **Catalog identity:** `CatalogSpecifier` carries the authored spelling, effective
   registry interpretation and runner together. Importer evidence settles ambiguous
   shorthand only for unknown runners; conflicting evidence needs an explicit policy.
@@ -341,6 +345,14 @@ Baseline: `foo@1.0.0` depends on `leaf@1.0.0`; the app also depends on `bar@1.0.
    - A contextual resolution of the current lock against the parents. This fallback uses at most two parents and handles records whose exact peer or patch identity only appears in a combination of inputs.
 5. Reapply package extensions and peer bindings, then repeat until the graph is stable.
 6. Keep unrelated, unreachable records in the source. If the workspace closure needs no repair, return the original bytes.
+
+A reference such as `lib@file:lib` can be a complete snapshot key. When a
+contextual solve supplies a pin, repair checks its catalog entry in that same
+source and carries the selected key into the reachable walk. Selection can
+consult agreed parent metadata for a surviving snapshot. Only the walk
+installs recovered records, checking the package before its snapshots and
+peer bindings. Repeating an identical parent supplies no new evidence for a
+uniquely witnessed record.
 
 ### Comparison with pnpm
 

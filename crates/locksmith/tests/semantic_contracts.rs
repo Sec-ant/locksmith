@@ -108,6 +108,34 @@ fn a_valid_directory_is_stable_under_new_candidates_and_target_reversal() {
     }
 }
 
+/// Deleting a uniquely witnessed record cannot change the identity of a
+/// dependency. Repeating the same parent adds no information.
+fn assert_record_recovery(parent: &Lockfile, context: &RepairContext<'_>) {
+    let project = parent.project().unwrap();
+    let parents = [(parent, context.configuration); 2];
+    for section in ["packages", "snapshots"] {
+        for key in project[section]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+        {
+            let mut damaged = project.clone();
+            damaged[section].as_object_mut().unwrap().remove(key);
+            let text = damaged.to_string();
+            for n in 1..=2 {
+                let repaired = repair(&text, &context.with_parents(&parents[..n]))
+                    .unwrap_or_else(|e| panic!("{section}/{key}, {n} parents, {project}: {e}"));
+                assert_eq!(
+                    repaired.project(),
+                    Some(project),
+                    "{section}/{key}, {n} parents"
+                );
+                repaired.validate(Default::default()).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn an_injected_workspace_pin_requires_a_matching_locked_directory() {
     let patches = BTreeMap::new();
@@ -175,19 +203,20 @@ fn an_injected_workspace_pin_requires_a_matching_locked_directory() {
                 patches: &patches,
                 registry: None,
             };
+            let repair_context = RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            };
+            if accepted {
+                assert_record_recovery(&input, &repair_context);
+            }
             for result in [
                 merge(&input, &input, &input, Some(&context)),
-                repair(
-                    &text,
-                    &RepairContext {
-                        manifests: &manifests,
-                        configuration: &config,
-                        patches: &patches,
-                        parents: &[],
-                        registry: None,
-                        no_orphans: false,
-                    },
-                ),
+                repair(&text, &repair_context),
             ] {
                 if accepted {
                     let result = result.unwrap_or_else(|e| panic!("{spec}: {e}"));
@@ -265,6 +294,9 @@ fn injected_catalog_headers_distinguish_bare_and_qualified_directory_pins() {
             }
             let text = doc.to_string();
             let input = Lockfile::parse(&text).unwrap();
+            if header == Some(expected) {
+                assert_record_recovery(&input, &repair_context);
+            }
             if header.is_none() {
                 input.validate(Default::default()).unwrap();
             }
@@ -447,6 +479,86 @@ fn injection_evidence_accounts_for_legacy_link_only_importers_and_global_setting
                 Err(locksmith::LockfileError::ResolutionRequired { .. })
             ));
         }
+    }
+}
+
+#[test]
+fn legacy_link_only_evidence_is_local_to_one_importer_and_source() {
+    let config =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"11.28.3".parse().unwrap()).unwrap();
+    let patches = BTreeMap::new();
+    let manifest = json!({
+        "dependencies":{"lib":"workspace:^1","alias":"workspace:lib@^1"},
+        "dependenciesMeta":{"lib":{"injected":true},"alias":{"injected":true}}
+    });
+    let manifests = BTreeMap::from([
+        (".".into(), manifest.clone()),
+        ("app".into(), manifest),
+        ("a".into(), json!({"name":"lib","version":"1.0.0"})),
+        ("b".into(), json!({"name":"lib","version":"1.1.0"})),
+    ]);
+    let links = |pin: &str| {
+        json!({"dependencies":{
+            "lib":{"specifier":"workspace:^1","version":pin},
+            "alias":{"specifier":"workspace:lib@^1","version":pin}
+        }})
+    };
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{
+        ".":links("link:a"),"app":links("link:../b"),"a":{},"b":{}
+    }});
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    // Only the original source's app importer is mixed. Removing its obsolete
+    // dev dependency cannot retroactively make its links evidence of injection.
+    doc["importers"]["app"] = links("link:../a");
+    doc["importers"]["app"]["devDependencies"] =
+        json!({"old":{"specifier":"1.0.0","version":"1.0.0"}});
+    doc["packages"] = json!({"old@1.0.0":{"resolution":{}}});
+    doc["snapshots"] = json!({"old@1.0.0":{}});
+    let text = doc.to_string();
+    let mixed = Lockfile::parse(&text).unwrap();
+    for result in [
+        merge(
+            &mixed,
+            &mixed,
+            &parent,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        ),
+        repair(
+            &text,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[(&parent, &config)],
+                registry: None,
+                no_orphans: false,
+            },
+        ),
+    ] {
+        let result = result.unwrap();
+        for id in [".", "app"] {
+            assert_eq!(
+                result.project().unwrap()["importers"][id]["dependencies"],
+                parent.project().unwrap()["importers"][id]["dependencies"]
+            );
+        }
+        result
+            .validate_workspace(
+                &manifests,
+                &Default::default(),
+                &config,
+                &patches,
+                Default::default(),
+                |_| Ok(None),
+            )
+            .unwrap();
     }
 }
 
@@ -1586,4 +1698,57 @@ fn repair_preserves_a_frozen_catalog_with_an_omitted_entry_and_an_npm_alias() {
     )
     .unwrap();
     assert!(fixed.documents_equal(&Lockfile::parse(&text).unwrap()));
+}
+
+#[test]
+fn recovered_directory_checks_parent_agreement_only_for_reachable_records() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"dedupeInjectedDeps":false}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let meta = json!({"alias":{"injected":true}});
+    let spec = "workspace:lib@^1";
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"alias":spec},"dependenciesMeta":meta}),
+        ),
+        ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+    ]);
+    let key = "lib@file:lib";
+    let project = json!({"lockfileVersion":"9.0","importers":{
+        ".":{"dependencies":{"alias":{"specifier":spec,"version":key}},"dependenciesMeta":meta},"lib":{}},
+        "packages":{key:{"resolution":{"type":"directory","directory":"lib"}}},
+        "snapshots":{key:{}}});
+    let parent = Lockfile::parse(&project.to_string()).unwrap();
+    let mut damaged = project.clone();
+    damaged["packages"] = json!({});
+    damaged["snapshots"] = json!({"orphan@1.0.0":{}});
+    let text = damaged.to_string();
+    let run = |other: &Lockfile| {
+        repair(
+            &text,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[(&parent, &config), (other, &config)],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+    };
+    let mut expected = project.clone();
+    expected["snapshots"]["orphan@1.0.0"] = json!({});
+    assert_eq!(run(&parent).unwrap().project(), Some(&expected));
+    for section in ["packages", "snapshots"] {
+        let mut disagreement = project.clone();
+        disagreement[section][key]["optional"] = json!(true);
+        let other = Lockfile::parse(&disagreement.to_string()).unwrap();
+        assert!(
+            matches!(run(&other), Err(locksmith::LockfileError::ResolutionRequired{path,..})
+            if path == [section,key])
+        );
+    }
 }
