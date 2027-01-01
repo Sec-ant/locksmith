@@ -36,15 +36,22 @@ struct Bucket {
 fn survives_deploy<'a>(versions: impl Iterator<Item = &'a str>) -> bool {
     let mut roots = None;
     let mut paths = HashSet::new();
-    for raw in versions {
-        let Some(path) = raw
-            .strip_prefix("link:")
+    let mut locals = versions.filter_map(|raw| {
+        raw.strip_prefix("link:")
             .or_else(|| pin::file_pin("", raw).map(|(_, p)| p))
-        else {
-            continue;
+    });
+    while let Some(path) = locals.next() {
+        // Split the drive before native path parsing. On POSIX "c:" is a
+        // directory, but a reader on Windows may anchor this path at C:\.
+        // A drive-relative path depends on an unknown working directory.
+        let path = path.to_lowercase();
+        let (drive, tail) = match path.as_bytes() {
+            [d @ b'a'..=b'z', b':', b'/' | b'\\', ..] => (Some(*d), &path[2..]),
+            [b'a'..=b'z', b':', ..] => return paths.is_empty() && locals.next().is_none(),
+            _ => (None, path.as_str()),
         };
-        let path = local_path_identity(&path.to_lowercase());
-        let root = std::mem::discriminant(&path);
+        let path = local_path_identity(tail);
+        let root = (drive, std::mem::discriminant(&path));
         if roots.replace(root).is_some_and(|old| old != root) || !paths.insert(path) {
             return false;
         }

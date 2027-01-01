@@ -10,6 +10,12 @@ fn a_local_column_must_still_distinguish_the_variants_after_deploy() {
         ("link:./packages/a", "lib@file:packages/b/../a", false),
         ("file:packages/Lib", "file:packages/lib", false),
         ("file:packages/a", "file:/repo/packages/a", false),
+        ("file:C:/repo/packages/lib", "file:packages/lib", false),
+        (r"link:c:\repo\lib", "file:C:/repo/./Lib", false),
+        ("file:C:/repo/a", "file:C:/repo/b", true),
+        ("file:C:lib", "file:lib", false),
+        ("file:C:lib", "1.0.0", true),
+        (r"link:\\server\share\lib", "file:lib", false),
     ] {
         let mut graph = Instances::default();
         let mut providers = vec![BTreeMap::new(); 2];
