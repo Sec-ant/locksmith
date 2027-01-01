@@ -84,6 +84,24 @@ impl DependencyRange {
 }
 
 impl DependencyVersion {
+    /// Major component of this release in the selected runner's version domain.
+    #[must_use]
+    pub fn major(&self) -> u64 {
+        match &self.0 {
+            VersionKind::Npm(version) => version.major,
+            VersionKind::Native(version) => version.major(),
+        }
+    }
+
+    /// Whether this release has prerelease identifiers.
+    #[must_use]
+    pub fn is_prerelease(&self) -> bool {
+        match &self.0 {
+            VersionKind::Npm(version) => !version.pre_release.is_empty(),
+            VersionKind::Native(version) => version.is_prerelease(),
+        }
+    }
+
     /// Parse an exact npm release when the runner cannot express it as a range.
     /// Only the identical registry key can satisfy such a request.
     #[must_use]

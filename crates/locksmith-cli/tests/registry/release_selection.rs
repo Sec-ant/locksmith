@@ -739,13 +739,24 @@ fn resolve_with_release_age(
     selector: &str,
     tolerate: Option<bool>,
 ) -> Output {
+    resolve_with_age_mode(root, registry, runner, selector, tolerate, "highest")
+}
+
+fn resolve_with_age_mode(
+    root: &Path,
+    registry: &Registry,
+    runner: &str,
+    selector: &str,
+    tolerate: Option<bool>,
+    mode: &str,
+) -> Output {
     write(
         root,
         "lock",
         &json!({"lockfileVersion":"9.0","importers":{".":{}}}),
     );
     let mut cfg = json!({"registry":registry.base,"minimumReleaseAge":1440,
-        "referenceTime":"2024-01-15T12:00:00Z","pmOnFail":"ignore"});
+        "referenceTime":"2024-01-15T12:00:00Z","pmOnFail":"ignore","resolutionMode":mode});
     if let Some(flag) = tolerate {
         cfg["minimumReleaseAgeIgnoreMissingTime"] = flag.into();
     }
@@ -1060,6 +1071,133 @@ fn a_prerelease_only_wildcard_must_survive_the_runners_frozen_check() {
             assert!(result.stdout.is_empty());
             assert!(String::from_utf8_lossy(&result.stderr).contains("tool"));
         }
+    }
+    registry.finish();
+}
+
+#[test]
+fn tag_ranking_reads_the_runners_parsed_release_components() {
+    for version in ["11.28.11", "12.31.0"] {
+        let version = version.parse().unwrap();
+        let runner = locksmith::RunnerSemantics::for_version(Some(&version));
+        for (raw, prerelease) in [
+            ("9007199254740991.0.0-beta.1", true),
+            ("9007199254740991.0.0+build", false),
+        ] {
+            let release = locksmith::DependencyVersion::parse(raw, runner).unwrap();
+            assert_eq!(release.major(), 9_007_199_254_740_991);
+            assert_eq!(release.is_prerelease(), prerelease);
+        }
+    }
+}
+
+#[test]
+fn filtered_tags_rank_the_same_version_domain_as_ranges() {
+    let dir = tempdir().unwrap();
+    // Both pnpm 12.30.1 and 12.31.0 select and accept these in frozen installs.
+    // Exercise wide components on either side of the fallback comparison.
+    for (target, expected) in [
+        ("1.0.9007199254740991", "1.0.9007199254740990"),
+        ("1.1.0", "1.0.9007199254740991"),
+    ] {
+        let registry = Registry::serve(BTreeMap::from([(
+            "tool",
+            json!({"name":"tool","dist-tags":{"latest":target,"nightly":target},
+                "versions":{"1.0.0":{},(expected):{},(target):{},"1.0.9007199254740992":{}},
+                "time":{"1.0.0":"2024-01-01T00:00:00Z",(expected):"2024-01-01T00:00:00Z",
+                    (target):"2024-01-15T09:00:00Z","1.0.9007199254740992":"invalid"}}),
+        )]));
+        for runner in ["12.30.1", "12.31.0"] {
+            for selector in ["latest", "nightly", "^1", "*"] {
+                let graph = output(resolve_with_release_age(
+                    dir.path(),
+                    &registry,
+                    runner,
+                    selector,
+                    Some(false),
+                ));
+                assert_eq!(
+                    graph["importers"]["."]["dependencies"]["tool"]["version"], expected,
+                    "{runner} {selector} -> {target}"
+                );
+            }
+        }
+        registry.finish();
+    }
+}
+
+#[test]
+fn wildcard_only_consults_prerelease_dates_when_needed() {
+    let dir = tempdir().unwrap();
+    for mode in ["highest", "lowest-direct"] {
+        for stable in [true, false] {
+            let mut doc = json!({"name":"tool","dist-tags":{"latest":"0.9.0-beta.1"},
+                "versions":{"0.9.0-beta.1":{}},"time":{"0.9.0-beta.1":"not-a-date"}});
+            if stable {
+                doc["versions"]["1.0.0"] = json!({});
+                doc["time"]["1.0.0"] = "2024-01-01T00:00:00Z".into();
+            }
+            let registry = Registry::serve(BTreeMap::from([("tool", doc)]));
+            for runner in ["11.28.11", "12.31.0"] {
+                let result =
+                    resolve_with_age_mode(dir.path(), &registry, runner, "*", Some(false), mode);
+                if stable {
+                    assert_eq!(
+                        output(result)["importers"]["."]["dependencies"]["tool"]["version"],
+                        "1.0.0",
+                        "{runner} {mode}"
+                    );
+                } else {
+                    assert!(!result.status.success(), "{runner} {mode}");
+                    assert!(result.stdout.is_empty());
+                }
+            }
+            registry.finish();
+        }
+    }
+}
+
+#[test]
+fn a_repointed_wildcard_keeps_stable_matches_when_prerelease_dates_are_bad() {
+    let dir = tempdir().unwrap();
+    let old = "2024-01-01T00:00:00Z";
+    let young = "2024-01-15T09:00:00Z";
+    // A mature same-major beta displaces the earlier major as the tag target.
+    // The wildcard then prefers the best stable release over the beta.
+    for (beta, expected) in [(old, "3.0.0"), (young, "1.0.0"), ("invalid", "1.0.0")] {
+        let registry = Registry::serve(BTreeMap::from([(
+            "tool",
+            json!({"name":"tool","dist-tags":{"latest":"2.0.0"},
+                "versions":{"1.0.0":{},"2.0.0-beta.1":{},"2.0.0":{},"3.0.0":{}},
+                "time":{"1.0.0":old,"2.0.0-beta.1":beta,"2.0.0":young,"3.0.0":old}}),
+        )]));
+        let graph = output(resolve_with_release_age(
+            dir.path(),
+            &registry,
+            "12.31.0",
+            "*",
+            Some(false),
+        ));
+        assert_eq!(
+            graph["importers"]["."]["dependencies"]["tool"]["version"],
+            expected
+        );
+        registry.finish();
+    }
+    let registry = Registry::serve(BTreeMap::from([(
+        "tool",
+        json!({"name":"tool","dist-tags":{"latest":"2.0.0"},
+            "versions":{"2.0.0-beta.1":{},"2.0.0":{}},
+            "time":{"2.0.0-beta.1":false,"2.0.0":young}}),
+    )]));
+    for selector in ["*", "latest"] {
+        let result =
+            resolve_with_release_age(dir.path(), &registry, "12.31.0", selector, Some(false));
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("invalid publish time for tool@2.0.0-beta.1")
+        );
     }
     registry.finish();
 }

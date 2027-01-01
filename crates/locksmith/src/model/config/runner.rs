@@ -266,6 +266,12 @@ impl<'a> RunnerSemantics<'a> {
         }
     }
 
+    /// pnpm 12.26 compares a linked consumer's original declaration with
+    /// the catalog version, even for aliases and workspace shorthands.
+    pub(crate) fn checks_catalog_link(self) -> bool {
+        self.at_least((12, 26, 0))
+    }
+
     /// pnpm 12.30 expands a catalog wildcard to one override per package.
     pub(crate) fn catalog_wildcards(self) -> bool {
         self.major(12) && self.at_least((12, 30, 0))

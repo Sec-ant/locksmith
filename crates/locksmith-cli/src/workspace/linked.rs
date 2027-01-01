@@ -10,6 +10,7 @@ use std::{
 type Manifest = Result<Option<Value>, LockfileError>;
 
 pub(crate) enum WorkingTarget {
+    OutsideWorkspace,
     Missing,
     Directory,
     Package(Value),
@@ -27,13 +28,13 @@ pub(crate) fn working(
 ) -> Manifest {
     match working_target(canonical_root, boundary, config, id)? {
         WorkingTarget::Missing => Ok(None),
-        WorkingTarget::Directory => Err(invalid_manifest(id)),
+        WorkingTarget::OutsideWorkspace | WorkingTarget::Directory => Err(invalid_manifest(id)),
         WorkingTarget::Package(manifest) => Ok(Some(manifest)),
     }
 }
 
-/// A plain linked directory can preserve a permission by alias even
-/// without a manifest that could establish a package identity.
+/// Keep the boundary decision separate from missing or malformed manifests.
+/// Permission cleanup can use an alias without opening an external package.
 pub(crate) fn working_target(
     canonical_root: &Path,
     boundary: &Path,
@@ -68,7 +69,7 @@ pub(crate) fn working_target(
         .as_ref()
         .is_some_and(|path| !path.starts_with(boundary))
     {
-        return Err(invalid());
+        return Ok(WorkingTarget::OutsideWorkspace);
     }
     let exists = |path: &Path| match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -88,7 +89,7 @@ pub(crate) fn working_target(
             directory.as_path()
         };
         if !canonical(existing)?.starts_with(boundary) {
-            return Err(invalid());
+            return Ok(WorkingTarget::OutsideWorkspace);
         }
     }
     if missing {

@@ -4,12 +4,14 @@ use crate::{
     model::{graph, patch, pin},
     peer,
     resolve::{
-        SharedRootEdits,
+        SharedRootEdits, WorkspaceProjects,
         locked_subtree::{
             immutable_subtree,
             importers::{ImporterReference, ImporterSlots, restore_importer_closures},
             resolved, verified_subtree,
         },
+        platform,
+        required_peers::{Adopter, PeerChecks},
     },
 };
 use std::collections::{BTreeMap, HashSet};
@@ -48,6 +50,93 @@ pub(crate) fn shared_child<'a>(
 /// releases. Restoring a shared parent may also reach unlisted slots.
 pub(crate) type DirectUpdates<'a> = BTreeMap<(&'a str, &'static str, &'a str), [&'a str; 2]>;
 
+/// An aligned edge for which the planner selected the ordinary release.
+pub(crate) struct RetainedChild<'a> {
+    pub(crate) parents: [&'a str; 2],
+    pub(crate) alias: &'a str,
+    pub(crate) children: [&'a str; 2],
+}
+
+/// Reuse the selected ordinary children before copying a repaired peer closure.
+/// The parent artifact witnesses the edge across the two peer contexts. An
+/// ancestor of another update, or a sibling's provider, cannot be detached.
+fn peer_source<'a>(
+    locks @ [native, selected]: [&'a Lockfile; 2],
+    roots: &ImporterSlots,
+    affected: &HashSet<&str>,
+    retained: &[RetainedChild<'a>],
+    config: &WorkspaceConfig,
+    projects: &WorkspaceProjects<'_>,
+) -> Option<Lockfile> {
+    let docs @ [source, output] = locks.map(|l| l.project().expect("checked project"));
+    let mut closure = HashSet::new();
+    let mut scratch = String::new();
+    for (id, group, alias) in roots {
+        let raw = source["importers"][id][*group][alias]["version"].as_str()?;
+        let key = resolved(source, alias, raw, &mut scratch)?;
+        verified_subtree(native, native, key, &mut closure).then_some(())?;
+    }
+    let mut contexts = super::Contexts::new([selected, native]);
+    let mut checks = PeerChecks::new(source, output, config, projects);
+    let mut edits = BTreeMap::new();
+    let mut children = HashSet::new();
+    for &RetainedChild {
+        parents: [parent, prior],
+        alias,
+        children: [new, old],
+    } in retained
+    {
+        if !closure.contains(parent)
+            || affected.contains(new)
+            || !super::shared::same_artifact(docs, parent, prior)
+            || !contexts.ordinary_edge(0, prior, alias)
+            || !contexts.ordinary_edge(1, parent, alias)
+        {
+            continue;
+        }
+        let name = pin::package_parts(old)?.0;
+        let body = &source["snapshots"][parent];
+        let previous = &output["snapshots"][prior];
+        // Alignment also visits v13 below bindings. Only an actual ordinary
+        // dependency in the same group on both sides may be rewritten.
+        if let Some((group, raw)) = graph::dependency(previous, alias)
+            && resolved(output, alias, raw, &mut scratch) == Some(old)
+            && body[group][alias]
+                .as_str()
+                .and_then(|r| resolved(source, alias, r, &mut scratch))
+                == Some(new)
+            && [(source, body), (output, previous)]
+                .into_iter()
+                .all(|(doc, body)| {
+                    let providers = super::local_peer_names(doc, body);
+                    !providers.contains(alias) && !providers.contains(name)
+                })
+            && contexts.same(0, old, new, config)
+            && platform::accepts((source, new), (output, old))
+            && checks.preserves(new, old, Adopter::Parent(parent))
+        {
+            // Several selected contexts can collapse onto one repaired parent.
+            let choice = edits.entry((parent, group, alias)).or_insert((raw, old));
+            (choice.1 == old).then_some(())?;
+            children.insert(old);
+        }
+    }
+    if edits.is_empty() {
+        return Some(native.clone());
+    }
+    let mut projected = SharedRootEdits::restore_missing(native, selected, &children)?;
+    let doc = projected.document_mut(DocumentKind::Project)?;
+    for ((parent, group, alias), (raw, old)) in edits {
+        (resolved(doc, alias, raw, &mut scratch) == Some(old)).then_some(())?;
+        doc["snapshots"][parent][group][alias] = raw.into();
+    }
+    let mut verified = HashSet::new();
+    children
+        .into_iter()
+        .all(|key| verified_subtree(selected, &projected, key, &mut verified))
+        .then_some(projected)
+}
+
 /// Restore the installed choices as a unit. Check the providers exposed
 /// by each importer after restoring its dependencies, including aliases.
 pub(crate) fn installed<'a>(
@@ -55,6 +144,8 @@ pub(crate) fn installed<'a>(
     seeds: &HashSet<&'a str>,
     config: &WorkspaceConfig,
     direct: &DirectUpdates<'_>,
+    retained: &[RetainedChild<'a>],
+    projects: &WorkspaceProjects<'_>,
 ) -> Result<Lockfile, crate::LockfileError> {
     let doc = native.project().expect("installed project");
     let output = selected.project().expect("converged project");
@@ -103,6 +194,22 @@ pub(crate) fn installed<'a>(
             "cannot preserve the installed dependency update without changing another dependency or its peer providers",
         )
     };
+    let projected;
+    let native = if retained.is_empty() {
+        native
+    } else {
+        projected = peer_source(
+            [native, selected],
+            &roots,
+            &affected,
+            retained,
+            config,
+            projects,
+        )
+        .ok_or_else(error)?;
+        &projected
+    };
+    let doc = native.project().expect("projected installation");
     let restored = restore_importer_closures(
         &roots,
         ImporterReference::FromSource,

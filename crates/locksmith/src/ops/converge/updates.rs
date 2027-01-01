@@ -38,24 +38,78 @@ impl Update {
 
 pub(super) type Reasons<'a> = BTreeMap<(Site<'a>, &'a str), Update>;
 
-/// Only paths sharing an installed release can witness its split. Another
-/// version of the same package may have drifted independently.
+/// Restore only genuine consolidations. Each installed release must replace
+/// multiple proposed releases, and every reader of a replaced release must
+/// participate. Otherwise the next convergence can undo the apparent dedupe.
 fn split_releases(locks: [&Lockfile; 2]) -> HashSet<(&str, &str)> {
-    let mut first = HashMap::new();
-    let mut split = HashSet::new();
-    resolve::SharedRootEdits::compare_installation(locks, |_, _, pair| {
+    let mut targets = HashMap::<_, HashSet<_>>::new();
+    let mut sources = HashMap::<_, Vec<_>>::new();
+    let mut covered = HashSet::new();
+    let mut retained = HashSet::new();
+    let slot = |owner| match owner {
+        AlignedOwner::Importer(id, group) => (id, Some(group)),
+        AlignedOwner::Snapshot([_, parent]) => (parent, None),
+    };
+    resolve::SharedRootEdits::compare_installation(locks, |owner, alias, pair| {
         let [installed, proposed] = pair.map(pin::package_key);
-        if !installed.contains(':') && !proposed.contains(':') {
-            let prior = *first.entry(installed).or_insert(proposed);
-            if prior != proposed {
-                split.extend([(installed, prior), (installed, proposed)]);
+        if installed == proposed {
+            retained.insert(installed);
+        } else if !installed.contains(':') && !proposed.contains(':') {
+            covered.insert((slot(owner), alias, pair[1]));
+            if targets.entry(installed).or_default().insert(proposed) {
+                sources.entry(proposed).or_default().push(installed);
             }
         }
     });
-    // Reusing another live release (for example an existing peer provider)
-    // does not add a version to the graph.
-    split.retain(|(_, proposed)| !first.contains_key(proposed));
-    split
+    let shared = |release, choices: &HashSet<_>| choices.len() > 1 || retained.contains(release);
+    if !targets
+        .iter()
+        .any(|(&release, choices)| shared(release, choices))
+    {
+        return HashSet::new();
+    }
+    let mut blocked = Vec::new();
+    for (&release, choices) in &targets {
+        if !shared(release, choices) {
+            blocked.extend(choices);
+        }
+    }
+    // An unaligned path (e.g. a dependency removed from a newer wrapper)
+    // can keep a release live on either side. Include peer edges and skip orphans.
+    let [native, selected] = locks;
+    let packages = &native.project().expect("installed project")["packages"];
+    if sources
+        .keys()
+        .any(|&release| packages.get(release).is_some())
+    {
+        resolve::SharedRootEdits::compare_installation([native; 2], |_, _, [key, _]| {
+            let release = pin::package_key(key);
+            if sources.contains_key(release) {
+                blocked.push(release);
+            }
+        });
+    }
+    resolve::SharedRootEdits::compare_installation([selected; 2], |owner, alias, [key, _]| {
+        let release = pin::package_key(key);
+        if sources.contains_key(release) && !covered.contains(&(slot(owner), alias, key)) {
+            blocked.push(release);
+        }
+    });
+    // A veto can leave another installed release with a single witness.
+    // Walk the affected pairs once, without rebuilding the lockfile.
+    while let Some(old) = blocked.pop() {
+        for new in sources.remove(old).into_iter().flatten() {
+            let choices = targets.get_mut(new).expect("aligned release");
+            choices.remove(old);
+            if !shared(new, choices) {
+                blocked.extend(choices.iter());
+            }
+        }
+    }
+    sources
+        .into_iter()
+        .flat_map(|(old, releases)| releases.into_iter().map(move |new| (new, old)))
+        .collect()
 }
 
 fn only_transitive(
@@ -137,6 +191,7 @@ struct Updates<'a> {
     roots: HashSet<&'a str>,
     shared: Vec<(&'a str, &'static str, &'a str, &'a str)>,
     direct: checked_roots::DirectUpdates<'a>,
+    retained: Vec<checked_roots::RetainedChild<'a>>,
     reasons: Reasons<'a>,
 }
 
@@ -145,6 +200,7 @@ impl<'a> Updates<'a> {
         self,
         locks: [&Lockfile; 3],
         config: &WorkspaceConfig,
+        projects: &resolve::WorkspaceProjects<'_>,
     ) -> Result<(Option<Lockfile>, Reasons<'a>), LockfileError> {
         let [baseline, candidate, selected] = locks;
         if self.reasons.is_empty() {
@@ -167,8 +223,14 @@ impl<'a> Updates<'a> {
             result.checked_project_with_config(Some(config))?;
         }
         if !self.roots.is_empty() {
-            result =
-                checked_roots::installed([candidate, &result], &self.roots, config, &self.direct)?;
+            result = checked_roots::installed(
+                [candidate, &result],
+                &self.roots,
+                config,
+                &self.direct,
+                &self.retained,
+                projects,
+            )?;
         }
         if !resolve::SharedRootEdits::keeps_ordinary_relations([
             baseline, candidate, selected, &result,
@@ -212,6 +274,7 @@ pub(super) fn preserve<'a>(
     let [wanted, prior] = [candidate, selected].map(|l| requested(l, inputs));
     let mut plan = Updates::default();
     let mut missing = HashSet::new();
+    let mut retained = Vec::new();
     resolve::SharedRootEdits::compare_installation(
         [candidate, selected],
         |owner, alias, [installed, proposed]| {
@@ -249,6 +312,14 @@ pub(super) fn preserve<'a>(
                         Update::Transitive
                     }
                     _ if split.contains(&(new, old)) => Update::Deduplicated,
+                    AlignedOwner::Snapshot(parents) => {
+                        retained.push(checked_roots::RetainedChild {
+                            parents,
+                            alias,
+                            children: [installed, proposed],
+                        });
+                        return;
+                    }
                     _ => return,
                 };
                 let (site, root) = match owner {
@@ -301,11 +372,14 @@ pub(super) fn preserve<'a>(
             resolve::required_peers::PeerChecks::new(native, output, config, inputs.projects);
         for (installed, proposed, name) in missing {
             if peers.repaired_missing(installed, proposed, name, &config.peer_rules) {
+                // A repaired provider authorizes the binding and the path to it.
+                // Ordinary siblings retain their separate selection.
+                plan.retained.append(&mut retained);
                 plan.roots.insert(installed);
                 plan.reasons
                     .insert((Site::Snapshot(installed), name), Update::RequiredPeer);
             }
         }
     }
-    plan.apply(locks, config)
+    plan.apply(locks, config, inputs.projects)
 }

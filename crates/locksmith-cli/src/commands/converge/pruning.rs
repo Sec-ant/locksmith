@@ -86,7 +86,8 @@ fn permission_package(key: &str) -> Option<&str> {
 }
 
 /// pnpm 12.31 prunes permissions by package name, even for versioned
-/// selectors. Workspace members and linked aliases count without snapshots.
+/// selectors. Workspace members and direct links count without package
+/// records. A link only in a snapshot does not keep either name in use.
 pub(super) fn check_permissions(
     names: &BTreeSet<&str>,
     lock: &Lockfile,
@@ -127,6 +128,8 @@ pub(super) fn check_permissions(
                     else {
                         continue;
                     };
+                    // The alias always counts. A manifest can establish a
+                    // second name only within the authorized workspace.
                     check(alias)?;
                     let target = Path::new(id).join(path);
                     if let WorkingTarget::Package(manifest) =

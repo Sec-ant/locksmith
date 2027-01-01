@@ -545,23 +545,25 @@ fn repair_recovers_a_nested_members_link_to_the_workspace_root() {
             json!({"dependencies": {"root-lib": "workspace:*"}}),
         ),
     ]);
-    let input = json!({"lockfileVersion": "9.0", "importers": {".": {}, "packages/app": {}}});
-    let repaired = repair(
-        &input.to_string(),
-        &RepairContext {
-            manifests: &manifests,
-            configuration: &WorkspaceConfig::default(),
-            patches: &BTreeMap::new(),
-            parents: &[],
-            registry: None,
-            no_orphans: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        repaired.project().unwrap()["importers"]["packages/app"]["dependencies"]["root-lib"],
-        json!({"specifier": "workspace:*", "version": "link:../.."})
-    );
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &WorkspaceConfig::default(),
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    for app in [
+        json!({}),
+        json!({"dependencies":{"root-lib":{"specifier":"workspace:*"}}}),
+    ] {
+        let input = json!({"lockfileVersion": "9.0", "importers": {".": {}, "packages/app": app}});
+        let repaired = repair(&input.to_string(), &context).unwrap();
+        assert_eq!(
+            repaired.project().unwrap()["importers"]["packages/app"]["dependencies"]["root-lib"],
+            json!({"specifier": "workspace:*", "version": "link:../.."})
+        );
+    }
 }
 
 #[test]

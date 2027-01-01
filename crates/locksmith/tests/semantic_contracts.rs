@@ -2,11 +2,394 @@
 //! Each row is an externally defined compatibility interpretation, not a copy
 //! of the internal selector implementation.
 use locksmith::{
-    ConvergeOptions, Lockfile, MergeContext, MergeTarget, RepairContext, WorkspaceConfig, converge,
-    merge, repair,
+    ConvergeOptions, Lockfile, ManifestChange, MergeContext, MergeTarget, RepairContext,
+    WorkspaceConfig, converge, merge, repair,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
+
+#[test]
+fn a_valid_directory_is_stable_under_new_candidates_and_target_reversal() {
+    let patches = BTreeMap::new();
+    for runner in ["12.30.1", "12.31.0"] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"linkWorkspacePackages":true}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        for (name, spec) in [
+            ("lib", "workspace:^1"),
+            ("choice", "workspace:lib@1"),
+            ("lib", "^1"),
+            ("choice", "npm:lib@^1"),
+            ("choice", "npm:lib@next"),
+        ] {
+            let manifests = BTreeMap::from([
+                (String::from("."), json!({"dependencies":{name:spec}})),
+                ("a".into(), json!({"name":"lib","version":"1.0.0"})),
+                ("b".into(), json!({"name":"lib","version":"1.2.0"})),
+                ("c".into(), json!({"name":"lib","version":"1.2.0"})),
+            ]);
+            let make = |dir| {
+                Lockfile::parse(&json!({
+                "lockfileVersion":"9.0","importers":{
+                    ".":{"dependencies":{name:{"specifier":spec,"version":format!("link:{dir}")}}},
+                    "a":{},"b":{},"c":{}
+                }
+            }).to_string()).unwrap()
+            };
+            let (a, b) = (make("a"), make("b"));
+            let changes: Vec<_> = manifests
+                .iter()
+                .map(|(id, m)| ManifestChange {
+                    importer: id,
+                    before: Some(m),
+                    after: Some(m),
+                })
+                .collect();
+            for (target, expected, other) in
+                [(MergeTarget::Ours, &a, &b), (MergeTarget::Theirs, &b, &a)]
+            {
+                let context = MergeContext {
+                    target,
+                    manifests: &manifests,
+                    configurations: [&config; 3],
+                    configuration: &config,
+                    patches: &patches,
+                    registry: None,
+                };
+                let text = expected.to_yaml(Default::default()).unwrap();
+                let repaired = repair(
+                    &text,
+                    &RepairContext {
+                        manifests: &manifests,
+                        configuration: &config,
+                        patches: &patches,
+                        parents: &[],
+                        registry: None,
+                        no_orphans: false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(repaired.to_yaml(Default::default()).unwrap(), text);
+                for result in [
+                    merge(expected, expected, expected, Some(&context)),
+                    merge(other, &a, &b, Some(&context)),
+                    converge(
+                        expected,
+                        other,
+                        &changes,
+                        ConvergeOptions {
+                            configuration: Some(&config),
+                            ..Default::default()
+                        },
+                    ),
+                ] {
+                    let result =
+                        result.unwrap_or_else(|e| panic!("{runner} {spec} {target:?}: {e}"));
+                    assert_eq!(
+                        result.project().unwrap()["importers"],
+                        expected.project().unwrap()["importers"],
+                        "{runner} {spec} {target:?}"
+                    );
+                    result
+                        .validate_workspace(
+                            &manifests,
+                            &Default::default(),
+                            &config,
+                            &patches,
+                            Default::default(),
+                            |_| Ok(None),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_checked_implicit_link_cannot_fall_back_to_matching_specifier_text() {
+    let patches = BTreeMap::new();
+    for (runner, enabled, accepted) in [
+        ("12.18.0", true, true),
+        ("12.19.0", true, false),
+        ("12.31.0", false, true),
+        ("12.31.0", true, false),
+    ] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"linkWorkspacePackages":enabled}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        for (name, spec) in [("lib", "^1"), ("choice", "npm:lib@^1"), ("lib", "1")] {
+            let manifests = BTreeMap::from([
+                (".".into(), json!({"dependencies":{name:spec}})),
+                ("lib".into(), json!({"name":"lib","version":"2.0.0"})),
+            ]);
+            let text = json!({"lockfileVersion":"9.0","importers":{
+                ".":{"dependencies":{name:{"specifier":spec,"version":"link:lib"}}},"lib":{}
+            }})
+            .to_string();
+            let input = Lockfile::parse(&text).unwrap();
+            let checked = input.validate_workspace(
+                &manifests,
+                &Default::default(),
+                &config,
+                &patches,
+                Default::default(),
+                |_| Ok(None),
+            );
+            let repaired = repair(
+                &text,
+                &RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &patches,
+                    parents: &[],
+                    registry: None,
+                    no_orphans: false,
+                },
+            );
+            assert_eq!(
+                checked.is_ok(),
+                accepted,
+                "{runner} {enabled} {spec}: {checked:?}"
+            );
+            assert_eq!(
+                repaired.is_ok(),
+                accepted,
+                "{runner} {enabled} {spec}: {repaired:?}"
+            );
+            if let Ok(result) = repaired {
+                assert_eq!(result.to_yaml(Default::default()).unwrap(), text);
+            } else {
+                assert!(matches!(
+                    repaired,
+                    Err(locksmith::LockfileError::ResolutionRequired { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_direct_numeric_request_uses_runner_identity_before_accepting_a_recorded_alias() {
+    let patches = BTreeMap::new();
+    for (runner, legacy) in [("10.34.9", true), ("11.1.0", false), ("12.31.0", false)] {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+        for selector in ["npm:1", "npm:1.2", "npm:1.2.0"] {
+            let manifests =
+                BTreeMap::from([(".".into(), json!({"dependencies":{"tool":selector}}))]);
+            let alias = selector.strip_prefix("npm:").unwrap();
+            let make = |package: &str, pin: &str, version: &str| {
+                let key = format!("{package}@{version}");
+                Lockfile::parse(
+                    &json!({"lockfileVersion":"9.0","importers":{
+                    ".":{"dependencies":{"tool":{"specifier":selector,"version":pin}}}
+                }, "packages":{&key:{"resolution":{}}}, "snapshots":{&key:{}}})
+                    .to_string(),
+                )
+                .unwrap()
+            };
+            // Even identical version numbers cannot establish package identity.
+            let own = make("tool", "1.2.0", "1.2.0");
+            for version in ["1.2.0", "2.0.0"] {
+                let named = make(alias, &format!("{alias}@{version}"), version);
+                let (right, wrong) = if legacy {
+                    (&named, &own)
+                } else {
+                    (&own, &named)
+                };
+                let context = RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &patches,
+                    parents: &[],
+                    registry: None,
+                    no_orphans: true,
+                };
+                let text = wrong.to_yaml(Default::default()).unwrap();
+                assert!(
+                    matches!(
+                        repair(&text, &context),
+                        Err(locksmith::LockfileError::ResolutionRequired { .. })
+                    ),
+                    "{runner} {selector} {version}"
+                );
+                let recovered = repair(
+                    &text,
+                    &RepairContext {
+                        parents: &[(right, &config)],
+                        ..context
+                    },
+                )
+                .unwrap();
+                let merged = merge(
+                    wrong,
+                    wrong,
+                    right,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [&config; 3],
+                        configuration: &config,
+                        patches: &patches,
+                        registry: None,
+                    }),
+                )
+                .unwrap();
+                for result in [&recovered, &merged] {
+                    assert_eq!(
+                        result.project().unwrap()["importers"],
+                        right.project().unwrap()["importers"],
+                        "{runner} {selector} {version}"
+                    );
+                    result
+                        .validate_workspace(
+                            &manifests,
+                            &Default::default(),
+                            &config,
+                            &patches,
+                            Default::default(),
+                            |_| Ok(None),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_catalog_link_records_the_authored_selector_when_the_runner_checks_it() {
+    let patches = BTreeMap::new();
+    for (runner, strict) in [
+        ("12.25.0", false),
+        ("12.26.0", true),
+        ("12.30.1", true),
+        ("12.31.0", true),
+    ] {
+        for (name, spec) in [
+            ("lib", "^1"),
+            ("alias", "npm:lib@^1"),
+            ("alias", "workspace:lib@^1"),
+        ] {
+            let config = WorkspaceConfig::from_pnpm_version(
+                &json!({"linkWorkspacePackages":true,"catalog":{name:spec}}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap();
+            let manifests = BTreeMap::from([
+                (".".into(), json!({"dependencies":{name:"catalog:"}})),
+                ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+            ]);
+            let repair_context = RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            };
+            let check = |lock: &Lockfile| {
+                lock.validate_workspace(
+                    &manifests,
+                    &Default::default(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    |_| Ok(None),
+                )
+            };
+            for cached in [None, Some(spec), Some("1.0.0")] {
+                let mut doc = json!({"lockfileVersion":"9.0","importers":{
+                    ".":{"dependencies":{name:{"specifier":"catalog:","version":"link:lib"}}},"lib":{}
+                }});
+                if let Some(version) = cached {
+                    doc["catalogs"]["default"][name] = json!({"specifier":spec,"version":version});
+                }
+                let text = doc.to_string();
+                let lock = Lockfile::parse(&text).unwrap();
+                let valid = !strict || cached.is_none_or(|v| v == spec);
+                assert_eq!(check(&lock).is_ok(), valid, "{runner} {spec} {cached:?}");
+                let fixed = repair(&text, &repair_context).unwrap();
+                if valid {
+                    assert_eq!(fixed.to_yaml(Default::default()).unwrap(), text);
+                } else {
+                    assert_eq!(
+                        fixed.project().unwrap()["catalogs"]["default"][name]["version"],
+                        spec
+                    );
+                }
+                check(&fixed).unwrap();
+                let merged = merge(
+                    &lock,
+                    &lock,
+                    &lock,
+                    Some(&MergeContext {
+                        target: MergeTarget::Ours,
+                        manifests: &manifests,
+                        configurations: [&config; 3],
+                        configuration: &config,
+                        patches: &patches,
+                        registry: None,
+                    }),
+                )
+                .unwrap();
+                check(&merged).unwrap();
+                if strict
+                    && let Some(header) = merged.project().unwrap()["catalogs"]["default"].get(name)
+                {
+                    assert_eq!(header["version"], spec);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shared_catalog_cannot_overwrite_a_checked_link_with_a_registry_version() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"linkWorkspacePackages":true,"catalog":{"lib":"^1"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let app = json!({"dependencies":{"lib":"catalog:"}});
+    let manifests = BTreeMap::from([
+        (".".into(), app.clone()),
+        ("other".into(), app),
+        ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+    ]);
+    let mut doc = json!({"lockfileVersion":"9.0","importers":{
+        ".":{"dependencies":{"lib":{"specifier":"catalog:","version":"link:lib"}}},"lib":{},
+        "other":{"dependencies":{"lib":{"specifier":"catalog:","version":"1.0.0"}}}
+    }, "packages":{"lib@1.0.0":{"resolution":{}}}, "snapshots":{"lib@1.0.0":{}}});
+    let context = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    let text = doc.to_string();
+    assert_eq!(
+        repair(&text, &context)
+            .unwrap()
+            .to_yaml(Default::default())
+            .unwrap(),
+        text
+    );
+    for version in ["1.0.0", "^1"] {
+        doc["catalogs"]["default"]["lib"] = json!({"specifier":"^1","version":version});
+        assert!(matches!(
+            repair(&doc.to_string(), &context),
+            Err(locksmith::LockfileError::ResolutionRequired { .. })
+        ));
+    }
+}
 
 #[test]
 fn workspace_wildcards_keep_fresh_choices_but_validate_the_authored_range() {

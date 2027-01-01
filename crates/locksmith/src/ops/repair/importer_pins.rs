@@ -107,7 +107,7 @@ pub(super) fn repair<'a>(
                 .is_some_and(|pin| pin.starts_with("link:"));
             let workspace_link = if prior_link {
                 let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
-                links.resolve(name, &spec, id, manifest, source, prior)?
+                links.resolve(name, &spec, id, group, source, [doc])?
             } else {
                 None
             };
@@ -118,8 +118,14 @@ pub(super) fn repair<'a>(
                 if let Some((link, _)) = &workspace_link {
                     return crate::model::workspace_links::same_link_pin(link, v).then_some((v, v));
                 }
-                if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
-                    return None;
+                if v.starts_with("link:") {
+                    return (prior?["specifier"] == *spec
+                        && crate::model::workspace_links::allows_unchecked_link(
+                            context.configuration,
+                            name,
+                            &spec,
+                        ))
+                    .then_some((v, v));
                 }
                 if let Some(catalog) = catalog.filter(|_| tarball) {
                     return metadata["catalogs"][catalog][name]["version"]
@@ -149,19 +155,7 @@ pub(super) fn repair<'a>(
                     .then_some((v, v))
                 }
             });
-            if let Some(catalog) = catalog {
-                used_catalogs.insert((catalog.to_owned(), name.to_owned()));
-                update_catalog(
-                    &mut result,
-                    resolved_metadata,
-                    context,
-                    catalog,
-                    name,
-                    range,
-                    retained.map(|(_, version)| version),
-                    workspace_link.as_ref(),
-                )?;
-            }
+            let header = retained.map(|(_, version)| version);
             let retained = retained.map(|(reference, _)| reference);
             let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
                 let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
@@ -194,6 +188,39 @@ pub(super) fn repair<'a>(
                     candidate
                 }
             };
+            if let Some(catalog) = catalog {
+                used_catalogs.insert((catalog.to_owned(), name.to_owned()));
+                if version.starts_with("link:")
+                    && context
+                        .configuration
+                        .runner_semantics()
+                        .checks_catalog_link()
+                {
+                    // A retained link with no header is already complete.
+                    // New links and stale headers carry the authored selector.
+                    let specifier = resolved_metadata
+                        .catalog(catalog, name)
+                        .expect("configured catalog");
+                    let current = result["catalogs"][catalog].get(name);
+                    if current.map_or(retained.is_none(), |entry| {
+                        !specifier.link_entry_fits(entry)
+                    }) {
+                        result.to_mut()["catalogs"][catalog][name] =
+                            json!({"specifier":range, "version":range});
+                    }
+                } else {
+                    update_catalog(
+                        &mut result,
+                        resolved_metadata,
+                        context,
+                        catalog,
+                        name,
+                        range,
+                        header,
+                        workspace_link.as_ref(),
+                    )?;
+                }
+            }
             if let Some(catalog) = catalog.filter(|_| tarball && !version.starts_with("link:")) {
                 tarball_pins
                     .entry((catalog.into(), name.into()))
@@ -417,7 +444,15 @@ pub(super) fn restore_catalog_releases(
         let Some(release) = releases.next() else {
             continue;
         };
-        if releases.any(|other| other != release) {
+        if releases.any(|other| other != release)
+            || (config.runner_semantics().checks_catalog_link()
+                && release != spec.declared()
+                && consumers.iter().any(|(_, _, dep)| {
+                    dep["version"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("link:"))
+                }))
+        {
             return Err(missing(
                 &["catalogs", slot, name],
                 "importers select different registry releases",

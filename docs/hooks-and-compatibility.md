@@ -46,6 +46,8 @@ During `validate --workspace`, a `workspace:` dependency must carry a local pin:
 
 Some pnpm releases reuse a frozen link after its target changes. Member discovery follows matching directory symlinks, including links whose targets sit outside the glob's starting directory.
 
+When checking permission cleanup on pnpm 12.31, `converge` counts direct link aliases and reads the target package name only within the configured workspace boundary. Use `--workspace-root` to include a linked package outside the lockfile directory. A link present only in a snapshot does not keep a permission rule in use.
+
 By default, hooks load inside the lockfile directory and workspace globs start there. During `driver setup`, `driver run`, `converge`, revision-based `repair`, `inspect`, and `validate --workspace`, pass `--workspace-root <DIR>` to allow parent-relative workspace paths up to that ancestor. With `-C`, the CLI resolves `DIR` relative to the selected directory. For the Git driver, the chosen ancestor must contain the lockfile and lie inside the Git worktree. `driver setup` records it relative to the worktree root so the same configuration works in linked worktrees.
 
 A workspace with `pnpm-workspace.yaml` may omit its root `package.json`. When a workspace omits `packages` and the pnpm version is unknown, locksmith selects only the root package. Projects that rely on pnpm's pre-10.5 recursive default should declare their pnpm version in `packageManager`.
@@ -54,6 +56,8 @@ A workspace with `pnpm-workspace.yaml` may omit its root `package.json`. When a 
 
 In a merge gate, validate the final candidate lockfile. `validate` checks every recorded snapshot, including records unused by the workspace, while `pnpm install --frozen-lockfile` also checks package availability and integrity.
 
-pnpm 12.30 and 12.31 can select a prerelease for `workspace:x` on a fresh install, then reject the same link on a frozen install. `merge` and `repair` follow fresh selection. `validate --workspace` checks the original range. Use `workspace:*` to allow a prerelease in both checks.
+Contextual `merge` and `repair` first check the recorded directory against the final workspace declaration. Adding a higher matching version or a second copy of a package leaves a valid link in place. Fresh selection ranks versions only when there is no eligible recorded directory. On pnpm 12.26 and later, a catalog entry for a workspace link records the original selector in both `specifier` and `version`. An explicit link in the importer can also stand on its own without a catalog entry.
+
+pnpm 12.30 and 12.31 can select a prerelease for `workspace:x` on a fresh install, then reject the same link on a frozen install. `validate --workspace` checks the original range. Use `workspace:*` to allow a prerelease in both checks.
 
 Mixed `ignoredOptionalDependencies` rules can differ between fresh and frozen installs. For example, pnpm 11.21+ on the 11.x line keeps `is-number` on a fresh install with `["*", "!is-number"]`, then rejects that lockfile on a frozen install. locksmith's writing commands preserve the fresh resolution, while `validate --workspace` follows the frozen check for the workspace's pnpm version. This includes the extra pnpm 12.10+ settings when `lockfile.includeResolutionSettings` is enabled and `lockfile.integrityTarget` in pnpm 12.15+.

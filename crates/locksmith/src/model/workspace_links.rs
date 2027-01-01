@@ -154,6 +154,12 @@ fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Opti
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Fresh,
+    Frozen,
+}
+
 /// Tags and workspace shorthands admit any version and carry no spelling
 /// that could give a member with a literal version such as `nightly` priority.
 #[derive(Clone, Copy)]
@@ -178,15 +184,16 @@ impl<'a> WorkspaceSelector<'a> {
 
     // pnpm 12.30+ normalizes `x` and `>=0` to `*` for fresh resolution,
     // but tests the authored range when checking a frozen workspace link.
-    fn constraint(self, frozen: bool) -> Option<&'a str> {
+    fn constraint(self, lookup: Lookup) -> Option<&'a str> {
         match self {
             Self::Any => None,
-            Self::NormalizedWildcard(range) => frozen.then_some(range),
+            Self::NormalizedWildcard(range) => (lookup == Lookup::Frozen).then_some(range),
             Self::Constraint(range) => Some(range),
         }
     }
 
-    fn matches(self, config: &WorkspaceConfig, version: Option<&str>, frozen: bool) -> bool {
+    fn matches(self, config: &WorkspaceConfig, version: Option<&str>, lookup: Lookup) -> bool {
+        let frozen = lookup == Lookup::Frozen;
         if let Some(v) = version.filter(|v| !config.valid_version(v)) {
             // pnpm #4567 added non-semver links. Frozen validation caught up
             // separately in pnpm 11.28.12 / 12.19.0.
@@ -194,7 +201,7 @@ impl<'a> WorkspaceSelector<'a> {
             if !runner.nonsemver_workspace_links(frozen) {
                 return false;
             }
-            let Some(range) = self.constraint(frozen) else {
+            let Some(range) = self.constraint(lookup) else {
                 return true;
             };
             // The fresh 11.x resolver also links nonmatching valid ranges.
@@ -208,14 +215,14 @@ impl<'a> WorkspaceSelector<'a> {
         } else {
             version
         };
-        self.constraint(frozen)
+        self.constraint(lookup)
             .is_none_or(|range| config.version_matches(range, version))
     }
 
     /// Exact versions are normalized. A partial range such as `1` still
     /// prefers a workspace version spelled exactly `1`.
     fn preferred_spelling(self, config: &WorkspaceConfig) -> Option<Cow<'a, str>> {
-        let range = self.constraint(false)?;
+        let range = self.constraint(Lookup::Fresh)?;
         let exact = if super::manifest::npm_range_grammar(config) {
             super::manifest::parse_npm_version(range).map(|v| v.to_string())
         } else {
@@ -246,7 +253,7 @@ pub(crate) fn matches_workspace_member<'a>(
     members.any(|(id, member)| {
         member["name"] == name
             && link_directory(id, member) == target
-            && selector.matches(config, member["version"].as_str(), true)
+            && selector.matches(config, member["version"].as_str(), Lookup::Frozen)
     })
 }
 
@@ -328,19 +335,12 @@ impl<'a> FrozenWorkspace<'a> {
         };
         let Some(request) = effective.strip_prefix("workspace:").map(str::trim) else {
             if let Some(path) = version.strip_prefix("link:")
-                && links_workspace_packages(self.links.config)
-                && self
-                    .links
-                    .config
-                    .runner_semantics()
-                    .checks_implicit_workspace_link_range()
+                && let Some((package, range)) =
+                    checked_implicit_range(self.links.config, name, effective)
             {
-                let (package, range) = self.links.config.registry_request(name, effective);
-                if self.links.config.valid_range(range) {
-                    let target = self.projects.resolve(link_base, path);
-                    if !self.range_link_matches(&target, package, range)? {
-                        return Err(mismatch());
-                    }
+                let target = self.projects.resolve(link_base, path);
+                if !self.range_link_matches(&target, package, range)? {
+                    return Err(mismatch());
                 }
             }
             return Ok(());
@@ -426,13 +426,7 @@ impl<'a> FrozenWorkspace<'a> {
             member
         };
         let config = self.links.config;
-        let version = member["version"].as_str();
-        Ok((!modern || member["name"] == name)
-            && if config.runner_semantics().npm_compatible_ranges() {
-                WorkspaceSelector::classify(config, range).matches(config, version, true)
-            } else {
-                local_version_matches(config, range, version)
-            })
+        Ok((!modern || member["name"] == name) && implicit_link_matches(config, range, member))
     }
 
     pub(crate) fn can_omit_empty_importer(&self, id: &str) -> bool {
@@ -453,6 +447,40 @@ fn links_workspace_packages(config: &WorkspaceConfig) -> bool {
         .is_some_and(|v| v == true || v == "deep")
 }
 
+/// For these links the declaration alone is never evidence of validity.
+fn checked_implicit_range<'s>(
+    config: &WorkspaceConfig,
+    name: &'s str,
+    specifier: &'s str,
+) -> Option<(&'s str, &'s str)> {
+    if !links_workspace_packages(config)
+        || !config
+            .runner_semantics()
+            .checks_implicit_workspace_link_range()
+    {
+        return None;
+    }
+    let (package, range) = config.registry_request(name, specifier);
+    config.valid_range(range).then_some((package, range))
+}
+
+/// Some runners accept unchanged opaque links without checking a member.
+/// A failed workspace lookup must never fall through to this exception.
+pub(crate) fn allows_unchecked_link(config: &WorkspaceConfig, name: &str, specifier: &str) -> bool {
+    !specifier.starts_with("workspace:")
+        && super::schema::catalog_name(specifier).is_none()
+        && checked_implicit_range(config, name, specifier).is_none()
+}
+
+fn implicit_link_matches(config: &WorkspaceConfig, range: &str, member: &Value) -> bool {
+    let version = member["version"].as_str();
+    if config.runner_semantics().npm_compatible_ranges() {
+        WorkspaceSelector::classify(config, range).matches(config, version, Lookup::Frozen)
+    } else {
+        local_version_matches(config, range, version)
+    }
+}
+
 fn implicit_request<'s>(
     config: &'s WorkspaceConfig,
     name: &'s str,
@@ -470,7 +498,7 @@ fn implicit_request<'s>(
 /// Compare the workspace member with the actual selected release, whether
 /// the release came from a retained pin or a fresh registry selection.
 pub(crate) fn prefers_member(config: &WorkspaceConfig, member: &Value, release: &str) -> bool {
-    let parse = |v: &str| v.parse::<node_semver::Version>().ok();
+    let parse = |v: &str| crate::DependencyVersion::parse(v, config.runner_semantics());
     // pnpm compares an unversioned workspace member as 0.0.0.
     let local = parse(member["version"].as_str().unwrap_or("0.0.0"));
     let published = release
@@ -661,18 +689,16 @@ impl<'a> WorkspaceLinks<'a> {
         }
     }
 
-    pub(crate) fn resolve(
+    pub(crate) fn resolve<'d>(
         &self,
         name: &str,
         specifier: &str,
         importer: &str,
-        manifest: &Value,
+        group: &str,
         evidence: LinkEvidence<'_>,
-        recorded: Option<&Value>,
+        sources: impl IntoIterator<Item = &'d Value>,
     ) -> Result<Option<(String, Option<&'a Value>)>, LockfileError> {
-        let recorded = recorded
-            .filter(|dep| dep["specifier"] == specifier)
-            .and_then(pin::ImporterReference::from_record);
+        let declared = specifier;
         let specifier = self.catalog_specifier(name, specifier)?;
         let workspace = specifier.strip_prefix("workspace:").map(str::trim);
         let explicit_link = specifier.strip_prefix("link:");
@@ -680,7 +706,7 @@ impl<'a> WorkspaceLinks<'a> {
         {
             return Ok(None);
         }
-        if injected(name, manifest, self.config) && explicit_link.is_none() {
+        if injected(name, &self.manifests[importer], self.config) && explicit_link.is_none() {
             return Ok(None);
         }
         let relative = explicit_link
@@ -696,12 +722,7 @@ impl<'a> WorkspaceLinks<'a> {
                 workspace_request(name, request)
             } else {
                 let (name, range) = self.config.registry_request(name, specifier);
-                if !(self.config.valid_range(range)
-                    || matches!(
-                        evidence,
-                        LinkEvidence::Recorded | LinkEvidence::Fresh(Some(_))
-                    ) && pin::is_dist_tag(range))
-                {
+                if !self.config.valid_range(range) && !pin::is_dist_tag(range) {
                     return Ok(None);
                 }
                 (name, range)
@@ -710,35 +731,67 @@ impl<'a> WorkspaceLinks<'a> {
                 return Ok(None);
             };
             let selector = WorkspaceSelector::classify(self.config, range);
+            // Only a recorded directory can disambiguate an existing selection.
+            // Consult the same ordered inputs as registry pins before ranking
+            // any new candidates. A tag witnesses just that directory.
+            for doc in sources {
+                let Some(dep) = graph::prior_importer_pin(&doc["importers"][importer], group, name)
+                else {
+                    continue;
+                };
+                if dep["specifier"] != declared
+                    || super::schema::catalog_name(declared)
+                        .and_then(|slot| doc["catalogs"][slot].get(name))
+                        .is_some_and(|entry| entry["specifier"] != specifier)
+                {
+                    continue;
+                }
+                let Some(pin) = pin::ImporterReference::from_record(dep) else {
+                    continue;
+                };
+                let Some(path) = pin.link_path().filter(|path| !path.starts_with('/')) else {
+                    continue;
+                };
+                let target = graph::linked_importer(importer, path);
+                for &id in ids {
+                    let member = &self.manifests[id];
+                    if link_directory(id, member) == target
+                        && if workspace.is_some() {
+                            selector.matches(
+                                self.config,
+                                member["version"].as_str(),
+                                Lookup::Frozen,
+                            )
+                        } else {
+                            implicit_link_matches(self.config, range, member)
+                        }
+                    {
+                        return Ok(Some((pin.as_str().to_owned(), Some(member))));
+                    }
+                }
+            }
+            if workspace.is_none()
+                && !matches!(evidence, LinkEvidence::Fresh(Some(_)))
+                && !self.config.valid_range(range)
+            {
+                return Ok(None);
+            }
             // With npm-compatible native ranges, an ordinary range uses
             // the same local picker. Optional links still need their evidence.
             let local_picker = workspace.is_some()
                 || (matches!(evidence, LinkEvidence::Unspecified)
                     && self.config.runner_semantics().npm_compatible_ranges());
-            let accepts = |member: &Value, frozen| {
+            let accepts = |member: &Value| {
                 if local_picker {
-                    selector.matches(self.config, member["version"].as_str(), frozen)
+                    selector.matches(self.config, member["version"].as_str(), Lookup::Fresh)
                 } else {
                     evidence.accepts(self.config, range, member)
                 }
             };
-            // A recorded link identifies a specific directory. Check it against
-            // the authored range before a fresh lookup can select another one.
-            if let Some(pin) = recorded
-                && let Some(path) = pin.link_path().filter(|path| !path.starts_with('/'))
-            {
-                let target = graph::linked_importer(importer, path);
-                for &id in ids {
-                    let member = &self.manifests[id];
-                    if link_directory(id, member) == target && accepts(member, true) {
-                        return Ok(Some((pin.as_str().to_owned(), Some(member))));
-                    }
-                }
-            }
             let mut matching = ids
                 .iter()
                 .copied()
-                .filter(|&id| accepts(&self.manifests[id], false));
+                .filter(|&id| accepts(&self.manifests[id]));
             let Some(mut target) = matching.next() else {
                 return Ok(None);
             };
@@ -802,6 +855,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn implicit_links_compare_local_and_registry_releases_in_the_same_domain() {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"linkWorkspacePackages":true}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        let wide = "1.0.9007199254740991";
+        let member = json!({"name":"lib","version":wide});
+        assert!(prefers_member(&config, &member, "lib@1.0.0"));
+        assert!(prefers_member(&config, &member, &format!("lib@{wide}")));
+        assert!(!prefers_member(&config, &member, "lib@1.1.0"));
+    }
+
+    #[test]
     fn nonsemver_workspace_versions_follow_fresh_and_frozen_boundaries() {
         for (runner, fresh, frozen) in [
             ("9.15.9", false, false),
@@ -818,7 +885,12 @@ mod tests {
             let config =
                 WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
             let accepts = |selector, version, frozen| {
-                WorkspaceSelector::classify(&config, selector).matches(&config, version, frozen)
+                let lookup = if frozen {
+                    Lookup::Frozen
+                } else {
+                    Lookup::Fresh
+                };
+                WorkspaceSelector::classify(&config, selector).matches(&config, version, lookup)
             };
             for selector in ["1", "*", "^", "~", "next"] {
                 assert_eq!(accepts(selector, Some("1"), false), fresh, "{runner}");
@@ -862,9 +934,9 @@ mod tests {
                             "leaf",
                             specifier,
                             ".",
-                            &manifests["."],
+                            "dependencies",
                             LinkEvidence::Unspecified,
-                            None
+                            []
                         )
                         .unwrap()
                         .map(|(pin, _)| pin),

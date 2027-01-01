@@ -361,7 +361,55 @@ impl<'a> Convergence<'a> {
                 &updates,
             )
         });
-        Ok((preserved.unwrap_or(result), report))
+        let mut result = preserved.unwrap_or(result);
+        project_publication_times(baseline, candidate, &mut result, options);
+        Ok((result, report))
+    }
+}
+
+/// Time is a projection of the final direct pins. Stable selection, peer
+/// recovery and installed updates can all change them after graph assembly.
+fn project_publication_times(
+    baseline: &Lockfile,
+    candidate: &Lockfile,
+    result: &mut Lockfile,
+    options: ConvergeOptions<'_>,
+) {
+    let [base, installed, project] =
+        [baseline, candidate, &*result].map(|lock| lock.project().expect("converged project"));
+    if base.get("time").is_none() && installed.get("time").is_none() {
+        return;
+    }
+    let migration = options
+        .baseline_configuration
+        .zip(options.configuration)
+        .is_some_and(|(before, after)| {
+            before.requires_bootstrap_reconciliation(after, baseline, candidate)
+        });
+    let times = if migration {
+        // The migration has already selected the target runner's key format.
+        crate::resolve::metadata::publication_times(
+            project,
+            [project, base, installed],
+            options.configuration,
+        )
+    } else {
+        // Ignore timestamps introduced solely by reinstalling the same pins.
+        let donor = if installed.get("time").is_some()
+            && project.get("importers") == base.get("importers")
+        {
+            base
+        } else {
+            installed
+        };
+        crate::resolve::metadata::publication_times(project, [base, donor], options.configuration)
+    };
+    if let Some(times) = times
+        && project.get("time") != Some(&times)
+    {
+        result
+            .document_mut(crate::DocumentKind::Project)
+            .expect("converged project")["time"] = times;
     }
 }
 
@@ -959,21 +1007,6 @@ fn finish_converged_project<'base>(
             inputs.file_roots.map(|roots| roots.lockfile_dir),
             options.patches,
         )?;
-    }
-    // A reinstall can record timestamps even when every importer stays at its baseline pin.
-    let donor =
-        if installed.get("time").is_some() && project.get("importers") == base.get("importers") {
-            base
-        } else {
-            installed
-        };
-    if let Some(times) =
-        crate::resolve::metadata::publication_times(project, [base, donor], configuration)
-        && project.get("time") != Some(&times)
-    {
-        result
-            .document_mut(crate::DocumentKind::Project)
-            .expect("converged project")["time"] = times;
     }
     Ok(())
 }

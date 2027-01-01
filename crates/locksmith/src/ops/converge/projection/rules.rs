@@ -196,7 +196,10 @@ pub(super) fn catalogs(
             let effective = [0, 1].map(|side| evidence.specifier(side, catalog, name));
             for (entry, interpreted) in [(base, effective[0]), (installed, effective[1])] {
                 if let Some(entry) = entry
-                    && interpreted.is_none_or(|specifier| !specifier.link_entry_fits(entry))
+                    && interpreted.is_none_or(|specifier| {
+                        specifier.entry_version(entry).is_none()
+                            && !specifier.link_entry_fits(entry)
+                    })
                 {
                     return Err(error());
                 }

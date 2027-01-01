@@ -670,6 +670,112 @@ fn permission_pruning_checks_the_manifest_of_a_linked_nonmember() {
 }
 
 #[test]
+fn permission_pruning_checks_external_aliases_without_expanding_the_workspace() {
+    let repo = Repo::new();
+    repo.write(
+        "ws/package.json",
+        r#"{"packageManager":"pnpm@12.31.0","dependencies":{"alias":"link:../tool"}}"#,
+    );
+    let doc = json!({"lockfileVersion":"9.0","importers":{".":{"dependencies":{
+        "alias":{"specifier":"link:../tool","version":"link:../tool"}
+    }}}});
+    repo.write(
+        "ws/pnpm-lock.yaml",
+        &with_recorded_manager("12.31.0", &doc.to_string()),
+    );
+    let setup = |rules: Value| {
+        repo.write(
+            "ws/pnpm-workspace.yaml",
+            &json!({"packages":[],"permissions":{"unused":"prune","rules":rules}}).to_string(),
+        );
+    };
+    setup(json!({"alias":{"build":false},"actual":{"build":true},"gone":{"build":false}}));
+    repo.write("tool/package.json", "invalid json");
+    repo.commit("link to a directory outside the lockfile root");
+    let check = || repo.cmd(CLI, &["-C", "ws", "converge", "HEAD", "--check"]);
+    let expanded = || {
+        repo.cmd(
+            CLI,
+            &[
+                "-C",
+                "ws",
+                "--workspace-root",
+                "..",
+                "converge",
+                "HEAD",
+                "--check",
+            ],
+        )
+    };
+    setup(json!({"alias":{"build":false},"actual":{"build":true}}));
+    let unrelated = check();
+    assert!(unrelated.status.success(), "{}", report(&unrelated));
+    let invalid = expanded();
+    assert!(
+        !invalid.status.success() && report(&invalid).contains("no usable linked package manifest"),
+        "{}",
+        report(&invalid)
+    );
+    setup(json!({"actual":{"build":true}}));
+    let alias = check();
+    assert!(
+        !alias.status.success() && report(&alias).contains("removed permission for alias"),
+        "{}",
+        report(&alias)
+    );
+
+    repo.write(
+        "tool/package.json",
+        r#"{"name":"actual","version":"1.0.0"}"#,
+    );
+    setup(json!({"alias":{"build":false}}));
+    let actual = expanded();
+    assert!(
+        !actual.status.success() && report(&actual).contains("removed permission for actual"),
+        "{}",
+        report(&actual)
+    );
+}
+
+#[test]
+fn permission_pruning_matches_pnpm_for_links_only_in_snapshots() {
+    // pnpm 12.31 prunes both names when only an override links the directory.
+    for group in ["dependencies", "optionalDependencies"] {
+        let repo = Repo::new();
+        repo.write(
+            "package.json",
+            r#"{"packageManager":"pnpm@12.31.0","dependencies":{"parent":"1.0.0"}}"#,
+        );
+        repo.write(
+            "vendor/tool/package.json",
+            r#"{"name":"actual","version":"1.0.0"}"#,
+        );
+        let overrides = json!({"parent>alias":"link:vendor/tool"});
+        let doc = json!({"lockfileVersion":"9.0","overrides":overrides,
+            "importers":{".":{"dependencies":{"parent":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{"parent@1.0.0":{"resolution":{}}},
+            "snapshots":{"parent@1.0.0":{group:{"alias":"link:vendor/tool"}}}});
+        repo.write(
+            "pnpm-lock.yaml",
+            &with_recorded_manager("12.31.0", &doc.to_string()),
+        );
+        let setup = |rules: Value| {
+            repo.write(
+                "pnpm-workspace.yaml",
+                &json!({"packages":[], "overrides":overrides,
+                "permissions":{"unused":"prune","rules":rules}})
+                .to_string(),
+            );
+        };
+        setup(json!({"alias":{"build":false},"actual":{"build":true}}));
+        repo.commit("override a transitive dependency with a link");
+        setup(json!({}));
+        let out = repo.cmd(CLI, &["converge", "HEAD", "--check"]);
+        assert!(out.status.success(), "{group}: {}", report(&out));
+    }
+}
+
+#[test]
 fn converge_checks_the_patch_file_named_by_a_detailed_rule() {
     let repo = Repo::new();
     let version = "12.30.1";

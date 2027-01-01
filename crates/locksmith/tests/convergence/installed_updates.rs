@@ -61,7 +61,7 @@ fn a_lockfile_only_transitive_fix_survives_convergence_and_an_explicit_keep() {
 #[test]
 fn keeping_a_workspace_link_follows_runtime_dependencies_across_a_cycle() {
     let make = |other: &str, wrapper: &str, leaf: &str, dev: &str| {
-        lock(
+        let input = lock(
             json!({
                 "app":{"dependencies":{
                     "member":{"specifier":"workspace:*","version":"link:../member"},
@@ -83,7 +83,13 @@ fn keeping_a_workspace_link_follows_runtime_dependencies_across_a_cycle() {
                 format!("child@{leaf}"): {"optional":true},
                 format!("leaf@{leaf}"): {},format!("dev@{dev}"): {}
             }),
-        )
+        );
+        let mut doc = input.project().unwrap().clone();
+        doc["time"] = json!({
+            format!("wrapper@{wrapper}"): "2024-03-01T00:00:00.000Z",
+            format!("dev@{dev}"): "2024-03-02T00:00:00.000Z"
+        });
+        parse(doc)
     };
     let app = |v: &str| json!({"dependencies":{"member":"workspace:*","other":v}});
     let (old, new) = (app("1.0.0"), app("2.0.0"));
@@ -150,6 +156,159 @@ fn keeping_a_linked_runtime_update_requires_consent_from_other_direct_owners() {
             .unwrap();
         assert!(both.documents_equal(&installed));
     }
+}
+
+fn check_auto_dedupe(
+    manifest: &Value,
+    base: Lockfile,
+    native: Lockfile,
+    expected: Lockfile,
+    keep_a: bool,
+) {
+    let changes = [change(".", manifest, manifest)];
+    let config = locksmith::WorkspaceConfig::from_pnpm(&json!({"autoDedupe":true})).unwrap();
+    let options = locksmith::ConvergeOptions {
+        configuration: Some(&config),
+        ..Default::default()
+    };
+    for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+        let resolve = |input: &Lockfile| {
+            let request = || {
+                let request = Convergence::new(&base, input, &changes, options).strategy(strategy);
+                if keep_a {
+                    request.keep_installed(".", "a")
+                } else {
+                    request
+                }
+            };
+            let result = request().resolve().unwrap();
+            assert!(request().plan().unwrap().lockfile.documents_equal(&result));
+            result
+        };
+        let result = resolve(&native);
+        assert!(
+            result.documents_equal(&expected),
+            "{:?} vs {:?}",
+            result.project(),
+            expected.project()
+        );
+        assert!(resolve(&result).documents_equal(&result));
+    }
+}
+
+#[test]
+fn auto_dedupe_requires_a_split_that_survives_restoring_the_other_pins() {
+    let make = |versions: [u8; 4]| {
+        let mut deps = json!({});
+        let mut snapshots = json!({});
+        for (alias, minor) in ["a", "b", "c", "d"].into_iter().zip(versions) {
+            let version = format!("leaf@1.{minor}.0");
+            deps[alias] = json!({"specifier":"npm:leaf@^1","version":version});
+            snapshots[version] = json!({});
+        }
+        lock(json!({".":{"dependencies":deps}}), snapshots)
+    };
+    let manifest = json!({"dependencies":{
+        "a":"npm:leaf@^1","b":"npm:leaf@^1","c":"npm:leaf@^1","d":"npm:leaf@^1"
+    }});
+    // Only a is requested. Moving b or c can eliminate their old release
+    // only if both share a's installed release. d stays independent.
+    for b in 0..=2 {
+        for c in 0..=2 {
+            let expected = if b == 1 && c == 1 {
+                [1, 1, 1, 3]
+            } else {
+                [1, 0, 0, 3]
+            };
+            check_auto_dedupe(
+                &manifest,
+                make([0, 0, 0, 3]),
+                make([1, b, c, 3]),
+                make(expected),
+                true,
+            );
+        }
+    }
+    // Two installed releases can share readers of the same proposed
+    // release. One independent reader can also veto a whole chain.
+    for (before, after, expected) in [
+        ([0, 2, 0, 3], [1, 1, 0, 3], [0, 2, 0, 3]),
+        ([0, 2, 0, 3], [1, 1, 1, 3], [1, 1, 1, 3]),
+        ([0, 2, 0, 3], [1, 1, 4, 4], [1, 1, 4, 4]),
+        ([0, 2, 0, 3], [1, 1, 4, 3], [0, 2, 0, 3]),
+        ([1, 2, 0, 0], [1, 2, 1, 2], [1, 2, 1, 2]),
+    ] {
+        check_auto_dedupe(&manifest, make(before), make(after), make(expected), false);
+    }
+}
+
+#[test]
+fn auto_dedupe_counts_readers_on_unaligned_paths() {
+    let make = |a: &str, b: &str, wrapper: &str, child: Option<&str>| {
+        let mut snapshots = json!({
+            format!("leaf@{a}"): {}, format!("leaf@{b}"): {}, format!("wrapper@{wrapper}"): {}
+        });
+        if let Some(alias) = child {
+            snapshots[format!("wrapper@{wrapper}")]["dependencies"][alias] = "leaf@1.0.0".into();
+            snapshots["leaf@1.0.0"] = json!({});
+        }
+        lock(
+            json!({".":{"dependencies":{
+                "a":{"specifier":"npm:leaf@^1","version":format!("leaf@{a}")},
+                "b":{"specifier":"npm:leaf@^1","version":format!("leaf@{b}")},
+                "wrapper":{"specifier":"^1","version":wrapper}
+            }}}),
+            snapshots,
+        )
+    };
+    let manifest = json!({"dependencies":{"a":"npm:leaf@^1","b":"npm:leaf@^1","wrapper":"^1"}});
+    for (before, after) in [
+        (Some("old"), None),
+        (Some("old"), Some("new")),
+        (None, Some("new")),
+    ] {
+        let base = make("1.0.0", "1.0.0", "1.0.0", before);
+        let native = make("1.1.0", "1.1.0", "1.1.0", after);
+        let expected = make("1.1.0", "1.0.0", "1.0.0", before);
+        check_auto_dedupe(&manifest, base, native, expected, true);
+    }
+    // A physical package record without any readers must not veto dedupe.
+    let base = make("1.0.0", "1.0.0", "1.0.0", None);
+    let native = make("1.1.0", "1.1.0", "1.1.0", None);
+    let mut doc = native.project().unwrap().clone();
+    doc["packages"]["leaf@1.0.0"] = base.project().unwrap()["packages"]["leaf@1.0.0"].clone();
+    doc["snapshots"]["leaf@1.0.0"] = json!({});
+    let expected = make("1.1.0", "1.1.0", "1.0.0", None);
+    check_auto_dedupe(&manifest, base, parse(doc), expected, true);
+}
+
+#[test]
+fn auto_dedupe_does_not_count_a_directory_as_a_registry_split() {
+    let make = |a: &str, wrapper: &str, leaf: &str| {
+        let mut doc = lock(
+            json!({".":{"dependencies":{
+                "a":{"specifier":"npm:leaf@^1","version":format!("leaf@{a}")},
+                "wrapper":{"specifier":"^1","version":wrapper}
+            }}}),
+            json!({
+                format!("leaf@{a}"): {}, format!("leaf@{leaf}"): {},
+                format!("wrapper@{wrapper}"): {"dependencies":{"leaf":leaf}}
+            }),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        if leaf == "file:local" {
+            doc["packages"]["leaf@file:local"] =
+                json!({"version":"1.0.0","resolution":{"type":"directory","directory":"local"}});
+        }
+        parse(doc)
+    };
+    let manifest = json!({"dependencies":{"a":"npm:leaf@^1","wrapper":"^1"}});
+    let base = make("1.0.0", "1.0.0", "file:local");
+    let native = make("1.1.0", "1.1.0", "1.1.0");
+    let expected = make("1.1.0", "1.0.0", "file:local");
+    check_auto_dedupe(&manifest, base, native, expected, true);
 }
 
 #[test]
@@ -396,13 +555,17 @@ fn auto_dedupe_keeps_a_provider_and_its_peer_consumer_on_the_same_release() {
 
 #[test]
 fn a_required_peer_repaired_behind_a_cycle_stays_bound() {
-    let build = |bound: bool, optional: bool, drift: &str| {
+    let build = |bound: bool, optional: bool, drift: &str, leaf: &str| {
         let suffix = if bound { "(host@1.0.0)" } else { "" };
         let a = format!("1.0.0{suffix}");
         let mut snaps = json!({
-            format!("a@{a}"):{"dependencies":{"b":a}},
+            format!("a@{a}"):{"dependencies":{"b":a,"leaf":leaf,"tool":"1.0.0"}},
             format!("b@{a}"):{"dependencies":{"a":a}},
-            format!("other@{drift}"): {}
+            format!("leaf@{leaf}"): {},
+            "tool@1.0.0":{"dependencies":{"alias":format!("nested@{leaf}")}},
+            format!("nested@{leaf}"): {},
+            format!("other@{drift}"): {"dependencies":{"noise":drift}},
+            format!("noise@{drift}"): {}
         });
         if bound {
             snaps["host@1.0.0"] = json!({});
@@ -426,9 +589,9 @@ fn a_required_peer_repaired_behind_a_cycle_stays_bound() {
     let manifest = json!({"dependencies":{"a":"1.0.0","other":"^1"}});
     let edits = [change(".", &manifest, &manifest)];
     for optional in [false, true] {
-        let old = build(false, optional, "1.0.0");
-        let fixed = build(true, optional, "1.1.0");
-        let expected = build(!optional, optional, "1.0.0");
+        let old = build(false, optional, "1.0.0", "1.0.0");
+        let fixed = build(true, optional, "1.1.0", "1.1.0");
+        let expected = build(!optional, optional, "1.0.0", "1.0.0");
         let plan = Convergence::new(&old, &fixed, &edits, Default::default())
             .plan()
             .unwrap();
@@ -438,6 +601,21 @@ fn a_required_peer_repaired_behind_a_cycle_stays_bound() {
             "{optional}: {:?}",
             result.project()
         );
+        for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
+            for input in [&fixed, &result] {
+                let actual = Convergence::new(&old, input, &edits, Default::default())
+                    .strategy(strategy)
+                    .resolve()
+                    .unwrap();
+                assert!(actual.documents_equal(&expected));
+            }
+            let kept = Convergence::new(&old, &fixed, &edits, Default::default())
+                .strategy(strategy)
+                .keep_installed(".", "a")
+                .resolve()
+                .unwrap();
+            assert!(kept.documents_equal(&build(true, optional, "1.0.0", "1.1.0")));
+        }
         if !optional {
             assert!(
                 plan.report
@@ -449,6 +627,45 @@ fn a_required_peer_repaired_behind_a_cycle_stays_bound() {
             );
         }
     }
+}
+
+#[test]
+fn repairing_a_required_peer_keeps_its_local_supplier_in_sync() {
+    let make = |bound: bool, drift: &str| {
+        let (host, plugin) = if bound {
+            ("1.1.0", "1.0.0(host@1.1.0)")
+        } else {
+            ("1.0.0", "1.0.0")
+        };
+        let mut doc = lock(
+            json!({".":{"dependencies":{
+                "top":{"specifier":"1","version":"1.0.0"},
+                "other":{"specifier":"^1","version":drift}
+            }}}),
+            json!({
+                "top@1.0.0":{"dependencies":{"host":host,"plugin":plugin}},
+                format!("host@{host}"): {}, format!("plugin@{plugin}"): {},
+                format!("other@{drift}"): {}
+            }),
+        )
+        .project()
+        .unwrap()
+        .clone();
+        doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"host":"^1"});
+        if bound {
+            doc["snapshots"][format!("plugin@{plugin}")]["dependencies"]["host"] = host.into();
+        }
+        parse(doc)
+    };
+    let manifest = json!({"dependencies":{"top":"1","other":"^1"}});
+    let edits = [change(".", &manifest, &manifest)];
+    let old = make(false, "1.0.0");
+    let fixed = make(true, "1.1.0");
+    let expected = make(true, "1.0.0");
+    let result = Convergence::new(&old, &fixed, &edits, Default::default())
+        .resolve()
+        .unwrap();
+    assert!(result.documents_equal(&expected), "{:?}", result.project());
 }
 
 #[test]
@@ -531,6 +748,12 @@ fn a_runner_migration_keeps_only_the_requested_update_and_its_peer_consumers() {
             importers[owner]["dependencies"]["leaf"] = json!({"specifier":"^1","version":drift});
             snapshots[format!("leaf@{drift}")] = json!({});
             let mut doc = lock(importers, snapshots).project().unwrap().clone();
+            // Both projects are direct readers, including any old host
+            // release that survives the owner's requested update.
+            for version in [host, drift] {
+                doc["time"][format!("host@{version}")] = "2024-01-01T00:00:00.000Z".into();
+            }
+            doc["time"][format!("leaf@{drift}")] = "2024-02-01T00:00:00.000Z".into();
             doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"host":"*"});
             parse(doc)
         };
@@ -565,7 +788,7 @@ fn a_runner_migration_keeps_only_the_requested_update_and_its_peer_consumers() {
                 .unwrap();
             let selected = plan.lockfile;
             let expected = make("1.1.0", "1.0.0");
-            for table in ["importers", "packages", "snapshots"] {
+            for table in ["importers", "packages", "snapshots", "time"] {
                 assert_eq!(
                     selected.project().unwrap()[table],
                     expected.project().unwrap()[table],

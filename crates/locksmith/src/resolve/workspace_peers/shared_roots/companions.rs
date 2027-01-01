@@ -72,7 +72,8 @@ impl SharedRootEdits {
                     if staged.project().expect("assembled project")["snapshots"]
                         .get(key)
                         .is_none()
-                        && let Some(complete) = restore_missing(&staged, previous, key)
+                        && let Some(complete) =
+                            Self::restore_missing(&staged, previous, &HashSet::from([key]))
                     {
                         staged = complete;
                     }
@@ -111,56 +112,65 @@ impl SharedRootEdits {
         let (side, roots) = self.companions.importers.get(id)?;
         roots.contains_key(name).then_some(side + 1)
     }
-}
 
-/// Add only missing records from the previously accepted graph. Existing
-/// records and their raw alias targets keep their current meaning.
-fn restore_missing(result: &Lockfile, previous: &Lockfile, root: &str) -> Option<Lockfile> {
-    use super::super::{Records, RetainedReferences, install_closure};
+    /// Add only missing records from the previously accepted graph. Existing
+    /// records and their raw alias targets keep their current meaning.
+    pub(in crate::resolve) fn restore_missing<'a>(
+        result: &Lockfile,
+        previous: &'a Lockfile,
+        roots: &HashSet<&'a str>,
+    ) -> Option<Lockfile> {
+        use super::super::{Records, RetainedReferences, install_closure};
 
-    let kind = DocumentKind::Project;
-    let output = result.project().expect("assembled project");
-    let prior = previous.project().expect("accepted project");
-    // Collect the entire original closure, including v13 below bindings.
-    // Recheck it against the combined graph after installing only missing records.
-    let mut closure = HashSet::new();
-    let key = graph::section(prior, "snapshots")?.get_key_value(root)?.0;
-    verified_subtree(previous, previous, key, &mut closure).then_some(())?;
-    let mut snapshots = Records::new();
-    let mut packages = Records::new();
-    for key in closure
-        .into_iter()
-        .filter(|key| output["snapshots"].get(*key).is_none())
-    {
-        snapshots.insert(key.to_owned(), prior["snapshots"][key].clone());
-        let release = pin::package_key(key);
-        if output["packages"].get(release).is_none() {
-            packages
-                .entry(release.to_owned())
-                .or_insert_with(|| prior["packages"][release].clone());
+        let kind = DocumentKind::Project;
+        let output = result.project().expect("assembled project");
+        let prior = previous.project().expect("accepted project");
+        // Collect the entire original closure, including v13 below bindings.
+        // Recheck it against the combined graph after installing only missing records.
+        let mut closure = HashSet::new();
+        for &root in roots {
+            verified_subtree(previous, previous, root, &mut closure).then_some(())?;
         }
-    }
-    let mut retained = RetainedReferences::from_graph(output);
-    for (key, roles) in result.peer_selections(kind).into_iter().flatten() {
-        if output["snapshots"].get(key).is_some() {
-            for (alias, role) in roles {
-                if let graph::PeerBinding::Below(raw) = role {
-                    retained.add(alias, raw);
+        let mut snapshots = Records::new();
+        let mut packages = Records::new();
+        for key in closure
+            .into_iter()
+            .filter(|key| output["snapshots"].get(*key).is_none())
+        {
+            snapshots.insert(key.to_owned(), prior["snapshots"][key].clone());
+            let release = pin::package_key(key);
+            if output["packages"].get(release).is_none() {
+                packages
+                    .entry(release.to_owned())
+                    .or_insert_with(|| prior["packages"][release].clone());
+            }
+        }
+        let mut retained = RetainedReferences::from_graph(output);
+        for (key, roles) in result.peer_selections(kind).into_iter().flatten() {
+            if output["snapshots"].get(key).is_some() {
+                for (alias, role) in roles {
+                    if let graph::PeerBinding::Below(raw) = role {
+                        retained.add(alias, raw);
+                    }
                 }
             }
         }
+        retained
+            .preserves_targets(output, &snapshots, None)
+            .then_some(())?;
+        let mut staged = result.clone();
+        staged.adopt_project_peers(previous, snapshots.keys());
+        install_closure(
+            staged.document_mut(kind).expect("assembled project"),
+            snapshots,
+            packages,
+        );
+        let mut verified = HashSet::new();
+        roots
+            .iter()
+            .all(|root| verified_subtree(previous, &staged, root, &mut verified))
+            .then_some(staged)
     }
-    retained
-        .preserves_targets(output, &snapshots, None)
-        .then_some(())?;
-    let mut staged = result.clone();
-    staged.adopt_project_peers(previous, snapshots.keys());
-    install_closure(
-        staged.document_mut(kind).expect("assembled project"),
-        snapshots,
-        packages,
-    );
-    verified_subtree(previous, &staged, root, &mut HashSet::new()).then_some(staged)
 }
 
 fn root<'a>(

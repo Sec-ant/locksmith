@@ -8,7 +8,9 @@ use crate::{
         graph, patch,
         pin::{self, reference},
         schema,
-        workspace_links::{LinkEvidence, injected, prefers_member, same_link_pin},
+        workspace_links::{
+            LinkEvidence, allows_unchecked_link, injected, prefers_member, same_link_pin,
+        },
     },
 };
 
@@ -48,15 +50,9 @@ impl PinSelector<'_, '_> {
         let evidence =
             workspace_packages.link_evidence(id, group, name, specifier, &docs, context.registry);
         let target = context.target.index();
-        // Repair builds a donor for the entire project, including dependencies
-        // that were already valid in the lock being repaired.
-        let recorded = if sources.repair {
-            graph::prior_importer_pin(&docs[target]["importers"][id], group, name)
-        } else {
-            None
-        };
+        let recorded = self.source_order(preferred).map(|side| docs[side]);
         let resolved =
-            workspace_packages.resolve(name, specifier, id, package, evidence, recorded)?;
+            workspace_packages.resolve(name, specifier, id, group, evidence, recorded)?;
         let local = resolved.as_ref().map(|(link, _)| link);
         let specifier = configuration.registry_specifier(specifier);
         if specifier.starts_with("workspace:") && !injected(name, package, context.configuration) {
@@ -194,16 +190,21 @@ impl PinSelector<'_, '_> {
         .then(|| release.to_owned())
     }
 
+    fn source_order(&self, preferred: Option<usize>) -> [usize; 4] {
+        let mut order = self.sources.order;
+        if let Some(side) = preferred {
+            order.sort_by_key(|choice| *choice != side);
+        }
+        order
+    }
+
     fn locked_pin(
         &self,
         dependency: ImporterDependency<'_>,
         local: Option<&String>,
         preferred: Option<usize>,
     ) -> Option<Pin> {
-        let mut order = self.sources.order;
-        if let Some(side) = preferred {
-            order.sort_by_key(|choice| *choice != side);
-        }
+        let order = self.source_order(preferred);
         let mut unpatched = None;
         for pass in [
             CandidatePass::Exact,
@@ -267,25 +268,39 @@ impl PinSelector<'_, '_> {
             let key = graph::snapshot_key(name, reference, snapshots);
             let matches_specifier = match dependency.release {
                 Some(release) => pin::SnapshotKey::from_record(&key).package() == release,
+                None if importer_reference.link_path().is_some() => local.map_or_else(
+                    || {
+                        dep["specifier"] == dependency.specifier
+                            && allows_unchecked_link(
+                                self.context.configuration,
+                                name,
+                                dependency.specifier,
+                            )
+                    },
+                    |pin| same_link_pin(pin, reference),
+                ),
                 None => {
-                    local.is_some_and(|pin| same_link_pin(pin, reference))
-                        || self.sources.accepts_pin_from(
-                            name,
-                            dependency.specifier,
-                            reference,
-                            self.output,
-                            source.document,
-                        )
-                        || dep["specifier"].as_str() == Some(dependency.specifier)
-                            && (opaque(dependency.specifier)
-                                || pin::recorded_alias(name, dependency.specifier, reference)
-                                || self.sources.catalogs.keeps_consumer(
-                                    name,
-                                    dependency.specifier,
-                                    reference,
-                                    self.output,
-                                    source.document,
-                                ))
+                    self.sources.accepts_pin_from(
+                        name,
+                        dependency.specifier,
+                        reference,
+                        self.output,
+                        source.document,
+                    ) || dep["specifier"].as_str() == Some(dependency.specifier)
+                        && (opaque(dependency.specifier)
+                            || pin::recorded_alias(
+                                name,
+                                dependency.specifier,
+                                reference,
+                                self.context.configuration,
+                            )
+                            || self.sources.catalogs.keeps_consumer(
+                                name,
+                                dependency.specifier,
+                                reference,
+                                self.output,
+                                source.document,
+                            ))
                 }
             };
             if !matches_specifier

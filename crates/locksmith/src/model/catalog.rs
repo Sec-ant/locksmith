@@ -227,8 +227,8 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
     }
 
     pub(crate) fn link_entry_fits(self, entry: &Value) -> bool {
-        self.entry_version(entry).is_some()
-            || (entry["specifier"] == self.declared && entry["version"] == self.declared)
+        (entry["specifier"] == self.declared && entry["version"] == self.declared)
+            || (!self.runner.checks_catalog_link() && self.entry_version(entry).is_some())
     }
 }
 
@@ -327,7 +327,8 @@ pub(crate) fn record_linked_catalogs(
                 .any(|(_, group, _)| *group == "optionalDependencies")
             && pin::is_dist_tag(selector)
             && !config.valid_range(selector);
-        if entry["version"] != spec && (recorded || tagged) {
+        let linked = config.runner_semantics().checks_catalog_link() && entry.is_object();
+        if entry["version"] != spec && (linked || recorded || tagged) {
             updates.push((slot.to_owned(), name.to_owned(), spec.to_owned()));
         }
     }

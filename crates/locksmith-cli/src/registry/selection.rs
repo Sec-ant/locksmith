@@ -93,9 +93,15 @@ struct Candidate<'p> {
 }
 
 impl<'p> Candidate<'p> {
-    fn parse(raw: &'p str, runner: RunnerSemantics<'_>) -> Option<Self> {
+    fn parse(
+        raw: &'p str,
+        runner: RunnerSemantics<'_>,
+        range: Option<&DependencyRange>,
+    ) -> Option<Self> {
         let parsed = DependencyVersion::parse(raw, runner)?;
-        Some(Self { raw, parsed })
+        range
+            .is_none_or(|r| r.matches(&parsed))
+            .then_some(Self { raw, parsed })
     }
 }
 
@@ -136,55 +142,41 @@ impl Registry {
         &self,
         doc: &'p Packument,
         tag: &str,
+        target: Candidate<'p>,
         range: Option<&DependencyRange>,
-        age_filter: bool,
+        mut eligible: impl FnMut(&Candidate<'p>) -> Result<bool>,
     ) -> Result<Option<Candidate<'p>>> {
-        let parse = |raw: &'p str| {
-            Candidate::parse(raw, self.runner_semantics())
-                .filter(|v| range.is_none_or(|r| r.matches(&v.parsed)))
-        };
-        let Some(target) = doc
-            .tags
-            .get(tag)
-            .filter(|v| doc.versions.contains_key(*v))
-            .and_then(|v| parse(v))
-        else {
-            return Ok(None);
-        };
-        if !age_filter || self.old_enough(doc, &target)? {
+        if eligible(&target)? {
             return Ok(Some(target));
         }
-        let Some(target) = target
-            .raw
-            .parse::<node_semver::Version>()
-            .ok()
-            .filter(|_| self.runner_semantics().prefers_same_major_tag_fallback())
-        else {
+        let runner = self.runner_semantics();
+        if !runner.prefers_same_major_tag_fallback() {
             return Ok(None);
-        };
-        let mut best = None;
+        }
+        let mut best: Option<((bool, bool, bool), Candidate<'p>)> = None;
         for (raw, manifest) in &doc.versions {
-            let Ok(version) = raw.parse::<node_semver::Version>() else {
+            let Some(candidate) = Candidate::parse(raw, runner, range) else {
                 continue;
             };
-            let same_major = version.major() == target.major();
-            let same_kind = version.is_prerelease() == target.is_prerelease();
-            if version > target
+            // Use the same parsed version for membership, channel and ordering.
+            // A runner can support wider components than node_semver parses.
+            let version = &candidate.parsed;
+            let same_major = version.major() == target.parsed.major();
+            let same_kind = version.is_prerelease() == target.parsed.is_prerelease();
+            if *version > target.parsed
                 || (!same_major && (tag != "latest" || !same_kind))
-                || (!same_kind && target.is_prerelease())
+                || (!same_kind && target.parsed.is_prerelease())
+                || !eligible(&candidate)?
             {
-                continue;
-            }
-            let Some(candidate) = parse(raw) else {
-                continue;
-            };
-            if !self.old_enough(doc, &candidate)? {
                 continue;
             }
             // Prefer a non-deprecated release, then the target major,
             // then a stable release when the target was stable.
-            let rank = (!deprecated(manifest)?, same_major, same_kind, version);
-            if best.as_ref().is_none_or(|(old, _)| rank > *old) {
+            let rank = (!deprecated(manifest)?, same_major, same_kind);
+            if best
+                .as_ref()
+                .is_none_or(|(old_rank, old)| (rank, version) > (*old_rank, &old.parsed))
+            {
                 best = Some((rank, candidate));
             }
         }
@@ -225,66 +217,101 @@ impl Registry {
                 return Ok(eligible(&exact)?.then_some(exact.raw));
             }
             let tag = if range.is_some() { "latest" } else { specifier };
-            // For '*' prefer a stable match even when latest points to a
-            // prerelease. Some runners reject their own pick on frozen install.
-            let mut wildcard_prerelease = None;
-            let tag_range = range.as_ref().filter(|_| specifier != "*");
-            if !lowest && let Some(target) = self.tag_target(doc, tag, tag_range, age_filter)? {
-                let Some(range) = &range else {
-                    return Ok(Some(target.raw));
-                };
-                if !deprecated(&doc.versions[target.raw])? {
-                    // Bounded ranges have already been checked by tag_target.
-                    if tag_range.is_some() || range.matches(&target.parsed) {
-                        return Ok(Some(target.raw));
+            let wildcard = specifier == "*";
+            let tag_range = range.as_ref().filter(|_| !wildcard);
+            let mut tagged = doc
+                .tags
+                .get(tag)
+                .filter(|v| !lowest && doc.versions.contains_key(*v))
+                .and_then(|v| Candidate::parse(v, runner, tag_range));
+            let mut prerelease_error = None;
+            let mut resolve_tag = |target: Candidate<'p>| -> Result<Option<Candidate<'p>>> {
+                let stable_tag = !target.parsed.is_prerelease();
+                let candidate = self.tag_target(doc, tag, target, tag_range, |v| {
+                    match eligible(v) {
+                        // A same-major prerelease can outrank an earlier major
+                        // when repointing latest. Its date cannot invalidate
+                        // an available stable match for '*'.
+                        Err(error) if wildcard && stable_tag && v.parsed.is_prerelease() => {
+                            prerelease_error.get_or_insert(error);
+                            Ok(false)
+                        }
+                        result => result,
                     }
-                    wildcard_prerelease = Some(target.raw);
+                })?;
+                if let Some(v) = &candidate
+                    && range.is_some()
+                    && deprecated(&doc.versions[v.raw])?
+                {
+                    return Ok(None);
                 }
+                Ok(candidate)
+            };
+            // A prerelease tag can only fall back to other prereleases. For
+            // '*' postpone that whole branch until stable matches run out.
+            let mut wildcard_prerelease = None;
+            if let Some(target) = tagged.take_if(|v| !wildcard || !v.parsed.is_prerelease())
+                && let Some(choice) = resolve_tag(target)?
+            {
+                if !wildcard || !choice.parsed.is_prerelease() {
+                    return Ok(Some(choice.raw));
+                }
+                // A young stable tag can itself be repointed to a prerelease.
+                wildcard_prerelease = Some(choice.raw);
             }
             let Some(range) = &range else {
                 return Ok(None);
             };
             // The common path only inspects version keys. Decode the deprecated
             // field if the best available release carries a deprecation notice.
-            let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
+            enum Pass {
+                Matching,
+                NonDeprecated,
+                Prerelease,
+            }
+            let best = |pass: Pass| -> Result<Option<&'p str>> {
                 let mut result: Option<Candidate<'_>> = None;
-                let mut lowest_prerelease = None;
+                let prerelease = matches!(pass, Pass::Prerelease);
+                let required = (!prerelease).then_some(range);
                 for (version, manifest) in &doc.versions {
-                    let Some(candidate) = Candidate::parse(version, runner) else {
+                    let Some(candidate) = Candidate::parse(version, runner, required) else {
                         continue;
                     };
-                    let slot = if range.matches(&candidate.parsed) {
-                        &mut result
-                    } else if lowest && specifier == "*" && result.is_none() {
-                        &mut lowest_prerelease
-                    } else {
-                        continue;
-                    };
-                    if slot.as_ref().is_some_and(|old| {
-                        if lowest {
-                            candidate.parsed >= old.parsed
-                        } else {
-                            candidate.parsed <= old.parsed
-                        }
-                    }) || !eligible(&candidate)?
+                    if prerelease && !candidate.parsed.is_prerelease()
+                        || result.as_ref().is_some_and(|old| {
+                            if lowest {
+                                candidate.parsed >= old.parsed
+                            } else {
+                                candidate.parsed <= old.parsed
+                            }
+                        })
+                        || !eligible(&candidate)?
                     {
                         continue;
                     }
-                    if skip_deprecated && deprecated(manifest)? {
+                    if matches!(pass, Pass::NonDeprecated) && deprecated(manifest)? {
                         continue;
                     }
-                    *slot = Some(candidate);
+                    result = Some(candidate);
                 }
-                Ok(result.or(lowest_prerelease).map(|v| v.raw))
+                Ok(result.map(|v| v.raw))
             };
-            let chosen = best(false)?;
-            if let Some(version) = chosen
-                && !lowest
-                && deprecated(&doc.versions[version])?
-            {
-                return Ok(best(true)?.or(chosen));
+            if let Some(version) = best(Pass::Matching)? {
+                if !lowest && deprecated(&doc.versions[version])? {
+                    return Ok(best(Pass::NonDeprecated)?.or(Some(version)));
+                }
+                return Ok(Some(version));
             }
-            Ok(chosen.or(wildcard_prerelease))
+            if lowest && wildcard {
+                return best(Pass::Prerelease);
+            }
+            if let Some(target) = tagged {
+                return Ok(resolve_tag(target)?.map(|v| v.raw));
+            }
+            if let Some(error) = prerelease_error {
+                return Err(error);
+            }
+            Ok(wildcard_prerelease)
         };
         let mut selected = pick(self.min_age > 0)?;
         let strict = self.settings.config["minimumReleaseAgeStrict"]
