@@ -511,7 +511,7 @@ fn an_explicit_tree_cannot_silently_diverge_from_the_direct_provider() {
 
 #[test]
 fn auto_dedupe_keeps_a_provider_and_its_peer_consumer_on_the_same_release() {
-    let make = |v: &str| {
+    let make = |v: &str, noise: &str| {
         let plugin = format!("1.0.0(leaf@{v})");
         let mut doc = lock(
             json!({".":{"dependencies":{
@@ -520,8 +520,10 @@ fn auto_dedupe_keeps_a_provider_and_its_peer_consumer_on_the_same_release() {
                 "bumper":{"specifier":v,"version":v}
             }}}),
             json!({
-                "shared@1.0.0":{"dependencies":{"plugin":plugin,"leaf":v}},
-                format!("plugin@{plugin}"):{"dependencies":{"leaf":v}},
+                "shared@1.0.0":{"dependencies":{"plugin":plugin,"leaf":v,"noise":noise}},
+                format!("noise@{noise}"): {},
+                format!("plugin@{plugin}"):{"dependencies":{"leaf":v,"inner":noise}},
+                format!("inner@{noise}"): {},
                 format!("bumper@{v}"):{"dependencies":{"leaf":v}},
                 format!("leaf@{v}"): {}
             }),
@@ -532,22 +534,34 @@ fn auto_dedupe_keeps_a_provider_and_its_peer_consumer_on_the_same_release() {
         doc["packages"]["plugin@1.0.0"]["peerDependencies"] = json!({"leaf":"^1"});
         parse(doc)
     };
-    let base = make("1.0.0");
-    let installed = make("1.1.0");
+    let base = make("1.0.0", "1.0.0");
+    let installed = make("1.1.0", "1.1.0");
     let manifest = |v: &str| json!({"dependencies":{"shared":"1.0.0","leaf":"^1","bumper":v}});
     let config = locksmith::WorkspaceConfig::from_pnpm(&json!({"autoDedupe":true})).unwrap();
-    let plan = Convergence::new(
-        &base,
-        &installed,
-        &[change(".", &manifest("1.0.0"), &manifest("1.1.0"))],
-        locksmith::ConvergeOptions {
-            configuration: Some(&config),
-            ..Default::default()
-        },
-    )
-    .plan()
-    .unwrap();
-    assert!(plan.lockfile.documents_equal(&installed));
+    let (before, after) = (manifest("1.0.0"), manifest("1.1.0"));
+    let edits = [change(".", &before, &after)];
+    let opts = locksmith::ConvergeOptions {
+        configuration: Some(&config),
+        ..Default::default()
+    };
+    // The shared parent and its peer-qualified child both have an unrelated
+    // ordinary dependency. Only keeping the whole tree requests those updates.
+    let expected = make("1.1.0", "1.0.0");
+    let request = || Convergence::new(&base, &installed, &edits, opts);
+    let plan = request().plan().unwrap();
+    assert!(
+        plan.lockfile.documents_equal(&expected),
+        "{:?}",
+        plan.lockfile.project()
+    );
+    for candidate in [&installed, &plan.lockfile] {
+        let result = Convergence::new(&base, candidate, &edits, opts)
+            .resolve()
+            .unwrap();
+        assert!(result.documents_equal(&expected));
+    }
+    let kept = request().keep_installed(".", "shared").resolve().unwrap();
+    assert!(kept.documents_equal(&installed));
     assert!(
         plan.report
             .groups

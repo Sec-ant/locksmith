@@ -278,7 +278,6 @@ pub(super) fn preserve<'a>(
     let [wanted, prior] = [candidate, selected].map(|l| requested(l, inputs));
     let mut plan = Updates::default();
     let mut missing = HashSet::new();
-    let mut retained = Vec::new();
     resolve::SharedRootEdits::compare_installation(
         [candidate, selected],
         |owner, alias, [installed, proposed]| {
@@ -317,7 +316,9 @@ pub(super) fn preserve<'a>(
                     }
                     _ if split.contains(&(new, old)) => Update::Deduplicated,
                     AlignedOwner::Snapshot(parents) => {
-                        retained.push(checked_roots::RetainedChild {
+                        // Restoring an ancestor never grants permission to
+                        // replace an independently selected ordinary child.
+                        plan.retained.push(checked_roots::RetainedChild {
                             parents,
                             alias,
                             children: [installed, proposed],
@@ -378,9 +379,6 @@ pub(super) fn preserve<'a>(
             resolve::required_peers::PeerChecks::new(native, output, config, inputs.projects);
         for (installed, proposed, name) in missing {
             if peers.repaired_missing(installed, proposed, name, &config.peer_rules) {
-                // A repaired provider authorizes the binding and the path to it.
-                // Ordinary siblings retain their separate selection.
-                plan.retained.append(&mut retained);
                 plan.roots.insert(installed);
                 if let Some(report) = &mut reasons {
                     report.insert((Site::Snapshot(installed), name), Update::RequiredPeer);

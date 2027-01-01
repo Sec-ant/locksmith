@@ -57,10 +57,10 @@ pub(crate) struct RetainedChild<'a> {
     pub(crate) children: [&'a str; 2],
 }
 
-/// Reuse the selected ordinary children before copying a repaired peer closure.
+/// Reuse the selected ordinary children before restoring an installed closure.
 /// The parent artifact witnesses the edge across the two peer contexts. An
 /// ancestor of another update, or a sibling's provider, cannot be detached.
-fn peer_source<'a>(
+fn restoration_source<'a>(
     locks @ [native, selected]: [&'a Lockfile; 2],
     roots: &ImporterSlots,
     affected: &HashSet<&str>,
@@ -198,7 +198,7 @@ pub(crate) fn installed<'a>(
     let native = if retained.is_empty() {
         native
     } else {
-        projected = peer_source(
+        projected = restoration_source(
             [native, selected],
             &roots,
             &affected,
