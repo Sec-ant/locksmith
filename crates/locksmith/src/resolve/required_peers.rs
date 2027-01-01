@@ -306,7 +306,7 @@ fn provider_identity<'a>(
     doc: &'a Value,
     projects: &super::WorkspaceProjects<'a>,
 ) -> graph::PeerProvider<'a> {
-    let manifest = |path: &str| projects.manifests.get(path).copied();
+    let manifest = |path: &str| projects.manifest(path);
     match provider {
         linked::Instance::Directory(path) => {
             graph::PeerProvider::from_manifest(alias, manifest(path))

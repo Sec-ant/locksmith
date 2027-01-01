@@ -140,11 +140,7 @@ pub(super) fn with_projected_overrides(
 ) -> Result<Lockfile, LockfileError> {
     let installed = recovered.project().expect("checked installation");
     if config.overrides.is_some() && !schema::same_override_order(staged, installed) {
-        let root = inputs
-            .manifests
-            .iter()
-            .find(|m| m.importer == ".")
-            .and_then(|m| m.after);
+        let root = inputs.projects.manifest(".");
         if let Some(header) = super::projection::checked_overrides(installed, config, root)?
             && schema::same_ordered_mapping(staged.get("overrides"), Some(&header))
         {

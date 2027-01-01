@@ -807,10 +807,10 @@ impl<'a> Traversal<'a> {
         issues: &mut Vec<ValidationIssue>,
     ) {
         if !self.follow(name, reference) {
-            issues.push(issue(
+            issues.push(ValidationIssue::missing_snapshot_reference(
                 kind,
-                &[section, from, name],
-                format!("missing snapshot {}", self.named),
+                [section, from, name],
+                &self.named,
             ));
         }
     }
@@ -1140,10 +1140,10 @@ fn check_references(
                 return;
             };
             if schema::resolve_snapshot_record(name, locator, snapshots, &mut named).is_none() {
-                issues.push(issue(
+                issues.push(ValidationIssue::missing_snapshot_reference(
                     kind,
-                    &[source, key, name],
-                    format!("missing snapshot {named}"),
+                    [source, key, name],
+                    &named,
                 ));
             }
         },

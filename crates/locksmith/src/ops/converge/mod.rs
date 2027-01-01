@@ -349,8 +349,13 @@ impl<'a> Convergence<'a> {
                 ));
             }
         }
-        let (preserved, updates) =
-            updates::preserve([baseline, candidate, &result], inputs, options)?;
+        let mut updates = updates::Reasons::new();
+        let preserved = updates::preserve(
+            [baseline, candidate, &result],
+            inputs,
+            options,
+            explain.then_some(&mut updates),
+        )?;
         let report = explain.then(|| {
             decisions::build(
                 [baseline, candidate, preserved.as_ref().unwrap_or(&result)],
@@ -783,11 +788,7 @@ fn finish_converged_project<'base>(
     inputs: ChangeSet<'_>,
     shared: &mut crate::resolve::SharedRootEdits,
 ) -> Result<(), LockfileError> {
-    let root = inputs
-        .manifests
-        .iter()
-        .find(|change| change.importer == ".")
-        .and_then(|change| change.after);
+    let root = inputs.projects.manifest(".");
     let configuration = options.configuration;
     let no_orphans = options.no_orphans;
     let base = baseline.project().expect("baseline project");
@@ -835,13 +836,7 @@ fn finish_converged_project<'base>(
             crate::resolve::RangePolicy {
                 rules: &final_config.peer_rules,
                 matching: crate::PeerVersionMatching::for_pnpm(final_config.pnpm_version.as_ref()),
-                manifest: &|id| {
-                    inputs
-                        .manifests
-                        .iter()
-                        .find(|m| m.importer == id)
-                        .and_then(|m| m.after)
-                },
+                manifest: &|id| inputs.projects.manifest(id),
                 bindings: &|side, key| roles[side]?.get(key),
                 original_candidate: Some(recorded_candidate),
             },

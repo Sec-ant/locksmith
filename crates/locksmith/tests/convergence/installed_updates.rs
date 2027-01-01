@@ -31,15 +31,17 @@ fn a_lockfile_only_transitive_fix_survives_convergence_and_an_explicit_keep() {
     let mixed = make(true, "1.1.0");
     for strategy in [ConvergeStrategy::Installed, ConvergeStrategy::Stable] {
         for (candidate, keep) in [(&fixed, false), (&fixed, true), (&mixed, true)] {
-            let request =
-                Convergence::new(&base, candidate, &changes, Default::default()).strategy(strategy);
-            let plan = if keep {
-                request.keep_installed(".", "rehype-parse")
-            } else {
-                request
-            }
-            .plan()
-            .unwrap();
+            let request = || {
+                let request = Convergence::new(&base, candidate, &changes, Default::default())
+                    .strategy(strategy);
+                if keep {
+                    request.keep_installed(".", "rehype-parse")
+                } else {
+                    request
+                }
+            };
+            let plan = request().plan().unwrap();
+            assert!(request().resolve().unwrap().documents_equal(&plan.lockfile));
             assert!(
                 plan.lockfile.documents_equal(&fixed),
                 "{:?}",
@@ -145,11 +147,16 @@ fn keeping_a_linked_runtime_update_requires_consent_from_other_direct_owners() {
                 .strategy(strategy)
                 .keep_installed("app", "member")
         };
-        assert!(matches!(
-            request().resolve(),
-            Err(LockfileError::ResolutionRequired {path,..})
-                if path == ["importers", "tests", "devDependencies", "shared", "version"]
-        ));
+        for error in [
+            request().resolve().unwrap_err(),
+            request().plan().unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                LockfileError::ResolutionRequired {path,..}
+                    if path == ["importers", "tests", "devDependencies", "shared", "version"]
+            ));
+        }
         let both = request()
             .keep_installed("tests", "shared")
             .resolve()

@@ -12,7 +12,7 @@ use crate::{
 
 pub(super) struct Evidence<'a> {
     config: &'a WorkspaceConfig,
-    pub(super) manifests: BTreeMap<&'a str, &'a Value>,
+    pub(super) projects: &'a crate::resolve::WorkspaceProjects<'a>,
     docs: [&'a Value; 3],
     pub(super) required: BTreeMap<Vec<String>, (Vec<String>, String)>,
     labels: BTreeMap<(&'a str, &'a str), &'a Selection>,
@@ -58,11 +58,7 @@ impl<'a> Evidence<'a> {
             docs,
             required: Default::default(),
             config,
-            manifests: inputs
-                .manifests
-                .iter()
-                .filter_map(|m| Some((m.importer, m.after?)))
-                .collect(),
+            projects: inputs.projects,
             keep: inputs.keep_installed,
             updates,
             registry: options.registry,

@@ -192,19 +192,22 @@ struct Updates<'a> {
     shared: Vec<(&'a str, &'static str, &'a str, &'a str)>,
     direct: checked_roots::DirectUpdates<'a>,
     retained: Vec<checked_roots::RetainedChild<'a>>,
-    reasons: Reasons<'a>,
 }
 
-impl<'a> Updates<'a> {
+impl Updates<'_> {
+    fn has_edits(&self) -> bool {
+        !self.roots.is_empty() || !self.shared.is_empty()
+    }
+
     fn apply(
         self,
         locks: [&Lockfile; 3],
         config: &WorkspaceConfig,
         projects: &resolve::WorkspaceProjects<'_>,
-    ) -> Result<(Option<Lockfile>, Reasons<'a>), LockfileError> {
+    ) -> Result<Option<Lockfile>, LockfileError> {
         let [baseline, candidate, selected] = locks;
-        if self.reasons.is_empty() {
-            return Ok((None, self.reasons));
+        if !self.has_edits() {
+            return Ok(None);
         }
         let mut result = selected.clone();
         if !self.shared.is_empty() {
@@ -240,7 +243,7 @@ impl<'a> Updates<'a> {
                 "preserving the installed update would change which dependencies share an instance",
             ));
         }
-        Ok((Some(result), self.reasons))
+        Ok(Some(result))
     }
 }
 
@@ -248,11 +251,12 @@ pub(super) fn preserve<'a>(
     locks: [&'a Lockfile; 3],
     inputs: ChangeSet<'_>,
     options: ConvergeOptions<'_>,
-) -> Result<(Option<Lockfile>, Reasons<'a>), LockfileError> {
+    mut reasons: Option<&mut Reasons<'a>>,
+) -> Result<Option<Lockfile>, LockfileError> {
     let [_, candidate, selected] = locks;
     let [base, native, output] = locks.map(|l| l.project().expect("convergence input"));
     if std::ptr::eq(native, output) || native.get("snapshots").is_none() {
-        return Ok((None, Reasons::new()));
+        return Ok(None);
     }
     let inferred;
     let config = match options.configuration {
@@ -329,7 +333,9 @@ pub(super) fn preserve<'a>(
                     }
                     AlignedOwner::Snapshot([parent, _]) => (Site::Snapshot(parent), parent),
                 };
-                plan.reasons.insert((site, alias), reason);
+                if let Some(report) = &mut reasons {
+                    report.insert((site, alias), reason);
+                }
                 if matches!(reason, Update::Deduplicated)
                     && let AlignedOwner::Snapshot([parent, previous]) = owner
                     && let Some((group, pin)) = checked_roots::shared_child(
@@ -366,7 +372,7 @@ pub(super) fn preserve<'a>(
             }
         },
     );
-    if !plan.reasons.is_empty() || !missing.is_empty() {
+    if plan.has_edits() || !missing.is_empty() {
         candidate.checked_project_with_config(Some(config))?;
         let mut peers =
             resolve::required_peers::PeerChecks::new(native, output, config, inputs.projects);
@@ -376,8 +382,9 @@ pub(super) fn preserve<'a>(
                 // Ordinary siblings retain their separate selection.
                 plan.retained.append(&mut retained);
                 plan.roots.insert(installed);
-                plan.reasons
-                    .insert((Site::Snapshot(installed), name), Update::RequiredPeer);
+                if let Some(report) = &mut reasons {
+                    report.insert((Site::Snapshot(installed), name), Update::RequiredPeer);
+                }
             }
         }
     }

@@ -392,13 +392,13 @@ fn linked_peer_versions_are_checked_against_the_workspace_manifests() {
         change("engines/2.0.0", &two, &two),
     ];
     for (directory, expected) in [(false, "link:engines/2.0.0"), (true, "file:engines/2.0.0")] {
-        let out = converge(
-            &local(&base, directory),
-            &local(&installed, directory),
-            &changes,
-            Default::default(),
-        )
-        .unwrap();
+        let base = local(&base, directory);
+        let installed = local(&installed, directory);
+        let out = converge(&base, &installed, &changes, Default::default()).unwrap();
+        let mut reordered = changes;
+        reordered.reverse();
+        let other = converge(&base, &installed, &reordered, Default::default()).unwrap();
+        assert!(out.documents_equal(&other));
         let doc = out.project().unwrap();
         let selected =
             doc["snapshots"]["bridge@1.0.0(tag@1.0.0)(widget@1.0.0)"]["dependencies"]["widget"]
