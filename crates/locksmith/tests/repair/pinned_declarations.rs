@@ -421,6 +421,122 @@ fn repair_rebuilds_a_wildcard_catalog_from_a_retained_prerelease_pin() {
 }
 
 #[test]
+fn repair_keeps_eligible_workspace_links_before_ranking_other_versions() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"linkWorkspacePackages":true}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    for (spec, recorded, member, expected) in [
+        ("workspace:^1", "link:a", "1.0.0", "link:a"),
+        ("^1", "link:a", "1.0.0", "link:a"),
+        ("workspace:^1", "link:a", "2.0.0", "link:b"),
+        ("workspace:^1", "link:gone", "1.0.0", "link:b"),
+        ("workspace:^1", "link:other", "1.0.0", "link:b"),
+        ("workspace:^1", "link:/a", "1.0.0", "link:b"),
+        ("workspace:x", "link:a", "1.0.0-beta.1", "link:b"),
+    ] {
+        let manifests = BTreeMap::from([
+            (".".into(), json!({"dependencies":{"lib":spec}})),
+            ("a".into(), json!({"name":"lib","version":member})),
+            ("b".into(), json!({"name":"lib","version":"1.2.0"})),
+            ("other".into(), json!({"name":"other","version":"1.0.0"})),
+        ]);
+        let input = format!(
+            "{}\n",
+            json!({"lockfileVersion":"9.0","importers":{
+                ".":{"dependencies":{"lib":{"specifier":spec,"version":recorded}}},
+                "a":{}, "b":{}, "other":{}
+            }})
+        );
+        let ctx = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let result = repair(&input, &ctx).unwrap();
+        assert_eq!(
+            result.project().unwrap()["importers"]["."]["dependencies"]["lib"]["version"],
+            expected,
+            "{spec} {recorded} {member}"
+        );
+        result
+            .validate_workspace(
+                &manifests,
+                &Default::default(),
+                &config,
+                ctx.patches,
+                Default::default(),
+                |_| Ok(None),
+            )
+            .unwrap();
+        let output = result.to_yaml(Default::default()).unwrap();
+        if recorded == expected {
+            assert_eq!(output, input);
+        }
+        assert_eq!(
+            repair(&output, &ctx)
+                .unwrap()
+                .to_yaml(Default::default())
+                .unwrap(),
+            output
+        );
+    }
+}
+
+#[test]
+fn repair_keeps_a_recorded_publish_directory_while_resolving_another_link() {
+    let manifests = BTreeMap::from([
+        (".".into(), json!({})),
+        (
+            "apps/web".into(),
+            json!({"dependencies":{"alias":"workspace:lib@^1","added":"workspace:./local"}}),
+        ),
+        (
+            "a".into(),
+            json!({"name":"lib","version":"1.0.0","publishConfig":{"directory":"dist"}}),
+        ),
+        ("b".into(), json!({"name":"lib","version":"1.2.0"})),
+        ("c".into(), json!({"name":"lib","version":"1.2.0"})),
+    ]);
+    let mut input = json!({"lockfileVersion":"9.0","importers":{
+        ".":{}, "apps/web":{"dependencies":{"alias":{"specifier":"workspace:lib@^1","version":"link:../../a/dist"}}},
+        "a":{"publishDirectory":"dist"}, "b":{}, "c":{}
+    }});
+    let config =
+        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.0".parse().unwrap()).unwrap();
+    let ctx = RepairContext {
+        manifests: &manifests,
+        configuration: &config,
+        patches: &BTreeMap::new(),
+        parents: &[],
+        registry: None,
+        no_orphans: false,
+    };
+    // Both the importer pass and the contextual donor see the recorded link.
+    // A fresh lookup would fail because two directories offer the highest version.
+    let result = repair(&input.to_string(), &ctx).unwrap();
+    let deps = &result.project().unwrap()["importers"]["apps/web"]["dependencies"];
+    assert_eq!(deps["alias"]["version"], "link:../../a/dist");
+    assert_eq!(deps["added"]["version"], "link:local");
+    let mut moved = input.clone();
+    let web = &mut moved["importers"]["apps/web"];
+    web["devDependencies"] = web.as_object_mut().unwrap().remove("dependencies").unwrap();
+    assert!(
+        repair(&moved.to_string(), &ctx)
+            .unwrap()
+            .documents_equal(&result)
+    );
+    input["importers"]["apps/web"]["dependencies"]["alias"]["version"] = json!("link:../../a");
+    assert!(matches!(repair(&input.to_string(), &ctx),
+        Err(locksmith::LockfileError::ResolutionRequired { message, .. })
+            if message.contains("lib@1.2.0") && message.contains("b, c")));
+}
+
+#[test]
 fn repair_recovers_a_nested_members_link_to_the_workspace_root() {
     let manifests = BTreeMap::from([
         (".".into(), json!({"name": "root-lib", "version": "1.0.0"})),

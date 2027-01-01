@@ -214,12 +214,19 @@ impl<'a> WorkspaceSelector<'a> {
 
     /// Exact versions are normalized. A partial range such as `1` still
     /// prefers a workspace version spelled exactly `1`.
-    fn preferred_spelling(self) -> Option<Cow<'a, str>> {
+    fn preferred_spelling(self, config: &WorkspaceConfig) -> Option<Cow<'a, str>> {
         let range = self.constraint(false)?;
-        let Ok(version) = range.parse::<node_semver::Version>() else {
+        let exact = if super::manifest::npm_range_grammar(config) {
+            super::manifest::parse_npm_version(range).map(|v| v.to_string())
+        } else {
+            range
+                .parse::<node_semver::Version>()
+                .ok()
+                .map(|v| v.to_string())
+        };
+        let Some(mut normalized) = exact else {
             return Some(Cow::Borrowed(range));
         };
-        let mut normalized = version.to_string();
         if let Some(build) = normalized.find('+') {
             normalized.truncate(build);
         }
@@ -661,7 +668,11 @@ impl<'a> WorkspaceLinks<'a> {
         importer: &str,
         manifest: &Value,
         evidence: LinkEvidence<'_>,
+        recorded: Option<&Value>,
     ) -> Result<Option<(String, Option<&'a Value>)>, LockfileError> {
+        let recorded = recorded
+            .filter(|dep| dep["specifier"] == specifier)
+            .and_then(pin::ImporterReference::from_record);
         let specifier = self.catalog_specifier(name, specifier)?;
         let workspace = specifier.strip_prefix("workspace:").map(str::trim);
         let explicit_link = specifier.strip_prefix("link:");
@@ -704,23 +715,36 @@ impl<'a> WorkspaceLinks<'a> {
             let local_picker = workspace.is_some()
                 || (matches!(evidence, LinkEvidence::Unspecified)
                     && self.config.runner_semantics().npm_compatible_ranges());
-            let accepts = |member: &Value| {
+            let accepts = |member: &Value, frozen| {
                 if local_picker {
-                    selector.matches(self.config, member["version"].as_str(), false)
+                    selector.matches(self.config, member["version"].as_str(), frozen)
                 } else {
                     evidence.accepts(self.config, range, member)
                 }
             };
+            // A recorded link identifies a specific directory. Check it against
+            // the authored range before a fresh lookup can select another one.
+            if let Some(pin) = recorded
+                && let Some(path) = pin.link_path().filter(|path| !path.starts_with('/'))
+            {
+                let target = graph::linked_importer(importer, path);
+                for &id in ids {
+                    let member = &self.manifests[id];
+                    if link_directory(id, member) == target && accepts(member, true) {
+                        return Ok(Some((pin.as_str().to_owned(), Some(member))));
+                    }
+                }
+            }
             let mut matching = ids
                 .iter()
                 .copied()
-                .filter(|&id| accepts(&self.manifests[id]));
+                .filter(|&id| accepts(&self.manifests[id], false));
             let Some(mut target) = matching.next() else {
                 return Ok(None);
             };
             // pnpm selects a version before checking duplicate directories.
             let version = |id: &str| self.manifests[id]["version"].as_str().unwrap_or("0.0.0");
-            let exact = selector.preferred_spelling();
+            let exact = selector.preferred_spelling(self.config);
             let rank = |v: &str| {
                 (
                     exact.as_deref() == Some(v),
@@ -839,7 +863,8 @@ mod tests {
                             specifier,
                             ".",
                             &manifests["."],
-                            LinkEvidence::Unspecified
+                            LinkEvidence::Unspecified,
+                            None
                         )
                         .unwrap()
                         .map(|(pin, _)| pin),

@@ -101,17 +101,13 @@ pub(super) fn repair<'a>(
                     })?,
                 None => &spec,
             };
-            let prior = old[group].get(name).or_else(|| {
-                schema::DEPENDENCY_GROUPS
-                    .into_iter()
-                    .find_map(|g| old[g].get(name))
-            });
+            let prior = graph::prior_importer_pin(old, group, name);
             let prior_link = prior
                 .and_then(|dep| dep["version"].as_str())
                 .is_some_and(|pin| pin.starts_with("link:"));
             let workspace_link = if prior_link {
                 let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
-                links.resolve(name, &spec, id, manifest, source)?
+                links.resolve(name, &spec, id, manifest, source, prior)?
             } else {
                 None
             };

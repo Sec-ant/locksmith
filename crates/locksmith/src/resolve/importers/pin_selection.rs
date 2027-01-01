@@ -45,12 +45,20 @@ impl PinSelector<'_, '_> {
         } = self;
         let docs = sources.documents();
         let configuration = context.configuration;
-        let specifier = configuration.registry_specifier(specifier);
         let evidence =
             workspace_packages.link_evidence(id, group, name, specifier, &docs, context.registry);
-        let resolved = workspace_packages.resolve(name, specifier, id, package, evidence)?;
-        let local = resolved.as_ref().map(|(link, _)| link);
         let target = context.target.index();
+        // Repair builds a donor for the entire project, including dependencies
+        // that were already valid in the lock being repaired.
+        let recorded = if sources.repair {
+            graph::prior_importer_pin(&docs[target]["importers"][id], group, name)
+        } else {
+            None
+        };
+        let resolved =
+            workspace_packages.resolve(name, specifier, id, package, evidence, recorded)?;
+        let local = resolved.as_ref().map(|(link, _)| link);
+        let specifier = configuration.registry_specifier(specifier);
         if specifier.starts_with("workspace:") && !injected(name, package, context.configuration) {
             let link = local.ok_or_else(|| {
                 missing(

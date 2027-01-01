@@ -294,9 +294,9 @@ fn workspace_ambiguity_applies_only_to_the_selected_version() {
     let input =
         Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}, a: {}, b: {}, c: {}}")
             .unwrap();
-    let config =
-        WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.0".parse().unwrap()).unwrap();
-    let select = |request: &str, versions: [&str; 3]| {
+    let select = |runner: &str, request: &str, versions: [&str; 3]| {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
         let mut manifests = BTreeMap::from([(
             ".".into(),
             json!({"dependencies":{"choice":format!("workspace:{request}")}}),
@@ -326,6 +326,16 @@ fn workspace_ambiguity_applies_only_to_the_selected_version() {
         ("lib@*", ["*", "1.0.0", "*"], "1.0.0"),
         ("lib@x", ["x", "1.0.0", "2.0.0-beta.1"], "2.0.0-beta.1"),
         ("lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"], "1.0.0"),
+        (
+            "lib@v1.0.9007199254740991",
+            ["v1.0.9007199254740991", "1.0.0", "2.0.0"],
+            "v1.0.9007199254740991",
+        ),
+        (
+            "lib@v1.0.9007199254740991",
+            ["v1.0.9007199254740991", "1.0.9007199254740991", "2.0.0"],
+            "1.0.9007199254740991",
+        ),
         ("lib@1.0.0+b", ["1.0.0+b", "1.0.0", "1.0.0+a"], "1.0.0"),
         ("lib@^1", ["1.0.0+b", "1.0.0+a", "2.0.0"], "1.0.0+a"),
         ("lib@1", ["1", "1.2.0", "2.0.0"], "1"),
@@ -333,7 +343,7 @@ fn workspace_ambiguity_applies_only_to_the_selected_version() {
         // Assign the winning version to each directory in turn.
         for _ in 0..versions.len() {
             let index = versions.iter().position(|v| *v == winner).unwrap();
-            let lock = select(spec, versions).unwrap();
+            let lock = select("12.31.0", spec, versions).unwrap();
             assert_eq!(
                 lock.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
                 ["link:a", "link:b", "link:c"][index],
@@ -342,12 +352,17 @@ fn workspace_ambiguity_applies_only_to_the_selected_version() {
             versions.rotate_left(1);
         }
     }
-    let by_path = select("./b", ["1.0.0", "1.0.0", "2.0.0"]).unwrap();
+    let native = select("12.29.0", "lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"]).unwrap();
+    assert_eq!(
+        native.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+        "link:b"
+    );
+    let by_path = select("12.31.0", "./b", ["1.0.0", "1.0.0", "2.0.0"]).unwrap();
     assert_eq!(
         by_path.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
         "link:b"
     );
-    let err = select("lib@^1", ["1.0.0", "1.0.0", "2.0.0"]).unwrap_err();
+    let err = select("12.31.0", "lib@^1", ["1.0.0", "1.0.0", "2.0.0"]).unwrap_err();
     assert!(
         matches!(err,LockfileError::ResolutionRequired{message,..} if message.contains("lib@1.0.0") && message.contains("a, b"))
     );

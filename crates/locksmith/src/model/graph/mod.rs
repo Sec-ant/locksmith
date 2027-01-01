@@ -263,6 +263,19 @@ fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
 
 pub(crate) const SNAPSHOT_GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
 
+/// Repair can reuse an importer pin after a dependency moves between groups.
+pub(crate) fn prior_importer_pin<'a>(
+    importer: &'a Value,
+    group: &str,
+    name: &str,
+) -> Option<&'a Value> {
+    importer[group].get(name).or_else(|| {
+        schema::DEPENDENCY_GROUPS
+            .into_iter()
+            .find_map(|g| importer[g].get(name))
+    })
+}
+
 pub(crate) fn dependency<'a>(body: &'a Value, name: &str) -> Option<(&'static str, &'a str)> {
     SNAPSHOT_GROUPS
         .into_iter()
